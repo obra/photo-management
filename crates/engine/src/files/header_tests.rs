@@ -6,8 +6,9 @@ use craft_tiff::tags::{self as t, photometric};
 use craft_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, TiffCompression};
 
-use super::{HeaderError, ReadAt, probe_header, quick_hash};
+use super::{HeaderError, ReadAt, probe_header, quick_hash, quick_hash_of};
 use crate::files::probe_bytes;
+use crate::media::ProbeInfo;
 
 const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4" xmp:Label="Red"/></rdf:RDF></x:xmpmeta>"#;
 
@@ -247,4 +248,34 @@ fn the_quick_hash_tells_files_apart_by_size_and_both_ends() {
     let mut other = short.to_vec();
     other[50_000] ^= 1;
     assert_ne!(hash(short), hash(&other));
+}
+
+/// Quick hashes are kept in libraries for ever: SHA-256 of the size (big-endian, 64 bits) and the first and last 64 KiB, as
+/// any other program computes it.
+#[test]
+fn a_quick_hash_is_the_same_everywhere() {
+    let long: Vec<u8> = (0..200_000u32).map(|i| (i * 7 + (i >> 8)) as u8).collect();
+    assert_eq!(quick_hash_of(&long), "b759a2ef61323caa9084890cdbdabca2f8a2fcbf40a30cc2567db1d307afb6df");
+    assert_eq!(quick_hash_of(b"abc"), "c3494ca1a2cf8eeb8a11ded316fb55b83c3bbbedb6313cd50415251e5d09e12f");
+}
+
+/// Every raw of the corpus described from its headers is what the whole file says it is.
+#[test]
+fn camera_files_read_in_part_say_what_the_whole_file_says() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw");
+    let files = crate::walk::files_in(&root, None, crate::walk::Limits::default(), |_| true).files;
+    if files.is_empty() {
+        lightcraft_testkit::skip!(Corpus, "no corpus/raw folder");
+        return;
+    }
+    for path in files {
+        let (name, bytes) = (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
+        match (probe_header(&name, &mut counted(&bytes)), probe_bytes(&name, &bytes)) {
+            (Ok(part), Ok(whole)) => {
+                assert_eq!(format!("{:?}", part.info), format!("{:?}", ProbeInfo { content_hash: None, ..whole }), "{name}");
+            }
+            (Err(_), Err(_)) => {}
+            (part, whole) => panic!("{name}: {:?} in part, {:?} whole", part.err(), whole.err()),
+        }
+    }
 }

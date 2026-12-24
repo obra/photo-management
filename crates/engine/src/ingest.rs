@@ -83,8 +83,8 @@ pub(crate) struct Ingest {
     run: Option<Run>,
     /// Imports that begin when the ones before them are done.
     next: VecDeque<u32>,
-    /// The import that ended last.
-    last: Option<u32>,
+    /// How the import that ended last stands.
+    last: Option<Value>,
     pub arrivals: Arrivals,
     disk: Arc<dyn disk::Disk>,
     patience: lanes::Patience,
@@ -187,7 +187,7 @@ pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
         return true;
     };
     run.end(s, &ended);
-    s.ingest.last = Some(run.id);
+    s.ingest.last = Some(run.account().summary());
     log::info!("import {}: {:?} {}, {:?}", run.id, ended.status, ended.why, run.tally());
     drop(run);
     while let Some(id) = s.ingest.next.pop_front() {
@@ -274,7 +274,7 @@ pub fn cancel(s: &mut Session) -> Option<u32> {
     follow_library(s);
     let mut run = s.ingest.run.take()?;
     run.end(s, &run::Ended { status: Status::Cancelled, why: String::new() });
-    s.ingest.last = Some(run.id);
+    s.ingest.last = Some(run.account().summary());
     Some(run.id)
 }
 
@@ -291,7 +291,9 @@ fn set_status(s: &mut Session, id: u32, status: impl FnOnce(Status) -> Status) {
     let at = (s.clock)();
     let set = s.ingest.shelf.open(id).and_then(|mut ledger| {
         let before = ledger.account.before;
-        ledger.status(status(before), &at, "", false)
+        ledger.status(status(before), &at, "", false)?;
+        s.ingest.last = s.ingest.last.take().map(|last| if last["id"] == id { ledger.account.summary() } else { last });
+        Ok(())
     });
     if let Err(e) = set {
         log::warn!("the record of import {id} can't be written: {e}");
@@ -301,9 +303,9 @@ fn set_status(s: &mut Session, id: u32, status: impl FnOnce(Status) -> Status) {
 /// How the import under way stands, and which wait.
 pub fn state(s: &mut Session) -> Value {
     follow_library(s);
-    let mut out = match (&s.ingest.run, s.ingest.last) {
+    let mut out = match (&s.ingest.run, &s.ingest.last) {
         (Some(run), _) => run.state(),
-        (None, Some(id)) => json!({"active": false, "last": s.ingest.shelf.open(id).ok().map(|l| l.account.summary())}),
+        (None, Some(last)) => json!({"active": false, "last": last}),
         (None, None) => json!({"active": false}),
     };
     out["next"] = json!(s.ingest.next);

@@ -232,12 +232,13 @@ fn an_import_is_one_step() {
 #[test]
 fn undoing_an_import_under_way_ends_it() {
     let mut drives = Drives::tree("/a", 20, 50);
-    drives.takes = Duration::from_millis(1);
+    drives.takes = Duration::from_millis(5);
     let mut s = session(&Arc::new(drives));
     run(&mut s, "ingest.start", json!({"paths": ["/a"]}));
     while s.catalog.is_empty() {
         run(&mut s, "ingest.pump", json!({}));
     }
+    assert!(s.catalog.len() < 1000);
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(run(&mut s, "ingest.pump", json!({}))["active"], false);
     assert!(s.catalog.is_empty());
@@ -300,7 +301,7 @@ fn one_file_that_hangs_is_refused_and_can_be_tried_again() {
 #[test]
 fn a_drive_taken_away_is_gone_on_with_when_it_is_back() {
     let mut drives = Drives::tree("/usb", 30, 40);
-    drives.takes = Duration::from_micros(300);
+    drives.takes = Duration::from_millis(5);
     let drives = Arc::new(drives);
     let mut s = session(&drives);
     run(&mut s, "ingest.start", json!({"paths": ["/usb"]}));
@@ -370,7 +371,7 @@ fn photos_already_here_or_in_local_are_not_added_twice() {
 #[test]
 fn a_view_is_not_worked_out_for_every_commit() {
     let mut drives = Drives::tree("/a", 40, 50);
-    drives.takes = Duration::from_millis(3);
+    drives.takes = Duration::from_millis(8);
     let mut s = session(&Arc::new(drives));
     run(&mut s, "ingest.start", json!({"paths": ["/a"]}));
     let begun = Instant::now();
@@ -384,7 +385,7 @@ fn a_view_is_not_worked_out_for_every_commit() {
     }
     let views = s.view_worked_out + s.view_followed - from;
     let most = begun.elapsed().as_millis() / super::SHOW_EVERY.as_millis() + 3;
-    assert!(u128::from(views) <= most, "{views} views in {:?}, {commits} commits", begun.elapsed());
+    assert!(u128::from(views) <= most && views < u64::from(commits), "{views} views in {:?}, {commits} commits", begun.elapsed());
     assert_eq!(s.visible().len(), 2000);
 }
 
@@ -465,7 +466,7 @@ fn an_import_cut_short_anywhere_ends_as_one_that_was_not() {
     let (from, to) = (Path::new("/a/000/001"), Path::new("/a/000/013"));
     drives.copies = (0..25).map(|n| format!("IMG_{n:05}.JPG")).map(|n| (to.join(&n), from.join(&n))).collect();
     drives.refused.lock().unwrap().insert("/a/000/006/IMG_00003.JPG".into(), Why::Damaged);
-    drives.takes = Duration::from_micros(400);
+    drives.takes = Duration::from_millis(5);
     let drives = Arc::new(drives);
     // a library on the disk with an album, and how much of its log is the album's
     let library = |tag: &str| {
@@ -487,18 +488,22 @@ fn an_import_cut_short_anywhere_ends_as_one_that_was_not() {
     let mut cut_short = 0;
     for _ in 0..12 {
         let (dir, mut s, log) = library("ingest-cut");
-        for _ in 0..dice.below(120) {
+        let until = Instant::now() + Duration::from_millis(dice.below(500));
+        while Instant::now() < until {
             run(&mut s, "ingest.pump", json!({}));
             std::thread::sleep(Duration::from_millis(1));
         }
         let after = TestDir::new("ingest-after");
         copy_folder(&dir, &after);
         drop(s);
-        cut(&after.join(lightcraft_catalog::journal::LOG), log, &mut dice);
         let record = after.join(crate::library::INGESTS).join("1.jsonl");
         // (what was asked for is written before the first file is read)
         let asked = std::fs::read(&record).unwrap().iter().position(|b| *b == b'\n').unwrap() as u64 + 1;
         cut(&record, asked, &mut dice);
+        // (it says it is finished only when the photos are on the disk)
+        if !std::fs::read_to_string(&record).unwrap().contains("\"finished\"") {
+            cut(&after.join(lightcraft_catalog::journal::LOG), log, &mut dice);
+        }
 
         let mut s = session(&drives);
         s.clock = Box::new(|| "2026-12-02T09:00:00".to_string());
