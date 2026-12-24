@@ -187,10 +187,17 @@ fn ext_upper(name: &str) -> String {
 /// ([`lightcraft_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
-    let m = lightcraft_meta::extract(bytes);
+    let info = describe(name, bytes, bytes)?;
+    let quick = super::header::quick_hash_of(bytes);
+    Ok(ProbeInfo { content_hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()), quick_hash: Some(quick), ..info })
+}
+
+/// [`probe_bytes`] without the content hash. `metadata` is the part of `bytes`, from its start, that holds everything
+/// the metadata readers look at: they copy what they are given, so a file read in part hands them no more than that.
+pub(super) fn describe(name: &str, bytes: &[u8], metadata: &[u8]) -> Result<ProbeInfo, String> {
+    let m = lightcraft_meta::extract(metadata);
     let (meta, captured) = meta_of(&m);
-    let xmp = embedded_or_exif_xmp(bytes, &m);
+    let xmp = embedded_or_exif_xmp(metadata, &m);
     if let Some(detected) = lightcraft_raw::probe(bytes) {
         // ORF decoder and legacy-preview identities must follow the container even after a rename.
         let extension = ext_upper(name);
@@ -214,10 +221,9 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     meta,
                     focal_length_35mm: m.focal_length_35mm,
                     as_shot_wb: None,
-                    content_hash,
                     xmp,
                     orientation: m.orientation,
-                    stated_orientation: lightcraft_meta::exif_orientation(bytes),
+                    stated_orientation: lightcraft_meta::exif_orientation(metadata),
                     preview_only: Some(why),
                     ..Default::default()
                 });
@@ -254,7 +260,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             meta,
             focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
-            content_hash,
+            content_hash: None,
+            quick_hash: None,
             xmp,
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
@@ -279,7 +286,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let mut meta = meta;
     if o.swaps_axes()
         && !meta.regions.is_empty()
-        && let Some(xmp) = lightcraft_meta::embedded(bytes).xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
+        && let Some(xmp) = lightcraft_meta::embedded(metadata).xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
         && let Some(drawn_on) = xmp.regions_drawn_on()
         && !xmp.metadata.regions.is_empty()
     {
@@ -308,13 +315,14 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         meta,
         focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
-        content_hash,
+        content_hash: None,
+        quick_hash: None,
         embedded_lens: None,
         proraw_local_tone: false,
         camera_detail: None,
         xmp,
         orientation: m.orientation,
-        stated_orientation: lightcraft_meta::exif_orientation(bytes),
+        stated_orientation: lightcraft_meta::exif_orientation(metadata),
         preview_only: None,
         generated_dng: false,
     })
