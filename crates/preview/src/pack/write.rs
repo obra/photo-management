@@ -185,7 +185,6 @@ impl PackStore {
             self.may_write()?;
         }
         self.may_change_files()?;
-        w.waiting.clear();
         self.table(kind).clear();
         for (slot, pack) in self.packs_of(kind) {
             pack.live.store(0, Ordering::Relaxed);

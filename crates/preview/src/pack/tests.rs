@@ -277,8 +277,12 @@ fn a_long_random_life_holds_what_a_map_holds() {
     for round in 0..40 {
         let killed = Faulty::after(Trouble::Killed, i64::MAX);
         let store = PackStore::open_in(world(killed.clone()).0, &dir.0, &options).unwrap();
-        for _ in 0..dice.below(400) {
+        for turn in 0..dice.below(400) {
             step(&mut dice, &store, &mut model).unwrap();
+            if round % 9 == 8 && turn == 100 {
+                store.clear(Kind::Thumb).unwrap();
+                model.held.retain(|k, _| k.0 != Kind::Thumb);
+            }
         }
         model.check(&store, KEYS);
         model.check_classes(&store);
