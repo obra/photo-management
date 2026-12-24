@@ -61,6 +61,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 37. You SHOULD answer review requests within 3 days. You SHOULD merge `main` into your PR only when a reviewer or maintainer asks, so a push doesn't needlessly rerun CI and reset reviews; a conflict alone is not a reason.
 
 ## This repository
+<!-- craft-agents:end -->
+
 Teststrip: a photo manager for archives of a million raws and JPEGs, many of them in bursts. It is a fork of LightCraft (storytold/lightcraft), a clean-room, pure-Rust photo library and non-destructive raw developer. `docs/design.md` says what the fork adds, the product rules, the words the interface uses and the contracts between its parts; read it before changing anything it covers. Crates keep their `lightcraft-` names so upstream fixes merge.
 
 ### Layout
