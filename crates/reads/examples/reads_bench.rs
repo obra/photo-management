@@ -7,7 +7,7 @@
 mod synth;
 
 use lightcraft_reads::{
-    Best, Delta, Frame, Issue, LOOK_ALIKE, Level, Softness, Summary, Version, align, apart, compare, measure, verdict, verdict_stored,
+    Best, Delta, Frame, Issue, LOOK_ALIKE, Level, Softness, Summary, Version, align, apart, compare, measure, verdict, verdict_stored, words,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -109,7 +109,8 @@ fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
     }
     let v = verdict(&equal.iter().collect::<Vec<_>>());
     t.note("equal, stack of 5", picked(&v.best, None));
-    t.note("equal, stack of 5: any problem", if v.frames.iter().any(|f| !f.issues.is_empty()) { "WRONG" } else { "none" });
+    let problem = v.frames.iter().find_map(|f| f.issues.first());
+    t.note("equal, stack of 5: any problem", problem.map_or("none", |i| words::issue(*i)));
     let kept: Vec<Summary> = equal.iter().map(|f| f.summary().clone()).collect();
     let v = verdict_stored(&kept.iter().map(Some).collect::<Vec<_>>());
     t.note("equal, stack of 5, stored", picked(&v.best, None));

@@ -72,14 +72,19 @@ fn a_flash_that_did_not_fire_is_too_dark_but_a_bracket_is_not() {
 }
 
 #[test]
-fn night_around_a_lit_subject_is_no_problem() {
+fn darkness_that_belongs_to_the_scene_is_no_problem() {
+    // Night around a lit subject, and half of the picture in the shade, so that the framing decides which half is larger.
     let mut night = painted(LANDSCAPE).clone();
     night.light.iter_mut().for_each(|v| *v *= 0.002);
     let night = night.with(painted(LANDSCAPE), (0.5, 0.5), (0.2, 0.35));
-    each(4, |i| {
+    let mut half = painted(LANDSCAPE).clone();
+    let w = half.w;
+    half.light.iter_mut().enumerate().filter(|(i, _)| i % w < w / 2).for_each(|(_, v)| *v *= 0.06);
+    let scenes = [night, half];
+    each(8, |i| {
         let mut rng = Rng::new(i);
         let base = Shot::any(&mut rng);
-        let frames: Vec<Frame> = (0..4).map(|_| shoot(&night, base.again(&mut rng, 10.0))).collect();
+        let frames: Vec<Frame> = (0..4).map(|_| shoot(&scenes[i as usize % 2], base.again(&mut rng, 40.0))).collect();
         let v = verdict(&frames.iter().collect::<Vec<_>>());
         assert!(matches!(v.best, Best::Tied(_)) && v.frames.iter().all(|f| f.issues.is_empty()), "stack {i}: {v:?}");
     });

@@ -51,7 +51,7 @@ pub(crate) fn lights(stack: &Stack) -> Vec<Light> {
     let same_bias = read.windows(2).all(|w| w[0].bias() == w[1].bias());
     let usual = (read.len() >= 3 && same_bias).then(|| {
         let of = |level: fn(&Summary) -> u8| median(&mut read.iter().map(|s| stops(unpack_level(level(s)))).collect::<Vec<_>>());
-        (of(|s| s.middle), of(|s| s.subject))
+        [of(|s| s.middle), of(|s| s.subject), of(|s| s.bright)]
     });
     let least = |of: fn(&Summary) -> u8| read.iter().map(|s| unpack_share(of(s))).fold(1.0, f32::min);
     let others = Others {
@@ -68,20 +68,25 @@ pub(crate) fn lights(stack: &Stack) -> Vec<Light> {
     (0..stack.len()).map(one).collect()
 }
 
-/// What the rest of the stack is like: the least that is lost in any frame, and the usual stops of the picture and its subject.
+/// What the rest of the stack is like: the least that is lost in any frame, and the usual stops of the picture,
+/// its subject and its brightest tenth.
 struct Others {
     blown: f32,
     black: f32,
     subject_black: f32,
-    usual: Option<(f32, f32)>,
+    usual: Option<[f32; 3]>,
 }
 
 fn light(stack: &Stack, i: usize, s: &Summary, others: &Others) -> Light {
     let main = || s.faces.iter().zip(&stack.main[i]).filter(|(_, m)| **m).map(|(f, _)| f);
     let face = main().map(|f| unpack_share(f.blown)).fold(0.0, f32::max) / BLOWN_FACE;
     let area = ((unpack_share(s.blown_area) - others.blown) / BLOWN_MORE).max(unpack_share(s.subject_blown) / BLOWN_SUBJECT);
-    // Both the picture and its subject: a face that moved into the shade is not a wrong exposure.
-    let darker = others.usual.map_or(0.0, |(middle, subject)| (middle - stops(unpack_level(s.middle))).min(subject - stops(unpack_level(s.subject))));
+    // All of it: a face that moved into the shade is no wrong exposure, and where half of the picture is dark, the framing
+    // decides which half the middle falls in. The brightest part may have been clipped before, so it has to follow only in part.
+    let darker = others.usual.map_or(0.0, |[middle, subject, bright]| {
+        let less = |usual: f32, level: u8| usual - stops(unpack_level(level));
+        less(middle, s.middle).min(less(subject, s.subject)).min(less(bright, s.bright) * 2.5)
+    });
     let crushed = (unpack_share(s.subject_black) - others.subject_black) / CRUSHED_SUBJECT;
     let crushed = crushed.max((unpack_share(s.black) - others.black) / CRUSHED_MORE);
     let lost = unpack_level(s.bright) <= ALL_DARK || main().any(|f| unpack_level(f.level) <= FACE_DARK);
