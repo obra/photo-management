@@ -654,6 +654,16 @@ fn rows_go_on_past_a_chunk() {
     check(&copy);
 }
 
+/// Sorting in parts, side by side, gives what sorting at once does, equal ones in the order they came.
+#[test]
+fn a_long_sort_is_a_sort() {
+    let mut parts: Vec<(u64, usize)> = (0..300_000).map(|i| (mix64(i as u64) % 1000, i)).collect();
+    let mut whole = parts.clone();
+    order::sort_by_key(&mut parts, |(key, _)| *key);
+    whole.sort();
+    assert!(parts == whole);
+}
+
 /// Ids far apart (another program's, or a library most of which went) get no rows for the ids between them; a photo whose
 /// id is among them still finds its place.
 #[test]

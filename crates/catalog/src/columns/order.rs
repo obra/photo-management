@@ -64,7 +64,8 @@ impl Catalog {
         let mut kept = self.kept.orders.lock();
         let found = kept.iter().position(|o| (o.by, o.seed, o.generation) == (by, seed, columns.generation)).map(|at| kept.remove(at));
         let order = found.and_then(|o| self.brought_up(o)).unwrap_or_else(|| {
-            let live = columns.live().map(|row| row as u32).collect();
+            let mut live = Vec::with_capacity(columns.len());
+            live.extend(columns.live().map(|row| row as u32));
             let rows = Arc::new(self.sorted(live, by, seed));
             Order { by, seed, generation: columns.generation, revision: self.revision, rows }
         });
@@ -103,7 +104,7 @@ impl Catalog {
             .enumerate()
             .filter_map(|(n, p)| Some((rows.partition_point(|row| before(row, p)) + n, u32::try_from(columns.row_of(p.id)?).ok()?)))
             .collect();
-        insert_all(rows, &items);
+        rearrange(rows, &[], &items);
         Some(order)
     }
 
@@ -111,7 +112,7 @@ impl Catalog {
     pub(crate) fn sorted(&self, rows: Vec<u32>, by: SortKey, seed: u64) -> Vec<u32> {
         let columns = self.columns();
         let odd = tag::ODD_NAME | if by == SortKey::ImportDate { tag::ODD_IMPORTED } else { 0 };
-        let first: Option<Vec<u64>> = if rows.iter().any(|row| columns.tags_at(*row as usize) & odd != 0) {
+        let first: Option<Vec<u64>> = if columns.any(odd) && rows.iter().any(|row| columns.tags_at(*row as usize) & odd != 0) {
             None
         } else {
             let of = |f: &dyn Fn(usize) -> u64| Some(rows.iter().map(|row| f(*row as usize)).collect());
@@ -148,7 +149,7 @@ impl Catalog {
         let mut v: Vec<(u64, u32)> = first.into_iter().zip(rows).collect();
         // (a stable sort: it keeps rows, and so ids, in order, and takes the runs in order a library is made of as
         // they are)
-        v.sort_by_key(|(key, _)| *key);
+        sort_by_key(&mut v, |(key, _)| *key);
         let mut named = Vec::new();
         for run in v.chunk_by_mut(|a, b| a.0 == b.0).filter(|run| run.len() > 1) {
             self.sort_run(run, &sort, &mut named);
@@ -161,7 +162,7 @@ impl Catalog {
         let columns = self.columns();
         named.clear();
         named.extend(run.iter().map(|(_, row)| (columns.name_at(*row as usize), *row)));
-        named.sort_by_key(|(name, _)| *name);
+        sort_by_key(named, |(name, _)| *name);
         for same in named.chunk_by_mut(|a, b| a.0 == b.0).filter(|same| same.len() > 1) {
             let long = same.iter().any(|(_, row)| columns.tags_at(*row as usize) & tag::LONG_NAME != 0);
             // (of the same name, the row decides, but for photos of one capture time)
@@ -200,20 +201,67 @@ impl Catalog {
     }
 }
 
-/// Put `items` in `v`, each at the place it has once all of them are in; from the first place to the last.
-pub(crate) fn insert_all<T: Copy>(v: &mut Vec<T>, items: &[(usize, T)]) {
-    let Some((_, any)) = items.first() else { return };
-    let mut end = v.len();
-    v.resize(end + items.len(), *any);
-    // from the last one back, moving what stands after each to its place
-    for (n, (at, item)) in items.iter().enumerate().rev() {
-        let from = at.saturating_sub(n).min(end);
-        v.copy_within(from..end, from + n + 1);
-        if let Some(to) = v.get_mut(from + n) {
+/// Sort `v` by `key`, photos of the same key staying as they are. Parts of it are sorted side by side when there is enough
+/// to sort.
+pub(super) fn sort_by_key<T: Send, K: Ord>(v: &mut [T], key: impl Fn(&T) -> K + Sync) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(v.len() / 50_000);
+        if threads > 1 && !v.is_sorted_by_key(&key) {
+            let mut parts = v.chunks_mut(v.len().div_ceil(threads));
+            let (key, first) = (&key, parts.next());
+            std::thread::scope(|scope| {
+                for part in parts {
+                    // (one that couldn't be started leaves its part to the sort below)
+                    let _ = std::thread::Builder::new().name("lc-sort".into()).spawn_scoped(scope, move || part.sort_by_key(key));
+                }
+                if let Some(first) = first {
+                    first.sort_by_key(key);
+                }
+            });
+        }
+    }
+    // (parts that are in order are only merged)
+    v.sort_by_key(key);
+}
+
+/// Take what is at the places `removed` out of `v` and put `inserted` in, each at the place it has once all of them are
+/// in; both from the first place to the last. What stands before the first change and after the last stays where it is
+/// when as many come as go.
+pub(crate) fn rearrange<T: Copy>(v: &mut Vec<T>, removed: &[usize], inserted: &[(usize, T)]) {
+    let len = v.len();
+    let (mut removed, mut places) = (removed.iter().copied().peekable(), inserted.iter().map(|(at, _)| *at).peekable());
+    // the stretches that stay together: from where, to where, how many
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let (mut from, mut to) = (0, 0);
+    loop {
+        while removed.next_if_eq(&from).is_some() {
+            from += 1;
+        }
+        while places.next_if_eq(&to).is_some() {
+            to += 1;
+        }
+        let n = removed.peek().map_or(len, |at| *at).min(len).saturating_sub(from).min(places.peek().map_or(usize::MAX, |at| at.saturating_sub(to)));
+        if n == 0 {
+            break;
+        }
+        moves.push((from, to, n));
+        (from, to) = (from + n, to + n);
+    }
+    let total = to + places.count();
+    if let Some((_, any)) = inserted.first() {
+        v.resize(len.max(total), *any);
+    }
+    // One that moves up goes where nothing stands that is still to move, when those before it went first; and one that
+    // moves down when those after it did.
+    moves.iter().filter(|(from, to, _)| to < from).for_each(|(from, to, n)| v.copy_within(*from..from + n, *to));
+    moves.iter().rev().filter(|(from, to, _)| to > from).for_each(|(from, to, n)| v.copy_within(*from..from + n, *to));
+    for (at, item) in inserted {
+        if let Some(to) = v.get_mut(*at) {
             *to = *item;
         }
-        end = from;
     }
+    v.truncate(total);
 }
 
 impl Columns {
@@ -225,9 +273,19 @@ impl Columns {
             .flat_map(|(at, c)| c.tags.iter().enumerate().filter(|(_, t)| **t & tag::LIVE != 0).map(move |(i, _)| at * super::ROWS + i))
     }
 
+    /// Whether a row has one of `tags`.
+    fn any(&self, tags: u32) -> bool {
+        self.chunks.iter().any(|c| c.tags.iter().fold(0, |all, t| all | t) & tags != 0)
+    }
+
     /// Add the photos of those `rows` that are `wanted` to `out`, in that order or from the last to the first.
     pub(crate) fn ids_into(&self, out: &mut Vec<PhotoId>, rows: &[u32], forwards: bool, wanted: impl Fn(usize) -> bool) {
-        let id = |row: &u32| Some(*row as usize).filter(|row| wanted(*row)).and_then(|row| self.id_at(row));
+        // (mostly a row's id is the first one's and as many more, which saves looking it up)
+        let first = self.id_at(0).filter(|first| self.id_at(self.len.saturating_sub(1)).is_some_and(|last| last.0 - first.0 == self.len as u64 - 1));
+        let id = |row: &u32| {
+            let row = *row as usize;
+            if wanted(row) { first.map(|first| PhotoId(first.0 + row as u64)).or_else(|| self.id_at(row)) } else { None }
+        };
         if forwards {
             out.extend(rows.iter().filter_map(id));
         } else {

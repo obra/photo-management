@@ -5,8 +5,9 @@
 //! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [queries]
 //! ```
 //!
-//! `<dir>` is a scratch directory (wiped). `queries` leaves out saving and opening. Prints one `bench <name> <ms>` line per measurement and
-//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs.
+//! `<dir>` is a scratch directory (wiped). `queries` leaves out saving and opening. Prints one
+//! `bench <name> <ms> <ms this thread ran>` line per measurement and `mem <name> <MB>` lines (Linux: resident set), so a
+//! script can compare runs.
 
 use std::time::Instant;
 
@@ -122,26 +123,49 @@ fn archive(n: u64) -> Vec<Photo> {
     out
 }
 
+/// The time since `t`, and of that the time this thread ran (Linux), which other programs on the machine don't add to.
+struct Watch(Instant, Option<f64>);
+
+impl Watch {
+    fn start() -> Watch {
+        Watch(Instant::now(), Watch::ran())
+    }
+
+    /// How long this thread has run, in ms.
+    fn ran() -> Option<f64> {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        s.split_whitespace().next()?.parse::<f64>().ok().map(|ns| ns / 1e6)
+    }
+
+    fn stop(self) -> (f64, f64) {
+        let ran = Watch::ran().zip(self.1).map(|(now, then)| now - then);
+        let all = ms(self.0);
+        (all, ran.unwrap_or(all))
+    }
+}
+
 /// Best of three.
 fn time<T>(what: &str, mut f: impl FnMut() -> T) -> T {
-    let t = Instant::now();
+    let t = Watch::start();
     let mut last = f();
-    let mut best = ms(t);
-    if best < 4_000.0 {
+    let mut best = t.stop();
+    if best.0 < 4_000.0 {
         for _ in 0..2 {
-            let t = Instant::now();
+            let t = Watch::start();
             last = f();
-            best = best.min(ms(t));
+            let now = t.stop();
+            best = (best.0.min(now.0), best.1.min(now.1));
         }
     }
-    println!("bench {what} {best:.2}");
+    println!("bench {what} {:.2} {:.2}", best.0, best.1);
     last
 }
 
 fn once<T>(what: &str, f: impl FnOnce() -> T) -> T {
-    let t = Instant::now();
+    let t = Watch::start();
     let r = f();
-    println!("bench {what} {:.2}", ms(t));
+    let (all, ran) = t.stop();
+    println!("bench {what} {all:.2} {ran:.2}");
     r
 }
 

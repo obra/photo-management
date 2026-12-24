@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::columns::order::{insert_all, reads};
+use crate::columns::order::{reads, rearrange};
 use crate::rules::{Rule, album_rule_id, missing_key};
 use crate::{Album, AlbumId, Aspects, Catalog, Filter, Photo, PhotoId, RuleSet, Sort, StackId};
 
@@ -32,21 +32,14 @@ impl ListPatch {
 
     /// Make `list`, the list as it was, the list as it is.
     pub fn apply(&self, list: &mut Vec<PhotoId>) {
-        // each stretch between two photos taken out moves up at once
-        let mut end = self.removed.first().copied().unwrap_or(list.len());
-        for (n, at) in self.removed.iter().enumerate() {
-            let next = self.removed.get(n + 1).copied().unwrap_or(list.len());
-            list.copy_within((at + 1).min(next)..next, end);
-            end += next.saturating_sub(at + 1);
-        }
-        list.truncate(end);
-        insert_all(list, &self.inserted);
+        rearrange(list, &self.removed, &self.inserted);
     }
 
     /// The patch for a list in which some photos moved and the others stood still. `places`: where those that moved were;
-    /// `was` and `is`: they themselves, in the order they were in and the one they are in, each with how many of the
-    /// others come before it. One that is where it was among the others and those left out here is left out.
-    fn of_moved(places: &[usize], was: &[(usize, PhotoId)], is: &[(usize, PhotoId)]) -> ListPatch {
+    /// `is`: they themselves in the order they are in now, each with how many of the others come before it. One that is
+    /// where it was among the others and those left out here is left out.
+    fn of_moved(places: &[(usize, PhotoId)], is: &[(usize, PhotoId)]) -> ListPatch {
+        let was = among_the_others(places);
         let mut stay = vec![false; was.len()];
         let mut inserted = Vec::new();
         let old: HashMap<PhotoId, usize> = was.iter().enumerate().map(|(n, (_, id))| (*id, n)).collect();
@@ -63,7 +56,7 @@ impl ListPatch {
                 None => inserted.push((before + n, *id)),
             }
         }
-        let removed = places.iter().zip(stay).filter(|(_, stay)| !stay).map(|(at, _)| *at).collect();
+        let removed = places.iter().zip(stay).filter(|(_, stay)| !stay).map(|((at, _), _)| *at).collect();
         ListPatch { removed, inserted }
     }
 }
@@ -281,19 +274,26 @@ impl<'a> Marked<'a> {
         usize::try_from(at / 64).ok().and_then(|word| self.bits.get(word)).is_some_and(|word| word >> (at % 64) & 1 != 0)
     }
 
-    /// Their places in `list`, and they themselves with how many of the others come before each.
-    fn places(&self, list: &[PhotoId]) -> (Vec<usize>, Vec<(usize, PhotoId)>) {
+    /// Those that are in `list`, which has each photo once, with their places; from the first to the last.
+    fn find(&self, list: &[PhotoId]) -> Vec<(usize, PhotoId)> {
         const PART: usize = 64;
-        let mut places = Vec::new();
+        let mut found = Vec::new();
         for (n, part) in list.chunks(PART).enumerate() {
             // (mostly none of them is even between the first and the last, which is quick to see of many at once)
             if part.iter().fold(false, |any, id| any | (id.0.wrapping_sub(self.first) <= self.span)) {
-                places.extend(part.iter().enumerate().filter(|(_, id)| self.has(**id)).map(|(i, _)| n * PART + i));
+                found.extend(part.iter().enumerate().filter(|(_, id)| self.has(**id)).map(|(i, id)| (n * PART + i, *id)));
+                if found.len() == self.ids.len() {
+                    break;
+                }
             }
         }
-        let ids = places.iter().enumerate().filter_map(|(n, at)| Some((at - n, *list.get(*at)?))).collect();
-        (places, ids)
+        found
     }
+}
+
+/// The photos `found` in a list, from the first to the last, each with how many of the others come before it.
+fn among_the_others(found: &[(usize, PhotoId)]) -> Vec<(usize, PhotoId)> {
+    found.iter().enumerate().map(|(n, (at, id))| (at - n, *id)).collect()
 }
 
 /// What changes in `shown`, `found` as it was with the stacks arranged, when the photos `moved` (in order of ids; with one
@@ -334,14 +334,13 @@ fn stacks_patch(shown: &[PhotoId], found: &[PhotoId], moved: &[PhotoId], order: 
         })
     };
     let afters: Vec<Option<PhotoId>> = blocks.iter().map(|(at, _)| after(*at)).collect();
-    let mut anchors: Vec<PhotoId> = afters.iter().flatten().copied().collect();
-    anchors.sort_unstable();
-    anchors.dedup();
+    let mut looked_for: Vec<PhotoId> = afters.iter().flatten().chain(moved).copied().collect();
+    looked_for.sort_unstable();
+    looked_for.dedup();
 
-    let (places, was) = marked.places(shown);
-    let (at, found_at) = Marked::of(&anchors).places(shown);
-    let anchor_place: HashMap<PhotoId, usize> = at.iter().zip(found_at).map(|(at, (_, id))| (id, *at)).collect();
-    let still_before = |at: usize| at - places.partition_point(|place| *place < at);
+    let (gone, stand): (Vec<_>, Vec<_>) = Marked::of(&looked_for).find(shown).into_iter().partition(|(_, id)| marked.has(*id));
+    let anchor_place: HashMap<PhotoId, usize> = stand.into_iter().map(|(at, id)| (id, at)).collect();
+    let still_before = |at: usize| at - gone.partition_point(|(place, _)| *place < at);
     let is: Vec<(usize, PhotoId)> = blocks
         .into_iter()
         .zip(afters)
@@ -350,7 +349,7 @@ fn stacks_patch(shown: &[PhotoId], found: &[PhotoId], moved: &[PhotoId], order: 
             ids.into_iter().map(move |id| (before, id))
         })
         .collect();
-    ListPatch::of_moved(&places, &was, &is)
+    ListPatch::of_moved(&gone, &is)
 }
 
 impl Catalog {
@@ -362,7 +361,8 @@ impl Catalog {
         if touched.is_empty() {
             return ListPatch::default();
         }
-        let (places, listed) = Marked::of(touched).places(was);
+        let places = Marked::of(touched).find(was);
+        let listed = among_the_others(&places);
         let was_listed: HashSet<PhotoId> = listed.iter().map(|(_, id)| *id).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| (w, w.prepare_one(self))));
         let order = Order::of(self, filter, sort);
@@ -383,7 +383,7 @@ impl Catalog {
         };
         let still = was.len() - places.len();
         let is: Vec<(usize, PhotoId)> = now.into_iter().map(|p| (order.before(p, still, untouched), p.id)).collect();
-        ListPatch::of_moved(&places, &listed, &is)
+        ListPatch::of_moved(&places, &is)
     }
 
     /// [`Catalog::follow_patch`] applied: the list as the query would give it now.
