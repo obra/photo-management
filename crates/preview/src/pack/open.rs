@@ -169,31 +169,31 @@ impl Index {
         let (whole, changes, end) = frames(bytes)?;
         let tables = new_tables();
         let many = bytes.len() as u64 > MANY_BYTES;
+        // The changes, sorted (and copied) by part of the table they are about: that keeps the rows of one key in order, and
+        // it goes four times faster than jumping about in both.
+        let mut parts = vec![Vec::new(); 2 * SHARDS];
+        for row in changes.iter().flat_map(Frame::rows) {
+            parts[part_of(row)].push(*row);
+        }
         let good = on_threads(&whole, many, |frame| {
             let good = frame.is_whole();
             // (each of these holds one part of the table of one kind, but nothing breaks if it doesn't)
             for rows in frame.rows().chunk_by(|a, b| part_of(a) == part_of(b)).filter(|_| good) {
-                replay(&tables, rows, packs);
+                replay(&tables, rows, rows.first().map_or(0, |r| parts[part_of(r)].len()), packs);
             }
             good
         });
         if good.contains(&false) {
             return None;
         }
-        let mut index = Index { tables, packs: Vec::new(), next: Next::default(), day, changes: 0, end: end as u64 };
+        let changed = parts.iter().map(Vec::len).sum::<usize>() as u64;
+        let mut index = Index { tables, packs: Vec::new(), next: Next::default(), day, changes: changed, end: end as u64 };
         for frame in whole.iter().chain(&changes) {
             index.packs.extend(frame.packs());
             // (they only go up)
             index.next = frame.next;
         }
-        // Rows of one key have to be followed in order. Sorted (and copied) by part of the table they are, and it goes four
-        // times faster than jumping about in both.
-        let mut parts = vec![Vec::new(); 2 * SHARDS];
-        for row in changes.iter().flat_map(Frame::rows) {
-            index.changes += 1;
-            parts[part_of(row)].push(*row);
-        }
-        on_threads(&parts, many, |rows| replay(&index.tables, rows, packs));
+        on_threads(&parts, many, |rows| replay(&index.tables, rows, 0, packs));
         Some(index)
     }
 }
@@ -203,11 +203,12 @@ fn part_of(row: &[u8; ROW]) -> usize {
     Row::kind(row).index() * SHARDS + shard_of(Row::key(row))
 }
 
-/// Do what `rows` say, which are all about one part of one table.
-fn replay(tables: &[Table; 2], rows: &[[u8; ROW]], packs: &Packs) {
+/// Do what `rows` say, which are all about one part of one table. `more` are to follow for that part, and get room at once:
+/// making it for them later would leave the memory in pieces.
+fn replay(tables: &[Table; 2], rows: &[[u8; ROW]], more: usize, packs: &Packs) {
     let Some(part) = rows.first().map(part_of) else { return };
     tables[part / SHARDS].edit(part % SHARDS, |shard| {
-        shard.reserve(rows.len());
+        shard.reserve(rows.len() + more);
         for row in rows {
             let row = Row::decode(row);
             // the row's place, if there is still such a place
@@ -223,7 +224,9 @@ fn replay(tables: &[Table; 2], rows: &[[u8; ROW]], packs: &Packs) {
                 (What::Drop | What::Class, None) => {}
             }
         }
-        shard.trim();
+        if more == 0 {
+            shard.trim();
+        }
     });
 }
 
