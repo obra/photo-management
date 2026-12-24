@@ -169,6 +169,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::segments::{self, Damaged, LoadProgress, Manifest, Point, Saved};
+use crate::shared::Part;
 use crate::store::Store;
 use crate::{Catalog, CatalogError, Op, Result, shared};
 
@@ -473,15 +474,27 @@ pub fn encode_record(seq: u64, op: &Op) -> String {
 fn encode_shared_record(seq: u64, op: &Op) -> String {
     let mut holders = Vec::new();
     settings_of(op, &mut |s| holders.push(s));
-    let shared = (holders.len() > 1).then(|| {
-        let table = shared::Table::of(holders.iter().copied()).ok().filter(|t| t.repeats(holders.len()))?;
-        let mut body = table.head().ok()?;
+    let shared = || {
+        let mut table = shared::Table::default();
+        let (mut grids, mut settings) = (Vec::new(), Vec::new());
+        for s in &holders {
+            let mut new = |part: Part<'_>| {
+                match part {
+                    Part::Grid(json) => grids.push(json.to_string()),
+                    Part::Settings(json) => settings.push(json.to_string()),
+                }
+                Ok(())
+            };
+            table.add(s, &mut new).ok()?;
+        }
+        if settings.len() == holders.len() {
+            return None;
+        }
         let op = table.write(|| serde_json::to_string(op)).ok()?;
-        body.pop();
-        body.push_str(&format!(",\"op\":{op}}}"));
-        Some(record(seq, body))
-    });
-    shared.flatten().unwrap_or_else(|| encode_record(seq, op))
+        let grids = if grids.is_empty() { String::new() } else { format!("\"grids\":[{}],", grids.join(",")) };
+        Some(record(seq, format!("{{{grids}\"settings\":[{}],\"op\":{op}}}", settings.join(","))))
+    };
+    (holders.len() > 1).then(shared).flatten().unwrap_or_else(|| encode_record(seq, op))
 }
 
 fn record(seq: u64, body: String) -> String {
@@ -625,7 +638,10 @@ impl<'de> serde::de::Visitor<'de> for WithSettingsVisitor {
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "grids" => grids = map.next_value()?,
-                "settings" => table = shared::entries(&grids, map.next_value()?).map_err(A::Error::custom)?,
+                "settings" => {
+                    let entries: Vec<lightcraft_develop::DevelopSettings> = map.next_value()?;
+                    table = entries.into_iter().map(|s| shared::entry(&grids, s)).collect::<std::result::Result<_, _>>().map_err(A::Error::custom)?;
+                }
                 "op" => {
                     let op = shared::reading(std::mem::take(&mut table), || map.next_value())?;
                     // (what follows the op is of another version)

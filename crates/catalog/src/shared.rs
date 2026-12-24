@@ -22,8 +22,8 @@
 //! value no photo holds any more is gone from it too.
 //!
 //! **Written once too** ([`Table`]): a segment of the saved library ([`crate::segments`]) and a log
-//! record that holds the same settings twice write each value once, in a table at the front, and
-//! the places that hold it say which one. Photos that differ only in their white balance (every raw
+//! record that holds the same settings twice write each value once, before the photo or the change that
+//! holds it, and the places that hold it say which one. Photos that differ only in their white balance (every raw
 //! has its own) share one entry and say their white balance beside it. What is empty or zero is
 //! left out there as well. Everywhere else (a photo's fingerprint, XMP, the snapshot of a small
 //! library) the JSON is what it always was: the table is only in use on the thread that writes or
@@ -31,6 +31,8 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
 use std::sync::{Arc, OnceLock, Weak};
 
 use lightcraft_develop::DevelopSettings;
@@ -366,77 +368,85 @@ struct Place {
     wb: Option<(f64, f64)>,
 }
 
-/// Distinct settings values, each written once.
+/// Settings values and their masks' grids, each written once, and where they are.
 #[derive(Default)]
 pub(crate) struct Table {
-    grids: Vec<Arc<str>>,
-    /// The entries as JSON.
-    entries: Vec<String>,
+    grids: HashMap<Arc<str>, u32>,
+    /// By what they say but for their white balance ([`Table::digest`]): each entry's number, and its white balance.
+    entries: HashMap<(u64, u64), (u32, (f64, f64))>,
+    hashes: (RandomState, RandomState),
     /// Where the value at each address is.
     places: HashMap<*const DevelopSettings, Place>,
 }
 
+/// Something new in a table, as JSON.
+pub(crate) enum Part<'a> {
+    Grid(&'a str),
+    Settings(&'a str),
+}
+
 impl Table {
-    /// The table of `holders`' settings. They must stay where they are while it is in use: a place goes by address.
-    pub(crate) fn of<'a>(holders: impl Iterator<Item = &'a Arc<DevelopSettings>>) -> serde_json::Result<Table> {
-        let mut distinct: Vec<&Arc<DevelopSettings>> = Vec::new();
-        let mut places: HashMap<*const DevelopSettings, Place> = HashMap::new();
-        let (mut grids, mut grid_places) = (Vec::new(), HashMap::new());
-        for s in holders {
-            if places.insert(Arc::as_ptr(s), Place { entry: 0, wb: None }).is_some() {
-                continue;
-            }
-            distinct.push(s);
-            s.visit_seg_masks(&mut |m| {
-                if !m.data.is_empty() && !grid_places.contains_key(&*m.data) {
-                    grid_places.insert(m.data.to_string(), grids.len() as u32);
-                    grids.push(m.data.clone());
-                }
-            });
+    /// Give `s` its place. `out` is handed what the table didn't have yet: the settings, after the grids they refer to.
+    /// `s` must stay where it is while the table is in use, as a place goes by address.
+    pub(crate) fn add(&mut self, s: &Arc<DevelopSettings>, out: &mut dyn FnMut(Part<'_>) -> io::Result<()>) -> io::Result<()> {
+        if self.places.contains_key(&Arc::as_ptr(s)) {
+            return Ok(());
         }
-        let filled = lightcraft_develop::with_grid_interner(grid_places, || {
-            let mut entries: Vec<String> = Vec::new();
-            // (without its white balance: the entry that says everything else, and the white balance it has)
-            let mut known: HashMap<String, (u32, (f64, f64))> = HashMap::new();
-            for s in distinct {
-                let wb = (s.wb.temp, s.wb.tint);
-                let mut rest = DevelopSettings::clone(s);
-                (rest.wb.temp, rest.wb.tint) = (0.0, 0.0);
-                let rest = serde_json::to_string(&rest)?;
-                let place = match known.get(&rest) {
-                    Some((entry, its)) => {
-                        let same = its.0.to_bits() == wb.0.to_bits() && its.1.to_bits() == wb.1.to_bits();
-                        Place { entry: *entry, wb: (!same).then_some(wb) }
-                    }
-                    None => {
-                        let entry = entries.len() as u32;
-                        entries.push(serde_json::to_string(s)?);
-                        known.insert(rest, (entry, wb));
-                        Place { entry, wb: None }
-                    }
-                };
-                places.insert(Arc::as_ptr(s), place);
+        let (mut own, mut new) = (HashMap::new(), Vec::new());
+        s.visit_seg_masks(&mut |m| {
+            if !m.data.is_empty() {
+                let next = self.grids.len() as u32;
+                let i = *self.grids.entry(m.data.clone()).or_insert_with(|| {
+                    new.push(m.data.clone());
+                    next
+                });
+                own.insert(m.data.to_string(), i);
             }
-            Ok(entries)
         });
-        let entries = filled.unwrap_or_else(|| Err(serde::ser::Error::custom("a settings table inside a snapshot")))?;
-        Ok(Table { grids, entries, places })
+        new.iter().try_for_each(|grid| out(Part::Grid(&serde_json::to_string(grid)?)))?;
+        let wb = (s.wb.temp, s.wb.tint);
+        let known = lightcraft_develop::with_grid_interner(own, || {
+            let mut rest = DevelopSettings::clone(s);
+            (rest.wb.temp, rest.wb.tint) = (0.0, 0.0);
+            let digest = self.digest(&serde_json::to_string(&rest)?);
+            match self.entries.get(&digest) {
+                Some(known) => Ok((digest, Ok(*known))),
+                None => serde_json::to_string(s).map(|text| (digest, Err(text))),
+            }
+        });
+        let place = match known.unwrap_or_else(|| Err(serde::ser::Error::custom("a settings table inside a snapshot")))? {
+            (_, Ok((entry, its))) => {
+                let same = its.0.to_bits() == wb.0.to_bits() && its.1.to_bits() == wb.1.to_bits();
+                Place { entry, wb: (!same).then_some(wb) }
+            }
+            (digest, Err(text)) => {
+                let entry = self.entries.len() as u32;
+                self.entries.insert(digest, (entry, wb));
+                out(Part::Settings(&text))?;
+                Place { entry, wb: None }
+            }
+        };
+        self.places.insert(Arc::as_ptr(s), place);
+        Ok(())
     }
 
-    /// `{"settings":[…]}`, with the masks' grids before the settings where there are any.
-    pub(crate) fn head(&self) -> serde_json::Result<String> {
-        let grids = if self.grids.is_empty() { String::new() } else { format!("\"grids\":{},", serde_json::to_string(&self.grids)?) };
-        Ok(format!("{{{grids}\"settings\":[{}]}}", self.entries.join(",")))
+    /// 128 bits that stand for `text`, which isn't kept: the settings of a long history would take more memory than the
+    /// photos do.
+    fn digest(&self, text: &str) -> (u64, u64) {
+        (self.hashes.0.hash_one(text), self.hashes.1.hash_one(text))
     }
 
-    /// Whether it saves anything: a value is held in more than one place among `holders`.
-    pub(crate) fn repeats(&self, holders: usize) -> bool {
-        self.entries.len() < holders
-    }
-
-    /// Write with `f`, the settings on this thread as places in the table.
-    pub(crate) fn write<T>(self, f: impl FnOnce() -> T) -> T {
-        within(&WRITING, self.places, f)
+    /// Write with `f`, the settings on this thread as their places in the table.
+    pub(crate) fn write<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        struct Lent<'a>(&'a mut Table, Option<HashMap<*const DevelopSettings, Place>>);
+        impl Drop for Lent<'_> {
+            fn drop(&mut self) {
+                self.0.places = WRITING.with(|w| w.replace(self.1.take())).unwrap_or_default();
+            }
+        }
+        let places = std::mem::take(&mut self.places);
+        let _lent = Lent(self, WRITING.with(|w| w.replace(Some(places))));
+        f()
     }
 }
 
@@ -470,25 +480,23 @@ pub(crate) fn counting<T>(progress: Arc<crate::segments::LoadProgress>, f: impl 
     within(&COUNTING, progress, f)
 }
 
-/// A table's settings as they were read: the masks' grids filled in, equal values shared.
-pub(crate) fn entries(grids: &[Arc<str>], settings: Vec<DevelopSettings>) -> Result<Vec<Arc<DevelopSettings>>, String> {
-    let mut out = Vec::with_capacity(settings.len());
-    for mut s in settings {
-        let mut dangling = false;
-        s.visit_seg_masks_mut(&mut |m| {
-            if let Some(i) = m.grid.take() {
-                match grids.get(i as usize) {
-                    Some(data) => m.data = data.clone(),
-                    None => dangling = true,
-                }
+/// Settings of a table as they were read, equal ones shared, with the grids their masks refer to.
+pub(crate) fn entry(grids: &[Arc<str>], mut s: DevelopSettings) -> Result<Arc<DevelopSettings>, String> {
+    let mut dangling = false;
+    s.visit_seg_masks_mut(&mut |m| {
+        if let Some(i) = m.grid.take() {
+            match grids.get(i as usize) {
+                Some(data) => m.data = data.clone(),
+                None => dangling = true,
             }
-        });
-        if dangling {
-            return Err("a mask refers to a grid that isn't there".into());
         }
-        out.push(self::settings(Arc::new(s)));
-    }
-    Ok(out)
+    });
+    if dangling { Err("a mask refers to a grid that isn't there".into()) } else { Ok(settings(Arc::new(s))) }
+}
+
+/// One more entry of the table in use ([`reading`]).
+pub(crate) fn learn(entry: Arc<DevelopSettings>) {
+    READING.with(|r| r.borrow_mut().iter_mut().for_each(|table| table.push(entry.clone())));
 }
 
 /// Whether to leave `v` out (`skip_serializing_if`): it is what reading makes of a missing field, in a record with a

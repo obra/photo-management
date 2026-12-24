@@ -22,8 +22,9 @@ A library with more than 2,000 settings to save (one a photo, one a version and 
 | `catalog.segments/point-81734.seg` | An earlier state of the library: a copy of the manifest of that change. |
 | `catalog.segments/kept-81734.seg` | The same, set aside when the library was put back to an earlier state. |
 
-A segment is deflated JSON lines behind a header with its checksum. Settings that several photos or History steps share are
-written once in it. Files are never changed once written: a snapshot writes the segments that changed under new names,
+A segment is deflated lines behind a header with its checksum, each a letter that says what it holds and then JSON: `p` a
+photo, `s` settings, `g` the grid of a mask. Settings that several photos or History steps share are written once in it,
+before the first photo that has them. Files are never changed once written: a snapshot writes the segments that changed under new names,
 syncs them, replaces the manifest and then removes what nothing refers to any more. So a crash at any point leaves the
 library as it was or as it was to become (`crates/catalog/src/tests_crash.rs` stops at every step), a snapshot after a cull of 300
 photos writes one or two segments, and opening reads the segments on every core.

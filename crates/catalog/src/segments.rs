@@ -14,9 +14,11 @@
 //! one thread. Here a snapshot writes the segments that changed since the last one, opening reads
 //! them on every core, and earlier states of the library cost only what changed since.
 //!
-//! **A segment** is a header ([`Header`]) and a deflated text of JSON lines: a settings table
-//! ([`crate::shared::Table`]), then one photo per line, in the order of their numbers. Its checksum
-//! is in the header and again in the manifest, with its length and how many photos it holds.
+//! **A segment** is a header ([`Header`]) and a deflated text of lines, each a letter and JSON: `p`, a photo, in the
+//! order of their numbers, with places in the settings table ([`crate::shared::Table`]) where it has settings; `s`, an
+//! entry of that table, before the first photo that refers to it; and `g`, the grid of a mask, before the first settings
+//! that refer to it. Entries and grids are numbered as they come. The segment's checksum is in the header and again in
+//! the manifest, with its length and how many photos it holds.
 //!
 //! **Order of a snapshot** ([`write`]). Every step leaves a library that opens as it was before or
 //! as it is after:
@@ -49,9 +51,9 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use lightcraft_develop::DevelopSettings;
 use serde::{Deserialize, Serialize};
 
+use crate::shared::Part;
 use crate::store::Store;
 use crate::{Catalog, CatalogError, Photo, PhotoId, Result, shared};
 
@@ -276,20 +278,19 @@ impl Header {
     }
 }
 
-fn pack(kind: Kind, index: u64, seq: u64, photos: u64, raw: &[u8]) -> io::Result<Vec<u8>> {
-    use flate2::{Compress, Compression, FlushCompress, Status};
-    let mut packed = Vec::with_capacity(raw.len() / 3 + 1024);
-    let mut c = Compress::new(Compression::fast(), false);
-    loop {
-        let done = usize::try_from(c.total_in()).unwrap_or(usize::MAX);
-        let status = c.compress_vec(raw.get(done..).unwrap_or_default(), &mut packed, FlushCompress::Finish).map_err(io::Error::other)?;
-        if status == Status::StreamEnd {
-            break;
-        }
-        packed.reserve(packed.len() / 2 + 1024);
-    }
-    let mut file = Header { kind, index, seq, photos, raw_len: raw.len() as u64, crc: crc32fast::hash(&packed) }.bytes();
-    file.append(&mut packed);
+/// A file that holds what `fill` writes. `at`: the header's index, the last change and how many photos.
+fn pack(kind: Kind, at: (u64, u64, u64), fill: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> io::Result<Vec<u8>> {
+    let packer = flate2::write::DeflateEncoder::new(vec![0; HEADER], flate2::Compression::fast());
+    // (serde_json writes in tiny pieces)
+    let mut w = io::BufWriter::with_capacity(1 << 16, packer);
+    fill(&mut w)?;
+    let packer = w.into_inner().map_err(io::IntoInnerError::into_error)?;
+    let raw_len = packer.total_in();
+    let mut file = packer.finish()?;
+    let (index, seq, photos) = at;
+    let crc = crc32fast::hash(file.get(HEADER..).unwrap_or_default());
+    let header = Header { kind, index, seq, photos, raw_len, crc }.bytes();
+    file.iter_mut().zip(header).for_each(|(b, h)| *b = h);
     Ok(file)
 }
 
@@ -318,49 +319,62 @@ fn unpack(file: &[u8]) -> std::result::Result<(Header, Vec<u8>), String> {
 
 // ---- a segment's text
 
-fn encode(photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
-    let table = shared::Table::of(photos.iter().flat_map(|p| p.settings_holders()))?;
-    let head = table.head()?;
-    table.write(|| lines(head, photos))
+/// What a line of a segment holds, by its first byte.
+const GRID: u8 = b'g';
+const SETTINGS: u8 = b's';
+const PHOTO: u8 = b'p';
+
+fn write_line(w: &mut dyn io::Write, what: u8, json: &str) -> io::Result<()> {
+    w.write_all(&[what])?;
+    w.write_all(json.as_bytes())?;
+    w.write_all(b"\n")
 }
 
-/// The text of a segment after its table, `head`.
-fn lines(head: String, photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
-    let mut raw = head.into_bytes();
-    raw.push(b'\n');
+/// Write photos and, before the first photo that has them, the settings and mask grids they refer to.
+fn write_photos(w: &mut dyn io::Write, photos: &[Arc<Photo>]) -> io::Result<()> {
+    let mut table = shared::Table::default();
     for p in photos {
-        serde_json::to_writer(&mut raw, &**p)?;
-        raw.push(b'\n');
-    }
-    Ok(raw)
-}
-
-#[derive(Deserialize)]
-struct TableLine {
-    #[serde(default)]
-    grids: Vec<Arc<str>>,
-    settings: Vec<DevelopSettings>,
-}
-
-/// The photos of a segment's text, in the order of their numbers, all of them in segment `index`.
-fn decode(raw: &[u8], index: u64) -> std::result::Result<Vec<Arc<Photo>>, String> {
-    let wrong = |e: serde_json::Error| format!("damaged ({e})");
-    // (checked once as a whole: string by string takes a tenth of the time to open)
-    let text = std::str::from_utf8(raw).map_err(|e| format!("damaged ({e})"))?;
-    let mut lines = text.split('\n').filter(|l| !l.is_empty());
-    let head: TableLine = serde_json::from_str(lines.next().ok_or("damaged (it is empty)")?).map_err(wrong)?;
-    let table = shared::entries(&head.grids, head.settings)?;
-    let numbers = numbers(index);
-    shared::reading(table, || {
-        let mut photos: Vec<Arc<Photo>> = Vec::with_capacity(SPAN as usize);
-        for line in lines {
-            let p: Photo = serde_json::from_str(line).map_err(wrong)?;
-            if !numbers.contains(&p.id) || photos.last().is_some_and(|last| last.id >= p.id) {
-                return Err(format!("damaged (photo {} is out of place)", p.id.0));
-            }
-            photos.push(Arc::new(p));
+        for s in p.settings_holders() {
+            table.add(s, &mut |part| match part {
+                Part::Grid(json) => write_line(w, GRID, json),
+                Part::Settings(json) => write_line(w, SETTINGS, json),
+            })?;
         }
-        Ok(photos)
+        let json = table.write(|| serde_json::to_string(&**p))?;
+        write_line(w, PHOTO, &json)?;
+    }
+    Ok(())
+}
+
+/// Hand the photos of a segment to `each`, all of them in the segment and in the order of their numbers. Line by line:
+/// the text of photos with long histories is many times what they take in memory.
+fn read_photos(h: &Header, packed: &[u8], each: &mut dyn FnMut(Photo) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    use std::io::{BufRead, Read};
+    // (no more than one byte past the length it should have)
+    let text = flate2::read::DeflateDecoder::new(packed).take(h.raw_len.saturating_add(1));
+    let mut text = io::BufReader::with_capacity(1 << 16, text);
+    let (numbers, mut last) = (numbers(h.index), None);
+    let (mut line, mut len, mut grids) = (Vec::new(), 0, Vec::new());
+    shared::reading(Vec::new(), || {
+        loop {
+            line.clear();
+            len += text.read_until(b'\n', &mut line).map_err(|e| e.to_string())? as u64;
+            let Some((what, json)) = line.split_first() else { break };
+            let json = std::str::from_utf8(json).map_err(|e| e.to_string())?;
+            match *what {
+                GRID => grids.push(serde_json::from_str::<Arc<str>>(json).map_err(|e| e.to_string())?),
+                SETTINGS => shared::learn(shared::entry(&grids, serde_json::from_str(json).map_err(|e| e.to_string())?)?),
+                PHOTO => {
+                    let p: Photo = serde_json::from_str(json).map_err(|e| e.to_string())?;
+                    if !numbers.contains(&p.id) || last.replace(p.id).is_some_and(|last| last >= p.id) {
+                        return Err(format!("photo {} is out of place", p.id.0));
+                    }
+                    each(p)?;
+                }
+                _ => return Err("a line of a kind that isn't known".into()),
+            }
+        }
+        if len == h.raw_len { Ok(()) } else { Err(format!("{len} of {} bytes", h.raw_len)) }
     })
 }
 
@@ -543,32 +557,44 @@ fn read_file(store: &mut dyn Store, f: &File, kind: Kind, photos: Option<(u64, u
     if bytes.len() as u64 != f.bytes {
         return Err(damaged(&f.file, photos, format!("not as long as it was written ({} of {} bytes)", bytes.len(), f.bytes)));
     }
-    let (h, raw) = unpack(&bytes).map_err(|why| damaged(&f.file, photos, why))?;
+    let (h, _) = check(&bytes).map_err(|why| damaged(&f.file, photos, why))?;
     if (h.kind, h.crc, h.photos) != (kind, f.crc, f.photos) || (kind == Kind::Photos && h.index != f.i) {
         return Err(damaged(&f.file, photos, "another file than the one that was written there"));
     }
-    Ok(raw)
+    Ok(bytes)
+}
+
+/// The photos of a segment.
+fn read_segment(store: &mut dyn Store, f: &File) -> Result<Vec<Arc<Photo>>> {
+    let ids = numbers(f.i);
+    let ids = Some((ids.start().0, ids.end().0));
+    let bytes = read_file(store, f, Kind::Photos, ids)?;
+    let mut photos = Vec::with_capacity(f.photos.min(SPAN) as usize);
+    let read = check(&bytes).and_then(|(h, packed)| {
+        read_photos(&h, packed, &mut |p| {
+            photos.push(Arc::new(p));
+            Ok(())
+        })
+    });
+    read.map_err(|why| damaged(&f.file, ids, format!("damaged ({why})")))?;
+    if photos.len() as u64 != f.photos {
+        return Err(damaged(&f.file, ids, format!("damaged (it holds {} of {} photos)", photos.len(), f.photos)));
+    }
+    Ok(photos)
 }
 
 /// The catalog a manifest describes, and what a later snapshot can take over.
 pub(crate) fn load(store: &mut dyn Store, m: &Manifest, progress: &LoadProgress) -> Result<(Catalog, Saved)> {
     progress.start(m.photos);
-    let tables = read_file(store, &m.tables, Kind::Tables, None)?;
+    let bytes = read_file(store, &m.tables, Kind::Tables, None)?;
+    let (_, tables) = unpack(&bytes).map_err(|why| damaged(&m.tables.file, None, why))?;
     let mut catalog: Catalog = serde_json::from_slice(&tables).map_err(|e| damaged(&m.tables.file, None, format!("damaged ({e})")))?;
-    drop(tables);
-    let read = |store: &mut dyn Store, i: usize| -> Result<Vec<Arc<Photo>>> {
-        let Some(f) = m.files.get(i) else { return Ok(Vec::new()) };
-        let ids = numbers(f.i);
-        let ids = Some((ids.start().0, ids.end().0));
-        let raw = read_file(store, f, Kind::Photos, ids)?;
-        let photos = decode(&raw, f.i).map_err(|why| damaged(&f.file, ids, why))?;
-        if photos.len() as u64 != f.photos {
-            return Err(damaged(&f.file, ids, format!("damaged (it holds {} of {} photos)", photos.len(), f.photos)));
-        }
-        progress.add(f.photos);
-        Ok(photos)
-    };
-    let segments = parallel(store, m.files.len(), MAX_READERS, read)?;
+    drop((bytes, tables));
+    let segments = parallel(store, m.files.len(), MAX_READERS, |store, i| {
+        let photos = m.files.get(i).map_or(Ok(Vec::new()), |f| read_segment(store, f))?;
+        progress.add(photos.len() as u64);
+        Ok::<_, CatalogError>(photos)
+    })?;
     catalog.photos = segments.into_iter().flatten().map(|p| (p.id, p)).collect();
     let segments = m.files.iter().map(|f| (f.i, (catalog.stamps.of(f.i), f.clone()))).collect();
     Ok((catalog, Saved { tables: Some(m.tables.clone()), segments }))
@@ -705,45 +731,40 @@ fn write_new(store: &mut dyn Store, stem: &str, bytes: &[u8], taken: &Listed) ->
     Err(io::Error::other(format!("no name is free for {stem}{SUFFIX}")))
 }
 
-/// Pack `raw` and write it, unless the last snapshot's file (`last`) holds the very same.
-fn write_file(
-    store: &mut dyn Store,
-    kind: Kind,
-    stem: &str,
-    at: (u64, u64, u64),
-    raw: &[u8],
-    last: Option<&File>,
-    taken: &Listed,
-) -> io::Result<File> {
-    let (index, seq, photos) = at;
-    let bytes = pack(kind, index, seq, photos, raw)?;
-    let crc = Header::read(&bytes).map_err(io::Error::other)?.crc;
-    let mut file = File { i: index, file: String::new(), photos, bytes: bytes.len() as u64, crc };
+/// Write `bytes`, a packed file, unless the last snapshot's file (`last`) holds the very same.
+fn write_file(store: &mut dyn Store, stem: &str, bytes: &[u8], last: Option<&File>, taken: &Listed) -> io::Result<File> {
+    let h = Header::read(bytes).map_err(io::Error::other)?;
+    let mut file = File { i: h.index, file: String::new(), photos: h.photos, bytes: bytes.len() as u64, crc: h.crc };
     if let Some(last) = last.filter(|last| last.holds(&file)) {
         return Ok(last.clone());
     }
-    file.file = write_new(store, stem, &bytes, taken)?;
+    file.file = write_new(store, stem, bytes, taken)?;
     Ok(file)
 }
 
-/// The text of `photos`, which are a segment's. It is read back before it takes the place of a file that can be read:
-/// where the photos don't come back as they are, they are written in full, as a library in one file has them.
-fn readable_text(index: u64, photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
-    let raw = encode(photos)?;
-    if decode(&raw, index).is_ok_and(|back| back == photos) {
-        return Ok(raw);
+/// `photos`, packed as segment `index` at change `seq`. They are read back before they can take the place of a file that
+/// is known to be good: where they don't come back as they are, they are written in full, as a library in one file has
+/// them.
+fn pack_segment(index: u64, seq: u64, photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
+    let at = (index, seq, photos.len() as u64);
+    let read_back = |file: &[u8], each: &mut dyn FnMut(Photo) -> std::result::Result<(), String>| {
+        check(file).and_then(|(h, packed)| read_photos(&h, packed, each))
+    };
+    let file = pack(Kind::Photos, at, |w| write_photos(w, photos))?;
+    let mut expected = photos.iter();
+    let same = read_back(&file, &mut |p| {
+        let same = expected.next().is_some_and(|e| **e == p);
+        if same { Ok(()) } else { Err(format!("photo {} isn't what was written", p.id.0)) }
+    });
+    match same {
+        Ok(()) if expected.next().is_none() => return Ok(file),
+        Ok(()) => log::warn!("catalog: segment {index} is written in full: photos are missing from it"),
+        Err(why) => log::warn!("catalog: segment {index} is written in full: {why}"),
     }
-    log::warn!("catalog: the photos of segment {index} are written in full");
-    let raw = lines(shared::Table::default().head()?, photos)?;
-    decode(&raw, index).map_err(|why| io::Error::other(format!("segment {index} doesn't read back: {why}")))?;
-    Ok(raw)
-}
-
-/// Write the photos of a changed segment.
-fn write_segment(store: &mut dyn Store, seq: u64, piece: &Piece, photos: &[Arc<Photo>], taken: &Listed) -> io::Result<File> {
-    let raw = readable_text(piece.index, photos)?;
-    let stem = format!("{:06}-{seq}", piece.index);
-    write_file(store, Kind::Photos, &stem, (piece.index, seq, photos.len() as u64), &raw, piece.last.as_ref(), taken)
+    let in_full = |w: &mut dyn io::Write| photos.iter().try_for_each(|p| write_line(w, PHOTO, &serde_json::to_string(&**p)?));
+    let file = pack(Kind::Photos, at, in_full)?;
+    read_back(&file, &mut |_| Ok(())).map_err(|why| io::Error::other(format!("segment {index} doesn't read back: {why}")))?;
+    Ok(file)
 }
 
 /// Write a snapshot of a library in segments (see the module docs for the order and why it is safe). `hold` is a point
@@ -756,12 +777,15 @@ pub(crate) fn write(store: &mut dyn Store, draft: Draft, now: i64, hold: &str) -
     let files = parallel(store, segments.len(), MAX_WRITERS, |store, i| match segments.get(i) {
         Some(piece) => match (&piece.photos, &piece.last) {
             (None, Some(last)) => Ok(last.clone()),
-            (photos, _) => write_segment(store, seq, piece, photos.as_deref().unwrap_or_default(), &taken),
+            (photos, last) => {
+                let bytes = pack_segment(piece.index, seq, photos.as_deref().unwrap_or_default())?;
+                write_file(store, &format!("{:06}-{seq}", piece.index), &bytes, last.as_ref(), &taken)
+            }
         },
         None => Err(io::Error::other("no such segment")),
     })?;
-    let raw = serde_json::to_vec(&tables).map_err(io::Error::from)?;
-    let tables = write_file(store, Kind::Tables, &format!("tables-{seq}"), (0, seq, 0), &raw, last_tables.as_ref(), &taken)?;
+    let bytes = pack(Kind::Tables, (0, seq, 0), |w| Ok(serde_json::to_writer(w, &tables)?))?;
+    let tables = write_file(store, &format!("tables-{seq}"), &bytes, last_tables.as_ref(), &taken)?;
     let there = listed(store)?;
     let m = Manifest { format: crate::journal::FORMAT.into(), version: crate::journal::VERSION, seq, at: now, photos, tables, files };
     if let Some(gone) = m.all_files().find(|f| there.get(&f.file) != Some(&f.bytes)) {
@@ -770,7 +794,7 @@ pub(crate) fn write(store: &mut dyn Store, draft: Draft, now: i64, hold: &str) -
     }
     let files_ms = t0.elapsed().as_secs_f64() * 1e3;
     let text = m.text()?;
-    let point = pack(Kind::Point, now as u64, seq, photos, text.as_bytes())?;
+    let point = pack(Kind::Point, (now as u64, seq, photos), |w| w.write_all(text.as_bytes()))?;
     let point = commit(store, text.as_bytes(), &point, seq, &there)?;
     collect(store, m.all_files().map(|f| f.file.clone()).collect(), m.bytes(), now, &[&point, hold]);
     let bytes = m.bytes() + text.len() as u64;
@@ -786,7 +810,7 @@ pub(crate) fn write_whole(store: &mut dyn Store, snapshot: &[u8], (seq, photos):
     }
     store.create_folder(FOLDER)?;
     let there = listed(store)?;
-    let point = pack(Kind::WholePoint, now as u64, seq, photos, snapshot)?;
+    let point = pack(Kind::WholePoint, (now as u64, seq, photos), |w| w.write_all(snapshot))?;
     let point = commit(store, snapshot, &point, seq, &there)?;
     collect(store, HashSet::new(), snapshot.len() as u64, now, &[&point, hold]);
     Ok(())
@@ -897,7 +921,7 @@ pub(crate) fn set_aside(store: &mut dyn Store, snapshot: &[u8], seq: u64, photos
         Some(photos) => (Kind::WholePoint, photos),
         None => (Kind::Point, Manifest::read(snapshot).map_err(io::Error::other)?.photos),
     };
-    let point = pack(kind, now as u64, seq, photos, snapshot)?;
+    let point = pack(kind, (now as u64, seq, photos), |w| w.write_all(snapshot))?;
     let name = write_new(store, &format!("{KEPT}{seq}"), &point, &there)?;
     store.sync_folder(FOLDER)?;
     Ok(name)
