@@ -166,7 +166,7 @@ impl Scene {
         for _ in 0..count {
             let r = self.w as f32 * rng.range(size.start, size.end);
             let (cx, cy) = (rng.range(0.0, self.w as f32), rng.range(0.0, self.h as f32));
-            let (sin, cos) = rng.range(0.0, 3.14).sin_cos();
+            let (sin, cos) = rng.range(0.0, std::f32::consts::PI).sin_cos();
             let (long, round, level) = (rng.range(0.4, 1.0), rng.unit() < 0.5, rng.range(0.02, 0.8));
             let see_through = rng.range(0.6, 1.0);
             self.paint((cx - r * 1.5, cy - r * 1.5, cx + r * 1.5, cy + r * 1.5), |x, y| {
@@ -198,7 +198,7 @@ impl Scene {
 
     pub fn strokes(&mut self, rng: &mut Rng, count: usize, long: f32) {
         for _ in 0..count {
-            let (x, y, a) = (rng.range(0.0, self.w as f32), rng.range(0.0, self.h as f32), rng.range(0.0, 3.14));
+            let (x, y, a) = (rng.range(0.0, self.w as f32), rng.range(0.0, self.h as f32), rng.range(0.0, std::f32::consts::PI));
             let level = rng.range(0.01, 0.9);
             let len = long * rng.range(0.4, 1.6);
             self.stroke((x, y), (x + a.cos() * len, y + a.sin() * len), rng.range(2.0, 6.0), level);

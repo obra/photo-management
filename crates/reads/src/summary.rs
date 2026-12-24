@@ -12,7 +12,7 @@ const NO_BIAS: i8 = i8::MIN;
 /// Most faces kept for one photo.
 pub(crate) const MAX_FACES: usize = 255;
 
-/// What is kept about a photo when the pixels are gone: about 70 bytes, and 20 for each face.
+/// What is kept about a photo when the pixels are gone: 56 bytes, and 18 for each face.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub(crate) version: u16,

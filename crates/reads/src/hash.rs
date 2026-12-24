@@ -3,8 +3,8 @@
 use crate::kernels::Plane;
 
 /// Two pictures whose fingerprints differ in at most this many of the 64 bits look alike: the same subject in nearly the same
-/// framing. As measured by `examples/reads_bench.rs`, saving again, a stop of light, other colours, blur, a turn of 1.5 degrees
-/// and a move of 2 % all stay within 10 bits; different scenes start at 22.
+/// framing. As measured by `examples/reads_bench.rs`, saving again, a stop of light, other colours, blur and a turn of 1.5
+/// degrees stay within 8 bits and a move of 2 % within about 10; different scenes start at 22.
 pub const LOOK_ALIKE: u32 = 10;
 
 const SIDE: usize = 32;

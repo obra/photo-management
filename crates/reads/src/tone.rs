@@ -105,8 +105,9 @@ pub(crate) fn largest(on: &[bool], w: usize) -> Vec<usize> {
     best
 }
 
-/// sRGB-coded brightness (0..1) to stops below white.
+/// sRGB-coded brightness (0..1) to stops below white. In the last few levels before black a step is a stop and means nothing,
+/// so everything down there counts as equally dark.
 pub(crate) fn stops(level: f32) -> f32 {
     let linear = if level <= 0.040_45 { level / 12.92 } else { ((level + 0.055) / 1.055).powf(2.4) };
-    linear.max(1e-4).log2()
+    linear.max(0.003).log2()
 }

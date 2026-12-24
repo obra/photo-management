@@ -72,6 +72,20 @@ fn a_flash_that_did_not_fire_is_too_dark_but_a_bracket_is_not() {
 }
 
 #[test]
+fn night_around_a_lit_subject_is_no_problem() {
+    let mut night = painted(LANDSCAPE).clone();
+    night.light.iter_mut().for_each(|v| *v *= 0.002);
+    let night = night.with(painted(LANDSCAPE), (0.5, 0.5), (0.2, 0.35));
+    each(4, |i| {
+        let mut rng = Rng::new(i);
+        let base = Shot::any(&mut rng);
+        let frames: Vec<Frame> = (0..4).map(|_| shoot(&night, base.again(&mut rng, 10.0))).collect();
+        let v = verdict(&frames.iter().collect::<Vec<_>>());
+        assert!(matches!(v.best, Best::Tied(_)) && v.frames.iter().all(|f| f.issues.is_empty()), "stack {i}: {v:?}");
+    });
+}
+
+#[test]
 fn light_is_judged_on_the_subject_first() {
     let mut rng = Rng::new(3);
     let frames = portraits(&mut rng, SIZE, 90.0, 1, &[PLAIN; 3]);

@@ -41,6 +41,18 @@ pub enum Issue {
 }
 
 impl Issue {
+    pub const ALL: [Self; 9] = [
+        Self::SoftSubject,
+        Self::SoftFrame,
+        Self::CameraShake,
+        Self::SubjectMotion,
+        Self::BlownFace,
+        Self::BlownArea,
+        Self::TooDark,
+        Self::TooBright,
+        Self::EyesClosed,
+    ];
+
     /// Whether this is a guess. A guess never makes a frame lose to a softer one, and is worded with "may".
     pub fn is_tentative(self) -> bool {
         self == Self::EyesClosed
@@ -82,6 +94,23 @@ pub enum Gap {
     TooFewFrames,
     /// The eyes look the same in every frame: open or closed, it cannot be said which.
     SameInAll,
+}
+
+impl Gap {
+    pub const ALL: [Self; 12] = [
+        Self::NoRead,
+        Self::Alone,
+        Self::SmallPicture,
+        Self::NoDetail,
+        Self::Different,
+        Self::NeedsPixels,
+        Self::Unclear,
+        Self::NoLandmarks,
+        Self::TooSmall,
+        Self::TurnedAway,
+        Self::TooFewFrames,
+        Self::SameInAll,
+    ];
 }
 
 /// One small cue: a level, or the reason why there is none. Never both, never neither.

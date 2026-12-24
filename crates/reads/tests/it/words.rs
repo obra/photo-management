@@ -3,18 +3,6 @@ use crate::{LANDSCAPE, each, painted};
 use lightcraft_reads::words::{self, About};
 use lightcraft_reads::{Best, Cue, Gap, Issue, Level, Reason, measure, verdict};
 
-const ISSUES: [Issue; 9] = [
-    Issue::SoftSubject,
-    Issue::SoftFrame,
-    Issue::CameraShake,
-    Issue::SubjectMotion,
-    Issue::BlownFace,
-    Issue::BlownArea,
-    Issue::TooDark,
-    Issue::TooBright,
-    Issue::EyesClosed,
-];
-
 #[test]
 fn a_verdict_reads_as_a_sentence_without_the_machines_numbers() {
     let frames = each(4, |i| measure(&Shot { seed: i, ..Shot::default().softer(if i == 1 { 0.0 } else { 1.6 }) }.take(painted(LANDSCAPE)).input()));
@@ -36,10 +24,11 @@ fn a_verdict_reads_as_a_sentence_without_the_machines_numbers() {
         Reason::OnlyOneRead,
         Reason::OthersHaveIssues { issue: None, over: 3 },
     ];
-    reasons.extend(ISSUES.map(|i| Reason::OthersHaveIssues { issue: Some(i), over: 3 }));
+    reasons.extend(Issue::ALL.map(|i| Reason::OthersHaveIssues { issue: Some(i), over: 3 }));
     for reason in reasons {
         v.reason = reason;
         let text = words::verdict(&v).to_string();
+        assert!(words::all().contains(&words::verdict(&v).text), "{reason:?} is missing from the list to translate");
         assert!(!text.contains(['{', '}', '%', '.']) && text.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit()), "{reason:?}: {text}");
     }
     v.best = Best::Tied(vec![0, 1]);

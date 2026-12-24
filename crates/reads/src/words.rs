@@ -37,10 +37,14 @@ pub const EARLY: &str = "Early read";
 
 /// The verdict on a stack, in one line.
 pub fn verdict(v: &Verdict) -> Phrase {
-    let others = v.frames.len().saturating_sub(1);
-    match v.reason {
+    reason(v.reason, v.frames.len().saturating_sub(1))
+}
+
+fn reason(reason: Reason, others: usize) -> Phrase {
+    match reason {
         Reason::Sharper { over: 1, .. } if others == 1 => Phrase::plain("Sharper than the other one"),
         Reason::Sharper { over, .. } if over == others => Phrase { text: "Sharper than the other {n}", args: vec![("n", over)] },
+        Reason::Sharper { over: 1, .. } => Phrase::plain("Sharper than one other, and the rest have problems"),
         Reason::Sharper { over, .. } => Phrase { text: "Sharper than {n} others, and the rest have problems", args: vec![("n", over)] },
         Reason::OthersHaveIssues { issue, .. } => Phrase::plain(match issue {
             Some(Issue::EyesClosed) => "Eyes may be closed in the others",
@@ -59,16 +63,21 @@ pub fn verdict(v: &Verdict) -> Phrase {
     }
 }
 
+const BEST: &str = "Best";
+const TIED: &str = "Tied";
+const SOFTER: &str = "Softer";
+const BEHIND: &str = "Behind";
+
 /// One word for one photo of a stack: what is wrong with it, or how it stands.
 pub fn standing(v: &Verdict, frame: usize) -> &'static str {
     let Some(f) = v.frames.get(frame) else { return gap(Gap::NoRead) };
     match &v.best {
-        Best::Clear(best) if *best == frame => "Best",
-        Best::Tied(tied) if tied.contains(&frame) && f.issues.is_empty() => "Tied",
+        Best::Clear(best) if *best == frame => BEST,
+        Best::Tied(tied) if tied.contains(&frame) && f.issues.is_empty() => TIED,
         _ => match (f.issues.first(), f.standing, f.focus.gap) {
             (Some(issue), ..) => short(*issue),
-            (None, Some(s), _) if s < 1.0 => "Softer",
-            (None, Some(_), _) if v.best != Best::Unread => "Behind",
+            (None, Some(s), _) if s < 1.0 => SOFTER,
+            (None, Some(_), _) if v.best != Best::Unread => BEHIND,
             (None, _, Some(why)) => gap(why),
             _ => gap(Gap::Alone),
         },
@@ -133,6 +142,10 @@ pub enum About {
     FaceLight,
 }
 
+impl About {
+    pub const ALL: [Self; 7] = [Self::Focus, Self::Motion, Self::Light, Self::Eyes, Self::FaceSharpness, Self::Facing, Self::FaceLight];
+}
+
 /// A cue's name, for its tooltip and for screen readers.
 pub fn name(about: About) -> &'static str {
     match about {
@@ -192,3 +205,22 @@ pub fn version(version: Version) -> Option<&'static str> {
 }
 
 pub const BIGGER_SMILE: &str = "Bigger smile than in the others";
+
+/// Every template there is, once each: what a translation has to cover.
+pub fn all() -> Vec<&'static str> {
+    const LEVELS: [Level; 3] = [Level::Good, Level::Fair, Level::Poor];
+    let sharper = |over| Reason::Sharper { percent: None, over };
+    let still = |read| Reason::StillReading { read, of: 3 };
+    let plain = [sharper(1), sharper(2), sharper(3), still(1), Reason::TooClose { tied: 2 }, Reason::FocusMoved { tied: 2 }, Reason::NotAlike];
+    let problems = Issue::ALL.iter().map(|i| Some(*i)).chain([None]).map(|issue| Reason::OthersHaveIssues { issue, over: 3 });
+    let mut out: Vec<&'static str> = plain.into_iter().chain(problems).map(|r| reason(r, 3).text).collect();
+    out.extend([reason(sharper(1), 1).text, NO_FACES, EARLY, BEST, TIED, SOFTER, BEHIND, BIGGER_SMILE]);
+    out.extend(Issue::ALL.iter().flat_map(|i| [short(*i), issue(*i)]));
+    out.extend(Gap::ALL.iter().map(|g| gap(*g)));
+    out.extend(About::ALL.iter().flat_map(|a| LEVELS.map(|l| cue(*a, Cue::is(l))).into_iter().chain([name(*a)])));
+    out.extend([Region::Eyes, Region::Face, Region::FocusPoint, Region::Sharpest, Region::Whole].map(region));
+    out.extend([Version::Best, Version::Shared, Version::Behind].iter().filter_map(|v| version(*v)));
+    out.sort_unstable();
+    out.dedup();
+    out
+}

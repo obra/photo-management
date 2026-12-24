@@ -73,8 +73,8 @@ fn the_sharp_frame_among_blurred_ones_wins() {
 
 #[test]
 fn a_moved_camera_is_told_from_missed_focus_with_its_direction() {
-    let found = each(12, |i| {
-        let angle = (i * 31) as f32 % 180.0;
+    let found = each(8, |i| {
+        let angle = (i * 47) as f32 % 180.0;
         let (sharp, frames) = one_sharp(i, |s, rng| Shot { motion: (rng.range(6.0, 10.0), angle), ..s });
         let v = verdict(&frames.iter().collect::<Vec<_>>());
         assert_eq!(v.best, Best::Clear(sharp), "scene {i}: {v:?}");

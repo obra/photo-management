@@ -30,6 +30,9 @@ pub(crate) struct Kept {
     pub angle: f32,
 }
 
+/// Edges this much stronger one way than the other count as running in one direction only.
+const ONE_WAY: f64 = 8.0;
+
 impl Kept {
     /// How the energies of `now` compare with those of `before`, direction by direction. `None` when `before` has edges in
     /// one direction only: nothing can be said about the other.
@@ -38,10 +41,8 @@ impl Kept {
         let [p, q, r] = now.map(f64::from);
         let det = a * c - b * b;
         let trace = a + c;
-        if !(trace > 0.0 && det > 0.0) || {
-            let gap = (trace * trace / 4.0 - det).max(0.0).sqrt();
-            trace / 2.0 + gap > 8.0 * (trace / 2.0 - gap)
-        } {
+        let spread = (trace * trace / 4.0 - det).max(0.0).sqrt();
+        if trace <= 0.0 || det <= 0.0 || trace / 2.0 + spread > ONE_WAY * (trace / 2.0 - spread) {
             return None;
         }
         // Eigenvalues of before^-1 * now.
@@ -49,7 +50,7 @@ impl Kept {
         let half = (m[0] + m[3]) / 2.0;
         let gap = (half * half - (m[0] * m[3] - m[1] * m[2])).max(0.0).sqrt();
         let (along, across) = (half - gap, half + gap);
-        if !(along > 0.0) {
+        if along <= 0.0 {
             return None;
         }
         // An eigenvector solves either row; the longer of the two is the better conditioned.
@@ -78,12 +79,15 @@ pub enum Softness {
 impl Softness {
     /// Loss in every direction alike is focus. Movement keeps most of the detail across its path; a little is lost there too,
     /// because few edges run exactly along it, so the two losses are compared with each other. When next to nothing is left
-    /// either way, what is left says nothing.
-    pub(crate) fn of(kept: Option<Kept>) -> Self {
+    /// either way, what is left says nothing. `halves` are every second tile: a few edges that happen to run one way are not
+    /// spread evenly, but a movement shows the same direction in both.
+    pub(crate) fn of(kept: Option<Kept>, halves: [Option<Kept>; 2]) -> Self {
         let Some(k) = kept else { return Self::Unclear };
+        let same_way = |h: &Kept| ((h.angle - k.angle + 90.0).rem_euclid(180.0) - 90.0).abs() < 30.0;
+        let agrees = |h: Option<Kept>| h.is_some_and(|h| h.evenness() < 0.92 && same_way(&h));
         let alike = k.across.min(0.999).ln() / k.along.min(0.998).ln();
         if k.evenness() < 0.85 && alike < 0.62 && k.across > 0.45 {
-            Self::Motion { angle: k.angle }
+            if halves.into_iter().all(agrees) { Self::Motion { angle: k.angle } } else { Self::Unclear }
         } else if k.evenness() > 0.88 && alike > 0.66 {
             Self::Focus
         } else {

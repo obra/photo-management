@@ -179,19 +179,22 @@ fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: 
     let elsewhere = share(1.0) >= MOVED_SHARE && share(-1.0) >= MOVED_SHARE;
     let m = middle(&mut lead);
     let (detail, doubt) = without_grain(&chosen, m.value, noise);
-    let (mut ta, mut tb) = (Tensors::default(), Tensors::default());
-    for p in &chosen {
-        ta.add(&p.a, noise.0);
-        tb.add(&p.b, noise.1);
-    }
-    let kept = if detail >= 0.0 { Kept::of(&tb.fine, &ta.fine) } else { Kept::of(&ta.fine, &tb.fine) };
+    // What the softer frame kept of the other's detail, over the tiles from `from` on, every `step`th.
+    let kept = |from: usize, step: usize| {
+        let (mut ta, mut tb) = (Tensors::default(), Tensors::default());
+        for p in chosen.iter().skip(from).step_by(step) {
+            ta.add(&p.a, noise.0);
+            tb.add(&p.b, noise.1);
+        }
+        if detail >= 0.0 { Kept::of(&tb.fine, &ta.fine) } else { Kept::of(&ta.fine, &tb.fine) }
+    };
     Some(Delta {
         region,
         detail,
         floor: (floor + doubt / 3.0).max(ERRORS * m.error),
         tiles: m.count,
         elsewhere,
-        softness: Softness::of(kept),
+        softness: Softness::of(kept(0, 1), [kept(0, 2), kept(1, 2)]),
         around: None,
         shift: None,
     })
