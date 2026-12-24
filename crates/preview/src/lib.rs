@@ -5,6 +5,7 @@
 //! - [`DiskCache`]: rendered thumbnails as JPEG files keyed by `(content hash, settings hash,
 //!   size, renderer version)`, bounded in bytes (least recently used files are pruned).
 //! - [`PreviewCache`]: memory LRU in front of the disk cache; shared by render workers.
+//! - [`pack::PackStore`]: millions of small pictures in a few large files (not on the web).
 //! - [`JobPool`]: worker threads with per-slot de-duplication and priorities (visible thumbnails
 //!   before off-screen prefetch); runs jobs inline on wasm.
 //!
@@ -15,6 +16,8 @@
 pub mod disk;
 pub mod hash;
 pub mod lru;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack;
 pub mod pool;
 
 use std::path::Path;

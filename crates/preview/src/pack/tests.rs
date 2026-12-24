@@ -1,0 +1,773 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::files::{Files, RealFiles};
+use super::format::{INDEX_HEADER, PACK_HEADER, RECORD};
+use super::open::World;
+use super::table::{Held, Table};
+use super::write::Role;
+use super::{Access, Class, Kind, KindOptions, OpenError, Options, PackError, PackStore, Room, Tidied, Why};
+use crate::{Hash128, hash_bytes};
+
+/// A folder of the test's own, gone when it ends.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(tag: &str) -> Folder {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("lc-packs-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        Folder(dir)
+    }
+
+    fn files(&self, start: &str) -> Vec<PathBuf> {
+        let named = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(start));
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().path()).filter(named).collect();
+        files.sort();
+        files
+    }
+
+    fn lose_index(&self) {
+        self.files("index-").iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    }
+
+    fn pack_bytes(&self) -> u64 {
+        ["thumb-", "cull-"].iter().flat_map(|k| self.files(k)).map(|p| p.metadata().unwrap().len()).sum()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Repeatable random numbers (splitmix64).
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.roll() % n
+    }
+
+    fn class(&mut self) -> Class {
+        Class::ALL[self.below(4) as usize]
+    }
+}
+
+fn key(n: u64) -> Hash128 {
+    hash_bytes(&n.to_le_bytes())
+}
+
+/// Bytes that only `key` has, in this `edition` of it.
+fn picture(key: Hash128, edition: u64, len: usize) -> Vec<u8> {
+    let mut dice = Dice(key.0 as u64 ^ (edition << 32));
+    let mut bytes: Vec<u8> = (0..len / 8 + 1).flat_map(|_| dice.roll().to_le_bytes()).collect();
+    bytes.truncate(len);
+    bytes
+}
+
+fn options(budget: u64, pack_bytes: u32) -> Options {
+    let kind = KindOptions { version: 1, budget };
+    Options { thumbs: kind, culls: kind, pack_bytes }
+}
+
+const NO_LIMIT: u64 = u64::MAX;
+
+fn open(dir: &Folder, options: &Options) -> PackStore {
+    PackStore::open(&dir.0, options).unwrap()
+}
+
+fn tidy_all(store: &PackStore) -> Tidied {
+    let mut all = Tidied::default();
+    for _ in 0..10_000 {
+        let step = store.tidy(4 << 10).unwrap();
+        all.moved += step.moved;
+        all.freed += step.freed;
+        if !step.more {
+            return all;
+        }
+    }
+    panic!("tidying does not come to an end");
+}
+
+/// What goes wrong, and when.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    /// One operation fails.
+    Once,
+    /// The disk is full from here on: what writes fails, what deletes works.
+    Full,
+    /// The process is killed here: this operation is cut short, and nothing after it happens.
+    Killed,
+}
+
+/// The real disk, until it isn't.
+struct Faulty {
+    trouble: Trouble,
+    /// Operations before it.
+    left: AtomicI64,
+    over: AtomicBool,
+}
+
+impl Faulty {
+    fn after(trouble: Trouble, operations: i64) -> Arc<Faulty> {
+        Arc::new(Faulty { trouble, left: AtomicI64::new(operations), over: AtomicBool::new(false) })
+    }
+
+    fn hit(&self) -> bool {
+        self.left.load(Ordering::Relaxed) < 0
+    }
+
+    fn fails(&self, needs_room: bool) -> Option<io::Error> {
+        let left = self.left.fetch_sub(1, Ordering::Relaxed);
+        let full = || Some(io::ErrorKind::StorageFull.into());
+        match self.trouble {
+            _ if left > 0 || self.over.load(Ordering::Relaxed) => None,
+            Trouble::Once if left == 0 => Some(io::Error::other("the cable is loose")),
+            Trouble::Once => None,
+            Trouble::Full => needs_room.then(full).flatten(),
+            Trouble::Killed => Some(io::Error::other("killed")),
+        }
+    }
+}
+
+impl Files for Faulty {
+    fn create(&self, path: &Path) -> io::Result<File> {
+        self.fails(true).map_or_else(|| RealFiles.create(path), Err)
+    }
+    fn write_at(&self, file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
+        let first = self.left.load(Ordering::Relaxed) == 0;
+        match self.fails(true) {
+            None => RealFiles.write_at(file, bytes, at),
+            Some(e) => {
+                if first || self.trouble == Trouble::Full {
+                    RealFiles.write_at(file, &bytes[..bytes.len() * 2 / 3], at)?;
+                }
+                Err(e)
+            }
+        }
+    }
+    fn set_len(&self, file: &File, len: u64) -> io::Result<()> {
+        self.fails(false).map_or_else(|| RealFiles.set_len(file, len), Err)
+    }
+    /// (No power cut is played here, so nothing has to wait for the disk.)
+    fn sync(&self, _: &File) -> io::Result<()> {
+        self.fails(false).map_or(Ok(()), Err)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.fails(false).map_or_else(|| RealFiles.rename(from, to), Err)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.fails(false).map_or_else(|| RealFiles.remove(path), Err)
+    }
+}
+
+fn world(files: Arc<dyn Files>) -> (World, Arc<AtomicU16>) {
+    let day = Arc::new(AtomicU16::new(20_000));
+    let clock = day.clone();
+    (World { files, clock: Arc::new(move || clock.load(Ordering::Relaxed)) }, day)
+}
+
+/// What a store should hold.
+#[derive(Clone, Debug, PartialEq)]
+struct Expected {
+    edition: u64,
+    len: usize,
+    size: (u32, u32),
+    class: Class,
+}
+
+#[derive(Default)]
+struct Model {
+    held: HashMap<(Kind, u64), Expected>,
+    editions: u64,
+}
+
+impl Model {
+    fn put(&mut self, store: &PackStore, kind: Kind, n: u64, len: usize, class: Class) -> Result<(), PackError> {
+        self.editions += 1;
+        let one = Expected { edition: self.editions, len, size: (len as u32 % 300 + 1, 7), class };
+        store.put(kind, key(n), one.size, &picture(key(n), one.edition, len), class)?;
+        self.held.insert((kind, n), one);
+        Ok(())
+    }
+
+    fn remove(&mut self, store: &PackStore, kind: Kind, n: u64) -> Result<(), PackError> {
+        let there = self.held.contains_key(&(kind, n));
+        assert_eq!(store.remove(kind, &[key(n)])?, usize::from(there));
+        self.held.remove(&(kind, n));
+        Ok(())
+    }
+
+    /// Whether `store` holds the right picture for `n`, or none. Panics on a wrong one.
+    fn has(&self, store: &PackStore, kind: Kind, n: u64) -> bool {
+        let Some(found) = store.get(kind, key(n)) else { return false };
+        let one = self.held.get(&(kind, n)).unwrap_or_else(|| panic!("{kind:?} {n} should be gone"));
+        assert_eq!(found.bytes(), picture(key(n), one.edition, one.len), "{kind:?} {n}");
+        assert_eq!((found.width, found.height), one.size);
+        true
+    }
+
+    /// The store holds this and nothing else.
+    fn check(&self, store: &PackStore, keys: u64) {
+        for kind in Kind::ALL {
+            for n in 0..keys {
+                assert_eq!(store.contains(kind, key(n)), self.held.contains_key(&(kind, n)), "{kind:?} {n}");
+                assert_eq!(self.has(store, kind, n), self.held.contains_key(&(kind, n)), "{kind:?} {n}");
+            }
+            let here = self.held.iter().filter(|h| h.0.0 == kind);
+            let bytes: u64 = here.clone().map(|h| (h.1.len + RECORD) as u64).sum();
+            assert_eq!((store.stats(kind).pictures, store.stats(kind).bytes), (here.count(), bytes));
+        }
+    }
+
+    fn check_classes(&self, store: &PackStore) {
+        for ((kind, n), one) in &self.held {
+            assert_eq!(store.info(*kind, key(*n)).map(|i| i.class), Some(one.class), "{kind:?} {n}");
+        }
+    }
+}
+
+const KEYS: u64 = 60;
+
+/// One random step of a store's life.
+fn step(dice: &mut Dice, store: &PackStore, model: &mut Model) -> Result<(), PackError> {
+    let (kind, n) = (Kind::ALL[dice.below(2) as usize], dice.below(KEYS));
+    match dice.below(20) {
+        0..=8 => {
+            let (len, class) = (1 + dice.below(600) as usize, dice.class());
+            model.put(store, kind, n, len, class)
+        }
+        9..=11 => model.remove(store, kind, n),
+        12..=13 => {
+            let class = dice.class();
+            store.set_class(kind, &[key(n)], class);
+            if let Some(one) = model.held.get_mut(&(kind, n)) {
+                one.class = class;
+            }
+            Ok(())
+        }
+        14 => store.flush(),
+        15..=17 => store.tidy(1 + dice.below(3000) as usize).map(|_| ()),
+        _ => {
+            model.has(store, kind, n);
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_long_random_life_holds_what_a_map_holds() {
+    let dir = Folder::new("random");
+    let options = options(NO_LIMIT, 4 << 10);
+    let (mut dice, mut model) = (Dice(1), Model::default());
+    for round in 0..40 {
+        let killed = Faulty::after(Trouble::Killed, i64::MAX);
+        let store = PackStore::open_in(world(killed.clone()).0, &dir.0, &options).unwrap();
+        for _ in 0..dice.below(400) {
+            step(&mut dice, &store, &mut model).unwrap();
+        }
+        model.check(&store, KEYS);
+        model.check_classes(&store);
+        match round % 4 {
+            // closed as it should be
+            0 | 1 => {
+                drop(store);
+                let store = open(&dir, &options);
+                model.check(&store, KEYS);
+                model.check_classes(&store);
+            }
+            // killed: what the index file doesn't know is in the packs
+            2 => {
+                killed.left.store(0, Ordering::Relaxed);
+                drop(store);
+                model.check(&open(&dir, &options), KEYS);
+            }
+            _ => {
+                drop(store);
+                dir.lose_index();
+                model.check(&open(&dir, &options), KEYS);
+            }
+        }
+        // (a class that changed since the picture was written may be the old one after that)
+        let store = open(&dir, &options);
+        for ((kind, n), one) in &mut model.held {
+            one.class = store.info(*kind, key(*n)).unwrap().class;
+        }
+        // waste is given back
+        tidy_all(&store);
+        assert!(dir.pack_bytes() < 2 * Kind::ALL.iter().map(|k| store.stats(*k).bytes).sum::<u64>() + (16 << 10));
+        assert_eq!(dir.pack_bytes(), Kind::ALL.iter().map(|k| store.stats(*k).on_disk).sum::<u64>());
+        assert_eq!(dir.files("index-").len(), 1);
+    }
+}
+
+#[test]
+fn whatever_write_fails_nothing_kept_is_lost() {
+    for trouble in [Trouble::Once, Trouble::Full, Trouble::Killed] {
+        let mut point = 0;
+        loop {
+            let dir = Folder::new("fault");
+            // (a budget nobody reaches, so that the days pictures are used on count)
+            let options = options(1 << 20, 3 << 10);
+            let faulty = Faulty::after(trouble, point);
+            let (mut dice, mut model) = (Dice(77), Model::default());
+            let (outside, day) = world(faulty.clone());
+            let store = PackStore::open_in(outside, &dir.0, &options).unwrap();
+            for n in 0..240 {
+                if n % 80 == 79 {
+                    // a day later the index file is written anew
+                    day.fetch_add(1, Ordering::Relaxed);
+                }
+                let before = store.access();
+                if step(&mut dice, &store, &mut model).is_err() {
+                    assert_ne!(store.access(), Access::ReadWrite, "a failed write is told");
+                    assert!(faulty.hit());
+                }
+                if before == Access::ReadWrite && store.access() != before {
+                    model.check(&store, KEYS);
+                    if trouble == Trouble::Full {
+                        assert_eq!(store.access(), Access::ReadOnly(Why::DiskFull));
+                        assert_eq!(store.put(Kind::Thumb, key(0), (1, 1), b"x", Class::Run), Err(PackError::ReadOnly(Why::DiskFull)));
+                    }
+                }
+                if trouble != Trouble::Killed && store.access() != Access::ReadWrite && n % 10 == 0 {
+                    // somebody made room, or put the cable back
+                    faulty.over.store(true, Ordering::Relaxed);
+                    store.resume();
+                }
+            }
+            model.check(&store, KEYS);
+            drop(store);
+            let store = open(&dir, &options);
+            model.check(&store, KEYS);
+            // and it goes on as if nothing had been
+            for _ in 0..40 {
+                step(&mut dice, &store, &mut model).unwrap();
+            }
+            model.check(&store, KEYS);
+            drop(store);
+            dir.lose_index();
+            model.check(&open(&dir, &options), KEYS);
+            if !faulty.hit() {
+                assert!(point > 100, "the script writes too little to show anything");
+                break;
+            }
+            point += 1;
+        }
+    }
+}
+
+/// Every picture that went was of a class no higher than any that stayed.
+fn check_order(model: &Model, store: &PackStore, spared: (Kind, u64)) -> usize {
+    let (stayed, gone): (Vec<_>, Vec<_>) = model.held.iter().filter(|h| h.0.0 == spared.0).partition(|((k, n), _)| store.contains(*k, key(*n)));
+    let lowest = stayed.iter().filter(|h| *h.0 != spared).map(|h| h.1.class).min();
+    let highest = gone.iter().map(|h| h.1.class).max();
+    assert!(highest <= lowest || lowest.is_none(), "{highest:?} went while {lowest:?} stayed");
+    gone.len()
+}
+
+#[test]
+fn a_full_store_lets_the_least_wanted_go_and_stays_within_its_budget() {
+    let dir = Folder::new("budget");
+    let (budget, pack) = (256 << 10, 16 << 10);
+    let options = options(budget, pack as u32);
+    let (mut dice, mut model) = (Dice(5), Model::default());
+    let mut store = open(&dir, &options);
+    let mut evicted = 0;
+    for turn in 0..6000 {
+        let (n, class) = (dice.below(2000), dice.class());
+        let len = 200 + dice.below(1800) as usize;
+        let room = store.room(Kind::Cull, class);
+        let free = store.stats(Kind::Cull).by_class.iter().skip(class as usize).take(1).map(|c| c.1).sum::<u64>() + room.free + room.lower;
+        match model.put(&store, Kind::Cull, n, len, class) {
+            Ok(()) => {}
+            Err(e) => {
+                assert_eq!(e, PackError::NoRoom);
+                assert!(free < (len + RECORD) as u64, "refused though {free} bytes could be made free");
+                continue;
+            }
+        }
+        assert!(model.has(&store, Kind::Cull, n), "what was just put is there");
+        let gone = check_order(&model, &store, (Kind::Cull, n));
+        evicted += gone;
+        model.held.retain(|(k, n), _| store.contains(*k, key(*n)));
+        // (nobody tidies here: putting keeps the packs within reason by itself)
+        assert!(store.stats(Kind::Cull).on_disk <= budget + 4 * pack, "{:?}", store.stats(Kind::Cull));
+        if turn % 1500 == 1499 {
+            tidy_all(&store);
+            assert!(store.stats(Kind::Cull).on_disk <= budget, "{:?}", store.stats(Kind::Cull));
+            drop(store);
+            store = open(&dir, &options);
+            model.check(&store, 2000);
+        }
+    }
+    assert!(evicted > 1000);
+    // the thumbnails have a budget of their own
+    model.put(&store, Kind::Thumb, 1, 100, Class::Rest).unwrap();
+    // a smaller budget takes hold with the next upkeep
+    store.set_budget(Kind::Cull, budget / 4);
+    tidy_all(&store);
+    assert!(store.stats(Kind::Cull).on_disk <= budget / 4);
+    assert!(model.has(&store, Kind::Thumb, 1));
+    check_order(&model, &store, (Kind::Cull, u64::MAX));
+}
+
+#[test]
+fn what_was_not_used_for_longest_goes_first_also_after_a_restart() {
+    let dir = Folder::new("used");
+    let options = options(100 << 10, 8 << 10);
+    let (outside, day) = world(Arc::new(RealFiles));
+    let mut store = PackStore::open_in(outside.clone(), &dir.0, &options).unwrap();
+    let mut model = Model::default();
+    for n in 0..80 {
+        model.put(&store, Kind::Cull, n, 1000, Class::Rest).unwrap();
+    }
+    day.fetch_add(1, Ordering::Relaxed);
+    // (the store learns of the new day when it writes)
+    model.put(&store, Kind::Thumb, 0, 10, Class::Rest).unwrap();
+    let wanted: Vec<Hash128> = (0..20).map(key).collect();
+    store.get_many(Kind::Cull, &wanted, |_, p| assert!(p.is_some()));
+    tidy_all(&store);
+    drop(store);
+    store = PackStore::open_in(outside, &dir.0, &options).unwrap();
+    for n in 100..125 {
+        model.put(&store, Kind::Cull, n, 1000, Class::Rest).unwrap();
+    }
+    assert!(wanted.iter().all(|k| store.contains(Kind::Cull, *k)), "used yesterday");
+    assert!((20..80).any(|n| !store.contains(Kind::Cull, key(n))), "something had to go");
+}
+
+#[test]
+fn readers_go_on_while_pictures_are_dropped_and_moved() {
+    let dir = Folder::new("threads");
+    let store = open(&dir, &options(400 << 10, 32 << 10));
+    let len = |n: u64| 100 + (n as usize * 37) % 900;
+    let put = |n: u64, class| store.put(Kind::Cull, key(n), (n as u32 % 1000 + 1, 1), &picture(key(n), 0, len(n)), class);
+    // these are never to go; the others come and go all the time
+    for n in 0..100 {
+        put(n, Class::Run).unwrap();
+    }
+    let done = AtomicBool::new(false);
+    let reads = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for reader in 0..4 {
+            let (store, done, reads) = (&store, &done, &reads);
+            s.spawn(move || {
+                let mut dice = Dice(reader);
+                let check = |n: u64, found: Option<super::Picture>| match found {
+                    Some(p) => assert!(p.bytes() == picture(key(n), 0, len(n)) && p.width == n as u32 % 1000 + 1, "wrong picture for {n}"),
+                    None => assert!(n >= 100, "{n} was lost"),
+                };
+                while !done.load(Ordering::Relaxed) {
+                    let some: Vec<u64> = (0..20).map(|_| if dice.below(2) == 0 { dice.below(100) } else { dice.below(3000) }).collect();
+                    let keys: Vec<Hash128> = some.iter().map(|n| key(*n)).collect();
+                    store.get_many(Kind::Cull, &keys, |i, found| check(some[i], found));
+                    some.iter().for_each(|n| check(*n, store.get(Kind::Cull, key(*n))));
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let tidier = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                store.tidy(8 << 10).unwrap();
+                std::thread::yield_now();
+            }
+        });
+        let mut dice = Dice(99);
+        let mut turns = 0;
+        while turns < 20_000 || reads.load(Ordering::Relaxed) < 200 {
+            turns += 1;
+            put(100 + dice.below(2900), Class::Rest).unwrap();
+            // moves the ones that stay, too: their old packs fill up with waste
+            if turns % 50 == 0 {
+                put(dice.below(100), Class::Run).unwrap();
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        tidier.join().unwrap();
+    });
+    let counters = store.counters();
+    assert!(counters.evicted > 1000 && counters.damaged == 0, "{counters:?}");
+    drop(store);
+    dir.lose_index();
+    let store = open(&dir, &options(400 << 10, 32 << 10));
+    assert!((0..100).all(|n| store.get(Kind::Cull, key(n)).is_some_and(|p| p.bytes() == picture(key(n), 0, len(n)))));
+}
+
+#[test]
+fn a_second_store_in_the_folder_reads_and_does_not_write() {
+    let dir = Folder::new("two");
+    let options = options(NO_LIMIT, 8 << 10);
+    let mut model = Model::default();
+    let first = open(&dir, &options);
+    for n in 0..30 {
+        model.put(&first, Kind::Thumb, n, 500, Class::Rest).unwrap();
+    }
+    let before = dir.pack_bytes();
+    let second = open(&dir, &options);
+    assert_eq!(second.access(), Access::ReadOnly(Why::InUse));
+    model.check(&second, KEYS);
+    assert_eq!(second.put(Kind::Thumb, key(99), (1, 1), b"x", Class::Rest), Err(PackError::ReadOnly(Why::InUse)));
+    assert_eq!(second.remove(Kind::Thumb, &[key(1)]), Err(PackError::ReadOnly(Why::InUse)));
+    assert!(second.tidy(1).is_err() && second.clear(Kind::Thumb).is_err());
+    second.resume();
+    assert_eq!(second.access(), Access::ReadOnly(Why::InUse));
+    assert_eq!(dir.pack_bytes(), before);
+    // the first one moves everything: the second may miss, but it never shows anything wrong
+    (0..20).for_each(|n| model.put(&first, Kind::Thumb, n, 400, Class::Rest).unwrap());
+    tidy_all(&first);
+    for n in 0..30 {
+        if let Some(p) = second.get(Kind::Thumb, key(n)) {
+            assert!((0..=model.editions).any(|e| p.bytes() == picture(key(n), e, p.bytes().len())));
+        }
+    }
+    first.close();
+    assert_eq!(first.put(Kind::Thumb, key(99), (1, 1), b"x", Class::Rest), Err(PackError::ReadOnly(Why::Retired)));
+    assert!(first.get(Kind::Thumb, key(1)).is_some(), "a closed store can still be read");
+    let third = open(&dir, &options);
+    assert_eq!(third.access(), Access::ReadWrite);
+    model.check(&third, KEYS);
+}
+
+#[test]
+fn a_new_version_of_one_kind_leaves_the_other_alone() {
+    let dir = Folder::new("version");
+    let mut options = options(NO_LIMIT, 4 << 10);
+    let mut model = Model::default();
+    let store = open(&dir, &options);
+    for (n, kind) in (0..40).flat_map(|n| Kind::ALL.map(|k| (n, k))) {
+        model.put(&store, kind, n, 300, Class::Keep).unwrap();
+    }
+    drop(store);
+    options.thumbs.version = 2;
+    let mut store = open(&dir, &options);
+    model.held.retain(|k, _| k.0 == Kind::Cull);
+    model.check(&store, KEYS);
+    model.put(&store, Kind::Thumb, 3, 50, Class::Keep).unwrap();
+    assert!(tidy_all(&store).freed > 40 * 300);
+    assert_eq!(dir.files("thumb-").len(), 1, "the old ones are deleted");
+    drop(store);
+    store = open(&dir, &options);
+    model.check(&store, KEYS);
+}
+
+#[test]
+fn damage_costs_the_damaged_picture_and_no_other() {
+    let options = options(NO_LIMIT, 8 << 10);
+    for seed in 0..60 {
+        let dir = Folder::new("damage");
+        let mut dice = Dice(seed);
+        let mut model = Model::default();
+        let store = open(&dir, &options);
+        for n in 0..KEYS {
+            model.put(&store, Kind::Cull, n, 100 + dice.below(500) as usize, Class::Rest).unwrap();
+        }
+        drop(store);
+        let files = dir.files("cull-");
+        let file = &files[dice.below(files.len() as u64) as usize];
+        let mut bytes = std::fs::read(file).unwrap();
+        // a stretch of nonsense somewhere in one pack: at most two records, one of them the last if it is at the end
+        let at = PACK_HEADER + dice.below((bytes.len() - PACK_HEADER) as u64) as usize;
+        let end = (at + 1 + dice.below(60) as usize).min(bytes.len());
+        bytes[at..end].iter_mut().for_each(|b| *b = !*b);
+        std::fs::write(file, &bytes).unwrap();
+        if seed % 2 == 0 {
+            dir.lose_index();
+        }
+        let store = open(&dir, &options);
+        let kept = (0..KEYS).filter(|n| model.has(&store, Kind::Cull, *n)).count() as u64;
+        assert!((KEYS - 2..KEYS).contains(&kept), "{kept} of {KEYS} left");
+        for n in 0..KEYS {
+            assert_eq!(store.contains(Kind::Cull, key(n)), model.has(&store, Kind::Cull, n), "what can't be read is not said to be there");
+        }
+        // made again, and the damage is gone with the pack that had it
+        (0..KEYS).filter(|n| !store.contains(Kind::Cull, key(*n))).for_each(|n| model.put(&store, Kind::Cull, n, 90, Class::Rest).unwrap());
+        model.check(&store, KEYS);
+        tidy_all(&store);
+        model.check(&store, KEYS);
+    }
+}
+
+#[test]
+fn files_cut_short_or_garbled_never_give_a_wrong_picture() {
+    let options = options(NO_LIMIT, 4 << 10);
+    for seed in 0..200 {
+        let dir = Folder::new("garbled");
+        let (mut dice, mut model) = (Dice(seed), Model::default());
+        let store = open(&dir, &options);
+        for _ in 0..150 {
+            step(&mut dice, &store, &mut model).unwrap();
+        }
+        drop(store);
+        let mut index_only = true;
+        for file in dir.files("").iter().filter(|f| f.metadata().unwrap().len() > 0) {
+            let is_index = file.extension().is_some_and(|e| e == "lcidx");
+            if dice.below(3) > 0 && !is_index {
+                continue;
+            }
+            index_only &= is_index;
+            let mut bytes = std::fs::read(file).unwrap();
+            let at = dice.below(bytes.len() as u64) as usize;
+            match dice.below(3) {
+                0 => bytes.truncate(at),
+                1 => bytes[at..].fill(0),
+                _ => bytes[at] ^= 1 << dice.below(8),
+            }
+            std::fs::write(file, bytes).unwrap();
+        }
+        let store = open(&dir, &options);
+        // (a picture that was replaced or removed may come back when what said so is garbled; it is still one of that key)
+        for (kind, n) in Kind::ALL.iter().flat_map(|k| (0..KEYS).map(move |n| (*k, n))) {
+            let found = store.get(kind, key(n));
+            if index_only {
+                let expected = model.held.get(&(kind, n)).map(|one| picture(key(n), one.edition, one.len));
+                assert_eq!(found.map(|p| p.bytes().to_vec()), expected);
+            } else if let Some(p) = found {
+                assert!((0..=model.editions).any(|e| p.bytes() == picture(key(n), e, p.bytes().len())));
+            }
+        }
+        // and the store works
+        let mut model = Model { editions: 1000, ..Default::default() };
+        for n in 0..KEYS {
+            model.put(&store, Kind::Thumb, n, 200, Class::Run).unwrap();
+            model.put(&store, Kind::Cull, n, 200, Class::Run).unwrap();
+        }
+        tidy_all(&store);
+        drop(store);
+        model.check(&open(&dir, &options), KEYS);
+    }
+}
+
+#[test]
+fn a_batch_is_read_in_the_order_it_lies_on_disk() {
+    let dir = Folder::new("batch");
+    let store = open(&dir, &options(NO_LIMIT, 300 << 10));
+    let mut model = Model::default();
+    // (some far apart, some next to each other, some in another pack)
+    for n in 0..40 {
+        let len = if n % 5 == 0 { 100_000 } else { 200 };
+        model.put(&store, Kind::Thumb, n, len, Class::Rest).unwrap();
+    }
+    let mut asked: Vec<u64> = (0..50).rev().collect();
+    asked.push(7);
+    let keys: Vec<Hash128> = asked.iter().map(|n| key(*n)).collect();
+    let mut order = Vec::new();
+    store.get_many(Kind::Thumb, &keys, |i, found| {
+        let expected = model.held.get(&(Kind::Thumb, asked[i])).map(|one| picture(key(asked[i]), one.edition, one.len));
+        assert_eq!(found.as_ref().map(|p| p.bytes().to_vec()), expected);
+        order.push(i);
+    });
+    assert_eq!(order.iter().collect::<HashSet<_>>().len(), asked.len(), "each one once");
+    let there: Vec<u64> = order.iter().map(|i| asked[*i]).filter(|n| *n < 40).collect();
+    assert!(there.is_sorted() && there.len() == 41, "{there:?}");
+}
+
+#[test]
+fn a_closed_gate_keeps_the_folder_as_it_is() {
+    let dir = Folder::new("gate");
+    let options = options(NO_LIMIT, 1 << 10);
+    let store = open(&dir, &options);
+    let (is_open, mut model) = (Arc::new(AtomicBool::new(true)), Model::default());
+    let gate = is_open.clone();
+    store.set_gate(Arc::new(move || gate.load(Ordering::Relaxed)));
+    for n in 0..20 {
+        model.put(&store, Kind::Thumb, n, 400, Class::Rest).unwrap();
+    }
+    for n in 0..15 {
+        model.remove(&store, Kind::Thumb, n).unwrap();
+    }
+    is_open.store(false, Ordering::Relaxed);
+    let files = dir.files("");
+    assert_eq!(store.tidy(1 << 20), Err(PackError::ReadOnly(Why::Closed)));
+    assert_eq!(store.clear(Kind::Thumb), Err(PackError::ReadOnly(Why::Closed)));
+    let refused = (100..110).filter(|n| model.put(&store, Kind::Thumb, *n, 400, Class::Rest).is_err()).count();
+    assert!(refused > 5, "no new pack is made");
+    assert_eq!(dir.files(""), files);
+    model.check(&store, KEYS);
+    is_open.store(true, Ordering::Relaxed);
+    assert!(tidy_all(&store).freed > 0);
+    model.check(&store, KEYS);
+    store.clear(Kind::Thumb).unwrap();
+    model.held.clear();
+    model.check(&store, KEYS);
+    assert!(dir.files("thumb-").is_empty());
+}
+
+#[test]
+fn files_of_a_later_format_are_left_alone() {
+    let dir = Folder::new("later");
+    let options = options(NO_LIMIT, 1 << 10);
+    let mut model = Model::default();
+    let store = open(&dir, &options);
+    model.put(&store, Kind::Thumb, 1, 100, Class::Rest).unwrap();
+    drop(store);
+    let index = &dir.files("index-")[0];
+    let mut bytes = std::fs::read(index).unwrap();
+    bytes[8] += 1;
+    let sum = super::format::checksum(&bytes[..INDEX_HEADER - 8]);
+    bytes[INDEX_HEADER - 8..INDEX_HEADER].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(index, &bytes).unwrap();
+    assert!(matches!(PackStore::open(&dir.0, &options), Err(OpenError::Newer)));
+    assert_eq!(std::fs::read(index).unwrap(), bytes);
+}
+
+#[test]
+fn moved_pictures_do_not_mix_with_new_ones() {
+    let dir = Folder::new("roles");
+    let store = open(&dir, &options(NO_LIMIT, 4 << 10));
+    let mut model = Model::default();
+    for n in 0..40 {
+        model.put(&store, Kind::Thumb, n, 400, Class::Rest).unwrap();
+    }
+    for n in (0..40).filter(|n| n % 2 == 0) {
+        model.remove(&store, Kind::Thumb, n).unwrap();
+    }
+    assert!(store.tidy(1 << 10).unwrap().moved > 0);
+    let packs = [Role::New, Role::Moved].map(|role| store.open_pack(Kind::Thumb, role).unwrap().slot);
+    assert_ne!(packs[0], packs[1]);
+    assert_eq!(store.room(Kind::Thumb, Class::Rest).lower, 0);
+    assert!(matches!(store.room(Kind::Thumb, Class::Run), Room { lower, .. } if lower == store.stats(Kind::Thumb).bytes));
+}
+
+#[test]
+fn the_index_finds_what_a_map_finds_and_stays_small() {
+    let (table, mut dice) = (Table::new(), Dice(3));
+    let mut model: HashMap<u128, Held> = HashMap::new();
+    // (keys that differ in a few low or high bits only: a caller's need not be hashes)
+    let key = |n: u64| if n.is_multiple_of(2) { u128::from(n) } else { u128::from(n) << 100 };
+    for turn in 0..400_000u32 {
+        // grows to some 60,000 entries and shrinks again
+        let n = dice.below(100_000);
+        let grow = if turn < 200_000 { 8 } else { 3 };
+        if dice.below(10) < grow {
+            let held = Held { offset: turn, len: turn % 999 + 1, width: 3, height: 4, slot: 5, used: 6, class: dice.class() };
+            assert_eq!(table.put(key(n), held).unwrap(), model.insert(key(n), held));
+        } else {
+            assert_eq!(table.take(key(n), None), model.remove(&key(n)));
+        }
+        if turn == 200_000 {
+            assert!(table.memory() < model.len() * 40, "{} bytes for {}", table.memory(), model.len());
+        }
+    }
+    assert!((0..100_000).all(|n| table.get(key(n)) == model.get(&key(n)).copied()));
+    assert_eq!(table.bytes(), model.values().map(Held::size).sum::<u64>());
+    let seen = Mutex::new(0);
+    table.visit(|k, held| {
+        assert_eq!(model.get(&k), Some(held));
+        *seen.lock().unwrap() += 1;
+    });
+    assert_eq!(*seen.lock().unwrap(), model.len());
+}
