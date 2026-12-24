@@ -275,7 +275,8 @@ fn main() -> Res<()> {
     println!("size on_disk_after_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
     let points = Journal::points(&mut FsStore::open(&dir)?)?;
     let oldest = points.last().ok_or("no earlier state is kept")?;
-    let then = once("open_point", || Journal::open_point(&mut FsStore::open(&dir)?, &oldest.name, &Default::default()))?;
+    let mut store = FsStore::open(&dir)?;
+    let then = once("open_point", || Journal::open_point(&mut store, &oldest.name, &Default::default()))?;
     println!("size points {} photos {}", points.len(), then.len());
     drop(then);
     mem("end");

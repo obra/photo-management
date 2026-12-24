@@ -3,7 +3,9 @@
 //! Files (in a [`Store`]):
 //! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"catalog":{…}}`, the
 //!   state after op `N` in catalog format `V` ([`VERSION`]); replaced atomically (temp + fsync +
-//!   rename).
+//!   rename). A large library ([`SnapshotPolicy::inline_settings`]) has the names of its segments there
+//!   instead of the catalog: `{"format":…,"version":V,"seq":N,"at":…,"files":[…],…}`, see [`crate::segments`].
+//! - `catalog.segments/` — those segments, and earlier states of the library ([`Journal::points`]).
 //! - `catalog.log` — JSON lines, one per op applied after the snapshot:
 //!   `{"seq":N,"crc":C,"op":{…}}` where `C` is the CRC-32 of the op's JSON text. Appends are
 //!   fsynced before [`Journal::append`] returns, except natively: [`crate::FsStore`] hands them to
@@ -30,8 +32,11 @@
 //! Segmentation grids are shared within a snapshot (issue #2154): each distinct grid is written
 //! once into `Catalog.grids` and the masks of the photo's develop settings, versions, history
 //! steps and import look refer to it by index, so an unchanged mask no longer repeats with every
-//! history step. The table lives only in the snapshot file; log records keep the full grids
-//! inline.
+//! history step. The table lives only in the snapshot file.
+//!
+//! A log record stands on its own. One that holds the same settings more than once (an edit has the photo's new
+//! settings and the History step that repeats them) starts with a table of them and refers to it: its `op` is
+//! `{"settings":[…],"op":{…}}`, with the masks' `"grids"` first where there are any ([`crate::shared::Table`]).
 //!
 //! **Background compaction** ([`Journal::snapshot_in_background`], when the store offers a
 //! [`Store::background_writer`]): a worker thread writes the snapshot of a copy of the catalog at
@@ -43,12 +48,9 @@
 //!   `<= N` are skipped as stale;
 //! - after the log rewrite: the new snapshot + exactly the records `> N`.
 //!
-//! **When to compact** ([`SnapshotPolicy`]): a snapshot rewrites the whole catalog, so it is due
-//! when the log has grown to a share of the snapshot's size, not after a fixed number of changes.
-//! Writing then stays proportional to what changed: an import rewrites a few times the final
-//! snapshot in all, where compacting every 2000 records rewrote it once per 2000 photos. (That
-//! holds up to a snapshot of four times [`SnapshotPolicy::log_cap_bytes`], 1 GB; beyond it the log
-//! reaches the cap first, and the snapshot is rewritten once per 256 MB of log.)
+//! **When to compact** ([`SnapshotPolicy`]): a snapshot is due when the log has grown to a share of what the
+//! snapshot would write (the whole catalog where it is in one file, else the segments that changed), not after a fixed
+//! number of changes. Writing then stays proportional to what changed.
 //! Over a store whose append rewrites the whole file ([`Store::appends_in_place`] false: the
 //! browser's) the journal compacts by the log's length alone ([`SnapshotPolicy::whole_file_appends`]).
 //!
@@ -104,7 +106,7 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
-//! | 1001 | Teststrip's first: where the person put a stack's start; the facts of a file read in place; which import a photo came with | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint` |
+//! | 1001 | Teststrip's first: where the person put a stack's start; the facts of a file read in place; which import a photo came with; a large library in segments; what changes in an album instead of all its photos; settings once per log record | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses

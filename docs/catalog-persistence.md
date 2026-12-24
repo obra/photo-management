@@ -1,39 +1,80 @@
 # Catalog persistence
 
-The catalog is two files in the library folder (`crates/catalog/src/journal.rs`): `catalog.snap`, a JSON snapshot of
-the whole catalog, and `catalog.log`, one JSON line per change made since. Every change is handed to the log before
+The catalog is two files in the library folder (`crates/catalog/src/journal.rs`): `catalog.snap`, a snapshot of
+the catalog, and `catalog.log`, one JSON line per change made since. The snapshot of a small library holds all of it, as
+JSON. That of a large one is in [segments](#a-large-library). Every change is handed to the log before
 its command returns; natively the log's own thread writes and fsyncs it right after, so appending a change never waits for the
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
 it keeps on the caller's thread. Now and then the log is
 compacted into a new snapshot. This page covers when the log is compacted, what it costs, and what happens to a library's files when a newer version opens it.
 
+## A large library
+
+A library with more than 2,000 settings to save (one a photo, one a version and one a History step) is kept in segments
+(`crates/catalog/src/segments.rs`):
+
+| File | Holds |
+|---|---|
+| `catalog.snap` | The manifest: which files make up the library, with the length and checksum of each. Replacing it is what makes a snapshot count. |
+| `catalog.segments/000012-81734.seg` | The photos numbered 12 × 4096 and up, as change 81734 left them. |
+| `catalog.segments/tables-81734.seg` | Albums, stacks, keywords, label names and the rest. |
+| `catalog.segments/point-81734.seg` | An earlier state of the library: a copy of the manifest of that change. |
+| `catalog.segments/kept-81734.seg` | The same, set aside when the library was put back to an earlier state. |
+
+A segment is deflated JSON lines behind a header with its checksum. Settings that several photos or History steps share are
+written once in it. Files are never changed once written: a snapshot writes the segments that changed under new names,
+syncs them, replaces the manifest and then removes what nothing refers to any more. So a crash at any point leaves the
+library as it was or as it was to become (`crates/catalog/src/tests_crash.rs` stops at every step), a snapshot after a cull of 300
+photos writes one or two segments, and opening reads the segments on every core.
+
+A segment that is missing, short or damaged stops the open with an error that names it and the photos in it. Nothing is
+written then.
+
+## Earlier states of the library
+
+Because files are never changed, an earlier state costs only what changed since. Each snapshot leaves one: the newest
+five stay, then the last of each day for a week, then the last of each week for a month, as long as what only they need takes no more
+than twice the library's own size and 256 MB. A small library has them too, as compressed copies of its snapshot.
+
+- `Journal::points` lists them, newest first: when, how many photos, and the last change each holds. It also works for a
+  library that can't be opened.
+- `Journal::open_point` reads one to look at and writes nothing.
+- `Journal::restore` puts the open library back to one. What it was is set aside first and stays for a month.
+- `Journal::open_at_point` does that for a library that can't be opened. Its log is kept beside it as
+  `catalog.log.before-restore-<seq>`, and its `catalog.snap` too if that can't be read.
+
+They are on the library's own drive: they help against a mistake or a damaged file, not against losing the drive.
+
 ## When the log is compacted
 
-A snapshot rewrites the whole catalog, so its cost grows with the library. `SnapshotPolicy`:
+A snapshot rewrites the segments that changed, or the whole catalog where that is one file. `SnapshotPolicy` goes by the bytes it
+would write:
 
 | When | Rule |
 |---|---|
-| While working | The log is long (2000 records or 16 MB) **and** has grown to a quarter of the snapshot's size; or it has reached 256 MB. |
-| On quit, snapshot up to 64 MB | Whatever log there is. |
-| On quit, larger snapshot | Only when the log is long (2000 records or 16 MB). |
+| While working | The log is long (2000 records or 16 MB) **and** has grown to a quarter of what the snapshot would write; or it has reached 64 MB. |
+| On quit, when that writes up to 64 MB | Whatever log there is. |
+| On quit, when it writes more | Only when the log is long (2000 records or 16 MB). |
 
 Before, the log was compacted every 2000 records or 16 MB, and on every quit. For a small library nothing changes. For
 a large one, saving follows what changed and not the library's size, and after a quit the log is still never longer
 than 2000 records or 16 MB, so what a damaged record in it can cost is what it was. A session that ends without a quit
-(a crash, a power cut) leaves the log as long as it had grown, up to the larger of 2000 records (16 MB) and a quarter of the snapshot, and at
-most 256 MB; a damaged record in it costs the records after it, which are kept as `catalog.log.damaged-<seq>`. The one
+(a crash, a power cut) leaves the log as long as it had grown, up to the larger of 2000 records (16 MB) and a quarter of what the snapshot writes, and at
+most 64 MB; a damaged record in it costs the records after it, which are kept as `catalog.log.damaged-<seq>`. The one
 exception is a compaction that fails (a full disk, a share that can't be reached): the next attempt waits for another
-2000 records, so the log can pass the 256 MB while writes keep failing.
+2000 records, so the log can pass the 64 MB while writes keep failing.
 
-Writing a few times the final snapshot during an import holds up to a snapshot of 1 GB (four times the 256 MB cap).
-Beyond it the cap is what makes a log due, and the snapshot is rewritten once per 256 MB of log.
+A log record holds each settings value once, however many photos or History steps the change gives it to, and adding photos to an
+album or taking them out logs those photos, not the whole album.
 
 In the browser (`Store::appends_in_place` is `false`) an append is not an append: IndexedDB reads the file's value and puts
 it back whole, and OPFS copies the file it extends, so every save costs the log's length. There the log is compacted by
 its length alone, as before (2000 records or 16 MB), whatever the snapshot's size.
 
 ## Measurements
+
+These are from before large libraries were kept in segments. `archive_bench` (same crate) measures a library of a million photos.
 
 `cargo run --release -p lightcraft-catalog --example persist_bench -- <scratch dir> <photos…>`, on an Apple M1 Max
 (internal SSD), 2026-10-23, with the machine busy. "Before" is the same benchmark with the old rule (`SnapshotPolicy`
@@ -51,8 +92,7 @@ Before, the snapshots written grow with the square of the library (25 times the 
 after, they stay at about 6 times the final snapshot. Appending one change took 4.5 to 5.0 ms (median, with its fsync)
 in every run, and the time the caller was blocked by a background compaction stayed at 10 to 25 ms.
 
-**What this does not change.** The whole catalog is still held in memory and still written as one file; a compaction
-still takes as long as the snapshot is large (1.5 s on a worker thread at 100,000 photos).
+**What this does not change.** The whole catalog is still held in memory.
 
 ## Going back to an older version
 
@@ -63,7 +103,8 @@ in that version can erase the condition even if you later restore the newer cata
 
 Opening an older library upgrades its catalog. Older versions then refuse to open it and leave it untouched.
 The automatic upgrade copies cover the catalog snapshot and log only. Before upgrading, LightCraft keeps these
-copies of the files beside the library, byte for byte:
+copies of the files beside the library, byte for byte (the snapshot, which a new one is about to replace, without writing it
+again where the drive has hard links):
 
 - `catalog.snap.v<format>-<seq>` and `catalog.log.v<format>-<seq>`, where `<format>` is the format they are in and
   `<seq>` the number of the last change the library held when it was upgraded (or, where the upgrade was left for a

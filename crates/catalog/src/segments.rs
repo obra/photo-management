@@ -345,14 +345,16 @@ struct TableLine {
 /// The photos of a segment's text, in the order of their numbers, all of them in segment `index`.
 fn decode(raw: &[u8], index: u64) -> std::result::Result<Vec<Arc<Photo>>, String> {
     let wrong = |e: serde_json::Error| format!("damaged ({e})");
-    let mut lines = raw.split(|b| *b == b'\n').filter(|l| !l.is_empty());
-    let head: TableLine = serde_json::from_slice(lines.next().ok_or("damaged (it is empty)")?).map_err(wrong)?;
+    // (checked once as a whole: string by string takes a tenth of the time to open)
+    let text = std::str::from_utf8(raw).map_err(|e| format!("damaged ({e})"))?;
+    let mut lines = text.split('\n').filter(|l| !l.is_empty());
+    let head: TableLine = serde_json::from_str(lines.next().ok_or("damaged (it is empty)")?).map_err(wrong)?;
     let table = shared::entries(&head.grids, head.settings)?;
     let numbers = numbers(index);
     shared::reading(table, || {
         let mut photos: Vec<Arc<Photo>> = Vec::with_capacity(SPAN as usize);
         for line in lines {
-            let p: Photo = serde_json::from_slice(line).map_err(wrong)?;
+            let p: Photo = serde_json::from_str(line).map_err(wrong)?;
             if !numbers.contains(&p.id) || photos.last().is_some_and(|last| last.id >= p.id) {
                 return Err(format!("damaged (photo {} is out of place)", p.id.0));
             }
