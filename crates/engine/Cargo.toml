@@ -27,6 +27,11 @@ lightcraft-gpu = { workspace = true }
 # the memory the process may use (cgroup limits on Linux) for the budget
 lightcraft-sysmem = { workspace = true }
 lightcraft-catalog = { workspace = true }
+lightcraft-cull = { workspace = true }
+lightcraft-reads = { workspace = true }
+# checksums in the archive's manifests, so other tools can check them
+sha2 = { workspace = true }
+crc32fast = { workspace = true }
 web-time = { workspace = true }
 lightcraft-preview = { workspace = true }
 lightcraft-codecs = { workspace = true }
@@ -90,7 +95,6 @@ craft-jxl = { workspace = true }
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 craft-tiff = { workspace = true }
-crc32fast = { workspace = true }
 
 # the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
 [target.'cfg(unix)'.dependencies]

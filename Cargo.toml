@@ -7,7 +7,7 @@ version = "0.24.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
-repository = "https://github.com/storytold/lightcraft"
+repository = "https://github.com/obra/photo-management"
 
 [workspace.dependencies]
 craft-cms-profile = { package = "craft-cms", git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
@@ -89,6 +89,8 @@ lightcraft-fetch = { path = "crates/fetch" }
 craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false }
 lightcraft-segment = { path = "crates/segment" }
 lightcraft-geocode = { path = "crates/geocode" }
+lightcraft-cull = { path = "crates/cull" }
+lightcraft-reads = { path = "crates/reads" }
 lightcraft-slideshow = { path = "crates/slideshow" }
 lightcraft-testkit = { path = "crates/testkit" }
 
@@ -265,6 +267,13 @@ opt-level = 1
 [profile.dev.package.lightcraft-mcp]
 opt-level = 1
 
+# Stack building over a whole library, and per-pixel measuring.
+[profile.dev.package.lightcraft-cull]
+opt-level = 1
+
+[profile.dev.package.lightcraft-reads]
+opt-level = 1
+
 [profile.release]
 debug = "line-tables-only"
 
@@ -298,6 +307,8 @@ craft-raw = { opt-level = 3 }
 lightcraft-codecs = { opt-level = 3 }
 lightcraft-scenes = { opt-level = 3 }
 lightcraft-preview = { opt-level = 3 }
+lightcraft-cull = { opt-level = 3 }
+lightcraft-reads = { opt-level = 3 }
 zune-jpeg = { opt-level = 3 }
 zune-core = { opt-level = 3 }
 jpeg-encoder = { opt-level = 3 }

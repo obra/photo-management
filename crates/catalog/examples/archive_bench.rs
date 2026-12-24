@@ -1,0 +1,235 @@
+//! What a photographer's whole archive costs: twenty years of raws and JPEGs, a third or more of
+//! them shot in bursts, opened, searched, sorted, culled and saved.
+//!
+//! ```text
+//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000]
+//! ```
+//!
+//! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
+//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs.
+
+use std::time::Instant;
+
+use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+
+type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+/// Resident memory in MB (Linux only).
+fn rss_mb() -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
+}
+
+fn mem(what: &str) {
+    if let Some(mb) = rss_mb() {
+        println!("mem {what} {mb:.0}");
+    }
+}
+
+/// A small, repeatable random source.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        lightcraft_catalog::mix64(self.0)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+/// (camera, lenses, raw extension or JPEG, width, height, frames per second)
+const BODIES: &[(&str, &str, &str, u32, u32, u64)] = &[
+    ("Canon EOS 20D", "EF17-85mm f/4-5.6 IS USM", "CR2", 3504, 2336, 5),
+    ("Canon EOS 5D Mark II", "EF24-70mm f/2.8L USM", "CR2", 5616, 3744, 4),
+    ("NIKON CORPORATION NIKON D750", "70.0-200.0 mm f/2.8", "NEF", 6016, 4016, 6),
+    ("SONY ILCE-7RM4", "FE 85mm F1.4 GM", "ARW", 9504, 6336, 10),
+    ("SONY ILCE-1", "FE 200-600mm F5.6-6.3 G OSS", "ARW", 8640, 5760, 30),
+    ("Apple iPhone 14 Pro", "iPhone 14 Pro back triple camera 6.86mm f/1.78", "JPEG", 4032, 3024, 1),
+];
+
+/// The archive's photos: shoots on some days of twenty years, in capture order.
+fn archive(n: u64) -> Vec<Photo> {
+    let mut r = Rng(42);
+    let mut out = Vec::with_capacity(n as usize);
+    let mut day = 0i64;
+    let start = 1_104_537_600i64; // 2005-01-01
+    while (out.len() as u64) < n {
+        day += 1 + r.below(3) as i64;
+        let era = ((day as usize) * BODIES.len() / 7300).min(BODIES.len() - 1);
+        let body = &BODIES[if r.below(5) == 0 { BODIES.len() - 1 } else { era }];
+        let mut at = (start + (day % 7300) * 86_400 + 8 * 3600) * 1000;
+        let shots = 20 + r.below(700);
+        let mut s = 0;
+        while s < shots && (out.len() as u64) < n {
+            // a third of the presses are bursts
+            let burst = if r.below(3) == 0 { 3 + r.below(18) } else { 1 };
+            at += 2_000 + r.below(90_000) as i64;
+            for f in 0..burst {
+                if out.len() as u64 >= n {
+                    break;
+                }
+                let i = out.len() as u64;
+                let t = at + f as i64 * 1000 / body.5.max(1) as i64;
+                let iso = lightcraft_catalog::dates::civil(t.div_euclid(1000));
+                let captured = format!("{iso}.{:03}", t.rem_euclid(1000));
+                let raw = body.2 != "JPEG";
+                let ext = if raw { body.2 } else { "JPG" };
+                let name = format!("IMG_{:04}.{ext}", i % 10_000);
+                let path = format!("/Volumes/Archive/Photos/{}/{}/{name}", &iso[..4], &iso[..10]);
+                let mut p = Photo::new(PhotoId(i + 1), Source::File { path }, &name, body.2, body.3, body.4, "2026-01-01T00:00:00");
+                p.kind = if raw { MediaKind::Raw } else { MediaKind::Image };
+                p.file_size = if raw { 25_000_000 } else { 4_000_000 } + r.below(9_000_000);
+                p.captured = Some(captured);
+                p.content_hash = Some(format!("{:032x}", lightcraft_catalog::mix64(i)));
+                p.meta.camera = body.0.into();
+                p.meta.lens = body.1.into();
+                p.meta.focal_mm = Some(35.0 + r.below(60) as f32);
+                p.meta.aperture = Some(2.8);
+                p.meta.shutter = "1/250".into();
+                p.meta.exposure_time = Some(0.004);
+                p.meta.iso = Some(100 << r.below(6));
+                p.meta.serial_number = format!("0{}", era * 1_234_567);
+                if raw {
+                    p.as_shot_wb = Some((5200.0, 3.0));
+                    p.develop = std::sync::Arc::new(p.import_defaults());
+                }
+                if r.below(4) == 0 {
+                    p.meta.keywords = vec![format!("subject {}", r.below(800)), "places|italy|rome".into()];
+                }
+                if r.below(3) == 0 {
+                    p.meta.gps = Some((41.0 + r.below(100_000) as f64 * 1e-5, 12.0 + r.below(100_000) as f64 * 1e-5));
+                }
+                p.rating = if r.below(12) == 0 { 1 + r.below(5) as u8 } else { 0 };
+                p.flag = match r.below(20) {
+                    0 => Flag::Pick,
+                    1..=5 => Flag::Reject,
+                    _ => Flag::None,
+                };
+                out.push(p);
+                s += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Best of three.
+fn time<T>(what: &str, mut f: impl FnMut() -> T) -> T {
+    let t = Instant::now();
+    let mut last = f();
+    let mut best = ms(t);
+    if best < 4_000.0 {
+        for _ in 0..2 {
+            let t = Instant::now();
+            last = f();
+            best = best.min(ms(t));
+        }
+    }
+    println!("bench {what} {best:.2}");
+    last
+}
+
+fn once<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let r = f();
+    println!("bench {what} {:.2}", ms(t));
+    r
+}
+
+fn main() -> Res<()> {
+    let mut args = std::env::args().skip(1);
+    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos]")?);
+    let n: u64 = args.next().map_or(Ok(1_000_000), |a| a.parse())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    mem("start");
+    {
+        let photos = once("generate", || archive(n));
+        let mut cat = Catalog::new();
+        once("add_all", || -> Res<()> {
+            for p in photos {
+                cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+            }
+            Ok(())
+        })?;
+        mem("built");
+        let (mut j, _, _) = Journal::open(Box::new(FsStore::open(&dir)?))?;
+        once("snapshot_first", || j.snapshot(&cat))?;
+        println!("size snapshot_bytes_per_photo {:.0}", j.snapshot_bytes() as f64 / n as f64);
+        mem("after_snapshot");
+    }
+    mem("dropped");
+    let store = FsStore::open(&dir)?;
+    let (mut j, mut cat, _) = once("open", || Journal::open(Box::new(store)))?;
+    mem("opened");
+    assert_eq!(cat.len() as u64, n);
+
+    let all = Filter::default();
+    let sort = Sort::default();
+    let view = once("query_all_cold", || cat.query(&all, &sort));
+    time("query_all_capture_date", || cat.query(&all, &sort));
+    time("query_all_file_name", || cat.query(&all, &Sort { key: SortKey::FileName, ..sort }));
+    time("query_all_rating", || cat.query(&all, &Sort { key: SortKey::Rating, ..sort }));
+    time("query_picks", || cat.query(&Filter { flag: Some(Flag::Pick), ..Default::default() }, &sort));
+    time("query_year", || cat.query(&Filter { date: Some("2016".into()), ..Default::default() }, &sort));
+    once("query_text_cold", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
+    mem("text_index");
+    time("query_text", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
+    time("query_field_iso", || cat.query(&Filter { text: "iso:>800 camera:sony".into(), ..Default::default() }, &sort));
+    time("count_rejects", || cat.count(&Filter { flag: Some(Flag::Reject), ..Default::default() }));
+    time("date_groups", || cat.date_groups());
+    time("date_runs", || cat.date_runs(&view, SortKey::CaptureDate, GroupBy::Day));
+    time("folder_tree", || cat.folder_tree());
+    time("keywords", || cat.keywords());
+    time("people", || cat.people());
+    time("arrange_stacks", || cat.arrange_stacks(&view));
+    time("burst_index", || cat.burst_index());
+    mem("queried");
+
+    // culling: one flag change and what the view has to do to follow it
+    let mid = view.get(view.len() / 2).copied().ok_or("empty archive")?;
+    let mut k = 0u32;
+    time("flag_one_apply", || {
+        k += 1;
+        cat.apply(Op::SetFlag { id: mid, flag: if k.is_multiple_of(2) { Flag::Pick } else { Flag::None } })
+    })?;
+    time("follow_one", || cat.follow(&view, &[mid], &all, &sort, None));
+    time("append_one_fsync", || j.append(&[Op::SetFlag { id: mid, flag: Flag::Pick }]))?;
+    let burst: Vec<PhotoId> = view.iter().skip(n as usize / 3).take(20).copied().collect();
+    time("commit_burst_20", || {
+        k += 1;
+        let ops = burst.iter().map(|id| Op::SetFlag { id: *id, flag: if k.is_multiple_of(2) { Flag::Reject } else { Flag::None } }).collect();
+        cat.apply(Op::Batch { ops })
+    })?;
+
+    // the same with every burst in a collapsed stack, as an archive of bursts has them
+    let mut by_time = cat.query(&all, &Sort { ascending: true, ..sort });
+    by_time.truncate(by_time.len() / 2);
+    let groups = cat.auto_stack_groups(&by_time, 1.0);
+    println!("size stacks {}", groups.len());
+    once("make_stacks", || -> Res<()> {
+        for group in groups {
+            let id = cat.alloc_stack_id();
+            cat.apply(Op::AddStack { stack: lightcraft_catalog::Stack { id, photos: group, collapsed: true } })?;
+        }
+        Ok(())
+    })?;
+    time("arrange_stacks_collapsed", || cat.arrange_stacks(&view));
+    time("key_press_catalog_total", || -> Res<Vec<PhotoId>> {
+        k += 1;
+        cat.apply(Op::SetFlag { id: mid, flag: if k.is_multiple_of(2) { Flag::Pick } else { Flag::None } })?;
+        let list = cat.follow(&view, &[mid], &all, &sort, None);
+        Ok(cat.arrange_stacks(&list))
+    })?;
+    once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_background_total", || j.wait())?;
+    mem("end");
+    drop(j);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

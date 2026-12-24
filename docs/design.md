@@ -1,0 +1,275 @@
+# Teststrip: design
+
+Teststrip is a photo manager for people with a lifetime of pictures: a million raws and JPEGs, many of them shot in
+bursts, most of them never culled. It is a fork of LightCraft (a pure-Rust photo library and non-destructive raw
+developer), so there is a full editor behind the culler. This document says what the fork adds, the rules it keeps, and
+the contracts between its parts. It is the source of truth for anyone changing them.
+
+The one-line position: **cull a lifetime, not just a shoot.**
+
+## 1. Rules that never bend
+
+1. **Original bytes are never written.** Files move only in an explicit, reviewed ceremony with a manifest and a way back.
+2. **The machine proposes; only the person decides.** No score ever writes a flag, a rating, a label, a sidecar or a
+   file. Machine reads are derived when shown, never stored as decisions, and never counted as progress.
+3. **Never claim more than was measured.** Below the noise floor the answer is "too close to call". Before a photo has
+   been measured the answer is "no read yet". When a read could not be made it says why ("no faces", "eyes too small
+   to read"). Silence is never dressed up as "good".
+4. **Capture order always.** Scores tint and mark; they never reorder the walk.
+5. **Hiding is loud.** Anything that narrows what is shown says how much it hides, permanently, next to what it shows.
+6. **One home per fact.** A number is worked out in one function and shown in one place.
+7. **A decision requires having seen the photo.** Return acts on a frame that was on screen at decision quality. Pressed
+   early it arms, and fires when the frame lands; any other key disarms it.
+8. **Undo takes back a gesture.** A stack commit, a board page and a cleanup each undo as one step, and undo puts you back
+   where you were.
+9. **Nothing slow in the frame path.** No scan, stat, decode or count over the library while drawing or handling a key.
+10. **A run is safe to leave.** Quit, crash or unplug the drive: decisions are in the catalog and the place is kept.
+
+## 2. Words
+
+| Word | Meaning |
+|---|---|
+| **photo** | One exposure. A raw and its camera JPEG are one photo (the raw leads; section 4.2) |
+| **stop** | What the walk stops at: a stack, or a photo on its own |
+| **stack** | Frames that belong together: a burst, a bracket, a look-alike re-shoot, or a stack made by hand |
+| **run** | A pass over a batch of photos, stop by stop. Any source can start one: a search, an import, a folder, a day |
+| **staged frame** | The photo on the stage |
+| **✦ recommended** | The one frame of a stack that measurably beats the others. At most one; often none |
+| **read** | What was measured about a photo: focus, motion, exposure, faces |
+| **verdict** | What the reads of a stack say when compared with each other |
+| **backlog** | Everything in the library that nobody has decided about |
+
+Interface words: photos (never "assets" or "images"), "Not analyzed yet", "too close to call", "Find Best Shots",
+"Cull These". Not in the interface: signals, provider, scope (as jargon), copilot, autopilot, pipeline names, raw floats.
+
+## 3. Shape
+
+```
+L1  cull    stops, the run, prefetch order, board pages, backlog, taste          pure; ids are u64
+L1  reads   focus, motion, exposure, look-alike hash, alignment, stack verdicts  pure; pixels in, facts out
+L3  catalog columns, stop index, raw+JPEG pairs, segmented storage               1M photos
+L3  preview pack files for thumbnails and cull previews
+L4  engine  cull.* reads.* archive.* commands, reads worker, stores, ingest
+L5  ui-egui the Cull view, review board, backlog, sources and lenses, archive views
+```
+
+Everything the interface does is an engine command, so the command line, MCP and tests can do it too.
+
+## 4. The catalog at a million photos
+
+### 4.1 Budgets (1,000,000 photos, a third of presses in bursts, release build, 4 cores)
+
+| Action | LightCraft 0.24 | Budget |
+|---|---|---|
+| Open the library | 20.4 s | under 4 s |
+| Snapshot after a cull | 9.7 s, whole library | under 0.5 s, only what changed |
+| Catalog bytes per photo on disk | 3,494 | under 500 |
+| All photos by capture date | 1,017 ms | under 60 ms |
+| Flag one photo and refresh the view | 319 ms | under 5 ms |
+| Collapse or expand one stack | full re-query | under 10 ms |
+| Memory once open | 2.2 GB | no more than that, with the columns |
+
+Measured by `crates/catalog/examples/archive_bench.rs`, which is also how changes are judged.
+
+### 4.2 One exposure, one photo
+
+A raw and a camera JPEG/HEIF with the same folder and stem, whose capture times agree when both are known and whose
+cameras agree when both are known, are one photo. The raw leads; the JPEG is its *companion*. This is a derived index
+(`Catalog::companion_of`, `Catalog::companions`), not a stored field. While pairing is on (the default for a library),
+companions are left out of every list and every count, flags/ratings/labels set on the lead are set on the companion too,
+and moves and cleanup carry both. An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never
+a companion.
+
+### 4.3 Stops
+
+One partition of the library, used by the grid, the run, navigation, search and counts. Built by `lightcraft_cull::stops`
+from plain facts; hand edits win. Order: capture time with fractions, then file number, then path.
+
+- **Same stack** when the same camera body (serial, else make and model) pressed again within `gap` (2 s by default), or within
+  4x the stack's own running median interval, up to 10 s; never across bodies or folders-with-different-days.
+- **Brackets** (exposure steps with different bias) are one stack even at a slower pace.
+- **Look-alike re-shoots** are joined when the look-alike hash says "same picture" and the gap is short of 5 minutes, or
+  when there is no capture time at all and the files are neighbours in one folder. Marked as such.
+- **By hand**: a stack in the catalog (`Stack`) is one stop whatever the clock says. `Break`/`Join` hints on a photo
+  (`Photo::stop_hint`) split a stack before a photo or glue it to the one before.
+- A stack longer than 400 frames or 5 minutes is cut at its longest pause.
+
+Every stop knows why it is one: `Single, Burst, Bracket, LookAlike, ByHand`.
+
+## 5. `lightcraft-cull` (L1, pure)
+
+`Key = u64` (the photo id). No I/O, no clock, no threads. Compiles for wasm.
+
+```rust
+pub mod stops {
+    pub struct Shot { pub key: Key, pub at_ms: Option<i64>, pub body: u32, pub folder: u32, pub number: Option<u32>,
+                      pub bias_thirds: Option<i8>, pub hint: Hint, pub hand: Option<u32> }
+    pub enum Hint { None, Break, Join }
+    pub struct Rules { pub gap_ms: i64, pub max_gap_ms: i64, pub max_frames: usize, pub max_span_ms: i64, pub reshoot_ms: i64 }
+    pub enum Why { Single, Burst, Bracket, LookAlike, ByHand }
+    /// Flat: frames of stop i are `frames[starts[i]..starts[i + 1]]`. 1M photos cost ~14 MB.
+    pub struct Stops { frames: Vec<Key>, starts: Vec<u32>, why: Vec<Why> }
+    impl Stops { pub fn len(&self)->usize; pub fn frames(&self, i: usize)->&[Key]; pub fn why(&self, i: usize)->Why;
+                 pub fn photos(&self)->usize; pub fn stacks(&self)->usize; pub fn photos_in_stacks(&self)->usize; ... }
+    /// `shots` in any order. `alike(a, b)` is Some(true) only when the pictures are known to look the same.
+    pub fn split(shots: &[Shot], rules: &Rules, alike: &dyn Fn(Key, Key) -> Option<bool>) -> Stops;
+    /// The stops of a subset, keeping the library's partition: a stop with some frames left out keeps the rest together.
+    pub fn restrict(stops: &Stops, keep: &dyn Fn(Key) -> bool) -> Stops;
+}
+
+pub mod run {
+    pub enum Mark { None, Pick, Reject }                       // the person's decision, nothing else
+    pub enum Scope { All, Undecided, Picks, Rejects, Skipped, NeverSeen }
+    pub struct Place { pub stop: u32, pub frame: u32 }
+    pub struct Counts { pub photos, pub stops, pub picked, pub rejected, pub undecided, pub skipped, pub never_seen }   // disjoint
+    pub struct Run { .. }                                      // stops, place, marks, seen, skipped, scope, auto_advance, land_on_best
+    pub enum Moved { To(Place), Edge, Finished }               // Edge: clamped, say so; Finished: walked past the last stop
+    impl Run {
+        pub fn new(stops: Stops, marks: impl Fn(Key) -> Mark) -> Run;
+        pub fn set_best(&mut self, stop: u32, best: Option<Key>);   // from verdicts; only affects where a stop is entered
+        pub fn next_stop / prev_stop / next_frame / prev_frame / go(&mut self, Place) / go_to(&mut self, Key) -> Moved;
+        pub fn skip(&mut self) -> Moved;                        // never decides
+        /// What Return means here. Does not change the run: the caller applies it to the catalog, then calls `committed`.
+        pub fn plan_commit(&self) -> Option<Commit>;            // Commit { stop, keep, was_rejected, also_kept: Vec<Key>, reject: Vec<Key>, single: bool }
+        pub fn decided(&mut self, key: Key, mark: Mark, advance: bool) -> Moved;
+        pub fn committed(&mut self) -> Moved;
+        pub fn sync(&mut self, changed: &[Key], marks: impl Fn(Key) -> Mark);   // decisions made elsewhere, undo, redo
+        pub fn drop_photos(&mut self, gone: &dyn Fn(Key) -> bool);
+        pub fn counts(&self) -> &Counts;                        // kept up to date, O(1)
+        pub fn warm(&self, stacks_ahead: usize) -> Vec<Key>;    // what to have ready, nearest need first
+        pub fn save(&self) -> Saved;  pub fn restore(stops: Stops, saved: &Saved, marks: ..) -> Run;
+    }
+}
+pub mod board;    // pages of stacks for the review board: rows, proposals, what a page commit would do
+pub mod backlog;  // shoots, their value, sittings, time left from the person's own pace
+pub mod taste;    // learns from committed stacks, on this machine; reports how often it agreed; breaks ties only
+```
+
+Behaviour, exactly:
+
+- **Entering a stop** lands on its recommended frame when `land_on_best` and it is in scope, else its first frame in scope.
+- **Frames** (up/down) clamp inside a stack; on a photo standing alone they walk to the next/previous photo, so no key is dead.
+- **Deciding** (P/X) with auto-advance goes to the next undecided frame after this one in the stack, then wraps to earlier
+  undecided ones, then to the next stop. Clearing (U) never advances. Without auto-advance nothing moves.
+- **Commit** (Return): the staged frame becomes a pick even if it was rejected; frames already picked stay picked; undecided
+  siblings become rejects; then the next stop. On a photo standing alone it is pick and advance.
+- **Skip** (Space) marks an undecided frame skipped and goes to the next frame in scope, then the next stop.
+- **Finishing** is walking past the last stop in scope, or running out of undecided photos.
+- **Counts** are disjoint and add up to the total, in this precedence: picked, rejected, never seen, skipped, undecided.
+- **Warm order**: the staged frame; the rest of its stack forward; then backward, nearest first; the landing frames of the next
+  three stops; the previous stop's landing frame; the siblings of the next stop.
+
+## 6. `lightcraft-reads` (L1, pure)
+
+Input is an upright sRGB picture at 2048 px long edge (camera preview, JPEG or render) plus face boxes and a focus point when
+known. Everything is compared **within a stack**, between frames from the same camera and the same kind of source; absolute
+words are used only at the extremes.
+
+```rust
+pub const VERSION: u16;
+pub struct Input<'a> { pub rgb: &'a [u8], pub width: usize, pub height: usize, pub faces: &'a [FaceIn], pub focus_point: Option<Rect> }
+pub fn measure(input: &Input) -> Frame;                       // tiles, noise, clipping, tone, hash, faces; kept in memory for the stack only
+pub struct Summary { .. }                                     // what is stored: ~64 bytes and the faces, serialisable, versioned
+pub fn align(a: &Frame, b: &Frame) -> Option<Shift>;          // phase correlation on a small luma plane
+pub fn compare(a: &Frame, b: &Frame) -> Option<Delta>;        // paired tiles, noise floor
+pub fn verdict(frames: &[&Frame]) -> Verdict;
+pub struct Verdict { pub best: Best, pub frames: Vec<FrameVerdict>, pub reason: Reason }
+pub enum Best { Clear(usize), Tied(Vec<usize>), Unread }
+pub struct FrameVerdict { pub standing: Option<f32> /* 1 best .. 0 worst */, pub issues: Vec<Issue> }
+pub enum Issue { SoftSubject, SoftFrame, CameraShake, SubjectMotion, BlownFace, BlownArea, TooDark, EyesClosed /* tentative */ , .. }
+```
+
+- Focus is pooled two-scale gradient energy per tile, noise-corrected, so contrast and exposure cancel out.
+- The region judged: eyes, face, focus point, sharpest connected area, whole frame, in that order. The one used is recorded and shown.
+- A frame beats another only if the median paired difference exceeds both a fixed floor and 2.5 standard errors.
+- Issues come first, then focus. No weighted sum: a sum hides which read decided.
+- The reason is data (`Sharper { percent: Option<u8>, over: usize }`, `OthersHaveIssues`, `TooClose { tied }`, `OnlyOneRead`), turned into words in one place.
+
+## 7. Engine
+
+### 7.1 Run commands
+
+`cull.start {ids?, name?, source?, order?: capture|backlog}`, `cull.state`, `cull.runs`, `cull.resume {run?}`, `cull.close`, `cull.discard {run}`,
+`cull.nextStop`, `cull.previousStop`, `cull.nextFrame`, `cull.previousFrame`, `cull.go {photo|stop, frame?}`, `cull.skip`,
+`cull.pick`, `cull.reject`, `cull.clear`, `cull.rate {rating}`, `cull.label {label}`, `cull.commit {photo?}`,
+`cull.scope {scope?}`, `cull.option {autoAdvance?, landOnBest?, plain?}`, `cull.summary`, `cull.keep {left|right}` (A/B),
+`cull.board {page?, rows?}`, `cull.boardCommit {rows: [{stop, keep: [ids]}]}`, `cull.splitStack {photo}`, `cull.joinStack {photo}`,
+`backlog.shoots {by?, order?}`, `backlog.summary`, `backlog.sitting {minutes?, order?}` (starts a run).
+
+A run lives beside the library in `cull-runs/`: its membership once, its place often. Decisions are ordinary flags in the
+catalog, so losing a run file loses only the place.
+
+### 7.2 Reads
+
+A background worker reads the photos that matter first: the staged stack, the rest of the run, new imports, then the library.
+One decode makes everything: the cull preview, the thumbnail and the reads. Results go to `reads/` beside the library, keyed by
+photo and content and versioned; never to the catalog, its log or the undo history. `reads.state`, `reads.scan {ids?, wait?}`,
+`reads.of {id}`, `reads.pause {on}`.
+
+### 7.3 Archive
+
+- **Adding an archive in place** reads headers only, streams, survives a hung drive, has no entry limit, skips system folders,
+  resumes, and never loses count: found = added + already here + refused (with reasons).
+- **Volumes** have an identity. A photo on an unplugged drive is offline, not missing; browsing, searching and culling keep working.
+- **Integrity**: a full checksum per file, re-verified slowly and resumably; a changed file whose date did not change is reported as damage.
+- **Duplicates** across the whole library: same bytes, and same picture re-saved. Never auto-rejected.
+- **Cleanup**: a ceremony over photos the person rejected. Exact list, bytes per drive, warnings (last copy, rated, edited, the only
+  photo of a person), move to Trash or a folder, manifest written before anything moves, put back later, across restarts.
+- **Library backups**: rolling, verified, incremental copies of the catalog.
+
+`archive.volumes`, `archive.storage {by}`, `archive.verify {scope?}`, `archive.duplicates {kind}`, `archive.cleanupPlan {ids?}`,
+`archive.cleanup {plan, to}`, `archive.putBack {receipt}`, `archive.receipts`, `library.backupNow`.
+
+## 8. Interface
+
+### 8.1 Sources and lenses
+
+Pick **what** in the sidebar (all photos, the backlog, imports, folders, albums, dates, a search) and **how** at the top (Cull, Grid,
+Loupe, Compare, Map, People). Changing one never changes the other; filters stay on. A line under the search box always accounts for
+the current source: `854 photos · 326 stacks · 15 picked · 5 rejected · 12 skipped · 834 to go · 11 hidden by filters`.
+
+### 8.2 The Cull view
+
+```
++---------+-------------------------------------------+------------+
+| STACK   |                                           | FACES      |
+| rail    |                  STAGE                    | cards      |
+| current |             the photo, nothing else       +------------+
+| stack   |                                           | WHOLE PHOTO|
++---------+-------------------------------------------+------------+
+| RUN STRIP: one item per stop                                     |
+| 47 of 211 · stack 12 of 63 · frame 3 of 17 · name  [progress]    |
+| key hints                                                        |
++------------------------------------------------------------------+
+```
+
+- Left: only the stack being worked on, in capture order; standing as a tint on the bottom edge; ✦ on the recommendation; decisions as
+  letter and tint. Header is machine facts: `IMG_0412–0417 · 6 · 14:02`.
+- Right: machine reads and nothing else. Space is reserved, so nothing moves between frames.
+- Bottom: where you are in the run. Progress counts decisions the person made.
+- It starts with a card (what is in the batch, what to show, two switches) and ends with a card (what was picked, rejected, left, skipped,
+  never seen; each a key away; what to do with picks and rejects).
+
+### 8.3 Keys in the Cull view
+
+Right/L, Left/H stops · Down/J, Up/K frames · Space skip · P pick · X reject · U clear · Return keep this, reject the rest, next ·
+1-5/0 stars · 6-9/V colour labels, `-` clears · Z 100 %, locked across the stack · Shift+Z next face · I photo details · / reads panel ·
+F background faces · A auto-advance · S what to show · G stack as a grid · C compare · B side by side, `,` keep left `.` keep right ·
+R review board · Backspace or Ctrl/Cmd+Z undo · ? all keys · Esc back. All can be changed. Everything also has a pointer target.
+
+### 8.4 The review board
+
+Many stacks on a page, one row each. A row with a clear recommendation has it outlined as the proposed keep; a row that is too close to
+call has none and must be chosen. Arrow keys move, Space toggles a keep, Return commits the page: only rows that were on screen, and only
+rows with a keep, as one undo step. Rows without a keep are left alone and stay in the backlog.
+
+### 8.5 The backlog
+
+A calendar of the library, one cell per day, coloured by how much is undecided. Click a day to cull it. Beside it: the next sitting
+("10 minutes: 38 stacks from March 2016"), hours left at the person's own pace, and gigabytes held by rejects.
+
+## 9. What stays LightCraft
+
+Developing, export, maps, people, albums, keywords, Lightroom import and MCP are inherited. Crates keep their `lightcraft-` names so
+upstream fixes merge. Upstream's commands, tests and file formats keep working; a LightCraft library opens here (it is upgraded, and the
+old files are kept). The product name is one constant, `lightcraft_engine::product::NAME`.

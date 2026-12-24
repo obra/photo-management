@@ -61,23 +61,22 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 37. You SHOULD answer review requests within 3 days. You SHOULD merge `main` into your PR only when a reviewer or maintainer asks, so a push doesn't needlessly rerun CI and reset reviews; a conflict alone is not a reason.
 
 ## This repository
-<!-- craft-agents:end -->
-
-LightCraft is a clean-room, open-source, pure-Rust photo library and non-destructive raw developer, native on macOS, Windows and Linux, and on the web through WASM. Sibling projects: pdfcraft, photocraft, vectorcraft, filmcraft.
+Teststrip: a photo manager for archives of a million raws and JPEGs, many of them in bursts. It is a fork of LightCraft (storytold/lightcraft), a clean-room, pure-Rust photo library and non-destructive raw developer. `docs/design.md` says what the fork adds, the product rules, the words the interface uses and the contracts between its parts; read it before changing anything it covers. Crates keep their `lightcraft-` names so upstream fixes merge.
 
 ### Layout
-L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
+L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos), `cull` (stops, runs, backlog; no pixels), `reads` (focus, motion, exposure, verdicts) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
 
 ### Checks
 - `cargo xtask ci --quick` runs fmt, clippy and the tests of the packages your branch changed, plus layers, assets, parity and the wasm check when they apply. `cargo xtask ci` is the full run; `cargo xtask layers`, `assets`, `parity`, `roots` and `wasm` run one check.
-- CI has a Windows leg (`.github/workflows/ci-windows.yml`): it runs when a pull request touches Windows-only code, and on pull requests labelled `full-ci`.
+- CI is `.github/workflows/ci.yml`: Linux only, on `main`, on pull requests when they leave draft, and on pull requests labelled `ci`. `--quick` needs `--base <the last upstream merge>` while `origin/main` is behind the fork.
+- A million-photo benchmark: `cargo run --release -p lightcraft-catalog --example archive_bench -- <empty folder> 1000000`.
 - Tests that cannot run here call `lightcraft_testkit::skip!(Gpu, "why")`; `cargo xtask ci` lists the skips.
 - The crash-input sweeps are in `crates/mcp/tests/it/e2e.rs` and `apps/lightcraft-cli/tests/`.
 - `cargo xtask roots` checks the `#![deny(clippy::unwrap_used, ...)]` and `#![forbid(unsafe_code)]` crate-root attributes; crates use `[lints] workspace = true`.
 
 ### Paths and conventions
 - `unsafe` is allowed only in `crates/sysmem` and `crates/wincolor`.
-- Attribution file: `assets/ATTRIBUTION.md`; `cargo xtask assets` checks it. Brand files in `docs/brand/` are trademarks under `docs/brand/LICENSE-brand.txt`.
+- Attribution file: `assets/ATTRIBUTION.md`; `cargo xtask assets` checks it. The ArtCraft marks are trademarks and are not in this fork; plain text may say it is based on LightCraft by the ArtCraft team.
 - Fonts come from storytold/craft-fonts through `CRAFT_FONTS_DIR`; Inter in `assets/fonts/` is the one font kept here. Releases set `CRAFT_FONTS_REQUIRED=1`.
 - Test corpora: `cargo xtask corpus --download` into the gitignored `corpus/`; shared PSDs are in storytold/photocraft-corpus.
 - Contributor credits: `docs/contributors.md`.

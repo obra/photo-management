@@ -5744,6 +5744,7 @@ dependencies = [
  "crc32fast",
  "dhat",
  "libc",
+ "lightcraft-cull",
  "lightcraft-develop",
  "lightcraft-geom",
  "lightcraft-meta",
@@ -5751,6 +5752,7 @@ dependencies = [
  "lightcraft-testkit",
  "lightcraft-wincolor",
  "log",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rustix 1.1.6",
  "serde",
@@ -5815,6 +5817,15 @@ dependencies = [
  "lightcraft-geom",
  "proptest",
  "serde",
+]
+
+[[package]]
+name = "lightcraft-cull"
+version = "0.24.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5890,6 +5901,7 @@ dependencies = [
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",
+ "lightcraft-cull",
  "lightcraft-denoise",
  "lightcraft-denoise-core",
  "lightcraft-develop",
@@ -5905,6 +5917,7 @@ dependencies = [
  "lightcraft-preview",
  "lightcraft-raster",
  "lightcraft-raw",
+ "lightcraft-reads",
  "lightcraft-scenes",
  "lightcraft-segment",
  "lightcraft-slideshow",
@@ -5918,6 +5931,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "unicode-normalization",
  "unicode-segmentation",
@@ -6142,6 +6156,14 @@ dependencies = [
  "serde",
  "sha2 0.11.3",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lightcraft-reads"
+version = "0.24.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
