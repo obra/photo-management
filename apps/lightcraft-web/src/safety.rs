@@ -212,7 +212,7 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
     opts.set_type("application/zip");
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|e| format!("{e:?}"))?;
     let day: String = String::from(js_sys::Date::new_0().to_iso_string()).chars().take(10).collect();
-    deliver(format!("lightcraft-library-backup-{day}.zip"), blob).await?;
+    deliver(format!("{}-library-backup-{day}.zip", lightcraft_engine::product::PROGRAM), blob).await?;
     Ok((originals, bytes + tail.len() as f64))
 }
 
