@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lightcraft_cull::Key;
 use lightcraft_cull::stops::{Hint, Rules, Shot, Stops, When, Why, looks_alike, restrict, split};
 use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 
-use crate::library::{Library, choice, edits, library, small_rules};
+use crate::library::{Edit, Library, choice, edits, library, small_rules};
 
 /// The partition as plain lists.
 fn lists(stops: &Stops) -> Vec<(Vec<Key>, Why, Option<When>)> {
@@ -293,6 +294,26 @@ fn joining_two_halves_of_a_cut_stack_undoes_that_cut_and_no_other() {
     let stops = split(&joined, &rules, &|_, _| None);
     assert_eq!(groups(&stops), [halves[0].clone(), [halves[1].clone(), halves[2].clone()].concat(), halves[3].clone()]);
     assert_eq!((stops.why(0), stops.why(1)), (Why::Burst, Why::ByHand));
+}
+
+#[test]
+fn replacing_ends_when_an_undated_photo_asks_for_a_stop_that_is_going() {
+    let mut library = Library::default();
+    for key in 0..9 {
+        library.apply(&Edit::Put(shot(key, 0), None));
+    }
+    library.apply(&Edit::Put(Shot { at_ms: None, hand: Some(0), ..shot(9, 0) }, None));
+    let mut stops = library.split(&small_rules());
+    let edits = [Shot { at_ms: None, number: Some(0), hint: Hint::Join, ..shot(24, 0) }, Shot { at_ms: None, folder: 1, ..shot(0, 0) }];
+    let changed = edits.map(|shot| library.apply(&Edit::Put(shot, None)));
+    let asked = Cell::new(0);
+    let facts = |key: Key| {
+        asked.set(asked.get() + 1);
+        assert!(asked.get() < 1_000, "it goes on for ever");
+        library.shots.get(&key).copied()
+    };
+    stops.replace(&changed, &facts, &|a, b| library.alike(a, b));
+    assert_eq!(lists(&stops), lists(&library.split(&small_rules())));
 }
 
 #[test]

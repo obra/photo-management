@@ -127,7 +127,8 @@ impl Stops {
         touched
     }
 
-    /// Grows each touched place to the nearest clean ones, and puts together what then meets.
+    /// Grows each touched place to the nearest clean ones, and puts together what then meets: there is always a stop between
+    /// two stretches.
     fn stretches(&self, touched: &mut [Touched], change: &Change) -> Vec<Stretch> {
         touched.sort_unstable();
         let mut stretches: Vec<Stretch> = Vec::new();
@@ -154,13 +155,13 @@ impl Stops {
             while !self.clean(to, change) {
                 to += 1;
             }
-            match stretches.last_mut() {
-                Some(last) if from <= last.stops.end => {
-                    last.stops = last.stops.start.min(from)..last.stops.end.max(to);
-                    last.shots.extend(touch.shot);
-                }
-                _ => stretches.push(Stretch { stops: from..to, shots: touch.shot.into_iter().collect() }),
+            let mut stretch = Stretch { stops: from..to, shots: touch.shot.into_iter().collect() };
+            // It can reach back over several. None may be left touching another, or `replace` would never be done.
+            while let Some(before) = stretches.pop_if(|before| stretch.stops.start <= before.stops.end) {
+                stretch.stops = before.stops.start.min(stretch.stops.start)..before.stops.end.max(stretch.stops.end);
+                stretch.shots.extend(before.shots);
             }
+            stretches.push(stretch);
         }
         stretches
     }
