@@ -51,12 +51,10 @@ impl Rect {
     }
 }
 
-/// A face as the detector gave it.
+/// A face as the detector gave it. Boxes it is not sure of are better left out: every face here counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FaceIn {
     pub rect: Rect,
-    /// The detector's confidence, 0..1.
-    pub score: f32,
     /// Eye on the left of the picture, eye on the right, nose tip, mouth corner on the left, mouth corner on the right,
     /// in fractions of the picture. Without them only the light and the sharpness of the whole face can be read.
     pub landmarks: Option<[(f32, f32); 5]>,

@@ -25,11 +25,12 @@ mod summary;
 mod tone;
 mod track;
 mod verdict;
+pub mod words;
 
 pub use align::Shift;
 pub use compare::{Delta, Region, align, compare};
 pub use faces::{FaceCard, Version};
-pub use hash::{LOOK_ALIKE, SAME_PICTURE, apart};
+pub use hash::{LOOK_ALIKE, apart};
 pub use input::{About, FaceIn, Input, Rect, Source};
 pub use measure::{Frame, SMALLEST, measure};
 pub use smear::Softness;

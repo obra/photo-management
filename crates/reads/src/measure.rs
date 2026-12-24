@@ -96,7 +96,8 @@ fn exposure(out: &mut Frame, tone: &Tone, small: &Plane) {
     s.blown = pack_share(tone.share(&Rect::WHOLE, Lost::Blown));
     s.black = pack_share(tone.share(&Rect::WHOLE, Lost::Black));
     s.blown_area = pack_share(tone.largest(Lost::Blown));
-    s.subject_blown = pack_share(out.focus_point.map_or(0.0, |r| tone.share(&r, Lost::Blown)));
+    let focused = |lost| pack_share(out.focus_point.map_or(0.0, |r| tone.share(&r, lost)));
+    (s.subject_blown, s.subject_black) = (focused(Lost::Blown), focused(Lost::Black));
 }
 
 fn inside(p: &Plane, r: &Rect) -> Vec<f32> {

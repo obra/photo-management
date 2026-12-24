@@ -42,7 +42,8 @@ impl<'a> Stack<'a> {
         let frame = |r: &Reading<'a>| if let Reading::Full(f) = r { Some(*f) } else { None };
         let pixels = full.then(|| readings.iter().map(frame).collect::<Vec<_>>());
         let fits = fitting(&summaries);
-        let main = summaries.iter().map(|s| s.map(|s| prominent(&s.faces.iter().map(|f| f.rect()).collect::<Vec<_>>())).unwrap_or_default()).collect();
+        let main =
+            summaries.iter().map(|s| s.map(|s| prominent(&s.faces.iter().map(|f| f.rect()).collect::<Vec<_>>())).unwrap_or_default()).collect();
         let mut out = Self { shifts: vec![None; summaries.len()], summaries, pixels, fits, middle: None, tracks: Vec::new(), main };
         out.line_up();
         out.tracks = follow(&out);
@@ -106,7 +107,8 @@ impl<'a> Stack<'a> {
             return None;
         }
         let main = |f: usize, n: usize| self.main[f].get(n).copied().unwrap_or(false);
-        let same: Vec<(usize, usize)> = self.tracks.iter().filter_map(|t| t.faces[i].zip(t.faces[j])).filter(|(a, b)| main(i, *a) || main(j, *b)).collect();
+        let same: Vec<(usize, usize)> =
+            self.tracks.iter().filter_map(|t| t.faces[i].zip(t.faces[j])).filter(|(a, b)| main(i, *a) || main(j, *b)).collect();
         match self.frame(i).zip(self.frame(j)) {
             Some((a, b)) => compare::between(a, b, self.shift(i, j), &same),
             None => stored(self.summary(i)?, self.summary(j)?, &same),
@@ -129,7 +131,16 @@ fn fitting(all: &[Option<&Summary>]) -> Vec<bool> {
 
 /// Two frames by their stored numbers: matching faces, then the focus point, then the coarse grid.
 fn stored(a: &Summary, b: &Summary, faces: &[(usize, usize)]) -> Option<Delta> {
-    let delta = |region, detail: f32, floor, tiles| Delta { region, detail, floor, tiles, elsewhere: false, softness: Softness::Unclear, around: None, shift: None };
+    let delta = |region, detail: f32, floor, tiles| Delta {
+        region,
+        detail,
+        floor,
+        tiles,
+        elsewhere: false,
+        softness: Softness::Unclear,
+        around: None,
+        shift: None,
+    };
     let on_faces: Vec<f32> = faces.iter().filter_map(|(i, j)| Some(unpack(a.faces.get(*i)?.detail)? - unpack(b.faces.get(*j)?.detail)?)).collect();
     if let Some(most) = on_faces.iter().copied().reduce(|p, q| if q.abs() > p.abs() { q } else { p }) {
         let split = on_faces.iter().any(|d| *d > STORED_FACE_FLOOR) && on_faces.iter().any(|d| *d < -STORED_FACE_FLOOR);

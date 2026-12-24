@@ -1,12 +1,12 @@
 //! Made-up photographs with a known truth: a scene is painted once, three times finer than the picture, and every shot of it
 //! is then taken with its own shift, turn, blur, exposure, grain and compression.
 
-use lightcraft_reads::{About, FaceIn, Input, Rect};
+use lightcraft_reads::{About, FaceIn, Frame, Input, Rect, measure};
 
 /// How much finer than the picture the scene is painted.
 const FINER: usize = 3;
 /// How much scene there is around the picture, on each side, as a share of the picture.
-const MARGIN: f32 = 0.14;
+pub const MARGIN: f32 = 0.14;
 
 #[derive(Clone)]
 pub struct Rng(u64);
@@ -216,63 +216,47 @@ impl Scene {
         });
     }
 
-    /// Paints a face looking at the camera: skin, hair, brows, eyes, nose and mouth. Returns the five landmarks in scene pixels.
-    pub fn face(&mut self, look: &Look) -> [(f32, f32); 5] {
-        let (cx, cy, d) = (look.x, look.y, look.apart);
-        let to = move |x: f32, y: f32| ((x - cx) / d, (y - cy) / d);
-        let soft = move |v: f32| (v * d / 1.5 + 0.5).clamp(0.0, 1.0);
-        let bumps = Bumps(look.seed);
-        let skin = move |x: f32, y: f32| {
-            let (u, v) = to(x, y);
-            let shade = 1.0 - 0.25 * u.abs() - 0.12 * (v - 0.4).abs() + 0.25 * bumps.at(u * 3.0, v * 3.0) + 0.16 * bumps.at(u * 14.0, v * 14.0);
-            look.skin * (shade + 0.2 * bumps.at(u * 40.0, v * 40.0)).max(0.2)
-        };
-        let area = |u0: f32, v0: f32, u1: f32, v1: f32| (cx + u0 * d, cy + v0 * d, cx + u1 * d, cy + v1 * d);
-        // Hair first, then the face over it.
-        self.paint(area(-1.7, -1.6, 1.7, 1.9), |x, y| {
-            let (u, v) = to(x, y);
-            let strand = bumps.at(u * 60.0 + v * 9.0, v * 4.0) + 0.5 * bumps.at(u * 25.0, v * 3.0);
-            (0.05 * (strand * 1.6).exp(), soft(1.0 - (u / 1.45).hypot((v - 0.2) / 1.7)))
-        });
-        self.paint(area(-1.3, -1.1, 1.3, 2.3), |x, y| {
-            let (u, v) = to(x, y);
-            (skin(x, y), soft(1.0 - (u / 1.12).hypot((v - 0.55) / 1.5)))
-        });
-        for side in [-0.5, 0.5] {
-            self.paint(area(side - 0.35, -0.45, side + 0.35, -0.18), |x, y| {
-                let (u, v) = to(x, y);
-                let arch = -0.33 + (u - side).powi(2) * 0.6;
-                let hair = 0.5 + 0.5 * bumps.at(u * 50.0 + v * 30.0, v * 12.0);
-                (look.skin * 0.18, soft(0.05 - (v - arch).abs()) * soft(0.28 - (u - side).abs()) * hair)
-            });
-            self.eye(look, side);
-            self.paint(area(side * 0.24 - 0.08, 0.56, side * 0.24 + 0.08, 0.66), |x, y| {
-                let (u, v) = to(x, y);
-                (look.skin * 0.15, soft(0.05 - (u - side * 0.24).hypot((v - 0.61) * 1.8)))
-            });
+    /// Paints a face looking at the camera, eyes and mouth as asked. Returns the five landmarks in scene pixels.
+    pub fn face(&mut self, head: &Head, look: &Look) -> [(f32, f32); 5] {
+        let (x0, y0) = ((look.x - head.x) as isize, (look.y - head.y) as isize);
+        for y in 0..head.h {
+            for x in 0..head.w {
+                let (light, k) = head.data[y * head.w + x];
+                let (sx, sy) = (x0 + x as isize, y0 + y as isize);
+                if k > 0.0 && sx >= 0 && sy >= 0 && (sx as usize) < self.w && (sy as usize) < self.h {
+                    let old = &mut self.light[sy as usize * self.w + sx as usize];
+                    *old += (light - *old) * k;
+                }
+            }
         }
+        let (cx, cy, d) = (x0 as f32 + head.x, y0 as f32 + head.y, head.apart);
+        for side in [-0.5, 0.5] {
+            self.eye((cx + side * d, cy), head, look.open);
+        }
+        let soft = move |v: f32| (v * d / 1.5 + 0.5).clamp(0.0, 1.0);
         let wide = 0.38 * (1.0 + 0.3 * look.smile);
-        self.paint(area(-0.6, 0.85, 0.6, 1.3), |x, y| {
-            let (u, v) = to(x, y);
+        self.paint((cx - 0.6 * d, cy + 0.85 * d, cx + 0.6 * d, cy + 1.3 * d), |x, y| {
+            let (u, v) = ((x - cx) / d, (y - cy) / d);
             let bend = 1.05 - 0.12 * look.smile * (u / wide).powi(2);
             let lips = soft(0.09 * (1.0 - (u / wide).powi(2)).max(0.0) - (v - bend).abs());
             let line = soft(0.018 - (v - bend).abs()) * soft(wide - u.abs());
-            (look.skin * (0.55 - 0.4 * line), lips.max(line))
+            (head.skin * (0.55 - 0.4 * line), lips.max(line))
         });
-        [(-0.5, 0.0), (0.5, 0.0), (0.0, 0.53), (-wide, 1.05 - 0.12 * look.smile), (wide, 1.05 - 0.12 * look.smile)].map(|(u, v)| (cx + u * d, cy + v * d))
+        let mouth = 1.05 - 0.12 * look.smile;
+        [(-0.5, 0.0), (0.5, 0.0), (0.0, 0.53), (-wide, mouth), (wide, mouth)].map(|(u, v)| (cx + u * d, cy + v * d))
     }
 
-    fn eye(&mut self, look: &Look, side: f32) {
-        let (cx, cy, d) = (look.x + side * look.apart, look.y, look.apart);
+    fn eye(&mut self, (cx, cy): (f32, f32), head: &Head, open: f32) {
+        let (d, skin) = (head.apart, head.skin);
         let soft = move |v: f32| (v * d / 1.5 + 0.5).clamp(0.0, 1.0);
         let to = move |x: f32, y: f32| ((x - cx) / d, (y - cy) / d);
         let area = (cx - 0.3 * d, cy - 0.2 * d, cx + 0.3 * d, cy + 0.2 * d);
         // The lids meet 0.04 below the middle of the open eye.
-        let half = 0.085 * look.open;
+        let half = 0.085 * open;
         let lid = move |u: f32| (1.0 - (u / 0.21).powi(2)).max(0.0);
         self.paint(area, |x, y| {
             let (u, v) = to(x, y);
-            let (upper, lower) = (0.035 - (half + 0.035 * look.open) * lid(u), 0.035 + half * 0.5 * lid(u));
+            let (upper, lower) = (0.035 - (half + 0.035 * open) * lid(u), 0.035 + half * 0.5 * lid(u));
             let r = u.hypot(v + 0.005);
             let glint = (u + 0.03).hypot(v + 0.035) < 0.016;
             let ball = if glint {
@@ -288,13 +272,13 @@ impl Scene {
         });
         self.paint(area, |x, y| {
             let (u, v) = to(x, y);
-            let upper = 0.035 - (half + 0.035 * look.open) * lid(u) + (1.0 - look.open) * 0.03 * lid(u);
-            (look.skin * 0.08, soft(0.014 - (v - upper).abs()) * soft(0.23 - u.abs()))
+            let upper = 0.035 - (half + 0.035 * open) * lid(u) + (1.0 - open) * 0.03 * lid(u);
+            (skin * 0.08, soft(0.014 - (v - upper).abs()) * soft(0.23 - u.abs()))
         });
         self.paint(area, |x, y| {
             let (u, v) = to(x, y);
             let crease = -0.075 - 0.05 * lid(u);
-            (look.skin * 0.55, 0.6 * soft(0.007 - (v - crease).abs()) * soft(0.2 - u.abs()))
+            (skin * 0.55, 0.6 * soft(0.007 - (v - crease).abs()) * soft(0.2 - u.abs()))
         });
     }
 
@@ -310,14 +294,20 @@ impl Scene {
         })
     }
 
-    /// A real picture as the scene: linear brightness of `rgb`, shot at a third of its size.
-    pub fn from_rgb(rgb: &[u8], w: usize, h: usize) -> Self {
-        let light = rgb
-            .chunks_exact(3)
-            .map(|p| 0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2]))
-            .collect();
-        let size = |n: usize| ((n / FINER) as f32 / (1.0 + 2.0 * MARGIN)) as usize / 2 * 2;
-        Self { w, h, frame: (size(w), size(h)), light, tint: vec![[1.0; 3]; TINTS * TINTS] }
+    /// The scene out of focus by `sigma` pixels of the picture.
+    pub fn softened(&self, sigma: f32) -> Self {
+        Self { light: gaussian(&self.light, self.w, self.h, sigma * FINER as f32), ..self.clone() }
+    }
+
+    /// Lays `other` over an oval around a place, all in fractions of the picture.
+    pub fn with(mut self, other: &Self, (x, y): (f32, f32), (rx, ry): (f32, f32)) -> Self {
+        let ((cx, cy), w) = (self.place(x, y), self.w);
+        let (rx, ry) = (rx * (self.frame.0 * FINER) as f32, ry * (self.frame.1 * FINER) as f32);
+        self.paint((cx - rx, cy - ry, cx + rx, cy + ry), |px, py| {
+            let edge = 1.0 - ((px - cx) / rx).hypot((py - cy) / ry);
+            (other.light[py as usize * w + px as usize], (edge * 8.0).clamp(0.0, 1.0))
+        });
+        self
     }
 
     /// Scene pixels of a place given in fractions of the picture.
@@ -332,24 +322,63 @@ impl Scene {
     }
 }
 
-fn linear(v: u8) -> f32 {
-    let v = f32::from(v) / 255.0;
-    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-}
-
-/// A face to paint, in scene pixels.
+/// What changes about a face from frame to frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
-    /// Between the eyes.
+    /// Between the eyes, in scene pixels.
     pub x: f32,
     pub y: f32,
-    pub apart: f32,
     /// 1 for open eyes, 0 for closed ones.
     pub open: f32,
     pub smile: f32,
+}
+
+/// Skin, hair, brows and nose of one person, painted once: brightness and cover.
+pub struct Head {
+    w: usize,
+    h: usize,
+    /// Between the eyes.
+    x: f32,
+    y: f32,
+    /// Distance between the eyes in scene pixels.
+    apart: f32,
     /// Brightness of the skin in linear light.
-    pub skin: f32,
-    pub seed: u64,
+    skin: f32,
+    data: Vec<(f32, f32)>,
+}
+
+impl Head {
+    pub fn new(apart: f32, skin: f32, seed: u64) -> Self {
+        let d = apart;
+        let soft = move |v: f32| (v * d / 1.5 + 0.5).clamp(0.0, 1.0);
+        let bumps = Bumps(seed);
+        let (w, h) = ((3.4 * d) as usize, (3.6 * d) as usize);
+        let (x, y) = (1.7 * d, 1.6 * d);
+        let mut data = Vec::with_capacity(w * h);
+        for i in 0..w * h {
+            let (u, v) = (((i % w) as f32 - x) / d, ((i / w) as f32 - y) / d);
+            let hair = soft(1.0 - (u / 1.45).hypot((v - 0.2) / 1.7));
+            if hair <= 0.0 {
+                data.push((0.0, 0.0));
+                continue;
+            }
+            let strand = bumps.at(u * 60.0 + v * 9.0, v * 4.0) + 0.5 * bumps.at(u * 25.0, v * 3.0);
+            let mut light = 0.05 * (strand * 1.6).exp();
+            let mut mix = |value: f32, k: f32| light += (value - light) * k;
+            let face = soft(1.0 - (u / 1.12).hypot((v - 0.55) / 1.5));
+            if face > 0.0 {
+                let shade = 1.0 - 0.25 * u.abs() - 0.12 * (v - 0.4).abs() + 0.25 * bumps.at(u * 3.0, v * 3.0) + 0.16 * bumps.at(u * 14.0, v * 14.0);
+                mix(skin * (shade + 0.2 * bumps.at(u * 40.0, v * 40.0)).max(0.2), face);
+                let side = u.abs() - 0.5;
+                let arch = -0.33 + side.powi(2) * 0.6;
+                let brow = 0.5 + 0.5 * bumps.at(u * 50.0 + v * 30.0, v * 12.0);
+                mix(skin * 0.18, soft(0.05 - (v - arch).abs()) * soft(0.28 - side.abs()) * brow);
+                mix(skin * 0.15, soft(0.05 - (u.abs() - 0.12).hypot((v - 0.61) * 1.8)));
+            }
+            data.push((light, hair));
+        }
+        Self { w, h, x, y, apart, skin, data }
+    }
 }
 
 /// Smooth random values at any place, always the same for the same seed.
@@ -397,11 +426,32 @@ pub struct Shot {
 
 impl Default for Shot {
     fn default() -> Self {
-        Self { dx: 0.0, dy: 0.0, turn: 0.0, zoom: 1.0, blur: 0.5, motion: (0.0, 0.0), stops: 0.0, balance: (1.0, 1.0), grain: 0.008, quality: 92, seed: 1 }
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            turn: 0.0,
+            zoom: 1.0,
+            blur: 0.5,
+            motion: (0.0, 0.0),
+            stops: 0.0,
+            balance: (1.0, 1.0),
+            grain: 0.008,
+            quality: 92,
+            seed: 1,
+        }
     }
 }
 
 impl Shot {
+    /// The shots of one stack: any camera, any light, any compression, never softer than a good lens.
+    pub fn any(rng: &mut Rng) -> Self {
+        Self { grain: rng.range(0.003, 0.025), quality: rng.range(75.0, 97.0) as u8, blur: rng.range(0.35, 0.6), ..Self::default() }
+    }
+
+    pub fn softer(&self, by: f32) -> Self {
+        Self { blur: self.blur.hypot(by), ..*self }
+    }
+
     /// Another press of the shutter: a new place, new grain, slightly different exposure and white balance.
     pub fn again(&self, rng: &mut Rng, reach: f32) -> Self {
         Self {
@@ -451,7 +501,7 @@ impl Shot {
         let d = (landmarks[1].0 - landmarks[0].0) * w;
         let (x, y) = ((landmarks[0].0 + landmarks[1].0) / 2.0, (landmarks[0].1 + landmarks[1].1) / 2.0);
         let rect = Rect { x0: x - 1.05 * d / w, y0: y - 0.95 * d / h, x1: x + 1.05 * d / w, y1: y + 1.75 * d / h };
-        FaceIn { rect, score: 0.9, landmarks: Some(landmarks), who: None }
+        FaceIn { rect, landmarks: Some(landmarks), who: None }
     }
 
     pub fn take(&self, s: &Scene) -> Picture {
@@ -565,8 +615,8 @@ fn smear(src: &[f32], w: usize, h: usize, (len, angle): (f32, f32)) -> Vec<f32> 
 /// What JPEG does to brightness: every 8x8 block to frequencies, rounded with the standard table, and back.
 fn compress(rgb: &mut [f32], w: usize, h: usize, quality: u8) {
     const TABLE: [u8; 64] = [
-        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109,
-        103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+        16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37,
+        56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
     ];
     let q = f32::from(quality);
     let scale = if q < 50.0 { 50.0 / q } else { 2.0 - q / 50.0 };
@@ -609,4 +659,36 @@ fn compress(rgb: &mut [f32], w: usize, h: usize, quality: u8) {
             }
         }
     }
+}
+
+/// How one frame of a stack of portraits differs from the others.
+#[derive(Clone, Copy)]
+pub struct Pose {
+    pub open: f32,
+    pub smile: f32,
+    pub blur: f32,
+}
+
+pub const PLAIN: Pose = Pose { open: 1.0, smile: 0.0, blur: 0.0 };
+
+/// A stack of `people` side by side before a soft background, `apart` pixels between their eyes. They move a little from frame
+/// to frame, and so does the camera.
+pub fn portraits(rng: &mut Rng, frame: (usize, usize), apart: f32, people: usize, poses: &[Pose]) -> Vec<Frame> {
+    let mut back = Scene::blank(frame, 0.15);
+    back.noise(rng, 900.0, 150.0, 0.8);
+    let base = Shot::any(rng);
+    let heads: Vec<Head> = (0..people).map(|_| Head::new(apart * back.finer(), rng.range(0.08, 0.5), rng.next())).collect();
+    let shoot = |pose: &Pose| {
+        let mut scene = back.clone();
+        let shot = base.softer(pose.blur).again(rng, 30.0);
+        let mut faces = Vec::new();
+        for (i, head) in heads.iter().enumerate() {
+            let ((x, y), d) = (scene.place((i as f32 + 0.5) / people as f32, 0.45), apart * scene.finer());
+            let look = Look { x: x + rng.range(-0.15, 0.15) * d, y: y + rng.range(-0.15, 0.15) * d, open: pose.open, smile: pose.smile };
+            let marks = scene.face(head, &look);
+            faces.push(shot.found(&scene, &marks, rng, 1.6));
+        }
+        measure(&Picture { faces, ..shot.take(&scene) }.input())
+    };
+    poses.iter().map(shoot).collect()
 }

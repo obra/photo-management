@@ -3,7 +3,7 @@
 
 use crate::compare::{Delta, Region};
 use crate::exposure::{self, Light};
-use crate::faces::{FaceCard, cards};
+use crate::faces::{FaceCard, all_missed, cards};
 use crate::measure::Frame;
 use crate::smear::Softness;
 use crate::stack::Stack;
@@ -126,16 +126,29 @@ impl Best {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// Sharper than `over` others; `percent` stronger in fine detail than the next best, when the lead is far beyond chance.
-    Sharper { percent: Option<u8>, over: usize },
+    Sharper {
+        percent: Option<u8>,
+        over: usize,
+    },
     /// The others have problems this one has not; `issue` when it is the same one in all of them.
-    OthersHaveIssues { issue: Option<Issue>, over: usize },
-    TooClose { tied: usize },
+    OthersHaveIssues {
+        issue: Option<Issue>,
+        over: usize,
+    },
+    TooClose {
+        tied: usize,
+    },
     /// The focus is on different things, and nobody said which is the subject.
-    FocusMoved { tied: usize },
+    FocusMoved {
+        tied: usize,
+    },
     /// The frames do not show the same scene closely enough to compare.
     NotAlike,
     /// `read` of `of` frames are read. There is no verdict before all are.
-    StillReading { read: usize, of: usize },
+    StillReading {
+        read: usize,
+        of: usize,
+    },
     OnlyOneRead,
 }
 
@@ -179,10 +192,11 @@ pub struct Verdict {
 
 /// A difference in detail this large (natural logarithm) is plain to see at full size.
 pub(crate) const SOFT: f32 = 0.30;
-/// Detail of the sharpest tenth of a picture under which nothing in it is in focus, whatever it shows.
-const NOTHING_SHARP: f32 = 0.05;
-/// Evenness under which a picture is smeared, seen on its own.
-const SMEARED: f32 = 0.45;
+/// Detail of the sharpest tenth of a picture under which nothing in it is in focus, whatever it shows. Sharp photographs have
+/// 1.2 to 2.9; blurred by 5 px in 2048 they have 0.2 to 0.35.
+const NOTHING_SHARP: f32 = 0.35;
+/// Evenness under which a picture is smeared, seen on its own. Rows of roof tiles alone bring a sharp one down to 0.54.
+const SMEARED: f32 = 0.42;
 
 pub fn verdict(frames: &[&Frame]) -> Verdict {
     judge(&frames.iter().map(|f| Reading::Full(f)).collect::<Vec<_>>())
@@ -199,8 +213,7 @@ pub fn judge(readings: &[Reading]) -> Verdict {
     let lights = exposure::lights(&stack);
     let sharpness = Sharpness::of(&stack);
     let (faces, people) = cards(&stack);
-    let mut frames: Vec<FrameVerdict> =
-        faces.into_iter().enumerate().map(|(i, faces)| frame(&stack, i, faces, &lights[i], &sharpness)).collect();
+    let mut frames: Vec<FrameVerdict> = faces.into_iter().enumerate().map(|(i, faces)| frame(&stack, i, faces, &lights[i], &sharpness)).collect();
     for (i, f) in frames.iter_mut().enumerate() {
         let blink = f.faces.iter().any(|c| c.prominent && c.eyes.level == Some(Level::Poor));
         if blink {
@@ -253,7 +266,13 @@ impl Sharpness {
         let focus = 1.0 - (behind / 1.0).min(0.9);
         let trouble = issues.iter().any(|x| !x.is_tentative());
         let doubt = issues.iter().any(|x| x.is_tentative());
-        Some(if trouble { focus.min(0.3) } else if doubt { focus.min(0.7) } else { focus })
+        Some(if trouble {
+            focus.min(0.3)
+        } else if doubt {
+            focus.min(0.7)
+        } else {
+            focus
+        })
     }
 }
 
@@ -275,7 +294,8 @@ fn frame(stack: &Stack, i: usize, faces: Vec<FaceCard>, light: &Light, sharpness
         let gap = if stack.read() > 1 { Gap::Different } else { Gap::Alone };
         (Cue::none(gap), Cue::none(gap))
     };
-    let (focus, motion) = alone(summary, focus, motion, &mut issues);
+    let missed = all_missed(summary, &stack.main[i]);
+    let (focus, motion) = alone(summary, missed, (focus, motion), &mut issues);
     issues.sort_by_key(|i| *i as u8);
     issues.dedup();
     let region = delta.map(|d| d.region).or_else(|| sharpness.against.iter().flatten().map(|d| d.region).next());
@@ -284,11 +304,7 @@ fn frame(stack: &Stack, i: usize, faces: Vec<FaceCard>, light: &Light, sharpness
 
 fn too_little(s: &Summary) -> Option<Gap> {
     let (w, h) = s.size();
-    if usize::from(w.max(h)) < crate::measure::SMALLEST {
-        Some(Gap::SmallPicture)
-    } else {
-        s.detail().is_none().then_some(Gap::NoDetail)
-    }
+    if usize::from(w.max(h)) < crate::measure::SMALLEST { Some(Gap::SmallPicture) } else { s.detail().is_none().then_some(Gap::NoDetail) }
 }
 
 /// The problem behind a large difference in sharpness.
@@ -332,7 +348,7 @@ fn compared(behind: f32, delta: Option<Delta>, issue: Option<Issue>, others: boo
 }
 
 /// What can be said of a picture without any other: only the extremes, and they outrank being the best of a bad lot.
-fn alone(s: &Summary, focus: Cue, motion: Cue, issues: &mut Vec<Issue>) -> (Cue, Cue) {
+fn alone(s: &Summary, missed: bool, (focus, motion): (Cue, Cue), issues: &mut Vec<Issue>) -> (Cue, Cue) {
     let nothing_sharp = s.detail().is_some_and(|d| d < NOTHING_SHARP);
     let smeared = s.smear().is_some_and(|(evenness, _)| evenness < SMEARED);
     if smeared {
@@ -342,6 +358,12 @@ fn alone(s: &Summary, focus: Cue, motion: Cue, issues: &mut Vec<Issue>) -> (Cue,
     if nothing_sharp {
         if !issues.contains(&Issue::CameraShake) {
             issues.push(Issue::SoftFrame);
+        }
+        return (Cue::is(Level::Poor), motion);
+    }
+    if missed {
+        if !issues.contains(&Issue::SubjectMotion) {
+            issues.push(Issue::SoftSubject);
         }
         return (Cue::is(Level::Poor), motion);
     }
@@ -374,6 +396,10 @@ fn decide(stack: &Stack, lights: &[Light], sharpness: &Sharpness, frames: &[Fram
     let Some(start) = sharpness.leader.filter(|_| read > 1) else { return (Best::Unread, Reason::OnlyOneRead) };
     let (leader, against, won) = climb(stack, lights, start, &sharpness.against);
     let mut tied: Vec<usize> = (0..stack.len()).filter(|i| *i == leader || won[*i].is_none()).collect();
+    // One can be too close to the leader and still have a problem that another of them is far from having.
+    let outdone = |i: usize| tied.iter().any(|j| lights[*j].against(&lights[i]) == Ordering::Greater);
+    let worse: Vec<usize> = tied.iter().copied().filter(|i| *i != leader && outdone(*i)).collect();
+    tied.retain(|i| !worse.contains(i));
     if against.iter().all(Option::is_none) && won.iter().all(Option::is_none) {
         return (Best::Unread, Reason::NotAlike);
     }
@@ -381,7 +407,8 @@ fn decide(stack: &Stack, lights: &[Light], sharpness: &Sharpness, frames: &[Fram
     if tied.len() > 1 {
         let open: Vec<usize> = tied.iter().copied().filter(|i| !shut(i)).collect();
         if let [only] = open[..] {
-            return (Best::Clear(only), Reason::OthersHaveIssues { issue: Some(Issue::EyesClosed), over: stack.len() - 1 });
+            let same = tied.len() == stack.len();
+            return (Best::Clear(only), Reason::OthersHaveIssues { issue: same.then_some(Issue::EyesClosed), over: stack.len() - 1 });
         }
         let moved = tied.iter().any(|i| against[*i].is_some_and(|d| d.elsewhere));
         let tied_count = tied.len();

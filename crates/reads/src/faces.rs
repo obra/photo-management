@@ -5,7 +5,7 @@ use crate::exposure::{BLOWN_FACE, DARKER};
 use crate::face::EYES_TO_JUDGE;
 use crate::stack::Stack;
 use crate::stats::{median, rank};
-use crate::summary::{FaceSummary, unpack, unpack_level, unpack_share};
+use crate::summary::{FaceSummary, Summary, unpack, unpack_level, unpack_share};
 use crate::tone::stops;
 use crate::track::Track;
 use crate::verdict::{Cue, Gap, Level, Person, SOFT};
@@ -52,8 +52,9 @@ const NO_EYES: f32 = 55.0;
 /// Frames of a person needed before one of them can stand out.
 const ENOUGH_FRAMES: usize = 3;
 /// How far a face's own detail must fall behind the sharpest part of the picture before it is out of focus by itself.
-const MISSED: f32 = 1.5;
-const FACE_BLURRED: f32 = -0.45;
+const MISSED: f32 = 0.8;
+/// Detail that no face in focus is without: sharp portraits have 0.7 to 1.1, blurred by 3 px in 2048 they have 0.25 to 0.35.
+const FACE_BLURRED: f32 = 0.30;
 
 /// One face of the track being looked at.
 struct Seen<'a> {
@@ -64,7 +65,16 @@ struct Seen<'a> {
 
 pub(crate) fn cards(stack: &Stack) -> (Vec<Vec<FaceCard>>, Vec<Person>) {
     let none = Cue::none(Gap::NoRead);
-    let blank = FaceCard { person: None, prominent: false, version: Version::Unknown, eyes: none, sharpness: none, facing: none, light: none, bigger_smile: false };
+    let blank = FaceCard {
+        person: None,
+        prominent: false,
+        version: Version::Unknown,
+        eyes: none,
+        sharpness: none,
+        facing: none,
+        light: none,
+        bigger_smile: false,
+    };
     let mut out: Vec<Vec<FaceCard>> = (0..stack.len()).map(|i| vec![blank; stack.summary(i).map_or(0, |s| s.faces.len())]).collect();
     let mut people = Vec::with_capacity(stack.tracks.len());
     for (person, track) in stack.tracks.iter().enumerate() {
@@ -133,22 +143,23 @@ impl Sharp {
             return Self { behind: vec![None; seen.len()] };
         };
         let first = against(start);
-        let least = |v: &[Option<(f32, f32)>]| (0..v.len()).filter(|i| v[*i].is_some()).min_by(|a, b| v[*a].map(|x| x.0).partial_cmp(&v[*b].map(|x| x.0)).unwrap_or(Ordering::Equal));
+        let least = |v: &[Option<(f32, f32)>]| {
+            (0..v.len()).filter(|i| v[*i].is_some()).min_by(|a, b| v[*a].map(|x| x.0).partial_cmp(&v[*b].map(|x| x.0)).unwrap_or(Ordering::Equal))
+        };
         let lead = least(&first).unwrap_or(start);
         let behind = against(lead).into_iter().map(|d| d.map(|(d, floor)| if d > floor { d } else { 0.0 })).collect();
         Self { behind }
     }
 
     fn cue(&self, stack: &Stack, s: &Seen, n: usize) -> Cue {
-        let Some(own) = unpack(s.note.detail) else { return Cue::none(if small(stack, s) { Gap::TooSmall } else { Gap::NoDetail }) };
         if small(stack, s) {
             return Cue::none(Gap::TooSmall);
         }
-        let picture = stack.summary(s.frame).and_then(|f| f.detail()).unwrap_or(own);
-        if own < FACE_BLURRED && picture - own > MISSED {
+        if missed(s.note, stack.summary(s.frame).and_then(|f| f.detail())) {
             return Cue::is(Level::Poor);
         }
         match self.behind[n] {
+            _ if unpack(s.note.detail).is_none() => Cue::none(Gap::NoDetail),
             _ if self.behind.iter().flatten().count() < 2 => Cue::none(Gap::Alone),
             None => Cue::none(Gap::NoDetail),
             Some(b) if b >= SOFT => Cue::is(Level::Poor),
@@ -160,10 +171,24 @@ impl Sharp {
 }
 
 fn small(stack: &Stack, s: &Seen) -> bool {
-    let long = stack.summary(s.frame).map_or(0, |f| f.size().0.max(f.size().1));
+    stack.summary(s.frame).is_none_or(|f| too_small(s.note, f))
+}
+
+fn too_small(face: &FaceSummary, f: &Summary) -> bool {
     // Without landmarks the eyes are taken to be not quite half the box apart.
-    let apart = s.note.eyes_apart().unwrap_or(s.note.rect().width() * 0.45);
-    apart * f32::from(long) < EYES_TO_JUDGE
+    let apart = face.eyes_apart().unwrap_or(face.rect().width() * 0.45);
+    apart * f32::from(f.size().0.max(f.size().1)) < EYES_TO_JUDGE
+}
+
+/// Whether a face is out of focus by itself, with something else in the picture that is sharp.
+fn missed(face: &FaceSummary, picture: Option<f32>) -> bool {
+    unpack(face.detail).zip(picture).is_some_and(|(own, picture)| own < FACE_BLURRED && picture - own > MISSED)
+}
+
+/// Whether the focus went past everybody the photo is of; `main` says who they are.
+pub(crate) fn all_missed(f: &Summary, main: &[bool]) -> bool {
+    let mut of = f.faces.iter().zip(main).filter(|(_, m)| **m).peekable();
+    of.peek().is_some() && of.all(|(face, _)| !too_small(face, f) && missed(face, f.detail()))
 }
 
 fn facing(f: &FaceSummary) -> Cue {
@@ -195,55 +220,74 @@ fn light(seen: &[Seen]) -> Vec<Cue> {
             // Too dark to make anything out, whatever the skin.
             let black = 0.10 / unpack_level(s.note.level).max(0.01);
             let bad = (unpack_share(s.note.blown) / BLOWN_FACE).max(off).max(if black >= 1.0 { black } else { 0.0 });
-            Cue::is(if bad >= 1.0 { Level::Poor } else if bad >= 0.55 { Level::Fair } else { Level::Good })
+            Cue::is(if bad >= 1.0 {
+                Level::Poor
+            } else if bad >= 0.55 {
+                Level::Fair
+            } else {
+                Level::Good
+            })
         })
         .collect()
 }
 
-/// How open a face's eyes are: the more open of the two, or only the near one of a turned face. Low only when both are shut.
-fn openness(f: &FaceSummary) -> Result<f32, Gap> {
+/// The openness of the eyes that can be seen: both, or only the near one of a turned face.
+fn visible(f: &FaceSummary) -> Result<[Option<f32>; 2], Gap> {
     let pose = f.pose().ok_or(Gap::NoLandmarks)?;
     if pose.yaw.abs() > NO_EYES {
         return Err(Gap::TurnedAway);
     }
-    let [left, right] = f.open();
-    let seen = match (left, right) {
+    match f.open() {
         // Turned to the right of the picture: the eye on that side is the far one.
-        (l, _) if pose.yaw > ONE_EYE => l,
-        (_, r) if pose.yaw < -ONE_EYE => r,
-        (Some(l), Some(r)) => Some(l.max(r)),
-        _ => None,
-    };
-    seen.ok_or(Gap::TooSmall)
+        [Some(l), _] if pose.yaw > ONE_EYE => Ok([Some(l), None]),
+        [_, Some(r)] if pose.yaw < -ONE_EYE => Ok([None, Some(r)]),
+        [Some(l), Some(r)] => Ok([Some(l), Some(r)]),
+        _ => Err(Gap::TooSmall),
+    }
 }
 
-/// A pair of eyes is perhaps closed when it is far less open than the same eyes usually are in this stack. When all frames look
-/// alike nothing is said: they may all be open, or all closed.
+/// Eyes are perhaps closed when each is far less open than the same eye usually is in this stack. When all frames look alike
+/// nothing is said: they may all be open, or all closed.
 fn eyes(seen: &[Seen]) -> Vec<Cue> {
-    let open: Vec<Result<f32, Gap>> = seen.iter().map(|s| openness(s.note)).collect();
-    let mut known: Vec<f32> = open.iter().filter_map(|o| o.ok()).collect();
-    let few = known.len() < ENOUGH_FRAMES;
-    let usual = rank(&mut known, 0.65);
-    let mut upper: Vec<f32> = known.iter().filter(|v| **v >= usual * 0.75).map(|v| (v - usual).abs()).collect();
-    let spread = 1.4826 * median(&mut upper);
-    let shut = |v: f32| v < usual * SHUT && usual - v > (4.0 * spread).max(SHUT_BY);
-    let count = known.iter().filter(|v| shut(**v)).count();
+    let open: Vec<Result<[Option<f32>; 2], Gap>> = seen.iter().map(|s| visible(s.note)).collect();
+    let usual = [0, 1].map(|side| rank(&mut open.iter().filter_map(|o| o.ok()?[side]).collect::<Vec<_>>(), 0.65).max(1e-3));
+    // How open each frame's eyes are against the usual: together, and the more open one.
+    let share: Vec<Result<(f32, f32), Gap>> = open
+        .iter()
+        .map(|o| {
+            o.map(|pair| {
+                let part: Vec<f32> = pair.iter().zip(usual).filter_map(|(v, u)| v.map(|v| v / u)).collect();
+                (part.iter().sum::<f32>() / part.len().max(1) as f32, part.iter().copied().fold(0.0, f32::max))
+            })
+        })
+        .collect();
+    let known: Vec<(f32, f32)> = share.iter().filter_map(|s| s.ok()).collect();
+    let mut wide: Vec<f32> = known.iter().map(|s| s.0).filter(|v| *v >= NARROW).collect();
+    let middle = median(&mut wide);
+    wide.iter_mut().for_each(|v| *v = (*v - middle).abs());
+    let spread = 1.4826 * median(&mut wide);
+    let shut = |(both, one): (f32, f32)| both < SHUT && one < ONE_SHUT && middle - both > 4.0 * spread;
+    let count = known.iter().filter(|s| shut(**s)).count();
     let some = count > 0 && count * 3 <= known.len() * 2;
-    open.into_iter()
-        .map(|o| match o {
+    let few = known.len() < ENOUGH_FRAMES;
+    share
+        .into_iter()
+        .map(|s| match s {
             Err(gap) => Cue::none(gap),
             Ok(_) if few => Cue::none(if seen.len() < 2 { Gap::Alone } else { Gap::TooFewFrames }),
             Ok(_) if !some => Cue::none(Gap::SameInAll),
-            Ok(v) if shut(v) => Cue::is(Level::Poor),
-            Ok(v) if v < usual * NARROW => Cue::is(Level::Fair),
+            Ok(s) if shut(s) => Cue::is(Level::Poor),
+            Ok((both, _)) if both < NARROW => Cue::is(Level::Fair),
             Ok(_) => Cue::is(Level::Good),
         })
         .collect()
 }
 
-const SHUT: f32 = 0.55;
-const SHUT_BY: f32 = 0.25;
-const NARROW: f32 = 0.75;
+/// Share of the usual openness under which both eyes together, and the more open one alone, look closed.
+const SHUT: f32 = 0.62;
+const ONE_SHUT: f32 = 0.80;
+/// Under this they are narrower than usual.
+const NARROW: f32 = 0.78;
 
 /// Whose mouth is clearly wider than it mostly is. Only faces turned the same way are compared: turning narrows a mouth too.
 fn smiles(seen: &[Seen]) -> Vec<bool> {

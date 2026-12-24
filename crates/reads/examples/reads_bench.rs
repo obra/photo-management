@@ -1,21 +1,20 @@
 //! How long the reads take and how often they are right, on made-up photographs with a known truth.
 //!
-//! `cargo run --release -p lightcraft-reads --example reads_bench [scenes] [picture.ppm...]`
+//! `cargo run --release -p lightcraft-reads --example reads_bench [scenes] [sharpness] [looks] [faces] [picture.ppm...]`
 //!
-//! With pictures (binary PPM), those are photographed instead of the made-up scenes.
+//! Without a part all three are run. With pictures (binary PPM), those are photographed instead of the made-up scenes.
 #[path = "../tests/support/synth.rs"]
-#[allow(dead_code)]
 mod synth;
 
 use lightcraft_reads::{
-    Best, Delta, FaceIn, Frame, Issue, LOOK_ALIKE, Level, Softness, Summary, Version, align, apart, compare, measure, verdict, verdict_stored,
+    Best, Delta, Frame, Issue, LOOK_ALIKE, Level, Softness, Summary, Version, align, apart, compare, measure, verdict, verdict_stored,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as Order};
 use std::time::Instant;
-use synth::{KINDS, Kind, Look, Rng, Scene, Shot};
+use synth::{Head, KINDS, Kind, Look, MARGIN, PLAIN, Pose, Rng, Scene, Shot, portraits};
 
 const SIZE: (usize, usize) = (1056, 704);
 
@@ -55,7 +54,15 @@ impl Tally {
         for (q, v) in &mut self.values {
             v.sort_by(f32::total_cmp);
             let at = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
-            println!("  {q:34} {:5}   lowest {:.3}   5 % {:.3}   middle {:.3}   95 % {:.3}   highest {:.3}", v.len(), at(0.0), at(0.05), at(0.5), at(0.95), at(1.0));
+            println!(
+                "  {q:34} {:5}   lowest {:.3}   5 % {:.3}   middle {:.3}   95 % {:.3}   highest {:.3}",
+                v.len(),
+                at(0.0),
+                at(0.05),
+                at(0.5),
+                at(0.95),
+                at(1.0)
+            );
         }
     }
 }
@@ -73,21 +80,25 @@ fn picked(best: &Best, right: Option<usize>) -> &'static str {
     match (best, right) {
         (Best::Unread, _) => "no answer",
         (Best::Tied(_), None) => "right",
-        (Best::Tied(t), Some(r)) => if t.contains(&r) { "too close" } else { "WRONG" },
-        (Best::Clear(i), r) => if Some(*i) == r { "right" } else { "WRONG" },
+        (Best::Tied(t), Some(r)) => {
+            if t.contains(&r) {
+                "too close"
+            } else {
+                "WRONG"
+            }
+        }
+        (Best::Clear(i), r) => {
+            if Some(*i) == r {
+                "right"
+            } else {
+                "WRONG"
+            }
+        }
     }
 }
 
-fn any_shot(rng: &mut Rng) -> Shot {
-    Shot { grain: rng.range(0.003, 0.025), quality: rng.range(75.0, 97.0) as u8, blur: rng.range(0.35, 0.6), ..Shot::default() }
-}
-
-fn more_blur(s: Shot, by: f32) -> Shot {
-    Shot { blur: s.blur.hypot(by), ..s }
-}
-
 fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
-    let base = any_shot(rng);
+    let base = Shot::any(rng);
     let reach = 40.0;
     let equal: Vec<Frame> = (0..5).map(|_| measure(&base.again(rng, reach).take(scene).input())).collect();
     for w in equal.windows(2) {
@@ -105,15 +116,19 @@ fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
     let noisy = measure(&Shot { grain: base.grain * 1.6, ..base }.again(rng, reach).take(scene).input());
     t.note("equal, 1.6 times the grain", called(compare(&noisy, &equal[0]), Ordering::Equal));
     for by in [0.4, 0.7, 1.0, 1.6] {
-        let soft = measure(&more_blur(base, by).again(rng, reach).take(scene).input());
+        let soft = measure(&base.softer(by).again(rng, reach).take(scene).input());
         let d = compare(&equal[0], &soft);
         t.note(&format!("softer by {by} px"), called(d, Ordering::Greater));
         if let Some(d) = d.filter(|d| d.sharper() == Ordering::Greater) {
-            let name = match d.softness { Softness::Focus => "focus", Softness::Unclear => "unclear", Softness::Motion { .. } => "MOTION" };
+            let name = match d.softness {
+                Softness::Focus => "focus",
+                Softness::Unclear => "unclear",
+                Softness::Motion { .. } => "MOTION",
+            };
             t.note(&format!("softer by {by} px: cause"), name);
         }
         let mut stack: Vec<&Frame> = vec![&soft, &equal[0]];
-        let others: Vec<Frame> = (0..3).map(|_| measure(&more_blur(base, by).again(rng, reach).take(scene).input())).collect();
+        let others: Vec<Frame> = (0..3).map(|_| measure(&base.softer(by).again(rng, reach).take(scene).input())).collect();
         stack.extend(&others);
         t.note(&format!("one sharp of 5, others {by} px"), picked(&verdict(&stack).best, Some(1)));
         let kept: Vec<Option<&Summary>> = stack.iter().map(|f| Some(f.summary())).collect();
@@ -125,7 +140,11 @@ fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
         let d = compare(&equal[1], &moved);
         t.note(&format!("moved by {len} px"), called(d, Ordering::Greater));
         if let Some(d) = d.filter(|d| d.sharper() == Ordering::Greater) {
-            let name = match d.softness { Softness::Focus => "FOCUS", Softness::Unclear => "unclear", Softness::Motion { .. } => "motion" };
+            let name = match d.softness {
+                Softness::Focus => "FOCUS",
+                Softness::Unclear => "unclear",
+                Softness::Motion { .. } => "motion",
+            };
             t.note(&format!("moved by {len} px: cause"), name);
             if let Softness::Motion { angle: found } = d.softness {
                 let off = (found - angle).rem_euclid(180.0);
@@ -137,8 +156,16 @@ fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
     }
 }
 
+/// Sharp on the left in one frame and on the right in the other: neither is the better photo.
+fn split(scene: &Scene, rng: &mut Rng, t: &mut Tally) {
+    let (base, soft) = (Shot::any(rng), scene.softened(2.5));
+    let mut side = |x: f32| measure(&base.again(rng, 15.0).take(&soft.clone().with(scene, (x, 0.5), (0.22, 0.4))).input());
+    let v = verdict(&[&side(0.27), &side(0.73)]);
+    t.note("focus left, focus right", picked(&v.best, None));
+}
+
 fn looks(scene: &Scene, other: &Scene, rng: &mut Rng, t: &mut Tally) {
-    let base = any_shot(rng);
+    let base = Shot::any(rng);
     let (w, h) = (scene.frame.0 as f32, scene.frame.1 as f32);
     let first = measure(&base.take(scene).input());
     let hash = |f: &Frame| f.summary().look();
@@ -154,7 +181,7 @@ fn looks(scene: &Scene, other: &Scene, rng: &mut Rng, t: &mut Tally) {
         ("saved again", Shot { quality: 60, ..base }),
         ("a stop darker", Shot { stops: -1.0, ..base }),
         ("other white balance", Shot { balance: (1.25, 0.8), ..base }),
-        ("softer", more_blur(base, 3.0)),
+        ("softer", base.softer(3.0)),
         ("moved 2 %", Shot { dx: w * 0.014, dy: h * -0.014, ..base }),
         ("moved 4 %", Shot { dx: w * -0.028, dy: h * 0.028, ..base }),
         ("moved 8 %", Shot { dx: w * -0.056, dy: h * 0.056, ..base }),
@@ -170,7 +197,7 @@ fn looks(scene: &Scene, other: &Scene, rng: &mut Rng, t: &mut Tally) {
             t.value(&format!("lined up: {name}, px off at 2048"), ((at.0 - truth.0) * 2048.0).hypot((at.1 - truth.1) * 2048.0 * h / w));
         }
     }
-    let stranger = measure(&any_shot(rng).take(other).input());
+    let stranger = measure(&Shot::any(rng).take(other).input());
     if let (Some(a), Some(b)) = (hash(&first), hash(&stranger)) {
         t.value("look: another scene", apart(a, b) as f32);
         t.note("alike: another scene", if apart(a, b) <= LOOK_ALIKE { "YES" } else { "no" });
@@ -178,63 +205,60 @@ fn looks(scene: &Scene, other: &Scene, rng: &mut Rng, t: &mut Tally) {
     t.note("lined up: another scene", if align(&first, &stranger).is_some() { "YES" } else { "no" });
 }
 
-/// A stack of portraits: `open` and `blur` for each frame, everybody else in it the same.
-fn portraits(rng: &mut Rng, apart: f32, people: usize, frames: &[(f32, f32, f32)]) -> Vec<Frame> {
-    let mut back = Scene::blank(SIZE, 0.15);
-    back.noise(rng, 900.0, 150.0, 0.8);
-    let base = any_shot(rng);
-    let seeds: Vec<(u64, f32)> = (0..people).map(|_| (rng.next(), rng.range(0.08, 0.5))).collect();
-    frames
-        .iter()
-        .map(|&(open, blur, smile)| {
-            let mut s = back.clone();
-            let shot = more_blur(base, blur).again(rng, 30.0);
-            let mut faces: Vec<FaceIn> = Vec::new();
-            for (i, (seed, skin)) in seeds.iter().enumerate() {
-                let (x, y) = s.place((i as f32 + 0.5) / people as f32, 0.45);
-                let d = apart * s.finer();
-                let (x, y) = (x + rng.range(-0.15, 0.15) * d, y + rng.range(-0.15, 0.15) * d);
-                let marks = s.face(&Look { x, y, apart: d, open, smile, skin: *skin, seed: *seed });
-                faces.push(shot.found(&s, &marks, rng, 1.6));
-            }
-            let mut p = shot.take(&s);
-            p.faces = faces;
-            measure(&p.input())
-        })
-        .collect()
-}
-
 fn faces(rng: &mut Rng, t: &mut Tally) {
     for apart in [30.0, 60.0, 110.0] {
         let people = if apart > 100.0 { 2 } else { 3 };
-        let same = portraits(rng, apart, people, &[(1.0, 0.0, 0.0); 5]);
+        let same = portraits(rng, SIZE, apart, people, &[PLAIN; 5]);
         let v = verdict(&same.iter().collect::<Vec<_>>());
         t.note(&format!("faces {apart} px, equal"), picked(&v.best, None));
-        t.note(&format!("faces {apart} px, equal: eyes closed"), if v.frames.iter().any(|f| f.issues.contains(&Issue::EyesClosed)) { "WRONG" } else { "none" });
+        t.note(
+            &format!("faces {apart} px, equal: eyes closed"),
+            if v.frames.iter().any(|f| f.issues.contains(&Issue::EyesClosed)) { "WRONG" } else { "none" },
+        );
         t.note(&format!("faces {apart} px, everybody found again"), if v.people.len() == people { "yes" } else { "NO" });
         t.note(&format!("faces {apart} px, equal: a best version"), if v.people.iter().any(|p| p.best.is_some()) { "WRONG" } else { "none" });
         for by in [0.7, 1.0, 1.6] {
-            let one = portraits(rng, apart, people, &[(1.0, by, 0.0), (1.0, by, 0.0), (1.0, 0.0, 0.0), (1.0, by, 0.0)]);
+            let one = {
+                let soft = Pose { blur: by, ..PLAIN };
+                portraits(rng, SIZE, apart, people, &[soft, soft, PLAIN, soft])
+            };
             let v = verdict(&one.iter().collect::<Vec<_>>());
             t.note(&format!("faces {apart} px, one sharp, others {by} px"), picked(&v.best, Some(2)));
             for c in v.frames.iter().enumerate().flat_map(|(i, f)| f.faces.iter().map(move |c| (i, c))) {
                 let good = matches!((c.0, c.1.version), (2, Version::Best) | (0 | 1 | 3, Version::Behind));
-                t.note(&format!("faces {apart} px, version, {by} px"), if good { "right" } else if c.1.version == Version::Shared { "too close" } else { "WRONG" });
+                t.note(
+                    &format!("faces {apart} px, version, {by} px"),
+                    if good {
+                        "right"
+                    } else if c.1.version == Version::Shared {
+                        "too close"
+                    } else {
+                        "WRONG"
+                    },
+                );
             }
         }
-        let blink = portraits(rng, apart, people, &[(1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.9, 0.0, 0.0), (0.95, 0.0, 0.0), (1.0, 0.0, 0.0)]);
+        let blink = portraits(rng, SIZE, apart, people, &[1.0, 0.0, 0.9, 0.95, 1.0].map(|open| Pose { open, ..PLAIN }));
         let v = verdict(&blink.iter().collect::<Vec<_>>());
         for (i, f) in v.frames.iter().enumerate() {
             for c in &f.faces {
-                let said = match c.eyes.level { None => "silent", Some(Level::Poor) => "closed", Some(Level::Fair) => "narrow", Some(Level::Good) => "open" };
+                let said = match c.eyes.level {
+                    None => "silent",
+                    Some(Level::Poor) => "closed",
+                    Some(Level::Fair) => "narrow",
+                    Some(Level::Good) => "open",
+                };
                 t.note(&format!("faces {apart} px, eyes {}", if i == 1 { "closed" } else { "open" }), said);
             }
         }
-        let smile = portraits(rng, apart, people, &[(1.0, 0.0, 0.0), (1.0, 0.0, 0.1), (1.0, 0.0, 1.0), (1.0, 0.0, 0.0)]);
+        let smile = portraits(rng, SIZE, apart, people, &[0.0, 0.1, 1.0, 0.0].map(|smile| Pose { smile, ..PLAIN }));
         let v = verdict(&smile.iter().collect::<Vec<_>>());
         for (i, f) in v.frames.iter().enumerate() {
             for c in &f.faces {
-                t.note(&format!("faces {apart} px, {}", if i == 2 { "smiling" } else { "not smiling" }), if c.bigger_smile { "smile" } else { "silent" });
+                t.note(
+                    &format!("faces {apart} px, {}", if i == 2 { "smiling" } else { "not smiling" }),
+                    if c.bigger_smile { "smile" } else { "silent" },
+                );
             }
         }
     }
@@ -247,7 +271,7 @@ fn times() {
     let marks: Vec<[(f32, f32); 5]> = (0..5)
         .map(|i| {
             let (x, y) = scene.place(0.1 + 0.2 * i as f32, 0.4);
-            scene.face(&Look { x, y, apart: 90.0 * scene.finer(), open: 1.0, smile: 0.0, skin: 0.3, seed: i })
+            scene.face(&Head::new(90.0 * scene.finer(), 0.3, i), &Look { x, y, open: 1.0, smile: 0.0 })
         })
         .collect();
     let shots: Vec<synth::Picture> = (0..6)
@@ -271,16 +295,16 @@ fn times() {
     };
     let show = |name: &str, (best, middle): (f64, f64)| println!("  {name:44} best {best:7.2} ms   middle {middle:7.2} ms");
     println!("time, 2048 x 1365, one core");
-    show("measure, 5 faces", best(25, &mut || drop(std::hint::black_box(measure(&shots[0].input())))));
+    show("measure, 5 faces", best(25, &mut || _ = std::hint::black_box(measure(&shots[0].input()))));
     let bare = base.take(&scene);
-    show("measure, no faces", best(25, &mut || drop(std::hint::black_box(measure(&bare.input())))));
+    show("measure, no faces", best(25, &mut || _ = std::hint::black_box(measure(&bare.input()))));
     let frames: Vec<Frame> = shots.iter().map(|s| measure(&s.input())).collect();
-    show("line up two frames", best(50, &mut || drop(std::hint::black_box(align(&frames[0], &frames[1])))));
-    show("compare two frames, lining up included", best(50, &mut || drop(std::hint::black_box(compare(&frames[0], &frames[1])))));
+    show("line up two frames", best(50, &mut || _ = std::hint::black_box(align(&frames[0], &frames[1]))));
+    show("compare two frames, lining up included", best(50, &mut || _ = std::hint::black_box(compare(&frames[0], &frames[1]))));
     let refs: Vec<&Frame> = frames.iter().collect();
-    show("verdict on 6 frames", best(20, &mut || drop(std::hint::black_box(verdict(&refs)))));
+    show("verdict on 6 frames", best(20, &mut || _ = std::hint::black_box(verdict(&refs))));
     let kept: Vec<Option<&Summary>> = frames.iter().map(|f| Some(f.summary())).collect();
-    show("verdict on 6 stored reads", best(20, &mut || drop(std::hint::black_box(verdict_stored(&kept)))));
+    show("verdict on 6 stored reads", best(20, &mut || _ = std::hint::black_box(verdict_stored(&kept))));
     let mut bytes = Vec::new();
     frames[0].summary().write(&mut bytes);
     let mut plain = Vec::new();
@@ -288,6 +312,12 @@ fn times() {
     println!("  stored: {} bytes, {} with 5 faces\n", plain.len(), bytes.len());
 }
 
+fn linear(v: u8) -> f32 {
+    let v = f32::from(v) / 255.0;
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// A real picture as the scene, shot at less than a third of its size.
 fn picture(path: &str) -> Option<Scene> {
     let data = std::fs::read(path).ok()?;
     let mut at = 0;
@@ -298,12 +328,22 @@ fn picture(path: &str) -> Option<Scene> {
         std::str::from_utf8(&data[from..to]).ok().map(str::to_owned)
     };
     let (magic, w, h, _) = (word()?, word()?.parse().ok()?, word()?.parse().ok()?, word()?);
-    (magic == "P6").then(|| Scene::from_rgb(&data[at + 1..], w, h))
+    let (w, h): (usize, usize) = (w, h);
+    let rows = data.get(at + 1..)?.chunks_exact(w * 3);
+    let size = |n: usize| (n as f32 / Scene::blank((1, 1), 0.0).finer() / (1.0 + 2.0 * MARGIN)) as usize;
+    let mut scene = Scene::blank((size(w), size(h)), 0.0);
+    for (to, from) in scene.light.chunks_exact_mut(scene.w).zip(rows) {
+        for (v, p) in to.iter_mut().zip(from.chunks_exact(3)) {
+            *v = 0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2]);
+        }
+    }
+    (magic == "P6").then_some(scene)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let count = args.first().and_then(|v| v.parse().ok()).unwrap_or(120);
+    let count = args.iter().find_map(|v| v.parse().ok()).unwrap_or(120);
+    let only = |part: &str| ["sharpness", "looks", "faces"].iter().all(|p| !args.iter().any(|a| a == p)) || args.iter().any(|a| a == part);
     let pictures: Vec<(String, Scene)> = args.iter().filter(|a| a.ends_with(".ppm")).filter_map(|p| Some((p.clone(), picture(p)?))).collect();
     times();
     let next = AtomicUsize::new(0);
@@ -321,9 +361,18 @@ fn main() {
                     if pictures.is_empty() {
                         let kind = KINDS[i % KINDS.len()];
                         let scene = Scene::new(kind, SIZE, rng.next());
-                        sharpness(&scene, &format!("{kind:?}"), &mut rng, &mut t);
-                        looks(&scene, &Scene::new(kind, SIZE, rng.next()), &mut rng, &mut t);
-                        faces(&mut rng, &mut t);
+                        if only("sharpness") {
+                            sharpness(&scene, &format!("{kind:?}"), &mut rng, &mut t);
+                            if kind != Kind::Subject {
+                                split(&scene, &mut rng, &mut t);
+                            }
+                        }
+                        if only("looks") {
+                            looks(&scene, &Scene::new(kind, SIZE, rng.next()), &mut rng, &mut t);
+                        }
+                        if only("faces") {
+                            faces(&mut rng, &mut t);
+                        }
                     } else {
                         let (name, scene) = &pictures[i % pictures.len()];
                         sharpness(scene, name.rsplit('/').next().unwrap_or(name), &mut rng, &mut t);

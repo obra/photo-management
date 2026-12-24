@@ -76,11 +76,18 @@ pub enum Softness {
 }
 
 impl Softness {
+    /// Loss in every direction alike is focus. Movement keeps most of the detail across its path; a little is lost there too,
+    /// because few edges run exactly along it, so the two losses are compared with each other. When next to nothing is left
+    /// either way, what is left says nothing.
     pub(crate) fn of(kept: Option<Kept>) -> Self {
-        match kept {
-            Some(k) if k.evenness() < 0.80 && k.across > 0.70 => Self::Motion { angle: k.angle },
-            Some(k) if k.evenness() > 0.88 && k.across < 0.92 => Self::Focus,
-            _ => Self::Unclear,
+        let Some(k) = kept else { return Self::Unclear };
+        let alike = k.across.min(0.999).ln() / k.along.min(0.998).ln();
+        if k.evenness() < 0.85 && alike < 0.62 && k.across > 0.45 {
+            Self::Motion { angle: k.angle }
+        } else if k.evenness() > 0.88 && alike > 0.66 {
+            Self::Focus
+        } else {
+            Self::Unclear
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::align::{self, Shift};
 use crate::cells::{ENOUGH, Sums, TILE};
 use crate::face::{ACROSS, DOWN, ENOUGH_ON_FACE, EYES_TO_JUDGE, Face};
-use crate::kernels::FINE_NOISE;
+use crate::input::Rect;
 use crate::measure::Frame;
 use crate::smear::{Kept, Softness, Tensors};
 use crate::stats::{median, middle, rank};
@@ -46,11 +46,7 @@ pub struct Delta {
 impl Delta {
     /// `Greater` when `a` is measurably sharper, `Less` when `b` is, `Equal` when it is too close to call.
     pub fn sharper(&self) -> std::cmp::Ordering {
-        if self.elsewhere || self.detail.abs() <= self.floor {
-            std::cmp::Ordering::Equal
-        } else {
-            self.detail.total_cmp(&0.0)
-        }
+        if self.elsewhere || self.detail.abs() <= self.floor { std::cmp::Ordering::Equal } else { self.detail.total_cmp(&0.0) }
     }
 
     pub(crate) fn turned(self) -> Self {
@@ -90,7 +86,7 @@ pub fn compare(a: &Frame, b: &Frame) -> Option<Delta> {
 pub(crate) fn between(a: &Frame, b: &Frame, shift: Option<Shift>, faces: &[(usize, usize)]) -> Option<Delta> {
     let tiles = shift.map(|s| (pairs(a, b, &s), s));
     let whole = tiles.as_ref().and_then(|(t, _)| over_sharpest(t, (a.noise, b.noise)));
-    let subject = by_faces(a, b, faces).or_else(|| tiles.as_ref().and_then(|(t, s)| by_focus_point(t, a, b, s)));
+    let subject = by_faces(a, b, faces).or_else(|| by_focus_point(a, b, tiles.as_ref()));
     let mut out = match subject {
         Some(s) => Delta { around: whole.map(|w| w.detail), ..s },
         None => whole?,
@@ -136,32 +132,63 @@ fn pairs(a: &Frame, b: &Frame, shift: &Shift) -> Tiles {
     Tiles { w, h, pairs }
 }
 
-/// How much grain could be mistaken for detail when the two frames are not equally grainy: compression hides grain where the
-/// picture is quiet, so the estimate is not trusted to have taken all of it out.
-fn grain(sums: &Sums, noise: f32) -> f32 {
-    sums.n * noise * noise * FINE_NOISE / 2.0 / (sums.fine[0] + sums.fine[2]).max(1e-12)
+/// Ratio of grain from which two frames are not equally grainy.
+const GRAINIER: f32 = 1.2;
+/// Least grain told apart.
+const NO_GRAIN: f32 = 0.0008;
+
+/// Takes out what more grain adds to a lead. Compression hides grain in the quiet places where it is measured, so the estimate
+/// alone is not enough: but grain adds the same energy everywhere, which counts for much where the picture has little detail
+/// and for nothing where it has a lot. The lead is therefore read off where detail is strongest. Returns the lead and how
+/// much of it was in doubt.
+fn without_grain(pairs: &[&Pair], lead: f32, noise: (f32, f32)) -> (f32, f32) {
+    let (na, nb) = (noise.0.max(NO_GRAIN), noise.1.max(NO_GRAIN));
+    if na.max(nb) / na.min(nb) < GRAINIER {
+        return (lead, 0.0);
+    }
+    let weakness = |p: &Pair| {
+        let s = if na > nb { &p.b } else { &p.a };
+        s.n / (s.fine[0] + s.fine[2]).max(1e-12)
+    };
+    let mut all: Vec<(f32, f32)> = pairs.iter().map(|p| (weakness(p), p.da - p.db)).collect();
+    all.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let (strong, weak) = all.split_at(all.len() / 2);
+    let middle = |half: &[(f32, f32)]| {
+        let mut x: Vec<f32> = half.iter().map(|p| p.0).collect();
+        let mut d: Vec<f32> = half.iter().map(|p| p.1).collect();
+        (median(&mut x), median(&mut d))
+    };
+    let ((x1, d1), (x2, d2)) = (middle(strong), middle(weak));
+    let slope = (d2 - d1) / (x2 - x1).max(1e-12);
+    // More grain can only make the grainier frame look sharper.
+    if (slope > 0.0) != (na > nb) {
+        return (lead, 0.0);
+    }
+    let left = d1 - slope * x1;
+    let left = if left * lead > 0.0 { left.abs().min(lead.abs()).copysign(lead) } else { 0.0 };
+    (left, (lead - left).abs())
 }
 
 fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: Region, floor: f32) -> Option<Delta> {
-    let (mut lead, mut doubt) = (Vec::new(), Vec::new());
-    let (mut ta, mut tb) = (Tensors::default(), Tensors::default());
-    for p in chosen {
-        lead.push(p.da - p.db);
-        doubt.push((grain(&p.a, noise.0) - grain(&p.b, noise.1)).abs());
-        ta.add(&p.a, noise.0);
-        tb.add(&p.b, noise.1);
-    }
-    if lead.len() < FEWEST {
+    let chosen: Vec<&Pair> = chosen.collect();
+    if chosen.len() < FEWEST {
         return None;
     }
+    let mut lead: Vec<f32> = chosen.iter().map(|p| p.da - p.db).collect();
     let share = |side: f32| lead.iter().filter(|d| **d * side > MOVED).count() as f32 / lead.len() as f32;
     let elsewhere = share(1.0) >= MOVED_SHARE && share(-1.0) >= MOVED_SHARE;
     let m = middle(&mut lead);
-    let kept = if m.value >= 0.0 { Kept::of(&tb.fine, &ta.fine) } else { Kept::of(&ta.fine, &tb.fine) };
+    let (detail, doubt) = without_grain(&chosen, m.value, noise);
+    let (mut ta, mut tb) = (Tensors::default(), Tensors::default());
+    for p in &chosen {
+        ta.add(&p.a, noise.0);
+        tb.add(&p.b, noise.1);
+    }
+    let kept = if detail >= 0.0 { Kept::of(&tb.fine, &ta.fine) } else { Kept::of(&ta.fine, &tb.fine) };
     Some(Delta {
         region,
-        detail: m.value,
-        floor: (floor + 2.0 * median(&mut doubt)).max(ERRORS * m.error),
+        detail,
+        floor: (floor + doubt / 3.0).max(ERRORS * m.error),
         tiles: m.count,
         elsewhere,
         softness: Softness::of(kept),
@@ -192,14 +219,28 @@ fn over_sharpest(t: &Tiles, noise: (f32, f32)) -> Option<Delta> {
     judge(t.pairs.iter().filter(|p| on[p.y * t.w + p.x]), noise, Region::Sharpest, FLOOR).or(Some(all))
 }
 
-fn by_focus_point(t: &Tiles, a: &Frame, b: &Frame, shift: &Shift) -> Option<Delta> {
-    let r = a.focus_point.or_else(|| b.focus_point.map(|r| shift.back().map_rect(&r)))?;
-    let r = r.at_least(3.0 / t.w.max(1) as f32, 3.0 / t.h.max(1) as f32);
+/// By what the camera focused on. When it followed something that moves, that is compared with itself, wherever it went.
+fn by_focus_point(a: &Frame, b: &Frame, scene: Option<&(Tiles, Shift)>) -> Option<Delta> {
+    let least = |r: Rect| r.at_least(3.0 * TILE as f32 / a.span().0.max(1.0), 3.0 * TILE as f32 / a.span().1.max(1.0));
+    let near = |p: &Rect, q: &Rect| {
+        let ((px, py), (qx, qy)) = (p.center(), q.center());
+        (px - qx).abs() <= p.width().max(q.width()) / 2.0 && (py - qy).abs() <= p.height().max(q.height()) / 2.0
+    };
+    match (a.focus_point.map(least), b.focus_point.map(least), scene) {
+        (Some(p), Some(q), Some((tiles, shift))) if near(&shift.map_rect(&p), &q) => on_area(tiles, &p, a, b, FLOOR),
+        (Some(p), Some(q), _) => on_area(&pairs(a, b, &align::find(&a.outline, &b.outline, p.center(), q.center())?), &p, a, b, FACE_FLOOR),
+        (Some(p), None, Some((tiles, _))) => on_area(tiles, &p, a, b, FLOOR),
+        (None, Some(q), Some((tiles, shift))) => on_area(tiles, &shift.back().map_rect(&q), a, b, FLOOR),
+        _ => None,
+    }
+}
+
+fn on_area(t: &Tiles, r: &Rect, a: &Frame, b: &Frame, floor: f32) -> Option<Delta> {
     let inside = |p: &&Pair| {
         let (x, y) = ((p.x as f32 + 0.5) / t.w as f32, (p.y as f32 + 0.5) / t.h as f32);
         x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1
     };
-    judge(t.pairs.iter().filter(inside), (a.noise, b.noise), Region::FocusPoint, FLOOR)
+    judge(t.pairs.iter().filter(inside), (a.noise, b.noise), Region::FocusPoint, floor)
 }
 
 /// Every prominent face counts: a frame is ahead when some face is sharper in it and none is softer.

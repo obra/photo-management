@@ -26,11 +26,12 @@ pub struct Summary {
     pub(crate) middle: u8,
     pub(crate) bright: u8,
     pub(crate) subject: u8,
-    /// Shares lost: all blown, the largest blown area, all black, and blown on the subject.
+    /// Shares lost: all blown, the largest blown area and all black; then blown and black where the camera focused.
     pub(crate) blown: u8,
     pub(crate) blown_area: u8,
     pub(crate) black: u8,
     pub(crate) subject_blown: u8,
+    pub(crate) subject_black: u8,
     /// Detail of the sharpest tenth of the picture, and at the camera's focus point.
     pub(crate) detail: u8,
     pub(crate) focus_detail: u8,
@@ -91,7 +92,7 @@ pub(crate) fn unpack_level(v: u8) -> f32 {
     f32::from(v) / 255.0
 }
 
-const MOST_OPEN: f32 = 2.5;
+const MOST_OPEN: f32 = 4.0;
 const WIDEST_MOUTH: f32 = 3.0;
 const NO_TURN: i8 = i8::MIN;
 
@@ -235,7 +236,7 @@ impl Summary {
         out[at..at + 2].copy_from_slice(&length.to_le_bytes());
     }
 
-    fn singles(&self) -> [u8; 12] {
+    fn singles(&self) -> [u8; 13] {
         [
             self.noise,
             self.middle,
@@ -245,6 +246,7 @@ impl Summary {
             self.blown_area,
             self.black,
             self.subject_blown,
+            self.subject_black,
             self.detail,
             self.focus_detail,
             self.smear,
@@ -277,7 +279,8 @@ impl Summary {
         let bias = r.u8()? as i8;
         let size = [r.u16()?, r.u16()?];
         let look = r.u64()?;
-        let [noise, middle, bright, subject, blown, blown_area, black, subject_blown, detail, focus_detail, smear, angle] = r.take()?;
+        let [noise, middle, bright, subject, blown, blown_area, black, subject_blown, subject_black, detail, focus_detail, smear, angle] =
+            r.take()?;
         let grid = r.take()?;
         let count = r.u8()?;
         let faces = (0..count).map(|_| FaceSummary::read(r)).collect::<Option<Vec<_>>>()?;
@@ -295,6 +298,7 @@ impl Summary {
             blown_area,
             black,
             subject_blown,
+            subject_black,
             detail,
             focus_detail,
             smear,

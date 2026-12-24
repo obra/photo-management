@@ -15,10 +15,14 @@ const BLOWN_SUBJECT: f32 = 0.35;
 const BLOWN_MORE: f32 = 0.06;
 /// Share of the whole picture blown before it is too bright whatever it shows.
 const ALL_BLOWN: f32 = 0.6;
+/// Share black at the focus point, or in the whole picture, beyond what is black in the least dark frame of the stack.
+const CRUSHED_SUBJECT: f32 = 0.25;
+const CRUSHED_MORE: f32 = 0.2;
 /// Stops darker than the rest of the stack: a flash that did not fire.
 pub(crate) const DARKER: f32 = 1.3;
-/// Even the brightest tenth is this dark (sRGB-coded).
+/// Even the brightest tenth is this dark (sRGB-coded), or a face is.
 const ALL_DARK: f32 = 0.09;
+const FACE_DARK: f32 = 0.06;
 
 const ISSUES: [Issue; 4] = [Issue::BlownFace, Issue::BlownArea, Issue::TooDark, Issue::TooBright];
 
@@ -44,29 +48,52 @@ impl Light {
 
 pub(crate) fn lights(stack: &Stack) -> Vec<Light> {
     let read: Vec<&Summary> = (0..stack.len()).filter_map(|i| stack.summary(i)).collect();
-    let least_blown = read.iter().map(|s| unpack_share(s.blown_area)).fold(1.0, f32::min);
     let same_bias = read.windows(2).all(|w| w[0].bias() == w[1].bias());
     let usual = (read.len() >= 3 && same_bias).then(|| {
         let of = |level: fn(&Summary) -> u8| median(&mut read.iter().map(|s| stops(unpack_level(level(s)))).collect::<Vec<_>>());
         (of(|s| s.middle), of(|s| s.subject))
     });
+    let least = |of: fn(&Summary) -> u8| read.iter().map(|s| unpack_share(of(s))).fold(1.0, f32::min);
+    let others = Others {
+        blown: least(|s| s.blown_area),
+        // More light on purpose takes some black away on purpose.
+        black: if same_bias { least(|s| s.black) } else { 1.0 },
+        subject_black: least(|s| s.subject_black),
+        usual,
+    };
     let one = |i: usize| match stack.summary(i).filter(|s| !s.is_empty()) {
-        Some(s) => light(stack, i, s, least_blown, usual),
+        Some(s) => light(stack, i, s, &others),
         None => Light { bad: [0.0; 4], cue: Cue::none(Gap::NoRead) },
     };
     (0..stack.len()).map(one).collect()
 }
 
-fn light(stack: &Stack, i: usize, s: &Summary, least_blown: f32, usual: Option<(f32, f32)>) -> Light {
-    let main = s.faces.iter().zip(&stack.main[i]).filter(|(_, m)| **m);
-    let face = main.map(|(f, _)| unpack_share(f.blown)).fold(0.0, f32::max) / BLOWN_FACE;
-    let area = ((unpack_share(s.blown_area) - least_blown) / BLOWN_MORE).max(unpack_share(s.subject_blown) / BLOWN_SUBJECT);
+/// What the rest of the stack is like: the least that is lost in any frame, and the usual stops of the picture and its subject.
+struct Others {
+    blown: f32,
+    black: f32,
+    subject_black: f32,
+    usual: Option<(f32, f32)>,
+}
+
+fn light(stack: &Stack, i: usize, s: &Summary, others: &Others) -> Light {
+    let main = || s.faces.iter().zip(&stack.main[i]).filter(|(_, m)| **m).map(|(f, _)| f);
+    let face = main().map(|f| unpack_share(f.blown)).fold(0.0, f32::max) / BLOWN_FACE;
+    let area = ((unpack_share(s.blown_area) - others.blown) / BLOWN_MORE).max(unpack_share(s.subject_blown) / BLOWN_SUBJECT);
     // Both the picture and its subject: a face that moved into the shade is not a wrong exposure.
-    let darker = usual.map_or(0.0, |(middle, subject)| (middle - stops(unpack_level(s.middle))).min(subject - stops(unpack_level(s.subject))));
-    let bright = unpack_level(s.bright);
-    let dark = if bright <= ALL_DARK { 1.0 } else { darker / DARKER };
+    let darker = others.usual.map_or(0.0, |(middle, subject)| (middle - stops(unpack_level(s.middle))).min(subject - stops(unpack_level(s.subject))));
+    let crushed = (unpack_share(s.subject_black) - others.subject_black) / CRUSHED_SUBJECT;
+    let crushed = crushed.max((unpack_share(s.black) - others.black) / CRUSHED_MORE);
+    let lost = unpack_level(s.bright) <= ALL_DARK || main().any(|f| unpack_level(f.level) <= FACE_DARK);
+    let dark = if lost { 1.0 } else { (darker / DARKER).max(crushed) };
     let bad = [face, area, dark, unpack_share(s.blown) / ALL_BLOWN];
     let worst = bad.iter().copied().fold(0.0, f32::max);
-    let level = if worst >= 1.0 { Level::Poor } else if worst >= 0.6 { Level::Fair } else { Level::Good };
+    let level = if worst >= 1.0 {
+        Level::Poor
+    } else if worst >= 0.6 {
+        Level::Fair
+    } else {
+        Level::Good
+    };
     Light { bad, cue: Cue::is(level) }
 }

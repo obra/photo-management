@@ -3,10 +3,9 @@
 use crate::kernels::Plane;
 
 /// Two pictures whose fingerprints differ in at most this many of the 64 bits look alike: the same subject in nearly the same
-/// framing. Measured, not chosen: see `examples/reads_bench.rs`.
+/// framing. As measured by `examples/reads_bench.rs`, saving again, a stop of light, other colours, blur, a turn of 1.5 degrees
+/// and a move of 2 % all stay within 10 bits; different scenes start at 22.
 pub const LOOK_ALIKE: u32 = 10;
-/// At most this many bits apart, it is the same picture saved again (resized, recompressed, brightened).
-pub const SAME_PICTURE: u32 = 4;
 
 const SIDE: usize = 32;
 const WAVES: usize = 9;
@@ -23,9 +22,8 @@ pub(crate) fn hash(small: &Plane) -> Option<u64> {
     }
     let grid = squared(small);
     let mut waves = [0f32; WAVES * WAVES];
-    let table: Vec<f32> = (0..WAVES * SIDE)
-        .map(|i| ((i / SIDE) as f32 * ((i % SIDE) as f32 + 0.5) * std::f32::consts::PI / SIDE as f32).cos())
-        .collect();
+    let table: Vec<f32> =
+        (0..WAVES * SIDE).map(|i| ((i / SIDE) as f32 * ((i % SIDE) as f32 + 0.5) * std::f32::consts::PI / SIDE as f32).cos()).collect();
     let mut mid = [0f32; WAVES * SIDE];
     for (y, row) in grid.chunks_exact(SIDE).enumerate() {
         for u in 0..WAVES {

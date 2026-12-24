@@ -125,10 +125,42 @@ pub(crate) fn align(a: &Outline, b: &Outline) -> Option<Shift> {
         return None;
     }
     let fits = fft::peaks(&a.spectrum, &b.spectrum, PEAKS).into_iter().map(|(dx, dy)| Fit { dx: dx * 2.0, dy: dy * 2.0, turn: 0.0, zoom: 0.0 });
-    let (_, coarse) = fits.map(|f| (f.likeness(pa, pb, 4), f)).max_by(|x, y| x.0.total_cmp(&y.0))?;
+    let (_, coarse) = fits.map(|f| (f.agreement(pa, pb), f)).max_by(|x, y| x.0.total_cmp(&y.0))?;
     let fit = coarse.refined(pa, pb);
     let likeness = fit.likeness(pa, pb, 2);
     (likeness >= SAME_SCENE).then(|| fit.shift(pa, likeness))
+}
+
+/// Half the side of the patch a moving subject is recognised by, and how far it is looked for, in pixels of the small plane.
+const PATCH: isize = 12;
+const SEARCH: isize = 6;
+/// Correlation from which two patches show the same thing.
+const SAME_THING: f32 = 0.5;
+
+/// Where the thing at `from` in `a` is in `b`, looked for around `to`: for a subject that moves against its surroundings.
+pub(crate) fn find(a: &Outline, b: &Outline, from: (f32, f32), to: (f32, f32)) -> Option<Shift> {
+    let (pa, pb) = (&a.plane, &b.plane);
+    if pa.w != pb.w || pa.h != pb.h || pa.w < 32 || pa.h < 32 {
+        return None;
+    }
+    let (w, h) = (pa.w as f32, pa.h as f32);
+    let place = |(x, y): (f32, f32)| ((x * w) as isize, (y * h) as isize);
+    let ((ax, ay), (bx, by)) = (place(from), place(to));
+    let within = |x: isize, y: isize| x >= 0 && y >= 0 && x < pa.w as isize && y < pa.h as isize;
+    let likeness = |mx: isize, my: isize| {
+        let mut c = Correlation::default();
+        for y in -PATCH..=PATCH {
+            for x in -PATCH..=PATCH {
+                if within(ax + x, ay + y) && within(mx + x, my + y) {
+                    c.add(pa.at(ax + x, ay + y), pb.at(mx + x, my + y));
+                }
+            }
+        }
+        if c.n < (2 * PATCH * PATCH) as f32 { 0.0 } else { c.value() }
+    };
+    let around = (-SEARCH..=SEARCH).flat_map(|y| (-SEARCH..=SEARCH).map(move |x| (bx + x, by + y)));
+    let (best, (mx, my)) = around.map(|(x, y)| (likeness(x, y), (x, y))).max_by(|p, q| p.0.total_cmp(&q.0))?;
+    (best >= SAME_THING).then(|| Shift { dx: (mx - ax) as f32 / w, dy: (my - ay) as f32 / h, likeness: best, ..Shift::none(w / h) })
 }
 
 /// The movement in pixels of the small plane, turning and zooming (as a logarithm) about its middle.
@@ -203,6 +235,14 @@ impl Fit {
         self.pairs(a, b, step, |_, _, va, vb| c.add(va, vb));
         let all = (a.w * a.h / (step * step)) as f32;
         if c.n < all * OVERLAP { 0.0 } else { c.value() }
+    }
+
+    /// Likeness that counts for more the more of the picture it holds for: two people side by side, one laid on the other, agree
+    /// well too, but only over half of the picture.
+    fn agreement(&self, a: &Plane, b: &Plane) -> f32 {
+        let (w, h) = (a.w as f32, a.h as f32);
+        let share = (1.0 - self.dx.abs() / w).max(0.0) * (1.0 - self.dy.abs() / h).max(0.0);
+        self.likeness(a, b, 4) * share
     }
 
     /// Gauss-Newton on the difference, trusting pixels less the more they disagree: things that moved must not drag the frame along.
