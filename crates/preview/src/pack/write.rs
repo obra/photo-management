@@ -63,6 +63,8 @@ struct Moving {
 pub(super) struct Writer {
     /// The lock on the folder (`None`: the file system has none, or the store only reads).
     lock: Option<File>,
+    /// The store could be written to when it was opened.
+    pub ready: bool,
     /// By kind and [`Role`].
     pub open: [[Option<Open>; 2]; 2],
     next: Next,
@@ -166,7 +168,7 @@ impl PackStore {
             let place = self.append(&mut w, kind, Role::New, &buffer)?;
             self.add_tombs(place.slot, buffer.len() as u32);
             for key in there {
-                if let Some(gone) = self.leave(kind, key, None) {
+                if let Some(gone) = self.leave(kind, key, |_| true) {
                     self.note(&mut w, What::Drop, kind, key, gone);
                     count += 1;
                 }
@@ -220,9 +222,10 @@ impl PackStore {
     }
 
     /// Try to write again after a failure, such as a full disk that has room now. The next write shows whether it works.
+    /// (A store that could not be written to from the start has to be opened again, as after a drive was unplugged.)
     pub fn resume(&self) {
-        let _w = self.writer();
-        if matches!(self.access(), Access::ReadOnly(Why::DiskFull | Why::Failed(_))) {
+        let w = self.writer();
+        if w.ready && matches!(self.access(), Access::ReadOnly(Why::DiskFull | Why::Failed(_))) {
             self.set_access(Access::ReadWrite);
         }
     }
@@ -464,8 +467,9 @@ impl PackStore {
             }
         });
         for one in going {
-            let place = Place { slot: one.slot, offset: one.offset };
-            if let Some(gone) = self.leave(kind, one.key, Some(place)) {
+            // (one that was given a higher class meanwhile stays)
+            let same = |h: &Held| (h.class, h.slot, h.offset) == (one.class, one.slot, one.offset);
+            if let Some(gone) = self.leave(kind, one.key, same) {
                 self.note(w, What::Drop, kind, one.key, gone);
                 self.evicted.fetch_add(1, Ordering::Relaxed);
             }
@@ -598,7 +602,7 @@ impl PackStore {
                 }
             });
             for (key, place) in lost {
-                if let Some(gone) = self.leave(kind, key, Some(place)) {
+                if let Some(gone) = self.leave(kind, key, |h| h.place() == place) {
                     self.damaged.fetch_add(1, Ordering::Relaxed);
                     self.note(w, What::Drop, kind, key, gone);
                 }

@@ -100,7 +100,7 @@ impl PackStore {
 
     fn drop_damaged(&self, kind: Kind, key: Hash128, held: &Held) {
         let row = self.row(What::Drop, kind, key.0, *held);
-        if self.leave(kind, key.0, Some(held.place())).is_some() {
+        if self.leave(kind, key.0, |h| h.place() == held.place()).is_some() {
             log::warn!("preview packs: a {} was damaged on disk; it will be made again", kind.name());
             self.damaged.fetch_add(1, Ordering::Relaxed);
             // (in a folder another process writes to, the pack may only have changed since this one looked)

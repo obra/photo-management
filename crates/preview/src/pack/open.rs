@@ -215,8 +215,8 @@ fn replay(tables: &[Table; 2], rows: &[[u8; ROW]], packs: &Packs) {
                 // (a file that holds more than fits was not written by this store: the rest is left out)
                 (What::Put, Some(held)) => drop(shard.put(row.key, held)),
                 // (its pack has gone: so has the picture, unless the pack's successor is found to hold it)
-                (What::Put, None) => drop(shard.take(row.key, None)),
-                (What::Drop, Some(held)) => drop(shard.take(row.key, Some(held.place()))),
+                (What::Put, None) => drop(shard.take(row.key, |_| true)),
+                (What::Drop, Some(held)) => drop(shard.take(row.key, |h| h.place() == held.place())),
                 (What::Class, Some(held)) => {
                     shard.change(row.key, |h| (h.place() == held.place()).then_some(Held { class: held.class, ..*h }));
                 }
@@ -275,11 +275,19 @@ fn scan(pack: &Pack, from: u32) -> Result<Tail, OpenError> {
     }
     // The last write may have been cut short with its length already set (after a power cut, for one).
     while let Some(last) = tail.found.last() {
-        if walk.payload(last.at, &last.record).is_ok_and(|p| p.is_some()) {
-            tail.end = last.at + last.record.size() as u32;
-            break;
+        match walk.payload(last.at, &last.record).map(|whole| whole.is_some()) {
+            Ok(true) => tail.end = last.at + last.record.size() as u32,
+            Ok(false) => {
+                tail.found.pop();
+                continue;
+            }
+            Err(e) => {
+                log::warn!("preview packs: can't read all of {}: {e}", pack.path.display());
+                tail.cut_off = true;
+                tail.end = last.at;
+            }
         }
-        tail.found.pop();
+        break;
     }
     Ok(tail)
 }
@@ -394,7 +402,7 @@ impl Contents {
             self.next.stamp = self.next.stamp.max(record.stamp.saturating_add(1));
             if record.removed {
                 pack.tombs.fetch_add(RECORD as u32, Ordering::Relaxed);
-                table.take(record.key, None);
+                table.take(record.key, |_| true);
                 continue;
             }
             let Record { len, width, height, class, .. } = record;
@@ -501,6 +509,7 @@ impl PackStore {
     /// one that only reads, and says why.
     fn make_ready(&self, log: Option<(PathBuf, u16, u64, u64)>, unfinished: &[u16]) {
         let mut w = self.writer();
+        w.ready = true;
         let writable = |path: &Path| File::options().read(true).write(true).open(path);
         let cut = |file: &File, len: u64| if file.metadata()?.len() > len { self.files.set_len(file, len) } else { Ok(()) };
         for slot in unfinished {

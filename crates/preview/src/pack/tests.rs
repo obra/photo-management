@@ -757,7 +757,7 @@ fn the_index_finds_what_a_map_finds_and_stays_small() {
             let held = Held { offset: turn, len: turn % 999 + 1, width: 3, height: 4, slot: 5, used: 6, class: dice.class() };
             assert_eq!(table.put(key(n), held).unwrap(), model.insert(key(n), held));
         } else {
-            assert_eq!(table.take(key(n), None), model.remove(&key(n)));
+            assert_eq!(table.take(key(n), |_| true), model.remove(&key(n)));
         }
         if turn == 200_000 {
             assert!(table.memory() < model.len() * 40, "{} bytes for {}", table.memory(), model.len());

@@ -39,10 +39,6 @@ impl Held {
         u64::from(self.offset) + self.size()
     }
 
-    fn at(&self, place: Place) -> bool {
-        (self.slot, self.offset) == (place.slot, place.offset)
-    }
-
     pub fn place(&self) -> Place {
         Place { slot: self.slot, offset: self.offset }
     }
@@ -178,12 +174,10 @@ impl Shard {
         Ok(None)
     }
 
-    /// Drop `key`, if it is `at` that place (anywhere, without one).
-    pub fn take(&mut self, key: u128, at: Option<Place>) -> Option<Held> {
+    /// Drop `key`, if its entry is `right`.
+    pub fn take(&mut self, key: u128, right: impl FnOnce(&Held) -> bool) -> Option<Held> {
         let (slot, position) = self.find(key).ok()?;
-        if at.is_some_and(|place| !self.entries.get(position).is_some_and(|e| e.held().at(place))) {
-            return None;
-        }
+        self.entries.get(position).filter(|e| right(&e.held()))?;
         self.free(slot);
         // the last one moves into the gap
         let last = self.entries.len().checked_sub(1)?;
@@ -300,10 +294,10 @@ impl Table {
         Ok(before)
     }
 
-    /// Drop `key`, if it is `at` that place (anywhere, without one).
-    pub fn take(&self, key: u128, at: Option<Place>) -> Option<Held> {
+    /// Drop `key`, if its entry is `right`.
+    pub fn take(&self, key: u128, right: impl FnOnce(&Held) -> bool) -> Option<Held> {
         let mut shard = self.write(shard_of(key));
-        let gone = shard.take(key, at)?;
+        let gone = shard.take(key, right)?;
         self.tally(Some(&gone), None);
         Some(gone)
     }

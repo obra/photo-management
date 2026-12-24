@@ -47,7 +47,7 @@ mod native {
         let (entries, pictures) = (number("--entries", 1_000_000), number("--pictures", 50_000));
         index(&folder.0.join("index"), entries);
         thumbs(&folder.0.join("thumbs"), pictures);
-        one_file_each(&folder.0.join("files"), pictures);
+        one_file_each(&folder.0.join("files"), pictures / 5);
         culls(&folder.0.join("culls"), pictures / 25);
     }
 
@@ -94,13 +94,6 @@ mod native {
         format!("p50 {:.0} us, p99 {:.0} us, p99.9 {:.0} us, worst {:.0} us", at(500), at(990), at(999), at(1000))
     }
 
-    /// Bytes of memory the process holds (Linux only).
-    fn resident() -> Option<u64> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
-        line.trim().trim_end_matches(" kB").parse::<u64>().ok().map(|kb| kb << 10)
-    }
-
     fn index(dir: &Path, entries: u64) {
         println!("index of {entries} pictures (16 bytes each)");
         let store = open(dir, u64::MAX);
@@ -121,12 +114,8 @@ mod native {
         for _ in 0..3 {
             timed("open", || open(dir, u64::MAX));
         }
-        let before = resident();
         let store = open(dir, u64::MAX);
         println!("  memory: {:.1} bytes per picture", store.index_memory() as f64 / entries as f64);
-        if let (Some(before), Some(after)) = (before, resident()) {
-            println!("  memory of the process grew by {:.1} bytes per picture", after.saturating_sub(before) as f64 / entries as f64);
-        }
         let order: Vec<Hash128> = shuffled(entries).into_iter().map(key).collect();
         let (there, took) = timed("is it there? for all of them, in no order", || order.iter().filter(|k| store.contains(Kind::Thumb, **k)).count());
         println!("  {:.0} ns each; {there} are there", took.as_secs_f64() * 1e9 / entries as f64);
@@ -188,7 +177,7 @@ mod native {
     }
 
     fn one_file_each(dir: &Path, count: u64) {
-        println!("the same as one file each, for comparison");
+        println!("{count} thumbnails as one file each, for comparison");
         let bytes = picture(1, THUMB);
         let path = |n: u64| dir.join(format!("{:02x}", key(n).0 >> 120)).join(key(n).to_string());
         timed("write", || {
@@ -220,19 +209,22 @@ mod native {
         let all: Vec<Vec<u8>> = (0..32).map(|n| picture(n, CULL)).collect();
         let put = |n: u64, class| store.put(Kind::Cull, key(n), (2048, 1365), &all[n as usize % 32], class).expect("put");
         (0..100).for_each(|n| put(n, Class::Run));
-        let writing = AtomicBool::new(true);
-        std::thread::scope(|s| {
-            let reader = s.spawn(|| {
-                let mut times = Vec::new();
-                while writing.load(Ordering::Relaxed) {
-                    for n in 0..100 {
-                        let start = Instant::now();
-                        assert!(store.get(Kind::Cull, key(n)).is_some(), "the run stays");
-                        times.push(start.elapsed());
-                    }
+        let writing = AtomicBool::new(false);
+        let read = || {
+            let mut times = Vec::new();
+            while times.len() < 5000 || writing.load(Ordering::Relaxed) {
+                for n in 0..100 {
+                    let start = Instant::now();
+                    assert!(store.get(Kind::Cull, key(n)).is_some(), "the run stays");
+                    times.push(start.elapsed());
                 }
-                times
-            });
+            }
+            percentiles(times)
+        };
+        println!("  the reader alone: {}", read());
+        writing.store(true, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let reader = s.spawn(read);
             let (_, took) = timed("put, with upkeep", || {
                 for n in 100..count {
                     put(n, Class::Rest);
@@ -248,7 +240,7 @@ mod native {
                 store.stats(Kind::Cull).on_disk as f64 / 1e6
             );
             writing.store(false, Ordering::Relaxed);
-            println!("  the reader meanwhile: {}", reader.join().map(percentiles).unwrap_or_default());
+            println!("  the reader meanwhile: {}", reader.join().unwrap_or_default());
         });
     }
 }

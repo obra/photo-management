@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use crate::{Hash128, WriteGate};
 use files::Files;
 use format::{PACK_HEADER, PackName, Row};
-use table::{Held, Place, Table};
+use table::{Held, Table};
 use write::Writer;
 
 pub use read::Picture;
@@ -431,9 +431,9 @@ impl PackStore {
         Ok(())
     }
 
-    /// Take an entry out (if it is `at` a place, when one is given).
-    fn leave(&self, kind: Kind, key: u128, at: Option<Place>) -> Option<Held> {
-        let gone = self.table(kind).take(key, at)?;
+    /// Take an entry out, if it is `right`.
+    fn leave(&self, kind: Kind, key: u128, right: impl FnOnce(&Held) -> bool) -> Option<Held> {
+        let gone = self.table(kind).take(key, right)?;
         self.release(&gone);
         Some(gone)
     }
