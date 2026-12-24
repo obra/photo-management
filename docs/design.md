@@ -19,7 +19,9 @@ The one-line position: **cull a lifetime, not just a shoot.**
 5. **Hiding is loud.** Anything that narrows what is shown says how much it hides, permanently, next to what it shows.
 6. **One home per fact.** A number is worked out in one function and shown in one place.
 7. **A decision requires having seen the photo.** Return acts on a frame that was on screen at decision quality. Pressed
-   early it arms, and fires when the frame lands; any other key disarms it.
+   early it arms, and fires when the frame lands; any other key disarms it. It never rejects a frame that the current run
+   or scope is hiding: hidden frames stay as they are and the summary counts them. On the review board a frame counts as
+   seen once its row was fully on screen with every picture drawn; the end card says how many were decided there.
 8. **Undo takes back a gesture.** A stack commit, a board page and a cleanup each undo as one step, and undo puts you back
    where you were.
 9. **Nothing slow in the frame path.** No scan, stat, decode or count over the library while drawing or handling a key.
@@ -76,8 +78,10 @@ Measured by `crates/catalog/examples/archive_bench.rs`, which is also how change
 A raw and a camera JPEG/HEIF with the same folder and stem, whose capture times agree when both are known and whose
 cameras agree when both are known, are one photo. The raw leads; the JPEG is its *companion*. This is a derived index
 (`Catalog::companion_of`, `Catalog::companions`), not a stored field. While pairing is on (the default for a library),
-companions are left out of every list and every count, flags/ratings/labels set on the lead are set on the companion too,
-and moves and cleanup carry both. An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never
+companions are left out of every list and every count, flags/ratings/labels set on the lead are set on the companion too (one
+undo step, one sidecar, the raw's), and moves and cleanup carry both. Where an older library holds different decisions
+on the two, the lead's win, and the difference is listed once so it can be looked at. "JPEG" and "raw" in a search look
+at the companions too: a pair is both. An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never
 a companion.
 
 ### 4.3 Stops
@@ -95,6 +99,20 @@ from plain facts; hand edits win. Order: capture time with fractions, then file 
 - A stack longer than 400 frames or 5 minutes is cut at its longest pause.
 
 Every stop knows why it is one: `Single, Burst, Bracket, LookAlike, ByHand`.
+
+Stops are derived, never stored; only hand-made stacks and hints are. Look-alike hashes arrive for days while a library is
+being read, so the partition can change: the catalog publishes a generation, a run keeps the stops it started with, and
+anything that remembers a stop (what is expanded, a link) names it by its first frame, never by its position.
+
+Capture order is: capture time with fractions, then file name in natural order, then when it was added, then id. The frames of
+a stack are in capture order even when the library is shown newest first.
+
+### 4.4 Files on disk
+
+`catalog.snap` is a small manifest and the only commit point; photos are in compressed, immutable `segments/`; `catalog.log` holds what
+came after. Teststrip numbers its formats from 1001, so neither app can misread the other's library. Everything that can be measured or made again
+(previews, reads, look-alike hashes, checksums, the record of imports) is kept beside the catalog in files of its own, keyed by what
+the photo was when first seen (`Photo::quick_hash`, else `content_hash`), and never on the photo record.
 
 ## 5. `lightcraft-cull` (L1, pure)
 
@@ -153,6 +171,7 @@ Behaviour, exactly:
   undecided ones, then to the next stop. Clearing (U) never advances. Without auto-advance nothing moves.
 - **Commit** (Return): the staged frame becomes a pick even if it was rejected; frames already picked stay picked; undecided
   siblings become rejects; then the next stop. On a photo standing alone it is pick and advance.
+- **Return never rejects what is hidden**: a sibling outside the scope, or left out of the run, keeps the state it has; `Commit::left_out` lists them.
 - **Skip** (Space) marks an undecided frame skipped and goes to the next frame in scope, then the next stop.
 - **Finishing** is walking past the last stop in scope, or running out of undecided photos.
 - **Counts** are disjoint and add up to the total, in this precedence: picked, rejected, never seen, skipped, undecided.
@@ -202,7 +221,8 @@ catalog, so losing a run file loses only the place.
 ### 7.2 Reads
 
 A background worker reads the photos that matter first: the staged stack, the rest of the run, new imports, then the library.
-One decode makes everything: the cull preview, the thumbnail and the reads. Results go to `reads/` beside the library, keyed by
+One decode makes everything: the cull preview, the thumbnail, the face boxes and the reads. 256 px thumbnails are kept for
+the whole library; 2048 px cull previews for runs, recent imports and undecided photos, within a budget the person can see and change. Results go to `reads/` beside the library, keyed by
 photo and content and versioned; never to the catalog, its log or the undo history. `reads.state`, `reads.scan {ids?, wait?}`,
 `reads.of {id}`, `reads.pause {on}`.
 
@@ -210,6 +230,8 @@ photo and content and versioned; never to the catalog, its log or the undo histo
 
 - **Adding an archive in place** reads headers only, streams, survives a hung drive, has no entry limit, skips system folders,
   resumes, and never loses count: found = added + already here + refused (with reasons).
+- **An older Teststrip library** (the Mac app's SQLite file) and its sidecars (`ts:Pick`, `ts:Rotation`) bring their picks, rejects, stars, labels,
+  keywords and people with them: `library.importTeststrip`. Its unconfirmed machine labels are left behind.
 - **Volumes** have an identity. A photo on an unplugged drive is offline, not missing; browsing, searching and culling keep working.
 - **Integrity**: a full checksum per file, re-verified slowly and resumably; a changed file whose date did not change is reported as damage.
 - **Duplicates** across the whole library: same bytes, and same picture re-saved. Never auto-rejected.

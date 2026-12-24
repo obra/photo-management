@@ -422,6 +422,21 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// The file's modification time when its bytes were last read (Unix milliseconds). Tells a damaged file (other
+    /// bytes, same time) from an edited one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+    /// Hash of the file's size, head and tail (hex): who a photo added in place is until its whole file has been read
+    /// ([`Photo::content_hash`]). Kept afterwards, so what was stored under it is still found. Never enough on its own
+    /// to remove a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_hash: Option<String>,
+    /// Which import brought the photo in (the engine's record of imports numbers them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<u32>,
+    /// Whether the person said a stack starts at this photo, or that it belongs to the one before.
+    #[serde(default, skip_serializing_if = "StopHint::is_none")]
+    pub stop_hint: StopHint,
     /// Raw input and verified DNG output. A later replacement must not claim the old raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dng_origin: Option<Box<(String, String)>>,
@@ -479,6 +494,24 @@ pub struct Photo {
     /// whether the user changed anything since (see [`crate::local`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_baseline: Option<u64>,
+}
+
+/// The person's word on where automatic stacks begin (docs/design.md, *Stops*).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopHint {
+    #[default]
+    None,
+    /// A stack starts here.
+    Break,
+    /// This photo belongs with the one before it.
+    Join,
+}
+
+impl StopHint {
+    pub fn is_none(&self) -> bool {
+        *self == StopHint::None
+    }
 }
 
 /// What assisted culling measured on a photo.
@@ -604,6 +637,10 @@ impl Photo {
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            modified: None,
+            quick_hash: None,
+            ingest: None,
+            stop_hint: StopHint::None,
             dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),

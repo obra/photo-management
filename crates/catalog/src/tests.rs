@@ -1967,3 +1967,21 @@ fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
     assert_eq!(of(Some(ids[4])), vec![]);
     assert_eq!(of(Some(PhotoId(99))), vec![]);
 }
+
+/// Reading a photo's whole file later gives it a content hash; that and a stack's start put by hand undo exactly.
+#[test]
+fn file_facts_and_stop_hints_undo_exactly() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    let before = c.photo(id).unwrap().clone();
+    let undo = [
+        c.apply(Op::SetFileFacts { id, modified: Some(5), quick_hash: Some("q".into()), content_hash: Some("whole".into()) }).unwrap(),
+        c.apply(Op::SetStopHint { id, hint: StopHint::Join }).unwrap(),
+    ];
+    let after = c.photo(id).unwrap();
+    assert_eq!((after.content_hash.as_deref(), after.modified, after.stop_hint), (Some("whole"), Some(5), StopHint::Join));
+    for op in undo.into_iter().rev() {
+        c.apply(op).unwrap();
+    }
+    assert_eq!(*c.photo(id).unwrap(), before);
+}

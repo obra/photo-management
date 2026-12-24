@@ -104,6 +104,11 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
+//! | 1001 | Teststrip's first: where the person put a stack's start; the facts of a file read in place; which import a photo came with | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint` |
+//!
+//! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
+//! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
+//! ours the same way. When an upstream merge brings a newer LightCraft format, raise [`LIGHTCRAFT_VERSION`] with it.
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -187,9 +192,19 @@ const FUJI_RECIPE_FORMAT_VERSION: u32 = 28;
 const JPEG_FILTER_FORMAT_VERSION: u32 = 29;
 /// The format that preserves each photo's infrared camera look.
 const INFRARED_FORMAT_VERSION: u32 = 30;
+/// The format that journals where the person put a stack's start, and the facts of a file read in place.
+const STOP_HINT_FORMAT_VERSION: u32 = 1001;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = STOP_HINT_FORMAT_VERSION;
+/// The newest of LightCraft's own formats this build reads (see the module docs).
+pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
+
+/// Whether this build reads catalog format `version`: LightCraft's up to the one it was forked at, or its own.
+fn readable(version: u32) -> bool {
+    version <= LIGHTCRAFT_VERSION || (STOP_HINT_FORMAT_VERSION..=VERSION).contains(&version)
+}
+
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -538,7 +553,7 @@ fn decode_line(line: &str) -> Line {
 
 /// The error for a library written by a newer LightCraft.
 fn newer(what: String) -> CatalogError {
-    CatalogError::Newer(format!("{what}; this version reads catalog format v{VERSION} and older"))
+    CatalogError::Newer(format!("{what}; this version reads catalog format v{VERSION} and LightCraft's up to v{LIGHTCRAFT_VERSION}"))
 }
 
 #[cfg(test)]
@@ -829,7 +844,7 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
                 "version" if version.is_none() => version = Some(map.next_value()?),
                 "seq" if seq.is_none() => seq = Some(map.next_value()?),
                 // the catalog only once the stamp says this version can read it
-                "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(|v| v <= VERSION) => {
+                "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(readable) => {
                     catalog = Some(map.next_value()?)
                 }
                 // an unknown or repeated key, or the catalog before a readable stamp
@@ -859,7 +874,7 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     if h.format != FORMAT {
         return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: not a LightCraft catalog (format {:?})", h.format)));
     }
-    if h.version > VERSION {
+    if !readable(h.version) {
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)

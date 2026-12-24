@@ -376,6 +376,8 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetHistoryCursor { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
+            | Op::SetStopHint { id, .. }
+            | Op::SetFileFacts { id, .. }
             | Op::SetFile { id, .. }
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }

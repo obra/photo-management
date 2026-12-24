@@ -158,7 +158,7 @@ fn snap_at(version: u32, base: &Catalog, extra: &str) -> Vec<u8> {
 }
 
 /// The readable stamps the layout tests run at: this build's and an older one.
-const READABLE: [u32; 2] = [VERSION, VERSION - 1];
+const READABLE: [u32; 2] = [VERSION, crate::journal::LIGHTCRAFT_VERSION];
 
 /// A snapshot at a readable stamp with a top-level key this format never writes (a fork that kept
 /// its photos elsewhere) is refused untouched, not loaded as a catalog without them and then saved
@@ -215,7 +215,7 @@ fn segments_folder_is_refused_untouched() {
 #[test]
 fn a_folder_check_that_fails_stops_the_open_untouched() {
     let (base, log, _) = legacy_parts();
-    for snap in [Some(snap_at(VERSION - 1, &base, "")), None] {
+    for snap in [Some(snap_at(crate::journal::LIGHTCRAFT_VERSION, &base, "")), None] {
         let t = crate::tests_torn_append::Torn::default();
         if let Some(snap) = &snap {
             t.files.set(SNAPSHOT, snap.clone());
@@ -812,9 +812,10 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
+            Op::SetStopHint { .. } | Op::SetFileFacts { .. } => 1001,
         }
     }
-    /// v30: `DevelopSettings.infrared`.
+    /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`; v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
     /// v27: `Photo.dng_origin`.
@@ -824,8 +825,8 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 30;
-    let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
+    const NEWEST_FIELDS: u32 = 1001;
+    let newest = since(&Op::SetStopHint { id: PhotoId(1), hint: crate::StopHint::Break });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -2061,5 +2062,19 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
         for op in [set, Op::Batch { ops: vec![add] }] {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
+    }
+}
+
+/// LightCraft's own next formats are not ours: a number it may use tomorrow is refused untouched, not misread.
+#[test]
+fn numbers_between_lightcrafts_formats_and_ours_are_refused() {
+    let (base, _, _) = legacy_parts();
+    for version in [crate::journal::LIGHTCRAFT_VERSION + 1, 1000] {
+        let files = MemStore::new();
+        let bytes = snap_at(version, &base, "");
+        files.set(SNAPSHOT, bytes.clone());
+        let e = Journal::open(Box::new(files.clone())).err();
+        assert!(matches!(e, Some(CatalogError::Newer(_))), "v{version}: {e:?}");
+        assert_eq!(files.get(SNAPSHOT), Some(bytes));
     }
 }

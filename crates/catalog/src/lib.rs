@@ -225,6 +225,22 @@ pub enum Op {
         id: PhotoId,
         analysis: Option<crate::Analysis>,
     },
+    /// Say where an automatic stack begins ([`Photo::stop_hint`]). Format version 1001.
+    SetStopHint {
+        id: PhotoId,
+        hint: StopHint,
+    },
+    /// What reading a photo's file told, short of new content: when it was last changed, its quick hash and, once
+    /// the whole file has been read, its content hash. Replaces all three. Format version 1001.
+    SetFileFacts {
+        id: PhotoId,
+        #[serde(default)]
+        modified: Option<i64>,
+        #[serde(default)]
+        quick_hash: Option<String>,
+        #[serde(default)]
+        content_hash: Option<String>,
+    },
     /// Rename a photo: its file name and the source it points to. Applying the op never touches
     /// the disk — the engine moves the file before it commits (and on undo/redo).
     SetFile {
@@ -1037,7 +1053,11 @@ impl Catalog {
         // anything asks
         let photo = match &op {
             Op::AddPhoto { photo } => Some(photo.id),
-            Op::RemovePhoto { id } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::SetContent { id, .. } => Some(*id),
+            Op::RemovePhoto { id }
+            | Op::SetDeleted { id, .. }
+            | Op::SetLocal { id, .. }
+            | Op::SetContent { id, .. }
+            | Op::SetFileFacts { id, .. } => Some(*id),
             _ => None,
         }
         .filter(|_| self.follows_contents());
@@ -1092,7 +1112,8 @@ impl Catalog {
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
-            Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetAnalysis { .. } | Op::SetStopHint { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetFileFacts { .. } => self.changes.now = Aspects::FILE,
             Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
@@ -1373,6 +1394,19 @@ impl Catalog {
             Op::SetAnalysis { id, analysis } => {
                 let p = self.photo_mut(id)?;
                 Op::SetAnalysis { id, analysis: std::mem::replace(&mut p.analysis, analysis) }
+            }
+            Op::SetStopHint { id, hint } => {
+                let p = self.photo_mut(id)?;
+                Op::SetStopHint { id, hint: std::mem::replace(&mut p.stop_hint, hint) }
+            }
+            Op::SetFileFacts { id, modified, quick_hash, content_hash } => {
+                let p = self.photo_mut(id)?;
+                Op::SetFileFacts {
+                    id,
+                    modified: std::mem::replace(&mut p.modified, modified),
+                    quick_hash: std::mem::replace(&mut p.quick_hash, quick_hash),
+                    content_hash: std::mem::replace(&mut p.content_hash, content_hash),
+                }
             }
             Op::SetCaptured { id, captured } => {
                 if let Some(c) = &captured
@@ -1784,6 +1818,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetFile { .. }
         | Op::Relink { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetStopHint { .. }
+        | Op::SetFileFacts { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }
         | Op::SetHistory { .. }
