@@ -1550,12 +1550,14 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None, kind: None }).unwrap();
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "each once, in id order");
-    // an op that changes no photo of its own is remembered, and is not in the answer (touched_since gives up on it)
+    // an op that changes no photo of its own is remembered, and is not in the answer (touched_since names the photos
+    // the album has now)
     let before = c.revision;
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album { photos: vec![a], ..Album::new(album, "Trip") } }).unwrap();
     assert_eq!(c.photos_changed_since(before, files), Some(vec![]));
-    assert_eq!(c.touched_since(before), None);
+    assert_eq!(c.photos_changed_since(before, Aspects::ALBUM), Some(vec![a]));
+    assert_eq!(c.touched_since(before), Some(vec![a]));
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "what came before it is still known");
     // not known: a revision that is not this catalog's past, and one set from outside (a library just loaded)
     assert_eq!(c.photos_changed_since(c.revision + 5, files), None);
@@ -1592,12 +1594,19 @@ fn photo_ops_record_touched_ids_and_changed_aspects() {
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.touched_since(before), Some(vec![b]));
     assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::PRESENCE) && x.any_of(Aspects::FILE)));
-    // an op that changes more than photos of its own: nothing is said of what came before it
+    // an op that changes an album says so, of no photo when the album holds none
     let before = c.revision;
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album::new(album, "Trip") }).unwrap();
+    assert_eq!(c.touched_since(before), Some(vec![]));
+    assert_eq!(c.aspects_since(before), Some(Aspects::ALBUM));
+    // an op that can change what any photo matches: nothing is said of what came before it
+    let before = c.revision;
+    let smart = Album { smart: Some(Default::default()), ..Album::new(c.alloc_album_id(), "Smart") };
+    c.apply(Op::AddAlbum { album: smart }).unwrap();
     assert_eq!(c.touched_since(before), None);
     assert_eq!(c.aspects_since(start), None);
+    assert_eq!(c.photo_aspects_since(before), Some(Aspects::ALBUM), "but of the photos themselves, it is known");
     assert_eq!(c.touched_since(c.revision), Some(vec![]), "from after it, it is known again");
 }
 
@@ -1608,7 +1617,7 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album::new(album, "Trip") }).unwrap();
     // a batch that fails midway is undone as a whole; a batch in a batch is remembered photo by photo; a batch
-    // with an op that changes more than photos is not
+    // with an op that can change what any photo matches is not
     let before = c.revision;
     c.revision = 7 << 32;
     assert_eq!(c.touched_since(before), None);
@@ -1626,6 +1635,10 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     assert_eq!(c.touched_since(before), Some(vec![a]));
     let before = c.revision;
     c.apply(Op::Batch { ops: vec![Op::SetRating { id: a, rating: 3 }, Op::RenameAlbum { id: album, name: "Journey".into() }] }).unwrap();
+    assert_eq!(c.touched_since(before), Some(vec![a]));
+    let before = c.revision;
+    let named = Op::SetLabelName { label: ColorLabel::Red, name: Some("Keep".into()) };
+    c.apply(Op::Batch { ops: vec![Op::SetRating { id: a, rating: 2 }, named] }).unwrap();
     assert_eq!(c.touched_since(before), None);
     // the keyword list changes no photo: what was touched stays known, and the list is said to have changed
     let before = c.revision;

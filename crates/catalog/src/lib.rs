@@ -393,7 +393,7 @@ pub struct Catalog {
 /// What of a photo an op changed: enough to tell which tallies of the library an edit leaves as they were (a
 /// rating changes no folder's count; a slider changes none at all).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Aspects(u16);
+pub struct Aspects(u32);
 
 impl Aspects {
     pub const NONE: Aspects = Aspects(0);
@@ -420,11 +420,26 @@ impl Aspects {
     /// The camera, lens and film notes (the camera, lens, film stock, film camera and film lens fields of
     /// [`Meta`]). An op that changes them says [`Aspects::META`] too, as for [`Aspects::KEYWORDS`].
     pub const GEAR: Aspects = Aspects(1 << 11);
+    /// The stack the photo is in: which one, its place there, whether the stack is collapsed. No fact of the photo's
+    /// own: what is counted from the photos alone doesn't read it.
+    pub const STACK: Aspects = Aspects(1 << 12);
+    /// The regular albums that hold the photo and its place in them, or something of an album itself (its name, its
+    /// folder, its rules). No fact of the photo's own, as [`Aspects::STACK`].
+    pub const ALBUM: Aspects = Aspects(1 << 13);
+    /// What the library keeps about its folders ([`FolderRecord`]): the names a folder tree shows.
+    pub const FOLDER_RECORD: Aspects = Aspects(1 << 14);
+    /// The colour labels' own names, which a rule can ask for.
+    pub const LABEL_NAME: Aspects = Aspects(1 << 15);
     /// Everything: the photo may count differently for any tally.
-    pub const ALL: Aspects = Aspects(u16::MAX);
+    pub const ALL: Aspects = Aspects(u32::MAX);
 
     pub const fn with(self, other: Aspects) -> Aspects {
         Aspects(self.0 | other.0)
+    }
+
+    /// These, but for `other`.
+    pub const fn without(self, other: Aspects) -> Aspects {
+        Aspects(self.0 & !other.0)
     }
 
     /// Whether any of `other` is among these.
@@ -435,6 +450,9 @@ impl Aspects {
 
 /// The most photos remembered as touched; older changes are then answered with "anything may have changed".
 const MAX_TOUCHED: usize = 8192;
+/// The most photos an album op names one by one. One about more (a whole shoot put in an album) is remembered as an op
+/// that may have changed what any photo matches: whoever follows changes gives up far below this anyway.
+const MAX_MEMBERS_TOUCHED: usize = 1024;
 
 /// The names Lightroom Classic's default colour label set gives the colours in German, French,
 /// Spanish and Italian, as it writes them into a catalog (`Adobe_images.colorLabels`) and into
@@ -532,21 +550,87 @@ fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[Arc<str>], dangli
     dangling + dangled
 }
 
+/// The photos the latest ops touched, each with the revision the op made and what of the photo it changed. Oldest first.
+#[derive(Clone, Debug, Default)]
+struct Notes {
+    notes: std::collections::VecDeque<(u64, PhotoId, Aspects)>,
+    /// Changes up to this revision are no longer all in `notes`.
+    floor: u64,
+}
+
+impl Notes {
+    fn push(&mut self, made: u64, id: PhotoId, what: Aspects) {
+        self.notes.push_back((made, id, what));
+        while self.notes.len() > MAX_TOUCHED {
+            if let Some((revision, _, _)) = self.notes.pop_front() {
+                self.floor = revision;
+            }
+        }
+    }
+
+    /// Take back what was noted for revision `made`, which nothing earlier has. A note the cap already dropped stays
+    /// dropped, which only says less than is known, as the cap does.
+    fn take_back(&mut self, made: u64) {
+        while self.notes.back().is_some_and(|(r, _, _)| *r == made) {
+            self.notes.pop_back();
+        }
+    }
+
+    fn since(&self, revision: u64) -> impl Iterator<Item = &(u64, PhotoId, Aspects)> {
+        self.notes.iter().rev().take_while(move |(r, _, _)| *r > revision)
+    }
+
+    fn aspects_since(&self, revision: u64) -> Aspects {
+        self.since(revision).fold(Aspects::NONE, |all, (_, _, a)| all.with(*a))
+    }
+}
+
+/// The latest revisions made by ops that changed something no photo carries.
+#[derive(Clone, Copy, Debug, Default)]
+struct Marks {
+    /// What any photo matches may have changed, for photos nobody named: a smart album's rules, a keyword's synonyms, a
+    /// label's name, an album of very many photos.
+    broad: u64,
+    /// Each with the aspect that says so.
+    keyword_list: u64,
+    stacks: u64,
+    albums: u64,
+    folder_records: u64,
+    label_names: u64,
+}
+
+impl Marks {
+    /// All of them at `revision`: anything may have changed.
+    fn all(revision: u64) -> Marks {
+        Marks { broad: revision, keyword_list: revision, stacks: revision, albums: revision, folder_records: revision, label_names: revision }
+    }
+
+    fn aspects_since(&self, revision: u64) -> Aspects {
+        [
+            (self.keyword_list, Aspects::KEYWORD_LIST),
+            (self.stacks, Aspects::STACK),
+            (self.albums, Aspects::ALBUM),
+            (self.folder_records, Aspects::FOLDER_RECORD),
+            (self.label_names, Aspects::LABEL_NAME),
+        ]
+        .into_iter()
+        .filter(|(made, _)| *made > revision)
+        .fold(Aspects::NONE, |all, (_, a)| all.with(a))
+    }
+}
+
 /// A short memory of what the latest ops changed, so that what is derived from the catalog (the grid's list) can
 /// follow a small edit without being worked out again from every photo.
 #[derive(Clone, Debug, Default)]
 struct Changes {
-    /// The photos ops changed, each with the revision the op made and what of the photo it changed. Oldest first.
-    touched: std::collections::VecDeque<(u64, PhotoId, Aspects)>,
+    /// The photos whose own facts changed.
+    photos: Notes,
+    /// The photos put in a stack or an album, taken out or moved there. Kept apart, so that stacking a whole library
+    /// doesn't push out what is known of the photos themselves.
+    groups: Notes,
     /// What the op being applied changes of its photo.
     now: Aspects,
-    /// The latest revision made by an op that changed more than photos of its own (an album, a stack…): what it
-    /// changed for which photos is not known.
-    broad: u64,
-    /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
-    keyword_list: u64,
-    /// Changes up to this revision are no longer all in `touched`.
-    floor: u64,
+    marks: Marks,
     /// The revision the last op recorded here made. When the catalog's revision is another, it was set from
     /// outside (a library just loaded takes a range of its own, so that nothing kept from another library is
     /// taken for this one's): nothing is known of how the catalog got to where it is.
@@ -555,6 +639,14 @@ struct Changes {
     /// are to be applied (see [`CatalogError::PartlyApplied`]). Empty unless a rollback is under way or has just
     /// failed; [`Catalog::apply`] hands it out.
     leftover: Vec<Op>,
+}
+
+impl Changes {
+    /// Nothing is known of what came before `revision`.
+    fn from(revision: u64) -> Changes {
+        let notes = Notes { floor: revision, ..Default::default() };
+        Changes { photos: notes.clone(), groups: notes, marks: Marks::all(revision), seen: revision, ..Default::default() }
+    }
 }
 
 impl PartialEq for Changes {
@@ -570,6 +662,33 @@ fn unbatch(op: Op, out: &mut Vec<Op>) {
         Op::Batch { ops } => ops.into_iter().for_each(|op| unbatch(op, out)),
         op => out.push(op),
     }
+}
+
+/// The photos that make `new` another list of an album's photos than `old`: those only one of them has and, when the
+/// others are not in the same order, the ones that changed place. The rest stand in both as they did, among themselves.
+fn moved_members(old: &[PhotoId], new: &[PhotoId]) -> Vec<PhotoId> {
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (old.get(head..).unwrap_or_default(), new.get(head..).unwrap_or_default());
+    let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (old.get(..old.len() - tail).unwrap_or_default(), new.get(..new.len() - tail).unwrap_or_default());
+    if let ([first, up @ ..], [down @ .., last]) = (old, new)
+        && first == last
+        && up == down
+    {
+        return vec![*first];
+    }
+    if let ([down @ .., last], [first, up @ ..]) = (old, new)
+        && first == last
+        && up == down
+    {
+        return vec![*first];
+    }
+    let (was, is): (std::collections::HashSet<PhotoId>, std::collections::HashSet<PhotoId>) =
+        (old.iter().copied().collect(), new.iter().copied().collect());
+    let in_order = old.iter().filter(|p| is.contains(p)).eq(new.iter().filter(|p| was.contains(p)));
+    let mut moved: Vec<PhotoId> = if in_order { was.symmetric_difference(&is).copied().collect() } else { was.union(&is).copied().collect() };
+    moved.sort_unstable();
+    moved
 }
 
 impl Catalog {
@@ -899,60 +1018,97 @@ impl Catalog {
     /// The op being applied changes photo `id` (or adds or removes it).
     fn touch(&mut self, id: PhotoId) {
         // (the revision the op will make: `apply` counts up once it is done)
-        self.changes.touched.push_back((self.revision.saturating_add(1), id, self.changes.now));
-        while self.changes.touched.len() > MAX_TOUCHED {
-            if let Some((revision, _, _)) = self.changes.touched.pop_front() {
-                self.changes.floor = revision;
-            }
+        self.changes.photos.push(self.revision.saturating_add(1), id, self.changes.now);
+    }
+
+    /// The op being applied puts `ids` in a stack or an album, takes them out or moves them there (`changes.now` says
+    /// which): it changes no fact of theirs, but where they show and what they match.
+    fn touch_members(&mut self, ids: impl IntoIterator<Item = PhotoId>) {
+        let made = self.revision.saturating_add(1);
+        for id in ids {
+            self.changes.groups.push(made, id, self.changes.now);
         }
     }
 
-    /// What of its photos the ops since `revision` changed, taken together ([`Aspects::NONE`] when there were
-    /// none). `None` when that is not known ([`Catalog::touched_since`]). A tally of the library that reads only
-    /// other things of a photo is still right.
-    pub fn aspects_since(&self, revision: u64) -> Option<Aspects> {
-        if !self.remembers(revision) {
-            return None;
+    /// Album `a` comes or goes: its photos start or stop matching an Album rule. A smart album's photos are not named, and
+    /// what tests it may match any of them.
+    fn touch_album(&mut self, a: &Album) {
+        if a.is_smart() {
+            self.changes.marks.broad = self.revision.saturating_add(1);
+        } else {
+            self.touch_album_members(&a.photos);
         }
-        let photos = self.changes.touched.iter().rev().take_while(|(r, _, _)| *r > revision).fold(Aspects::NONE, |all, (_, _, a)| all.with(*a));
-        Some(if self.changes.keyword_list > revision { photos.with(Aspects::KEYWORD_LIST) } else { photos })
+    }
+
+    /// [`Self::touch_members`] for an album's photos, unless they are too many to name.
+    fn touch_album_members(&mut self, ids: &[PhotoId]) {
+        if ids.len() > MAX_MEMBERS_TOUCHED {
+            self.changes.marks.broad = self.revision.saturating_add(1);
+        } else {
+            self.touch_members(ids.iter().copied());
+        }
+    }
+
+    /// What the ops since `revision` changed, taken together ([`Aspects::NONE`] when there were none): of their photos,
+    /// and of the stacks, albums, folders and lists beside them. `None` when that is not known
+    /// ([`Catalog::touched_since`]). A tally of the library that reads only other things is still right.
+    pub fn aspects_since(&self, revision: u64) -> Option<Aspects> {
+        self.remembers(revision).then(|| self.known_aspects_since(revision))
+    }
+
+    /// [`Catalog::aspects_since`] for what is counted from the photos alone, or from the photos and the lists beside
+    /// them (the keyword list, the folders' names): it stays known when an op changed what photos may match without
+    /// naming them (a smart album's rules, a synonym), which changes nothing such a tally reads. `None` when what
+    /// changed of the photos themselves is not known: too long ago, or the catalog was set from outside.
+    pub fn photo_aspects_since(&self, revision: u64) -> Option<Aspects> {
+        self.remembers_photos(revision).then(|| self.known_aspects_since(revision))
+    }
+
+    fn known_aspects_since(&self, revision: u64) -> Aspects {
+        let changes = &self.changes;
+        changes.photos.aspects_since(revision).with(changes.groups.aspects_since(revision)).with(changes.marks.aspects_since(revision))
     }
 
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
-        self.remembers_photos(revision) && self.changes.broad <= revision
+        self.remembers_photos(revision) && self.remembers_groups(revision)
     }
 
     /// Whether every change to a photo since the catalog was at `revision` is remembered.
     fn remembers_photos(&self, revision: u64) -> bool {
-        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor
+        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.photos.floor
     }
 
-    /// The photos changed, added or removed since the catalog was at `revision`, each once. `None` when that is not
-    /// known: an op since then changed more than photos of its own, or it was too long ago. Then anything may
-    /// have changed.
+    /// Whether the photos whose stack, albums or matches the ops since `revision` changed are all remembered.
+    fn remembers_groups(&self, revision: u64) -> bool {
+        revision >= self.changes.groups.floor && revision >= self.changes.marks.broad
+    }
+
+    /// The photos changed, added, removed, or put in or taken out of a stack or an album since the catalog was at
+    /// `revision`, each once, in id order. `None` when that is not known: an op since then may have changed what any
+    /// photo matches (a smart album's rules), or it was too long ago. Then anything may have changed.
     pub fn touched_since(&self, revision: u64) -> Option<Vec<PhotoId>> {
         self.remembers(revision).then(|| self.touched_after(revision, Aspects::ALL))
     }
 
-    /// The photos whose `reads` (what a tally reads of them) changed since the catalog was at
-    /// `revision`, added and removed photos included, each once; ops that change no photo of their
-    /// own (an album, a stack, the keyword list, a folder's label) and other things of a photo (a
-    /// rating, a slider) aside: for what is counted from the photos alone (the folders, days and
-    /// keywords they carry). `None` when that is not known: too long ago, or the catalog was set
-    /// from outside (a library loaded).
+    /// The photos whose `reads` (what a tally or a list reads of them) changed since the catalog was at `revision`,
+    /// added and removed photos included, each once, in id order; ops that change no photo of their own (the keyword
+    /// list, a folder's label) and other things of a photo (a rating, a slider) aside. `None` when that is not known:
+    /// too long ago, the catalog was set from outside (a library loaded), or `reads` has [`Aspects::STACK`] or
+    /// [`Aspects::ALBUM`] and an op since then changed those without naming the photos.
     pub fn photos_changed_since(&self, revision: u64, reads: Aspects) -> Option<Vec<PhotoId>> {
-        // (every op that changes a photo says which, in `photo_mut` or as it adds or removes it:
-        // the ops `apply_inner` marks broad change no photo)
-        self.remembers_photos(revision).then(|| self.touched_after(revision, reads))
+        // (every op that changes a photo says which, in `photo_mut` or as it adds or removes it)
+        let groups = reads.any_of(Aspects::STACK.with(Aspects::ALBUM));
+        (self.remembers_photos(revision) && (!groups || self.remembers_groups(revision))).then(|| self.touched_after(revision, reads))
     }
 
     fn touched_after(&self, revision: u64, reads: Aspects) -> Vec<PhotoId> {
-        let mut ids: Vec<PhotoId> = self
-            .changes
-            .touched
-            .iter()
-            .filter(|(r, _, a)| *r > revision && (reads == Aspects::ALL || a.any_of(reads)))
+        let changes = &self.changes;
+        let mut ids: Vec<PhotoId> = changes
+            .photos
+            .since(revision)
+            .chain(changes.groups.since(revision))
+            .filter(|(_, _, a)| reads == Aspects::ALL || a.any_of(reads))
             .map(|(_, id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -970,10 +1126,9 @@ impl Catalog {
     pub fn apply(&mut self, op: Op) -> Result<Op> {
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
-            self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
+            self.changes = Changes::from(self.revision);
         }
-        let broad = self.changes.broad;
-        let keyword_list = self.changes.keyword_list;
+        let marks = self.changes.marks;
         let before = self.revision;
         let inv = match self.apply_inner(op) {
             Ok(inv) => inv,
@@ -982,28 +1137,24 @@ impl Catalog {
                 let left = std::mem::take(&mut self.changes.leftover);
                 if left.is_empty() {
                     // (everything the failed op, or the rollback of a batch, noted was made for the revision it
-                    // would have made: nothing earlier has that one. A note the cap already dropped stays
-                    // dropped, which only says less than is known, as the cap does.)
-                    while self.changes.touched.back().is_some_and(|(r, _, _)| *r == made) {
-                        self.changes.touched.pop_back();
-                    }
-                    self.changes.broad = broad;
-                    self.changes.keyword_list = keyword_list;
+                    // would have made)
+                    self.changes.photos.take_back(made);
+                    self.changes.groups.take_back(made);
+                    self.changes.marks = marks;
                     return Err(cause);
                 }
                 // (a batch the rollback of which failed changed something and says not what: it makes a revision, so
                 // what is kept for the one before is dropped, and anything may have changed, as after an op of a
                 // wider reach)
-                self.changes.broad = made;
+                self.changes = Changes::from(made);
                 self.revision = made;
-                self.changes.seen = made;
                 self.index.keywords_changed();
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
         self.revision += 1;
         self.changes.seen = self.revision;
-        if self.aspects_since(before).is_none_or(|a| a.any_of(Aspects::KEYWORDS.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
+        if self.photo_aspects_since(before).is_none_or(|a| a.any_of(Aspects::KEYWORDS.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
             self.index.keywords_changed();
         }
         Ok(inv)
@@ -1075,9 +1226,10 @@ impl Catalog {
     }
 
     fn apply_op(&mut self, op: Op) -> Result<Op> {
-        // An op that changes one photo says which (`photo_mut`, and adding or removing it below). Most other kinds
-        // can change what any photo matches or where it sorts: an album's photos or rules, a stack. The keyword
-        // list changes only lists of keywords. Listed kind by kind, so a new one has to be put on one side.
+        // An op that changes one photo says which (`photo_mut`, and adding or removing it below); one that changes a
+        // stack or an album's photos names those photos. The others say what they change beside the photos, or that
+        // they can change what any photo matches. Listed kind by kind, so a new one has to be put on one side.
+        let made = self.revision.saturating_add(1);
         match &op {
             // (a photo that comes, goes, or changes what it is to the library counts for every tally; so do the
             // rare kinds whose reach nobody has to think about)
@@ -1120,6 +1272,11 @@ impl Catalog {
             }
             // (its ops say for themselves, one by one)
             Op::Batch { .. } => {}
+            // (the photos whose stack or album it changes are named below, once it is known which)
+            Op::AddStack { .. } | Op::RemoveStack { .. } | Op::SetStack { .. } => {
+                self.changes.now = Aspects::STACK;
+                self.changes.marks.stacks = made;
+            }
             Op::AddAlbum { .. }
             | Op::RemoveAlbum { .. }
             | Op::RenameAlbum { .. }
@@ -1127,16 +1284,18 @@ impl Catalog {
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumPhotos { .. }
             | Op::SetAlbumPhotoOrder { .. }
-            | Op::SetAlbumCover { .. }
-            | Op::SetAlbumRules { .. }
-            | Op::AddStack { .. }
-            | Op::RemoveStack { .. }
-            | Op::SetStack { .. }
-            | Op::SetLabelName { .. }
-            | Op::SetBrowsed { .. }
-            | Op::SetFolderRecord { .. } => self.changes.broad = self.revision.saturating_add(1),
+            | Op::SetAlbumCover { .. } => {
+                self.changes.now = Aspects::ALBUM;
+                self.changes.marks.albums = made;
+            }
+            Op::SetAlbumRules { .. } => (self.changes.marks.albums, self.changes.marks.broad) = (made, made),
+            // (a rule can ask for a label by its name)
+            Op::SetLabelName { .. } => (self.changes.marks.label_names, self.changes.marks.broad) = (made, made),
+            // (when a folder was last looked at: no list and no count reads it)
+            Op::SetBrowsed { .. } => {}
+            Op::SetFolderRecord { .. } => self.changes.marks.folder_records = made,
             // A change to synonyms also affects searches, checked below.
-            Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
+            Op::SetKeyword { .. } => self.changes.marks.keyword_list = made,
         }
         Ok(match op {
             Op::AddPhoto { mut photo } => {
@@ -1268,6 +1427,7 @@ impl Catalog {
                 let id = album.id;
                 self.next_album = self.next_album.max(id.0.saturating_add(1));
                 self.index.album_changed(id, Some(&album.photos));
+                self.touch_album(&album);
                 self.albums.insert(id, album);
                 Op::RemoveAlbum { id }
             }
@@ -1279,6 +1439,7 @@ impl Catalog {
                 }
                 let a = self.albums.remove(&id).ok_or(CatalogError::NoAlbum(id))?;
                 self.index.album_changed(id, None);
+                self.touch_album(&a);
                 Op::AddAlbum { album: a }
             }
             Op::RenameAlbum { id, name } => {
@@ -1332,11 +1493,14 @@ impl Catalog {
                 };
                 let old_photos = std::mem::replace(&mut a.photos, photos);
                 self.index.album_changed(id, Some(&a.photos));
-                if kept.len() == a.photo_order.len() {
-                    Op::SetAlbumPhotos { id, photos: old_photos }
-                } else {
-                    let old_order = std::mem::replace(&mut a.photo_order, kept);
-                    Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: old_photos }, Op::SetAlbumPhotoOrder { id, order: old_order }] }
+                let moved = moved_members(&old_photos, &a.photos);
+                let old_order = (kept.len() != a.photo_order.len()).then(|| std::mem::replace(&mut a.photo_order, kept));
+                self.touch_album_members(&moved);
+                match old_order {
+                    None => Op::SetAlbumPhotos { id, photos: old_photos },
+                    Some(old_order) => {
+                        Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: old_photos }, Op::SetAlbumPhotoOrder { id, order: old_order }] }
+                    }
                 }
             }
             Op::SetAlbumPhotoOrder { id, order } => {
@@ -1347,7 +1511,10 @@ impl Catalog {
                 let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
                 let mut seen = std::collections::HashSet::new();
                 let order: Vec<PhotoId> = order.into_iter().filter(|p| members.contains(p) && seen.insert(*p)).collect();
-                Op::SetAlbumPhotoOrder { id, order: std::mem::replace(&mut a.photo_order, order) }
+                let before = self.album_photo_order(id);
+                let old = std::mem::replace(&mut self.album_mut(id)?.photo_order, order);
+                self.touch_album_members(&moved_members(&before, &self.album_photo_order(id)));
+                Op::SetAlbumPhotoOrder { id, order: old }
             }
             Op::SetAlbumCover { id, cover } => {
                 let a = self.album_mut(id)?;
@@ -1371,12 +1538,14 @@ impl Catalog {
                 let id = stack.id;
                 self.next_stack = self.next_stack.max(id.0.saturating_add(1));
                 self.index.stack_changed(id, &[], &stack.photos);
+                self.touch_members(stack.photos.iter().copied());
                 self.stacks.insert(id, stack);
                 Op::RemoveStack { id }
             }
             Op::RemoveStack { id } => {
                 let s = self.stacks.remove(&id).ok_or(CatalogError::NoStack(id))?;
                 self.index.stack_changed(id, &s.photos, &[]);
+                self.touch_members(s.photos.iter().copied());
                 Op::AddStack { stack: s }
             }
             Op::SetStack { id, photos, collapsed } => {
@@ -1387,9 +1556,12 @@ impl Catalog {
                 let s = self.stacks.get_mut(&id).ok_or(CatalogError::NoStack(id))?;
                 let old_photos = std::mem::replace(&mut s.photos, photos);
                 self.index.stack_changed(id, &old_photos, &s.photos);
-                let old = Op::SetStack { id, photos: old_photos, collapsed: s.collapsed };
-                s.collapsed = collapsed;
-                old
+                let was_collapsed = std::mem::replace(&mut s.collapsed, collapsed);
+                let mut members: Vec<PhotoId> = old_photos.iter().chain(&s.photos).copied().collect();
+                members.sort_unstable();
+                members.dedup();
+                self.touch_members(members);
+                Op::SetStack { id, photos: old_photos, collapsed: was_collapsed }
             }
             Op::SetAnalysis { id, analysis } => {
                 let p = self.photo_mut(id)?;
@@ -1504,7 +1676,7 @@ impl Catalog {
                 // A search or a smart album can now match different photos
                 // without the op directly touching any one of them.
                 if before != after {
-                    self.changes.broad = self.revision.saturating_add(1);
+                    self.changes.marks.broad = made;
                 }
                 let old = match info {
                     Some(info) => self.keyword_list.insert(key, keywords::ListedKeyword { path: path.clone(), info }),
@@ -1961,6 +2133,8 @@ mod tests_album_loops;
 mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
+#[cfg(test)]
+mod tests_changes;
 #[cfg(test)]
 mod tests_custom_order;
 #[cfg(test)]

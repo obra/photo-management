@@ -2,9 +2,10 @@
 //!
 //! A smart album's count asks every photo whether its rules hold. Asked again after every edit, that is a pass over
 //! the library for each smart album each time a keyword is given. [`AlbumTally`] remembers which photos each smart
-//! album holds, and after a small edit asks only the photos the edit touched ([`Catalog::touched_since`]). An op
-//! that changes more than photos of its own (an album's rules or photos, a stack) has to be counted whole again
-//! ([`AlbumTally::of`]): the caller decides where (the app does it off the UI thread).
+//! album holds, and after a small edit asks only the photos the edit touched ([`Catalog::touched_since`]), those put
+//! in a stack or an album or taken out included. An op that changes what any photo matches (a smart album's rules, a
+//! synonym) has to be counted whole again ([`AlbumTally::of`]): the caller decides where (the app does it off the UI
+//! thread).
 
 use std::collections::{HashMap, HashSet};
 
@@ -188,9 +189,9 @@ impl AlbumTally {
         }
     }
 
-    /// The counts after ops that touched only `touched`: each smart album asks those photos again; an album of
-    /// chosen photos counts again only when a photo came, went or was deleted (who is in it did not change: that
-    /// is an op on the album, and not followed).
+    /// The counts after ops that touched only `touched`: each smart album asks those photos again; the albums of
+    /// chosen photos count again only when one of them came, went or got other photos, or when a photo came, went or
+    /// was deleted.
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
             for id in touched {
@@ -198,7 +199,8 @@ impl AlbumTally {
             }
             self.counts.insert(*album, held.len());
         }
-        if changed.any_of(Aspects::PRESENCE) {
+        if changed.any_of(Aspects::PRESENCE.with(Aspects::ALBUM)) {
+            self.counts.retain(|id, _| cat.album(*id).is_some());
             for album in cat.albums().filter(|a| !a.is_smart()) {
                 self.counts.insert(album.id, cat.album_count(album.id));
             }
