@@ -22,8 +22,11 @@ const CHANGES: u64 = 16 << 10;
 const INDEX_PIECE: usize = 4 << 20;
 /// The smallest pack a small budget leads to (unless the options ask for smaller ones).
 const SMALL_PACK: u64 = 1 << 20;
-/// Bytes a move reads at once.
+/// Bytes a move reads at once, and most that it holds in memory (give or take a picture).
 const MOVE_READ: usize = 1 << 20;
+const MOVE_MOST: usize = 64 << 20;
+/// Most memory that stays with the store for the next write.
+const BUFFER_KEPT: usize = 8 << 20;
 /// Records one tidy step looks at.
 const MOVE_RECORDS: usize = 4096;
 
@@ -40,6 +43,8 @@ pub(super) struct Open {
     pub slot: u16,
     pub pack: Arc<Pack>,
     pub file: Arc<File>,
+    /// Something was written since it was last synced.
+    pub fresh: bool,
 }
 
 /// The index file that changes are added to.
@@ -93,6 +98,13 @@ impl Writer {
         self.open.iter().flatten().flatten().any(|o| o.slot == slot)
     }
 
+    /// Keep the memory of a buffer for the next one, unless it is unusually large.
+    fn keep_buffer(&mut self, buffer: Vec<u8>) {
+        if buffer.capacity() <= BUFFER_KEPT {
+            self.buffer = buffer;
+        }
+    }
+
     fn forget_pack(&mut self, slot: u16) {
         self.open.iter_mut().flatten().filter(|o| o.as_ref().is_some_and(|o| o.slot == slot)).for_each(|o| *o = None);
         self.grown.remove(&slot);
@@ -131,19 +143,20 @@ impl PackStore {
         let mut w = self.writer();
         self.may_write()?;
         let mut record = Record { removed: false, class, key: key.0, stamp: 0, len: bytes.len() as u32, width, height, sum };
-        self.make_room(&mut w, kind, record.size(), class)?;
+        self.has_room(kind, &record)?;
         record.stamp = w.stamp();
         let mut buffer = std::mem::take(&mut w.buffer);
         buffer.clear();
         record.encode(&mut buffer);
         buffer.extend_from_slice(bytes);
         let place = self.append(&mut w, kind, Role::New, &buffer);
-        w.buffer = buffer;
+        w.keep_buffer(buffer);
         let place = place?;
         let used = self.today();
         let held = Held { offset: place.offset, len: record.len, width, height, slot: place.slot, used, class };
         self.enter(kind, key.0, held)?;
         self.note(&mut w, What::Put, kind, key.0, held);
+        self.make_room(&mut w, kind, key.0, &held);
         // (the picture is kept; if there is trouble with the index file, the store says so from now on)
         let _ = self.keep_up(&mut w, kind, record.size());
         Ok(())
@@ -239,19 +252,20 @@ impl PackStore {
             self.may_write()?;
         }
         self.may_change_files()?;
+        self.today();
         let mut done = Tidied::default();
         for kind in Kind::ALL {
             let over = self.table(kind).bytes().saturating_sub(self.cap(kind));
             if over > 0 {
-                self.evict(&mut w, kind, over, Class::Run);
+                self.evict(&mut w, kind, over, Class::Run, None);
             }
             self.let_go(&mut w, kind);
         }
-        if let Some((slot, pack)) = self.dead_pack(&w) {
-            done.freed = pack.len();
-            if self.delete(&mut w, slot, &pack) && full {
+        if let Some(freed) = self.delete_dead(&mut w)? {
+            if freed > 0 && full {
                 self.set_access(Access::ReadWrite);
             }
+            done.freed = freed;
             done.more = true;
             return Ok(done);
         }
@@ -287,7 +301,7 @@ impl PackStore {
 
     /// Asked before files are made, renamed or deleted by name.
     fn may_change_files(&self) -> Result<(), PackError> {
-        if self.gate.get().is_none_or(|open| open()) { Ok(()) } else { Err(PackError::ReadOnly(Why::Closed)) }
+        if self.is_reachable() { Ok(()) } else { Err(PackError::ReadOnly(Why::Closed)) }
     }
 
     /// A write failed: the store only reads from now on, and says why.
@@ -317,19 +331,23 @@ impl PackStore {
     /// Append records to one of the kind's open packs. When that fails, the pack is as it was.
     fn append(&self, w: &mut Writer, kind: Kind, role: Role, records: &[u8]) -> Result<Place, PackError> {
         let open = &mut w.open[kind.index()][role as usize];
-        if open.as_ref().is_some_and(|o| o.pack.len() >= self.pack_limit(kind))
-            && let Some(full) = open.take()
-        {
+        // (one that nothing is left in may be one whose file somebody deleted)
+        let done = |o: &mut Open| o.pack.len() >= self.pack_limit(kind) || (o.pack.is_dead() && o.pack.len() > PACK_HEADER as u64);
+        if let Some(full) = open.take_if(done) {
             // (a pack that is done is safe from a power cut; it may be all that is left of the ones it was made from)
             self.files.sync(&full.file).map_err(|e| self.failed(&e))?;
         }
         if open.is_none() {
             let made = self.new_pack(w.next.seq, kind);
             w.next.seq += 1;
-            *open = Some(made?);
+            let made = made?;
+            // (from now on the index file counts it among the packs there are, see `Contents::read`)
+            w.grown.insert(made.slot);
+            *open = Some(made);
         }
-        let Some(o) = open.as_ref() else { return Err(PackError::ReadOnly(Why::Closed)) };
+        let Some(o) = open.as_mut() else { return Err(PackError::ReadOnly(Why::Closed)) };
         let at = o.pack.len();
+        o.fresh = true;
         if let Err(e) = self.files.write_at(&o.file, records, at) {
             if self.files.set_len(&o.file, at).is_err() {
                 // (half a record stays at its end: it is cut off when the store is opened again)
@@ -363,7 +381,7 @@ impl PackStore {
         } else {
             packs.push(Some(pack.clone()));
         }
-        Ok(Open { slot, pack, file: Arc::new(file) })
+        Ok(Open { slot, pack, file: Arc::new(file), fresh: true })
     }
 
     /// A slot for a new pack: a fresh one, so that nobody mistakes the new pack for an old one, while there are any.
@@ -378,8 +396,10 @@ impl PackStore {
     /// Delete a pack nobody needs. Whether it is gone.
     fn delete(&self, w: &mut Writer, slot: u16, pack: &Pack) -> bool {
         w.forget_pack(slot);
+        let removed = self.files.remove(&pack.path);
+        // (after that nobody can open it any more, and its space comes back once it is closed)
         pack.file.lock().unwrap_or_else(PoisonError::into_inner).take();
-        match self.files.remove(&pack.path) {
+        match removed {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 log::warn!("preview packs: can't delete {}: {e}", pack.path.display());
                 pack.stuck.store(true, Ordering::Relaxed);
@@ -414,8 +434,7 @@ impl PackStore {
         let reach = self.budget(kind).saturating_add(2 * self.pack_limit(kind));
         if added > 0 && self.on_disk[kind.index()].load(Ordering::Relaxed) > reach {
             self.may_change_files()?;
-            if let Some((slot, pack)) = self.dead_pack(w) {
-                self.delete(w, slot, &pack);
+            if self.delete_dead(w)?.is_some() {
                 return Ok(());
             }
             if w.moving.is_none() {
@@ -426,35 +445,48 @@ impl PackStore {
         Ok(())
     }
 
-    /// Room for `size` more bytes of `class`, by dropping what matters no more than that.
-    fn make_room(&self, w: &mut Writer, kind: Kind, size: u64, class: Class) -> Result<(), PackError> {
-        let (cap, bytes) = (self.cap(kind), self.table(kind).bytes());
-        let over = (bytes + size).saturating_sub(cap);
-        if over == 0 {
-            return Ok(());
-        }
-        let can_go: u64 = Class::ALL.iter().filter(|c| **c <= class).map(|c| self.table(kind).of_class(*c).1).sum();
-        if size > cap || can_go < over {
-            return Err(PackError::NoRoom);
-        }
-        // (a little more than needed, so that the next puts don't look through the whole index again)
-        self.evict(w, kind, over + cap / 32, class);
-        Ok(())
+    /// Whether a picture fits beside the ones that matter more, not counting the one it replaces.
+    fn has_room(&self, kind: Kind, record: &Record) -> Result<(), PackError> {
+        let table = self.table(kind);
+        let above: u64 = Class::ALL.iter().filter(|c| **c > record.class).map(|c| table.of_class(*c).1).sum();
+        let replaced = table.get(record.key).filter(|h| h.class > record.class).map_or(0, |h| h.size());
+        if above.saturating_sub(replaced) + record.size() > self.cap(kind) { Err(PackError::NoRoom) } else { Ok(()) }
     }
 
-    /// Drop pictures up to `highest` until `bytes` of them are gone: the lowest class first, then those not used for
-    /// longest, then those written first (whose packs are then gone as a whole).
-    fn evict(&self, w: &mut Writer, kind: Kind, bytes: u64, highest: Class) {
+    /// Bring a kind down to its budget after `key` was put in, by dropping others that matter no more.
+    fn make_room(&self, w: &mut Writer, kind: Kind, key: u128, new: &Held) {
+        let (table, cap) = (self.table(kind), self.cap(kind));
+        let over = table.bytes().saturating_sub(cap);
+        if over == 0 {
+            return;
+        }
+        let mut below = 0;
+        let enough = |class: &Class| {
+            below += table.of_class(*class).1.saturating_sub(if *class == new.class { new.size() } else { 0 });
+            below >= over
+        };
+        let highest = Class::ALL.into_iter().filter(|c| *c <= new.class).find(enough).unwrap_or(new.class);
+        // (a little more than needed, so that the next puts don't look through the whole index again; but for that no
+        // picture of a higher class goes)
+        self.evict(w, kind, over + cap / 32, highest, Some(key));
+    }
+
+    /// Drop pictures up to `highest` until `bytes` of them are gone, all but `spared`: the lowest class first, then those
+    /// not used for longest, then those written first (whose packs are then gone as a whole).
+    fn evict(&self, w: &mut Writer, kind: Kind, bytes: u64, highest: Class, spared: Option<u128>) {
+        let today = self.today();
         let seqs: Vec<u32> = self.packs.read().unwrap_or_else(PoisonError::into_inner).iter().map(|p| p.as_ref().map_or(0, |p| p.name.seq)).collect();
         // the most wanted of those that go is on top, and leaves again when the others are enough
         let mut going: BinaryHeap<Candidate> = BinaryHeap::new();
         let mut total = 0;
         self.table(kind).visit(|key, h| {
-            if h.class > highest {
+            if h.class > highest || spared == Some(key) {
                 return;
             }
             let seq = seqs.get(h.slot as usize).copied().unwrap_or(0);
-            let one = Candidate { class: h.class, used: h.used, seq, offset: h.offset, size: h.size(), slot: h.slot, key };
+            // (nothing was used after today, whatever the clock said then)
+            let used = h.used.min(today);
+            let one = Candidate { class: h.class, used, seq, offset: h.offset, size: h.size(), slot: h.slot, key };
             if total >= bytes && going.peek().is_some_and(|top| *top <= one) {
                 return;
             }
@@ -489,9 +521,13 @@ impl PackStore {
         }
     }
 
-    fn dead_pack(&self, w: &Writer) -> Option<(u16, Arc<Pack>)> {
+    /// Delete a pack that nothing in is needed of, if there is one. Returns the bytes that gives back.
+    fn delete_dead(&self, w: &mut Writer) -> Result<Option<u64>, PackError> {
         let of = |kind| self.packs_of(kind).into_iter().find(|(slot, p)| p.is_dead() && !p.stuck.load(Ordering::Relaxed) && !w.is_open(*slot));
-        Kind::ALL.into_iter().find_map(of)
+        let Some((slot, pack)) = Kind::ALL.into_iter().find_map(of) else { return Ok(None) };
+        // (it may be dead because the last of its pictures has just been moved)
+        self.settle(w)?;
+        Ok(Some(if self.delete(w, slot, &pack) { pack.len() } else { 0 }))
     }
 
     /// The pack that gives back most, if it is worth it: a third of it is waste, or the kind is over its budget.
@@ -503,8 +539,7 @@ impl PackStore {
         match self.file_of(&pack) {
             Ok(file) => Some(Moving { slot, walk: Walk::new(file, PACK_HEADER as u64, pack.len(), MOVE_READ), pack }),
             Err(e) => {
-                log::debug!("preview packs: can't read {}: {e}", pack.path.display());
-                pack.stuck.store(true, Ordering::Relaxed);
+                pack.stuck.store(!self.cannot_read(slot, &pack, &e), Ordering::Relaxed);
                 None
             }
         }
@@ -515,7 +550,7 @@ impl PackStore {
         let Some(mut moving) = w.moving.take() else { return Ok(()) };
         let mut records = std::mem::take(&mut w.buffer);
         records.clear();
-        let gathered = self.gather(&mut moving, bytes, &mut records);
+        let gathered = self.gather(&mut moving, bytes.min(MOVE_MOST), &mut records);
         let result = match gathered {
             Ok((batch, at_end)) => self.move_batch(w, &moving, &batch, &records, at_end, done).map(|()| !at_end),
             Err(e) => {
@@ -525,7 +560,7 @@ impl PackStore {
                 Ok(false)
             }
         };
-        w.buffer = records;
+        w.keep_buffer(records);
         if let Ok(true) = result {
             w.moving = Some(moving);
         }
@@ -585,27 +620,13 @@ impl PackStore {
         if at_end { self.finish_move(w, moving, done) } else { Ok(()) }
     }
 
-    /// Everything wanted has left the pack: make sure that the copies last, then delete it.
+    /// Everything wanted has left the pack: delete it, once the index file says so (which waits for the copies to last).
     fn finish_move(&self, w: &mut Writer, moving: &Moving, done: &mut Tidied) -> Result<(), PackError> {
         let kind = moving.pack.name.kind;
         self.may_change_files()?;
-        if let Some(open) = &w.open[kind.index()][Role::Moved as usize] {
-            self.files.sync(&open.file).map_err(|e| self.failed(&e))?;
-        }
         if moving.pack.live.load(Ordering::Relaxed) > 0 {
-            // what could not be found in the pack any more, or was damaged
-            let mut lost = Vec::new();
-            self.table(kind).visit(|key, held| {
-                if held.slot == moving.slot {
-                    lost.push((key, held.place()));
-                }
-            });
-            for (key, place) in lost {
-                if let Some(gone) = self.leave(kind, key, |h| h.place() == place) {
-                    self.damaged.fetch_add(1, Ordering::Relaxed);
-                    self.note(w, What::Drop, kind, key, gone);
-                }
-            }
+            // (what could not be found in the pack any more, or was damaged)
+            self.drop_all_in(kind, moving.slot);
         }
         self.write_rows(w)?;
         if self.delete(w, moving.slot, &moving.pack) {
@@ -626,8 +647,19 @@ impl PackStore {
         log.changes > self.many_changes() || (self.touched.load(Ordering::Relaxed) && log.day != self.today())
     }
 
+    /// Have the disk keep what was moved. After a power cut the index file may know more than the packs hold; the latest
+    /// pictures are lost then, but one that was moved is not to be looked for in a place it never reached.
+    fn settle(&self, w: &mut Writer) -> Result<(), PackError> {
+        for open in w.open.iter_mut().filter_map(|roles| roles[Role::Moved as usize].as_mut()).filter(|o| o.fresh) {
+            self.files.sync(&open.file).map_err(|e| self.failed(&e))?;
+            open.fresh = false;
+        }
+        Ok(())
+    }
+
     /// Add what is waiting to the index file.
     fn write_rows(&self, w: &mut Writer) -> Result<(), PackError> {
+        self.settle(w)?;
         let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
         late.iter().for_each(|row| row.encode(&mut w.waiting));
         if w.waiting.is_empty() && w.grown.is_empty() {
@@ -655,6 +687,7 @@ impl PackStore {
     /// Write the whole index to a new file, which takes the place of the old one once it is complete.
     pub(super) fn write_index(&self, w: &mut Writer) -> Result<(), PackError> {
         self.may_change_files()?;
+        self.settle(w)?;
         // (what is waiting is in the tables already; what is changed from here on waits for the next write)
         let late = std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
         let path = self.dir.join(index_name(w.next_index));

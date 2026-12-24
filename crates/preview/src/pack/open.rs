@@ -1,6 +1,6 @@
 //! Opening a store: take the lock, read the index file, and look through what the packs hold beyond it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use super::table::{Held, SHARDS, Table, shard_of};
 use super::write::{Log, Open, Writer};
 use super::{Access, Clock, Kind, OpenError, Options, Pack, PackStore, Why};
 
-const LOCK: &str = "packs.lock";
+pub(super) const LOCK: &str = "packs.lock";
 
 /// Marks the folder as a cache for backup programs (the Cache Directory Tagging Specification).
 const TAG_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
@@ -301,10 +301,12 @@ struct Contents {
     packs: Packs,
     /// The index file, when changes can be added to it: (path, day, changes, end).
     log: Option<(PathBuf, u16, u64, u64)>,
-    /// Slots of packs that may be written to, the newest first.
+    /// Slots of packs that can be written to, the newest first.
     unfinished: Vec<u16>,
-    /// Something that is no record was at the end of a pack.
-    torn: bool,
+    /// Slots of packs with something at the end that is no record.
+    torn: Vec<u16>,
+    /// Slots of packs that the index file does not mention.
+    unlisted: BTreeSet<u16>,
     next: Next,
     next_index: u32,
 }
@@ -349,20 +351,28 @@ impl Contents {
         if index.is_none() && !packs.0.is_empty() {
             log::warn!("preview packs: no index file can be used; it is made again from the packs");
         }
-        let known = index.as_ref().map(|i| i.0.packs.clone()).unwrap_or_default();
+        let (tables, known, log, mut next) = match index {
+            Some((i, path, newest)) => (i.tables, i.packs, newest.then_some((path, i.day, i.changes, i.end)), i.next),
+            None => (new_tables(), Vec::new(), None, Next::default()),
+        };
         let mut covered = vec![0; packs.0.len()];
         for row in known {
             let Some(slot) = packs.slot(row.seq) else { continue };
             covered[slot as usize] = row.covered;
             packs.0[slot as usize].tombs.store(row.tombs, Ordering::Relaxed);
         }
-
-        let (tables, log, mut next) = match index {
-            Some((i, path, newest)) => (i.tables, newest.then_some((path, i.day, i.changes, i.end)), i.next),
-            None => (new_tables(), None, Next::default()),
-        };
+        let mut unlisted = BTreeSet::new();
+        for (slot, pack) in packs.0.iter_mut().enumerate().filter(|(slot, p)| covered[*slot] == 0 && !p.stale) {
+            if pack.name.seq >= next.seq {
+                unlisted.insert(slot as u16);
+            } else if let Some(pack) = Arc::get_mut(pack) {
+                // The index file would know it if it had been there: it was deleted before that was written, and has come
+                // back since (from a backup, for one). What it holds is out of date.
+                pack.stale = true;
+            }
+        }
         next.seq = next.seq.max(packs.0.last().map_or(0, |p| p.name.seq).saturating_add(1));
-        let mut contents = Contents { tables, packs, log, unfinished: Vec::new(), torn: false, next, next_index };
+        let mut contents = Contents { tables, packs, log, unfinished: Vec::new(), torn: Vec::new(), unlisted, next, next_index };
         contents.look_beyond(&covered, today)?;
         let mut live = vec![0; contents.packs.0.len()];
         for table in &contents.tables {
@@ -372,28 +382,58 @@ impl Contents {
                 }
             });
         }
-        contents.packs.0.iter().zip(live).for_each(|(pack, live)| pack.live.store(live, Ordering::Relaxed));
+        for (pack, live) in contents.packs.0.iter().zip(live) {
+            pack.live.store(live, Ordering::Relaxed);
+            // (one that lost its end holds no more than that)
+            let rest = pack.len().saturating_sub(PACK_HEADER as u64 + live);
+            pack.tombs.fetch_min(u32::try_from(rest).unwrap_or(u32::MAX), Ordering::Relaxed);
+        }
         Ok(contents)
     }
 
-    /// Add what the packs hold beyond the bytes `covered` by the index.
+    /// Where to look for records in a pack, if there is anything to look for: from the bytes on that the index doesn't cover.
+    fn unknown_from(&self, slot: usize, covered: u32) -> Option<u32> {
+        let pack = self.packs.0.get(slot).filter(|p| !p.stale)?;
+        match pack.len().cmp(&covered.into()) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(covered),
+            // One that lost its end (a power cut again) may have half a record there, which would hide what is written
+            // after it. Anything after the last picture the index has in it is only looked through for that.
+            std::cmp::Ordering::Less => {
+                let mut end = PACK_HEADER as u64;
+                self.tables[pack.name.kind.index()].visit(|_, held| {
+                    if held.slot as usize == slot {
+                        end = end.max(held.end());
+                    }
+                });
+                u32::try_from(end).ok()
+            }
+        }
+    }
+
+    /// Add what the packs hold beyond the bytes `covered` by the index, and find out where the records in them end.
     fn look_beyond(&mut self, covered: &[u32], today: u16) -> Result<(), OpenError> {
         let packs = &self.packs.0;
-        let tails: Vec<usize> = (0..packs.len()).filter(|slot| !packs[*slot].stale && packs[*slot].len() > u64::from(covered[*slot])).collect();
-        let bytes: u64 = tails.iter().map(|slot| packs[*slot].len() - u64::from(covered[*slot])).sum();
-        let scanned = on_threads(&tails, bytes > MANY_BYTES, |slot| scan(&packs[*slot], covered[*slot]));
+        let tails: Vec<(usize, u32)> =
+            covered.iter().enumerate().filter_map(|(slot, covered)| Some((slot, self.unknown_from(slot, *covered)?))).collect();
+        let bytes: u64 = tails.iter().map(|(slot, from)| packs[*slot].len().saturating_sub((*from).into())).sum();
+        let scanned = on_threads(&tails, bytes > MANY_BYTES, |(slot, from)| scan(&packs[*slot], *from));
         let mut found = Vec::new();
-        for (slot, tail) in tails.iter().zip(scanned) {
+        for ((slot, _), tail) in tails.iter().zip(scanned) {
             let (slot, tail) = (*slot, tail?);
-            found.extend(tail.found.into_iter().map(|f| (slot as u16, f)));
+            if packs[slot].len() > u64::from(covered[slot]) {
+                found.extend(tail.found.into_iter().map(|f| (slot as u16, f)));
+            }
             // (of one that could not be read, the rest is looked at when the store is opened the next time)
             packs[slot].stuck.store(tail.cut_off, Ordering::Relaxed);
             if u64::from(tail.end) < packs[slot].len() {
                 packs[slot].len.store(tail.end, Ordering::Relaxed);
-                self.torn |= !tail.cut_off;
+                if !tail.cut_off {
+                    self.torn.push(slot as u16);
+                }
             }
         }
-        if !found.is_empty() || self.torn {
+        if !found.is_empty() || !self.torn.is_empty() {
             // (the index file does not know these, and would be believed about them once more is added to it)
             self.log = None;
         }
@@ -412,10 +452,9 @@ impl Contents {
             // (one more than the index can hold is left out)
             let _ = table.put(record.key, Held { offset: at, len, width, height, slot, used: today, class });
         }
-        // A pack that lost its end (a power cut again) has half a record there: nothing is added after that.
         let whole = |slot: &usize| {
             let p = &packs[*slot];
-            !p.stale && !p.stuck.load(Ordering::Relaxed) && p.len() >= (PACK_HEADER as u64).max(covered[*slot].into())
+            !p.stale && !p.stuck.load(Ordering::Relaxed) && p.len() >= PACK_HEADER as u64
         };
         self.unfinished = (0..packs.len()).rev().filter(whole).map(|slot| slot as u16).collect();
         Ok(())
@@ -473,7 +512,8 @@ impl PackStore {
                 contents => break (contents?, drafts, old),
             }
         };
-        let writer = Writer::new(lock, contents.next, contents.next_index);
+        let mut writer = Writer::new(lock, contents.next, contents.next_index);
+        writer.grown = contents.unlisted;
         let on_disk = Kind::ALL.map(|kind| AtomicU64::new(contents.packs.0.iter().filter(|p| p.name.kind == kind).map(|p| p.len()).sum()));
         let store = PackStore {
             dir: dir.to_path_buf(),
@@ -498,7 +538,7 @@ impl PackStore {
             evicted: AtomicU64::new(0),
         };
         if access == Access::ReadWrite {
-            store.make_ready(contents.log, &contents.unfinished);
+            store.make_ready(contents.log, &contents.unfinished, &contents.torn);
             let keep = store.writer().log.as_ref().map(|log| log.path.clone());
             let unused = old.into_iter().map(|i| i.1).filter(|path| keep.is_some() && keep.as_ref() != Some(path));
             for path in drafts.into_iter().chain(unused) {
@@ -510,7 +550,7 @@ impl PackStore {
 
     /// Get ready to write: cut off what a crash left behind, and open the files that go on growing. Trouble makes the store
     /// one that only reads, and says why.
-    fn make_ready(&self, log: Option<(PathBuf, u16, u64, u64)>, unfinished: &[u16]) {
+    fn make_ready(&self, log: Option<(PathBuf, u16, u64, u64)>, unfinished: &[u16], torn: &[u16]) {
         let mut w = self.writer();
         w.ready = true;
         let writable = |path: &Path| File::options().read(true).write(true).open(path);
@@ -519,11 +559,14 @@ impl PackStore {
             let Some(pack) = self.pack(*slot) else { continue };
             let [new, moved] = &mut w.open[pack.name.kind.index()];
             let place = if new.is_none() { new } else { moved };
-            if place.is_some() || pack.len() >= self.pack_limit(pack.name.kind) {
+            let wanted = place.is_none() && pack.len() < self.pack_limit(pack.name.kind);
+            if !wanted && !torn.contains(slot) {
                 continue;
             }
-            if let Ok(file) = writable(&pack.path).and_then(|file| cut(&file, pack.len()).map(|()| file)) {
-                *place = Some(Open { slot: *slot, pack, file: Arc::new(file) });
+            if let Ok(file) = writable(&pack.path).and_then(|file| cut(&file, pack.len()).map(|()| file))
+                && wanted
+            {
+                *place = Some(Open { slot: *slot, pack, file: Arc::new(file), fresh: false });
             }
         }
         if let Some((path, day, changes, end)) = log {

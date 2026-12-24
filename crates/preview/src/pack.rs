@@ -12,7 +12,7 @@
 //!   whatever thread the caller has for it. Readers go on meanwhile: no lock is held over a disk access they could wait for.
 //! - **A crash** loses at most the picture being written. What the index file doesn't know yet is read from the ends of
 //!   the packs, and the index can always be made again from the packs alone (which may bring back pictures that were
-//!   dropped to make room; never one that was removed).
+//!   dropped to make room, or an earlier one of the same key; never one of a key that was removed).
 //! - **One process writes.** A second one that opens the folder reads what is there ([`Why::InUse`]).
 //! - **When writing fails** (the disk is full, the drive is gone) the store goes on reading, refuses to write and says why
 //!   ([`PackStore::access`]), until [`PackStore::resume`].
@@ -84,6 +84,7 @@ pub enum Class {
     Rest,
     /// Recent imports and the like.
     Recent,
+    /// Wanted at hand, as for photos nobody has decided about.
     Keep,
     /// Part of a run in progress.
     Run,
@@ -245,7 +246,7 @@ pub struct KindStats {
 pub struct Counters {
     pub hits: u64,
     pub misses: u64,
-    /// Pictures that did not match their checksum and were dropped.
+    /// Pictures that were dropped because they did not match their checksum, or their pack was gone.
     pub damaged: u64,
     /// Pictures dropped to make room.
     pub evicted: u64,
@@ -266,7 +267,7 @@ pub struct Tidied {
 struct Pack {
     name: PackName,
     path: PathBuf,
-    /// Made by another version: nothing in it is known, it only waits to be deleted.
+    /// Made by another version, or out of date: nothing in it is known, it only waits to be deleted.
     stale: bool,
     len: AtomicU32,
     /// Bytes of the pictures in it that the index knows.
@@ -357,10 +358,16 @@ impl PackStore {
         *self.access.write().unwrap_or_else(PoisonError::into_inner) = access;
     }
 
-    /// Asked before a file in the folder is made, renamed or deleted: `false` leaves the folder as it is. For a library
-    /// whose path may come to lead to another folder (see [`crate::DiskCache::set_gate`]). Set once, right after opening.
+    /// Asked before a file in the folder is made, opened, renamed or deleted: `false` leaves the folder as it is. For a
+    /// library whose path may come to lead to another folder (see [`crate::DiskCache::set_gate`]; here reading asks too, as
+    /// another folder has other packs under the same names). Set once, right after opening.
     pub fn set_gate(&self, gate: WriteGate) {
         let _ = self.gate.set(gate);
+    }
+
+    /// Whether the store's path leads to its folder, as far as the gate knows.
+    fn is_reachable(&self) -> bool {
+        self.gate.get().is_none_or(|open| open())
     }
 
     fn table(&self, kind: Kind) -> &Table {

@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use super::files::read_at;
-use super::format::{RECORD, RECORD_MAGIC, Record, What, checksum};
+use super::format::{RECORD, RECORD_MAGIC, Record, Row, What, checksum};
+use super::open::LOCK;
 use super::table::Held;
-use super::{Access, Kind, MAX_OPEN, Pack, PackStore, Why};
+use super::{Kind, MAX_OPEN, Pack, PackStore};
 use crate::Hash128;
 
 /// A batch reads over a gap of this many bytes rather than seek past it.
@@ -78,9 +79,8 @@ impl PackStore {
                 }
                 // The pack was tidied away between the two steps: the picture is in another one now.
                 Err(e) if e.kind() == io::ErrorKind::NotFound && seen != Some(held.place()) => seen = Some(held.place()),
-                // (nothing says that the picture is bad: the drive may be back in a moment)
                 Err(e) => {
-                    log::debug!("preview packs: can't read {}: {e}", pack.path.display());
+                    self.cannot_read(held.slot, &pack, &e);
                     return None;
                 }
             }
@@ -103,11 +103,45 @@ impl PackStore {
         if self.leave(kind, key.0, |h| h.place() == held.place()).is_some() {
             log::warn!("preview packs: a {} was damaged on disk; it will be made again", kind.name());
             self.damaged.fetch_add(1, Ordering::Relaxed);
-            // (in a folder another process writes to, the pack may only have changed since this one looked)
-            if self.access() != Access::ReadOnly(Why::InUse) {
-                self.remember(row.into_iter().collect());
-            }
+            self.remember(row.into_iter().collect());
         }
+    }
+
+    /// A pack can't be read. That says nothing about its pictures (the drive may be back in a moment), unless somebody
+    /// deleted the file and not the folder: then they are dropped, so that [`Self::contains`] says so and they are made
+    /// again. Whether that is so.
+    pub(super) fn cannot_read(&self, slot: u16, pack: &Pack, e: &io::Error) -> bool {
+        log::debug!("preview packs: can't read {}: {e}", pack.path.display());
+        // (the folder first: the drive may have come back since)
+        let deleted = e.kind() == io::ErrorKind::NotFound && self.dir.join(LOCK).is_file() && self.is_reachable() && !pack.path.exists();
+        if deleted {
+            pack.tombs.store(0, Ordering::Relaxed);
+            let lost = self.drop_all_in(pack.name.kind, slot);
+            log::warn!("preview packs: {} is gone, with {lost} previews", pack.path.display());
+        }
+        deleted
+    }
+
+    /// Drop every picture the index still has in a pack. Returns how many there were.
+    pub(super) fn drop_all_in(&self, kind: Kind, slot: u16) -> usize {
+        let mut lost = Vec::new();
+        self.table(kind).visit(|key, held| {
+            if held.slot == slot {
+                lost.push((key, *held));
+            }
+        });
+        let rows: Vec<Row> = lost
+            .into_iter()
+            .filter_map(|(key, held)| {
+                let row = self.row(What::Drop, kind, key, held);
+                self.leave(kind, key, |h| h.place() == held.place())?;
+                row
+            })
+            .collect();
+        let count = rows.len();
+        self.damaged.fetch_add(count as u64, Ordering::Relaxed);
+        self.remember(rows);
+        count
     }
 
     /// The pack's file, opened if it is not. At most [`MAX_OPEN`] are kept; one that is let go stays open for those
@@ -117,6 +151,10 @@ impl PackStore {
             let mut kept = pack.file.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(file) = kept.as_ref() {
                 return Ok(file.clone());
+            }
+            // (the folder at this path may be another one now, with packs of the same names)
+            if !self.is_reachable() {
+                return Err(io::Error::other("the folder is not where it was"));
             }
             let file = Arc::new(File::open(&pack.path)?);
             *kept = Some(file.clone());
