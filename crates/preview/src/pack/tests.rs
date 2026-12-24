@@ -85,8 +85,9 @@ fn options(budget: u64, pack_bytes: u32) -> Options {
 
 const NO_LIMIT: u64 = u64::MAX;
 
+/// Open the store as it is, but for waiting until the disk has everything.
 fn open(dir: &Folder, options: &Options) -> PackStore {
-    PackStore::open(&dir.0, options).unwrap()
+    PackStore::open_in(world(Faulty::after(Trouble::Killed, i64::MAX)).0, &dir.0, options).unwrap()
 }
 
 fn tidy_all(store: &PackStore) -> Tidied {
@@ -429,7 +430,7 @@ fn a_full_store_lets_the_least_wanted_go_and_stays_within_its_budget() {
 fn what_was_not_used_for_longest_goes_first_also_after_a_restart() {
     let dir = Folder::new("used");
     let options = options(100 << 10, 8 << 10);
-    let (outside, day) = world(Arc::new(RealFiles));
+    let (outside, day) = world(Faulty::after(Trouble::Killed, i64::MAX));
     let mut store = PackStore::open_in(outside.clone(), &dir.0, &options).unwrap();
     let mut model = Model::default();
     for n in 0..80 {
@@ -453,7 +454,7 @@ fn what_was_not_used_for_longest_goes_first_also_after_a_restart() {
 #[test]
 fn readers_go_on_while_pictures_are_dropped_and_moved() {
     let dir = Folder::new("threads");
-    let store = open(&dir, &options(400 << 10, 32 << 10));
+    let store = PackStore::open(&dir.0, &options(400 << 10, 32 << 10)).unwrap();
     let len = |n: u64| 100 + (n as usize * 37) % 900;
     let put = |n: u64, class| store.put(Kind::Cull, key(n), (n as u32 % 1000 + 1, 1), &picture(key(n), 0, len(n)), class);
     // these are never to go; the others come and go all the time
@@ -503,7 +504,7 @@ fn readers_go_on_while_pictures_are_dropped_and_moved() {
     assert!(counters.evicted > 1000 && counters.damaged == 0, "{counters:?}");
     drop(store);
     dir.lose_index();
-    let store = open(&dir, &options(400 << 10, 32 << 10));
+    let store = PackStore::open(&dir.0, &options(400 << 10, 32 << 10)).unwrap();
     assert!((0..100).all(|n| store.get(Kind::Cull, key(n)).is_some_and(|p| p.bytes() == picture(key(n), 0, len(n)))));
 }
 
@@ -512,12 +513,12 @@ fn a_second_store_in_the_folder_reads_and_does_not_write() {
     let dir = Folder::new("two");
     let options = options(NO_LIMIT, 8 << 10);
     let mut model = Model::default();
-    let first = open(&dir, &options);
+    let first = PackStore::open(&dir.0, &options).unwrap();
     for n in 0..30 {
         model.put(&first, Kind::Thumb, n, 500, Class::Rest).unwrap();
     }
     let before = dir.pack_bytes();
-    let second = open(&dir, &options);
+    let second = PackStore::open(&dir.0, &options).unwrap();
     assert_eq!(second.access(), Access::ReadOnly(Why::InUse));
     model.check(&second, KEYS);
     assert_eq!(second.put(Kind::Thumb, key(99), (1, 1), b"x", Class::Rest), Err(PackError::ReadOnly(Why::InUse)));
@@ -537,7 +538,7 @@ fn a_second_store_in_the_folder_reads_and_does_not_write() {
     first.close();
     assert_eq!(first.put(Kind::Thumb, key(99), (1, 1), b"x", Class::Rest), Err(PackError::ReadOnly(Why::Retired)));
     assert!(first.get(Kind::Thumb, key(1)).is_some(), "a closed store can still be read");
-    let third = open(&dir, &options);
+    let third = PackStore::open(&dir.0, &options).unwrap();
     assert_eq!(third.access(), Access::ReadWrite);
     model.check(&third, KEYS);
 }
@@ -736,7 +737,7 @@ fn moved_pictures_do_not_mix_with_new_ones() {
         model.remove(&store, Kind::Thumb, n).unwrap();
     }
     assert!(store.tidy(1 << 10).unwrap().moved > 0);
-    let packs = [Role::New, Role::Moved].map(|role| store.open_pack(Kind::Thumb, role).unwrap().slot);
+    let packs = [Role::New, Role::Moved].map(|role| store.writer().open[0][role as usize].as_ref().unwrap().slot);
     assert_ne!(packs[0], packs[1]);
     assert_eq!(store.room(Kind::Thumb, Class::Rest).lower, 0);
     assert!(matches!(store.room(Kind::Thumb, Class::Run), Room { lower, .. } if lower == store.stats(Kind::Thumb).bytes));

@@ -13,8 +13,8 @@ use super::format::{
     parse_index_name,
 };
 use super::read::Walk;
-use super::table::{Held, Place, Table};
-use super::write::{Log, Open, Role, Writer};
+use super::table::{Held, Table};
+use super::write::{Log, Open, Writer};
 use super::{Access, Clock, Kind, OpenError, Options, Pack, PackStore, Why};
 
 const LOCK: &str = "packs.lock";
@@ -506,12 +506,5 @@ impl PackStore {
         if w.log.is_none() && !unfinished.is_empty() {
             let _ = self.write_index(&mut w);
         }
-    }
-
-    /// Where an open pack for `role` is (tests look at how packs are laid out).
-    #[cfg(test)]
-    pub(super) fn open_pack(&self, kind: Kind, role: Role) -> Option<Place> {
-        let w = self.writer();
-        w.open[kind.index()][role as usize].as_ref().map(|o| Place { slot: o.slot, offset: o.pack.len() as u32 })
     }
 }
