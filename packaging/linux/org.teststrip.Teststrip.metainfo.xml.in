@@ -2,26 +2,28 @@
 <!-- AppStream metadata (software centres, Flathub). Template: package.sh and the Flatpak
      manifest substitute @VERSION@ and @DATE@ from Cargo.toml and the build date. -->
 <component type="desktop-application">
-  <id>ai.storyteller.lightcraft</id>
+  <id>org.teststrip.Teststrip</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
-  <name>LightCraft</name>
+  <name>Teststrip</name>
   <summary>Organise photos and develop raw files, non-destructively</summary>
-  <developer id="ai.storyteller">
-    <name>Learning Machines LLC</name>
+  <developer id="org.teststrip">
+    <name>Teststrip contributors</name>
   </developer>
   <description>
     <p>
-      LightCraft is a photo library and raw developer. Organise photos and develop raw files, non-destructively
+      Teststrip is a photo library and raw developer. Organise photos and develop raw files, non-destructively
+    </p>
+    <p>
+      Based on LightCraft by the ArtCraft team.
     </p>
   </description>
-  <launchable type="desktop-id">ai.storyteller.lightcraft.desktop</launchable>
-  <icon type="stock">ai.storyteller.lightcraft</icon>
+  <launchable type="desktop-id">org.teststrip.Teststrip.desktop</launchable>
+  <icon type="stock">org.teststrip.Teststrip</icon>
   <!-- Only url types known to appstream 0.15 (Ubuntu 22.04, where CI validates): no vcs-browser. -->
-  <url type="homepage">https://getartcraft.com/apps/lightcraft</url>
-  <url type="bugtracker">https://github.com/storytold/lightcraft/issues</url>
-  <url type="help">https://github.com/storytold/lightcraft</url>
-  <url type="contact">https://discord.gg/artcraft</url>
+  <url type="homepage">https://github.com/obra/photo-management</url>
+  <url type="bugtracker">https://github.com/obra/photo-management/issues</url>
+  <url type="help">https://github.com/obra/photo-management/tree/main/docs</url>
   <categories>
     <category>Graphics</category>
     <category>RasterGraphics</category>
@@ -29,19 +31,14 @@
   </categories>
   <keywords>
     <keyword>photo</keyword>
-    <keyword>image editor</keyword>
-    <keyword>psd</keyword>
-    <keyword>layers</keyword>
+    <keyword>raw</keyword>
+    <keyword>camera</keyword>
+    <keyword>library</keyword>
+    <keyword>culling</keyword>
   </keywords>
-  <screenshots>
-    <screenshot type="default">
-      <caption>Photo editing with The Tetons and the Snake River by Ansel Adams</caption>
-      <image type="source">https://raw.githubusercontent.com/storytold/lightcraft/3b4279fc2485bb51847c0071a1b3c514aa0f98f4/docs/images/hero-tetons.jpg</image>
-    </screenshot>
-  </screenshots>
   <branding>
-    <color type="primary" scheme_preference="light">#9fd0ff</color>
-    <color type="primary" scheme_preference="dark">#1f64ba</color>
+    <color type="primary" scheme_preference="light">#f4efe6</color>
+    <color type="primary" scheme_preference="dark">#0e0e10</color>
   </branding>
   <requires>
     <display_length compare="ge">760</display_length>
@@ -52,7 +49,7 @@
     <control>tablet</control>
   </supports>
   <provides>
-    <binary>lightcraft</binary>
+    <binary>teststrip</binary>
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>

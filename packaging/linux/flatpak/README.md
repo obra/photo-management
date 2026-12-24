@@ -1,14 +1,14 @@
 # From-source Flatpak packaging
 
-`ai.storyteller.lightcraft.yml` builds LightCraft and `lightcraft-cli` from this
+`org.teststrip.Teststrip.yml` builds Teststrip and `teststrip-cli` from this
 repository inside the Flatpak SDK. Flatpak builders have no network access, so
 `cargo-sources.json` lists every crate and git source with a fixed checksum or
 commit. Regenerate it after changing `Cargo.lock`:
 
 ```sh
 ./packaging/linux/flatpak/generate-cargo-sources.py
-flatpak-builder --user --install --force-clean build-flatpak packaging/linux/flatpak/ai.storyteller.lightcraft.yml
-flatpak run ai.storyteller.lightcraft
+flatpak-builder --user --install --force-clean build-flatpak packaging/linux/flatpak/org.teststrip.Teststrip.yml
+flatpak run org.teststrip.Teststrip
 ```
 
 ## Regeneration wrapper

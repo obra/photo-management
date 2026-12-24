@@ -1,11 +1,11 @@
 {
-  "id": "lightcraft",
-  "name": "LightCraft",
-  "upgradeCode": "229BB552-5EFD-479A-BA86-8CB6D926390C",
+  "id": "teststrip",
+  "name": "Teststrip",
+  "upgradeCode": "25D4FBFB-A9B9-45CE-A554-90734730ED62",
   "sources": [
-    "lightcraft.wxs"
+    "teststrip.wxs"
   ],
-  "icon": "assets/app-icon/lightcraft.ico",
+  "icon": "assets/app-icon/teststrip.ico",
   "localization": [],
   "extensions": [
     "UI",
@@ -14,22 +14,21 @@
   "payloads": [
     "FONT-LICENCES.txt",
     "NOTICE",
-    "lightcraft-cli.exe",
-    "lightcraft.exe"
+    "teststrip-cli.exe",
+    "teststrip.exe"
   ],
   "registry": [
     [
       "-1",
-      "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\lightcraft.exe",
+      "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\teststrip.exe",
       "",
-      "[#LightcraftExe]"
+      "[#TeststripExe]"
     ],
     [
       "-1",
-      "Software\\LightCraft",
+      "Software\\Teststrip",
       "InstallFolder",
       "[INSTALLFOLDER]"
     ]
-  ],
-  "mode": "dualScope"
+  ]
 }
