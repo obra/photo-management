@@ -1459,7 +1459,7 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
     CACHE.with_borrow_mut(|cache| match cache {
         Some((cached, blocks)) if *cached == language => blocks.clone(),
         _ => {
-            let blocks: std::rc::Rc<[WhatsNewBlock]> = whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(crate::i18n::tr(line))).into();
+            let blocks: std::rc::Rc<[WhatsNewBlock]> = whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(&product::named(crate::i18n::tr(line)))).into();
             *cache = Some((language, blocks.clone()));
             blocks
         }
@@ -1471,9 +1471,9 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::WhatsNew = dlg else { return };
     let whose = crate::i18n::tr_format!(
-        "{app} is based on {other}. These are {other}'s release notes, for the version it is based on.",
-        app = lightcraft_engine::product::NAME,
-        other = lightcraft_engine::product::UPSTREAM
+        "{app} is based on {other}. These notes are from the {other} versions it is based on.",
+        app = product::NAME,
+        other = product::UPSTREAM
     );
     ui.label(egui::RichText::new(whose).color(t.text));
     ui.add_space(gap.item);

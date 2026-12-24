@@ -12,7 +12,7 @@ People using Teststrip, and AI assistants looking things up for them. Write for 
 - Plain words, short sentences, numbered steps for anything the reader does.
 - Start the body at `##`. The page title comes from frontmatter.
 - Link to other pages instead of repeating them. Use relative links to the `.md` file:
-  `[Install LightCraft](../getting-started/install.md)`.
+  `[Install Teststrip](../getting-started/install.md)`.
 - No marketing copy, no "simply", no claims you have not checked in the code or a release.
 - Call the product "Teststrip", as the app does.
 - Name UI labels exactly as the app shows them, in **bold**.
