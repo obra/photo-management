@@ -19,9 +19,6 @@ use serde_json::{Value, json};
 
 use crate::control::ControlRequest;
 
-/// The id the ArtCraft Launcher's app list names LightCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "lightcraft";
-
 /// The agent link, the switch it follows, the agent settings and the requests of the server it runs.
 #[derive(Default)]
 pub struct Agents {

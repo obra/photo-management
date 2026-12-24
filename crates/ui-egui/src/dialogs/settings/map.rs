@@ -2,6 +2,7 @@ use super::widgets::{field, heading, hint, row};
 use super::{LightcraftApp, RichText, Tokens, json, register};
 use craft::theme::TypeRole;
 use lightcraft_engine::activity::{Activity, Cancel};
+use lightcraft_engine::product;
 
 // ----------------------------------------------------------------------------------------- Map
 
@@ -9,7 +10,7 @@ use lightcraft_engine::activity::{Activity, Cancel};
 const ARCGIS_SIGN_UP: &str = "https://location.arcgis.com";
 
 /// The project's map documentation (sources, the OSM policy, Esri, privacy).
-const MAP_DOCS: &str = "https://github.com/storytold/lightcraft/blob/main/docs/map.md";
+const MAP_DOCS: &str = concat!(product::website!(), "/blob/main/docs/map.md");
 
 /// A measurement of the tile cache (bytes, tiles) running on a worker thread: it lands here.
 type CacheJob = std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>;

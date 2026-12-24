@@ -89,7 +89,7 @@ pub(crate) const WELCOME_PAGES: [(&str, &str, &str); 6] = [
     ),
     (
         "Cull a shoot",
-        "Assisted Culling scores focus and exposure, finds bursts, and flags blurry shots as rejects, so the keepers surface fast.",
+        "Assisted Culling scores focus and exposure and finds bursts, so the keepers surface fast. It flags photos only when you ask it to.",
         "Photo › Assisted Culling…",
     ),
     (

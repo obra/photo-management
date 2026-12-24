@@ -360,9 +360,9 @@ to OpenStreetMap and the rest of `prefs.json` is kept. A custom source that poin
 tile servers (`tile.openstreetmap.org`, whatever its id) is the OpenStreetMap source, with its credit and
 zoom 19: another credit, or a higher zoom, is refused.
 
-**Cache.** Tiles are cached on disk in the per-user cache folder: `~/Library/Caches/LightCraft/maptiles` on
-macOS, `%LOCALAPPDATA%\LightCraft\Cache\maptiles` on Windows, `$XDG_CACHE_HOME/lightcraft/maptiles` (else
-`~/.cache/lightcraft/maptiles`) elsewhere, `<exe dir>/LightCraftData/Cache/maptiles` in portable mode, or
+**Cache.** Tiles are cached on disk in the per-user cache folder: `~/Library/Caches/org.teststrip.Teststrip/maptiles` on
+macOS, `%LOCALAPPDATA%\Teststrip\Cache\maptiles` on Windows, `$XDG_CACHE_HOME/teststrip/maptiles` (else
+`~/.cache/teststrip/maptiles`) elsewhere, `<exe dir>/LightCraftData/Cache/maptiles` in portable mode, or
 `$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. Clearing and trimming the cache only
 delete files named as LightCraft names its tiles (`<source>/<z>/<x>/<y>.tile`, with numeric `z`, `x` and
 `y`, and their temporary files); point `$LIGHTCRAFT_MAP_CACHE` at a folder of its own. The cache follows the server's

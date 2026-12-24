@@ -1,7 +1,8 @@
 //! Assisted culling: score photos for focus and clipping, group similar shots taken close
-//! together (bursts) and mark the sharpest of each group; optionally reject blurry ones and pick
-//! each group's best, and stack each burst with its best photo on top. Scores are kept on the
-//! photos (rules / smart albums: `sharpness`, `bestOfGroup`).
+//! together (bursts) and mark the sharpest of each group; when asked to, reject blurry ones, pick
+//! each group's best, and stack each burst with its best photo on top. A photo that has a flag
+//! keeps it whatever is asked. Scores are kept on the photos (rules / smart albums: `sharpness`,
+//! `bestOfGroup`).
 
 use lightcraft_catalog::{Analysis, Flag, Op, PhotoId};
 use serde_json::{Value, json};
@@ -141,13 +142,15 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let (g, is_best) = (analysis.group, analysis.best);
         ops.push(Op::SetAnalysis { id: *id, analysis: Some(analysis) });
-        let flag = s.catalog.photo(*id).map(|p| p.flag).unwrap_or_default();
-        if reject_below.is_some_and(|t| *sharp < t) && flag != Flag::Reject {
-            ops.push(Op::SetFlag { id: *id, flag: Flag::Reject });
-            rejected += 1;
-        } else if pick_best && is_best && flag == Flag::None {
-            ops.push(Op::SetFlag { id: *id, flag: Flag::Pick });
-            picked += 1;
+        // a flag that is there is a person's decision, and a score is no reason to undo it
+        if s.catalog.photo(*id).is_some_and(|p| p.flag == Flag::None) {
+            if reject_below.is_some_and(|t| *sharp < t) {
+                ops.push(Op::SetFlag { id: *id, flag: Flag::Reject });
+                rejected += 1;
+            } else if pick_best && is_best {
+                ops.push(Op::SetFlag { id: *id, flag: Flag::Pick });
+                picked += 1;
+            }
         }
         out.push(json!({"id": id.0, "sharpness": (sharp * 10.0).round() / 10.0, "clipped": clip, "group": g, "best": is_best, "byHand": kept[i].is_some()}));
     }
@@ -420,7 +423,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; optionally reject blurry photos, pick each group's best and, with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
+            "{ids?, rejectBelow?: sharpness 0..100 (off), pickBest?: bool (false), stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each. No flag is written unless `rejectBelow` (flags blurry photos as rejects) or `pickBest` (picks each group's best) asks for it, and never over a flag that is there; with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
             always,
             analyze
         ),

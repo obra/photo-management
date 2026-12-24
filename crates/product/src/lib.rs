@@ -74,8 +74,8 @@ pub const FOLDER_UNIX: &str = PROGRAM;
 
 /// Where the app is developed: its source, documentation and issues.
 pub const WEBSITE: &str = website!();
-/// The user documentation.
-pub const HELP: &str = concat!(website!(), "/tree/main/docs");
+/// The user guide.
+pub const HELP: &str = concat!(website!(), "/blob/main/docs/user/index.md");
 /// Where problems are reported.
 pub const ISSUES: &str = concat!(website!(), "/issues/new");
 /// Where the app comes from, for About, `--version` and notices.
