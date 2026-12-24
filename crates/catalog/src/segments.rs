@@ -82,6 +82,7 @@ fn numbers(index: u64) -> std::ops::RangeInclusive<PhotoId> {
 pub struct LoadProgress {
     loaded: AtomicU64,
     total: AtomicU64,
+    upgrading: AtomicBool,
 }
 
 impl LoadProgress {
@@ -93,6 +94,15 @@ impl LoadProgress {
     /// How many there are. `None` until that is known, and for a library in one file, which has to be read to say.
     pub fn total(&self) -> Option<u64> {
         Some(self.total.load(Ordering::Relaxed)).filter(|n| *n > 0)
+    }
+
+    /// Whether they are all read and an older library is being written in this build's format, which takes a while too.
+    pub fn upgrading(&self) -> bool {
+        self.upgrading.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn upgrade(&self) {
+        self.upgrading.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn add(&self, photos: u64) {
@@ -283,14 +293,20 @@ fn pack(kind: Kind, index: u64, seq: u64, photos: u64, raw: &[u8]) -> io::Result
     Ok(file)
 }
 
-/// The header of `file` and what it holds, when it is as it was written.
-fn unpack(file: &[u8]) -> std::result::Result<(Header, Vec<u8>), String> {
-    use flate2::{Decompress, FlushDecompress, Status};
+/// The header of `file` and the packed bytes after it, when they are as they were written.
+fn check(file: &[u8]) -> std::result::Result<(Header, &[u8]), String> {
     let h = Header::read(file)?;
     let packed = file.get(HEADER..).unwrap_or_default();
     if crc32fast::hash(packed) != h.crc {
         return Err("damaged (its checksum doesn't match)".into());
     }
+    Ok((h, packed))
+}
+
+/// The header of `file` and what it holds, when it is as it was written.
+fn unpack(file: &[u8]) -> std::result::Result<(Header, Vec<u8>), String> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let (h, packed) = check(file)?;
     let len = usize::try_from(h.raw_len).ok().filter(|n| *n as u64 <= (packed.len() as u64).saturating_mul(MAX_RATIO));
     let mut raw = Vec::with_capacity(len.ok_or("damaged (its length can't be right)")?.max(1));
     let done = Decompress::new(false).decompress_vec(packed, &mut raw, FlushDecompress::Finish);
@@ -304,15 +320,18 @@ fn unpack(file: &[u8]) -> std::result::Result<(Header, Vec<u8>), String> {
 
 fn encode(photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
     let table = shared::Table::of(photos.iter().flat_map(|p| p.settings_holders()))?;
-    let mut raw = table.head()?.into_bytes();
+    let head = table.head()?;
+    table.write(|| lines(head, photos))
+}
+
+/// The text of a segment after its table, `head`.
+fn lines(head: String, photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
+    let mut raw = head.into_bytes();
     raw.push(b'\n');
-    table.write(|| {
-        photos.iter().try_for_each(|p| {
-            serde_json::to_writer(&mut raw, &**p)?;
-            raw.push(b'\n');
-            Ok::<(), io::Error>(())
-        })
-    })?;
+    for p in photos {
+        serde_json::to_writer(&mut raw, &**p)?;
+        raw.push(b'\n');
+    }
     Ok(raw)
 }
 
@@ -705,14 +724,22 @@ fn write_file(
     Ok(file)
 }
 
-/// The photos of a changed segment, written. Read back first from the text that is written: a photo that wouldn't
-/// come back as it is must not take the place of a file that can be read.
-fn write_segment(store: &mut dyn Store, seq: u64, piece: &Piece, photos: &[Arc<Photo>], taken: &Listed) -> io::Result<File> {
+/// The text of `photos`, which are a segment's. It is read back before it takes the place of a file that can be read:
+/// where the photos don't come back as they are, they are written in full, as a library in one file has them.
+fn readable_text(index: u64, photos: &[Arc<Photo>]) -> io::Result<Vec<u8>> {
     let raw = encode(photos)?;
-    let back = decode(&raw, piece.index).map_err(|why| io::Error::other(format!("segment {} doesn't read back: {why}", piece.index)))?;
-    if back != photos {
-        return Err(io::Error::other(format!("segment {} doesn't read back as it was", piece.index)));
+    if decode(&raw, index).is_ok_and(|back| back == photos) {
+        return Ok(raw);
     }
+    log::warn!("catalog: the photos of segment {index} are written in full");
+    let raw = lines(shared::Table::default().head()?, photos)?;
+    decode(&raw, index).map_err(|why| io::Error::other(format!("segment {index} doesn't read back: {why}")))?;
+    Ok(raw)
+}
+
+/// Write the photos of a changed segment.
+fn write_segment(store: &mut dyn Store, seq: u64, piece: &Piece, photos: &[Arc<Photo>], taken: &Listed) -> io::Result<File> {
+    let raw = readable_text(piece.index, photos)?;
     let stem = format!("{:06}-{seq}", piece.index);
     write_file(store, Kind::Photos, &stem, (piece.index, seq, photos.len() as u64), &raw, piece.last.as_ref(), taken)
 }
@@ -801,23 +828,20 @@ pub(crate) fn is_point(name: &str) -> bool {
     name.ends_with(SUFFIX) && (name.starts_with(POINT) || name.starts_with(KEPT))
 }
 
-/// Read point `name`: its header and the snapshot it is a copy of. `None`: it isn't there or isn't whole.
-fn read_point(store: &mut dyn Store, name: &str) -> io::Result<Option<(Header, Vec<u8>)>> {
-    let found = store.read(&format!("{FOLDER}/{name}"))?.and_then(|bytes| unpack(&bytes).ok());
-    Ok(found.filter(|(h, _)| matches!(h.kind, Kind::Point | Kind::WholePoint)))
-}
-
 /// The points among the files in the folder, newest first.
 fn find_points(store: &mut dyn Store, there: &Listed) -> io::Result<Vec<Found>> {
     let mut found = Vec::new();
     for (name, bytes) in there.iter().filter(|(name, _)| is_point(name)) {
-        let Some((h, raw)) = read_point(store, name)? else { continue };
+        // (one that isn't whole is none)
+        let Some(file) = store.read(&format!("{FOLDER}/{name}"))? else { continue };
+        let Ok((h, _)) = check(&file) else { continue };
         let files = match h.kind {
-            Kind::Point => match Manifest::read(&raw) {
+            Kind::Point => match unpack(&file).and_then(|(_, raw)| Manifest::read(&raw)) {
                 Ok(m) => m.all_files().cloned().collect(),
                 Err(_) => continue,
             },
-            _ => Vec::new(),
+            Kind::WholePoint => Vec::new(),
+            Kind::Photos | Kind::Tables => continue,
         };
         let point = Point {
             name: name.clone(),
@@ -851,13 +875,15 @@ pub(crate) enum Held {
 }
 
 pub(crate) fn open_point(store: &mut dyn Store, name: &str) -> Result<Held> {
-    let read = if is_point(name) && !name.contains(['/', '\\']) { read_point(store, name) } else { Ok(None) };
-    let (h, raw) = read
+    let read = if is_point(name) && !name.contains(['/', '\\']) { store.read(&format!("{FOLDER}/{name}")) } else { Ok(None) };
+    let file = read
         .map_err(|e| CatalogError::Io(format!("can't read {FOLDER}/{name}: {e}")))?
         .ok_or_else(|| CatalogError::Invalid(format!("there is no point {name}")))?;
-    match h.kind {
-        Kind::Point => Manifest::read(&raw).map(Held::Segments).map_err(|why| damaged(name, None, format!("damaged ({why})"))),
-        _ => Ok(Held::Whole(raw)),
+    let broken = |why: String| damaged(name, None, why);
+    match unpack(&file).map_err(broken)? {
+        (Header { kind: Kind::Point, .. }, raw) => Manifest::read(&raw).map(Held::Segments).map_err(|why| broken(format!("damaged ({why})"))),
+        (Header { kind: Kind::WholePoint, .. }, raw) => Ok(Held::Whole(raw)),
+        _ => Err(broken("not a point".into())),
     }
 }
 
@@ -888,7 +914,7 @@ const POINTS_FLOOR: u64 = 256 << 20;
 const ALWAYS: usize = 2;
 
 /// Which of `points` (newest first; when each was made, whether it was set aside) stay at time `now`.
-fn thin(points: &[(i64, bool)], now: i64) -> Vec<bool> {
+pub(crate) fn thin(points: &[(i64, bool)], now: i64) -> Vec<bool> {
     let (mut days, mut weeks) = (HashSet::new(), HashSet::new());
     points
         .iter()

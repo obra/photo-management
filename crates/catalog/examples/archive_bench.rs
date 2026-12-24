@@ -2,11 +2,13 @@
 //! them shot in bursts, opened, searched, sorted, culled and saved.
 //!
 //! ```text
-//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000]
+//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [own-wb]
 //! ```
 //!
 //! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
-//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs.
+//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
+//! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
+//! at most. `own-wb`: every raw press has the white balance the camera measured, not one for all.
 
 use std::time::Instant;
 
@@ -18,15 +20,15 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Resident memory in MB (Linux only).
-fn rss_mb() -> Option<f64> {
+/// Resident memory in MB (Linux only): now (`VmRSS`) or at most so far (`VmHWM`).
+fn memory_mb(which: &str) -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let line = s.lines().find(|l| l.starts_with(which))?;
     line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
 }
 
 fn mem(what: &str) {
-    if let Some(mb) = rss_mb() {
+    if let Some(mb) = memory_mb("VmRSS:") {
         println!("mem {what} {mb:.0}");
     }
 }
@@ -54,7 +56,7 @@ const BODIES: &[(&str, &str, &str, u32, u32, u64)] = &[
 ];
 
 /// The archive's photos: shoots on some days of twenty years, in capture order.
-fn archive(n: u64) -> Vec<Photo> {
+fn archive(n: u64, own_wb: bool) -> Vec<Photo> {
     let mut r = Rng(42);
     let mut out = Vec::with_capacity(n as usize);
     let mut day = 0i64;
@@ -70,6 +72,7 @@ fn archive(n: u64) -> Vec<Photo> {
             // a third of the presses are bursts
             let burst = if r.below(3) == 0 { 3 + r.below(18) } else { 1 };
             at += 2_000 + r.below(90_000) as i64;
+            let wb = if own_wb { (3000.0 + r.below(4000) as f64, r.below(200) as f64 / 10.0) } else { (5200.0, 3.0) };
             for f in 0..burst {
                 if out.len() as u64 >= n {
                     break;
@@ -96,7 +99,7 @@ fn archive(n: u64) -> Vec<Photo> {
                 p.meta.iso = Some(100 << r.below(6));
                 p.meta.serial_number = format!("0{}", era * 1_234_567);
                 if raw {
-                    p.as_shot_wb = Some((5200.0, 3.0));
+                    p.as_shot_wb = Some(wb);
                     p.develop = std::sync::Arc::new(p.import_defaults());
                 }
                 if r.below(4) == 0 {
@@ -142,14 +145,40 @@ fn once<T>(what: &str, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// The bytes of everything in `dir`.
+fn on_disk(dir: &std::path::Path) -> std::io::Result<u64> {
+    std::fs::read_dir(dir)?.try_fold(0, |sum, e| {
+        let e = e?;
+        Ok(sum + if e.file_type()?.is_dir() { on_disk(&e.path())? } else { e.metadata()?.len() })
+    })
+}
+
+/// Open the library as a program that has just started, and say what that took.
+fn open_alone(dir: &std::path::Path) -> Res<()> {
+    let store = FsStore::open(dir)?;
+    let (_, cat, _) = once("open_alone", || Journal::open(Box::new(store)))?;
+    mem("open_alone");
+    if let Some(mb) = memory_mb("VmHWM:") {
+        println!("mem open_alone_peak {mb:.0}");
+    }
+    // (as a program that ends: taking a million photos apart is no part of this)
+    std::mem::forget(cat);
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
-    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos]")?);
-    let n: u64 = args.next().map_or(Ok(1_000_000), |a| a.parse())?;
+    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos] [own-wb]")?);
+    let photos = args.next();
+    if photos.as_deref() == Some("open") {
+        return open_alone(&dir);
+    }
+    let n: u64 = photos.map_or(Ok(1_000_000), |a| a.parse())?;
+    let own_wb = args.next().is_some_and(|a| a == "own-wb");
     let _ = std::fs::remove_dir_all(&dir);
     mem("start");
     {
-        let photos = once("generate", || archive(n));
+        let photos = once("generate", || archive(n, own_wb));
         let mut cat = Catalog::new();
         once("add_all", || -> Res<()> {
             for p in photos {
@@ -164,6 +193,11 @@ fn main() -> Res<()> {
         mem("after_snapshot");
     }
     mem("dropped");
+    println!("size on_disk_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
+    let alone = std::process::Command::new(std::env::current_exe()?).arg(&dir).arg("open").status()?;
+    if !alone.success() {
+        return Err("the library doesn't open".into());
+    }
     let store = FsStore::open(&dir)?;
     let (mut j, mut cat, _) = once("open", || Journal::open(Box::new(store)))?;
     mem("opened");
@@ -228,6 +262,22 @@ fn main() -> Res<()> {
     })?;
     once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
     once("snapshot_background_total", || j.wait())?;
+
+    // a shoot is culled, one photo at a time, and the library saved
+    let shoot: Vec<PhotoId> = view.iter().skip(n as usize / 4).take(300).copied().collect();
+    for id in shoot {
+        let op = Op::SetFlag { id, flag: Flag::Reject };
+        cat.apply(op.clone())?;
+        j.append(&[op])?;
+    }
+    once("snapshot_cull_300_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_cull_300_total", || j.wait())?;
+    println!("size on_disk_after_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
+    let points = Journal::points(&mut FsStore::open(&dir)?)?;
+    let oldest = points.last().ok_or("no earlier state is kept")?;
+    let then = once("open_point", || Journal::open_point(&mut FsStore::open(&dir)?, &oldest.name, &Default::default()))?;
+    println!("size points {} photos {}", points.len(), then.len());
+    drop(then);
     mem("end");
     drop(j);
     let _ = std::fs::remove_dir_all(&dir);

@@ -1036,8 +1036,8 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8], progress: &Arc<LoadProgres
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
     if refuse_unknown_layout(store, Some(bytes))? {
-        let m = Manifest::read(bytes).map_err(|why| unusable(store, format!("damaged ({why})")))?;
-        let (catalog, saved) = segments::load(store, &m, progress).map_err(|e| segments::with_points(store, e))?;
+        let m = Manifest::read(bytes).map_err(|why| CatalogError::Corrupt(format!("{SNAPSHOT}: {why}")))?;
+        let (catalog, saved) = segments::load(store, &m, progress)?;
         let bytes = m.bytes() + bytes.len() as u64;
         return Ok(Loaded { version: h.version, file: SnapFile { seq: m.seq, catalog }, saved: Some(saved), bytes });
     }
@@ -1048,6 +1048,16 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8], progress: &Arc<LoadProgres
 /// `catalog.snap` can't be used, for the reason `why`.
 fn unusable(store: &mut dyn Store, why: String) -> CatalogError {
     segments::with_points(store, CatalogError::Damaged(Box::new(Damaged { file: SNAPSHOT.into(), photos: None, why, points: 0 })))
+}
+
+/// `e`, saying that there are earlier states of the library to go back to where there are.
+fn with_way_back(store: &mut dyn Store, e: CatalogError) -> CatalogError {
+    match e {
+        CatalogError::Corrupt(why) if segments::points(store).is_ok_and(|points| points.iter().any(|p| p.missing == 0)) => {
+            unusable(store, format!("damaged ({})", why.trim_start_matches(&format!("{SNAPSHOT}: "))))
+        }
+        e => segments::with_points(store, e),
+    }
 }
 
 /// Refuse a library that has lost its `catalog.snap`: there are earlier states of it, so there was one, and the log
@@ -1274,6 +1284,9 @@ impl Journal {
         if older.is_some_and(|version| version < DENOISER_FORMAT_VERSION) {
             catalog.pin_legacy_denoise(resolve)?;
         }
+        if older.is_some() {
+            progress.upgrade();
+        }
         if let Some(at) = damaged_at {
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
@@ -1347,7 +1360,8 @@ impl Journal {
             return Ok((Catalog::new(), None, Journal::at(store, 0)));
         };
         // stamp, then layout (#3962), then catalog: refused untouched at any of them
-        let Loaded { version, file: SnapFile { seq, mut catalog }, saved, bytes } = read_snapshot(store.as_mut(), &text, progress)?;
+        let loaded = read_snapshot(store.as_mut(), &text, progress).map_err(|e| with_way_back(store.as_mut(), e))?;
+        let Loaded { version, file: SnapFile { seq, mut catalog }, saved, bytes } = loaded;
         drop(text);
         // a seq this high can't come from real use; the next record's seq would wrap
         if seq > MAX_SEQ {
