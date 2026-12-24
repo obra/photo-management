@@ -62,7 +62,7 @@ fn main() {
     res.set_icon(ICON)
         .set("ProductName", name)
         .set("FileDescription", &format!("{name} photo library and raw developer"))
-        .set("LegalCopyright", "Copyright (c) the LightCraft authors. MIT OR Apache-2.0.")
+        .set("LegalCopyright", "Copyright (c) the Teststrip and LightCraft contributors. MIT OR Apache-2.0.")
         .set("OriginalFilename", concat!(product::program!(), ".exe"))
         .set("InternalName", product::PROGRAM);
     if nightly {

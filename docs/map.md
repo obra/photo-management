@@ -362,9 +362,9 @@ zoom 19: another credit, or a higher zoom, is refused.
 
 **Cache.** Tiles are cached on disk in the per-user cache folder: `~/Library/Caches/org.teststrip.Teststrip/maptiles` on
 macOS, `%LOCALAPPDATA%\Teststrip\Cache\maptiles` on Windows, `$XDG_CACHE_HOME/teststrip/maptiles` (else
-`~/.cache/teststrip/maptiles`) elsewhere, `<exe dir>/LightCraftData/Cache/maptiles` in portable mode, or
+`~/.cache/teststrip/maptiles`) elsewhere, `<exe dir>/TeststripData/Cache/maptiles` in portable mode, or
 `$LIGHTCRAFT_MAP_CACHE` when set. Each source has its own subfolder. Clearing and trimming the cache only
-delete files named as LightCraft names its tiles (`<source>/<z>/<x>/<y>.tile`, with numeric `z`, `x` and
+delete files named as Teststrip names its tiles (`<source>/<z>/<x>/<y>.tile`, with numeric `z`, `x` and
 `y`, and their temporary files); point `$LIGHTCRAFT_MAP_CACHE` at a folder of its own. The cache follows the server's
 `Cache-Control` / `Expires` headers (7 days when there are none), refreshes an expired tile with a
 conditional request (`If-None-Match` / `If-Modified-Since`; a `304` only renews it) while still showing it,

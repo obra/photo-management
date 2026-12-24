@@ -177,9 +177,10 @@ pub(crate) fn stopped_text(error: &str, gpu_failure: Option<&str>) -> String {
         Some(reason) => format!(
             "{error}. {} ({reason}). {}",
             tr("GPU failure"),
-            tr(
-                "LightCraft renders on the CPU from its next start. You can turn GPU rendering back on in Settings → Performance → Use the GPU for rendering."
-            ),
+            tr(concat!(
+                product::name!(),
+                " renders on the CPU from its next start. You can turn GPU rendering back on in Settings → Performance → Use the GPU for rendering."
+            )),
         ),
         None => error.to_string(),
     }

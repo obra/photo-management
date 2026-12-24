@@ -157,8 +157,8 @@ already ran. Without that, a test process ending a few milliseconds after its fi
 hung inside the Vulkan loader as it opened the driver.
 
 **Crash sentinel.** The desktop app writes `gpu-init.marker` into its settings folder (next to
-`ui.json`: `%APPDATA%\LightCraft`, `~/Library/Application Support/LightCraft`,
-`~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
+`ui.json`: `%APPDATA%\Teststrip`, `~/Library/Application Support/org.teststrip.Teststrip`,
+`~/.config/teststrip`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
 Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers

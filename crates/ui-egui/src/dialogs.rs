@@ -1470,6 +1470,13 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
 fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::WhatsNew = dlg else { return };
+    let whose = crate::i18n::tr_format!(
+        "{app} is based on {other}. These are {other}'s release notes, for the version it is based on.",
+        app = lightcraft_engine::product::NAME,
+        other = lightcraft_engine::product::UPSTREAM
+    );
+    ui.label(egui::RichText::new(whose).color(t.text));
+    ui.add_space(gap.item);
     egui::ScrollArea::vertical().max_height(list_height(ui, 460.0)).auto_shrink([false, true]).show(ui, |ui| {
         for block in whats_new_cached().iter() {
             match block {

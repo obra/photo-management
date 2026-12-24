@@ -33,7 +33,7 @@ const HEIF_PACKAGES: &[&str] = &["lightcraft-codecs"];
 /// a build script's `rerun-if-changed`): a change to one counts as a change to those packages.
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
 const EMBEDDED: &[(&str, &[&str])] = &[
-    ("assets/app-icon/", &["lightcraft", "lightcraft-ui-egui"]),
+    ("assets/app-icon/", &["lightcraft"]),
     ("assets/camera-profiles/", &["lightcraft-engine"]),
     ("assets/camera-tone/", &["lightcraft-engine"]),
     ("assets/fonts/", &["lightcraft-engine", "lightcraft-ui-egui"]),
@@ -289,9 +289,9 @@ mod tests {
     }
 
     #[test]
-    fn app_icon_changes_retest_both_users() {
+    fn app_icon_changes_retest_the_desktop_app() {
         let users: Vec<_> = embedders("assets/app-icon/hicolor/128x128/apps/org.teststrip.Teststrip.png").collect();
-        assert_eq!(users, ["lightcraft", "lightcraft-ui-egui"]);
+        assert_eq!(users, ["lightcraft"]);
     }
 
     /// Every `include_str!` / `include_bytes!` of a file outside its package, and every `"../…"`

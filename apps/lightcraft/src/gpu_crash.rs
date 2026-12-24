@@ -253,8 +253,11 @@ pub(crate) fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>, l
 
 /// What the restarted window says.
 fn gpu_lost_restart_notice() -> String {
-    tr("LightCraft restarted because the window's GPU device was lost. Your library was reopened. Check that your latest changes are there. \
-         Restart any import or export that was still running.")
+    tr(concat!(
+        lightcraft_engine::product::name!(),
+        " restarted because the window's GPU device was lost. Your library was reopened. Check that your latest changes are there. ",
+        "Restart any import or export that was still running."
+    ))
     .to_string()
 }
 
