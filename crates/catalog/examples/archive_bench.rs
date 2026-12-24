@@ -10,7 +10,10 @@
 
 use std::time::Instant;
 
-use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_catalog::tally::AlbumTally;
+use lightcraft_catalog::{
+    Album, AlbumId, Catalog, Filter, Flag, FsStore, GroupBy, Journal, Listing, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source,
+};
 
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -259,6 +262,58 @@ fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
         let list = cat.follow(&view, &[mid], &all, &sort, None);
         Ok(cat.arrange_stacks(&list))
     })?;
+    followed(cat, mid, burst.first().copied().ok_or("empty archive")?)?;
     mem("culled");
+    Ok(())
+}
+
+/// The same edits with the lists and the counts kept, and brought up to date by what each edit touched.
+fn followed(cat: &mut Catalog, mid: PhotoId, stacked: PhotoId) -> Res<()> {
+    let smart = [
+        serde_json::json!({"rules": [{"field": "flag", "op": "is", "value": "pick"}, {"field": "rating", "op": "gte", "value": 3}]}),
+        serde_json::json!({"rules": [{"field": "camera", "op": "contains", "value": "sony"}, {"field": "stacked", "op": "is", "value": true}]}),
+        serde_json::json!({"rules": [{"field": "missing", "op": "is", "value": "keywords"}, {"field": "flag", "op": "isNot", "value": "rejected"}]}),
+    ];
+    for (id, rules) in (1..).zip(smart) {
+        let filter = Filter { rule_set: Some(serde_json::from_value(rules)?), ..Default::default() };
+        let album = Album { smart: Some(Box::new(filter)), ..Album::new(AlbumId(id), "Smart") };
+        cat.apply(Op::AddAlbum { album })?;
+    }
+    let mut tally = time("album_tally", || AlbumTally::of(cat));
+    time("library_counts", || cat.library_counts());
+    time("gear_counts", || cat.gear_counts());
+    let by_date = Sort::default();
+    let kept = Filter { flags: vec![Flag::None, Flag::Pick], ..Default::default() };
+    let mut all = once("listing_all", || Listing::of(cat, Filter::default(), by_date, true));
+    let mut left = once("listing_not_rejected", || Listing::of(cat, kept, by_date, true));
+    let mut rated = once("listing_by_rating", || Listing::of(cat, Filter::default(), Sort { key: SortKey::Rating, ..by_date }, true));
+    let mut k = 0u8;
+    let mut press = |what: &str, list: &mut Listing, op: &dyn Fn(u8) -> Op| -> Res<()> {
+        time(what, || -> Res<()> {
+            k += 1;
+            cat.apply(op(k % 2))?;
+            list.refresh(cat, None);
+            if !tally.update(cat) {
+                tally = AlbumTally::of(cat);
+            }
+            cat.library_counts();
+            Ok(())
+        })
+    };
+    let flag = |k: u8| Op::SetFlag { id: mid, flag: if k == 0 { Flag::Reject } else { Flag::Pick } };
+    press("key_press_flag", &mut all, &flag)?;
+    press("key_press_flag_leaves_the_list", &mut left, &flag)?;
+    press("key_press_rate_moves_in_the_list", &mut rated, &|k| Op::SetRating { id: mid, rating: 2 + k })?;
+    let stack = cat.stack_of(stacked).or_else(|| cat.stacks().next()).cloned().ok_or("no stacks")?;
+    all.refresh(cat, None);
+    let mut collapsed = stack.collapsed;
+    time("open_or_close_a_stack", || -> Res<()> {
+        collapsed = !collapsed;
+        cat.apply(Op::SetStack { id: stack.id, photos: stack.photos.clone(), collapsed })?;
+        all.refresh(cat, None);
+        Ok(())
+    })?;
+    let shown = all.photos().clone();
+    time("date_runs_stacked", || cat.date_runs(&shown, SortKey::CaptureDate, GroupBy::Day));
     Ok(())
 }

@@ -884,41 +884,9 @@ impl Catalog {
     }
 
     /// Where each photo of the album sits in its Custom Order, when that decides ([`Catalog::custom_order`]).
-    fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
+    pub(crate) fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
         let album = self.custom_order(filter, sort)?;
         Some(self.album_photo_order(album).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
-    }
-
-    /// The list `was` (a [`Catalog::query`] of `filter` in `sort` order, or a [`Catalog::query_keeping`]), after ops
-    /// that touched only the photos `touched` (sorted by id, each once: [`Catalog::touched_since`]): those photos
-    /// taken out, and the ones that match `filter` now put back at their place in the order. With `within`, a
-    /// touched photo that was in the list and still matches `within` stays, as `query_keeping` would keep it. What
-    /// the query would give, without asking every photo again.
-    pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
-        let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
-        // a Custom Order isn't a property of each photo: the album's ranks stand in for `sort.order` (an edit that
-        // changes the order itself touches no single photo, so it is never followed)
-        let rank = self.custom_rank(filter, sort);
-        let before = |a: &Photo, b: &Photo| match &rank {
-            Some(rank) => {
-                let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
-                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
-                (if sort.ascending { o } else { o.reverse() }).is_lt()
-            }
-            None => sort.order(a, b).is_lt(),
-        };
-        let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
-        let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
-        for id in touched {
-            let Some(p) = self.photo(*id) else { continue };
-            let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
-            if filter.matches_in(p, self, &prepared) || kept {
-                // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
-                ids.insert(at, *id);
-            }
-        }
-        ids
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.

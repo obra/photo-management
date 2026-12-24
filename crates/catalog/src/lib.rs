@@ -23,6 +23,7 @@ pub mod folders;
 mod index;
 pub mod journal;
 pub mod keywords;
+pub mod listing;
 pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,6 +49,7 @@ pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
 pub use journal::{Journal, LoadReport, PersistStats, SnapshotPolicy, SnapshotTiming};
 pub use keywords::KeywordNode;
 use lightcraft_develop::{DenoiseModelPin, DevelopSettings};
+pub use listing::{ListPatch, Listing, Refreshed};
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
@@ -1119,6 +1121,19 @@ impl Catalog {
         (self.remembers_photos(revision) && (!groups || self.remembers_groups(revision))).then(|| self.touched_after(revision, reads))
     }
 
+    /// The photos a list has to ask again after the ops since `revision`, when what it asks and sorts by reads `reads`
+    /// ([`Filter::reads`], [`Sort::reads`]): those of which one of these changed, each once, in id order. The others
+    /// match as before and stand where they stood. `None`: any may match differently now (it reads albums, colour labels'
+    /// names or the keyword list, and those changed for photos nobody named), or it was too long ago.
+    pub fn photos_to_ask_since(&self, revision: u64, reads: Aspects) -> Option<Vec<PhotoId>> {
+        let lists = Aspects::ALBUM.with(Aspects::LABEL_NAME).with(Aspects::KEYWORD_LIST);
+        let groups = Aspects::ALBUM.with(Aspects::STACK);
+        let known = self.remembers_photos(revision)
+            && (!reads.any_of(lists) || revision >= self.changes.marks.broad)
+            && (!reads.any_of(groups) || revision >= self.changes.groups.floor);
+        known.then(|| self.touched_after(revision, reads))
+    }
+
     fn touched_after(&self, revision: u64, reads: Aspects) -> Vec<PhotoId> {
         let changes = &self.changes;
         let mut ids: Vec<PhotoId> = changes
@@ -2172,6 +2187,8 @@ mod tests_grids;
 mod tests_index;
 #[cfg(test)]
 mod tests_journal;
+#[cfg(test)]
+mod tests_listing;
 #[cfg(test)]
 mod tests_local;
 #[cfg(test)]
