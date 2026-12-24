@@ -638,13 +638,8 @@ impl PackStore {
         let Some(log) = &mut w.log else { return self.write_index(w) };
         let mut bytes = Vec::with_capacity(w.waiting.len() + 256);
         frame(&mut bytes, Part::Change, w.next, &w.waiting, &packs);
-        if let Err(e) = self.files.write_at(&log.file, &bytes, log.len) {
-            if self.files.set_len(&log.file, log.len).is_err() {
-                // (half a frame stays at its end, and nothing after it would be read: the next one starts a new file)
-                w.log = None;
-            }
-            return Err(self.failed(&e));
-        }
+        // (where this fails the next frame goes to the same place, over whatever was written of this one)
+        self.files.write_at(&log.file, &bytes, log.len).map_err(|e| self.failed(&e))?;
         log.len += bytes.len() as u64;
         log.changes += (w.waiting.len() / ROW) as u64;
         w.waiting.clear();

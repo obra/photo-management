@@ -436,6 +436,7 @@ fn what_was_not_used_for_longest_goes_first_also_after_a_restart() {
     for n in 0..80 {
         model.put(&store, Kind::Cull, n, 1000, Class::Rest).unwrap();
     }
+    store.flush().unwrap();
     day.fetch_add(1, Ordering::Relaxed);
     // (the store learns of the new day when it writes)
     model.put(&store, Kind::Thumb, 0, 10, Class::Rest).unwrap();
@@ -568,6 +569,7 @@ fn a_new_version_of_one_kind_leaves_the_other_alone() {
 #[test]
 fn damage_costs_the_damaged_picture_and_no_other() {
     let options = options(NO_LIMIT, 8 << 10);
+    let (mut damage_met, mut met_by_upkeep) = (0, 0);
     for seed in 0..60 {
         let dir = Folder::new("damage");
         let mut dice = Dice(seed);
@@ -589,8 +591,18 @@ fn damage_costs_the_damaged_picture_and_no_other() {
             dir.lose_index();
         }
         let store = open(&dir, &options);
-        let kept = (0..KEYS).filter(|n| model.has(&store, Kind::Cull, *n)).count() as u64;
-        assert!((KEYS - 2..KEYS).contains(&kept), "{kept} of {KEYS} left");
+        if seed % 3 == 0 {
+            // the damage is not met by a reader first, but by the upkeep
+            (0..KEYS).filter(|n| n % 2 == 0).for_each(|n| {
+                store.remove(Kind::Cull, &[key(n)]).unwrap();
+                model.held.remove(&(Kind::Cull, n));
+            });
+            assert!(tidy_all(&store).moved > 0);
+            met_by_upkeep += store.counters().damaged;
+        }
+        let kept = (0..KEYS).filter(|n| model.has(&store, Kind::Cull, *n)).count();
+        assert!((model.held.len() - 2..=model.held.len()).contains(&kept), "{kept} of {} left", model.held.len());
+        damage_met += model.held.len() - kept;
         for n in 0..KEYS {
             assert_eq!(store.contains(Kind::Cull, key(n)), model.has(&store, Kind::Cull, n), "what can't be read is not said to be there");
         }
@@ -600,6 +612,7 @@ fn damage_costs_the_damaged_picture_and_no_other() {
         tidy_all(&store);
         model.check(&store, KEYS);
     }
+    assert!(damage_met >= 40 && met_by_upkeep > 0);
 }
 
 #[test]
