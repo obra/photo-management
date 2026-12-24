@@ -16,22 +16,30 @@ fn gpu_views_use_the_sampler_the_renderer_chose() {
 }
 
 #[test]
-fn no_update_check_is_a_single_launch_option() {
+fn an_option_counts_only_where_options_are_read() {
     let parse = |args: &[&str]| {
         let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
         app_command(&args, false)
     };
     let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
-    assert!(!default.skip_update_check);
-    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
-    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
-    assert!(!positional.skip_update_check);
-    assert_eq!(positional.files, ["--no-update-check"]);
-    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
-    assert!(!library.skip_update_check);
-    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
-    assert!(parse(&["--no-update-check=false"]).is_err());
-    assert!(HELP.contains("--no-update-check"));
+    assert!(default.seed_demo);
+    assert_eq!(parse(&["--memory", "--no-demo", "Trip"]).unwrap(), AppCommand::Start(AppOptions { seed_demo: false, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-demo"]).unwrap() else { panic!("expected startup options") };
+    assert!(positional.seed_demo);
+    assert_eq!(positional.files, ["--no-demo"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-demo"]).unwrap() else { panic!("expected startup options") };
+    assert!(library.seed_demo);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-demo")));
+    assert!(parse(&["--no-demo=false"]).is_err());
+    assert!(parse(&["--no-update-check"]).is_err(), "there is no update check to switch off");
+}
+
+/// `--help` names the program that is running, and says where it comes from.
+#[test]
+fn help_names_this_program() {
+    let help = launch::help();
+    assert!(help.starts_with(product::PROGRAM) && help.contains(product::CREDIT), "{help}");
+    assert_eq!(help.matches(product::UPSTREAM).count(), product::CREDIT.matches(product::UPSTREAM).count(), "{help}");
 }
 
 #[test]
@@ -116,7 +124,6 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: false,
             control: None,
             seed_demo: true,
-            skip_update_check: false,
         })
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -139,7 +146,6 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: true,
             control: None,
             seed_demo: false,
-            skip_update_check: false,
         })
     );
 }
@@ -317,7 +323,7 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// `--library` and `LIGHTCRAFT_LIBRARY` win over a library given as an argument, which is
+/// `--library` and `TESTSTRIP_LIBRARY` win over a library given as an argument, which is
 /// then not remembered either.
 #[test]
 fn the_library_flag_and_variable_win_over_a_library_argument() {
@@ -737,13 +743,13 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert!(gpu_lost_check_at(Some(&m), false).is_some());
     assert!(!m.exists());
     assert_eq!(gpu_lost_check_at(Some(&m), false), None, "said once");
-    // the message box: LightCraft stopped (not "could not open its window"), and why
+    // the message box: the app stopped (not "could not open its window"), and why
     let text = stopped_text("its window stopped drawing (the renderer panicked)", Some("device lost (Unknown): Device is lost"));
     assert!(text.contains("device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
-    let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/lightcraft.log"));
-    assert_eq!(title, concat!(lightcraft_engine::product::name!(), " stopped"));
-    assert!(body.starts_with(concat!(lightcraft_engine::product::name!(), " stopped unexpectedly: its window stopped drawing")) && body.ends_with("/logs/lightcraft.log"), "{body}");
+    let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/teststrip.log"));
+    assert_eq!(title, concat!(product::name!(), " stopped"));
+    assert!(body.starts_with(concat!(product::name!(), " stopped unexpectedly: its window stopped drawing")) && body.ends_with("/logs/teststrip.log"), "{body}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -977,7 +983,7 @@ fn a_link_opener_is_not_waited_for() {
     use crate::platform::{launch, open_url_with};
     let dir = Scratch::new();
     let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
-    let url = "https://github.com/storytold/lightcraft";
+    let url = product::WEBSITE;
     // a fake opener that records the link it was given, then waits at a gate this test opens only after the
     // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
     // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
@@ -1032,7 +1038,7 @@ fn a_link_opener_is_not_waited_for() {
 fn open_url_hands_https_links_to_the_browser_command() {
     assert!(crate::platform::open_url("http://example.com").is_err(), "only https links");
     assert!(crate::platform::open_url("file:///etc/passwd").is_err());
-    let url = "https://github.com/storytold/lightcraft";
+    let url = product::WEBSITE;
     let c = crate::platform::open_url_command(url);
     assert_eq!(c.get_args().last().map(|a| a.to_string_lossy().to_string()), Some(url.to_string()));
 }
@@ -1091,10 +1097,10 @@ fn file_uris_escape_reserved_bytes_for_native_paths() {
 /// `canonicalize`, no existence check).
 #[test]
 fn relative_paths_resolve_against_the_working_directory() {
-    let uri = file_uri("settings/logs/lightcraft.log");
+    let uri = file_uri("settings/logs/teststrip.log");
     assert!(!uri.starts_with("file://settings"), "relative path must not mint a URI authority, got {uri}");
-    assert!(uri.len() > "file://settings/logs/lightcraft.log".len(), "the working directory must be prepended, got {uri}");
-    assert!(uri.ends_with("lightcraft.log"), "suffix must survive, got {uri}");
+    assert!(uri.len() > "file://settings/logs/teststrip.log".len(), "the working directory must be prepended, got {uri}");
+    assert!(uri.ends_with("teststrip.log"), "suffix must survive, got {uri}");
     // a deleted file still resolves: nothing may require it to exist
     let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
     assert!(!missing.starts_with("file://nowhere"), "missing file must still resolve, got {missing}");
@@ -1102,7 +1108,7 @@ fn relative_paths_resolve_against_the_working_directory() {
     assert!(missing.ends_with("a%20b.jpg"), "got {missing}");
     #[cfg(unix)]
     {
-        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/lightcraft.log"), "got {uri}");
+        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/teststrip.log"), "got {uri}");
         assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
     }
 }

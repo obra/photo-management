@@ -312,7 +312,7 @@ fn open_library_session(in_memory: bool, dir: Option<std::path::PathBuf>, rememb
     }
     let unopened = || Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock();
     let Some(dir) = dir else {
-        log::warn!("no library location (set --library or LIGHTCRAFT_LIBRARY)");
+        log::warn!("no library location (set --library or TESTSTRIP_LIBRARY)");
         return (unopened(), Some(LibraryProblem::new("", "There is no home folder to keep the library in. Choose a folder for it.")));
     };
     if remembered && let Some(why) = lightcraft_ui_egui::panels::library_problem::missing_library_reason(&dir) {

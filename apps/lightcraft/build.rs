@@ -1,5 +1,5 @@
-//! Windows only: embed the app icon and version info (VERSIONINFO) into `lightcraft.exe`, so
-//! Explorer, the taskbar, the Start menu and Alt-Tab show the lynx.
+//! Windows only: embed the app icon and version info (VERSIONINFO) into `teststrip.exe`, so
+//! Explorer, the taskbar, the Start menu and Alt-Tab show it.
 //!
 //! On every other target this does nothing. A missing resource compiler is a warning, so a
 //! cross-compile from macOS or Linux still links, unless `LIGHTCRAFT_REQUIRE_WINRES=1` turns it
@@ -7,6 +7,10 @@
 
 #[path = "src/build_channel.rs"]
 mod build_channel;
+
+use lightcraft_product as product;
+
+const ICON: &str = "../../assets/app-icon/teststrip.ico";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -25,8 +29,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("cargo:rerun-if-changed=../../assets/app-icon/lightcraft.ico");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/lightcraft-nightly.ico");
+    println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_VERSION");
     println!("cargo:rerun-if-env-changed=LIGHTCRAFT_OVERRIDE_VERSION");
@@ -55,15 +58,13 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set_icon(build_channel::windows_icon_path(nightly))
-        .set("ProductName", if nightly { "LightCraft Nightly" } else { "LightCraft" })
-        .set(
-            "FileDescription",
-            if nightly { "LightCraft Nightly photo library and raw developer" } else { "LightCraft photo library and raw developer" },
-        )
+    let name = if nightly { concat!(product::name!(), " Nightly") } else { product::NAME };
+    res.set_icon(ICON)
+        .set("ProductName", name)
+        .set("FileDescription", &format!("{name} photo library and raw developer"))
         .set("LegalCopyright", "Copyright (c) the LightCraft authors. MIT OR Apache-2.0.")
-        .set("OriginalFilename", "lightcraft.exe")
-        .set("InternalName", "lightcraft");
+        .set("OriginalFilename", concat!(product::program!(), ".exe"))
+        .set("InternalName", product::PROGRAM);
     if nightly {
         // The Launcher verifies the PE ProductVersion against the exact feed identity, not FileVersion.
         res.set("ProductVersion", &built_version);
@@ -72,6 +73,6 @@ fn main() {
         if std::env::var_os("LIGHTCRAFT_REQUIRE_WINRES").is_some() {
             panic!("embedding Windows resources failed: {e}");
         }
-        println!("cargo:warning=lightcraft.exe built without icon/version resources: {e}");
+        println!("cargo:warning={}.exe built without icon/version resources: {e}", product::PROGRAM);
     }
 }

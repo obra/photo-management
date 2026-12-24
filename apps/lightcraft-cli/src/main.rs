@@ -1,17 +1,17 @@
-//! `lightcraft-cli`: headless LightCraft.
+//! The command line program, `teststrip-cli`: the app without a window.
 //!
 //! ```text
-//! lightcraft-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! lightcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
-//! lightcraft-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
-//! lightcraft-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
-//! lightcraft-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
-//! lightcraft-cli synth-merge hdr|panorama -o DIR
-//! lightcraft-cli denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
-//! lightcraft-cli commands [--json]
-//! lightcraft-cli controls [--json]
-//! lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
-//! lightcraft-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
+//! teststrip-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
+//! teststrip-cli mcp [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
+//! teststrip-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
+//! teststrip-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
+//! teststrip-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
+//! teststrip-cli synth-merge hdr|panorama -o DIR
+//! teststrip-cli denoise-serve [--model ID] [--models DIR] [--listen ADDR] [--token-env VAR] [--run-on auto|gpu|cpu]
+//! teststrip-cli commands [--json]
+//! teststrip-cli controls [--json]
+//! teststrip-cli calibrate [--max N] [--out DIR] FOLDERS/FILES…
+//! teststrip-cli bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
 //! ```
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -23,11 +23,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
-use lightcraft_engine::product::{CLI, NAME, PROGRAM};
 use lightcraft_engine::Session;
+use lightcraft_engine::product::{self, CLI, CREDIT, NAME, PROGRAM};
 use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths, expand_startup_paths};
 use serde_json::{Value, json};
 
+/// `--help`, printed by [`usage`] with this app's names in it.
 const USAGE: &str = "\
 lightcraft-cli — headless LightCraft (photo library + raw developer)
 
@@ -48,15 +49,8 @@ USAGE:
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
   lightcraft-cli mcp [OPTIONS] [FILES/FOLDERS…]
-      MCP server (JSON-RPC 2.0 over stdio). While the open LightCraft window accepts agents
-      (Settings › AI Agents), each tool call goes to it (found by itself: no port or token to
-      configure); otherwise, and with --headless, FILES, --demo or --library, to an
-      in-process session without a window, with the given files imported. While LightCraft is
-      closed, Settings › AI Agents › When LightCraft is closed decides. Options:
-        --headless        always work without a window
-        --when-closed launch|headless|error
-                          while LightCraft is closed: open it, work without a window, or report an
-                          error (overrides the setting)
+      MCP server (JSON-RPC 2.0 over stdio). Works in this process, without a window, with the given
+      files imported; with --connect the tools go to the open window. Options:
         --connect [ADDR]  drive an app started with `lightcraft --control 7980` (default
                           127.0.0.1:7980)
         --demo            headless: start with the procedurally generated demo library
@@ -133,6 +127,11 @@ USAGE:
   lightcraft-cli --version | --help
 ";
 
+fn usage() -> String {
+    let text = product::named(USAGE).replace("`lightcraft ", concat!("`", product::program!(), " "));
+    format!("{text}\n{CREDIT}\n")
+}
+
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -159,7 +158,7 @@ fn library_error(dir: &str, e: lightcraft_engine::EngineError) -> String {
 }
 
 /// The desktop GUI's Launcher protocol is not a headless option: a CLI invoked with it (a shell
-/// completing `lightcraft` to `lightcraft-cli`, say) must say so rather than import the profile path
+/// completing `teststrip` to `teststrip-cli`, say) must say so rather than import the profile path
 /// as a folder. Checked before the arguments are otherwise read.
 fn launch_profile_refusal(args: impl Iterator<Item = String>) -> Option<String> {
     for arg in args {
@@ -193,7 +192,7 @@ fn main() -> ExitCode {
     alloc_release::install();
     // Warnings (a GPU render redone on the CPU, an unknown backend name) on stderr; LIGHTCRAFT_LOG
     // or RUST_LOG picks another level (#168).
-    lightcraft_engine::logging::install(lightcraft_engine::product::CLI);
+    lightcraft_engine::logging::install(product::CLI);
     let mut args: Vec<String> = Vec::new();
     for (index, arg) in std::env::args_os().skip(1).enumerate() {
         match arg.into_string() {
@@ -217,14 +216,14 @@ fn main() -> ExitCode {
         Some("calibrate") => calibrate(&args[1..]),
         Some("bench-cull") => bench_cull::run(&args[1..]),
         Some("--version" | "-V" | "version") => {
-            println!("{CLI} {}", env!("CARGO_PKG_VERSION"));
+            println!("{CLI} {}\n{CREDIT}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Some("--help" | "-h" | "help") | None => {
-            print!("{USAGE}");
+            print!("{}", usage());
             Ok(())
         }
-        Some(other) => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+        Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     };
     // No GPU work starts from here on, and what is still inside the driver (on Windows, a DX12
     // adapter lookup that outlived its deadline and went on on the CPU) gets a short, bounded
@@ -424,11 +423,11 @@ fn mcp(args: &[String]) -> Result<(), String> {
     // the open window is found through the settings folder; without one, work without a window as before
     let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
     if live && live_dir.is_none() {
-        eprintln!("{CLI} mcp: no settings folder (no home folder, or LIGHTCRAFT_CONFIG_DIR is empty), so not looking for the open window");
+        eprintln!("{CLI} mcp: no settings folder (no home folder, or TESTSTRIP_CONFIG_DIR is empty), so not looking for the open window");
     }
     let live = live_dir.is_some();
     if when_closed.is_some() && !live {
-        return Err(concat!("--when-closed decides what happens while ", lightcraft_engine::product::name!(), " is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)").into());
+        return Err(concat!("--when-closed decides what happens while ", product::name!(), " is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)").into());
     }
     // what went wrong reading the startup folders, for the client as well as stderr
     let mut startup_warnings = Vec::new();
@@ -467,7 +466,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
                         message
                     })?;
                     eprintln!("{CLI} mcp: opened library {dir} ({r:?})");
-                    library_warnings(&mut h.session, concat!(lightcraft_engine::product::cli!(), " mcp"));
+                    library_warnings(&mut h.session, concat!(product::cli!(), " mcp"));
                     h
                 }
                 None if demo => Headless::demo(),
@@ -616,7 +615,7 @@ fn synth_merge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// One step of `lightcraft-cli run`: a command id (or control-protocol method) and its params.
+/// One step of `teststrip-cli run`: a command id (or control-protocol method) and its params.
 #[derive(Debug, PartialEq)]
 struct Step {
     id: String,
@@ -715,7 +714,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if steps.is_empty() {
-        return Err(concat!("run: no command given (see `", lightcraft_engine::product::cli!(), " commands`)").into());
+        return Err(concat!("run: no command given (see `", product::cli!(), " commands`)").into());
     }
     let mut backend: Box<dyn Backend> =
         match connect {
@@ -732,7 +731,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     Some(dir) => {
                         let mut h = Headless::default();
                         h.session.open_library(dir, demo).map_err(|e| library_error(dir, e))?;
-                        library_warnings(&mut h.session, lightcraft_engine::product::CLI);
+                        library_warnings(&mut h.session, product::CLI);
                         h
                     }
                     None if demo => Headless::demo(),

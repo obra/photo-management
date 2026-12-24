@@ -1,11 +1,11 @@
-//! LightCraft desktop app.
+//! The desktop app, the program `teststrip`.
 //!
-//! Usage: `lightcraft [--library DIR | --memory] [--no-demo] [--no-update-check] [--control <port>] [files or folders…]`
+//! Usage: `teststrip [--library DIR | --memory] [--no-demo] [--control <port>] [files or folders…]`
 //!
 //! The library (catalog, presets, thumbnail cache) lives in `--library DIR`, else
-//! `$LIGHTCRAFT_LIBRARY`, else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
+//! `$TESTSTRIP_LIBRARY` (or `$LIGHTCRAFT_LIBRARY`), else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
 //! held as the window appears — the one chosen in a list of the recent libraries, else the library
-//! last opened, else `LightCraft Library` in the user's Pictures folder
+//! last opened, else `Teststrip Library` in the user's Pictures folder
 //! ([`lightcraft_engine::library::default_dir`], [`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts with the
 //! procedural demo photos unless `--no-demo` or files are given. Files and folders on the command
 //! line are imported (duplicates are skipped). `--memory` runs an in-memory session that writes
@@ -19,7 +19,7 @@
 //!
 //! On Windows, release builds are GUI-subsystem programs: launching the app opens no console
 //! window (issue #7). Their `--help` / `--version` output and diagnostics then have no console to
-//! go to; use `lightcraft-cli` (a console program) from a terminal, or a debug build.
+//! go to; use `teststrip-cli` (a console program) from a terminal, or a debug build.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -61,8 +61,8 @@ mod traffic_layout;
 mod traffic_lights;
 mod window_gpu;
 
-use lightcraft_engine::product::NAME;
 use lightcraft_engine::Session;
+use lightcraft_engine::product::{self, CREDIT, NAME, PROGRAM};
 use lightcraft_ui_egui::panels::library_problem::{Launch, LibraryProblem};
 use lightcraft_ui_egui::panels::notices::{self as notices, Notice};
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState};
@@ -86,7 +86,7 @@ use gpu_crash::{gpu_crash_check_at, gpu_crash_notice, restart_args, window_wgpu_
 #[cfg(test)]
 use launch::launch_imports_in;
 use launch::{
-    HELP, LaunchArgs, control_port_from, install_panic_hooks, launch_imports, launch_library_choice, log_dir, startup_failed, stopped_text,
+    LaunchArgs, control_port_from, install_panic_hooks, launch_imports, launch_library_choice, log_dir, startup_failed, stopped_text,
     stopped_while_running,
 };
 #[cfg(test)]
@@ -97,12 +97,12 @@ use prefs::{load_prefs_at, write_atomic};
 use session::{open_session, services};
 
 /// Reverse-DNS app id of the selected channel: Wayland app id, `.desktop` file and icon name
-/// (see [`lightcraft_ui_egui::channel`]). Stable keeps `ai.storyteller.lightcraft` byte for byte.
+/// (see [`lightcraft_ui_egui::channel`]).
 fn app_id() -> &'static str {
     lightcraft_ui_egui::channel::app_id()
 }
 
-/// Agents in the open window, through `--control` only. The switch that let `lightcraft-cli mcp` find the
+/// Agents in the open window, through `--control` only. The switch that let `teststrip-cli mcp` find the
 /// window by itself is the ArtCraft Launcher's, which knows LightCraft and not this app, so it stays off here
 /// (`lightcraft_ui_egui::agents` keeps the link for the day this app has a switch of its own).
 fn agents(control_port: Option<u16>) -> lightcraft_ui_egui::agents::Agents {
@@ -124,9 +124,9 @@ fn agents(control_port: Option<u16>) -> lightcraft_ui_egui::agents::Agents {
 /// gets the version with Apple's transparent margin so it sits right among the other Dock icons.
 fn app_icon() -> egui::IconData {
     #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/lightcraft-macos-512.png");
+    let png: &[u8] = include_bytes!("../../../assets/app-icon/teststrip-macos-512.png");
     #[cfg(not(target_os = "macos"))]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.lightcraft.png");
+    let png: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/org.teststrip.Teststrip.png");
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
 }
 
@@ -314,10 +314,6 @@ impl eframe::App for App {
         // app after this and the session's last writes (face data) still go out under the lock.
         #[cfg(target_os = "macos")]
         self.0.session.release_library_lock();
-        // macOS only: the process ends below without dropping the app, so a ready update's helper
-        // starts here. Elsewhere dropping the app starts it.
-        #[cfg(target_os = "macos")]
-        self.0.start_pending_update();
         // Everything is saved and background work has stopped: a controlled quit is a clean exit.
         // (On macOS this must come before the `exit(0)` below, which never returns.)
         self.3.finish();
@@ -546,7 +542,7 @@ fn main() -> eframe::Result {
         control_port = control_port_from("--control", Some(value));
     }
     // Like the log file, after the arguments: `--version`, `--help` and a usage error create no
-    // portable `LightCraftData` folder for the crash log (a panic until here still reaches
+    // portable `TeststripData` folder for the crash log (a panic until here still reaches
     // standard error).
     install_panic_hooks(logger, in_memory);
     MEMORY_SESSION.store(in_memory, std::sync::atomic::Ordering::Relaxed);
@@ -577,8 +573,8 @@ fn main() -> eframe::Result {
     // root, and a whole drive or home folder is not walked (issue #374)
     let LaunchArgs { files, library: launch_library, notices: launch_notices } = launch_imports(&files);
     // a library double-clicked (its catalog.snap or folder) is the one that opens, not the last one
-    // used; --library and LIGHTCRAFT_LIBRARY still win
-    let env_library: Option<std::path::PathBuf> = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()).map(Into::into);
+    // used; --library and TESTSTRIP_LIBRARY still win
+    let env_library = lightcraft_engine::library::library_override();
     let (library_dir, opened_by_argument) = launch_library_choice(library_dir, env_library.as_ref(), launch_library);
     // the library a GPU-loss restart opens again (the environment's passes on by itself)
     let restart_library = library_dir.clone();
@@ -595,7 +591,7 @@ fn main() -> eframe::Result {
     if let Some(ui) = &prefs {
         lightcraft_ui_egui::i18n::set_language(ui.language);
     }
-    // --library, else LIGHTCRAFT_LIBRARY, else the list of recent libraries if Settings say Ask
+    // --library, else TESTSTRIP_LIBRARY, else the list of recent libraries if Settings say Ask
     // me, else the library last opened from Settings, else the default location (looked for only
     // then: it can look in a folder on a share that doesn't answer)
     let launch = lightcraft_ui_egui::panels::library_problem::launch_plan(
@@ -679,7 +675,7 @@ fn main() -> eframe::Result {
             .with_titlebar_shown(false)
             .with_title_shown(false)
             .with_icon(app_icon())
-            // Wayland matches the window to packaging/linux/ai.storyteller.lightcraft.desktop by this id
+            // Wayland matches the window to packaging/linux/org.teststrip.Teststrip.desktop by this id
             .with_app_id(app_id()),
         wgpu_options,
         ..Default::default()
@@ -753,8 +749,6 @@ fn main() -> eframe::Result {
                 if let Some(ui) = prefs {
                     app.ui = ui;
                 }
-                // Nightly uses the Launcher for updates. On Stable the flag overrides the loaded preference for this run.
-                app.set_startup_update_check(!nightly && !skip_update_check && app.ui.settings.check_for_updates_at_start);
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {
                     problem = Some(LibraryProblem::choose_later(&app.ui.settings));
@@ -775,13 +769,13 @@ fn main() -> eframe::Result {
                 if session_broken {
                     app.notices.push(Notice::new(
                         notices::CRASH_REPORTING_UNAVAILABLE,
-                        concat!(lightcraft_engine::product::name!(), " Nightly could not record this session's exit, so an unexpected close will not be reported next time."),
+                        concat!(product::name!(), " Nightly could not record this session's exit, so an unexpected close will not be reported next time."),
                     ));
                 }
                 if previous_nightly_unclean {
                     app.notices.push(Notice::new(
                         notices::CLOSED_UNEXPECTEDLY,
-                        concat!(lightcraft_engine::product::name!(), " Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."),
+                        concat!(product::name!(), " Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."),
                     ));
                     notice_shown_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -845,7 +839,7 @@ fn main() -> eframe::Result {
                 }
                 // (an in-memory session writes nothing to the settings folder, the agent files included)
                 if !nightly && !in_memory {
-                    app = app.with_agents(agents(control_port, &cc.egui_ctx));
+                    app = app.with_agents(agents(control_port));
                 }
                 if let Some(mut p) = problem {
                     // imported once the user has chosen where (into the library, or the temporary session)

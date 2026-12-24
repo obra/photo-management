@@ -152,7 +152,7 @@ pub struct Services {
     /// Show several paths at once, on a worker thread (desktop only, Linux). Where it is set,
     /// Show in File Manager, Open Log Folder and the sidebar's folder reveal use it, not `reveal`.
     pub reveal_many: Option<RevealManyFn>,
-    /// The host's current log file (`<settings>/logs/lightcraft.log`), which Help ▸ Open Log
+    /// The host's current log file (`<settings>/logs/teststrip.log`), which Help ▸ Open Log
     /// Folder reveals (#260). None where no log is kept: the web, `--memory`, `LIGHTCRAFT_NO_PREFS`.
     pub log_file: Option<String>,
     /// Choose a folder (Settings → General → Open Library…; desktop only).

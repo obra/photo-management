@@ -145,7 +145,7 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 /// The library folder the environment names instead of the default one.
-pub(crate) fn library_override() -> Option<PathBuf> {
+pub fn library_override() -> Option<PathBuf> {
     ["TESTSTRIP_LIBRARY", "LIGHTCRAFT_LIBRARY"].iter().find_map(|name| std::env::var_os(name).filter(|p| !p.is_empty())).map(PathBuf::from)
 }
 
