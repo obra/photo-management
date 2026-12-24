@@ -1,0 +1,112 @@
+//! Light: what is blown out or black, where, and how bright things are in stops.
+
+use crate::input::{Input, Rect};
+
+/// Side of a cell in picture pixels; the same cells sharpness is summed over.
+const CELL: usize = 16;
+/// Every second pixel of every second row is enough to say how much of a cell is lost.
+const SAMPLES: u8 = (CELL / 2 * (CELL / 2)) as u8;
+/// A pixel is blown when two of its three channels are this high: one alone is a strong colour, not lost detail.
+const BLOWN: u8 = 250;
+const BLACK: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    Blown,
+    Black,
+}
+
+/// How many of each cell's samples are blown, and how many are black.
+#[derive(Clone, Default)]
+pub(crate) struct Tone {
+    w: usize,
+    h: usize,
+    cells: Vec<[u8; 2]>,
+}
+
+pub(crate) fn is_blown(p: &[u8]) -> bool {
+    let high = |v: u8| u8::from(v >= BLOWN);
+    high(p[0]) + high(p[1]) + high(p[2]) >= 2
+}
+
+fn is_black(p: &[u8]) -> bool {
+    p[0] <= BLACK && p[1] <= BLACK && p[2] <= BLACK
+}
+
+impl Tone {
+    pub fn of(input: &Input) -> Self {
+        let (w, h) = (input.width / CELL, input.height / CELL);
+        let mut cells = vec![[0u8; 2]; w * h];
+        for y in (0..h * CELL).step_by(2) {
+            let row = &input.rgb[y * input.width * 3..(y + 1) * input.width * 3];
+            for (cell, px) in cells[y / CELL * w..].iter_mut().zip(row.chunks_exact(CELL * 3)) {
+                for p in px.chunks_exact(6) {
+                    cell[0] += u8::from(is_blown(p));
+                    cell[1] += u8::from(is_black(p));
+                }
+            }
+        }
+        Self { w, h, cells }
+    }
+
+    fn part(lost: Lost) -> usize {
+        match lost {
+            Lost::Blown => 0,
+            Lost::Black => 1,
+        }
+    }
+
+    /// Share of an area that is lost.
+    pub fn share(&self, area: &Rect, lost: Lost) -> f32 {
+        let span = |a: f32, b: f32, n: usize| {
+            let from = ((a * n as f32) as usize).min(n);
+            (from, ((b * n as f32).ceil() as usize).clamp(from, n))
+        };
+        let ((x0, x1), (y0, y1)) = (span(area.x0, area.x1, self.w), span(area.y0, area.y1, self.h));
+        let sum: u32 = (y0..y1).flat_map(|y| &self.cells[y * self.w + x0..y * self.w + x1]).map(|c| u32::from(c[Self::part(lost)])).sum();
+        sum as f32 / (((x1 - x0) * (y1 - y0)).max(1) as f32 * f32::from(SAMPLES))
+    }
+
+    /// Share of the picture taken by the largest connected area that is mostly lost. Glints and lamps stay small.
+    pub fn largest(&self, lost: Lost) -> f32 {
+        let part = Self::part(lost);
+        let on: Vec<bool> = self.cells.iter().map(|c| c[part] > SAMPLES / 2).collect();
+        largest(&on, self.w).len() as f32 / self.cells.len().max(1) as f32
+    }
+}
+
+/// The largest group of marked places that touch, corners included, on a grid `w` wide.
+pub(crate) fn largest(on: &[bool], w: usize) -> Vec<usize> {
+    let mut left = on.to_vec();
+    let mut best = Vec::new();
+    let mut queue = Vec::new();
+    for start in 0..on.len() {
+        if !std::mem::take(&mut left[start]) {
+            continue;
+        }
+        queue.push(start);
+        let mut found = Vec::new();
+        while let Some(at) = queue.pop() {
+            found.push(at);
+            let (x, y) = (at % w, at / w);
+            for ny in y.saturating_sub(1)..=y + 1 {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    if left.get(ny * w + nx).copied().unwrap_or(false) {
+                        left[ny * w + nx] = false;
+                        queue.push(ny * w + nx);
+                    }
+                }
+            }
+        }
+        if found.len() > best.len() {
+            best = found;
+        }
+    }
+    best
+}
+
+/// sRGB-coded brightness (0..1) to stops below white.
+pub(crate) fn stops(level: f32) -> f32 {
+    let linear = if level <= 0.040_45 { level / 12.92 } else { ((level + 0.055) / 1.055).powf(2.4) };
+    linear.max(1e-4).log2()
+}
