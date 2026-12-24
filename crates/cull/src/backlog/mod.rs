@@ -220,6 +220,7 @@ pub struct Sitting {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Wish {
+    /// Infinite for the whole backlog in this order.
     pub minutes: f64,
     /// Leave photos that stand alone for another time.
     pub only_stacks: bool,
@@ -339,7 +340,8 @@ impl Backlog {
     /// always holds something if anything is left, runs a little over rather than leaving the last few stops of a shoot, and
     /// does not begin another shoot for the last minute.
     pub fn sitting(&self, stops: &Stops, is_open: &dyn Fn(Key) -> bool, order: &[Ranked], pace: &Pace, wish: Wish) -> Sitting {
-        let budget = if wish.minutes.is_finite() { (wish.minutes * 60.0).max(0.0) } else { 0.0 };
+        // `max` also turns a time that is no number into none.
+        let budget = (wish.minutes * 60.0).max(0.0);
         let seconds = pace.table();
         let mut sitting = Sitting::default();
         let mut work = Work::default();

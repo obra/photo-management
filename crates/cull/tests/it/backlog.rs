@@ -162,6 +162,7 @@ fn a_sitting_fills_the_time_in_the_order_given_and_finishes_what_it_can() {
     assert_eq!(of(0.75, Order::Newest).shoots, [1]);
     assert_eq!(of(0.75, Order::Newest).stops.len(), 20);
     assert_eq!(of(60.0, Order::Newest).stops.len(), 40);
+    assert_eq!(of(f64::INFINITY, Order::Newest).stops[..20], *of(0.75, Order::Newest).stops);
     assert_eq!(of(0.0, Order::Newest).stops.len(), 1, "there is always something to do");
     assert_eq!(of(f64::NAN, Order::Newest).stops.len(), 1);
     // It is a run like any other.
