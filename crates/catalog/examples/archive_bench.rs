@@ -2,10 +2,10 @@
 //! them shot in bursts, opened, searched, sorted, culled and saved.
 //!
 //! ```text
-//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000]
+//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [queries]
 //! ```
 //!
-//! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
+//! `<dir>` is a scratch directory (wiped). `queries` leaves out saving and opening. Prints one `bench <name> <ms>` line per measurement and
 //! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs.
 
 use std::time::Instant;
@@ -146,18 +146,14 @@ fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos]")?);
     let n: u64 = args.next().map_or(Ok(1_000_000), |a| a.parse())?;
+    if args.next().as_deref() == Some("queries") {
+        let mut cat = generated(n)?;
+        return queries(&mut cat, n);
+    }
     let _ = std::fs::remove_dir_all(&dir);
     mem("start");
     {
-        let photos = once("generate", || archive(n));
-        let mut cat = Catalog::new();
-        once("add_all", || -> Res<()> {
-            for p in photos {
-                cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
-            }
-            Ok(())
-        })?;
-        mem("built");
+        let cat = generated(n)?;
         let (mut j, _, _) = Journal::open(Box::new(FsStore::open(&dir)?))?;
         once("snapshot_first", || j.snapshot(&cat))?;
         println!("size snapshot_bytes_per_photo {:.0}", j.snapshot_bytes() as f64 / n as f64);
@@ -168,23 +164,61 @@ fn main() -> Res<()> {
     let (mut j, mut cat, _) = once("open", || Journal::open(Box::new(store)))?;
     mem("opened");
     assert_eq!(cat.len() as u64, n);
+    queries(&mut cat, n)?;
+    time("append_one_fsync", || j.append(&[Op::SetFlag { id: PhotoId(n / 2), flag: Flag::Pick }]))?;
+    once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_background_total", || j.wait())?;
+    mem("end");
+    drop(j);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
 
+fn generated(n: u64) -> Res<Catalog> {
+    let photos = once("generate", || archive(n));
+    let mut cat = Catalog::new();
+    once("add_all", || -> Res<()> {
+        for p in photos {
+            cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+        }
+        Ok(())
+    })?;
+    mem("built");
+    Ok(cat)
+}
+
+/// The first query that needs something worked out, and then the same again.
+fn first_and_again(cat: &Catalog, what: &str, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
+    once(&format!("{what}_first"), || cat.query(filter, sort));
+    time(what, || cat.query(filter, sort))
+}
+
+fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
     let all = Filter::default();
     let sort = Sort::default();
-    let view = once("query_all_cold", || cat.query(&all, &sort));
-    time("query_all_capture_date", || cat.query(&all, &sort));
-    time("query_all_file_name", || cat.query(&all, &Sort { key: SortKey::FileName, ..sort }));
-    time("query_all_rating", || cat.query(&all, &Sort { key: SortKey::Rating, ..sort }));
-    time("query_picks", || cat.query(&Filter { flag: Some(Flag::Pick), ..Default::default() }, &sort));
-    time("query_year", || cat.query(&Filter { date: Some("2016".into()), ..Default::default() }, &sort));
-    once("query_text_cold", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
-    mem("text_index");
-    time("query_text", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
-    time("query_field_iso", || cat.query(&Filter { text: "iso:>800 camera:sony".into(), ..Default::default() }, &sort));
+    // what the photos' columns cost, made for the first question
+    once("count_all_cold", || cat.count(&all));
+    mem("columns");
+    let view = first_and_again(cat, "query_all_capture_date", &all, &sort);
+    first_and_again(cat, "query_all_file_name", &all, &Sort { key: SortKey::FileName, ..sort });
+    first_and_again(cat, "query_all_rating", &all, &Sort { key: SortKey::Rating, ..sort });
+    first_and_again(cat, "query_all_import_date", &all, &Sort { key: SortKey::ImportDate, ..sort });
+    first_and_again(cat, "query_all_file_size", &all, &Sort { key: SortKey::FileSize, ..sort });
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    let rules = |r: serde_json::Value| -> Res<Filter> { Ok(Filter { rule_set: Some(serde_json::from_value(r)?), ..Default::default() }) };
+    first_and_again(cat, "query_picks", &Filter { flag: Some(Flag::Pick), ..Default::default() }, &sort);
+    first_and_again(cat, "query_year", &Filter { date: Some("2016".into()), ..Default::default() }, &sort);
+    first_and_again(cat, "query_text", &text("subject 42"), &sort);
+    first_and_again(cat, "query_text_name", &text("img_4242"), &sort);
+    first_and_again(cat, "query_field_iso", &text("iso:>800 camera:sony"), &sort);
+    let smart = serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": 3}, {"field": "camera", "op": "contains", "value": "sony"},
+        {"field": "captureDate", "op": "after", "value": "2015"}]});
+    first_and_again(cat, "query_rules", &rules(smart)?, &sort);
     time("count_rejects", || cat.count(&Filter { flag: Some(Flag::Reject), ..Default::default() }));
     time("date_groups", || cat.date_groups());
     time("date_runs", || cat.date_runs(&view, SortKey::CaptureDate, GroupBy::Day));
     time("folder_tree", || cat.folder_tree());
+    once("keywords_first", || cat.keywords());
     time("keywords", || cat.keywords());
     time("people", || cat.people());
     time("arrange_stacks", || cat.arrange_stacks(&view));
@@ -199,7 +233,6 @@ fn main() -> Res<()> {
         cat.apply(Op::SetFlag { id: mid, flag: if k.is_multiple_of(2) { Flag::Pick } else { Flag::None } })
     })?;
     time("follow_one", || cat.follow(&view, &[mid], &all, &sort, None));
-    time("append_one_fsync", || j.append(&[Op::SetFlag { id: mid, flag: Flag::Pick }]))?;
     let burst: Vec<PhotoId> = view.iter().skip(n as usize / 3).take(20).copied().collect();
     time("commit_burst_20", || {
         k += 1;
@@ -226,10 +259,6 @@ fn main() -> Res<()> {
         let list = cat.follow(&view, &[mid], &all, &sort, None);
         Ok(cat.arrange_stacks(&list))
     })?;
-    once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
-    once("snapshot_background_total", || j.wait())?;
-    mem("end");
-    drop(j);
-    let _ = std::fs::remove_dir_all(&dir);
+    mem("culled");
     Ok(())
 }

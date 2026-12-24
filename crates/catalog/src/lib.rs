@@ -14,6 +14,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod bursts;
+mod columns;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -39,6 +40,7 @@ pub mod tally;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use columns::{GearCounts, LibraryCounts};
 pub use dates::{DateRun, GroupBy};
 pub use folders::{FolderNode, FolderRecord};
 use index::file_path;
@@ -384,6 +386,9 @@ pub struct Catalog {
     /// Lookups derived from the above (never saved), see [`index`].
     #[serde(skip)]
     index: index::Indexes,
+    /// What filters, sorts and counts read of the photos, see [`columns`].
+    #[serde(skip)]
+    kept: columns::Kept,
     /// Each smart album's rules ready to run (cheapest rule first), worked out when first asked and
     /// forgotten when an op adds or removes an album or changes rules.
     #[serde(skip)]
@@ -915,10 +920,13 @@ impl Catalog {
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
-            Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare(self);
-                self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
-            }
+            Some(Album { smart: Some(rules), .. }) => match self.sift_albums(&[id]) {
+                Some(rows) => rows.iter().flat_map(columns::Rows::iter).filter_map(|row| self.columns().id_at(row)).collect(),
+                None => {
+                    let prepared = rules.prepare(self);
+                    self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
+                }
+            },
             Some(a) => a.photos.clone(),
             None => Vec::new(),
         }
@@ -927,12 +935,15 @@ impl Catalog {
     /// Number of photos shown for an album in the sources list (excludes deleted photos).
     pub fn album_count(&self, id: AlbumId) -> usize {
         match self.albums.get(&id) {
-            // counted in place: no id list is built just for its length
-            Some(Album { smart: Some(rules), .. }) => {
-                let prepared = rules.prepare(self);
-                self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
+            Some(Album { smart: Some(_), .. }) => match self.sift_albums(&[id]) {
+                Some(rows) => rows.iter().map(columns::Rows::count).sum(),
+                None => self.album_photos(id).len(),
+            },
+            Some(a) => {
+                let columns = self.columns();
+                let shown = |p: &&PhotoId| columns.row_of(**p).is_some_and(|row| columns.shows(row));
+                a.photos.iter().filter(shown).count()
             }
-            Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             None => 0,
         }
     }
@@ -1017,6 +1028,12 @@ impl Catalog {
 
     /// The op being applied changes photo `id` (or adds or removes it).
     fn touch(&mut self, id: PhotoId) {
+        self.kept.touched(id);
+        self.note_touched(id);
+    }
+
+    /// Remember photo `id` as one the op being applied may have changed the matches of.
+    fn note_touched(&mut self, id: PhotoId) {
         // (the revision the op will make: `apply` counts up once it is done)
         self.changes.photos.push(self.revision.saturating_add(1), id, self.changes.now);
     }
@@ -1214,7 +1231,10 @@ impl Catalog {
         .filter(|_| self.follows_contents());
         let albums = matches!(op, Op::AddAlbum { .. } | Op::RemoveAlbum { .. } | Op::SetAlbumRules { .. });
         let before = photo.and_then(|id| self.content_of(id));
-        let inv = self.apply_op(op)?;
+        let done = self.apply_op(op);
+        // (also when the op failed: one that is refused half way has changed what it says it touched, or nothing)
+        self.kept.settle(&self.photos);
+        let inv = done?;
         if let Some(id) = photo {
             let after = self.content_of(id);
             self.content_moved(id, before, after);
@@ -1537,14 +1557,14 @@ impl Catalog {
                 self.validate_stack(stack.id, &stack.photos)?;
                 let id = stack.id;
                 self.next_stack = self.next_stack.max(id.0.saturating_add(1));
-                self.index.stack_changed(id, &[], &stack.photos);
+                self.kept.stack_changed(id, &[], &stack.photos);
                 self.touch_members(stack.photos.iter().copied());
                 self.stacks.insert(id, stack);
                 Op::RemoveStack { id }
             }
             Op::RemoveStack { id } => {
                 let s = self.stacks.remove(&id).ok_or(CatalogError::NoStack(id))?;
-                self.index.stack_changed(id, &s.photos, &[]);
+                self.kept.stack_changed(id, &s.photos, &[]);
                 self.touch_members(s.photos.iter().copied());
                 Op::AddStack { stack: s }
             }
@@ -1555,7 +1575,7 @@ impl Catalog {
                 self.validate_stack(id, &photos)?;
                 let s = self.stacks.get_mut(&id).ok_or(CatalogError::NoStack(id))?;
                 let old_photos = std::mem::replace(&mut s.photos, photos);
-                self.index.stack_changed(id, &old_photos, &s.photos);
+                self.kept.stack_changed(id, &old_photos, &s.photos);
                 let was_collapsed = std::mem::replace(&mut s.collapsed, collapsed);
                 let mut members: Vec<PhotoId> = old_photos.iter().chain(&s.photos).copied().collect();
                 members.sort_unstable();
@@ -1808,6 +1828,7 @@ impl Catalog {
         // for their address ([`index::Indexes`]), and stacks and albums change outside `apply`: nothing derived is
         // kept across a repair, and the lookups are built again when asked.
         self.index = index::Indexes::default();
+        self.kept = columns::Kept::default();
         // Segmentation grids shared by the snapshot this was read from (issue #2154): each
         // reference takes its grid's data, and the table is not kept — a live catalog always
         // stores the data inline, so masks render and serialize without the snapshot's table.

@@ -5,8 +5,9 @@
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
+use crate::columns::{Chunk, DAY_AT, MONTH_AT, NO_STACK, YEAR_AT, day_of, day_text, has_day, plain_time, stops_at_the_hour, tag, time_key};
 pub use crate::stacks::iso_seconds;
-use crate::{Catalog, PhotoId, SortKey};
+use crate::{Catalog, PhotoId, SortKey, StackId};
 
 pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 pub const MONTHS: [&str; 12] =
@@ -105,6 +106,11 @@ fn tail_start(iso: &str) -> Option<usize> {
     ok.then_some(start)
 }
 
+/// Whether what follows the seconds of `iso`, which is written as a time up to there, belongs to a time (a fraction, a zone).
+pub(crate) fn ends_as_a_time_does(iso: &str) -> bool {
+    iso.len() <= 19 || tail_start(iso).is_some()
+}
+
 /// Normalize user input to `YYYY-MM-DDTHH:MM:SS` (accepts a space instead of `T`, missing
 /// seconds or time). `None` if it isn't a valid date.
 pub fn normalize_iso(s: &str) -> Option<String> {
@@ -180,17 +186,40 @@ fn capture_day(value: &str) -> Option<&str> {
 impl DateHistogram {
     /// Include another slice of this view. The UI can split a large view across frames.
     pub fn extend(&mut self, catalog: &Catalog, ids: &[PhotoId]) {
-        for &id in ids {
-            let Some(photo) = catalog.photo(id) else { continue };
-            let Some(key) = photo.captured.as_deref().and_then(capture_day).and_then(|d| d.get(..self.by.prefix())) else {
-                self.undated += 1;
+        let columns = catalog.columns();
+        // (photos beside each other are mostly of one day, and a day is looked at once)
+        let (mut last, mut n) = (0, 0);
+        for id in ids {
+            let Some(row) = columns.row_of(*id) else { continue };
+            let tags = columns.tags_at(row);
+            if tags & tag::LIVE == 0 {
                 continue;
-            };
-            if let Some(count) = self.counts.get_mut(key) {
-                *count += 1;
-            } else {
-                self.counts.insert(key.to_owned(), 1);
             }
+            if tags & tag::ODD_CAPTURED != 0 {
+                self.add(catalog.photo(*id).and_then(|p| p.captured.as_deref()).and_then(capture_day), 1);
+                continue;
+            }
+            // (a time that says the hour alone is none that is stored)
+            let key = Some(columns.captured_at(row)).filter(|key| !stops_at_the_hour(*key)).unwrap_or(0);
+            if day_of(key) != day_of(last) {
+                self.add(day_text(last).as_deref().and_then(capture_day), n);
+                (last, n) = (key, 0);
+            }
+            n += 1;
+        }
+        self.add(day_text(last).as_deref().and_then(capture_day), n);
+    }
+
+    /// Count `n` photos captured on `day`.
+    fn add(&mut self, day: Option<&str>, n: usize) {
+        let Some(key) = day.and_then(|d| d.get(..self.by.prefix())) else {
+            self.undated += n;
+            return;
+        };
+        if let Some(count) = self.counts.get_mut(key) {
+            *count += n;
+        } else {
+            self.counts.insert(key.to_owned(), n);
         }
     }
 }
@@ -277,7 +306,40 @@ impl Catalog {
         if !groups_by_date(key, by) || ids.is_empty() {
             return Vec::new();
         }
-        date_runs_of(ids, &self.stack_index(), by, |_, id| self.date_group(id, key, by))
+        // (what `date_runs_of` does, on numbers)
+        let mut groups = Groups { cat: self, key, by, others: Vec::new() };
+        let mut stacks: std::collections::HashMap<StackId, u64> = Default::default();
+        let mut last_stack = None;
+        // (the group, where it starts, how many)
+        let mut runs: Vec<(u64, usize, usize)> = Vec::new();
+        let columns = self.columns();
+        for (i, id) in ids.iter().enumerate() {
+            let at = columns.row_of(*id).and_then(|row| columns.chunk_of(row));
+            let stack = match at {
+                Some((chunk, i)) if !columns.odd_stacks => chunk.stack.get(i).copied().filter(|stack| *stack != NO_STACK),
+                _ => self.stack_id_of(*id),
+            };
+            let group = match stack {
+                None => groups.of(*id, at),
+                Some(stack) => match last_stack.filter(|(last, _)| *last == stack) {
+                    Some((_, group)) => group,
+                    None => {
+                        let group = *stacks.entry(stack).or_insert_with(|| groups.of(*id, at));
+                        last_stack = Some((stack, group));
+                        group
+                    }
+                },
+            };
+            match runs.last_mut() {
+                Some((last, _, count)) if *last == group => *count += 1,
+                _ => runs.push((group, i, 1)),
+            }
+        }
+        let runs = runs.into_iter().map(|(group, start, count)| {
+            let key = groups.key(group);
+            DateRun { label: group_label(&key), key, start, count }
+        });
+        if by == GroupBy::Auto { fold_sparse_days(runs.collect()) } else { runs.collect() }
     }
 
     /// The date group of photo `id` on its own for [`Catalog::date_runs`] (`2026-09-30` /
@@ -292,6 +354,65 @@ impl Catalog {
             _ => None,
         };
         d.filter(|d| iso_seconds(d.get(..10).unwrap_or("")).is_some()).and_then(|d| d.get(..by.prefix())).unwrap_or("").to_string()
+    }
+}
+
+/// The groups of [`Catalog::date_group`] as numbers, which are cheaper to compare than their texts.
+struct Groups<'a> {
+    cat: &'a Catalog,
+    key: SortKey,
+    by: GroupBy,
+    /// The groups that are no date as a time key says it, numbered from [`Groups::OTHERS`].
+    others: Vec<String>,
+}
+
+impl Groups<'_> {
+    const OTHERS: u64 = 1 << 63;
+
+    /// How far down the part of a time key goes that says the group.
+    fn shift(&self) -> u32 {
+        match self.by {
+            GroupBy::Year => YEAR_AT,
+            GroupBy::Month => MONTH_AT,
+            _ => DAY_AT,
+        }
+    }
+
+    /// The group of photo `id`, whose row is `at`; 0 without a usable date.
+    fn of(&mut self, id: PhotoId, at: Option<(&Chunk, usize)>) -> u64 {
+        let column = at.and_then(|(chunk, i)| match self.key {
+            SortKey::CaptureDate => Some((chunk.tags.get(i)?, tag::ODD_CAPTURED, chunk.captured.get(i)?)),
+            SortKey::ImportDate => Some((chunk.tags.get(i)?, tag::ODD_IMPORTED, chunk.imported.get(i)?)),
+            _ => None,
+        });
+        if let Some((_, _, time)) = column.filter(|(tags, odd, _)| *tags & (odd | tag::LIVE) == tag::LIVE) {
+            return if has_day(*time) { (time >> self.shift()) + 1 } else { 0 };
+        }
+        let text = self.cat.date_group(id, self.key, self.by);
+        if text.is_empty() {
+            return 0;
+        }
+        if plain_time(&text) == Some(text.len()) {
+            return (time_key(Some(&text)) >> self.shift()) + 1;
+        }
+        let at = self.others.iter().position(|other| *other == text).unwrap_or_else(|| {
+            self.others.push(text);
+            self.others.len() - 1
+        });
+        Self::OTHERS | at as u64
+    }
+
+    /// The text of a group.
+    fn key(&self, group: u64) -> String {
+        if group & Self::OTHERS != 0 {
+            return self.others.get((group ^ Self::OTHERS) as usize).cloned().unwrap_or_default();
+        }
+        let Some(part) = group.checked_sub(1) else { return String::new() };
+        match self.by {
+            GroupBy::Year => format!("{part:04}"),
+            GroupBy::Month => format!("{:04}-{:02}", part >> (YEAR_AT - MONTH_AT), part & 0xF),
+            _ => day_text(part << DAY_AT).unwrap_or_default(),
+        }
     }
 }
 

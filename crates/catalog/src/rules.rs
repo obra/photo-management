@@ -1136,12 +1136,31 @@ fn date_op(op: &str, have: Option<&str>, value: &Value) -> bool {
             _ => false,
         },
         "inLast" | "notInLast" => {
-            let Some(secs) = last_secs(value) else { return false };
+            if last_secs(value).is_none() {
+                return false;
+            }
             // a span reaching before year 0 is "ever": every dated photo is in it
-            let Some(from) = crate::dates::shift_iso(&now(), -secs) else { return op == "inLast" };
+            let Some(from) = last_from(op, value) else { return op == "inLast" };
             (h >= from.as_str()) == (op == "inLast")
         }
         _ => false,
+    }
+}
+
+/// When the time an "in the last…" or "not in the last…" rule asks for begins, as of [`now`]. `None` for any other rule,
+/// a span that is none and one that reaches before year 0.
+pub(crate) fn last_from(op: &str, value: &Value) -> Option<String> {
+    let secs = last_secs(value).filter(|_| matches!(op, "inLast" | "notInLast"))?;
+    crate::dates::shift_iso(&now(), -secs)
+}
+
+/// Whether what [`date_op`] says of a time depends on nothing past its day (the first ten characters): so for a rule that
+/// names a day, a month or a year.
+pub(crate) fn asks_for_days(op: &str, value: &Value) -> bool {
+    let day = |v: &Value| v.as_str().is_none_or(|d| d.trim().len() <= 10);
+    match value {
+        Value::Array(v) => op == "between" && v.iter().all(day),
+        v => matches!(op, "isEmpty" | "is" | "after" | "before") && day(v),
     }
 }
 

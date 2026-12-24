@@ -36,6 +36,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use crate::columns::tag;
+use crate::index::file_path;
 use crate::query::{folder_key, folder_rest, folder_within, key_within, split_path};
 use crate::{Catalog, ColorLabel, Op, Source};
 
@@ -253,13 +255,16 @@ impl Catalog {
         // photos per containing folder, as spelled (sorted, so the spelling that names a folder
         // never depends on hash order)
         let mut dirs: BTreeMap<&str, usize> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.in_library()) {
-            if let Source::File { path } = &p.source
-                && let Some(i) = path.rfind(['/', '\\'])
+        let columns = self.columns();
+        // (a demo scene has no folder; a file whose path has none is among the odd ones, and is left out)
+        let (counts, odd) = columns.count_texts(&columns.pools.folder, |c| &c.folder, tag::ODD_PATH);
+        let odd = odd.into_iter().filter_map(|row| file_path(&self.photo_in(row)?.source)).map(|path| (path, 1));
+        for (path, n) in columns.pools.folder.iter().zip(counts).filter(|(_, n)| *n > 0).chain(odd) {
+            if let Some(i) = path.rfind(['/', '\\'])
                 // a photo straight in the root has an empty folder part: the root itself
                 && let Some(dir) = path.get(..i.max(1))
             {
-                *dirs.entry(dir).or_default() += 1;
+                *dirs.entry(dir).or_default() += n;
             }
         }
         let mut levels: HashMap<String, Level> = HashMap::new();

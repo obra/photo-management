@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::columns::Rows;
 use crate::query::Filter;
 use crate::rules::{AlbumPass, MAX_ALBUM_DEPTH};
 use crate::{Album, AlbumId, Aspects, Catalog, PhotoId};
@@ -35,6 +36,13 @@ pub(crate) enum Members {
 impl Members {
     fn none() -> Members {
         Members::Bits { words: Vec::new(), len: 0 }
+    }
+
+    /// The photos of `rows`.
+    fn of(cat: &Catalog, rows: &Rows) -> Members {
+        let mut held = Members::none();
+        rows.iter().filter_map(|row| cat.columns().id_at(row)).for_each(|id| held.set(id, true));
+        held
     }
 
     fn len(&self) -> usize {
@@ -116,13 +124,23 @@ pub struct AlbumTally {
 
 impl AlbumTally {
     /// Counted from every photo.
+    pub fn of(cat: &Catalog) -> AlbumTally {
+        let smart: Vec<AlbumId> = cat.albums().filter(|a| a.is_smart()).map(|a| a.id).collect();
+        let Some(held) = cat.sift_albums(&smart) else { return AlbumTally::one_by_one(cat) };
+        let members: HashMap<AlbumId, Members> = smart.into_iter().zip(held.into_iter().map(|rows| Members::of(cat, &rows))).collect();
+        let mut counts: HashMap<AlbumId, usize> = members.iter().map(|(id, held)| (*id, held.len())).collect();
+        counts.extend(cat.albums().filter(|a| !a.is_smart()).map(|a| (a.id, cat.album_count(a.id))));
+        AlbumTally { revision: cat.revision, counts, members }
+    }
+
+    /// [`AlbumTally::of`] in a library where a smart album tests itself, asked photo by photo.
     ///
     /// A smart album that tests another (`album is #14`) reads that album's photos, counted once for the whole
     /// pass, instead of working its rules out again for every photo: albums are counted shortest chain first.
     /// The photos are kept only until this function returns, so they can't be older than the catalog counted.
     /// An album whose rules lead into a loop, or through a chain too deep to be sure of, is counted by its rules
     /// as before: the pass ends before the first of them (they sort last), so nothing they evaluate reads it.
-    pub fn of(cat: &Catalog) -> AlbumTally {
+    fn one_by_one(cat: &Catalog) -> AlbumTally {
         let heights = chain_heights(cat);
         let height_of = |id: AlbumId| heights.get(&id).copied().flatten().filter(|h| *h <= MAX_ALBUM_DEPTH);
         let mut smart: Vec<AlbumId> = cat.albums().filter(|a| a.is_smart()).map(|a| a.id).collect();

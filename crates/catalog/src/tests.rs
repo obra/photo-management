@@ -1117,6 +1117,30 @@ fn an_album_filter_counts_in_loops() {
     assert!(shown.iter().all(|s| !s.starts_with("rule :")), "{shown:?}");
 }
 
+/// Photos of one capture time stand in the order of their file names, as a camera numbers a burst, whenever each was
+/// imported; what was imported when decides between two of the same name (two cards), and the id after that.
+#[test]
+fn photos_of_one_capture_time_sort_by_name_then_by_import() {
+    let mut c = Catalog::new();
+    let mut add = |name: &str, captured: &str, imported: &str| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 0 }, name, "JPEG", 100, 100, imported);
+        p.captured = Some(captured.into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let (noon, day_1, day_2) = ("2026-05-10T12:00:00", "2026-06-01T00:00:00", "2026-06-02T00:00:00");
+    let later_card = add("IMG_2.jpg", noon, day_2);
+    let tenth = add("IMG_10.jpg", noon, day_1);
+    let first_card = add("img_2.jpg", noon, day_1);
+    let same_card = add("IMG_2.jpg", noon, day_1);
+    let just_after = add("IMG_1.jpg", "2026-05-10T12:00:00.25", day_1);
+    // (the zone is not read: a photo sorts by the time its camera showed)
+    let elsewhere = add("IMG_3.jpg", "2026-05-10T12:00:00+09:00", day_1);
+    let ascending = Sort { ascending: true, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &ascending), vec![first_card, same_card, later_card, elsewhere, tenth, just_after]);
+}
+
 #[test]
 fn undated_photos_group_under_unknown_date_and_sort_together() {
     let mut c = Catalog::new();
@@ -1132,13 +1156,14 @@ fn undated_photos_group_under_unknown_date_and_sort_together() {
     let p_undated1 = add_photo(&mut c, "undated1.jpg", None, "2026-10-05T00:00:00");
     let p_undated2 = add_photo(&mut c, "undated2.jpg", None, "2026-10-02T00:00:00");
 
-    // Descending sort (default, newest first): dated photos first (newest to oldest), undated photos at the end
+    // Descending sort (default, newest first): dated photos first (newest to oldest), undated photos at the end, by name
+    // like all photos of one time (whichever was imported first)
     let desc = c.query(&Filter::default(), &Sort { key: SortKey::CaptureDate, ascending: false, ..Default::default() });
-    assert_eq!(desc, vec![p_dated2, p_dated1, p_undated1, p_undated2]);
+    assert_eq!(desc, vec![p_dated2, p_dated1, p_undated2, p_undated1]);
 
     // Ascending sort (oldest first): undated photos at the beginning, dated photos from oldest to newest
     let asc = c.query(&Filter::default(), &Sort { key: SortKey::CaptureDate, ascending: true, ..Default::default() });
-    assert_eq!(asc, vec![p_undated2, p_undated1, p_dated1, p_dated2]);
+    assert_eq!(asc, vec![p_undated1, p_undated2, p_dated1, p_dated2]);
 
     // date_runs groups undated photos under Unknown Date
     let runs = c.date_runs(&desc, SortKey::CaptureDate, GroupBy::Day);
@@ -1425,9 +1450,8 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::{cmp_name, NameKey};
+        use crate::query::cmp_name;
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
-        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }

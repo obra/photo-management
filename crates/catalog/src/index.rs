@@ -1,32 +1,30 @@
 //! Lookups derived from the catalog's own data, so questions asked once per photo of a big library
-//! don't scan a list each time: which stack a photo is in, whether a regular album holds it, which
-//! photos have their file in a folder, which have a file of a given name, which photos have the same
-//! content, the lower-cased text the free-text search reads, and the text a smart album's Text rule
-//! reads (each made for every photo the first time it is needed for every photo).
+//! don't scan a list each time: whether a regular album holds a photo, which photos have their file in
+//! a folder, which have a file of a given name, which photos have the same content, and the text a
+//! smart album's Text rule reads (made for every photo the first time a rule asks for it). What is
+//! asked of every photo at once is in [`crate::columns`].
 //!
 //! They are never saved (the on-disk format is unchanged). Each is built on first use from what
 //! the catalog holds, so a catalog read from a snapshot, replayed from the journal or cloned starts
 //! without them and builds them when asked. Once built, [`crate::Catalog::apply`] keeps them up to
-//! date: the ops that change stacks or album photos (`AddStack`, `RemoveStack`, `SetStack`,
-//! `AddAlbum`, `RemoveAlbum`, `SetAlbumPhotos`) and those that add, remove or point a photo at
+//! date: the ops that change album photos (`AddAlbum`, `RemoveAlbum`, `SetAlbumPhotos`) and those that add, remove or point a photo at
 //! another file (`AddPhoto`, `RemovePhoto`, `Relink`, `SetFile`) update them as they apply,
 //! inverses and the rollback of a failed batch included, as those are ops too. An op that can
-//! change a photo's keywords forgets the keyword index; the next ask builds it anew. The contents index
+//! change a photo's keywords forgets the keyword index; the next ask builds it anew (from the columns, in a few
+//! milliseconds). The contents index
 //! is kept up to date, and the photos with a photo's content touched, by the ops that change a
 //! photo's content as the library sees it, once a rule has built it or while a smart album asks
 //! about contents ([`Catalog::follows_contents`], [`Catalog::content_moved`]).
-//! The two texts follow every op that changes a photo's fields, and the photo moving to another place in memory.
+//! The Text rules' text follows every op that changes a photo's fields, and the photo moving to another place in memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
+use crate::columns::{push_lowercase, tag};
 use crate::{AlbumId, Catalog, Photo, PhotoId, Source, StackId};
 
 #[derive(Default)]
 pub(crate) struct Indexes {
-    /// Photo → the stack it is in; `None` when the catalog was read with a photo in two stacks
-    /// (only a hand-edited file can hold that: ops refuse it), where a scan says which one counts.
-    stacks: OnceLock<Option<HashMap<PhotoId, StackId>>>,
     /// Album → its photos (regular albums; a smart album's list is empty).
     albums: OnceLock<HashMap<AlbumId, HashSet<PhotoId>>>,
     /// Content ([`content_key`]) → the photos that have it.
@@ -49,8 +47,6 @@ pub(crate) struct Indexes {
     /// rules, so forgotten whenever an album is added or removed or its rules change (and by no
     /// other op: photos never change which album tests which).
     looping: OnceLock<BTreeSet<AlbumId>>,
-    /// Photo → its lower-cased searchable text ([`PhotoText`]), for the free-text search.
-    search: OnceLock<ByPhoto<PhotoText>>,
     /// Photo → the lower-cased text a smart album's Text rule looks through ([`crate::rules::rule_text`]).
     rule_text: OnceLock<ByPhoto<RuleText>>,
 }
@@ -72,10 +68,8 @@ impl PartialEq for Indexes {
 
 impl std::fmt::Debug for Indexes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let stacks = self.stacks.get().map(|m| m.as_ref().map(HashMap::len));
         let keywords = self.keywords.get().map(|i| i.counts().count());
         f.debug_struct("Indexes")
-            .field("stacks", &stacks)
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
@@ -89,19 +83,6 @@ impl Indexes {
     /// one of those too): the albums on a loop are worked out again when asked.
     pub(crate) fn forget_loops(&mut self) {
         self.looping.take();
-    }
-
-    /// Stack `id` held `old` and holds `new` now (empty: it was added, or is gone).
-    pub(crate) fn stack_changed(&mut self, id: StackId, old: &[PhotoId], new: &[PhotoId]) {
-        let Some(Some(m)) = self.stacks.get_mut() else { return };
-        for p in old {
-            if m.get(p) == Some(&id) {
-                m.remove(p);
-            }
-        }
-        for p in new {
-            m.insert(*p, id);
-        }
     }
 
     /// Album `id` holds `photos` now (`None`: it is gone).
@@ -119,12 +100,6 @@ impl Indexes {
 
     /// Photo `id` is `p` now (`None`: it is gone): the text kept for it is made again.
     pub(crate) fn text_changed(&mut self, id: PhotoId, p: Option<&Photo>) {
-        if let Some(m) = self.search.get_mut() {
-            match p {
-                Some(p) => m.insert(id, PhotoText::of(p)),
-                None => m.remove(&id),
-            };
-        }
         if let Some(m) = self.rule_text.get_mut() {
             match p {
                 Some(p) => m.insert(id, RuleText::of(p)),
@@ -137,9 +112,6 @@ impl Indexes {
     /// (`Arc::make_mut`) puts it at another address, which its text follows.
     pub(crate) fn text_moved(&mut self, id: PhotoId, p: &Photo) {
         let at = addr(p);
-        if let Some(t) = self.search.get_mut().and_then(|m| m.get_mut(&id)) {
-            t.at = at;
-        }
         if let Some(t) = self.rule_text.get_mut().and_then(|m| m.get_mut(&id)) {
             t.at = at;
         }
@@ -219,7 +191,7 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-/// Where `p` is in memory. The contract of the kept texts: a text is used only for the photo at the
+/// Where `p` is in memory. The contract of the kept text ([`RuleText`]): a text is used only for the photo at the
 /// address it was made for. The catalog's own photos (`Arc<Photo>` contents) stay where they are
 /// until `Arc::make_mut` copies one that others hold, which `photo_mut` reports ([`Indexes::text_moved`]; `repair`
 /// copies them in bulk and drops every lookup instead);
@@ -237,11 +209,7 @@ fn addr(p: &Photo) -> usize {
 /// keyword, then the name of each person (a named face), separated by NUL. A search word may hold
 /// white space (a quoted phrase); one that holds NUL is read from the fields one by one
 /// ([`PhotoText::field_contains`]), so no word runs over a field.
-pub(crate) struct PhotoText {
-    /// The address of the photo this was made from ([`addr`]).
-    at: usize,
-    text: Box<str>,
-}
+pub(crate) struct PhotoText(String);
 
 impl PhotoText {
     /// The fields of `p` that the text joins before its keywords and people.
@@ -253,7 +221,7 @@ impl PhotoText {
     pub(crate) fn of(p: &Photo) -> PhotoText {
         let fields = Self::fields(p);
         let people = p.people();
-        // (exact for ASCII, which most text is: the box takes the buffer without copying it)
+        // (exact for ASCII, which most text is)
         let len = fields
             .iter()
             .map(|f| f.len() + 1)
@@ -272,13 +240,13 @@ impl PhotoText {
             text.push('\0');
             push_lowercase(&mut text, k);
         }
-        PhotoText { at: addr(p), text: text.into_boxed_str() }
+        PhotoText(text)
     }
 
     /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens,
     /// location, format, film notes, a keyword or the name of a person.
     pub(crate) fn contains(&self, t: &str) -> bool {
-        self.text.contains(t)
+        self.0.contains(t)
     }
 
     /// [`PhotoText::contains`] read from `p`'s fields one by one, for a word that holds NUL: the joined text can't tell
@@ -290,24 +258,6 @@ impl PhotoText {
             .chain(p.meta.keywords.iter().map(String::as_str))
             .chain(p.people())
             .any(|f| f.to_lowercase().contains(t))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-}
-
-/// Push `s` lower-cased as `str::to_lowercase` gives it, without a temporary string for ASCII.
-fn push_lowercase(out: &mut String, s: &str) {
-    if s.is_ascii() {
-        let from = out.len();
-        out.push_str(s);
-        if let Some(added) = out.get_mut(from..) {
-            added.make_ascii_lowercase();
-        }
-    } else {
-        out.push_str(&s.to_lowercase());
     }
 }
 
@@ -401,6 +351,8 @@ pub(crate) struct Entry {
     pub(crate) group: usize,
 }
 
+static NO_KEYWORDS: Vec<usize> = Vec::new();
+
 /// The library's keywords. `keyword_suggestions` runs on every selection change and reads them here.
 pub(crate) struct KeywordIndex {
     /// Photo keywords by name, then keyword-list entries no photo has.
@@ -421,24 +373,44 @@ pub(crate) struct KeywordIndex {
 impl KeywordIndex {
     /// The keywords of the library `c` holds.
     fn of(c: &Catalog) -> Self {
+        // Most photos have the keywords of many others: each list there is is looked at once, and the photos then only
+        // say which list they have.
+        let columns = c.columns();
+        let pool = &columns.pools.keywords;
+        let (counts, _) = columns.count_texts(pool, |chunk| &chunk.keywords, tag::ODD_TEXT);
         let mut count_of: BTreeMap<String, usize> = Default::default();
-        let mut photos: HashMap<String, Vec<PhotoId>> = Default::default();
-        for p in c.photos().filter(|p| p.in_library()) {
-            for k in &p.meta.keywords {
-                if let Some(count) = count_of.get_mut(k) {
-                    *count += 1;
-                } else {
-                    count_of.insert(k.clone(), 1);
-                }
-                // a photo's keywords are applied together, so its id is the last one the key
-                // holds: it lands once however many times the photo applies the keyword, and
-                // whatever spellings it uses
-                let l = k.to_lowercase();
-                if !photos.get(&l).is_some_and(|ids| ids.last() == Some(&p.id)) {
-                    photos.entry(l).or_default().push(p.id);
+        let mut keys: HashMap<String, usize> = HashMap::new();
+        // the photos of each of `keys`; an id lands once however many times the photo applies the keyword, and whatever
+        // spellings it uses
+        let mut with: Vec<Vec<PhotoId>> = Vec::new();
+        let mut read = |keywords: &mut dyn Iterator<Item = &str>, photos: usize, with: &mut Vec<Vec<PhotoId>>| -> Vec<usize> {
+            let key = |k: &str| {
+                *count_of.entry(k.to_owned()).or_default() += photos;
+                *keys.entry(k.to_lowercase()).or_insert_with(|| {
+                    with.push(Vec::new());
+                    with.len() - 1
+                })
+            };
+            keywords.map(key).collect()
+        };
+        let lists: Vec<Vec<usize>> =
+            pool.iter().zip(counts).map(|(text, n)| if n == 0 { Vec::new() } else { read(&mut crate::columns::parts(text), n, &mut with) }).collect();
+        for (chunk, i, tags) in columns.library() {
+            let (Some(id), Some(list)) = (chunk.ids.get(i), chunk.keywords.get(i)) else { continue };
+            let own;
+            let of = if tags & tag::ODD_TEXT != 0 {
+                own = c.photo(*id).map(|p| read(&mut p.meta.keywords.iter().map(String::as_str), 1, &mut with)).unwrap_or_default();
+                &own
+            } else {
+                lists.get(*list as usize).unwrap_or(&NO_KEYWORDS)
+            };
+            for key in of {
+                if let Some(ids) = with.get_mut(*key).filter(|ids| ids.last() != Some(id)) {
+                    ids.push(*id);
                 }
             }
         }
+        let photos: HashMap<String, Vec<PhotoId>> = keys.into_iter().filter_map(|(k, at)| Some((k, std::mem::take(with.get_mut(at)?)))).collect();
         let listed = c.keyword_list.iter().filter(|(key, _)| !photos.contains_key(key.as_str()));
         let mut entries: Vec<Entry> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -520,24 +492,14 @@ impl Catalog {
         self.index.looping.get().is_some()
     }
 
-    /// The stack photo `photo` is in, by the index (built on first use).
+    /// The stack photo `photo` is in.
     pub(crate) fn stack_id_of(&self, photo: PhotoId) -> Option<StackId> {
-        let m = self.index.stacks.get_or_init(|| {
-            let mut m = HashMap::new();
-            for s in self.stacks.values() {
-                for p in &s.photos {
-                    if m.insert(*p, s.id).is_some_and(|other| other != s.id) {
-                        return None;
-                    }
-                }
-            }
-            Some(m)
-        });
-        match m {
-            Some(m) => m.get(&photo).copied(),
+        let columns = self.columns();
+        if columns.odd_stacks {
             // in id order, the first stack listing the photo has it
-            None => self.stacks.values().find(|s| s.photos.contains(&photo)).map(|s| s.id),
+            return self.stacks.values().find(|s| s.photos.contains(&photo)).map(|s| s.id);
         }
+        columns.row_of(photo).map(|row| columns.stack_at(row)).filter(|id| *id != crate::columns::NO_STACK)
     }
 
     /// Whether album `album`'s own list holds `photo`, by the index (built on first use).
@@ -546,19 +508,7 @@ impl Catalog {
         m.get(&album).is_some_and(|s| s.contains(&photo))
     }
 
-    /// `p`'s lower-cased text for the free-text search, when `p` is this catalog's own photo and the
-    /// text was made. `build`: make it for every photo first when it wasn't (a pass over the whole
-    /// library does; testing one photo shouldn't build it for 300 000).
-    pub(crate) fn search_text(&self, p: &Photo, build: bool) -> Option<&PhotoText> {
-        let m = if build {
-            self.index.search.get_or_init(|| self.photos.values().map(|p| (p.id, PhotoText::of(p))).collect())
-        } else {
-            self.index.search.get()?
-        };
-        m.get(&p.id).filter(|t| t.at == addr(p))
-    }
-
-    /// [`Catalog::search_text`] for a smart album's Text rule: the lower-cased, trimmed text of
+    /// `p`'s text for a smart album's Text rule, when `p` is this catalog's own photo: the lower-cased, trimmed text of
     /// [`crate::rules::rule_text`], made for every photo on first use (a smart album's count or
     /// view asks for it photo by photo).
     pub(crate) fn rule_text_of(&self, p: &Photo) -> Option<&str> {
@@ -622,7 +572,7 @@ impl Catalog {
             self.index.content_changed(id, old.as_deref(), new);
         }
         for p in twins {
-            self.touch(p);
+            self.note_touched(p);
         }
     }
 
