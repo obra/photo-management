@@ -1,7 +1,7 @@
 use super::completion::Snapshot;
 use super::{
     LightcraftApp, drop_overlay, export_task, focus_scan, import, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
-    slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    slideshow_export, state, sync, tasks, theme, widgets,
 };
 use crate::startup;
 
@@ -181,7 +181,6 @@ impl LightcraftApp {
         tasks::poll(self, ctx);
         // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
-        updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);
         self.save_status(ctx);
         self.ai_mask_detail(ctx, now);
@@ -441,7 +440,7 @@ impl LightcraftApp {
         // Recent-library checks and launch-list keys read focus/time/keys: they belong to the UI
         // phase, not the hidden-capable `logic` tick (plan §4.5 / migration input contract).
         panels::library_problem::logic(self, ctx);
-        if self.fonts_ready && !updates_ui::blocks_input(self) {
+        if self.fonts_ready {
             shortcuts::handle(self, ctx);
         }
         // the side buttons' presses are for this pass's shortcuts only: a second pass in the frame must not step again
@@ -747,7 +746,6 @@ impl LightcraftApp {
                 .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
-            updates_ui::show(self, &ctx);
             panels::dialogs::show_root(self, ui, notice_blocks);
             panels::library_problem::show(self, &ctx, notice_blocks);
             // (the prompt last, above every other modal of the pass)
@@ -780,7 +778,6 @@ impl LightcraftApp {
         super::shell::show(self, background);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
-        updates_ui::show(self, &ctx);
         panels::dialogs::show_root(self, ui, notice_blocks);
         panels::library_problem::show(self, &ctx, notice_blocks);
         // The prompt is shown after every other modal of the pass: the framework makes the last modal shown the one
@@ -857,7 +854,6 @@ impl LightcraftApp {
         let (pos, files_hovered) = ctx.input(|i| (i.pointer.latest_pos(), !i.raw.hovered_files.is_empty()));
         let overlay_open = notice_blocks
             || self.ui.dialog.is_some()
-            || updates_ui::blocks_input(self)
             || self.library_problem.as_ref().is_some_and(|p| !p.dismissed)
             || self.space_hand.is_some()
             || files_hovered

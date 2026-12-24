@@ -61,6 +61,7 @@ mod traffic_layout;
 mod traffic_lights;
 mod window_gpu;
 
+use lightcraft_engine::product::NAME;
 use lightcraft_engine::Session;
 use lightcraft_ui_egui::panels::library_problem::{Launch, LibraryProblem};
 use lightcraft_ui_egui::panels::notices::{self as notices, Notice};
@@ -101,24 +102,21 @@ fn app_id() -> &'static str {
     lightcraft_ui_egui::channel::app_id()
 }
 
-/// Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
-/// LightCraft, the agent link serves the control channel for `lightcraft-cli mcp` and publishes
-/// `agent-connection.json` in the settings folder (`lightcraft_ui_egui::agents`). `--control`
-/// manages its own server for the whole run instead. Nightly is not the app the launcher's switch
-/// names and has no control server, so it takes no agents this way.
-fn agents(control_port: Option<u16>, ctx: &egui::Context) -> lightcraft_ui_egui::agents::Agents {
+/// Agents in the open window, through `--control` only. The switch that let `lightcraft-cli mcp` find the
+/// window by itself is the ArtCraft Launcher's, which knows LightCraft and not this app, so it stays off here
+/// (`lightcraft_ui_egui::agents` keeps the link for the day this app has a switch of its own).
+fn agents(control_port: Option<u16>) -> lightcraft_ui_egui::agents::Agents {
     use craft::automation::agents::{AgentLink, AgentSwitch, remove_stale_connection};
-    use lightcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID};
+    use lightcraft_ui_egui::agents::Agents;
     let settings_dir = lightcraft_engine::config::config_dir();
     // A file a crashed launch left behind names a port nothing serves.
     if let Some(dir) = &settings_dir {
         remove_stale_connection(dir);
     }
-    let wake = ctx.clone();
-    let switch = AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
+    let switch = AgentSwitch::fixed(false, false);
     match control_port {
         Some(port) => Agents::managed_by_launch(port, switch, settings_dir),
-        None => Agents::new(AgentLink::new(settings_dir.clone(), format!("LightCraft {}", env!("CARGO_PKG_VERSION"))), switch, settings_dir),
+        None => Agents::new(AgentLink::new(settings_dir.clone(), format!("{NAME} {}", env!("CARGO_PKG_VERSION"))), switch, settings_dir),
     }
 }
 
@@ -379,13 +377,13 @@ fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, maco
 /// A launcher script has no terminal: say why it refused, in a native dialog on a Windows or
 /// X11/Wayland desktop session. macOS gets the console line only (`refusal_dialog`).
 fn report_launch_profile_error(error: &str) {
-    eprintln!("LightCraft launch profile: {error}");
+    eprintln!("{NAME} launch profile: {error}");
     let desktop_session = cfg!(windows)
         || cfg!(target_os = "macos")
         || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
     if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
         if let Err(error) = initialize_nightly_process_identity() {
-            eprintln!("LightCraft launch profile: {error}");
+            eprintln!("{NAME} launch profile: {error}");
             return;
         }
         let _ = rfd::MessageDialog::new()
@@ -413,13 +411,13 @@ fn prepare_launch() -> Option<Vec<String>> {
     // The AppImage's AppRun and the FHS launchers hand `--help` / `-h` through without a profile, so
     // the help query is answered here: no profile, log file or dialog is created.
     if build_flavor::help_query(&argv) {
-        print!("{HELP}");
+        print!("{}", launch::help());
         return None;
     }
     // A bare nightly version query needs no profile directory or home environment.
     if nightly_build && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
+        let _ = writeln!(std::io::stdout(), "{NAME} {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
         return None;
     }
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
@@ -429,9 +427,9 @@ fn prepare_launch() -> Option<Vec<String>> {
     if early.is_version_query() {
         use std::io::Write as _;
         if nightly_build {
-            let _ = writeln!(std::io::stdout(), "LightCraft {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
+            let _ = writeln!(std::io::stdout(), "{NAME} {}", build_flavor::version(build_flavor::COMPILED, env!("LIGHTCRAFT_BUILT_VERSION")));
         } else {
-            let _ = writeln!(std::io::stdout(), "lightcraft {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(std::io::stdout(), "{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
         }
         return None;
     }
@@ -472,7 +470,6 @@ struct AppOptions {
     library: Option<std::path::PathBuf>,
     seed_demo: bool,
     in_memory: bool,
-    skip_update_check: bool,
 }
 
 /// The app's own arguments: start with these options, or answer one of the two queries.
@@ -501,7 +498,6 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
             "--library" => options.library = args.next().map(std::path::PathBuf::from),
             "--no-demo" => options.seed_demo = false,
             "--memory" | "--demo" => options.in_memory = true,
-            "--no-update-check" => options.skip_update_check = true,
             "--" => {
                 options.files.extend(args.by_ref().cloned());
                 break;
@@ -518,13 +514,6 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 fn main() -> eframe::Result {
     let started_at = std::time::Instant::now();
     let Some(args) = prepare_launch() else { return Ok(()) };
-    // Windows: the update helper is a copy of this program started with `--finish-update`.
-    #[cfg(windows)]
-    if !launch_profile::current().is_nightly()
-        && let Some(result) = craft_update::self_update::finish(&lightcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>())
-    {
-        std::process::exit(i32::from(result.is_err()));
-    }
     // First, so every start-up record is kept for the log file (`logging`).
     let logger = logging::install();
     alloc_release::install();
@@ -537,20 +526,18 @@ fn main() -> eframe::Result {
         control_port_from("LIGHTCRAFT_CONTROL_PORT", std::env::var("LIGHTCRAFT_CONTROL_PORT").ok().filter(|v| !v.is_empty()))
     };
     // The selected profile's arguments (Stable's are the same ones the process was started with).
-    let (files, control, library_dir, seed_demo, in_memory, skip_update_check) = match app_command(&args, nightly) {
-        Ok(AppCommand::Start(options)) => {
-            (options.files, options.control, options.library, options.seed_demo, options.in_memory, options.skip_update_check)
-        }
+    let (files, control, library_dir, seed_demo, in_memory) = match app_command(&args, nightly) {
+        Ok(AppCommand::Start(options)) => (options.files, options.control, options.library, options.seed_demo, options.in_memory),
         Ok(AppCommand::Version) => {
-            println!("lightcraft {}", env!("CARGO_PKG_VERSION"));
+            println!("{PROGRAM} {}\n{CREDIT}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Ok(AppCommand::Help) => {
-            print!("{HELP}");
+            print!("{}", launch::help());
             return Ok(());
         }
         Err(problem) => {
-            eprintln!("lightcraft: {problem}\n\n{HELP}");
+            eprintln!("{PROGRAM}: {problem}\n\n{}", launch::help());
             std::process::exit(2);
         }
     };
@@ -571,7 +558,7 @@ fn main() -> eframe::Result {
         match log_dir().filter(|_| !in_memory) {
             Some(dir) => match logger.attach_dir(&dir) {
                 Ok(path) => {
-                    log::info!("LightCraft {}, log file {}", env!("CARGO_PKG_VERSION"), path.display());
+                    log::info!("{NAME} {}, log file {}", env!("CARGO_PKG_VERSION"), path.display());
                     log_file = Some(path);
                 }
                 // The file sink has given up by now, so this goes to standard error only.
@@ -788,13 +775,13 @@ fn main() -> eframe::Result {
                 if session_broken {
                     app.notices.push(Notice::new(
                         notices::CRASH_REPORTING_UNAVAILABLE,
-                        "LightCraft Nightly could not record this session's exit, so an unexpected close will not be reported next time.",
+                        concat!(lightcraft_engine::product::name!(), " Nightly could not record this session's exit, so an unexpected close will not be reported next time."),
                     ));
                 }
                 if previous_nightly_unclean {
                     app.notices.push(Notice::new(
                         notices::CLOSED_UNEXPECTEDLY,
-                        "LightCraft Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved.",
+                        concat!(lightcraft_engine::product::name!(), " Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."),
                     ));
                     notice_shown_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -950,7 +937,7 @@ fn main() -> eframe::Result {
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         if window_gpu::relaunch_after_failure(&win_files, gpu_off_unsaved, finish) {
-            log::error!("LightCraft could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
+            log::error!("{NAME} could not open its window with {}: {e}; trying the next renderer", window_renderer.name());
             return Ok(());
         }
         startup_failed(&e.to_string(), log_file.as_deref());

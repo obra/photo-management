@@ -6,15 +6,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// LightCraft as craft-update knows it, with its 128 px icon and accent colour: the update
-/// prompt shows both, and an AppImage's menu entry gets the icon.
-#[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
-    icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.lightcraft.png")),
-    accent: Some([0xf2, 0xa5, 0x16]),
-    ..craft_update::suite::LIGHTCRAFT
-};
-
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
@@ -87,7 +78,6 @@ pub use dialogs::lightroom_destination;
 pub use dialogs::merge;
 pub use dialogs::print_view;
 pub use dialogs::slideshow_export;
-pub use dialogs::updates_ui;
 pub use menus::menubar;
 pub use state::UiState;
 pub use widgets::album_picker;
@@ -196,7 +186,6 @@ pub struct LightcraftApp {
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
-    pub(crate) updates_rt: updates_ui::Runtime,
     /// Per-arrival delays after repeated failures to place a watched copy.
     auto_import_retries: import::AutoRetries,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.

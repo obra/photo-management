@@ -5748,6 +5748,7 @@ dependencies = [
  "lightcraft-develop",
  "lightcraft-geom",
  "lightcraft-meta",
+ "lightcraft-product",
  "lightcraft-raw",
  "lightcraft-testkit",
  "lightcraft-wincolor",
@@ -5801,6 +5802,7 @@ dependencies = [
  "jpeg-encoder",
  "lightcraft-color",
  "lightcraft-geom",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-testkit",
  "proptest",
@@ -5850,6 +5852,7 @@ name = "lightcraft-denoise-core"
 version = "0.24.0"
 dependencies = [
  "dhat",
+ "lightcraft-product",
  "lightcraft-raster",
  "miniz_oxide 0.9.1",
  "proptest",
@@ -5915,6 +5918,7 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-pipeline",
  "lightcraft-preview",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-reads",
@@ -5943,6 +5947,7 @@ dependencies = [
 name = "lightcraft-faces"
 version = "0.24.0"
 dependencies = [
+ "lightcraft-product",
  "lightcraft-testkit",
  "matrixmultiply",
  "ndarray",
@@ -6004,6 +6009,7 @@ dependencies = [
  "lightcraft-geom",
  "lightcraft-gpu",
  "lightcraft-pipeline",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
@@ -6041,6 +6047,7 @@ dependencies = [
  "craft-mime",
  "lightcraft-codecs",
  "lightcraft-engine",
+ "lightcraft-product",
  "lightcraft-raster",
  "log",
  "serde",
@@ -6075,6 +6082,7 @@ dependencies = [
  "craft-raw",
  "craft-tiff",
  "lightcraft-geom",
+ "lightcraft-product",
  "proptest",
  "serde",
  "serde_json",
@@ -6097,6 +6105,7 @@ dependencies = [
  "lightcraft-film",
  "lightcraft-geom",
  "lightcraft-inpaint",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
@@ -6114,10 +6123,15 @@ version = "0.24.0"
 dependencies = [
  "craft-image-codecs",
  "libc",
+ "lightcraft-product",
  "lightcraft-raster",
  "log",
  "siphasher",
 ]
+
+[[package]]
+name = "lightcraft-product"
+version = "0.24.0"
 
 [[package]]
 name = "lightcraft-raster"
@@ -6148,6 +6162,7 @@ dependencies = [
  "lightcraft-color",
  "lightcraft-geom",
  "lightcraft-meta",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-testkit",
  "miniz_oxide 0.9.1",
@@ -6184,6 +6199,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "lightcraft-fetch",
+ "lightcraft-product",
  "lightcraft-testkit",
  "log",
  "rayon",
@@ -6232,6 +6248,7 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-pipeline",
  "lightcraft-preview",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-slideshow",

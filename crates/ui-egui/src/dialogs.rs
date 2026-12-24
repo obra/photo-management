@@ -1,5 +1,6 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
+use lightcraft_engine::product;
 use lightcraft_develop::{ControlSpec, Section, SettingsGroup, Track};
 use serde_json::json;
 
@@ -43,7 +44,6 @@ pub mod print_view;
 pub mod rules_editor;
 pub mod settings;
 pub mod slideshow_export;
-pub mod updates_ui;
 
 /// About dialog tabs: (widget id suffix, label). The credits come from `crate::credits`.
 pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "Contributors"), ("models", "Models")];
@@ -2520,15 +2520,14 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
         None => crate::channel::display_version(),
     };
     let info = AboutInfo::new(crate::channel::name(), crate::i18n::tr("A clean-room, pure-Rust photo library and raw developer."), version)
-        .community(AboutLink::new(crate::i18n::tr("Join the ArtCraft Discord"), crate::links::DISCORD))
-        .links([
-            AboutLink::new(crate::i18n::tr("LightCraft website"), crate::links::APP_PAGE),
-            AboutLink::new(crate::i18n::tr("Source code on GitHub"), crate::links::GITHUB),
-            AboutLink::new(crate::i18n::tr("ArtCraft — more creative apps"), crate::links::WEBSITE),
-        ])
-        .built_with(crate::i18n::tr_format!(
-            "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
-            crate::theme::font_credits(app.chinese_font.is_some())
+        .links([AboutLink::new(crate::i18n::tr("Source code on GitHub"), product::WEBSITE)])
+        .built_with(format!(
+            "{}. {}",
+            crate::i18n::tr(product::CREDIT),
+            crate::i18n::tr_format!(
+                "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
+                crate::theme::font_credits(app.chinese_font.is_some())
+            )
         ));
     // The app owns the open state. An unbound dialog remembers that OK closed it and opens only a backdrop next time.
     let dialog = AboutDialog::new(&info, credits::framework_credits()).opened(Bind::given(true));

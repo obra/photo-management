@@ -1,3 +1,4 @@
+use lightcraft_engine::product::NAME;
 use super::prefs::config_dir;
 
 pub(crate) const HELP: &str = "\
@@ -77,7 +78,7 @@ pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, 
                 log::warn!("one library at a time: not opening {dir} given at launch");
                 notices.push(Notice::new(
                     heading::LIBRARY_NOT_OPENED,
-                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File → Open Library…"),
+                    format!("{dir} was not opened: {NAME} opens one library at a time. Open it with File → Open Library…"),
                 ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
@@ -175,7 +176,7 @@ pub(crate) fn stopped_text(error: &str, gpu_failure: Option<&str>) -> String {
 /// LightCraft stopped while its window was up: say so in the log and in a native message box
 /// naming the log file (as [`startup_failed`] does for a start that failed).
 pub(crate) fn stopped_while_running(text: &str, log_file: Option<&std::path::Path>) {
-    log::error!("LightCraft stopped: {text}");
+    log::error!("{NAME} stopped: {text}");
     if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
         return; // tests and scripts: no dialog to click away
     }
@@ -192,7 +193,7 @@ pub(crate) fn stopped_while_running(text: &str, log_file: Option<&std::path::Pat
 /// message box naming the log file, instead of exiting without a trace — the release builds have
 /// no console on Windows, and an app started from Finder shows no standard error (issue #260).
 pub(crate) fn startup_failed(error: &str, log_file: Option<&std::path::Path>) {
-    log::error!("LightCraft could not open its window: {error}");
+    log::error!("{NAME} could not open its window: {error}");
     if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
         return; // tests and scripts: no dialog to click away
     }

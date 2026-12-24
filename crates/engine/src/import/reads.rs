@@ -41,6 +41,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::product::NAME;
+
 use web_time::Instant;
 
 /// A read that has made no progress for this long is reported as stalled.
@@ -218,7 +220,7 @@ impl ReadWatch {
 
     fn blocked_elsewhere(&self) -> String {
         format!(
-            "a drive is not answering: {} reads that were given up are still waiting for it (try again later, or restart LightCraft)",
+            "a drive is not answering: {} reads that were given up are still waiting for it (try again later, or restart {NAME})",
             self.stuck.alive()
         )
     }

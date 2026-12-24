@@ -36,6 +36,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::product::{NAME, UPSTREAM};
 use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
-pub const DEFAULT_NAME: &str = "LightCraft Library";
+pub const DEFAULT_NAME: &str = concat!(crate::product::name!(), " Library");
 
 /// Whether `name` is one of a library folder's own files (`catalog.snap`, `catalog.log`, `catalog.lock`,
 /// `presets.json`, `view.json`, `prefs.json`), in any letter case.
@@ -126,10 +127,10 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
-/// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
-/// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
-/// keeps opening (issue #6044). That is checked on disk: a launch asks for it only when nothing
+/// The default library location: `$TESTSTRIP_LIBRARY` or `$LIGHTCRAFT_LIBRARY` if set, else [`DEFAULT_NAME`] in
+/// the user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures` under that name stays
+/// the default, so one made before the app followed a renamed or translated Pictures folder keeps opening
+/// (issue #6044). That is checked on disk: a launch asks for it only when nothing
 /// else names the library.
 pub fn default_dir() -> Option<PathBuf> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
@@ -137,12 +138,22 @@ pub fn default_dir() -> Option<PathBuf> {
     if let Some(root) = crate::config::profile_root() {
         return Some(root.join("Library"));
     }
-    if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
+    if let Some(p) = library_override() {
+        return Some(p);
     }
+    default_dir_named(DEFAULT_NAME)
+}
+
+/// The library folder the environment names instead of the default one.
+pub(crate) fn library_override() -> Option<PathBuf> {
+    ["TESTSTRIP_LIBRARY", "LIGHTCRAFT_LIBRARY"].iter().find_map(|name| std::env::var_os(name).filter(|p| !p.is_empty())).map(PathBuf::from)
+}
+
+/// Where a library called `name` is by default: [`default_dir`] without its overrides.
+pub(crate) fn default_dir_named(name: &str) -> Option<PathBuf> {
     let home = pictures_home();
     let pictures = pictures_folder_in(home.as_deref(), desktop_pictures())?;
-    Some(default_dir_in(home.as_deref(), &pictures))
+    Some(default_dir_in(home.as_deref(), &pictures, name))
 }
 
 /// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`
@@ -182,20 +193,20 @@ fn pictures_folder_in(home: Option<&Path>, desktop: Option<PathBuf>) -> Option<P
 }
 
 /// Where the default library was made before it followed the desktop's Pictures folder.
-fn legacy_default_dir(home: &Path) -> PathBuf {
-    home.join("Pictures").join(DEFAULT_NAME)
+fn legacy_default_dir(home: &Path, name: &str) -> PathBuf {
+    home.join("Pictures").join(name)
 }
 
-/// [`default_dir`] for `home` and its Pictures folder: the library in `~/Pictures` while there is
+/// The default folder of the library `name` for `home` and its Pictures folder: the library in `~/Pictures` while there is
 /// one (or it can't be told whether there is: the old default is kept rather than a new, empty
 /// library made beside it), else the one in `pictures`.
-fn default_dir_in(home: Option<&Path>, pictures: &Path) -> PathBuf {
-    if let Some(legacy) = home.map(legacy_default_dir)
+fn default_dir_in(home: Option<&Path>, pictures: &Path, name: &str) -> PathBuf {
+    if let Some(legacy) = home.map(|home| legacy_default_dir(home, name))
         && library_state(&legacy).unwrap_or(true)
     {
         return legacy;
     }
-    pictures.join(DEFAULT_NAME)
+    pictures.join(name)
 }
 
 #[cfg(test)]
@@ -216,7 +227,7 @@ mod default_dir_tests {
         let home = temp_home("translated");
         let pictures = pictures_folder_in(Some(&home), Some(home.join("Afbeeldingen"))).unwrap();
         assert_eq!(pictures, home.join("Afbeeldingen"));
-        let dir = default_dir_in(Some(&home), &pictures);
+        let dir = default_dir_in(Some(&home), &pictures, DEFAULT_NAME);
         assert!(dir.starts_with(home.join("Afbeeldingen")), "{}", dir.display());
         assert!(!dir.starts_with(home.join("Pictures")), "{}", dir.display());
         let _ = std::fs::remove_dir_all(&home);
@@ -228,9 +239,9 @@ mod default_dir_tests {
         let legacy = home.join("Pictures").join(DEFAULT_NAME);
         std::fs::create_dir_all(&legacy).unwrap();
         // an empty folder there is not a library: the desktop's Pictures folder gets it
-        assert!(default_dir_in(Some(&home), &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
+        assert!(default_dir_in(Some(&home), &home.join("Afbeeldingen"), DEFAULT_NAME).starts_with(home.join("Afbeeldingen")));
         std::fs::write(legacy.join(lightcraft_catalog::journal::SNAPSHOT), b"").unwrap();
-        assert_eq!(default_dir_in(Some(&home), &home.join("Afbeeldingen")), legacy);
+        assert_eq!(default_dir_in(Some(&home), &home.join("Afbeeldingen"), DEFAULT_NAME), legacy);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -681,11 +692,11 @@ pub(crate) fn lock_in(dir: &Path, folder: &OpenedFolder) -> Result<LibraryLock> 
     Ok(lock)
 }
 
-/// This program, for the lock owner note ("LightCraft", "lightcraft-cli").
+/// This program, for the lock owner note ("Teststrip", "teststrip-cli").
 fn program_name() -> String {
     let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
     match exe.as_deref() {
-        Some("lightcraft") | None => "LightCraft".into(),
+        Some(crate::product::PROGRAM) | None => NAME.into(),
         Some(other) => other.to_string(),
     }
 }
@@ -735,7 +746,7 @@ fn kept_note(kept: &[String], damaged: Option<&String>) -> Option<String> {
     // (a library whose log was damaged: that log is the other half of what it was)
     let kept: Vec<&str> = kept.iter().chain(damaged).map(String::as_str).collect();
     Some(format!(
-        "Earlier versions of LightCraft cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
+        "{UPSTREAM} and earlier versions of {NAME} cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
         kept.join(" and ")
     ))
 }
@@ -753,7 +764,7 @@ impl SettingsLoad {
             Err(e) => {
                 log::error!("library: {name}: {why}, and it couldn't be read again: {e}");
                 self.blocked.push(name);
-                self.warnings.push(format!("{name}: {why}, and it couldn't be set aside ({e}). LightCraft won't overwrite the file."));
+                self.warnings.push(format!("{name}: {why}, and it couldn't be set aside ({e}). {NAME} won't overwrite the file."));
                 return;
             }
         };
@@ -764,7 +775,7 @@ impl SettingsLoad {
             Ok(()) => self.warnings.push(format!("{name}: {why}. The file was kept as {keep}.")),
             Err(w) => {
                 self.blocked.push(name);
-                self.warnings.push(format!("{name}: {why}, and it couldn't be set aside ({w}). LightCraft won't overwrite the file."));
+                self.warnings.push(format!("{name}: {why}, and it couldn't be set aside ({w}). {NAME} won't overwrite the file."));
             }
         }
     }
@@ -776,7 +787,7 @@ impl SettingsLoad {
                 log::error!("library: {name}: {e}");
                 self.blocked.push(name);
                 self.warnings.push(format!(
-                    "{name} couldn't be read ({e}). LightCraft uses the defaults for now and won't overwrite the file; reopen the library to try again."
+                    "{name} couldn't be read ({e}). {NAME} uses the defaults for now and won't overwrite the file; reopen the library to try again."
                 ));
                 return None;
             }
@@ -793,7 +804,7 @@ impl SettingsLoad {
             Err(w) => {
                 self.blocked.push(name);
                 self.warnings.push(format!(
-                    "{name} is damaged ({err}) and couldn't be set aside ({w}). LightCraft uses the defaults and won't overwrite the file."
+                    "{name} is damaged ({err}) and couldn't be set aside ({w}). {NAME} uses the defaults and won't overwrite the file."
                 ));
             }
         }
@@ -996,10 +1007,10 @@ impl Session {
             return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
         }
         if is_settings_file(&input) && !is_library(&dir) {
-            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+            return Err(EngineError::Other(format!("{} is not a {NAME} library", dir.display())));
         }
         if is_catalog_file(&input) && !is_library(&dir) {
-            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+            return Err(EngineError::Other(format!("{} is not a {NAME} library", dir.display())));
         }
         if !dir.exists() {
             return Ok(dir);
@@ -1043,10 +1054,10 @@ impl Session {
             return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
         }
         if is_settings_file(&input) && !is_library(&dir) {
-            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+            return Err(EngineError::Other(format!("{} is not a {NAME} library", dir.display())));
         }
         if is_catalog_file(&input) && !is_library(&dir) {
-            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+            return Err(EngineError::Other(format!("{} is not a {NAME} library", dir.display())));
         }
         let dir = resolve_dir(&dir)?;
         let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
@@ -2209,15 +2220,15 @@ impl Session {
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
     lock.filter(|l| !l.held()).map(|l| {
         if l.refused_entry() {
-            return "This library is open without protection against a second program: its catalog.lock is a link, a folder \
-                    or something else that isn't a regular file, so LightCraft won't lock it. Remove it and open the library \
-                    again. Until then, use it in one LightCraft app or command at a time, or changes made in one of them can \
-                    be lost."
+            return concat!("This library is open without protection against a second program: its catalog.lock is a link, a folder \
+                    or something else that isn't a regular file, so ", crate::product::name!(), " won't lock it. Remove it and open the library \
+                    again. Until then, use it in one ", crate::product::name!(), " app or command at a time, or changes made in one of them can \
+                    be lost.")
                 .to_string();
         }
-        "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
-         shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
-         a time, or changes made in one of them can be lost."
+        concat!("This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
+         shares), so it is open without protection against a second program: use it in one ", crate::product::name!(), " app or command at \
+         a time, or changes made in one of them can be lost.")
             .to_string()
     })
 }

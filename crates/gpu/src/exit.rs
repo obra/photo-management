@@ -13,6 +13,9 @@
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// Why GPU work is refused once the process is ending.
+pub(crate) const CLOSING: &str = concat!(lightcraft_product::name!(), " is closing");
+
 struct State {
     closed: bool,
     /// [`Work`] in flight, on any thread.

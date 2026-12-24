@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::product::NAME;
 use lightcraft_catalog::{Photo, PhotoId};
 use lightcraft_develop::DevelopSettings;
 use lightcraft_pipeline::SourceInfo;
@@ -89,7 +90,7 @@ impl Manifest {
             return Err(format!("{MANIFEST}: `sha256` must be 64 hexadecimal digits"));
         }
         if m.contract != CONTRACT {
-            return Err(format!("{MANIFEST}: this LightCraft runs defringe models of contract `{CONTRACT}`, not `{}`", m.contract));
+            return Err(format!("{MANIFEST}: this {NAME} runs defringe models of contract `{CONTRACT}`, not `{}`", m.contract));
         }
         if let Some(n) = &m.notice
             && n.len() > 4000
@@ -172,8 +173,8 @@ fn bare(onnx: &Path, name: &str) -> Result<Manifest, String> {
         sha256,
         contract: CONTRACT.into(),
         notice: Some(format!(
-            "This model came without a {MANIFEST}, so LightCraft doesn't know who made it or under which terms. \
-             Use it only if you are allowed to. LightCraft checks that it runs as a defringe model before installing it."
+            "This model came without a {MANIFEST}, so {NAME} doesn't know who made it or under which terms. \
+             Use it only if you are allowed to. {NAME} checks that it runs as a defringe model before installing it."
         )),
         url: None,
     };
@@ -270,7 +271,7 @@ fn load_model(bytes: &[u8]) -> Result<Model, String> {
 
 #[cfg(not(feature = "denoise"))]
 fn load_model(_: &[u8]) -> Result<Model, String> {
-    Err("this build of LightCraft can't run AI models".into())
+    Err(concat!("this build of ", crate::product::name!(), " can't run AI models").into())
 }
 
 /// Load the model and check it on a synthetic fringe: it runs, gives finite colours, gives the same answer twice
@@ -565,7 +566,7 @@ impl Recipe {
     #[cfg(not(feature = "denoise"))]
     pub fn make(&self, _: &(dyn Fn(usize, usize) + Sync), _: &AtomicBool) -> Result<Correction, String> {
         let _ = (&self.source, &self.info, &self.model, &self.path, &self.publish);
-        Err("this build of LightCraft can't run AI models".into())
+        Err(concat!("this build of ", crate::product::name!(), " can't run AI models").into())
     }
 }
 

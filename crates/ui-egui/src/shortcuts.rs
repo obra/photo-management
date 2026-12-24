@@ -796,8 +796,6 @@ fn folder_branch_keyboard_available(app: &LightcraftApp, ctx: &egui::Context) ->
         && app.recording_shortcut.is_none()
         && !crate::panels::notices::blocks_input(app)
         && !crate::panels::library_problem::blocks_dialog_input(app)
-        // the update prompt keeps `handle` from running, so nobody would read a held chord
-        && !crate::updates_ui::blocks_input(app)
         && !popup_open(app, ctx)
         && !crate::text_field::typing(ctx)
         && !crate::panels::map::locations::row_has_focus(ctx)

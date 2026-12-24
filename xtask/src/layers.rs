@@ -34,6 +34,7 @@ impl Class {
 /// The layering table. Names are package names without the `lightcraft-`
 /// prefix.
 pub const TABLE: &[(&str, Class)] = &[
+    ("product", Class::Standalone),
     ("geom", Class::Layer(0)),
     ("color", Class::Layer(0)),
     ("raster", Class::Layer(0)),

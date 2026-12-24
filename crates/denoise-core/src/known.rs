@@ -33,13 +33,13 @@ fn rawnind_bayer() -> Known {
             name: "CC-BY-4.0 OR GPL-3.0".into(),
             commercial: Commercial::Yes,
             url: Some("https://creativecommons.org/licenses/by/4.0/".into()),
-            notice: "RawNIND by Benoit Brummer. Its author licenses these weights under your choice of Creative Commons \
-                     Attribution 4.0 (CC BY 4.0) or the GNU General Public License v3; LightCraft uses them under CC BY 4.0. \
+            notice: concat!("RawNIND by Benoit Brummer. Its author licenses these weights under your choice of Creative Commons \
+                     Attribution 4.0 (CC BY 4.0) or the GNU General Public License v3; ", lightcraft_product::name!(), " uses them under CC BY 4.0. \
                      This file is an ONNX conversion of the author's checkpoint \
                      made by the darktable-ai project and packed in its release archive. \
                      You may use the weights for any purpose, commercial work included. If you pass the model file on, credit the author (RawNIND by Benoit \
                      Brummer), name the licence with a link to it (creativecommons.org/licenses/by/4.0) and say whether \
-                     you changed the file."
+                     you changed the file.")
                 .into(),
         },
         source: Some("https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind".into()),

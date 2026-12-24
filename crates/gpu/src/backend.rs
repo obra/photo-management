@@ -364,7 +364,7 @@ fn probe_dx12<T: Send + 'static>(
         return Err("a DX12 adapter probe already timed out, skipping DX12 for this process".into());
     }
 
-    let work = crate::exit::enter().ok_or("LightCraft is closing")?;
+    let work = crate::exit::enter().ok_or(crate::exit::CLOSING)?;
     // A rendezvous hands the result directly to a waiting caller. After a timeout the worker
     // drops any late result itself, with its shutdown guard still held.
     let (send, receive) = sync_channel(0);

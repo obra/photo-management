@@ -9,6 +9,7 @@ description = "LightCraft develop pipeline: scene-referred, float, resolution in
 workspace = true
 
 [dependencies]
+lightcraft-product = { workspace = true }
 craft-cms-profile = { workspace = true }
 craft-color = { workspace = true }
 craft-color-transform = { workspace = true }

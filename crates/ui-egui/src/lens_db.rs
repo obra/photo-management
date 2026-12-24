@@ -100,7 +100,7 @@ pub(crate) fn download(app: &mut LightcraftApp, dir: &std::path::Path, mirrors: 
 
 /// Settings' Download Lens Database: into the app's own folder, from the usual mirrors.
 pub fn download_default(app: &mut LightcraftApp) -> Result<(), String> {
-    let dir = lensfun_download::default_dir().ok_or("this computer has no folder for LightCraft's data")?;
+    let dir = lensfun_download::default_dir().ok_or(concat!("this computer has no folder for ", lightcraft_engine::product::name!(), "'s data"))?;
     download(app, &dir, lensfun_download::mirrors())
 }
 
@@ -407,7 +407,7 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
                     crate::i18n::tr("Lens profiles apply to raw files only. Any correction the camera made is already in this image.").to_string()
                 }
                 Some(NoProfile::PreviewOnly) => {
-                    crate::i18n::tr("Lens profiles apply to raws LightCraft develops. This one is shown from its embedded preview.").to_string()
+                    crate::i18n::tr(concat!("Lens profiles apply to raws ", lightcraft_engine::product::name!(), " develops. This one is shown from its embedded preview.")).to_string()
                 }
                 Some(NoProfile::Video) => crate::i18n::tr("Lens profiles apply to photos only.").to_string(),
                 _ if app.session.lensfun.running() => crate::i18n::tr("Downloading the lens database…").to_string(),
@@ -530,7 +530,7 @@ pub(crate) mod tests {
         }
         assert!(matches!(app.session.lensfun.state(), lightcraft_engine::lensfun_download::State::Failed(_)), "{:?}", app.session.lensfun.state());
         if lightcraft_engine::lens_profiles::database().is_none() {
-            assert_eq!(super::readout(&app, &p), "The lens database could not be downloaded. LightCraft tries again the next time it starts.");
+            assert_eq!(super::readout(&app, &p), concat!("The lens database could not be downloaded. ", lightcraft_engine::product::name!(), " tries again the next time it starts."));
         }
         let _ = std::fs::remove_dir_all(&root);
     }

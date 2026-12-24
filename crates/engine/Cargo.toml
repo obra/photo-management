@@ -9,6 +9,7 @@ description = "LightCraft engine: session, command registry, history, render job
 workspace = true
 
 [dependencies]
+lightcraft-product = { workspace = true }
 craft-plist = { workspace = true }
 craft-pdf-print.workspace = true
 craft-mime = { workspace = true }

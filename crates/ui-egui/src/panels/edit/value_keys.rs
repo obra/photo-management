@@ -46,7 +46,6 @@ fn tools_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         && app.recording_shortcut.is_none()
         && !crate::panels::notices::blocks_input(app)
         && !crate::panels::library_problem::blocks_dialog_input(app)
-        && !crate::updates_ui::blocks_input(app)
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
         && app.ui.slideshow.is_none()
         && !egui::Popup::is_any_open(ctx)

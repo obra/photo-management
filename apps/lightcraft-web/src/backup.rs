@@ -1,3 +1,4 @@
+use lightcraft_engine::product::NAME;
 //! Library backups for the browser build: a plain zip (entries stored, not compressed — photos
 //! don't shrink) of the library files and every stored original, built one entry at a time so
 //! only one file is in wasm memory at once, and read back the same way for a restore.
@@ -35,11 +36,11 @@ const UTF8: u16 = 0x0800;
 const DOS_DATE: u16 = (1 << 5) | 1;
 
 /// The readme inside every backup.
-pub const README: &str = "LightCraft library backup (browser version)\n\n\
+pub const README: &str = concat!(lightcraft_engine::product::name!(), " library backup (browser version)\n\n\
 library/      the catalog (catalog.snap + catalog.log), presets, view state and preferences\n\
 originals/    every imported photo, as originals/<content hash>/<file name>\n\n\
-Restore it in LightCraft for the web with File > Restore Library from Backup...\n\
-The photos in originals/ are the untouched files you imported; edits live in the catalog.\n";
+Restore it in ", lightcraft_engine::product::name!(), " for the web with File > Restore Library from Backup...\n\
+The photos in originals/ are the untouched files you imported; edits live in the catalog.\n");
 
 /// Is `name` a safe library folder name (`library` or `library-<letters, digits, ->`)?
 pub fn valid_library_dir(name: &str) -> bool {
@@ -60,7 +61,7 @@ pub fn unsaved_refusal(unsaved: Option<(usize, &str)>) -> Option<String> {
     let changes = if ops == 1 { "1 change".to_string() } else { format!("{ops} changes") };
     Some(format!(
         "Backup not started: {changes} could not be saved to browser storage yet ({why}), so the backup would miss them. \
-         Free up storage space; LightCraft retries the save with every change. Back up once nothing is left unsaved."
+         Free up storage space; {NAME} retries the save with every change. Back up once nothing is left unsaved."
     ))
 }
 
@@ -265,7 +266,7 @@ pub fn data_offset(entry: &ZipEntry, local: &[u8]) -> Result<u64, String> {
 /// Check an entry's bytes.
 pub fn verify(entry: &ZipEntry, data: &[u8]) -> Result<(), String> {
     if entry.method != 0 {
-        return Err(format!("{}: compressed entries are not supported (not a LightCraft backup?)", entry.name));
+        return Err(format!("{}: compressed entries are not supported (not a {NAME} backup?)", entry.name));
     }
     if data.len() as u64 != entry.size || crc32fast::hash(data) != entry.crc {
         return Err(format!("{}: damaged (checksum mismatch)", entry.name));

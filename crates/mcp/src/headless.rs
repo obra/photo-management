@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use lightcraft_engine::product::PROGRAM;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::import::is_supported;
@@ -180,7 +181,7 @@ impl Backend for Headless {
             }
             "app.export" => self.export(&p),
             m if needs_window(m) => {
-                Err(format!("`{m}` needs the desktop app: start `lightcraft --control 7980` and run the MCP server with `--connect`"))
+                Err(format!("`{m}` needs the desktop app: start `{PROGRAM} --control 7980` and run the MCP server with `--connect`"))
             }
             other => Err(format!("unknown method `{other}`")),
         }

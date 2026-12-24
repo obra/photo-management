@@ -67,9 +67,16 @@ pub(crate) const TIDY_GATE_EVERY: usize = 256;
 /// The file that says a folder is a cache, for backup programs and the like (the Cache
 /// Directory Tagging Specification: the first line is the signature).
 pub const TAG: &str = "CACHEDIR.TAG";
-const TAG_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
-# This folder holds LightCraft's thumbnail cache. It is safe to delete: LightCraft renders what it needs again.\n\
-# See https://bford.info/cachedir/\n";
+const TAG_TEXT: &str = concat!(
+    "Signature: 8a477f597d28d172789f06886806bc55
+",
+    "# This folder holds the thumbnail cache of ",
+    lightcraft_product::name!(),
+    ". It is safe to delete: what is needed is rendered again.
+",
+    "# See https://bford.info/cachedir/
+"
+);
 
 /// Whether the cache may change its folder now (see [`DiskCache::set_gate`]).
 pub type WriteGate = Arc<dyn Fn() -> bool + Send + Sync>;

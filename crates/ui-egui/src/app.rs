@@ -1,3 +1,4 @@
+use lightcraft_engine::product::NAME;
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
@@ -6,7 +7,7 @@ use super::{
     MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
     SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
     ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
-    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -50,7 +51,7 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
     match craft::ui::install(ctx, spec) {
         Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
-        Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
+        Err(error) => Err(format!("Cannot install the {NAME} UI runtime: {error}")),
     }
 }
 
@@ -61,7 +62,7 @@ impl LightcraftApp {
         // A host that cannot install the runtime cannot draw the app at all; `assert!` reports it,
         // since the crate denies `expect` and `panic!`.
         let installed = self.try_install_framework(ctx);
-        assert!(installed.is_ok(), "LightCraft requires the UI runtime before the first pass: {installed:?}");
+        assert!(installed.is_ok(), "{NAME} requires the UI runtime before the first pass: {installed:?}");
     }
 
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
@@ -101,7 +102,6 @@ impl LightcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             reclaimed_while_hidden: false,
             notices: vec![],
-            updates_rt: Default::default(),
             auto_import_retries: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
@@ -1372,8 +1372,8 @@ impl LightcraftApp {
     }
 
     /// Links opened this pass go to the host's `open_url`, as LightCraft's own links do: those asked of
-    /// the framework (its `Link`s, such as the update prompt's What's New), which waits for the app to
-    /// open them, and those asked of egui (`Context::open_url`, such as the prompt's Download): the
+    /// the framework (its `Link`s, such as About's), which waits for the app to
+    /// open them, and those asked of egui (`Context::open_url`): the
     /// desktop build leaves out egui's own link opener (eframe without default features), so egui
     /// drops them (issue #3689). A host without `open_url` keeps them for its own integration.
     fn open_requested_links(&mut self, ctx: &egui::Context) {

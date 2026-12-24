@@ -474,7 +474,7 @@ fn help_opens_the_docs_and_merge_last_needs_photos() {
         Ok(())
     }));
     run_item(&mut app, "app.help", Value::Null).unwrap();
-    assert_eq!(opened.lock().unwrap().as_slice(), [crate::links::HELP]);
+    assert_eq!(opened.lock().unwrap().as_slice(), [lightcraft_engine::product::HELP]);
     // merging with the last settings needs a selection of two or more
     let first = app.session.visible()[0].0;
     app.session.execute("library.select", &json!({"ids": [first]})).unwrap();

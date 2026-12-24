@@ -55,6 +55,7 @@ mod vit;
 mod weights;
 
 use std::path::{Path, PathBuf};
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -650,11 +651,12 @@ pub fn device_name(device: &Device) -> String {
 /// Meta's original checkpoint (`sam3.pt`, or a `sam3.safetensors` conversion of it as on community
 /// mirrors) names its tensors differently: say so, rather than name the first tensor it lacks (#3378).
 fn hugging_face_format(weights: &weights::Weights) -> Result<()> {
+    use lightcraft_product::NAME;
     let first = "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
     if !weights.contains(first) && (weights.has_prefix("detector.backbone.") || weights.has_prefix("tracker.")) {
         return Err(Error::Model(format!(
             "{WEIGHTS_FILE} is Meta's original checkpoint (sam3.pt, or a sam3.safetensors conversion of it as on community mirrors); \
-             LightCraft needs the Hugging Face format: {WEIGHTS_FILE} from facebook/sam3"
+             {NAME} needs the Hugging Face format: {WEIGHTS_FILE} from facebook/sam3"
         )));
     }
     Ok(())
@@ -804,7 +806,7 @@ mod tests {
 
     impl BackboneAccel for Closing {
         fn forward(&self, _: &[f32]) -> std::result::Result<Vec<f32>, String> {
-            if self.backbone { Err("LightCraft is closing".into()) } else { Ok(vec![0.0; FULL]) }
+            if self.backbone { Err(concat!(lightcraft_product::name!(), " is closing").into()) } else { Ok(vec![0.0; FULL]) }
         }
         fn device(&self) -> String {
             "Fake GPU (Vulkan)".into()
@@ -816,7 +818,7 @@ mod tests {
             true
         }
         fn neck(&self, _: NeckKind, _: &[f32], _: usize) -> std::result::Result<Vec<Vec<f32>>, String> {
-            Err("LightCraft is closing".into())
+            Err(concat!(lightcraft_product::name!(), " is closing").into())
         }
     }
 
@@ -825,7 +827,7 @@ mod tests {
         let dir = empty_model("closing");
         let m = Sam3::load_accelerated(&dir, Device::Cpu, with_closing(true)).unwrap();
         let e = m.encode(&[128; 4 * 3 * 3], 4, 3).err().unwrap();
-        assert!(e.to_string().contains("LightCraft is closing"), "{e}");
+        assert!(e.to_string().contains(concat!(lightcraft_product::name!(), " is closing")), "{e}");
         assert!(m.backbone.get().is_none(), "the candle backbone was never loaded");
         assert!(m.accelerated());
         assert_eq!((m.backbone_device().as_str(), m.backbone_fallback()), ("Fake GPU (Vulkan)", None));

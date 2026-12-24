@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod progress;
 
+use lightcraft_engine::product::{CLI, NAME};
 use serde_json::{Value, json};
 
 use crate::backend::Backend;
@@ -23,12 +24,12 @@ const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
-const INSTRUCTIONS: &str = "LightCraft is a non-destructive photo library and raw developer (a Lightroom alternative). \
+const INSTRUCTIONS: &str = concat!(lightcraft_engine::product::name!(), " is a non-destructive photo library and raw developer (a Lightroom alternative). \
 Photos have integer ids; most editing acts on the *active* photo (`set_develop`, `crop` and `export` with an explicit photo id end the current edit interaction, replace the selection with that one photo and make it active; `get_develop` and `render_photo` do not change the selection; the resources `lightcraft://photo/{id}` and `lightcraft://develop/{id}` read any photo without changing it). \
 Typical loop: query_photos → select_photos (or pass id) → list_controls → set_develop {values: {\"light.exposure\": 0.5}} → \
 render_preview to look at the result → export. Positions (crop rects, mask points, brush strokes) are normalized image \
 coordinates 0..1 with the origin at the top-left. Every action is a command: command_list shows ids and parameter \
-docs; command_run {id, params} runs any of them; command_batch runs steps in order. Inspect with doc_inspect. Edits are undoable (undo / redo).";
+docs; command_run {id, params} runs any of them; command_batch runs steps in order. Inspect with doc_inspect. Edits are undoable (undo / redo).");
 
 /// Resource URIs.
 pub const DOCUMENT_URI: &str = "lightcraft://document";
@@ -217,7 +218,7 @@ impl Server {
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": self.command_tools}, "resources": {"subscribe": false, "listChanged": false}},
-                    "serverInfo": {"name": "lightcraft", "title": "LightCraft", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": lightcraft_engine::product::PROGRAM, "title": lightcraft_engine::product::NAME, "version": env!("CARGO_PKG_VERSION")},
                     "instructions": self.instructions(),
                 }))
             }
@@ -302,7 +303,7 @@ impl Server {
         if let Some(reason) = &unlisted
             && !self.commands_unlisted
         {
-            eprintln!("lightcraft-cli mcp: command tools could not be listed ({reason}); will announce them when LightCraft is reachable");
+            eprintln!("{CLI} mcp: command tools could not be listed ({reason}); will announce them when {NAME} is reachable");
         }
         self.commands_unlisted = unlisted.is_some();
     }

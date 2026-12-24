@@ -120,7 +120,7 @@ pub fn unavailable_reason() -> Option<String> {
         return Some("disabled by the GPU rendering preference (app.gpu)".into());
     }
     if shutting_down() {
-        return Some("LightCraft is closing".into());
+        return Some(exit::CLOSING.into());
     }
     if BROKEN.load(Ordering::Relaxed) {
         let r = BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into());
@@ -868,7 +868,7 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
     if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return Err("GPU rendering is off".into());
     }
-    let _work = exit::enter().ok_or("LightCraft is closing")?;
+    let _work = exit::enter().ok_or(exit::CLOSING)?;
     let mut declined = None;
     let g = GPU.get_or_init(|| {
         let adopted = if info.device_type == wgpu::DeviceType::Cpu {

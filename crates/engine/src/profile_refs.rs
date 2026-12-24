@@ -213,14 +213,14 @@ mod tests {
         if let Some(l) = fixed.look.as_mut() {
             l.supports_amount = false;
             l.color_table = crate::cmd::lut_profiles::ColorTable::NotSupported;
-            l.table_error = "its colour space (9) is one LightCraft doesn't know".into();
+            l.table_error = concat!("its colour space (9) is one ", crate::product::name!(), " doesn't know").into();
         }
         let mut s = json!({"profile": {"look": {"name": "Fixed", "uuid": "cc", "amount": 40.0}}});
         let (r, _) = apply(&mut s, std::slice::from_ref(&fixed)).unwrap();
         assert_eq!(s["profile"]["amount"], json!(100.0));
         assert_eq!(
             report(&s["profile"]["look"], &r, std::slice::from_ref(&fixed)).as_deref(),
-            Some("Profile “Fixed” (its colour table can't be used: its colour space (9) is one LightCraft doesn't know)")
+            Some(concat!("Profile “Fixed” (its colour table can't be used: its colour space (9) is one ", crate::product::name!(), " doesn't know)"))
         );
         // one whose colour table is read and applied has nothing to say
         if let Some(l) = fixed.look.as_mut() {

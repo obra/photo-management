@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::product::NAME;
 use lightcraft_catalog::{MediaKind, Op, Photo, Source};
 use serde_json::{Value, json};
 
@@ -1469,7 +1470,7 @@ mod tests {
         assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "another file at the path is read as any file");
         info.content_hash = Some("dng".into());
         info.generated_dng = false;
-        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "a DNG not written by LightCraft says what it holds");
+        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "a DNG not written by {NAME} says what it holds");
 
         assert!(!converted_dng(&cat, &dup), "no origin recorded");
         let mut converted = dup.clone();

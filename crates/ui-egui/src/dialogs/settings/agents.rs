@@ -4,6 +4,8 @@
 //! `ui.key`) can't change them either: an agent in the window must not change its own folders or
 //! port. A change applies at once, as on every Settings page.
 
+use lightcraft_engine::product;
+
 use super::widgets::hint;
 use super::{LightcraftApp, Tokens};
 
@@ -11,18 +13,25 @@ use super::{LightcraftApp, Tokens};
 #[cfg(not(target_arch = "wasm32"))]
 const PAGE: &str = "integrations";
 
+/// How an AI app reaches this one: two programs it starts itself, with no switch to set here.
+#[cfg(not(target_arch = "wasm32"))]
+const AGENTS_HINT: &str = concat!(
+    "AI apps that speak MCP work with a library without a window: have them start ",
+    product::cli!(),
+    " mcp. To let one work in the open window, start ",
+    product::name!(),
+    " with --control 7980 and give the AI app ",
+    product::cli!(),
+    " mcp --connect 7980."
+);
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn agents_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     use craft::ui::patterns::preferences::SettingsDraft;
     use serde_json::{Value, json};
     if !app.agents.mcp_flag() {
-        // LightCraft had no agent consent of its own before the launcher's switch, so without the
-        // flag there is nothing to set here.
-        hint(
-            ui,
-            t,
-            "AI apps reach the open LightCraft window once ArtCraft Launcher › Settings › AI agents is available on this computer. Until then they work with LightCraft without a window.",
-        );
+        // the switch for the open window is LightCraft's launcher's, which doesn't know this app
+        hint(ui, t, AGENTS_HINT);
         return;
     }
     let mut draft = SettingsDraft::default();
@@ -83,7 +92,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
         app.agents =
-            crate::agents::Agents::new(AgentLink::new(Some(dir.clone()), "LightCraft test"), AgentSwitch::fixed(true, false), Some(dir.clone()));
+            crate::agents::Agents::new(AgentLink::new(Some(dir.clone()), concat!(product::name!(), " test")), AgentSwitch::fixed(true, false), Some(dir.clone()));
         let mut wider = app.agents.settings().clone();
         wider.read_root = "/everything".into();
 

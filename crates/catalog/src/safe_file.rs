@@ -40,6 +40,8 @@ use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lightcraft_product::NAME;
+
 /// Open the regular file at `path` when it is no larger than `max` bytes, returning it and its length.
 /// A link to a device or a FIFO is refused without blocking.
 pub fn open_regular_max(path: impl AsRef<Path>, max: u64) -> io::Result<(File, u64)> {
@@ -1022,7 +1024,7 @@ pub fn open_regular(path: &Path, opts: &OpenOptions) -> io::Result<Option<File>>
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "{} is a link or not a regular file; LightCraft won't read or write a library file through one. Remove it or put the real file there.",
+                "{} is a link or not a regular file; {NAME} won't read or write a library file through one. Remove it or put the real file there.",
                 path.display()
             ),
         )

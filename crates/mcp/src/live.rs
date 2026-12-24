@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use lightcraft_engine::product::PROGRAM;
 use craft_control::agents::{self, Consent, HeadlessFolders, LaunchFn, Route};
 pub use craft_control::agents::{LAUNCH_TIMEOUT, WhenAppClosed, mcp_flag};
 use lightcraft_engine::agent_settings;
@@ -27,13 +28,14 @@ use serde_json::{Value, json};
 use crate::window::WindowConnection;
 use crate::{Backend, Headless, ProgressHook};
 
-/// The id the ArtCraft Launcher's app list names LightCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "lightcraft";
+/// The id the ArtCraft Launcher's app list would name this app by: a consent given to LightCraft there doesn't
+/// open this app's window.
+pub const LAUNCHER_APP_ID: &str = PROGRAM;
 /// The app's name in the lookup's messages and in its default agent folder,
 /// `Documents/ArtCraft/Agents/LightCraft`.
-pub const APP_NAME: &str = "LightCraft";
+pub const APP_NAME: &str = lightcraft_engine::product::NAME;
 /// The desktop app's file name beside the CLI (without `.exe`).
-const APP_EXE: &str = "lightcraft";
+const APP_EXE: &str = PROGRAM;
 
 /// Makes the session a headless call works in (the CLI's files, `--demo`, `--library`).
 pub type OpenHeadlessFn = Box<dyn Fn() -> Result<Headless, String> + Send + Sync>;
@@ -59,7 +61,7 @@ pub fn agent_folders(dir: Option<&Path>, default_folder: Option<&Path>) -> Value
     let mut answer = agents::folders_answer(&settings.folders_with(default_folder));
     answer["confined"] = json!(false);
     answer["note"] =
-        json!("LightCraft does not restrict agents to these folders yet: open files from read_folder and save to write_folder yourself.");
+        json!(concat!(lightcraft_engine::product::name!(), " does not restrict agents to these folders yet: open files from read_folder and save to write_folder yourself."));
     answer
 }
 
@@ -120,7 +122,7 @@ impl WindowClient {
             *conn = None;
             *conn = Some(WindowConnection::sign_in(self.addr, &self.token)?);
         }
-        let Some(client) = conn.as_mut() else { return Err("no connection to LightCraft".into()) };
+        let Some(client) = conn.as_mut() else { return Err(concat!("no connection to ", lightcraft_engine::product::name!()).into()) };
         run(client)
     }
 }
@@ -229,12 +231,8 @@ impl Backend for Live {
                         format!(
                             "`{method}` needs the {app} window, and this MCP session works without one: a session that started without a window keeps working without one. Restart the MCP server once {app} is open."
                         )
-                    } else if !agents::mcp_flag() {
-                        format!("`{method}` needs the desktop app: start `lightcraft --control 7980` and run the MCP server with `--connect`")
                     } else {
-                        format!(
-                            "`{method}` needs the {app} window, and agents can't use it now: turn {app} on in ArtCraft Launcher › Settings › AI agents, open {app}, and then restart the MCP server: a session that started without a window keeps working without one."
-                        )
+                        format!("`{method}` needs the desktop app: start `{PROGRAM} --control 7980` and run the MCP server with `--connect`")
                     });
                 }
                 let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
@@ -276,7 +274,7 @@ impl Backend for Live {
     }
 
     fn describe(&self) -> String {
-        "the open LightCraft window while it accepts agents, otherwise headless".into()
+        concat!("the open ", lightcraft_engine::product::name!(), " window while it accepts agents, otherwise headless").into()
     }
 
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
@@ -369,7 +367,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        write_connection(dir, &Connection::new(port, token_file, "LightCraft test")).unwrap();
+        write_connection(dir, &Connection::new(port, token_file, concat!(lightcraft_engine::product::name!(), " test"))).unwrap();
     }
 
     fn live(dir: &Path, allowed: fn() -> bool, when_closed: Option<WhenAppClosed>) -> Live {
@@ -422,7 +420,7 @@ mod tests {
         publish(&dir, port, TOKEN);
 
         let err = live(&dir, || true, Some(WhenAppClosed::Error)).call("ui.inspect", json!({})).unwrap_err();
-        assert!(err.contains("LightCraft"), "{err}");
+        assert!(err.contains(lightcraft_engine::product::NAME), "{err}");
 
         let mut headless = live(&dir, || true, Some(WhenAppClosed::Headless));
         assert!(headless.call("engine.execute", json!({"command": "library.select", "params": {"ids": []}})).is_ok());
@@ -430,7 +428,7 @@ mod tests {
     }
 
     /// While the switch is off the session works without a window, so the window-only tools are not
-    /// listed and calling one says how to get a window, not how to connect to one. With the
+    /// listed and calling one says how to connect to a window. With the
     /// switch on and a window open they are listed.
     #[test]
     fn without_the_switch_the_window_only_tools_are_not_offered() {
@@ -444,8 +442,7 @@ mod tests {
         let listed = names(&mut off);
         assert!(!listed.iter().any(|n| n == "click" || n == "ui_screenshot"), "{listed:?}");
         let err = off.call("ui.screenshot", json!({})).unwrap_err();
-        assert_eq!(err.contains("ArtCraft Launcher"), agents::mcp_flag(), "{err}");
-        assert_eq!(err.contains("--connect"), !agents::mcp_flag(), "{err}");
+        assert!(err.contains("--connect") && !err.contains("Launcher"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
 
         let dir = temp("switch-tools");

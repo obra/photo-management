@@ -13,6 +13,7 @@
 //! 4. 28 bytes: `u32` primaries, `u32` transfer curve, `u32` gamut handling, `f64` least and
 //!    `f64` greatest Amount (fractions: 0 and 2 are an Amount of 0–200 %).
 
+use lightcraft_product::NAME;
 use super::{ColorTable, Gamut, TablePrimaries, TableTransfer};
 use crate::lut::Lut3d;
 
@@ -111,7 +112,7 @@ fn unpack(text: &str) -> Result<(Vec<u8>, usize), String> {
     let header: Vec<u32> = (0..4).filter_map(|i| u32_at(&data, i * 4)).collect();
     let [a, b, c, n] = header[..] else { return Err("it is too short to hold its header".into()) };
     if (a, b, c) != (1, 1, 3) {
-        return Err(format!("its header ({a}, {b}, {c}) is of a kind LightCraft doesn't know"));
+        return Err(format!("its header ({a}, {b}, {c}) is of a kind {NAME} doesn't know"));
     }
     let n = n as usize;
     if !GRID.contains(&n) {
@@ -128,9 +129,9 @@ fn unpack(text: &str) -> Result<(Vec<u8>, usize), String> {
 fn facts(text: &str, data: &[u8], n: usize) -> Result<ColorTable, String> {
     let tail_at = HEADER + n * n * n * 6;
     let field = |i: usize| u32_at(data, tail_at + i * 4).unwrap_or(u32::MAX);
-    let primaries = TablePrimaries::from_code(field(0)).ok_or_else(|| format!("its colour space ({}) is one LightCraft doesn't know", field(0)))?;
-    let transfer = TableTransfer::from_code(field(1)).ok_or_else(|| format!("its tone curve ({}) is one LightCraft doesn't know", field(1)))?;
-    let gamut = Gamut::from_code(field(2)).ok_or_else(|| format!("its gamut handling ({}) is one LightCraft doesn't know", field(2)))?;
+    let primaries = TablePrimaries::from_code(field(0)).ok_or_else(|| format!("its colour space ({}) is one {NAME} doesn't know", field(0)))?;
+    let transfer = TableTransfer::from_code(field(1)).ok_or_else(|| format!("its tone curve ({}) is one {NAME} doesn't know", field(1)))?;
+    let gamut = Gamut::from_code(field(2)).ok_or_else(|| format!("its gamut handling ({}) is one {NAME} doesn't know", field(2)))?;
     let (lo, hi) = (f64_at(data, tail_at + 12).unwrap_or(f64::NAN), f64_at(data, tail_at + 20).unwrap_or(f64::NAN));
     if !(lo.is_finite() && hi.is_finite() && 0.0 <= lo && lo <= hi) {
         return Err(format!("its Amount range ({lo} to {hi}) isn't a range"));

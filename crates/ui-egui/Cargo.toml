@@ -51,11 +51,11 @@ lightcraft-gpu = { workspace = true, features = ["test-support"] }
 pollster = { workspace = true }
 
 [build-dependencies]
+lightcraft-product = { workspace = true }
 serde_json = { workspace = true }
 toml = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-update = { workspace = true }
 # Agents in the open window: the agent link host and the Settings › AI Agents page.
 craft = { workspace = true, features = ["automation-agents"] }
 

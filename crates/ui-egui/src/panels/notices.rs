@@ -30,7 +30,7 @@ pub const DRIVE_ALMOST_FULL: &str = "Drive almost full";
 /// Heading of a notice about the graphics processor or the window's graphics.
 pub const GRAPHICS_PROBLEM: &str = "Graphics problem";
 /// Heading of the notice that the last session ended without a clean exit.
-pub const CLOSED_UNEXPECTEDLY: &str = "LightCraft closed unexpectedly";
+pub const CLOSED_UNEXPECTEDLY: &str = concat!(lightcraft_engine::product::name!(), " closed unexpectedly");
 /// Heading of the notice that the session's exit could not be recorded.
 pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
 /// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
