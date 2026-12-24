@@ -94,7 +94,7 @@ use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_o
 use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
 #[cfg(test)]
 use prefs::{load_prefs_at, write_atomic};
-use session::{open_session, services};
+use session::{open_session, other_library, services};
 
 /// Reverse-DNS app id of the selected channel: Wayland app id, `.desktop` file and icon name
 /// (see [`lightcraft_ui_egui::channel`]).
@@ -728,6 +728,7 @@ fn main() -> eframe::Result {
                     .as_ref()
                     .filter(|_| window_device && lightcraft_engine::gpu::enabled())
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
+                let other_library = other_library(in_memory, &launch);
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -758,6 +759,9 @@ fn main() -> eframe::Result {
                 app.integrated_titlebar = cfg!(target_os = "macos");
                 app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
                 app.notices.extend(launch_notices);
+                if let Some(found) = &other_library {
+                    notices::offer_other_library(&mut app, found);
+                }
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 #[cfg(all(unix, not(target_os = "macos")))]

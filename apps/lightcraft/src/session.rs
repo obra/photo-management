@@ -292,6 +292,17 @@ pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) ->
     (s, problem)
 }
 
+/// LightCraft's library, when this start is about to make this app's first one in the default place. Asked before
+/// [`open_session`], which makes it.
+pub(crate) fn other_library(in_memory: bool, launch: &Launch) -> Option<std::path::PathBuf> {
+    match launch {
+        Launch::Open { dir: Some(dir), remembered: false, .. } if !in_memory && lightcraft_engine::library::default_dir().as_ref() == Some(dir) => {
+            lightcraft_engine::product::other_library()
+        }
+        _ => None,
+    }
+}
+
 /// The persistent library session, or with `--memory` an in-memory one (demo photos).
 ///
 /// If the library can't be opened the session is empty and in memory — never seeded with the

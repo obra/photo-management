@@ -16,7 +16,7 @@ pub enum StartupView {
 }
 
 /// What the desktop app opens at launch (Settings ▸ General ▸ At launch; issue #1290). `--library`
-/// and `LIGHTCRAFT_LIBRARY` come first either way.
+/// and `TESTSTRIP_LIBRARY` come first either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LaunchLibrary {

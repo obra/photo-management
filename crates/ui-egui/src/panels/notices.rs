@@ -8,6 +8,7 @@
 
 use egui::RichText;
 use lightcraft_engine::library::{LibraryWarning, LibraryWarningKind};
+use lightcraft_engine::product;
 
 use crate::theme::Tokens;
 use crate::widgets::WidgetHit;
@@ -40,6 +41,9 @@ pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 /// row can show twice in the menu bar.
 pub const SYSTEM_MENU_ROW_SHOWN: &str = "System menu row shown twice";
 
+/// Heading of the offer to open the library of the app this one is a fork of.
+pub const OTHER_LIBRARY: &str = "Another library found";
+
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -64,6 +68,22 @@ impl Notice {
         };
         Self::new(heading, warning.text)
     }
+}
+
+/// First start beside LightCraft: say that its library (`product::other_library`) is there and put it in File ▸ Open
+/// Recent Library. Nothing opens it but the person, who is told what that means for LightCraft.
+pub fn offer_other_library(app: &mut LightcraftApp, found: &std::path::Path) {
+    let path = found.to_string_lossy();
+    crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &path);
+    app.notices.push(Notice::new(
+        OTHER_LIBRARY,
+        crate::i18n::tr_format!(
+            "There is a {other} library here: {path}\n\n{app} keeps a library of its own and has not changed that one. To work on it here instead, choose File › Open Recent Library. {app} then upgrades it, and {other} may no longer open it.",
+            other = product::UPSTREAM,
+            path = path,
+            app = product::NAME
+        ),
+    ));
 }
 
 /// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has
