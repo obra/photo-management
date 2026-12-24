@@ -97,12 +97,14 @@ fn mix(key: u128) -> u64 {
     x ^ (x >> 32)
 }
 
-fn shard_of(key: u128) -> usize {
+/// Which part of a table a key is in.
+pub(super) fn shard_of(key: u128) -> usize {
     (mix(key) >> 56) as usize
 }
 
+/// One part of a table.
 #[derive(Default)]
-struct Shard {
+pub(super) struct Shard {
     entries: Vec<Entry>,
     /// Positions in `entries`, found by hash and then by looking on (open addressing); [`EMPTY`] where there is none.
     slots: Vec<u16>,
@@ -134,49 +136,54 @@ impl Shard {
         self.find(key).ok().and_then(|(_, p)| self.entries.get(p))
     }
 
-    /// Room for `more` pictures. The list grows by an eighth and the slots by half, not by doubling: the spare room would
-    /// cost more than the copying does.
-    fn reserve(&mut self, more: usize) {
+    /// Room for `more` pictures. The list grows by a sixteenth and the slots by half, not by doubling: the spare room
+    /// would cost more than the copying does. Whether the slots are new ones.
+    pub fn reserve(&mut self, more: usize) -> bool {
+        let more = more.min(SHARD_MAX);
         let want = self.entries.len() + more;
         if want > self.entries.capacity() {
-            self.entries.reserve_exact(more.max(self.entries.len() / 8).max(4));
+            self.entries.reserve_exact(more.max(self.entries.len() / 16).max(4));
         }
-        if want * 5 >= self.slots.len() * 4 {
-            let slots = (want * 3 / 2 + 8).max(want * 5 / 4 + 2);
-            self.slots = vec![EMPTY; slots];
-            for p in 0..self.entries.len() {
-                let Some(key) = self.entries.get(p).map(|e| e.key) else { break };
-                self.settle(key, p);
+        if want * 5 < self.slots.len() * 4 {
+            return false;
+        }
+        self.slots = vec![EMPTY; want * 3 / 2 + 8];
+        for p in 0..self.entries.len() {
+            // (each has one entry, so what is found is a free slot)
+            if let Some(Err(at)) = self.entries.get(p).map(|e| self.find(e.key))
+                && let Some(slot) = self.slots.get_mut(at)
+            {
+                *slot = p as u16;
             }
         }
+        true
     }
 
-    /// Put `key`, known not to have one, into a slot.
-    fn settle(&mut self, key: u128, position: usize) {
-        if let Err(at) = self.find(key)
-            && let Some(s) = self.slots.get_mut(at)
-        {
-            *s = position as u16;
-        }
-    }
-
-    fn put(&mut self, key: u128, held: Held) -> Result<Option<Held>, Full> {
-        if let Ok((_, p)) = self.find(key)
-            && let Some(e) = self.entries.get_mut(p)
-        {
-            return Ok(Some(std::mem::replace(e, Entry::new(key, held)).held()));
-        }
+    /// Returns what was there before.
+    pub fn put(&mut self, key: u128, held: Held) -> Result<Option<Held>, Full> {
+        let mut free = match self.find(key) {
+            Ok((_, p)) => return Ok(self.entries.get_mut(p).map(|e| std::mem::replace(e, Entry::new(key, held)).held())),
+            Err(free) => free,
+        };
         if self.entries.len() >= SHARD_MAX {
             return Err(Full);
         }
-        self.reserve(1);
-        self.settle(key, self.entries.len());
+        if self.reserve(1) {
+            free = self.find(key).err().unwrap_or(free);
+        }
+        if let Some(slot) = self.slots.get_mut(free) {
+            *slot = self.entries.len() as u16;
+        }
         self.entries.push(Entry::new(key, held));
         Ok(None)
     }
 
-    fn take(&mut self, key: u128) -> Option<Held> {
+    /// Drop `key`, if it is `at` that place (anywhere, without one).
+    pub fn take(&mut self, key: u128, at: Option<Place>) -> Option<Held> {
         let (slot, position) = self.find(key).ok()?;
+        if at.is_some_and(|place| !self.entries.get(position).is_some_and(|e| e.held().at(place))) {
+            return None;
+        }
         self.free(slot);
         // the last one moves into the gap
         let last = self.entries.len().checked_sub(1)?;
@@ -188,9 +195,24 @@ impl Shard {
         }
         let gone = self.entries.swap_remove(position);
         if self.entries.capacity() > self.entries.len() * 2 + 64 {
-            self.entries.shrink_to(self.entries.len() + self.entries.len() / 8);
+            self.trim();
         }
         Some(gone.held())
+    }
+
+    /// Change `key`'s entry in place, if `change` returns another one. Returns (before, after).
+    pub fn change(&mut self, key: u128, change: impl FnOnce(&Held) -> Option<Held>) -> Option<(Held, Held)> {
+        let (_, position) = self.find(key).ok()?;
+        let entry = self.entries.get_mut(position)?;
+        let before = entry.held();
+        let after = change(&before)?;
+        *entry = Entry::new(key, after);
+        Some((before, after))
+    }
+
+    /// Give back room that is not needed.
+    pub fn trim(&mut self) {
+        self.entries.shrink_to(self.entries.len() + self.entries.len() / 16);
     }
 
     /// Empty a slot, moving up what was pushed past it, so that every key is still found from its home on.
@@ -281,10 +303,7 @@ impl Table {
     /// Drop `key`, if it is `at` that place (anywhere, without one).
     pub fn take(&self, key: u128, at: Option<Place>) -> Option<Held> {
         let mut shard = self.write(shard_of(key));
-        if at.is_some_and(|place| !shard.get(key).is_some_and(|e| e.held().at(place))) {
-            return None;
-        }
-        let gone = shard.take(key)?;
+        let gone = shard.take(key, at)?;
         self.tally(Some(&gone), None);
         Some(gone)
     }
@@ -292,11 +311,7 @@ impl Table {
     /// Change `key`'s entry in place, if `change` returns another one. Returns (before, after).
     pub fn change(&self, key: u128, change: impl FnOnce(&Held) -> Option<Held>) -> Option<(Held, Held)> {
         let mut shard = self.write(shard_of(key));
-        let (_, p) = shard.find(key).ok()?;
-        let entry = shard.entries.get_mut(p)?;
-        let before = entry.held();
-        let after = change(&before)?;
-        *entry = Entry::new(key, after);
+        let (before, after) = shard.change(key, change)?;
         self.tally(Some(&before), Some(&after));
         Some((before, after))
     }
@@ -316,20 +331,9 @@ impl Table {
         }
     }
 
-    /// Put many at once, as they are read from an index file: neighbours are mostly in one part. Nothing is counted
-    /// until [`Self::recount`].
-    pub fn fill(&self, count: usize, rows: impl Iterator<Item = (u128, Held)>) {
-        let mut rows = rows.peekable();
-        while let Some(first) = rows.peek().map(|(key, _)| shard_of(*key)) {
-            let mut shard = self.write(first);
-            if shard.entries.is_empty() {
-                shard.reserve(count.min(SHARD_MAX));
-            }
-            while let Some((key, held)) = rows.next_if(|(key, _)| shard_of(*key) == first) {
-                // (a file that holds more than fits was not written by this store: the rest is left out)
-                let _ = shard.put(key, held);
-            }
-        }
+    /// Work on one part directly, as when a store is opened. Nothing is counted until [`Self::recount`].
+    pub fn edit(&self, shard: usize, work: impl FnOnce(&mut Shard)) {
+        work(&mut self.write(shard));
     }
 
     /// Count everything again, and tell `each` about it.

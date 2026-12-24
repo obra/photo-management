@@ -193,6 +193,15 @@ impl Row {
         out.extend_from_slice(&r);
     }
 
+    /// The key of an encoded row.
+    pub fn key(r: &[u8; ROW]) -> u128 {
+        u128_at(r, 0)
+    }
+
+    pub fn kind(r: &[u8; ROW]) -> Kind {
+        if r[35] >> 4 == 0 { Kind::Thumb } else { Kind::Cull }
+    }
+
     /// (`held.slot` is 0: the caller finds it from `seq`.)
     pub fn decode(r: &[u8; ROW]) -> Row {
         let what = match r[34] {
@@ -209,8 +218,7 @@ impl Row {
             used: u16::from_le_bytes([r[32], r[33]]),
             class: Class::from_bits(r[35]),
         };
-        let kind = if r[35] >> 4 == 0 { Kind::Thumb } else { Kind::Cull };
-        Row { what, kind, seq: u32::from_le_bytes([r[16], r[17], r[18], r[19]]), key: u128_at(r, 0), held }
+        Row { what, kind: Row::kind(r), seq: u32::from_le_bytes([r[16], r[17], r[18], r[19]]), key: Row::key(r), held }
     }
 }
 

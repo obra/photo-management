@@ -13,7 +13,7 @@ use super::format::{
     parse_index_name,
 };
 use super::read::Walk;
-use super::table::{Held, Table};
+use super::table::{Held, SHARDS, Table, shard_of};
 use super::write::{Log, Open, Writer};
 use super::{Access, Clock, Kind, OpenError, Options, Pack, PackStore, Why};
 
@@ -30,6 +30,7 @@ const MAX_PACK: u32 = 2 << 30;
 const SCAN_READ: usize = 64 << 10;
 /// From this many bytes of packs, or of index, more than one thread reads.
 const MANY_BYTES: u64 = 8 << 20;
+const THREADS: usize = 8;
 /// How often a store that only reads looks again when the files change under it.
 const TRIES: usize = 3;
 
@@ -139,7 +140,7 @@ fn frames(bytes: &[u8]) -> Option<(Vec<Frame<'_>>, Vec<Frame<'_>>, usize)> {
 
 /// Run `work` on every item, on a few threads when `many`.
 fn on_threads<T: Sync, R: Send>(items: &[T], many: bool, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = if many { std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 };
+    let threads = if many { std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS)) } else { 1 };
     if threads < 2 || items.len() < 2 {
         return items.iter().map(work).collect();
     }
@@ -167,16 +168,12 @@ impl Index {
     fn read(bytes: &[u8], day: u16, packs: &Packs) -> Option<Index> {
         let (whole, changes, end) = frames(bytes)?;
         let tables = new_tables();
-        let place = |row: &[u8; ROW]| {
-            let row = Row::decode(row);
-            packs.place(&row).map(|held| (row, held))
-        };
-        let good = on_threads(&whole, bytes.len() as u64 > MANY_BYTES, |frame| {
-            // (a frame holds pictures of one kind)
-            let kind = frame.rows().first().map_or(Kind::Thumb, |r| Row::decode(r).kind);
+        let many = bytes.len() as u64 > MANY_BYTES;
+        let good = on_threads(&whole, many, |frame| {
             let good = frame.is_whole();
-            if good {
-                tables[kind.index()].fill(frame.rows().len(), frame.rows().iter().filter_map(place).map(|(row, held)| (row.key, held)));
+            // (each of these holds one part of the table of one kind, but nothing breaks if it doesn't)
+            for rows in frame.rows().chunk_by(|a, b| part_of(a) == part_of(b)).filter(|_| good) {
+                replay(&tables, rows, packs);
             }
             good
         });
@@ -189,29 +186,45 @@ impl Index {
             // (they only go up)
             index.next = frame.next;
         }
-        for frame in &changes {
-            index.changes += frame.rows().len() as u64;
-            for (row, held) in frame.rows().iter().map(|r| (Row::decode(r), place(r))) {
-                index.apply(&row, held.map(|h| h.1));
-            }
+        // Rows of one key have to be followed in order. Sorted (and copied) by part of the table they are, and it goes four
+        // times faster than jumping about in both.
+        let mut parts = vec![Vec::new(); 2 * SHARDS];
+        for row in changes.iter().flat_map(Frame::rows) {
+            index.changes += 1;
+            parts[part_of(row)].push(*row);
         }
+        on_threads(&parts, many, |rows| replay(&index.tables, rows, packs));
         Some(index)
     }
+}
 
-    /// `held` is the row's place, if there is still such a place.
-    fn apply(&self, row: &Row, held: Option<Held>) {
-        let table = &self.tables[row.kind.index()];
-        match (row.what, held) {
-            (What::Put, Some(held)) => drop(table.put(row.key, held)),
-            // (its pack has gone: so has the picture, unless the pack's successor is found to hold it)
-            (What::Put, None) => drop(table.take(row.key, None)),
-            (What::Drop, Some(held)) => drop(table.take(row.key, Some(held.place()))),
-            (What::Class, Some(held)) => {
-                table.change(row.key, |h| (h.place() == held.place()).then_some(Held { class: held.class, ..*h }));
+/// Which part of which table a row is about.
+fn part_of(row: &[u8; ROW]) -> usize {
+    Row::kind(row).index() * SHARDS + shard_of(Row::key(row))
+}
+
+/// Do what `rows` say, which are all about one part of one table.
+fn replay(tables: &[Table; 2], rows: &[[u8; ROW]], packs: &Packs) {
+    let Some(part) = rows.first().map(part_of) else { return };
+    tables[part / SHARDS].edit(part % SHARDS, |shard| {
+        shard.reserve(rows.len());
+        for row in rows {
+            let row = Row::decode(row);
+            // the row's place, if there is still such a place
+            match (row.what, packs.place(&row)) {
+                // (a file that holds more than fits was not written by this store: the rest is left out)
+                (What::Put, Some(held)) => drop(shard.put(row.key, held)),
+                // (its pack has gone: so has the picture, unless the pack's successor is found to hold it)
+                (What::Put, None) => drop(shard.take(row.key, None)),
+                (What::Drop, Some(held)) => drop(shard.take(row.key, Some(held.place()))),
+                (What::Class, Some(held)) => {
+                    shard.change(row.key, |h| (h.place() == held.place()).then_some(Held { class: held.class, ..*h }));
+                }
+                (What::Drop | What::Class, None) => {}
             }
-            (What::Drop | What::Class, None) => {}
         }
-    }
+        shard.trim();
+    });
 }
 
 /// A record found in a pack.
@@ -340,13 +353,15 @@ impl Contents {
         next.seq = next.seq.max(packs.0.last().map_or(0, |p| p.name.seq).saturating_add(1));
         let mut contents = Contents { tables, packs, log, unfinished: Vec::new(), torn: false, next, next_index };
         contents.look_beyond(&covered, today)?;
+        let mut live = vec![0; contents.packs.0.len()];
         for table in &contents.tables {
             table.recount(|held| {
-                if let Some(pack) = contents.packs.0.get(held.slot as usize) {
-                    pack.live.fetch_add(held.size(), Ordering::Relaxed);
+                if let Some(live) = live.get_mut(held.slot as usize) {
+                    *live += held.size();
                 }
             });
         }
+        contents.packs.0.iter().zip(live).for_each(|(pack, live)| pack.live.store(live, Ordering::Relaxed));
         Ok(contents)
     }
 

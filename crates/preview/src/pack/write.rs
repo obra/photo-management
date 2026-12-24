@@ -405,7 +405,7 @@ impl PackStore {
     fn keep_up(&self, w: &mut Writer, kind: Kind, added: u64) -> Result<(), PackError> {
         if w.waiting.len() >= WAITING_ROWS * ROW {
             self.write_rows(w)?;
-            if w.log.as_ref().is_some_and(|log| log.changes > 2 * self.many_changes()) {
+            if w.log.as_ref().is_some_and(|log| log.changes > self.many_changes()) {
                 self.write_index(w)?;
             }
         }
