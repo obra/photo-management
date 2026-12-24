@@ -917,6 +917,41 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
     prepared.items = items;
 }
 
+/// The record of a photo added where it is (`ingest.start`): what [`commit_batch`] makes of a file that stays in place,
+/// from facts that were read already.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn photo_in_place(
+    s: &Session,
+    id: PhotoId,
+    path: String,
+    info: crate::media::ProbeInfo,
+    sidecar: Option<crate::sidecar::SidecarData>,
+    opts: &ImportOptions,
+    now: &str,
+) -> Photo {
+    let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+    let mut p = Photo::new(id, Source::File { path }, &name, &info.format, info.width, info.height, now);
+    p.kind = info.kind;
+    p.file_size = info.file_size;
+    p.as_shot_wb = info.as_shot_wb;
+    p.content_hash = info.content_hash;
+    p.embedded_lens = info.embedded_lens.map(Box::new);
+    p.proraw_local_tone = info.proraw_local_tone;
+    p.set_preview_only(info.preview_only);
+    let file = FileFacts {
+        meta: info.meta,
+        captured: info.captured,
+        orientation: info.orientation,
+        stated_orientation: info.stated_orientation,
+        sidecar,
+        proraw_local_tone: info.proraw_local_tone,
+        camera_detail: info.camera_detail,
+    };
+    start_from_file(s, &mut p, file, now, &mut false);
+    apply_import_metadata(s, opts, &mut p);
+    p
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.

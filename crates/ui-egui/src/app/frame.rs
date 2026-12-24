@@ -1,6 +1,6 @@
 use super::completion::Snapshot;
 use super::{
-    LightcraftApp, drop_overlay, export_task, focus_scan, import, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
+    LightcraftApp, drop_overlay, export_task, focus_scan, import, ingest, lightroom_import, merge, monotonic_ms, panels, pick, recheck, shortcuts,
     slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use crate::startup;
@@ -194,6 +194,7 @@ impl LightcraftApp {
         panels::faces::pump_background(self, ctx, now);
         panels::locations::pump(self, ctx, now);
         focus_scan::pump(self, ctx, now);
+        ingest::pump(self, ctx, now);
         // auto import: list the watched folder every few seconds (on a worker thread: it may be on
         // a network share), then import what's new like any import (also on a worker thread)
         // a folder that couldn't be read stops being one once another is watched (or none)

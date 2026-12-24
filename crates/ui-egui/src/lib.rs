@@ -36,6 +36,7 @@ mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+mod ingest;
 pub mod lens_db;
 pub mod library_open;
 pub mod lightroom_import;
@@ -845,6 +846,8 @@ pub struct Caches {
     pub faces_scan_revisions: u64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
+    /// When to ask an import in place again (`ingest::pump`).
+    pub ingest_next_pump: f64,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
     pub last_input: f64,
     /// The pace the face scan was last given, and whether the window was in front then (for `ui.inspect`).

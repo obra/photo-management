@@ -255,6 +255,15 @@ every indeterminate progress bar's sweep stands still; fades (toasts, the slides
 file, on a background job (activity kind `focus`); `wait: true` returns the run's counts when done. The app calls
 `focus.pump {pace}` every frame to drive it.
 
+`ingest.start {paths, exclude?, keywords?, album?, wait?}` adds the photos in whole folders where they are, for archives
+of any size: only the start of each file is read, each drive has readers of its own, and a record beside the library
+(`ingests/<id>.jsonl`) says what became of every file, so an import that is cut short goes on where it was. It runs on a
+background job (activity kind `ingest`) that the app drives with `ingest.pump {budgetMs?}` every frame; `wait: true`
+returns when it is done. `ingest.state` says how it stands (`found` = `added` + `here` + `refused` + `waiting` at any
+moment), `ingest.pause`, `ingest.resume {id?}` and `ingest.cancel` steer it, `ingest.sessions` lists every import of the
+library, `ingest.report {id, format?}` names every file that was not added and why (`json`, `text` or `csv`), and
+`ingest.retry {id}` reads those again. One `edit.undo` takes out everything an import added.
+
 With several photos selected, the Info panel's Show Metadata For is `view.infoSelectedPhotos {on?}` (no `on`, or
 `on: null`, toggles; any other value that is not true or false is refused; replies `{on}`;
 `settings.infoSelectedPhotos`): off (Target Photo) shows the active photo's values and saves edits to it alone, on (Selected Photos, the default)
