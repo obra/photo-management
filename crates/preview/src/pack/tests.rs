@@ -10,7 +10,7 @@ use super::format::{INDEX_HEADER, PACK_HEADER, RECORD};
 use super::open::World;
 use super::table::{Held, Table};
 use super::write::Role;
-use super::{Access, Class, Kind, KindOptions, OpenError, Options, PackError, PackStore, Room, Tidied, Why};
+use super::{Access, Class, Kind, KindOptions, MAX_OPEN, OpenError, Options, PackError, PackStore, Room, Tidied, Why};
 use crate::{Hash128, hash_bytes};
 
 /// A folder of the test's own, gone when it ends.
@@ -33,6 +33,16 @@ impl Folder {
 
     fn lose_index(&self) {
         self.files("index-").iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    }
+
+    /// All its files, to be put back later: what is there when a process is killed now, or what a backup holds.
+    fn copy(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        self.files("").into_iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect()
+    }
+
+    fn put_back<'a>(&self, files: impl IntoIterator<Item = &'a (PathBuf, Vec<u8>)>) {
+        self.files("").iter().for_each(|f| std::fs::remove_file(f).unwrap());
+        files.into_iter().for_each(|(f, bytes)| std::fs::write(f, bytes).unwrap());
     }
 
     fn pack_bytes(&self) -> u64 {
@@ -88,6 +98,11 @@ const NO_LIMIT: u64 = u64::MAX;
 /// Open the store as it is, but for waiting until the disk has everything.
 fn open(dir: &Folder, options: &Options) -> PackStore {
     PackStore::open_in(world(Faulty::after(Trouble::Killed, i64::MAX)).0, &dir.0, options).unwrap()
+}
+
+fn drop_and_open(store: PackStore, dir: &Folder, options: &Options) -> PackStore {
+    drop(store);
+    open(dir, options)
 }
 
 fn tidy_all(store: &PackStore) -> Tidied {
@@ -610,6 +625,10 @@ fn damage_costs_the_damaged_picture_and_no_other() {
         for n in 0..KEYS {
             assert_eq!(store.contains(Kind::Cull, key(n)), model.has(&store, Kind::Cull, n), "what can't be read is not said to be there");
         }
+        let store = drop_and_open(store, &dir, &options);
+        for n in 0..KEYS {
+            assert_eq!(store.contains(Kind::Cull, key(n)), model.has(&store, Kind::Cull, n), "nor after a restart");
+        }
         // made again, and the damage is gone with the pack that had it
         (0..KEYS).filter(|n| !store.contains(Kind::Cull, key(*n))).for_each(|n| model.put(&store, Kind::Cull, n, 90, Class::Rest).unwrap());
         model.check(&store, KEYS);
@@ -747,7 +766,8 @@ fn files_of_a_later_format_are_left_alone() {
 #[test]
 fn moved_pictures_do_not_mix_with_new_ones() {
     let dir = Folder::new("roles");
-    let store = open(&dir, &options(NO_LIMIT, 4 << 10));
+    let options = options(NO_LIMIT, 4 << 10);
+    let store = open(&dir, &options);
     let mut model = Model::default();
     for n in 0..40 {
         model.put(&store, Kind::Thumb, n, 400, Class::Rest).unwrap();
@@ -755,11 +775,18 @@ fn moved_pictures_do_not_mix_with_new_ones() {
     for n in (0..40).filter(|n| n % 2 == 0) {
         model.remove(&store, Kind::Thumb, n).unwrap();
     }
+    store.set_class(Kind::Thumb, &[key(1)], Class::Keep);
     assert!(store.tidy(1 << 10).unwrap().moved > 0);
     let packs = [Role::New, Role::Moved].map(|role| store.writer().open[0][role as usize].as_ref().unwrap().slot);
     assert_ne!(packs[0], packs[1]);
     assert_eq!(store.room(Kind::Thumb, Class::Rest).lower, 0);
     assert!(matches!(store.room(Kind::Thumb, Class::Run), Room { lower, .. } if lower == store.stats(Kind::Thumb).bytes));
+    // moved ones take the class with them that they have now
+    tidy_all(&store);
+    drop(store);
+    dir.lose_index();
+    let store = open(&dir, &options);
+    assert_eq!(store.info(Kind::Thumb, key(1)).map(|i| i.class), Some(Class::Keep));
 }
 
 #[test]
@@ -809,15 +836,14 @@ fn a_write_cut_short_at_any_byte_costs_that_picture_and_no_other() {
     let start = file.metadata().unwrap().len() as usize;
     before.put(&store, Kind::Thumb, 3, 90, Class::Rest).unwrap();
     // (what the files are if the process ends here, or if the index file was brought up to date first)
-    let killed: Vec<(PathBuf, Vec<u8>)> = dir.files("").into_iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect();
+    let killed = dir.copy();
     drop(store);
-    let closed: Vec<(PathBuf, Vec<u8>)> = dir.files("").into_iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect();
+    let closed = dir.copy();
     let whole = std::fs::read(&file).unwrap();
     before.held.remove(&(Kind::Thumb, 3));
     for cut in start..whole.len() {
         for (files, zeros) in [(&killed, false), (&killed, true), (&closed, false), (&closed, true)] {
-            dir.files("").iter().for_each(|f| std::fs::remove_file(f).unwrap());
-            files.iter().for_each(|(f, bytes)| std::fs::write(f, bytes).unwrap());
+            dir.put_back(files);
             let mut bytes = whole[..cut].to_vec();
             if zeros {
                 bytes.resize(whole.len(), 0);
@@ -829,6 +855,7 @@ fn a_write_cut_short_at_any_byte_costs_that_picture_and_no_other() {
                 let (outside, day) = world(Faulty::after(Trouble::Killed, i64::MAX));
                 let store = PackStore::open_in(outside, &dir.0, &options).unwrap();
                 day.fetch_add(session, Ordering::Relaxed);
+                assert!(session == 0 || !store.contains(Kind::Thumb, key(3)), "once it was found to be bad, that is known");
                 model.put(&store, Kind::Thumb, 10 + u64::from(session), 10, Class::Rest).unwrap();
                 assert!(!model.has(&store, Kind::Thumb, 3), "cut at {cut}");
                 model.check(&store, 4);
@@ -854,8 +881,11 @@ fn rubbish_at_the_end_of_a_pack_is_cut_off_once() {
     let first = &dir.files("thumb-")[0];
     let whole = std::fs::read(first).unwrap();
     std::fs::write(first, [whole.as_slice(), &[7; 100]].concat()).unwrap();
+    // (and an index file that was never finished)
+    std::fs::write(dir.0.join("index-00000099.tmp"), "x").unwrap();
     model.check(&open(&dir, &options), KEYS);
     assert!(std::fs::read(first).unwrap() == whole);
+    assert!(!dir.0.join("index-00000099.tmp").exists());
     let index = names(&dir.files("index-"));
     model.check(&open(&dir, &options), KEYS);
     assert_eq!(names(&dir.files("index-")), index, "nothing was found that the index file did not know");
@@ -999,14 +1029,39 @@ fn a_pack_that_was_deleted_long_ago_brings_nothing_back() {
     model.check(&store, KEYS);
     tidy_all(&store);
     assert!(!old.exists());
-    // but one that is new to the index file is looked through: the process was killed before it was written to
-    drop(store);
-    let killed = Faulty::after(Trouble::Killed, i64::MAX);
-    let store = PackStore::open_in(world(killed.clone()).0, &dir.0, &options).unwrap();
-    (20..40).for_each(|n| model.put(&store, Kind::Thumb, n, 300, Class::Rest).unwrap());
-    killed.left.store(0, Ordering::Relaxed);
-    drop(store);
-    model.check(&open(&dir, &options), KEYS);
+}
+
+#[test]
+fn a_pack_that_was_empty_at_first_is_not_taken_for_a_deleted_one() {
+    let dir = Folder::new("empty");
+    let options = options(NO_LIMIT, 2 << 10);
+    let mut model = Model::default();
+    let faulty = Faulty::after(Trouble::Once, i64::MAX);
+    let store = PackStore::open_in(world(faulty.clone()).0, &dir.0, &options).unwrap();
+    model.put(&store, Kind::Cull, 2, 300, Class::Rest).unwrap();
+    store.flush().unwrap();
+    // the pack is made, and then its first picture can't be written
+    faulty.left.store(2, Ordering::Relaxed);
+    assert!(model.put(&store, Kind::Thumb, 1, 300, Class::Rest).is_err());
+    assert_eq!(dir.files("thumb-").len(), 1);
+    store.resume();
+    let empty = dir.copy();
+    for killed_before in [false, true] {
+        let mut model = Model { held: model.held.clone(), editions: 10 };
+        let again = killed_before.then(|| {
+            dir.put_back(&empty);
+            open(&dir, &options)
+        });
+        let store = again.as_ref().unwrap_or(&store);
+        // the index file learns of later packs, and of this one only that it is there
+        model.put(store, Kind::Cull, 1, 300, Class::Rest).unwrap();
+        store.flush().unwrap();
+        model.put(store, Kind::Thumb, 1, 200, Class::Rest).unwrap();
+        let killed = dir.copy();
+        store.close();
+        dir.put_back(&killed);
+        model.check(&open(&dir, &options), KEYS);
+    }
 }
 
 /// The real disk, but at a power cut it only has what was synced for certain.
@@ -1080,11 +1135,13 @@ impl Files for Unplugged {
 fn a_power_cut_during_upkeep_loses_no_picture_that_was_safe_before() {
     let options = options(NO_LIMIT, 4 << 10);
     let mut deleted = 0;
-    for seed in 0..60 {
+    for seed in 0..100 {
         let dir = Folder::new("power");
         let (mut dice, mut model) = (Dice(seed), Model::default());
         let store = open(&dir, &options);
-        (0..KEYS).for_each(|n| model.put(&store, Kind::Thumb, n, 300, Class::Rest).unwrap());
+        for n in 0..KEYS {
+            model.put(&store, Kind::Thumb, n, 100 + dice.below(500) as usize, Class::Rest).unwrap();
+        }
         drop(store);
         let files = Arc::new(Unplugged::default());
         let store = PackStore::open_in(world(files.clone()).0, &dir.0, &options).unwrap();
@@ -1093,7 +1150,7 @@ fn a_power_cut_during_upkeep_loses_no_picture_that_was_safe_before() {
         }
         let packs = dir.files("thumb-");
         for _ in 0..dice.below(60) {
-            store.tidy(700).unwrap();
+            store.tidy(1 + dice.below(1500) as usize).unwrap();
         }
         deleted += packs.iter().filter(|p| !p.exists()).count();
         files.off.store(true, Ordering::Relaxed);
@@ -1104,4 +1161,68 @@ fn a_power_cut_during_upkeep_loses_no_picture_that_was_safe_before() {
         assert!(lost.is_empty(), "{lost:?} of {seed}");
     }
     assert!(deleted > 100);
+}
+
+/// A folder put together from backups of several days, or of two libraries.
+#[test]
+fn an_index_and_packs_that_do_not_belong_together_never_give_a_wrong_picture() {
+    let options = options(NO_LIMIT, 3 << 10);
+    let mut misled = 0;
+    for seed in 0..60 {
+        let dir = Folder::new("mixed");
+        let mut dice = Dice(seed);
+        let mut model = Model::default();
+        let mut days = Vec::new();
+        for day in 0..6 {
+            let store = open(&dir, &options);
+            // (these all have one size, so that a place that is told wrong is most likely that of another picture)
+            for _ in 0..80 {
+                model.put(&store, Kind::Cull, dice.below(KEYS), 200, Class::Rest).unwrap();
+            }
+            for _ in 0..40 {
+                step(&mut dice, &store, &mut model).unwrap();
+            }
+            drop(store);
+            days.push(dir.copy());
+            if day == 2 && seed % 2 == 0 {
+                // from here on it is another library, whose files have the same names
+                dir.put_back([]);
+                model.held.clear();
+            }
+        }
+        let is_index = |f: &&(PathBuf, Vec<u8>)| f.0.extension().is_some_and(|e| e == "lcidx");
+        let [index, packs, more] = [0; 3].map(|_| &days[dice.below(6) as usize]);
+        dir.put_back(more.iter().chain(packs).filter(|f| !is_index(f)).chain(index.iter().filter(is_index)));
+        let store = open(&dir, &options);
+        for (kind, n) in Kind::ALL.iter().flat_map(|k| (0..KEYS).map(move |n| (*k, n))) {
+            if let Some(p) = store.get(kind, key(n)) {
+                assert!((0..=model.editions).any(|e| p.bytes() == picture(key(n), e, p.bytes().len())), "{kind:?} {n} is another one");
+            }
+        }
+        misled += store.counters().damaged;
+        // and the store works
+        let mut model = Model { editions: 1000, ..Default::default() };
+        for (kind, n) in Kind::ALL.iter().flat_map(|k| (0..KEYS).map(move |n| (*k, n))) {
+            model.put(&store, kind, n, 200, Class::Run).unwrap();
+        }
+        tidy_all(&store);
+        model.check(&store, KEYS);
+        assert_eq!(dir.pack_bytes(), Kind::ALL.iter().map(|k| store.stats(*k).on_disk).sum::<u64>());
+        model.check(&drop_and_open(store, &dir, &options), KEYS);
+    }
+    assert!(misled > 100);
+}
+
+#[test]
+fn only_so_many_packs_are_open_at_a_time() {
+    let dir = Folder::new("handles");
+    let options = options(NO_LIMIT, 1);
+    let mut model = Model::default();
+    let store = open(&dir, &options);
+    let many = MAX_OPEN as u64 * 2;
+    (0..many).for_each(|n| model.put(&store, Kind::Thumb, n, 10, Class::Rest).unwrap());
+    assert_eq!(dir.files("thumb-").len(), MAX_OPEN * 2);
+    model.check(&store, many);
+    let open = store.packs_of(Kind::Thumb).iter().filter(|(_, p)| p.file.lock().unwrap().is_some()).count();
+    assert!(open <= MAX_OPEN, "{open}");
 }
