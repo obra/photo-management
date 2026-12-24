@@ -59,14 +59,32 @@ impl Catalog {
     /// Every photo's row, in the order by `by` (ascending).
     pub(crate) fn order(&self, by: SortKey, seed: u64) -> Arc<Vec<u32>> {
         let by = if by == SortKey::Custom { SortKey::CaptureDate } else { by };
-        let seed = if by == SortKey::Random { seed } else { 0 };
+        self.order_of(&mut self.kept.orders.lock(), by, if by == SortKey::Random { seed } else { 0 })
+    }
+
+    /// [`Catalog::order`] with the orders `kept` so far.
+    fn order_of(&self, kept: &mut Vec<Order>, by: SortKey, seed: u64) -> Arc<Vec<u32>> {
         let columns = self.columns();
-        let mut kept = self.kept.orders.lock();
         let found = kept.iter().position(|o| (o.by, o.seed, o.generation) == (by, seed, columns.generation)).map(|at| kept.remove(at));
         let order = found.and_then(|o| self.brought_up(o)).unwrap_or_else(|| {
-            let mut live = Vec::with_capacity(columns.len());
-            live.extend(columns.live().map(|row| row as u32));
-            let rows = Arc::new(self.sorted(live, by, seed));
+            let mostly_same = match by {
+                SortKey::Rating | SortKey::Flag => true,
+                SortKey::ImportDate => !columns.any(tag::ODD_IMPORTED),
+                _ => false,
+            };
+            let rows = if mostly_same {
+                // Then their names decide between most photos, and the order by name is one that is asked for too.
+                let named = self.order_of(kept, SortKey::FileName, 0);
+                let first = |row: usize| if by == SortKey::ImportDate { columns.imported_at(row) } else { rank(by, columns.tags_at(row)) };
+                let mut v: Vec<(u64, u32)> = named.iter().map(|row| (first(*row as usize), *row)).collect();
+                sort_by_key(&mut v, |(rank, _)| *rank);
+                v.into_iter().map(|(_, row)| row).collect()
+            } else {
+                let mut live = Vec::with_capacity(columns.len());
+                live.extend(columns.live().map(|row| row as u32));
+                self.sorted(live, by, seed)
+            };
+            let rows = Arc::new(rows);
             Order { by, seed, generation: columns.generation, revision: self.revision, rows }
         });
         let rows = order.rows.clone();
@@ -120,12 +138,7 @@ impl Catalog {
                 SortKey::CaptureDate | SortKey::Custom => of(&|row| columns.captured_at(row)),
                 SortKey::ImportDate => of(&|row| columns.imported_at(row)),
                 SortKey::FileName => of(&|row| (columns.name_at(row) >> 64) as u64),
-                SortKey::Rating => of(&|row| u64::from(columns.tags_at(row) & tag::RATING)),
-                SortKey::Flag => of(&|row| match columns.tags_at(row) & tag::FLAG {
-                    tag::REJECT => 0,
-                    tag::PICK => 2,
-                    _ => 1,
-                }),
+                SortKey::Rating | SortKey::Flag => of(&|row| rank(by, columns.tags_at(row))),
                 SortKey::Random => of(&|row| columns.id_at(row).map_or(0, |id| shuffle_rank(seed, id))),
                 SortKey::FileSize => Some(self.photos_at(&rows).iter().map(|p| p.map_or(0, |p| p.file_size)).collect()),
                 SortKey::EditDate => self
@@ -201,12 +214,24 @@ impl Catalog {
     }
 }
 
+/// Where the rating, or the flag, of a photo with these tags puts it.
+fn rank(by: SortKey, tags: u32) -> u64 {
+    match tags & tag::FLAG {
+        _ if by == SortKey::Rating => u64::from(tags & tag::RATING),
+        tag::REJECT => 0,
+        tag::PICK => 2,
+        _ => 1,
+    }
+}
+
 /// Sort `v` by `key`, photos of the same key staying as they are. Parts of it are sorted side by side when there is enough
 /// to sort.
 pub(super) fn sort_by_key<T: Send, K: Ord>(v: &mut [T], key: impl Fn(&T) -> K + Sync) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(v.len() / 50_000);
+        // (asking how many threads there can be takes longer than most of these sorts)
+        let parts = v.len() / 50_000;
+        let threads = if parts > 1 { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(parts) } else { 1 };
         if threads > 1 && !v.is_sorted_by_key(&key) {
             let mut parts = v.chunks_mut(v.len().div_ceil(threads));
             let (key, first) = (&key, parts.next());
@@ -281,7 +306,7 @@ impl Columns {
     /// Add the photos of those `rows` that are `wanted` to `out`, in that order or from the last to the first.
     pub(crate) fn ids_into(&self, out: &mut Vec<PhotoId>, rows: &[u32], forwards: bool, wanted: impl Fn(usize) -> bool) {
         // (mostly a row's id is the first one's and as many more, which saves looking it up)
-        let first = self.id_at(0).filter(|first| self.id_at(self.len.saturating_sub(1)).is_some_and(|last| last.0 - first.0 == self.len as u64 - 1));
+        let first = self.first_of_all();
         let id = |row: &u32| {
             let row = *row as usize;
             if wanted(row) { first.map(|first| PhotoId(first.0 + row as u64)).or_else(|| self.id_at(row)) } else { None }

@@ -462,6 +462,34 @@ struct Reader {
     near: (u32, u32, u32),
 }
 
+/// See [`Columns::finder`]. Photos beside each other in a list mostly have their rows in one chunk.
+pub(crate) struct Finder<'a> {
+    columns: &'a Columns,
+    first: Option<PhotoId>,
+    /// The chunk the last photo was in, and which one that is.
+    last: Option<(usize, &'a Chunk)>,
+}
+
+impl<'a> Finder<'a> {
+    /// The row of photo `id` as [`Columns::row_of`] gives it, with its chunk and which row of that it is.
+    pub(crate) fn find(&mut self, id: PhotoId) -> Option<(usize, &'a Chunk, usize)> {
+        let row = match self.first {
+            Some(first) => usize::try_from(id.0.checked_sub(first.0)?).ok().filter(|row| *row < self.columns.len)?,
+            None => self.columns.row_of(id)?,
+        };
+        let at = row / ROWS;
+        let chunk = match self.last {
+            Some((last, chunk)) if last == at => chunk,
+            _ => {
+                let chunk = &**self.columns.chunks.get(at)?;
+                self.last = Some((at, chunk));
+                chunk
+            }
+        };
+        Some((row, chunk, row % ROWS))
+    }
+}
+
 /// Append `s` in lower case, as `str::to_lowercase` gives it, without a temporary string for ASCII.
 pub(crate) fn push_lowercase(out: &mut String, s: &str) {
     if s.is_ascii() {
@@ -673,14 +701,19 @@ impl Columns {
         Some(chunk * ROWS + at)
     }
 
-    /// The chunk of `row`, and which row of it that is.
-    pub(crate) fn chunk_of(&self, row: usize) -> Option<(&Chunk, usize)> {
-        Some((self.chunks.get(row / ROWS)?, row % ROWS))
+    /// The id of row 0 when each row has the id after the one before it, as in most libraries.
+    pub(crate) fn first_of_all(&self) -> Option<PhotoId> {
+        let last = self.len.checked_sub(1)?;
+        self.id_at(0).filter(|first| self.id_at(last).is_some_and(|id| id.0 - first.0 == last as u64))
+    }
+
+    /// Finds the rows of the photos of a list, one after the other.
+    pub(crate) fn finder(&self) -> Finder<'_> {
+        Finder { columns: self, first: self.first_of_all(), last: None }
     }
 
     fn at<T: Copy>(&self, row: usize, column: impl Fn(&Chunk) -> &[T]) -> Option<T> {
-        let (chunk, i) = self.chunk_of(row)?;
-        column(chunk).get(i).copied()
+        column(self.chunks.get(row / ROWS)?).get(row % ROWS).copied()
     }
 
     pub(crate) fn id_at(&self, row: usize) -> Option<PhotoId> {

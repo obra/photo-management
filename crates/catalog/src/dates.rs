@@ -2,10 +2,14 @@
 //! weekday and month names, shifting a time by an offset, and grouping a photo list into runs of
 //! the same day / month / year (the date headers of the photo grid).
 
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use crate::columns::{Chunk, DAY_AT, MONTH_AT, NO_STACK, YEAR_AT, day_of, day_text, has_day, plain_time, stops_at_the_hour, tag, time_key};
+use crate::index::IdHasher;
 pub use crate::stacks::iso_seconds;
 use crate::{Catalog, PhotoId, SortKey, StackId};
 
@@ -308,13 +312,14 @@ impl Catalog {
         }
         // (what `date_runs_of` does, on numbers)
         let mut groups = Groups { cat: self, key, by, others: Vec::new() };
-        let mut stacks: std::collections::HashMap<StackId, u64> = Default::default();
+        let mut stacks: HashMap<StackId, u64, BuildHasherDefault<IdHasher>> = Default::default();
         let mut last_stack = None;
         // (the group, where it starts, how many)
         let mut runs: Vec<(u64, usize, usize)> = Vec::new();
         let columns = self.columns();
+        let mut finder = columns.finder();
         for (i, id) in ids.iter().enumerate() {
-            let at = columns.row_of(*id).and_then(|row| columns.chunk_of(row));
+            let at = finder.find(*id).map(|(_, chunk, i)| (chunk, i));
             let stack = match at {
                 Some((chunk, i)) if !columns.odd_stacks => chunk.stack.get(i).copied().filter(|stack| *stack != NO_STACK),
                 _ => self.stack_id_of(*id),

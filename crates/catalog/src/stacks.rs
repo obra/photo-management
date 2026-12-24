@@ -204,11 +204,12 @@ impl Catalog {
         let columns = self.columns();
         // the stacked photos of the list that are still to be shown
         let mut left = Rows::none(columns);
-        let stacked = |id: &PhotoId| columns.row_of(*id).filter(|row| columns.stack_at(*row) != NO_STACK);
-        ids.iter().filter_map(stacked).for_each(|row| left.add(row));
+        let mut finder = columns.finder();
+        let mut stacked = |id: &PhotoId| finder.find(*id).and_then(|(row, chunk, i)| Some((row, *chunk.stack.get(i).filter(|s| **s != NO_STACK)?)));
+        ids.iter().filter_map(&mut stacked).for_each(|(row, _)| left.add(row));
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let Some(row) = stacked(id) else {
+            let Some((row, stack)) = stacked(id) else {
                 out.push(*id);
                 continue;
             };
@@ -216,7 +217,7 @@ impl Catalog {
                 continue;
             }
             // the first of its stack in the list: the stack goes here, as much of it as is in the list
-            let Some(s) = self.stacks.get(&columns.stack_at(row)) else {
+            let Some(s) = self.stacks.get(&stack) else {
                 out.push(*id);
                 continue;
             };
