@@ -12,6 +12,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::fault::FileStep as Step;
 use crate::opened_folder::OpenedFolder;
 
 #[cfg(windows)]
@@ -135,6 +136,40 @@ pub trait Store: Send {
         let _ = name;
         Ok(false)
     }
+    /// Whether files can be kept in a folder beside the others (named `folder/file`), with the methods below. Without
+    /// it a library stays in one `catalog.snap` whatever its size, and keeps no earlier states of itself.
+    fn supports_folders(&self) -> bool {
+        false
+    }
+    /// Make `folder`, durably; one that is there is fine.
+    fn create_folder(&mut self, folder: &str) -> io::Result<()> {
+        Err(no_folders(folder))
+    }
+    /// The files directly in `folder` with their lengths; none when it isn't there.
+    fn list(&mut self, folder: &str) -> io::Result<Vec<(String, u64)>> {
+        Err(no_folders(folder))
+    }
+    /// Write a file under a name nothing refers to yet: its content is durable when this returns, its place in the
+    /// folder after [`Store::sync_folder`]. A crash can leave part of it. A name that is taken is an
+    /// [`io::ErrorKind::AlreadyExists`] error, and that file keeps its content.
+    fn write_new_file(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        let _ = data;
+        Err(no_folders(name))
+    }
+    /// Make the names in `folder` durable.
+    fn sync_folder(&mut self, folder: &str) -> io::Result<()> {
+        Err(no_folders(folder))
+    }
+    /// Keep the content of `name` as `kept` too, a free name, before `name` is replaced. A store of files on a drive
+    /// gives it a second name instead of a copy where it can: a snapshot is never changed in place.
+    fn keep_as(&mut self, name: &str, kept: &str) -> io::Result<()> {
+        let data = self.read(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is gone")))?;
+        self.write_atomic(kept, &data)
+    }
+}
+
+fn no_folders(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, format!("this store has no folders ({name})"))
 }
 
 /// Appends and truncates open the name's own file, so anything else at the name is the library's
@@ -306,10 +341,37 @@ impl FsStore {
         }
     }
 
+    /// A test may stop here ([`crate::fault`]).
+    fn step(&self, step: Step) -> io::Result<()> {
+        crate::fault::check_file(&self.dir, step)
+    }
+
+    /// Remove what a failed write left (its own file, never another's).
+    fn discard(&self, path: &Path) {
+        if self.step(Step::Remove).is_ok() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The path of `folder`, `None` where there is nothing: never a link, which would have files written to and
+    /// removed from somewhere else.
+    fn own_folder(&self, folder: &str) -> io::Result<Option<PathBuf>> {
+        self.folder.check()?;
+        let path = self.path(folder);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => Ok(Some(path)),
+            Ok(_) => Err(io::Error::other(format!("{} is not a folder", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn sync_dir(&self) {
         // Makes the rename durable on POSIX; opening a directory fails on Windows (where
         // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
+        if self.step(Step::SyncFolder).is_ok()
+            && let Ok(d) = std::fs::File::open(&self.dir)
+        {
             let _ = d.sync_all();
         }
     }
@@ -420,18 +482,22 @@ impl Store for FsStore {
         }
         self.folder.check()?;
         let tmp = self.path(&format!("{name}.tmp"));
+        self.step(Step::Create)?;
         let mut f = create_staging(&tmp)?;
         let staged = (|| {
+            self.step(Step::Write)?;
             f.write_all(data)?;
+            self.step(Step::Sync)?;
             f.sync_all()?;
             check_staging(&self.folder, &tmp, &f)?;
+            self.step(Step::Rename)?;
             std::fs::rename(&tmp, self.path(name))
         })();
         if let Err(e) = staged {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
             // folder or a name that came to belong to another save keeps its file (see `check_staging`)
             if check_staging(&self.folder, &tmp, &f).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
+                self.discard(&tmp);
             }
             return Err(e);
         }
@@ -481,13 +547,16 @@ impl Store for FsStore {
         }
         self.folder.check()?;
         let tmp = self.path(&format!("{name}.tmp"));
+        self.step(Step::Create)?;
         let mut file = create_staging(&tmp)?;
         let written = (|| {
+            self.step(Step::Write)?;
             let mut w = Counter { inner: io::BufWriter::with_capacity(1 << 20, &mut file), n: 0, limit: MAX_READ };
             fill(&mut w)?;
             w.flush()?;
             let n = w.n;
             drop(w);
+            self.step(Step::Sync)?;
             file.sync_all()?;
             Ok(n)
         })();
@@ -495,16 +564,16 @@ impl Store for FsStore {
             Ok(n) => n,
             Err(e) => {
                 if check_staging(&self.folder, &tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&tmp);
+                    self.discard(&tmp);
                 }
                 return Err(e);
             }
         };
         check_staging(&self.folder, &tmp, &file)?;
-        if let Err(e) = std::fs::rename(&tmp, self.path(name)) {
+        if let Err(e) = self.step(Step::Rename).and_then(|()| std::fs::rename(&tmp, self.path(name))) {
             // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
             if check_staging(&self.folder, &tmp, &file).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
+                self.discard(&tmp);
             }
             return Err(e);
         }
@@ -601,7 +670,9 @@ impl Store for FsStore {
             // rolled back through their held descriptor, never through this possibly replaced path.
             check_log_len(f.metadata()?.len(), good)?;
         }
+        self.step(Step::Truncate)?;
         f.set_len(len)?;
+        self.step(Step::Sync)?;
         f.sync_all()?;
         self.reset_sync_log(name, len);
         Ok(())
@@ -617,6 +688,7 @@ impl Store for FsStore {
             self.flush_log()?;
         }
         self.folder.check()?;
+        self.step(Step::Remove)?;
         match std::fs::remove_file(self.path(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -658,6 +730,82 @@ impl Store for FsStore {
             Err(e) => Err(e),
         }
     }
+
+    fn supports_folders(&self) -> bool {
+        true
+    }
+
+    fn create_folder(&mut self, folder: &str) -> io::Result<()> {
+        if self.own_folder(folder)?.is_none() {
+            self.step(Step::CreateFolder)?;
+            std::fs::create_dir(self.path(folder))?;
+            self.sync_dir();
+        }
+        Ok(())
+    }
+
+    fn list(&mut self, folder: &str) -> io::Result<Vec<(String, u64)>> {
+        let Some(path) = self.own_folder(folder)? else { return Ok(Vec::new()) };
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let m = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if let (true, Ok(name)) = (m.is_file(), entry.file_name().into_string()) {
+                files.push((name, m.len()));
+            }
+        }
+        Ok(files)
+    }
+
+    fn write_new_file(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        self.folder.check()?;
+        let path = self.path(name);
+        self.step(Step::Create)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let written = (|| {
+            self.step(Step::Write)?;
+            f.write_all(data)?;
+            self.step(Step::Sync)?;
+            crate::safe_file::sync_file(&f)
+        })();
+        if written.is_err() {
+            drop(f);
+            self.discard(&path);
+        }
+        written
+    }
+
+    fn sync_folder(&mut self, folder: &str) -> io::Result<()> {
+        let Some(path) = self.own_folder(folder)? else { return Ok(()) };
+        self.step(Step::SyncFolder)?;
+        // (as in `sync_dir`; a volume that can't sync a folder keeps its names its own way)
+        match std::fs::File::open(path).and_then(|d| d.sync_all()) {
+            Err(e) if cfg!(unix) && !matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn keep_as(&mut self, name: &str, kept: &str) -> io::Result<()> {
+        self.folder.check()?;
+        self.step(Step::Link)?;
+        match crate::safe_file::hard_link(&self.path(name), &self.path(kept)) {
+            Ok(()) => {
+                self.sync_dir();
+                Ok(())
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => Err(e),
+            // a volume without hard links: a copy
+            Err(_) => {
+                let data = self.read(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is gone")))?;
+                self.write_atomic(kept, &data)
+            }
+        }
+    }
 }
 
 /// Counts the bytes written through it, and refuses more than [`MAX_READ`]: a file this store cannot read
@@ -688,6 +836,8 @@ pub struct MemStore {
     pub files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     /// Offer a [`Store::background_writer`] (off by default: snapshots stay synchronous).
     pub background: bool,
+    /// Keep files in folders, as a drive does (off by default: as flat as the browser's store).
+    pub folders: bool,
 }
 
 impl MemStore {
@@ -750,6 +900,23 @@ impl Store for MemStore {
     }
     fn background_writer(&self) -> Option<Box<dyn Store>> {
         self.background.then(|| Box::new(self.clone()) as Box<dyn Store>)
+    }
+    fn supports_folders(&self) -> bool {
+        self.folders
+    }
+    fn create_folder(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+    fn list(&mut self, folder: &str) -> io::Result<Vec<(String, u64)>> {
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let inside = |name: &String| name.strip_prefix(folder)?.strip_prefix('/').map(str::to_string);
+        Ok(files.iter().filter_map(|(name, data)| Some((inside(name)?, data.len() as u64))).collect())
+    }
+    fn write_new_file(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.write_new_with(name, &mut |w| w.write_all(data)).map(|_| ())
+    }
+    fn sync_folder(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
     }
 }
 

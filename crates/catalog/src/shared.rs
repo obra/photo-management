@@ -20,12 +20,22 @@
 //! What is held to compare with: the defaults, and on each thread the last few values seen (a
 //! camera's import defaults, a photo's own history). The thread's list keeps nothing alive: a
 //! value no photo holds any more is gone from it too.
+//!
+//! **Written once too** ([`Table`]): a segment of the saved library ([`crate::segments`]) and a log
+//! record that holds the same settings twice write each value once, in a table at the front, and
+//! the places that hold it say which one. Photos that differ only in their white balance (every raw
+//! has its own) share one entry and say their white balance beside it. What is empty or zero is
+//! left out there as well. Everywhere else (a photo's fingerprint, XMP, the snapshot of a small
+//! library) the JSON is what it always was: the table is only in use on the thread that writes or
+//! reads such a record, while it does.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use serde::de::{Deserialize, Deserializer};
+use serde::ser::{Serialize, Serializer};
 
 use crate::{HistoryStep, Photo, Version};
 
@@ -348,18 +358,240 @@ pub(crate) fn photo(p: &mut Photo) {
     p.import_look = p.import_look.take().map(settings);
 }
 
+/// Where a settings value is in a [`Table`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    entry: u32,
+    /// Its white balance (temperature, tint), when that isn't the entry's.
+    wb: Option<(f64, f64)>,
+}
+
+/// Distinct settings values, each written once.
+#[derive(Default)]
+pub(crate) struct Table {
+    grids: Vec<Arc<str>>,
+    /// The entries as JSON.
+    entries: Vec<String>,
+    /// Where the value at each address is.
+    places: HashMap<*const DevelopSettings, Place>,
+}
+
+impl Table {
+    /// The table of `holders`' settings. They must stay where they are while it is in use: a place goes by address.
+    pub(crate) fn of<'a>(holders: impl Iterator<Item = &'a Arc<DevelopSettings>>) -> serde_json::Result<Table> {
+        let mut distinct: Vec<&Arc<DevelopSettings>> = Vec::new();
+        let mut places: HashMap<*const DevelopSettings, Place> = HashMap::new();
+        let (mut grids, mut grid_places) = (Vec::new(), HashMap::new());
+        for s in holders {
+            if places.insert(Arc::as_ptr(s), Place { entry: 0, wb: None }).is_some() {
+                continue;
+            }
+            distinct.push(s);
+            s.visit_seg_masks(&mut |m| {
+                if !m.data.is_empty() && !grid_places.contains_key(&*m.data) {
+                    grid_places.insert(m.data.to_string(), grids.len() as u32);
+                    grids.push(m.data.clone());
+                }
+            });
+        }
+        let filled = lightcraft_develop::with_grid_interner(grid_places, || {
+            let mut entries: Vec<String> = Vec::new();
+            // (without its white balance: the entry that says everything else, and the white balance it has)
+            let mut known: HashMap<String, (u32, (f64, f64))> = HashMap::new();
+            for s in distinct {
+                let wb = (s.wb.temp, s.wb.tint);
+                let mut rest = DevelopSettings::clone(s);
+                (rest.wb.temp, rest.wb.tint) = (0.0, 0.0);
+                let rest = serde_json::to_string(&rest)?;
+                let place = match known.get(&rest) {
+                    Some((entry, its)) => {
+                        let same = its.0.to_bits() == wb.0.to_bits() && its.1.to_bits() == wb.1.to_bits();
+                        Place { entry: *entry, wb: (!same).then_some(wb) }
+                    }
+                    None => {
+                        let entry = entries.len() as u32;
+                        entries.push(serde_json::to_string(s)?);
+                        known.insert(rest, (entry, wb));
+                        Place { entry, wb: None }
+                    }
+                };
+                places.insert(Arc::as_ptr(s), place);
+            }
+            Ok(entries)
+        });
+        let entries = filled.unwrap_or_else(|| Err(serde::ser::Error::custom("a settings table inside a snapshot")))?;
+        Ok(Table { grids, entries, places })
+    }
+
+    /// `{"settings":[…]}`, with the masks' grids before the settings where there are any.
+    pub(crate) fn head(&self) -> serde_json::Result<String> {
+        let grids = if self.grids.is_empty() { String::new() } else { format!("\"grids\":{},", serde_json::to_string(&self.grids)?) };
+        Ok(format!("{{{grids}\"settings\":[{}]}}", self.entries.join(",")))
+    }
+
+    /// Whether it saves anything: a value is held in more than one place among `holders`.
+    pub(crate) fn repeats(&self, holders: usize) -> bool {
+        self.entries.len() < holders
+    }
+
+    /// Write with `f`, the settings on this thread as places in the table.
+    pub(crate) fn write<T>(self, f: impl FnOnce() -> T) -> T {
+        within(&WRITING, self.places, f)
+    }
+}
+
+thread_local! {
+    static WRITING: RefCell<Option<HashMap<*const DevelopSettings, Place>>> = const { RefCell::new(None) };
+    static READING: RefCell<Option<Vec<Arc<DevelopSettings>>>> = const { RefCell::new(None) };
+    static COUNTING: RefCell<Option<Arc<crate::segments::LoadProgress>>> = const { RefCell::new(None) };
+}
+
+type Slot<T> = std::thread::LocalKey<RefCell<Option<T>>>;
+
+/// Run `f` with `value` in `slot`, and put back what was there.
+fn within<V: 'static, T>(slot: &'static Slot<V>, value: V, f: impl FnOnce() -> T) -> T {
+    struct Restore<V: 'static>(&'static Slot<V>, Option<V>);
+    impl<V: 'static> Drop for Restore<V> {
+        fn drop(&mut self) {
+            let _ = self.0.try_with(|s| s.replace(self.1.take()));
+        }
+    }
+    let _restore = Restore(slot, slot.with(|s| s.replace(Some(value))));
+    f()
+}
+
+/// Read with `f`, places in the settings table `table` on this thread as the settings they stand for.
+pub(crate) fn reading<T>(table: Vec<Arc<DevelopSettings>>, f: impl FnOnce() -> T) -> T {
+    within(&READING, table, f)
+}
+
+/// Read with `f`, counting the photos read on this thread in `progress`.
+pub(crate) fn counting<T>(progress: Arc<crate::segments::LoadProgress>, f: impl FnOnce() -> T) -> T {
+    within(&COUNTING, progress, f)
+}
+
+/// A table's settings as they were read: the masks' grids filled in, equal values shared.
+pub(crate) fn entries(grids: &[Arc<str>], settings: Vec<DevelopSettings>) -> Result<Vec<Arc<DevelopSettings>>, String> {
+    let mut out = Vec::with_capacity(settings.len());
+    for mut s in settings {
+        let mut dangling = false;
+        s.visit_seg_masks_mut(&mut |m| {
+            if let Some(i) = m.grid.take() {
+                match grids.get(i as usize) {
+                    Some(data) => m.data = data.clone(),
+                    None => dangling = true,
+                }
+            }
+        });
+        if dangling {
+            return Err("a mask refers to a grid that isn't there".into());
+        }
+        out.push(self::settings(Arc::new(s)));
+    }
+    Ok(out)
+}
+
+/// Whether to leave `v` out (`skip_serializing_if`): it is what reading makes of a missing field, in a record with a
+/// settings table. Elsewhere it is written, as it always was.
+pub(crate) fn blank<T: Default + PartialEq>(v: &T) -> bool {
+    WRITING.with(|w| w.borrow().is_some()) && *v == T::default()
+}
+
+/// Settings as a saved library holds them (`serialize_with`): in full, or a place in the record's table.
+pub(crate) fn serialize<S: Serializer>(settings: &Arc<DevelopSettings>, s: S) -> Result<S::Ok, S::Error> {
+    match WRITING.with(|w| w.borrow().as_ref().and_then(|t| t.get(&Arc::as_ptr(settings)).copied())) {
+        Some(Place { entry, wb: None }) => s.serialize_u32(entry),
+        Some(Place { entry, wb: Some((temp, tint)) }) => (entry, temp, tint).serialize(s),
+        None => DevelopSettings::serialize(settings, s),
+    }
+}
+
+/// [`serialize`] for settings a photo may not have (its import look).
+pub(crate) fn serialize_optional<S: Serializer>(settings: &Option<Arc<DevelopSettings>>, s: S) -> Result<S::Ok, S::Error> {
+    match settings {
+        Some(settings) => serialize(settings, s),
+        None => s.serialize_none(),
+    }
+}
+
+/// Settings where a table is in use: a place in it, or in full.
+struct Held;
+
+impl<'de> serde::de::Visitor<'de> for Held {
+    type Value = Arc<DevelopSettings>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("develop settings, or their place in the settings table")
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, entry: u64) -> Result<Self::Value, E> {
+        at(entry).ok_or_else(|| E::custom(format!("settings {entry} aren't in the table")))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let (Some(entry), Some(temp), Some(tint)) = (seq.next_element::<u64>()?, seq.next_element::<f64>()?, seq.next_element::<f64>()?) else {
+            return Err(A::Error::custom("a white balance is a temperature and a tint"));
+        };
+        let mut s = DevelopSettings::clone(&*self.visit_u64::<A::Error>(entry)?);
+        (s.wb.temp, s.wb.tint) = (temp, tint);
+        Ok(Arc::new(s))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        DevelopSettings::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Arc::new)
+    }
+}
+
+/// Entry `i` of the table in use.
+fn at(i: u64) -> Option<Arc<DevelopSettings>> {
+    READING.with(|r| r.borrow().as_ref()?.get(usize::try_from(i).ok()?).cloned())
+}
+
+/// The settings that come next, whether or not a table is in use.
+fn held<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DevelopSettings>, D::Error> {
+    if READING.with(|r| r.borrow().is_some()) { d.deserialize_any(Held) } else { DevelopSettings::deserialize(d).map(Arc::new) }
+}
+
 /// Settings read from a saved library (`deserialize_with`): shared.
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DevelopSettings>, D::Error> {
-    DevelopSettings::deserialize(d).map(|s| share(Arc::new(s), false))
+    held(d).map(|s| share(s, false))
 }
 
 /// [`deserialize`] for a photo's own settings: what its history, read after them, is compared
 /// with first.
 pub(crate) fn deserialize_current<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DevelopSettings>, D::Error> {
-    DevelopSettings::deserialize(d).map(|s| share(Arc::new(s), true))
+    COUNTING.with(|c| {
+        if let Some(progress) = c.borrow().as_ref() {
+            progress.add(1);
+        }
+    });
+    held(d).map(|s| share(s, true))
 }
 
 /// [`deserialize`] for settings a photo may not have (its import look).
 pub(crate) fn deserialize_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<DevelopSettings>>, D::Error> {
-    Ok(Option::<DevelopSettings>::deserialize(d)?.map(|s| share(Arc::new(s), false)))
+    d.deserialize_option(HeldOrNot)
+}
+
+struct HeldOrNot;
+
+impl<'de> serde::de::Visitor<'de> for HeldOrNot {
+    type Value = Option<Arc<DevelopSettings>>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("develop settings or null")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        deserialize(d).map(Some)
+    }
 }

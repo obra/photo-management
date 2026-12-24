@@ -812,7 +812,7 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
-            Op::SetStopHint { .. } | Op::SetFileFacts { .. } => 1001,
+            Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } => 1001,
         }
     }
     /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`; v30: `DevelopSettings.infrared`.

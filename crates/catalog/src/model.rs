@@ -170,23 +170,29 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub camera: String,
     /// The camera's maker, from Exif `Make` (`camera` is maker and model together).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub make: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub lens: String,
     /// The lens's maker, from Exif `LensMake`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub lens_make: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub focal_mm: Option<f32>,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub aperture: Option<f32>,
     /// Shutter speed for display, from [`lightcraft_meta::format_exposure_time`] (`1/3`, `0.3571`, `2.5`).
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub shutter: String,
     /// The file's exact exposure time in seconds, kept beside the rounded `shutter` text so export
     /// writes the original duration; read through [`Meta::shutter_seconds`]. Left out of the catalog
     /// JSON when unknown, so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_time: Option<f64>,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub iso: Option<u32>,
     /// Whether the flash fired, from Exif `Flash`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,16 +204,26 @@ pub struct Meta {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub serial_number: String,
     /// Place (sublocation, e.g. a landmark).
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub location: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub city: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub state: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub country: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub gps: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub title: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub caption: String,
     /// Accessibility text and long description.
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub alt_text: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub extended_description: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub copyright: String,
     /// Copyright status, rights usage terms and copyright info URL (IPTC Core rights fields).
     #[serde(skip_serializing_if = "CopyrightStatus::is_unknown")]
@@ -216,6 +232,7 @@ pub struct Meta {
     pub usage_terms: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub copyright_url: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub creator: String,
     /// What was shot on a film photo, as the photographer records it: the film stock, the camera that
     /// exposed it and that camera's lens. They are not the Exif `camera` and `lens`, which name the device
@@ -226,6 +243,7 @@ pub struct Meta {
     pub film_camera: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub film_lens: String,
+    #[serde(skip_serializing_if = "crate::shared::blank")]
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
     /// Removing or resizing one edits the catalog only; LightCraft never writes regions to XMP.
@@ -348,7 +366,7 @@ fn maker_word(w: &str) -> String {
 pub struct Version {
     pub name: String,
     pub created: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(serialize_with = "crate::shared::serialize", deserialize_with = "crate::shared::deserialize")]
     pub settings: Arc<DevelopSettings>,
     #[serde(default)]
     pub auto: bool,
@@ -357,7 +375,7 @@ pub struct Version {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryStep {
     pub label: String,
-    #[serde(deserialize_with = "crate::shared::deserialize")]
+    #[serde(serialize_with = "crate::shared::serialize", deserialize_with = "crate::shared::deserialize")]
     pub settings: Arc<DevelopSettings>,
     /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
     /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
@@ -371,32 +389,32 @@ pub struct Photo {
     pub id: PhotoId,
     pub source: Source,
     pub file_name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub kind: MediaKind,
     pub format: String,
     pub width: u32,
     pub height: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub file_size: u64,
     /// ISO 8601 local capture time.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub captured: Option<String>,
     pub imported: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub meta: Meta,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub rating: u8,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub flag: Flag,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub label: Option<ColorLabel>,
-    #[serde(deserialize_with = "crate::shared::deserialize_current")]
+    #[serde(serialize_with = "crate::shared::serialize", deserialize_with = "crate::shared::deserialize_current")]
     pub develop: Arc<DevelopSettings>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub edited: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub versions: Vec<Version>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub history: Vec<HistoryStep>,
     /// The History step the photo's settings are at, when it isn't the latest one (Go to History
     /// Step moved back): later steps stay listed and can be returned to until a new edit drops
@@ -404,17 +422,17 @@ pub struct Photo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_cursor: Option<usize>,
     /// In "Recently Deleted".
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub deleted: bool,
     /// Seen while browsing a folder on disk (Local), not added to the library: only folder views
     /// show it until it is added.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local: bool,
     /// Video duration in seconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub duration: Option<f64>,
     /// Raw files: the camera's as-shot white balance (Kelvin, tint).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub as_shot_wb: Option<(f64, f64)>,
     /// The probed file's white-balance scale when it differs from the catalog's camera metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,7 +483,12 @@ pub struct Photo {
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::shared::serialize_optional",
+        deserialize_with = "crate::shared::deserialize_optional"
+    )]
     pub import_look: Option<Arc<DevelopSettings>>,
     /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
     /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
