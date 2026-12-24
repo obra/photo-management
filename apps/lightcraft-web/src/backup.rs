@@ -1,4 +1,3 @@
-use lightcraft_engine::product::NAME;
 //! Library backups for the browser build: a plain zip (entries stored, not compressed — photos
 //! don't shrink) of the library files and every stored original, built one entry at a time so
 //! only one file is in wasm memory at once, and read back the same way for a restore.
@@ -18,6 +17,8 @@ use lightcraft_engine::product::NAME;
 //!
 //! No zip64: a backup holds at most [`MAX_BYTES`] and 65 535 entries.
 
+use lightcraft_engine::product::NAME;
+
 /// Storage key of the file naming the library folder in use (absent: `library`).
 pub const ACTIVE_LIBRARY: &str = "active-library";
 
@@ -36,11 +37,16 @@ const UTF8: u16 = 0x0800;
 const DOS_DATE: u16 = (1 << 5) | 1;
 
 /// The readme inside every backup.
-pub const README: &str = concat!(lightcraft_engine::product::name!(), " library backup (browser version)\n\n\
+pub const README: &str = concat!(
+    lightcraft_engine::product::name!(),
+    " library backup (browser version)\n\n\
 library/      the catalog (catalog.snap + catalog.log), presets, view state and preferences\n\
 originals/    every imported photo, as originals/<content hash>/<file name>\n\n\
-Restore it in ", lightcraft_engine::product::name!(), " for the web with File > Restore Library from Backup...\n\
-The photos in originals/ are the untouched files you imported; edits live in the catalog.\n");
+Restore it in ",
+    lightcraft_engine::product::name!(),
+    " for the web with File > Restore Library from Backup...\n\
+The photos in originals/ are the untouched files you imported; edits live in the catalog.\n"
+);
 
 /// Is `name` a safe library folder name (`library` or `library-<letters, digits, ->`)?
 pub fn valid_library_dir(name: &str) -> bool {

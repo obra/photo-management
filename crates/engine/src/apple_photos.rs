@@ -181,9 +181,16 @@ fn error_number(stderr: &str) -> Option<i64> {
 /// What to tell the user when osascript failed importing into `album`.
 pub fn explain(out: &Output, album: &str) -> String {
     match error_number(&out.stderr) {
-        Some(-1743 | -1744) => concat!(crate::product::name!(), " isn't allowed to control Photos. Allow it in System Settings › Privacy & Security › Automation \
-             (turn on Photos under ", crate::product::name!(), ", or under your terminal app for ", crate::product::cli!(), "), then try again.")
-            .into(),
+        Some(-1743 | -1744) => concat!(
+            crate::product::name!(),
+            " isn't allowed to control Photos. Allow it in System Settings › Privacy & Security › Automation \
+             (turn on Photos under ",
+            crate::product::name!(),
+            ", or under your terminal app for ",
+            crate::product::cli!(),
+            "), then try again."
+        )
+        .into(),
         Some(-600 | -10810 | -10814) => "Apple Photos couldn't be found or opened on this Mac.".into(),
         Some(-128) => "The import was cancelled in Photos.".into(),
         Some(-1712) => "Photos didn't answer in time; it may still be importing. Check Photos before trying again.".into(),

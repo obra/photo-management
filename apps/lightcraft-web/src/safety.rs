@@ -11,7 +11,6 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use lightcraft_engine::product::NAME;
 use crate::backend::Backend;
 use crate::backup::{
     ACTIVE_LIBRARY, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_plan, restored_dir_name, tail_len,
@@ -19,6 +18,7 @@ use crate::backup::{
 };
 use crate::files::{Files, LIBRARY_FILES};
 use crate::store::storage_key;
+use lightcraft_engine::product::NAME;
 
 thread_local! {
     /// Messages for the user, shown by the app on its next frame.
@@ -258,10 +258,12 @@ pub async fn restore(file: web_sys::File, backend: Backend) -> Result<String, St
 
 /// File ▸ Restore Library from Backup…: confirm, pick the zip, restore, reload.
 pub fn pick_and_restore(backend: Backend, before_reload: impl FnOnce() + 'static) {
-    let ok = confirm(
-        concat!("Restore a ", lightcraft_engine::product::name!(), " library backup?\n\nThe backup becomes the library in this browser and the page reloads. \
-         The current library is not deleted: it stays in browser storage."),
-    );
+    let ok = confirm(concat!(
+        "Restore a ",
+        lightcraft_engine::product::name!(),
+        " library backup?\n\nThe backup becomes the library in this browser and the page reloads. \
+         The current library is not deleted: it stays in browser storage."
+    ));
     if !ok {
         return;
     }

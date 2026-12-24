@@ -96,11 +96,7 @@ pub fn names_it(text: &str) -> bool {
 /// `text` with the app and its command line program called by their names: messages shared with LightCraft are
 /// written, and translated, with "LightCraft" in them. A text that names neither is handed back as it is.
 pub fn named(text: &str) -> Cow<'_, str> {
-    if names_it(text) {
-        Cow::Owned(text.replace(UPSTREAM, NAME).replace(UPSTREAM_CLI, CLI))
-    } else {
-        Cow::Borrowed(text)
-    }
+    if names_it(text) { Cow::Owned(text.replace(UPSTREAM, NAME).replace(UPSTREAM_CLI, CLI)) } else { Cow::Borrowed(text) }
 }
 
 #[cfg(test)]

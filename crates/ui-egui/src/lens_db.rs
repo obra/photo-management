@@ -406,9 +406,12 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
                 Some(NoProfile::RenderedImage) => {
                     crate::i18n::tr("Lens profiles apply to raw files only. Any correction the camera made is already in this image.").to_string()
                 }
-                Some(NoProfile::PreviewOnly) => {
-                    crate::i18n::tr(concat!("Lens profiles apply to raws ", lightcraft_engine::product::name!(), " develops. This one is shown from its embedded preview.")).to_string()
-                }
+                Some(NoProfile::PreviewOnly) => crate::i18n::tr(concat!(
+                    "Lens profiles apply to raws ",
+                    lightcraft_engine::product::name!(),
+                    " develops. This one is shown from its embedded preview."
+                ))
+                .to_string(),
                 Some(NoProfile::Video) => crate::i18n::tr("Lens profiles apply to photos only.").to_string(),
                 _ if app.session.lensfun.running() => crate::i18n::tr("Downloading the lens database…").to_string(),
                 _ if matches!(app.session.lensfun.state(), lensfun_download::State::Failed(_)) && lens_profiles::database().is_none() => {
@@ -530,7 +533,10 @@ pub(crate) mod tests {
         }
         assert!(matches!(app.session.lensfun.state(), lightcraft_engine::lensfun_download::State::Failed(_)), "{:?}", app.session.lensfun.state());
         if lightcraft_engine::lens_profiles::database().is_none() {
-            assert_eq!(super::readout(&app, &p), concat!("The lens database could not be downloaded. ", lightcraft_engine::product::name!(), " tries again the next time it starts."));
+            assert_eq!(
+                super::readout(&app, &p),
+                concat!("The lens database could not be downloaded. ", lightcraft_engine::product::name!(), " tries again the next time it starts.")
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }

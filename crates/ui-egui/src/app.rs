@@ -1,4 +1,3 @@
-use lightcraft_engine::product::NAME;
 use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
@@ -10,6 +9,7 @@ use super::{
     lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
+use lightcraft_engine::product::NAME;
 
 mod completion;
 mod control;

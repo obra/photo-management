@@ -1084,9 +1084,17 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
         let text = if info["domain"] == "denoise" {
-            tr_format!("Downloads from {host}. {app} then verifies and installs the model, keeping your current default if set.", host = host, app = lightcraft_engine::product::NAME)
+            tr_format!(
+                "Downloads from {host}. {app} then verifies and installs the model, keeping your current default if set.",
+                host = host,
+                app = lightcraft_engine::product::NAME
+            )
         } else {
-            tr_format!("Downloads from {host}. {app} then verifies and installs the model, and makes AI Denoise available.", host = host, app = lightcraft_engine::product::NAME)
+            tr_format!(
+                "Downloads from {host}. {app} then verifies and installs the model, and makes AI Denoise available.",
+                host = host,
+                app = lightcraft_engine::product::NAME
+            )
         };
         ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     } else if info["domain"] == "denoise" && info["alreadyInstalled"] != true {

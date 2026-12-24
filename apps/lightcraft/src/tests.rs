@@ -749,7 +749,10 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
     let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/teststrip.log"));
     assert_eq!(title, concat!(product::name!(), " stopped"));
-    assert!(body.starts_with(concat!(product::name!(), " stopped unexpectedly: its window stopped drawing")) && body.ends_with("/logs/teststrip.log"), "{body}");
+    assert!(
+        body.starts_with(concat!(product::name!(), " stopped unexpectedly: its window stopped drawing")) && body.ends_with("/logs/teststrip.log"),
+        "{body}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

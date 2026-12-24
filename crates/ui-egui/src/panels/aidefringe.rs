@@ -173,7 +173,13 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(
             ui,
             t,
-            concat!("No defringe model is installed. ", lightcraft_engine::product::name!(), " doesn't come with one: install any ONNX defringe model. A defringe-model.json beside it gives its name and licence; without one, ", lightcraft_engine::product::name!(), " names it after its file."),
+            concat!(
+                "No defringe model is installed. ",
+                lightcraft_engine::product::name!(),
+                " doesn't come with one: install any ONNX defringe model. A defringe-model.json beside it gives its name and licence; without one, ",
+                lightcraft_engine::product::name!(),
+                " names it after its file."
+            ),
         );
     }
     ui.add_space(gap.stack);

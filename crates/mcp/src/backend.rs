@@ -218,9 +218,7 @@ impl Remote {
                         return Err(self.unknown_outcome(method, &e));
                     }
                     if !reconnect {
-                        return Err(format!(
-                            "The checked {NAME} connection closed before import ({e}). Retry the import to check the app again."
-                        ));
+                        return Err(format!("The checked {NAME} connection closed before import ({e}). Retry the import to check the app again."));
                     }
                     if resent {
                         return Err(format!("{NAME} app at {} is not reachable: {e} (start it with `{PROGRAM} --control PORT`)", self.addr));

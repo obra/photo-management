@@ -1,6 +1,6 @@
-use lightcraft_engine::product::NAME;
 use super::prefs::config_dir;
 use super::window_gpu;
+use lightcraft_engine::product::NAME;
 use lightcraft_ui_egui::i18n::tr;
 
 /// The window's renderer (egui-wgpu): eframe's defaults, with LightCraft's backend choice — DX12

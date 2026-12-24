@@ -291,7 +291,8 @@ impl<W: Write + Seek> WebmWriter<W> {
             spec.codec_private = config;
             spec.default_duration_ns = Some(1_000_000_000 / u64::from(self.fps));
             spec.video_size = Some((self.width, self.height));
-            let opts = MuxOptions { doc_type: "webm".into(), cluster_duration_ns: 0, writing_app: lightcraft_product::NAME.into(), ..Default::default() };
+            let opts =
+                MuxOptions { doc_type: "webm".into(), cluster_duration_ns: 0, writing_app: lightcraft_product::NAME.into(), ..Default::default() };
             let mkv = MkvWriter::new(w, vec![spec], opts).map_err(media_err)?;
             self.state = Some(WebmState::Active(Box::new(mkv)));
         }

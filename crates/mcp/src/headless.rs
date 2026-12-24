@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use lightcraft_engine::product::PROGRAM;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::import::is_supported;
+use lightcraft_engine::product::PROGRAM;
 use lightcraft_engine::walk::{self, Limits};
 use lightcraft_raster::Rgba8;
 use serde_json::{Value, json};

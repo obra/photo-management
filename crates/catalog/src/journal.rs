@@ -163,9 +163,9 @@
 //!   a new, empty snapshot would otherwise be written beside it. A store that can't tell whether
 //!   the folder is there fails the open with that error instead of guessing.
 
-use lightcraft_product::NAME;
 use crate::store::Store;
 use crate::{Catalog, CatalogError, Op, Result};
+use lightcraft_product::NAME;
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
@@ -205,7 +205,6 @@ pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 fn readable(version: u32) -> bool {
     version <= LIGHTCRAFT_VERSION || (STOP_HINT_FORMAT_VERSION..=VERSION).contains(&version)
 }
-
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///

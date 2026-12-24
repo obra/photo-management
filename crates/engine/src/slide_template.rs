@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use crate::product::NAME;
 use crate::Session;
+use crate::product::NAME;
 use crate::slide::SlideSettings;
 use crate::slide_overlay::OverlaySettings;
 use crate::slide_title::TitleSettings;
@@ -209,9 +209,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, String> {
     match o.get("version") {
         Some(v) => match v.as_u64() {
             Some(n) if n > VERSION => {
-                return Err(format!(
-                    "made by a newer {NAME} (template version {n}; this one reads version {VERSION}): update {NAME} to use it"
-                ));
+                return Err(format!("made by a newer {NAME} (template version {n}; this one reads version {VERSION}): update {NAME} to use it"));
             }
             Some(n) if n >= 1 => {}
             _ => return Err(format!("`version` must be a whole number from 1, not {v}")),
@@ -381,7 +379,9 @@ fn read_dir(dir: &Path, out: &mut Listing) {
 fn read_user(file: &str, path: &Path) -> Result<Template, String> {
     let stem = file.get(..file.len().saturating_sub(5)).unwrap_or_default();
     if file_stem(stem).as_deref() != Some(stem) {
-        return Err(concat!("the file name isn't one ", crate::product::name!(), " makes (letters, digits, spaces, - _ ( ) only); rename the file").into());
+        return Err(
+            concat!("the file name isn't one ", crate::product::name!(), " makes (letters, digits, spaces, - _ ( ) only); rename the file").into()
+        );
     }
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.file_type().is_file() {
@@ -514,7 +514,12 @@ impl Session {
 
     fn templates_dir(&self) -> Result<PathBuf, String> {
         self.slide_templates_dir.clone().ok_or_else(|| {
-            concat!("user templates need a settings folder, and this ", crate::product::name!(), " has none (the web build, or TESTSTRIP_CONFIG_DIR is set empty)").into()
+            concat!(
+                "user templates need a settings folder, and this ",
+                crate::product::name!(),
+                " has none (the web build, or TESTSTRIP_CONFIG_DIR is set empty)"
+            )
+            .into()
         })
     }
 

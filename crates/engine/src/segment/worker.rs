@@ -102,8 +102,11 @@ pub struct Outcome {
 }
 
 /// The notice of the job after which the model runs on the CPU.
-pub const GPU_FAILED: &str =
-    concat!("The GPU couldn't run the AI mask model, so it runs on the CPU until ", crate::product::name!(), " restarts (slower). Details are in the log.");
+pub const GPU_FAILED: &str = concat!(
+    "The GPU couldn't run the AI mask model, so it runs on the CPU until ",
+    crate::product::name!(),
+    " restarts (slower). Details are in the log."
+);
 
 /// Why a job failed.
 #[derive(Debug)]

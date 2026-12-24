@@ -396,11 +396,12 @@ fn tr_in(language: Locale, source: &str) -> &str {
     thread_local! {
         static VERBATIM: RefCell<BTreeMap<Locale, BTreeMap<String, &'static str>>> = const { RefCell::new(BTreeMap::new()) };
     }
-    VERBATIM.with_borrow_mut(|cache| {
-        let verbatim = cache.entry(language).or_insert_with(|| catalog_verbatim(language));
-        verbatim.get(source).copied()
-    })
-    .unwrap_or_else(|| named(source))
+    VERBATIM
+        .with_borrow_mut(|cache| {
+            let verbatim = cache.entry(language).or_insert_with(|| catalog_verbatim(language));
+            verbatim.get(source).copied()
+        })
+        .unwrap_or_else(|| named(source))
 }
 
 /// `message` with the app called by its name, when it names it.
@@ -420,7 +421,9 @@ fn named(source: &str) -> &str {
         return source;
     }
     NAMED
-        .get_or_init(|| Locale::ALL.iter().flat_map(|language| language.catalog().keys()).filter_map(|key| Some((key.as_str(), renamed(key)?))).collect())
+        .get_or_init(|| {
+            Locale::ALL.iter().flat_map(|language| language.catalog().keys()).filter_map(|key| Some((key.as_str(), renamed(key)?))).collect()
+        })
         .get(source)
         .map_or(source, String::as_str)
 }

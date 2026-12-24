@@ -144,9 +144,10 @@ fn cache_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, po
     match platform {
         Platform::Mac => set("HOME").map(|h| PathBuf::from(h).join("Library/Caches").join(product::FOLDER_MACOS)),
         Platform::Windows => set("LOCALAPPDATA").map(|a| PathBuf::from(a).join(product::FOLDER_WINDOWS).join("Cache")),
-        Platform::Other => {
-            set("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|c| c.join(product::FOLDER_UNIX))
-        }
+        Platform::Other => set("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .map(|c| c.join(product::FOLDER_UNIX)),
     }
 }
 

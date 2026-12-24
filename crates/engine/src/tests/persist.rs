@@ -97,7 +97,9 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
     let msg = e.to_string();
     assert!(
-        msg.starts_with("saved in memory but not written to disk: ") && msg.contains("disk full") && msg.ends_with(concat!(crate::product::name!(), " will retry")),
+        msg.starts_with("saved in memory but not written to disk: ")
+            && msg.contains("disk full")
+            && msg.ends_with(concat!(crate::product::name!(), " will retry")),
         "{msg}"
     );
     // applied in memory, undoable, queued

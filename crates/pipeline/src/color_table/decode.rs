@@ -13,9 +13,9 @@
 //! 4. 28 bytes: `u32` primaries, `u32` transfer curve, `u32` gamut handling, `f64` least and
 //!    `f64` greatest Amount (fractions: 0 and 2 are an Amount of 0–200 %).
 
-use lightcraft_product::NAME;
 use super::{ColorTable, Gamut, TablePrimaries, TableTransfer};
 use crate::lut::Lut3d;
+use lightcraft_product::NAME;
 
 /// The base-85 alphabet, digit 0 first.
 pub const ALPHABET: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`'|()[]{}@%$#";

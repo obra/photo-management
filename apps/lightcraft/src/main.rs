@@ -773,13 +773,19 @@ fn main() -> eframe::Result {
                 if session_broken {
                     app.notices.push(Notice::new(
                         notices::CRASH_REPORTING_UNAVAILABLE,
-                        concat!(product::name!(), " Nightly could not record this session's exit, so an unexpected close will not be reported next time."),
+                        concat!(
+                            product::name!(),
+                            " Nightly could not record this session's exit, so an unexpected close will not be reported next time."
+                        ),
                     ));
                 }
                 if previous_nightly_unclean {
                     app.notices.push(Notice::new(
                         notices::CLOSED_UNEXPECTEDLY,
-                        concat!(product::name!(), " Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."),
+                        concat!(
+                            product::name!(),
+                            " Nightly closed unexpectedly last time. The library kept its recovery records, so reopen it to see what was saved."
+                        ),
                     ));
                     notice_shown_in_callback.store(true, std::sync::atomic::Ordering::Relaxed);
                 }

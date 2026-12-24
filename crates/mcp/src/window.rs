@@ -7,8 +7,8 @@ use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use lightcraft_engine::product::NAME;
 use craft_automation::security::{self, LineRead, ProofRole};
+use lightcraft_engine::product::NAME;
 use serde_json::{Value, json};
 
 /// How long the connection may take: the server is on loopback.

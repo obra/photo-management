@@ -91,8 +91,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lightcraft-agents-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
-        app.agents =
-            crate::agents::Agents::new(AgentLink::new(Some(dir.clone()), concat!(product::name!(), " test")), AgentSwitch::fixed(true, false), Some(dir.clone()));
+        app.agents = crate::agents::Agents::new(
+            AgentLink::new(Some(dir.clone()), concat!(product::name!(), " test")),
+            AgentSwitch::fixed(true, false),
+            Some(dir.clone()),
+        );
         let mut wider = app.agents.settings().clone();
         wider.read_root = "/everything".into();
 

@@ -1,5 +1,5 @@
-use lightcraft_engine::product::NAME;
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_engine::product::NAME;
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's

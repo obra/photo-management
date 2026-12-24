@@ -486,7 +486,9 @@ impl NativeMenu {
             &PredefinedMenuItem::separator(),
             &quit,
         ]);
-        for (handle, cmd, shortcut, text) in [(&settings, SETTINGS, SETTINGS_KEY, "Settings…"), (&quit, QUIT, "Cmd+Q", concat!("Quit ", lightcraft_engine::product::name!()))] {
+        for (handle, cmd, shortcut, text) in
+            [(&settings, SETTINGS, SETTINGS_KEY, "Settings…"), (&quit, QUIT, "Cmd+Q", concat!("Quit ", lightcraft_engine::product::name!()))]
+        {
             let accel = accelerator(shortcut);
             self.app_items.push(Item {
                 handle: Handle::Plain(handle.clone()),

@@ -516,8 +516,12 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
-                RichText::new(sentence(info["reason"].as_str().unwrap_or(concat!("It is not a face recognition model ", lightcraft_engine::product::name!(), " understands"))))
-                    .color(t.text_label),
+                RichText::new(sentence(info["reason"].as_str().unwrap_or(concat!(
+                    "It is not a face recognition model ",
+                    lightcraft_engine::product::name!(),
+                    " understands"
+                ))))
+                .color(t.text_label),
             )
             .wrap(),
         );
@@ -537,12 +541,17 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
         let text = if detector {
-            crate::i18n::tr_format!("Downloads from {host}. {app} then verifies and installs the model.", host = host, app = lightcraft_engine::product::NAME)
+            crate::i18n::tr_format!(
+                "Downloads from {host}. {app} then verifies and installs the model.",
+                host = host,
+                app = lightcraft_engine::product::NAME
+            )
         } else {
             crate::i18n::tr_format!(
                 "Downloads from {host}. {app} then verifies and installs the model, starts using it and turns face recognition on.",
-                host = host
-            , app = lightcraft_engine::product::NAME)
+                host = host,
+                app = lightcraft_engine::product::NAME
+            )
         };
         ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     }

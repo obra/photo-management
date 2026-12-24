@@ -3,8 +3,7 @@
 use lightcraft_engine::product;
 
 /// (UI command id, menu label, URL) for each link, in Help-menu order.
-pub const LINKS: &[(&str, &str, &str)] =
-    &[("app.help", "LightCraft Help", product::HELP), ("app.github", "LightCraft on GitHub", product::WEBSITE)];
+pub const LINKS: &[(&str, &str, &str)] = &[("app.help", "LightCraft Help", product::HELP), ("app.github", "LightCraft on GitHub", product::WEBSITE)];
 
 /// The URL behind a link command id.
 pub fn url_of(cmd: &str) -> Option<&'static str> {

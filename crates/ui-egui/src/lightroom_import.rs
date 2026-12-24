@@ -161,8 +161,11 @@ impl Drop for LightroomTask {
 }
 
 /// Why a browser build doesn't import a Lightroom catalog.
-pub(crate) const UNSUPPORTED_IN_BROWSER: &str =
-    concat!("Lightroom catalog import is unavailable in browser builds; open the catalog in the native ", lightcraft_engine::product::name!(), " app");
+pub(crate) const UNSUPPORTED_IN_BROWSER: &str = concat!(
+    "Lightroom catalog import is unavailable in browser builds; open the catalog in the native ",
+    lightcraft_engine::product::name!(),
+    " app"
+);
 
 #[cfg(target_arch = "wasm32")]
 fn unsupported_wasm() -> Result<Value, String> {

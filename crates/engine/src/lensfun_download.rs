@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::product::NAME;
 use crate::activity::{Activity, Cancel, TaskHandle, Unit};
+use crate::product::NAME;
 
 /// The lensfun commit the files are pinned to (2026-10-08).
 pub const COMMIT: &str = "43f9e001ab66c4fcdd4f400463f13b72f94b2288";
@@ -400,7 +400,9 @@ impl DirLock {
             .map_err(|e| format!("could not create {}: {e}", path.display()))?;
         match file.try_lock() {
             Ok(()) => Ok(DirLock { file }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(concat!("the lens database is already downloading (in another ", crate::product::name!(), " window)").into()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(concat!("the lens database is already downloading (in another ", crate::product::name!(), " window)").into())
+            }
             Err(std::fs::TryLockError::Error(e)) => Err(format!("could not lock {}: {e}", path.display())),
         }
     }

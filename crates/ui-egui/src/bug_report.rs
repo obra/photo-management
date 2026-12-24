@@ -295,11 +295,8 @@ fn issue_with(rows: &[(String, String)], opts: &ReportOptions, log: Option<&LogI
 pub fn file_text(rows: &[(String, String)], opts: &ReportOptions, logs: &[(String, String)], when: &str) -> String {
     let home = home_dir();
     let private = |t: &str| if opts.private { redact(t, home.as_deref()) } else { t.to_string() };
-    let mut out = format!(
-        "{NAME} bug report, {when}\n\n== What happened ==\n{}\n\n== System ==\n{}",
-        private(opts.what.trim()),
-        private(&system_text(rows))
-    );
+    let mut out =
+        format!("{NAME} bug report, {when}\n\n== What happened ==\n{}\n\n== System ==\n{}", private(opts.what.trim()), private(&system_text(rows)));
     for (name, text) in logs {
         out.push_str(&format!("\n== {name} ==\n{}", private(text)));
         if !out.ends_with('\n') {

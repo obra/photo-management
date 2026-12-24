@@ -6,10 +6,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lightcraft_engine::product::NAME;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::library::LibraryStores;
+use lightcraft_engine::product::NAME;
 use lightcraft_ui_egui::{LightcraftApp, Services, UiState, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
@@ -427,10 +427,12 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
     if let Some(b) = &backend {
         if opts.reset {
             // everything this site keeps in the browser, photos included: never without asking
-            let ok = safety::confirm(
-                concat!("?reset deletes the ", lightcraft_engine::product::name!(), " library stored in this browser, including every imported photo. \
-                 This can't be undone. Delete it?"),
-            );
+            let ok = safety::confirm(concat!(
+                "?reset deletes the ",
+                lightcraft_engine::product::name!(),
+                " library stored in this browser, including every imported photo. \
+                 This can't be undone. Delete it?"
+            ));
             if ok {
                 match b.clear().await {
                     Ok(()) => log::info!("lightcraft: storage cleared (?reset)"),
@@ -481,10 +483,12 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         }
         crate::backend::request_persistence(|granted| {
             if !granted {
-                notice(
-                    concat!("This browser may delete ", lightcraft_engine::product::name!(), "'s library when it runs short of space (persistent storage wasn't granted). \
-                     Keep your original photos elsewhere and use File → Back Up Library… now and then."),
-                );
+                notice(concat!(
+                    "This browser may delete ",
+                    lightcraft_engine::product::name!(),
+                    "'s library when it runs short of space (persistent storage wasn't granted). \
+                     Keep your original photos elsewhere and use File → Back Up Library… now and then."
+                ));
             }
         });
         // thumbnails stored without an index entry (index saved late, or lost): delete them; not
@@ -620,10 +624,11 @@ impl WebApp {
             lightcraft_engine::demo::load(&mut session);
         }
         if backend.is_some() {
-            notice(
-                concat!(lightcraft_engine::product::name!(), " in the browser is experimental. Your library is kept in this browser's storage: keep your original photos \
-                 elsewhere and back up with File → Back Up Library…."),
-            );
+            notice(concat!(
+                lightcraft_engine::product::name!(),
+                " in the browser is experimental. Your library is kept in this browser's storage: keep your original photos \
+                 elsewhere and back up with File → Back Up Library…."
+            ));
         }
         // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
         session.media.preview_capacity = 3;
@@ -1039,12 +1044,15 @@ pub fn start(chinese_font: Vec<u8>) {
     wasm_bindgen_futures::spawn_local(async move {
         // one tab per library: two would each keep their own copy and overwrite each other's saves
         if opts.store != "memory" && safety::acquire_tab_lock().await == Some(false) {
-            safety::show_blocking(
-                concat!(lightcraft_engine::product::name!(), " is already open in another tab or window of this browser.\n\n\
-                 Switch to that tab, or close it and reload this page. (Two tabs would overwrite each other's changes.)"),
-            );
+            safety::show_blocking(concat!(
+                lightcraft_engine::product::name!(),
+                " is already open in another tab or window of this browser.\n\n\
+                 Switch to that tab, or close it and reload this page. (Two tabs would overwrite each other's changes.)"
+            ));
             if let Some(b) = &bridge {
-                b.post(&Outgoing::Failed(concat!(lightcraft_engine::product::name!(), " is already open in another tab or window of this browser").into()));
+                b.post(&Outgoing::Failed(
+                    concat!(lightcraft_engine::product::name!(), " is already open in another tab or window of this browser").into(),
+                ));
             }
             return;
         }

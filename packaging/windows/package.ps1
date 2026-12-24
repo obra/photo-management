@@ -126,7 +126,7 @@ Write-FontLicences (Join-Path $Stage 'FONT-LICENCES.txt') (Join-Path $Root 'asse
 & (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'teststrip.exe') (Join-Path $Stage 'teststrip-cli.exe')
 
 # ---- MSI ---------------------------------------------------------------------------------------
-# Extensions must match the WiX tool version (5.0.2, see release.yml). Re-adding is harmless.
+# Extensions must match the WiX tool version (5.0.2). Re-adding is harmless.
 $WixVersion = '5.0.2'
 $WixExtensions = 'WixToolset.UI.wixext', 'WixToolset.Util.wixext'
 foreach ($ext in $WixExtensions) {

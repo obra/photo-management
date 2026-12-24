@@ -114,7 +114,11 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_run",
             "Run command",
-            concat!("Run any ", lightcraft_engine::product::name!(), " command by id with JSON params (see command_list for ids and parameter docs), e.g. {id: \"photo.rate\", params: {rating: 4}}."),
+            concat!(
+                "Run any ",
+                lightcraft_engine::product::name!(),
+                " command by id with JSON params (see command_list for ids and parameter docs), e.g. {id: \"photo.rate\", params: {rating: 4}}."
+            ),
             json!({"id": {"type": "string", "description": "Command id"}, "params": {"type": "object", "description": "Command parameters", "additionalProperties": true}}),
             &["id"],
         ),

@@ -427,7 +427,12 @@ fn mcp(args: &[String]) -> Result<(), String> {
     }
     let live = live_dir.is_some();
     if when_closed.is_some() && !live {
-        return Err(concat!("--when-closed decides what happens while ", product::name!(), " is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)").into());
+        return Err(concat!(
+            "--when-closed decides what happens while ",
+            product::name!(),
+            " is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)"
+        )
+        .into());
     }
     // what went wrong reading the startup folders, for the client as well as stderr
     let mut startup_warnings = Vec::new();
@@ -716,33 +721,33 @@ fn run(args: &[String]) -> Result<(), String> {
     if steps.is_empty() {
         return Err(concat!("run: no command given (see `", product::cli!(), " commands`)").into());
     }
-    let mut backend: Box<dyn Backend> =
-        match connect {
-            Some(addr) => {
-                if demo || library.is_some() || !imports.is_empty() {
-                    return Err("--demo, --library and --import apply to headless mode only".into());
-                }
-                Box::new(Remote::connect(&addr).map_err(|e| {
-                    format!("{NAME} is not reachable at {addr} ({e}); start it with `{PROGRAM} --control {}`", connect_port(&addr))
-                })?)
+    let mut backend: Box<dyn Backend> = match connect {
+        Some(addr) => {
+            if demo || library.is_some() || !imports.is_empty() {
+                return Err("--demo, --library and --import apply to headless mode only".into());
             }
-            None => {
-                let mut h = match &library {
-                    Some(dir) => {
-                        let mut h = Headless::default();
-                        h.session.open_library(dir, demo).map_err(|e| library_error(dir, e))?;
-                        library_warnings(&mut h.session, product::CLI);
-                        h
-                    }
-                    None if demo => Headless::demo(),
-                    None => Headless::default(),
-                };
-                if !imports.is_empty() {
-                    import_and_select(&mut h.session, &imports)?;
+            Box::new(
+                Remote::connect(&addr)
+                    .map_err(|e| format!("{NAME} is not reachable at {addr} ({e}); start it with `{PROGRAM} --control {}`", connect_port(&addr)))?,
+            )
+        }
+        None => {
+            let mut h = match &library {
+                Some(dir) => {
+                    let mut h = Headless::default();
+                    h.session.open_library(dir, demo).map_err(|e| library_error(dir, e))?;
+                    library_warnings(&mut h.session, product::CLI);
+                    h
                 }
-                Box::new(h)
+                None if demo => Headless::demo(),
+                None => Headless::default(),
+            };
+            if !imports.is_empty() {
+                import_and_select(&mut h.session, &imports)?;
             }
-        };
+            Box::new(h)
+        }
+    };
     let mut out = std::io::stdout().lock();
     let mut failed = 0;
     for s in &steps {
@@ -1092,11 +1097,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             }
             writeln!(out, "{reply}").map_err(|e| e.to_string())?;
             if method == Some("ui.screenshot") {
-                eprintln!(
-                    "{CLI} snapshot: {} ({:.0} ms)",
-                    reply["result"]["path"].as_str().unwrap_or("?"),
-                    ts.elapsed().as_secs_f64() * 1000.0
-                );
+                eprintln!("{CLI} snapshot: {} ({:.0} ms)", reply["result"]["path"].as_str().unwrap_or("?"), ts.elapsed().as_secs_f64() * 1000.0);
             }
             if h.quit_requested() {
                 break;

@@ -19,10 +19,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lightcraft_engine::product::PROGRAM;
 use craft_control::agents::{self, Consent, HeadlessFolders, LaunchFn, Route};
 pub use craft_control::agents::{LAUNCH_TIMEOUT, WhenAppClosed, mcp_flag};
 use lightcraft_engine::agent_settings;
+use lightcraft_engine::product::PROGRAM;
 use serde_json::{Value, json};
 
 use crate::window::WindowConnection;
@@ -60,8 +60,10 @@ pub fn agent_folders(dir: Option<&Path>, default_folder: Option<&Path>) -> Value
     let settings = dir.map(agent_settings::load).unwrap_or_default();
     let mut answer = agents::folders_answer(&settings.folders_with(default_folder));
     answer["confined"] = json!(false);
-    answer["note"] =
-        json!(concat!(lightcraft_engine::product::name!(), " does not restrict agents to these folders yet: open files from read_folder and save to write_folder yourself."));
+    answer["note"] = json!(concat!(
+        lightcraft_engine::product::name!(),
+        " does not restrict agents to these folders yet: open files from read_folder and save to write_folder yourself."
+    ));
     answer
 }
 

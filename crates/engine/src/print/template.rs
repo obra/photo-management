@@ -1,9 +1,9 @@
 //! The settings a print is made from, and (with the saved-template commands) what a print
 //! template stores.
-use crate::product::NAME;
 use super::PrintJob;
 use super::compose::{ImageSettings, PageStyle};
 use super::layout::{Guides, Layout};
+use crate::product::NAME;
 use serde::{Deserialize, Serialize};
 
 /// Layout, image settings, page, guides and job: the whole Print module state.

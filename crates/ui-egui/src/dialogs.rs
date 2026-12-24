@@ -1,7 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
-use lightcraft_engine::product;
 use lightcraft_develop::{ControlSpec, Section, SettingsGroup, Track};
+use lightcraft_engine::product;
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -2531,10 +2531,7 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
         .built_with(format!(
             "{}. {}",
             crate::i18n::tr(product::CREDIT),
-            crate::i18n::tr_format!(
-                "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
-                crate::theme::font_credits(app.chinese_font.is_some())
-            )
+            crate::i18n::tr_format!("MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.", crate::theme::font_credits(app.chinese_font.is_some()))
         ));
     // The app owns the open state. An unbound dialog remembers that OK closed it and opens only a backdrop next time.
     let dialog = AboutDialog::new(&info, credits::framework_credits()).opened(Bind::given(true));

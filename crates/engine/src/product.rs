@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 pub use lightcraft_product::{
-    CLI, CREDIT, FOLDER_MACOS, FOLDER_UNIX, FOLDER_WINDOWS, HELP, ID, ISSUES, NAME, PROGRAM, UPSTREAM, UPSTREAM_LIBRARY, WEBSITE, cli, id, name, named, names_it, program, website, wrote,
+    CLI, CREDIT, FOLDER_MACOS, FOLDER_UNIX, FOLDER_WINDOWS, HELP, ID, ISSUES, NAME, PROGRAM, UPSTREAM, UPSTREAM_LIBRARY, WEBSITE, cli, id, name,
+    named, names_it, program, website, wrote,
 };
 
 use crate::library;

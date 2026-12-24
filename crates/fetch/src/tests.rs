@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use lightcraft_product::NAME;
 use super::*;
+use lightcraft_product::NAME;
 
 /// The served file: 300 kB of a deterministic pattern.
 fn payload() -> Vec<u8> {
@@ -673,5 +673,8 @@ fn a_callers_user_agent_replaces_the_default() {
         worker.join().unwrap()
     }
     assert_eq!(user_agents(&[]), vec![format!("{NAME}/{}", env!("CARGO_PKG_VERSION"))]);
-    assert_eq!(user_agents(&[("User-Agent", concat!(lightcraft_product::name!(), "/1 (+https://example.org)").into())]), vec![concat!(lightcraft_product::name!(), "/1 (+https://example.org)")]);
+    assert_eq!(
+        user_agents(&[("User-Agent", concat!(lightcraft_product::name!(), "/1 (+https://example.org)").into())]),
+        vec![concat!(lightcraft_product::name!(), "/1 (+https://example.org)")]
+    );
 }

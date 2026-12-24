@@ -44,7 +44,12 @@ pub fn manifest() -> DenoiserManifest {
         source: None,
         sha256: None,
         size_bytes: None,
-        provenance: concat!("Block-matching collaborative filtering with a noise level measured from each photo, written for ", lightcraft_product::name!(), ".").into(),
+        provenance: concat!(
+            "Block-matching collaborative filtering with a noise level measured from each photo, written for ",
+            lightcraft_product::name!(),
+            "."
+        )
+        .into(),
         domain: Domain::BayerToRgb,
         tile: TILE,
         overlap: OVERLAP,

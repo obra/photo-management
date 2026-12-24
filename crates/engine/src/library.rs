@@ -2220,16 +2220,26 @@ impl Session {
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
     lock.filter(|l| !l.held()).map(|l| {
         if l.refused_entry() {
-            return concat!("This library is open without protection against a second program: its catalog.lock is a link, a folder \
-                    or something else that isn't a regular file, so ", crate::product::name!(), " won't lock it. Remove it and open the library \
-                    again. Until then, use it in one ", crate::product::name!(), " app or command at a time, or changes made in one of them can \
-                    be lost.")
-                .to_string();
+            return concat!(
+                "This library is open without protection against a second program: its catalog.lock is a link, a folder \
+                    or something else that isn't a regular file, so ",
+                crate::product::name!(),
+                " won't lock it. Remove it and open the library \
+                    again. Until then, use it in one ",
+                crate::product::name!(),
+                " app or command at a time, or changes made in one of them can \
+                    be lost."
+            )
+            .to_string();
         }
-        concat!("This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
-         shares), so it is open without protection against a second program: use it in one ", crate::product::name!(), " app or command at \
-         a time, or changes made in one of them can be lost.")
-            .to_string()
+        concat!(
+            "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
+         shares), so it is open without protection against a second program: use it in one ",
+            crate::product::name!(),
+            " app or command at \
+         a time, or changes made in one of them can be lost."
+        )
+        .to_string()
     })
 }
 

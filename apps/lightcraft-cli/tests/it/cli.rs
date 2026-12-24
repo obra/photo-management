@@ -1210,7 +1210,10 @@ fn a_library_open_in_another_process_is_refused() {
     }
     let (ok, _, stderr) = run_cli(&["--library", lib_s, "library.info"], None);
     assert!(!ok);
-    assert!(stderr.contains(concat!("already open in ", lightcraft_engine::product::cli!())) && stderr.contains(&format!("process {}", holder.id())), "{stderr}");
+    assert!(
+        stderr.contains(concat!("already open in ", lightcraft_engine::product::cli!())) && stderr.contains(&format!("process {}", holder.id())),
+        "{stderr}"
+    );
     assert!(stderr.contains("mcp --connect"), "{stderr}");
 
     // A second stdio connection from the same client may never display stderr (#579).

@@ -71,11 +71,7 @@ fn the_report_file_and_the_issue_hold_what_was_chosen() {
     }
     assert_eq!(*revealed.lock().unwrap(), vec![path.clone()]);
     let url = opened.lock().unwrap().last().cloned().expect("the issue opened");
-    assert!(
-        url.starts_with(&format!("{}?title=Bug%3A%20Export%20hangs", product::ISSUES))
-            && url.len() <= crate::bug_report::MAX_URL,
-        "{url}"
-    );
+    assert!(url.starts_with(&format!("{}?title=Bug%3A%20Export%20hangs", product::ISSUES)) && url.len() <= crate::bug_report::MAX_URL, "{url}");
     assert!(!url.contains("birthday"), "{url}");
 
     // the previous run's log too, names shown when asked; a second report in the same second gets a
@@ -173,8 +169,7 @@ fn a_file_manager_that_fails_still_opens_the_issue() {
     let path = r["result"]["path"].as_str().expect("a report file");
     assert!(std::fs::read_to_string(path).unwrap().contains("Export hangs"));
     assert_eq!(opened.lock().unwrap().len(), 1, "the issue opened");
-    let reports =
-        std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-report-")).count();
+    let reports = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-report-")).count();
     assert_eq!(reports, 1, "one report file");
     let _ = std::fs::remove_dir_all(&dir);
 }

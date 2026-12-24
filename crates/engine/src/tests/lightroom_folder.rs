@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::product::NAME;
 use crate::lightroom_folder::{LightroomPlace, SCAN_LIMIT, lightroom_catalog_at};
+use crate::product::NAME;
 use crate::{EngineError, Session};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -79,7 +79,10 @@ fn each_part_of_a_lightroom_catalog_is_refused() {
         refused(&root, &p, &catalog);
     }
     let e = Session::new().open_library(&dir, false).unwrap_err().to_string();
-    assert!(e.contains(concat!("Lightroom Classic catalog, not a ", crate::product::name!(), " library")) && e.contains("Import Lightroom Catalog"), "{e}");
+    assert!(
+        e.contains(concat!("Lightroom Classic catalog, not a ", crate::product::name!(), " library")) && e.contains("Import Lightroom Catalog"),
+        "{e}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
