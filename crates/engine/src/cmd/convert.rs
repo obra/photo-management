@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::product::NAME;
 use lightcraft_catalog::{MediaKind, Op, Photo, Source};
 use serde_json::{Value, json};
 
@@ -1202,6 +1201,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::product::NAME;
     use lightcraft_catalog::{Photo, PhotoId, Source};
 
     fn write_compatible_proxy(dir: &Path, photo: &Photo) {

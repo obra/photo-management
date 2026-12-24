@@ -5707,11 +5707,11 @@ dependencies = [
  "chrono",
  "craft",
  "craft-nightly",
- "craft-update",
  "eframe",
  "egui",
  "lightcraft-codecs",
  "lightcraft-engine",
+ "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-sysmem",
  "lightcraft-testkit",
@@ -5964,6 +5964,7 @@ name = "lightcraft-fetch"
 version = "0.24.0"
 dependencies = [
  "craft-http-url",
+ "lightcraft-product",
  "log",
  "rustix 1.1.6",
  "rustls",
@@ -6047,7 +6048,6 @@ dependencies = [
  "craft-mime",
  "lightcraft-codecs",
  "lightcraft-engine",
- "lightcraft-product",
  "lightcraft-raster",
  "log",
  "serde",
@@ -6231,7 +6231,6 @@ version = "0.24.0"
 dependencies = [
  "craft",
  "craft-fonts-build",
- "craft-update",
  "egui",
  "egui_extras",
  "egui_kittest",

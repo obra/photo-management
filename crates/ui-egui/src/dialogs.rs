@@ -1459,7 +1459,8 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
     CACHE.with_borrow_mut(|cache| match cache {
         Some((cached, blocks)) if *cached == language => blocks.clone(),
         _ => {
-            let blocks: std::rc::Rc<[WhatsNewBlock]> = whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(&product::named(crate::i18n::tr(line)))).into();
+            let blocks: std::rc::Rc<[WhatsNewBlock]> =
+                whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(&product::named(crate::i18n::tr(line)))).into();
             *cache = Some((language, blocks.clone()));
             blocks
         }
