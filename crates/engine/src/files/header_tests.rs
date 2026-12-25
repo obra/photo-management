@@ -8,7 +8,6 @@ use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, TiffCompress
 
 use super::{HeaderError, ReadAt, probe_header, quick_hash, quick_hash_of};
 use crate::files::probe_bytes;
-use crate::media::ProbeInfo;
 
 const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4" xmp:Label="Red"/></rdf:RDF></x:xmpmeta>"#;
 
