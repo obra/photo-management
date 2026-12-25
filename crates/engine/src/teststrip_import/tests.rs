@@ -210,3 +210,41 @@ fn legacy_xmp_properties_read_write_and_unknown_aliases_survive() {
     let data = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
     assert_eq!((data.flag, data.rating), (Some(Flag::Reject), Some(4)));
 }
+
+/// Optional native perf gate: sqlite3 is used only to create 130,000 synthetic
+/// rows across real b-tree pages, not as an importer dependency. Every record
+/// matches an existing catalog photo, so no original file reads are necessary.
+#[test]
+#[ignore = "explicit 130k synthetic benchmark; requires sqlite3 CLI"]
+fn preview_130000_already_cataloged_photos() {
+    const N: u64 = 130_000;
+    let dir = TestDir::new("oldlib-large");
+    let db = dir.join("old.sqlite");
+    let sql = format!(
+        "CREATE TABLE assets({ASSETS}); WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<{N}) INSERT INTO assets SELECT printf('id-%d',i), printf('/synthetic-teststrip/photo-%d.jpg',i), '{{\"rating\":3,\"flag\":\"pick\",\"keywords\":[\"sample\"]}}', '{{\"rotation\":0}}', NULL, NULL,1700000000 FROM seq;"
+    );
+    assert!(std::process::Command::new("sqlite3").arg(&db).arg(sql).status().unwrap().success());
+    let mut s = Session::new();
+    let ops = (1..=N)
+        .map(|i| {
+            let name = format!("photo-{i}.jpg");
+            let path = format!("/synthetic-teststrip/{name}");
+            let mut p = Photo::new(PhotoId(i), Source::File { path }, &name, "JPEG", 48, 32, "then");
+            p.rating = 4;
+            Op::AddPhoto { photo: Box::new(p) }
+        })
+        .collect();
+    s.catalog.apply(Op::Batch { ops }).unwrap();
+    let t = std::time::Instant::now();
+    let report = s.execute(COMMAND, &json!({"path":db,"detailsLimit":1})).unwrap();
+    let elapsed = t.elapsed();
+    eprintln!(
+        "130000 matched preview: {elapsed:?}, {} detail records, {} returned",
+        report["detailsCount"],
+        report["details"].as_array().unwrap().len()
+    );
+    assert_eq!(report["matched"], N);
+    assert_eq!(report["changed"], N);
+    assert_eq!(s.catalog.len(), N as usize);
+    assert!(elapsed.as_secs_f64() < 60.0, "preview took {elapsed:?}");
+}
