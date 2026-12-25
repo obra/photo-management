@@ -495,12 +495,17 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
 pub(crate) fn run(s: &mut Session, path: &Path, preview: bool, update_existing: bool, offset: usize, limit: usize) -> Result<Value> {
     let Plan { ops, mut report } = plan(s, path, update_existing, offset, limit)?;
     if !preview && !ops.is_empty() {
-        s.commit("Import Teststrip", Op::Batch { ops })?;
-        // Neither apply nor undo/redo writes sidecars or originals.
+        // Keep the existing white balance on rotation-only edits. No source
+        // auto-WB work and no sidecar writes, even if an apply fails partway.
         s.skip_auto_write = true;
-        if let Some(step) = s.undo.last_mut() {
+        let before = s.commits;
+        let applied = s.commit_keeping_wb("Import Teststrip", Op::Batch { ops });
+        if s.commits != before
+            && let Some(step) = s.undo.last_mut()
+        {
             step.leave_sidecars = true;
         }
+        applied?;
     }
     report["preview"] = json!(preview);
     Ok(report)
