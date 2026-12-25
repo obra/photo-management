@@ -254,4 +254,44 @@ mod tests {
         assert!(s.execute("library.backupNow", &json!({"directory":backup})).is_err());
         assert_eq!(s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap()["verified"], true);
     }
+    #[test]
+    fn explicit_mending_reports_the_lost_photos_and_shows_the_survivors() {
+        let tmp = Scratch::new("mend");
+        let dir = tmp.path().join("damaged");
+        let store = FsStore::open(&dir).unwrap();
+        let lock = crate::library::lock_in(&dir, store.folder()).unwrap();
+        let policy = lightcraft_catalog::SnapshotPolicy { inline_settings: 0, ..Default::default() };
+        let (mut journal, mut catalog, _) = Journal::open_with(Box::new(store), policy, &Arc::default(), || {
+            Err(lightcraft_catalog::CatalogError::Invalid("no old denoise settings".into()))
+        })
+        .unwrap();
+        for id in [1, 4097] {
+            let name = format!("{id}.jpg");
+            let photo = Photo::new(PhotoId(id), Source::File { path: format!("/fixture/{name}") }, &name, "JPEG", 100, 100, "2026-01-01");
+            let op = Op::AddPhoto { photo: Box::new(photo) };
+            catalog.apply(op.clone()).unwrap();
+            journal.append(&[op]).unwrap();
+        }
+        journal.snapshot(&catalog).unwrap();
+        journal.flush().unwrap();
+        drop(journal);
+        drop(lock);
+        let lost = std::fs::read_dir(dir.join(lightcraft_catalog::SEGMENTS_FOLDER))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("000001-"))
+            .unwrap();
+        std::fs::remove_file(lost.path()).unwrap();
+        let mut s = Session::new().with_fs();
+        let points = s.execute("library.backupPoints", &json!({"path":dir})).unwrap();
+        assert!(points.as_array().unwrap().iter().any(|p| p["missing"] == 1));
+        assert!(s.execute("library.openMended", &json!({"path":dir})).is_err());
+        assert!(s.library.is_none());
+        let result = s.execute("library.openMended", &json!({"path":dir,"confirm":true})).unwrap();
+        assert_eq!(result["lost"][0]["gone"], 1);
+        assert_eq!(s.catalog.len(), 1);
+        assert!(s.catalog.photo(PhotoId(1)).is_some());
+        let info = s.execute("library.info", &json!({})).unwrap();
+        assert_eq!(info["load"]["lost"][0]["gone"], 1);
+    }
 }
