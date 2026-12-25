@@ -354,6 +354,8 @@ impl Disk for Files {
         if a.size != b.size {
             return Ok(false);
         }
+        let a_before = a.file.metadata()?;
+        let b_before = b.file.metadata()?;
         // Only candidates that matched the cheap lookup get a whole-file read.
         // A hash of the ends or a handful of sampled ranges cannot prove equality.
         let mut x = vec![0u8; PIECE];
@@ -367,7 +369,11 @@ impl Disk for Files {
             }
             at += len as u64;
         }
-        Ok(true)
+        let (a_after, b_after) = (a.file.metadata()?, b.file.metadata()?);
+        Ok(a_after.len() == a_before.len()
+            && b_after.len() == b_before.len()
+            && a_after.modified().ok() == a_before.modified().ok()
+            && b_after.modified().ok() == b_before.modified().ok())
     }
 }
 

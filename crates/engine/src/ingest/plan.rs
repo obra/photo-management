@@ -68,21 +68,32 @@ impl Context {
         }
     }
 
+    /// Confirm the mount did not change between the durable lookup and the
+    /// cheap marker used during the walk.
+    fn verified_mark(&self, root: &Path) -> Option<(String, String)> {
+        let before = self.disk.live_mark(root)?;
+        let mark = self.disk.mark(root)?;
+        let after = self.disk.live_mark(root)?;
+        (before == after).then_some((mark, after))
+    }
+
+    fn remember_live(&self, root: &Path, live: String) {
+        lock(&self.marks).push((root.to_path_buf(), Some(live)));
+    }
+
     fn enter(&self, root: &Path) -> Option<String> {
-        let mark = self.disk.mark(root);
+        let (mark, live) = self.verified_mark(root)?;
         let expected = self
             .expected_roots
             .iter()
             .filter(|(path, _)| root.starts_with(PathBuf::from(native_name(path))))
             .max_by_key(|(path, _)| path.len())
             .map(|(_, mark)| mark);
-        if expected.is_some_and(|expected| !persistent(expected) || mark.as_ref() != Some(expected)) {
+        if expected.is_some_and(|expected| !persistent(expected) || *expected != mark) {
             return None;
         }
-        if mark.is_some() {
-            self.remember_live(root)?;
-        }
-        mark
+        self.remember_live(root, live);
+        Some(mark)
     }
 
     /// Record an encountered mount point, without mistaking a newly encountered child mount
@@ -91,19 +102,13 @@ impl Context {
         if lock(&self.marks).iter().any(|(path, _)| path == root) {
             return Ok(None);
         }
-        let mark = self.disk.mark(root).ok_or(())?;
+        let (mark, live) = self.verified_mark(root).ok_or(())?;
         let expected = self.expected_roots.get(&record_name(root.as_os_str()));
         if expected.is_some_and(|expected| !persistent(expected) || *expected != mark) {
             return Err(());
         }
-        self.remember_live(root).ok_or(())?;
+        self.remember_live(root, live);
         Ok(Some(mark))
-    }
-
-    fn remember_live(&self, root: &Path) -> Option<()> {
-        let live = self.disk.live_mark(root)?;
-        lock(&self.marks).push((root.to_path_buf(), Some(live)));
-        Some(())
     }
 
     /// Whether the drive that `path` is on is still attached: asked when something on it can't be read, to tell a bad file
@@ -359,7 +364,11 @@ impl Walk<'_> {
                 let nested = PathBuf::from(native_name(path));
                 if nested != root_path && nested.starts_with(&root_path) {
                     self.at(&nested);
-                    if persistent(expected) && cx.disk.mark(&nested).as_ref() == Some(expected) && cx.remember_live(&nested).is_some() {
+                    if persistent(expected)
+                        && let Some((mark, live)) = cx.verified_mark(&nested)
+                        && mark == *expected
+                    {
+                        cx.remember_live(&nested, live);
                         continue;
                     }
                     lock(&cx.unavailable).push(nested);

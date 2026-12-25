@@ -570,13 +570,12 @@ impl Run {
         }) else {
             return self.add(s, job.folder, *fresh);
         };
-        if let (Some(a), Some(b)) = (&info.content_hash, &whole) {
-            // both were read whole: nothing to compare
-            return if a == b {
-                self.fate(job.folder, &name, Fate::Copy(CopyOf { name: name.clone(), of }))
-            } else {
-                self.add(s, job.folder, *fresh)
-            };
+        if let (Some(a), Some(b)) = (&info.content_hash, &whole)
+            && a != b
+        {
+            // A differing whole checksum rules out identity. An equal stored checksum
+            // may be stale if the old path was replaced, so still confirm its bytes.
+            return self.add(s, job.folder, *fresh);
         }
         let Some(lane) = self.crew.shared(job.lane) else { return self.add(s, job.folder, *fresh) };
         self.comparing.insert((job.lane, job.seq));
