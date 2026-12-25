@@ -242,6 +242,9 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
 fn mcp_window_options() {
     let config = tmp("mcp-window-config");
     let _ = std::fs::create_dir_all(&config);
+    let agent_root = config.join("agents");
+    std::fs::create_dir_all(&agent_root).unwrap();
+    std::fs::write(config.join("agent-settings.json"), json!({"read_root": agent_root, "write_root": agent_root}).to_string()).unwrap();
     let mcp = |args: &[&str], flags: &str| {
         Command::new(binary())
             .arg("mcp")
@@ -286,8 +289,13 @@ fn mcp_window_options() {
     let tools = rpc(2, "tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
+    let descriptor = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "agent_folders").unwrap();
+    assert!(descriptor["description"].as_str().unwrap().contains("Documents/Teststrip/Agents"));
     let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
-    assert_eq!(r["result"]["structuredContent"]["confined"], json!(false), "{r}");
+    let result = &r["result"]["structuredContent"];
+    assert_eq!(result["confined"], json!(false), "{r}");
+    assert_eq!(result["read_folder"], json!(agent_root), "{r}");
+    assert_eq!(result["write_folder"], json!(agent_root), "{r}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }

@@ -15,7 +15,7 @@ Update to the latest Teststrip, then select the photo and choose **Photo** > **R
 
 ## Fix
 
-1. Check your version in **Help** > **About Teststrip** (on macOS, **Teststrip** > **About Teststrip**). If it is older than 0.7.1, install the [latest release](https://github.com/obra/photo-management/releases/latest). See [Install Teststrip](../getting-started/install.md).
+1. Check your version in **Help** > **About Teststrip** (on macOS, **Teststrip** > **About Teststrip**). If you are using an older checkout, see [Install Teststrip](../getting-started/install.md) for the current build instructions.
 2. Select the raw photo and choose **Photo** > **Reload from Disk**.
 3. If it still looks dull, adjust it by hand in the **Edit** panel. See [Edit a photo](../guides/edit-a-photo.md).
 4. If you think the starting look is wrong for your camera, report it with the original raw file. See [Get help with a problem](get-help.md).

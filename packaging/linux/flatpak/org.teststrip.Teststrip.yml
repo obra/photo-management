@@ -73,6 +73,8 @@ modules:
       - install -Dm644 packaging/linux/org.teststrip.Teststrip.mime.xml /app/share/mime/packages/org.teststrip.Teststrip.xml
       - mkdir -p /app/share/icons && cp -R assets/app-icon/hicolor /app/share/icons/
       - install -Dm644 NOTICE /app/share/doc/teststrip/NOTICE
+      - install -Dm644 LICENSE-MIT /app/share/doc/teststrip/LICENSE-MIT
+      - install -Dm644 LICENSE-APACHE /app/share/doc/teststrip/LICENSE-APACHE
       - install -Dm644 assets/ATTRIBUTION.md /app/share/doc/teststrip/ATTRIBUTION.md
       - install -Dm644 assets/fonts/OFL-Inter.txt /app/share/doc/teststrip/OFL-Inter.txt
       - >-

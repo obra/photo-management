@@ -76,6 +76,9 @@ pub enum CatalogError {
     /// version doesn't know). Nothing was read into the session and nothing was modified.
     #[error("this library was written by a newer version of {name} ({0}); update {name} to open it. The library was left unchanged.", name = lightcraft_product::NAME)]
     Newer(String),
+    /// A future format from the upstream LightCraft app, refused without modifying the library.
+    #[error("this library was written by a newer version of {name} ({0}); update {name} to open it. The library was left unchanged.", name = lightcraft_product::UPSTREAM)]
+    NewerUpstream(String),
     /// A batch failed, and rolling back what it had applied failed too: the catalog is not as it was, and part of
     /// the batch stays. `remaining` is what is left of the rollback (applied in order, it takes the catalog back to
     /// where it was before the batch), so the change can still be undone, and the batch itself is the record to keep

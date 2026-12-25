@@ -366,7 +366,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
     }
     // where the agent opens and saves files (the same tool in every Craft app)
     #[cfg(not(target_arch = "wasm32"))]
-    v.push(tool(craft_control::agents::FOLDERS_TOOL, "Agent folders", craft_control::agents::FOLDERS_TOOL_DESCRIPTION, json!({}), &[]));
+    v.push(tool(craft_control::agents::FOLDERS_TOOL, "Agent folders", "Where this app opens and saves files for agents. Put files the app should open in read_folder (or a folder below it) and find what it saves in write_folder. Both default to Documents/Teststrip/Agents unless the person set other folders. null means the app has no such folder now.", json!({}), &[]));
     for t in &mut v {
         if let Some(schema) = t["name"].as_str().and_then(output_schema) {
             t["outputSchema"] = schema;

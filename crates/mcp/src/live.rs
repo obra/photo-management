@@ -32,7 +32,7 @@ use crate::{Backend, Headless, ProgressHook};
 /// open this app's window.
 pub const LAUNCHER_APP_ID: &str = PROGRAM;
 /// The app's name in the lookup's messages and in its default agent folder,
-/// `Documents/ArtCraft/Agents/LightCraft`.
+/// `Documents/Teststrip/Agents`.
 pub const APP_NAME: &str = lightcraft_engine::product::NAME;
 /// The desktop app's file name beside the CLI (without `.exe`).
 const APP_EXE: &str = PROGRAM;
@@ -94,7 +94,7 @@ impl LiveConfig {
             launch_timeout: LAUNCH_TIMEOUT,
             allowed: agents_allowed_now,
             open_headless,
-            default_folder: agents::default_folder(APP_NAME),
+            default_folder: agent_settings::default_folder(),
         }
     }
 }

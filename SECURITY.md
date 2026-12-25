@@ -38,7 +38,7 @@ Security reports may cover:
 
 - camera raw, DNG, TIFF, HEIF, JPEG and other image decoding, and EXIF/XMP metadata and sidecar parsing;
 - decompression bombs, oversized dimensions, integer overflow, memory exhaustion, recursion, or hangs;
-- the LightCraft catalog, and importing other catalogs and libraries (such as Lightroom catalogs);
+- the Teststrip catalog, and importing other catalogs and libraries (such as Lightroom catalogs);
 - import/export and filesystem path handling, including traversal, symlinks, and unsafe overwrite or move behavior;
 - downloading, verifying, unpacking and running machine-learning models (denoise, faces, masks);
 - engine command validation and serialization/deserialization;
@@ -51,4 +51,4 @@ General bugs without a security impact should use the project's normal issue and
 
 ## Current limitations
 
-The control channel (`lightcraft --control PORT`) listens on loopback only and has no authentication, so any local process can drive the app while it is enabled; only enable it when you need it ([control-protocol.md](docs/control-protocol.md)).
+The control channel (`teststrip --control PORT`) listens on loopback only and has no authentication, so any local process can drive the app while it is enabled; only enable it when you need it ([control-protocol.md](docs/control-protocol.md)).

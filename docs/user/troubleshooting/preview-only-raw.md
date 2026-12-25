@@ -18,7 +18,7 @@ Select the photo and choose **Photo** > **Reload from Disk**. If your version ca
 2. Choose **Photo** > **Reload from Disk**. The right-click menu on a photo has the same entry.
 3. Open a photo again. If **Preview only** is gone, the photo is now decoded from the raw data.
 
-If **Preview only** stays, your version still cannot decode that raw variant. Update to the [latest release](https://github.com/obra/photo-management/releases/latest) and try again, or report the file as described in [Get help with a problem](get-help.md).
+If **Preview only** stays, your version still cannot decode that raw variant. See [Install Teststrip](../getting-started/install.md) for the current build instructions, or report the file as described in [Get help with a problem](get-help.md).
 
 ## Why this happens
 

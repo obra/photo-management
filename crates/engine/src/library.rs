@@ -127,13 +127,13 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The default library location: `$TESTSTRIP_LIBRARY` or `$LIGHTCRAFT_LIBRARY` if set, else [`DEFAULT_NAME`] in
+/// The default library location: `$TESTSTRIP_LIBRARY` if set, else [`DEFAULT_NAME`] in
 /// the user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures` under that name stays
 /// the default, so one made before the app followed a renamed or translated Pictures folder keeps opening
 /// (issue #6044). That is checked on disk: a launch asks for it only when nothing
 /// else names the library.
 pub fn default_dir() -> Option<PathBuf> {
-    // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
+    // A Nightly profile opens its own library: an inherited TESTSTRIP_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
     if let Some(root) = crate::config::profile_root() {
         return Some(root.join("Library"));
@@ -146,7 +146,11 @@ pub fn default_dir() -> Option<PathBuf> {
 
 /// The library folder the environment names instead of the default one.
 pub fn library_override() -> Option<PathBuf> {
-    ["TESTSTRIP_LIBRARY", "LIGHTCRAFT_LIBRARY"].iter().find_map(|name| std::env::var_os(name).filter(|p| !p.is_empty())).map(PathBuf::from)
+    library_override_from(|name| std::env::var_os(name))
+}
+
+fn library_override_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("TESTSTRIP_LIBRARY").filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
 /// Where a library called `name` is by default: [`default_dir`] without its overrides.
@@ -211,7 +215,20 @@ fn default_dir_in(home: Option<&Path>, pictures: &Path, name: &str) -> PathBuf {
 
 #[cfg(test)]
 mod default_dir_tests {
-    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in, pictures_home_from};
+    use super::{DEFAULT_NAME, default_dir_in, library_override_from, pictures_folder_in, pictures_home_from};
+
+    #[test]
+    fn inherited_lightcraft_library_is_never_opened_implicitly() {
+        let old = std::ffi::OsString::from("LightCraft Library");
+        let ours = std::ffi::OsString::from("Teststrip Library");
+        let read = |name: &str| (name == "LIGHTCRAFT_LIBRARY").then(|| old.clone());
+        assert_eq!(library_override_from(read), None);
+        assert_eq!(
+            library_override_from(|name| if name == "TESTSTRIP_LIBRARY" { Some(ours.clone()) } else { read(name) }),
+            Some(std::path::PathBuf::from(ours))
+        );
+        assert_eq!(library_override_from(|name| if name == "TESTSTRIP_LIBRARY" { Some(Default::default()) } else { read(name) }), None);
+    }
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 

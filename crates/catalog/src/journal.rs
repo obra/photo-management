@@ -875,6 +875,12 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
         return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: not a {NAME} catalog (format {:?})", h.format)));
     }
     if !readable(h.version) {
+        if h.version < STOP_HINT_FORMAT_VERSION {
+            return Err(CatalogError::NewerUpstream(format!(
+                "{SNAPSHOT} is catalog format v{}; this version reads LightCraft's up to v{LIGHTCRAFT_VERSION}",
+                h.version
+            )));
+        }
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)

@@ -3,7 +3,7 @@
 //! Usage: `teststrip [--library DIR | --memory] [--no-demo] [--control <port>] [files or folders…]`
 //!
 //! The library (catalog, presets, thumbnail cache) lives in `--library DIR`, else
-//! `$TESTSTRIP_LIBRARY` (or `$LIGHTCRAFT_LIBRARY`), else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
+//! `$TESTSTRIP_LIBRARY`, else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
 //! held as the window appears — the one chosen in a list of the recent libraries, else the library
 //! last opened, else `Teststrip Library` in the user's Pictures folder
 //! ([`lightcraft_engine::library::default_dir`], [`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts with the

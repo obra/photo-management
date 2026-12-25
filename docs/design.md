@@ -356,4 +356,4 @@ A calendar of the library, one cell per day, coloured by how much is undecided. 
 
 Developing, export, maps, people, albums, keywords, Lightroom import and MCP are inherited. Crates keep their `lightcraft-` names so
 upstream fixes merge. Upstream's commands, tests and file formats keep working; a LightCraft library opens here (it is upgraded, and the
-old files are kept). The product name is one constant, `lightcraft_engine::product::NAME`.
+old files are kept). The product identity is in `crates/product`; the engine re-exports it as `lightcraft_engine::product`.

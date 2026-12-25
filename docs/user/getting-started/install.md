@@ -21,7 +21,7 @@ Teststrip is based on LightCraft and can be installed beside it. It has its own 
 | **macOS**       | `~/Library/Application Support/org.teststrip.Teststrip` | `~/Pictures/Teststrip Library`  |
 | **Linux**       | `~/.config/teststrip`                                | `~/Pictures/Teststrip Library`  |
 
-To work on a LightCraft library, open it with **File** > **Open Library…**. Close it in LightCraft first: one program at a time has a library open.
+To work on a LightCraft library, open it with **File** > **Open Library…**. Close it in LightCraft first: one program at a time has a library open. Open a copy: upgrading the catalog makes it unreadable to LightCraft (Teststrip keeps a backup of the old catalog). The inherited `LIGHTCRAFT_LIBRARY` variable is ignored; choose an explicit library with `--library` or `TESTSTRIP_LIBRARY`.
 
 ## First run
 

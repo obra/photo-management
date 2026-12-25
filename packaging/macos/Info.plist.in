@@ -70,7 +70,7 @@
   <key>NSAppleEventsUsageDescription</key>
   <string>Teststrip asks Photos to import the photos you export when you choose Add to Apple Photos in the Export dialog.</string>
   <key>NSHumanReadableCopyright</key>
-  <string>Copyright © the LightCraft authors. MIT OR Apache-2.0.</string>
+  <string>Copyright © the LightCraft and Teststrip authors. MIT OR Apache-2.0.</string>
 
   <!-- No UTI declarations: Teststrip has no document type of its own, and the formats it opens
        (JPEG, PNG, TIFF, HEIC, the raw formats) are declared by the system or by another app.
