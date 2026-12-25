@@ -1,0 +1,18 @@
+#!/bin/bash
+# cq CARGO-ARGS...  : cargo, with at most 2 builds on this machine at once (4 cores) and big crates one at a time (bin/rustc-gate).
+S=/tmp/claude-0/s/086213322344/scratchpad
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-1} LIGHTCRAFT_CI_LOCK=off RUSTC_WRAPPER=$S/bin/rustc-gate
+# Worktrees made from now on resolve features for the whole workspace, so that `-p one-crate` reuses the shared build
+# instead of building half the dependencies again with other features.
+extra=()
+if [ -f "$S/wt/.unify-$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")" ] && [ "$1" != fmt ]; then
+  export __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly CARGO_RESOLVER_FEATURE_UNIFICATION=workspace; extra=(-Zfeature-unification)
+fi
+while :; do
+  for i in 1 2; do
+    exec 9>"$S/slot$i"
+    if flock -n 9; then nice -n 5 cargo "${extra[@]}" "$@" 2>&1 | grep -v -E "^warning: patch|^help: Check that the patched|^      (with the dep|what is locked|version. This)"; exit ${PIPESTATUS[0]}; fi
+    exec 9>&-
+  done
+  sleep 2
+done

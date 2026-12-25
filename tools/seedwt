@@ -1,0 +1,18 @@
+#!/bin/bash
+# seedwt : run inside a worktree, once, before the first cargo command. Waits for the shared build and links it in as ./target.
+set -e
+S=/tmp/claude-0/s/086213322344/scratchpad
+n=$(basename "$PWD"); kind=$(cat $S/wt/.seed-$n)
+[ "$kind" = none ] && { echo "no seed for $n"; exit 0; }
+[ -d target ] && { echo "target exists"; exit 0; }
+until [ -f $S/seed-$kind.done ]; do sleep 5; done
+python3 - "$(cat $S/seed-$kind.done)" <<'P'
+import os,subprocess,sys
+seed=sys.argv[1]
+changed=set(subprocess.run(['git','diff','--name-only',seed],capture_output=True,text=True).stdout.split('\n'))
+changed|=set(subprocess.run(['git','ls-files','-o','--exclude-standard'],capture_output=True,text=True).stdout.split('\n'))
+for f in subprocess.run(['git','ls-files','-z'],capture_output=True,text=True).stdout.split('\0'):
+    if f and f not in changed and os.path.lexists(f): os.utime(f,(1700000000,1700000000),follow_symlinks=False)
+P
+python3 $S/bin/linktree.py $S/seed-$kind target
+echo "seeded $n from $kind"

@@ -1,0 +1,32 @@
+#!/bin/bash
+# RUSTC_WRAPPER for every build on this machine: the crates that need gigabytes generate code one at a time,
+# and nothing big starts until there is memory for it. Everything else goes straight through.
+S=/tmp/claude-0/s/086213322344/scratchpad
+args=" $* "
+# MB left before the kernel kills something: our own group's limit is lower than the machine's memory.
+room() {
+  local g=/sys/fs/cgroup/memory$(sed -n 's/^[0-9]*:memory://p' /proc/self/cgroup)
+  local free=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo) left
+  left=$(awk -v l="$(cat "$g/memory.limit_in_bytes" 2>/dev/null || echo 0)" '$1 == "total_rss" {print int((l - $2) / 1048576)}' "$g/memory.stat" 2>/dev/null)
+  [ -n "$left" ] && [ "$left" -gt 0 ] && [ "$left" -lt "$free" ] && free=$left
+  echo "$free"
+}
+case "$args" in
+  *" --crate-name lightcraft_ui_egui "*) need=6500 ;;
+  *" --crate-name lightcraft_engine "*) need=4000 ;;
+  *" --crate-name lightcraft "* | *" --crate-name lightcraft_cli "* | *" --crate-name lightcraft_mcp "* | *" --crate-name it "*) need=3000 ;;
+  *) exec "$@" ;;
+esac
+case "$args" in
+  *"--emit=dep-info,metadata "*) need=$((need / 2)) ;; # check and clippy: no code generation, no turn to wait for
+  *) exec 8>"$S/heavy.lock"; flock 8
+     # Their incremental caches are gigabytes per worktree, more than this disk holds, so they do without.
+     keep=(); while [ $# -gt 0 ]; do
+       if [ "$1" = -C ] && [[ "$2" == incremental=* ]]; then shift 2; else keep+=("$1"); shift; fi
+     done; set -- "${keep[@]}" ;;
+esac
+for _ in $(seq 600); do
+  [ "$(room)" -ge "$need" ] && break
+  sleep 2
+done
+exec "$@"

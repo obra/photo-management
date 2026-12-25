@@ -1,0 +1,10 @@
+engine-lib exit 0 test result: ok. 4062 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 737.60s
+engine-it exit 0 test result: ok. 6 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.13s
+mcp-lib exit 0 test result: ok. 112 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.07s
+cli exit 0 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+app exit 0 test result: ok. 180 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.74s
+ui-lib (first part, cut off by a time limit after this many) 4105 passed; 0 failed
+ui-lib (rest) exit 0 test result: ok. 509 passed; 0 failed; 1 ignored; 0 measured; 4112 filtered out; finished in 662.25s
+ui-shutdown-ab64141019ff3b1b exit 0 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+ui-display_names-60fbebb1d6b4cb3f exit 0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+ui-it-9d8068cb0c942270 exit 0 test result: ok. 84 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 101.17s

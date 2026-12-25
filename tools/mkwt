@@ -1,0 +1,9 @@
+#!/bin/bash
+# mkwt NAME [none|cat|full] [BASE] -> worktree $S/wt/NAME on local branch wip/NAME
+set -e
+S=/tmp/claude-0/s/086213322344/scratchpad; R=/home/user/photo-management
+n=$1; seed=${2:-none}; base=${3:-claude/lucid-cray-w0bqot}
+[ -d "$S/wt/$n" ] || git -C $R worktree add -q -b wip/$n $S/wt/$n $base
+echo $seed > $S/wt/.seed-$n
+: > $S/wt/.unify-$n
+echo "$S/wt/$n"

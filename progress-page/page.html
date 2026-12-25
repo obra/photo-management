@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Teststrip in progress</title>
+<meta name="claude:search" content="Progress page for Teststrip, a photo manager being built in Rust for archives of a million raws and JPEGs. A working model of its culling screen, a review board and a backlog calendar can be driven by keys or taps; below it are the build stages, benchmark figures and targets, the rules it keeps and open decisions. Safelight red and white, like a darkroom. Also: roadmap, prototype, photo culling mock-up.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..800&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--red:light-dark(#b0200d,#7d1609);--bg:light-dark(#ffffff,#160605);--ink:light-dark(#1b0c09,#f6e9e5);--soft:light-dark(#6a4f49,#c4a39b);--line:light-dark(#e7d8d4,#43201b);--tint:light-dark(#fbeeeb,#240b08);--mark:light-dark(#b0200d,#ff8a73)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:20px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Archivo,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+h1,h2,h3{margin:0;line-height:1.08;font-stretch:112%;font-weight:750;text-wrap:balance}
+h2{font-size:clamp(26px,3.6vw,40px);max-width:26ch}
+h3{font-size:18px;line-height:1.25}
+p{margin:0;max-width:66ch}
+.band{padding:clamp(36px,5vw,72px) max(5vw,16px)}
+.in{max-width:1240px;margin:auto}
+.lead{margin-top:14px;color:var(--soft)}
+a{color:var(--mark)}
+
+.hero{background:linear-gradient(var(--red) 0 72%,var(--bg) 72%);padding-top:clamp(24px,3.4vw,44px);padding-bottom:0}
+.top{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 20px;align-items:center;color:#fff;margin-bottom:clamp(18px,2.4vw,30px)}
+.top img{width:clamp(56px,7vw,84px);display:block}
+h1{font-size:clamp(34px,5vw,56px)}
+.top p{grid-column:1/-1;font-size:17px;max-width:74ch}
+
+/* the model of the app: always dark, like the app */
+.app{--b0:#08090c;--b1:#12141a;--b2:#1b1e26;--l1:#2a2f3a;--t1:#e8ebf0;--t2:#a2aab9;--acc:#57d0b8;--gold:#e6b354;--pick:#4cd08a;--rej:#ff7b76;color-scheme:dark;background:var(--b1);color:var(--t1);border-radius:10px;overflow:hidden;box-shadow:0 18px 50px #0007;font-size:14px;line-height:1.4;position:relative}
+.app:focus-visible{outline:3px solid var(--acc);outline-offset:3px}
+.app button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+.app button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.mono{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;font-size:13px}
+.bar{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;padding:6px 14px;border-bottom:1px solid var(--l1)}
+.bar b{font-weight:650}.bar .say{margin-left:auto;color:var(--t2)}
+.lens{display:flex;background:var(--b0);border-radius:7px;padding:2px}
+.lens button{padding:0 12px;min-height:36px;border-radius:5px;color:var(--t2)}
+.lens button[aria-pressed=true]{background:var(--b2);color:var(--t1)}
+.cull{display:grid;grid-template-columns:148px minmax(0,1fr) 262px;height:clamp(390px,45vw,560px)}
+.rail{border-right:1px solid var(--l1);padding:10px;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
+.rail .head{color:var(--t2)}
+.th{position:relative;display:block;width:100%;flex:none;border-radius:4px;overflow:hidden;background:#000;aspect-ratio:3/2;box-shadow:0 0 0 1px var(--l1)}
+.th img{width:100%;height:100%;object-fit:contain;display:block}
+.th[aria-current=true]{box-shadow:0 0 0 2.5px var(--acc)}
+.th i{position:absolute;left:0;right:0;bottom:0;height:5px}
+.th u,.th s,.th em{position:absolute;text-decoration:none;font:600 13px/1 "JetBrains Mono",monospace;padding:3px 5px;border-radius:3px;background:#000c}
+.th u{left:4px;top:4px;color:#fff}.th em{right:4px;top:4px;color:var(--gold);font-style:normal;font-size:18px;padding:2px 4px}
+.th s{right:4px;bottom:9px}.P s{color:var(--pick)}.X s{color:var(--rej)}.S s{color:var(--t2)}
+.X img{opacity:.42}
+.stage{background:var(--b0);position:relative;overflow:hidden;display:grid;place-items:center}
+.stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:14px}
+.stage.z{cursor:zoom-out}.stage.z img{object-fit:none;padding:0}
+.toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);background:#e8ebf0;color:#12141a;border-radius:8px;padding:4px 6px 4px 14px;display:flex;gap:12px;align-items:center;width:max-content;max-width:92%;box-shadow:0 6px 24px #000a}
+.toast button{font-weight:700;min-height:36px;padding:0 10px;color:#0b5e50}
+.toast[hidden]{display:none}
+.side{border-left:1px solid var(--l1);padding:12px 14px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+.side h4{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--t2)}
+.face{display:grid;grid-template-columns:72px 1fr;gap:12px;align-items:center}
+.face img{width:72px;height:72px;border-radius:6px;display:block}
+.cues{display:grid;grid-template-columns:repeat(auto-fit,minmax(48px,1fr));gap:8px 4px}
+.cue{display:grid;justify-items:start;gap:3px;font-size:13px;color:var(--t2)}
+.cue svg{width:22px;height:22px;display:block}
+.why{font-size:16px;font-weight:600;line-height:1.3}
+.why.gold{color:var(--gold)}
+.side .note{color:var(--t2)}
+.strip{display:flex;gap:8px;padding:8px 14px;border-top:1px solid var(--l1);overflow-x:auto}
+.strip button{flex:none;display:flex;gap:8px;align-items:center;border-radius:20px;background:var(--b2);padding:4px 12px 4px 4px;min-height:44px;color:var(--t2)}
+.strip button[aria-current=true]{box-shadow:inset 0 0 0 2px var(--acc);color:var(--t1)}
+.strip img{width:36px;height:36px;border-radius:18px;object-fit:cover}
+.status{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;padding:7px 14px;border-top:1px solid var(--l1);color:var(--t2)}
+.status b{color:var(--t1);font-weight:600}
+.meter{flex:1 1 90px;max-width:220px;height:5px;border-radius:3px;background:var(--b2);overflow:hidden}
+.meter i{display:block;height:100%;background:var(--acc)}
+.keys{display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px 12px;border-top:1px solid var(--l1)}
+.keys button{display:flex;gap:7px;align-items:center;min-height:44px;padding:0 10px 0 6px;border-radius:7px;background:var(--b2);color:var(--t2)}
+.keys button:hover{color:var(--t1)}
+.keys kbd{font:600 13px/1 "JetBrains Mono",monospace;background:var(--b0);color:var(--t1);border-radius:4px;padding:6px 7px}
+.card{position:absolute;inset:0;background:var(--b0);display:grid;align-content:center;justify-items:center;gap:16px;text-align:center;padding:20px}
+.card .n{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 26px}
+.card .n div{color:var(--t2)}.card .n b{display:block;font-size:30px;line-height:1.1;color:var(--t1)}
+.go{background:var(--acc)!important;color:#06201b!important;font-weight:700!important;border-radius:7px;min-height:44px;padding:0 16px!important}
+.board{height:clamp(390px,45vw,560px);overflow-y:auto;padding:14px;display:grid;gap:14px;align-content:start;background:var(--b0)}
+.row{display:grid;grid-template-columns:150px minmax(0,1fr);gap:14px;align-items:center;background:var(--b1);border-radius:8px;padding:12px}
+.row p{color:var(--t2)}.row p b{color:var(--t1);display:block}
+.row .fr{display:flex;gap:8px;overflow-x:auto;padding:3px}
+.row .fr button{flex:none;height:96px;border-radius:4px;overflow:hidden;position:relative;opacity:.55;box-shadow:0 0 0 1px var(--l1)}
+.row .fr button[aria-pressed=true]{opacity:1;box-shadow:0 0 0 3px var(--gold)}
+.row .fr img{height:100%;width:auto;display:block}
+.row.done{opacity:.5}
+.log{height:clamp(390px,45vw,560px);overflow:auto;background:var(--b0);padding:16px;display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:20px;align-content:start}
+.cal{overflow-x:auto}.cal svg{display:block;min-width:620px;width:100%}
+.log h4{margin:0 0 4px;font-size:16px}.log .sit{background:var(--b1);border-radius:8px;padding:14px;display:grid;gap:10px;align-content:start;color:var(--t2)}
+.log .sit b{color:var(--t1);font-size:20px;line-height:1.2}
+.under{margin-top:14px;color:var(--soft);max-width:92ch}
+[hidden]{display:none!important}
+
+/* the print, developing */
+.print{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:28px}
+.print>div{padding-right:18px}
+.print .x{height:clamp(110px,17vw,220px);background:#fff url(f/DSC_0423.jpg) 0 45%/400% auto;margin-right:-18px;position:relative}
+.print .x::after{content:"";position:absolute;inset:0;background:#fffdf9;opacity:var(--o)}
+.print h3{margin-top:16px}.print .st{color:var(--mark);font-weight:650}
+.print ul{margin:10px 0 0;padding:0;list-style:none;font-size:15px;line-height:1.4}
+.print li{padding:8px 0;border-top:1px solid var(--line)}
+.print li b{font-weight:650}.print li span{display:block;color:var(--soft)}
+
+.nums{background:var(--tint)}
+.m{display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr);gap:6px 24px;padding:14px 0;border-top:1px solid var(--line);align-items:center}
+.m:first-child{border:0}.ms{margin-top:22px}
+.b{display:flex;align-items:center;gap:10px;height:26px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.b i{display:block;height:16px;background:var(--soft);min-width:3px}.b.t i{background:var(--mark)}.b.t{font-weight:700}.b span{font-weight:400;color:var(--soft)}
+
+.rules{background:var(--red);color:#fff}
+.rules .g{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:26px 48px;margin-top:28px}
+.rules h3{font-size:22px}.rules p{margin-top:6px}
+
+.ask{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 48px;margin-top:20px}
+.ask div{padding:16px 0;border-top:1px solid var(--line)}.ask p{margin-top:4px;color:var(--soft)}
+footer{color:var(--soft);font-size:14px;border-top:1px solid var(--line);padding-top:18px;margin-top:40px}footer p{max-width:100ch}
+
+@media(min-width:900px){
+ .top{grid-template-columns:auto auto minmax(0,1fr);column-gap:22px}.top p{grid-column:auto;margin-left:26px}
+ .hd{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:0 48px;align-items:end}.hd .lead{margin:0}
+}
+@media(max-width:860px){
+ .cull{grid-template-columns:minmax(0,1fr);height:auto}
+ .rail{order:2;flex-direction:row;border:0;border-top:1px solid var(--l1);overflow-x:auto;align-items:center}
+ .rail .head{display:none}.rail .th{width:96px}
+ .stage{height:min(66vw,440px)}
+ .side{order:3;border:0;border-top:1px solid var(--l1);min-height:176px;overflow:visible}
+ .bar .say{display:none}
+ .log{grid-template-columns:minmax(0,1fr);height:auto}.board{height:auto}
+ .print{grid-template-columns:minmax(0,1fr) minmax(0,1fr);row-gap:28px}
+}
+@media(max-width:600px){
+ .print,.rules .g,.ask,.m,.row{grid-template-columns:minmax(0,1fr)}
+ .print>div{padding:0}.print .x{margin:0;height:90px;background-size:100% auto}
+ .keys kbd{display:none}.keys button{padding:0 12px}
+}
+@media(prefers-reduced-motion:no-preference){.stage img{transition:opacity .12s}}
+</style>
+</head>
+<body>
+
+<div class="band hero"><div class="in">
+ <div class="top">
+  <img src="icon.svg" alt="">
+  <h1>Teststrip</h1>
+  <p>A photo manager in Rust for a million raws and JPEGs, most of them shot in bursts and never culled. It starts from LightCraft and takes its culling from your old Swift app. This is a working model of the screen where you'll spend your time: click the photo, then use the keys, or tap the buttons.</p>
+ </div>
+
+ <div class="app" id="app" tabindex="0" role="application" aria-label="Model of the Teststrip cull screen">
+  <div class="bar">
+   <div class="lens" role="group" aria-label="View">
+    <button data-v="cull" aria-pressed="true">Cull</button><button data-v="board" aria-pressed="false">Review board</button><button data-v="log" aria-pressed="false">Backlog</button>
+   </div>
+   <b id="src">June 14, test shoot</b><span class="say" id="hid">18 photos, none hidden</span>
+  </div>
+  <div id="cull">
+   <div class="cull">
+    <div class="rail" id="rail"></div>
+    <div class="stage" id="stage"><img id="photo" alt=""><div class="toast" id="toast" role="status" hidden></div><div class="card" id="end" hidden></div></div>
+    <div class="side" id="side"></div>
+   </div>
+   <div class="strip" id="strip"></div>
+   <div class="status mono" id="status"></div>
+   <div class="keys" id="keys"></div>
+  </div>
+  <div id="board" hidden><div class="board" id="rows"></div>
+   <div class="status"><span id="bsay"></span><button class="go" id="commit">Commit the page</button></div></div>
+  <div id="log" hidden><div class="log"><div><h4>Not culled yet</h4><p id="day" class="mono" style="color:var(--t2);margin-bottom:10px"></p><div class="cal" id="cal"></div></div>
+   <div class="sit"><span>Next sitting, 10 minutes</span><b>38 stacks from March 2016</b><span>Your most crowded undecided month: long bursts with clear winners go fastest.</span><button class="go" id="sit">Cull these</button><span>At your pace, about 41 hours are left, in any order you like. Rejects hold 212 GB.</span></div></div></div>
+ </div>
+ <p class="under">The verdicts are real: today’s measuring code, still in testing, read these pictures. I spoiled some frames on purpose with missed focus, shake or wrong exposure. It found the good frame in both bursts, but it blames shake for the first eagle, which is only out of focus. I marked the face by hand, because the face finder isn’t connected yet. The screen is a sketch in HTML, and the backlog shows a made-up library.</p>
+</div></div>
+
+<div class="band"><div class="in">
+ <div class="hd"> <h2>The foundations are being built now, and no new screens exist yet</h2>
+ <p class="lead">Seven builders are at work, each in its own copy of the code. Each stage starts when the one before it is merged and tested. As of <span id="asof">24 December 2026, 21:40 UTC</span>.</p></div>
+ <div class="print" id="print"></div>
+</div></div>
+
+<div class="band nums"><div class="in">
+ <div class="hd"> <h2>Listing a million photos by date took LightCraft a second. The new code takes 6 milliseconds.</h2>
+ <p class="lead">First results from the new search code, which isn’t merged yet. Both were measured on the same 4-core machine with 1,000,000 made-up catalog records, a third of the shutter presses in bursts. The first listing after opening still takes 76 ms, a little over target.</p></div>
+ <div class="ms" id="ms"></div>
+</div></div>
+
+<div class="band rules"><div class="in">
+ <h2>Rules it keeps, whatever else changes</h2>
+ <div class="g">
+  <div><h3>Your originals are never written to</h3><p>Files move only in a cleanup you start, after you've seen the exact list, with a receipt that can put them back.</p></div>
+  <div><h3>It suggests, you decide</h3><p>No score ever sets a pick, a star or a label. Only your own decisions count as progress.</p></div>
+  <div><h3>It says when it can't tell</h3><p>The river stack above is “Too close to call”, so nothing gets a star. A photo that hasn't been read yet says so.</p></div>
+  <div><h3>Return never rejects a frame you can't see</h3><p>Frames hidden by a filter stay as they are, and the message counts them.</p></div>
+  <div><h3>Bursts stay in the order you shot them</h3><p>Scores tint the frames. They never shuffle them.</p></div>
+  <div><h3>Quit any time</h3><p>Crash, close the lid or unplug the drive: decisions are saved, and you come back to the same frame.</p></div>
+ </div>
+</div></div>
+
+<div class="band"><div class="in">
+ <h2>Choices I made for you, all easy to change</h2>
+ <div class="ask">
+  <div><h3>The name is Teststrip</h3><p>It's your old app's name, kept in one place in the code.</p></div>
+  <div><h3>A raw and its camera JPEG are one photo</h3><p>They're culled, counted and moved together. The raw leads.</p></div>
+  <div><h3>Your old Teststrip library comes with you</h3><p>Picks, rejects, stars, labels, keywords and people will be importable from its library file and sidecars.</p></div>
+  <div><h3>LightCraft's editor stays</h3><p>Developing, export, maps, albums and Lightroom import are inherited, and fixes from upstream can still be merged.</p></div>
+  <div><h3>It will need some of your bursts</h3><p>The sharpness limits are set from made-up pictures so far. A few hundred real bursts of yours, once it runs, would settle them.</p></div>
+  <div><h3>Where to follow along</h3><p>The code lands in <a href="https://github.com/obra/photo-management/pull/1">draft pull request 1</a>. The full design is in <code>docs/design.md</code> there.</p></div>
+ </div>
+ <footer><p>Pictures: golden eagle by Dayane Machado (CC0); portrait and The Blue Marble by NASA; Falcon 9 by SpaceX; The Tetons and the Snake River by Ansel Adams, U.S. National Archives. All public domain or CC0. The soft, shaken, dark and bright versions were made for this test.</p></footer>
+</div></div>
+
+<script>
+{
+const D=/*DATA*/;
+const $=i=>document.getElementById(i),app=$('app');
+const at={cull:'cull',board:'board',log:'log'};
+let st,undo=[],timer;
+const fresh=()=>({s:0,f:D.stops[0].best??0,m:{},z:false,end:false});
+const stop=()=>D.stops[st.s],fr=()=>stop().frames[st.f];
+const all=D.stops.flatMap(s=>s.frames.map(f=>f.id));
+const tint=v=>{if(v==null)return'#3a4150';const a=[[224,82,82],[217,161,60],[62,207,142]],x=Math.max(0,Math.min(1,v))*2,i=Math.min(1,x|0),k=x-i;return`rgb(${a[i].map((c,j)=>Math.round(c+(a[i+1][j]-c)*k))})`};
+const donut=(name,c)=>{const p={Good:1,Fair:.55,Poor:.22}[c.level],col={Good:'#4cd08a',Fair:'#e6b354',Poor:'#ff7b76'}[c.level];
+ return`<div class="cue" title="${name}: ${c.level?c.level.toLowerCase():c.gap}"><svg viewBox="0 0 22 22" aria-hidden="true"><circle cx="11" cy="11" r="8" fill="none" stroke="#3a4150" stroke-width="4" ${p?'':'stroke-dasharray="2 3"'}/>${p?`<circle cx="11" cy="11" r="8" fill="none" stroke="${col}" stroke-width="4" stroke-dasharray="${p*50.3} 60" transform="rotate(-90 11 11)"/>`:''}</svg>${name}</div>`};
+const say=(t,u)=>{const b=$('toast');b.innerHTML=`<span>${t}</span>${u?'<button data-k="Backspace">Undo</button>':'<span></span>'}`;b.hidden=false;clearTimeout(timer);timer=setTimeout(()=>b.hidden=true,4200)};
+const keep=()=>undo.push(JSON.stringify(st));
+const enter=(s)=>{st.s=s;st.f=D.stops[s].best??0;st.z=false};
+const next=()=>{if(st.s<D.stops.length-1)enter(st.s+1);else st.end=true};
+const mark=k=>{keep();const id=fr().id,n=stop().frames.length;st.m[id]=k;
+ let j=-1;for(let i=1;i<n;i++){const q=(st.f+i)%n;if(!st.m[stop().frames[q].id]){j=q;break}}
+ if(j>=0)st.f=j;else next()};
+const act={
+ ArrowRight(){if(st.s<D.stops.length-1)enter(st.s+1);else st.end=true},
+ ArrowLeft(){if(st.end)st.end=false;else if(st.s)enter(st.s-1)},
+ ArrowDown(){if(st.f<stop().frames.length-1)st.f++;else if(stop().frames.length==1)next()},
+ ArrowUp(){if(st.f)st.f--;else if(stop().frames.length==1&&st.s)enter(st.s-1)},
+ p(){const w=D.byId[fr().id];mark('P');say(`${w} picked`,1)},
+ x(){const w=D.byId[fr().id];mark('X');say(`${w} rejected`,1)},
+ u(){keep();delete st.m[fr().id]},
+ ' '(){keep();const id=fr().id;st.m[id]??='S';if(st.f<stop().frames.length-1)st.f++;else next()},
+ Enter(){if(st.end)return;keep();const f=stop().frames,id=fr().id,was=st.m[id]=='X';let kept=0,rej=0;
+  for(const o of f){if(o.id==id)continue;if(st.m[o.id]=='P')kept++;else if(st.m[o.id]!='X'){st.m[o.id]='X';rej++}}
+  st.m[id]='P';next();
+  say(f.length==1?'Kept 1':`Kept 1${was?' (was rejected)':''}, rejected ${rej}.${kept?` ${kept} already picked ${kept>1?'stay':'stays'}.`:''}`,1)},
+ z(){st.z=!st.z},
+ Backspace(){if(undo.length){st=JSON.parse(undo.pop());$('toast').hidden=true}},
+ again(){st=fresh();undo=[]}
+};
+const count=()=>{const c={P:0,X:0,S:0};for(const id of all)if(st.m[id])c[st.m[id]]++;return c};
+const cell=(f,i,s)=>`<button class="th ${st.m[f.id]||''}" data-f="${i}" aria-current="${i==st.f}" aria-label="Frame ${i+1}${s.best==i?', recommended':''}"><img src="t/${f.id}.jpg" alt=""><u>${i+1}</u>${s.best==i?'<em title="Recommended">✦</em>':''}${st.m[f.id]?`<s>${{P:'P',X:'X',S:'–'}[st.m[f.id]]}</s>`:''}<i style="background:${tint(f.standing)}"></i></button>`;
+const draw=()=>{const s=stop(),f=fr(),n=s.frames.length,c=count(),dec=c.P+c.X;
+ $('rail').innerHTML=`<div class="head mono">${s.frames[0].id}${n>1?'–'+s.frames[n-1].id.slice(-4):''}<br>${n>1?n+' frames':'1 photo'}, ${s.time}</div>`+s.frames.map((o,i)=>cell(o,i,s)).join('');
+ $('photo').src=`f/${f.id}.jpg`;$('photo').alt=`${s.what}, frame ${st.f+1} of ${n}`;$('stage').classList.toggle('z',st.z);
+ $('side').innerHTML=`<div><h4>Faces</h4>${f.faces.length?f.faces.map(a=>`<div class="face"><img src="t/${f.id}-face.jpg" alt="The face, enlarged"><div class="cues">${donut('Eyes',a.eyes)+donut('Sharp',a.sharpness)+donut('Facing',a.facing)+donut('Light',a.light)}</div></div>`).join(''):'<span class="note">No faces in this photo</span>'}</div>
+ <div><h4>Whole photo</h4><div class="cues">${donut('Focus',f.focus)+donut('Motion',f.motion)+donut('Light',f.light)}</div></div>
+ <div><p class="why ${s.best==st.f?'gold':''}">${s.best==st.f?'✦ '+s.reason:f.word}</p><p class="note" style="margin-top:4px">${f.note}</p></div>`;
+ $('strip').innerHTML=D.stops.map((o,i)=>`<button data-s="${i}" aria-current="${i==st.s}"><img src="t/${o.frames[0].id}.jpg" alt=""><span class="mono">${o.frames.length>1?o.frames.length+' · ':''}${o.time}</span></button>`).join('');
+ const no=all.indexOf(f.id)+1,stk=D.stops.filter(o=>o.frames.length>1),k=stk.indexOf(s);
+ $('status').innerHTML=`<span><b>${no}</b> of ${all.length}</span>${k>=0?`<span>stack <b>${k+1}</b> of ${stk.length}</span><span>frame <b>${st.f+1}</b> of ${n}</span>`:'<span>single photo</span>'}<span>${f.id}.JPG</span><span class="meter"><i style="width:${dec/all.length*100}%"></i></span><span><b>${dec}</b> decided</span>`;
+ const e=$('end');e.hidden=!st.end;if(st.end)e.innerHTML=`<div style="font-size:22px;font-weight:700">${dec==all.length?'Every photo is decided':'End of the run'}</div><div class="n"><div><b>${c.P}</b>picked</div><div><b>${c.X}</b>rejected</div><div><b>${c.S}</b>skipped</div><div><b>${all.length-dec-c.S}</b>undecided</div></div><button class="go" data-k="again">Start again</button>`;
+ const r=$('rail').querySelector('[aria-current=true]');if(r){const b=$('rail');b.scrollTop=r.offsetTop-b.offsetTop-b.clientHeight/2+r.clientHeight/2;b.scrollLeft=r.offsetLeft-b.offsetLeft-b.clientWidth/2+r.clientWidth/2}
+};
+const press=k=>{if(act[k]&&(!st.end||['ArrowLeft','Backspace','again'].includes(k))){act[k]();draw();return 1}};
+$('keys').innerHTML=[['ArrowLeft','←','Previous stop'],['ArrowRight','→','Next stop'],['ArrowUp','↑','Frame up'],['ArrowDown','↓','Frame down'],['p','P','Pick'],['x','X','Reject'],[' ','Space','Skip'],['Enter','Return','Keep this, reject the rest'],['z','Z','Full size'],['Backspace','⌫','Undo']].map(([k,t,w])=>`<button data-k="${k}"><kbd>${t}</kbd>${w}</button>`).join('');
+const show=v=>{for(const k in at)$(at[k]).hidden=k!=v;$('src').textContent=v=='log'?'Whole library, made up':'June 14, test shoot';$('hid').textContent=v=='log'?'2014 to 2017':'18 photos, none hidden';app.querySelectorAll('[data-v]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.v==v))};
+app.addEventListener('click',e=>{const b=e.target.closest('button');
+ if(!b){if(e.target.id=='photo'){press('z')}return}
+ const d=b.dataset;if(d.k)press(d.k);else if(d.f){st.f=+d.f;draw()}else if(d.s){enter(+d.s);st.end=false;draw()}else if(d.v)show(d.v);else if(d.r){const r=board[d.r],i=+d.i;if(!r.done){r.keep.has(i)?r.keep.delete(i):r.keep.add(i);rows()}}});
+app.addEventListener('keydown',e=>{if($('cull').hidden||e.ctrlKey&&e.key!='z'||e.metaKey&&e.key!='z'||e.altKey)return;
+ let k=e.key.length==1?e.key.toLowerCase():e.key;if((e.ctrlKey||e.metaKey)&&k=='z')k='Backspace';
+ if((k=='Enter'||k==' ')&&e.target!=app)return;if(press(k))e.preventDefault()});
+
+const board=D.stops.filter(s=>s.frames.length>1).map(s=>({s,keep:new Set(s.best==null?[]:[s.best])}));
+const rows=()=>{$('rows').innerHTML=board.map((r,n)=>`<div class="row ${r.done?'done':''}"><p><b>${r.s.what}</b>${r.done?`Kept ${r.keep.size}, rejected ${r.s.frames.length-r.keep.size}`:r.s.best==null?r.s.reason+(r.keep.size?'. Your choice.':'. Choose one or leave it.'):'✦ '+r.s.reason}</p><div class="fr">${r.s.frames.map((f,i)=>`<button data-r="${n}" data-i="${i}" aria-pressed="${r.keep.has(i)}" aria-label="${r.s.what}, frame ${i+1}"><img src="t/${f.id}.jpg" alt=""></button>`).join('')}</div></div>`).join('');
+ const o=board.filter(r=>!r.done),k=o.filter(r=>r.keep.size);$('bsay').textContent=o.length?`${k.length} of ${o.length} rows have a keep. ${o.length-k.length?`The other ${o.length-k.length} stay in the backlog.`:''}`:'Page done.';$('commit').disabled=false;$('commit').textContent=board.some(r=>r.done)?'Undo the page':'Commit the page'};
+$('commit').onclick=()=>{if(board.some(r=>r.done))board.forEach(r=>r.done=false);else board.forEach(r=>r.done=r.keep.size>0);rows()};
+
+let seed=11;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+const days=[],ys=[2014,2015,2016,2017];let svg='';const cw=11.4,gap=100;
+ys.forEach((y,r)=>{const y0=18+r*gap;svg+=`<text x="0" y="${y0-5}" fill="#a2aab9" font-size="13" font-family="Archivo,sans-serif">${y}</text>`;
+ const d=new Date(Date.UTC(y,0,1)),first=(d.getUTCDay()+6)%7;for(let i=0;d.getUTCFullYear()==y;i++,d.setUTCDate(d.getUTCDate()+1)){
+  const c=i+first,wk=c%7>4,m=d.getUTCMonth(),busy=rnd()<(wk?.5:.13)*(m==2&&y==2016||m>4&&m<8?1.5:1);let fill='#181b22',o='';
+  if(busy){const n=Math.round(8+rnd()**3*900),left=y<2015?rnd()*.3:y==2016?.55+rnd()*.45:rnd(),q=left>.66?0:left>.3?1:2;fill=['#ff7b46','#a4532f','#3f6f66'][q];
+   days.push([d.toLocaleDateString('en-GB',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'}),n,Math.max(1,Math.round(n/7)),q]);o=`data-d="${days.length-1}" style="cursor:pointer"`}
+  svg+=`<rect x="${(c/7|0)*cw}" y="${y0+c%7*cw}" width="9.6" height="9.6" rx="2" fill="${fill}" ${o}/>`}});
+$('cal').innerHTML=`<svg viewBox="0 0 ${53*cw+2} ${ys.length*gap+18}" role="img" aria-label="Calendar of a made-up library, coloured by how much is undecided">${svg}<g font-size="13" font-family="Archivo,sans-serif" fill="#a2aab9">${[['#ff7b46','Mostly undecided',0],['#a4532f','Started',150],['#3f6f66','Nearly done',240]].map(([c,t,x])=>`<rect x="${x}" y="${ys.length*gap+2}" width="10" height="10" rx="2" fill="${c}"/><text x="${x+16}" y="${ys.length*gap+12}">${t}</text>`).join('')}</g></svg>`;
+const tell=d=>$('day').textContent=d?`${d[0]}: ${d[1]} photos, ${d[2]} stacks, ${['mostly undecided','started','nearly done'][d[3]]}`:'Point at a day';
+for(const v of['pointerover','click'])$('cal').addEventListener(v,e=>{const i=e.target.dataset?.d;if(i)tell(days[i])});
+$('sit').onclick=()=>{show('cull');act.again();draw();app.focus({preventScroll:true})};
+
+$('print').innerHTML=D.stages.map((g,i)=>`<div><div class="x" style="background-position:${i/3*100}% 45%;--o:${g.o}"></div><h3>${g.name}</h3><div class="st">${g.state}</div><ul>${g.items.map(([a,b])=>`<li><b>${a}</b><span>${b}</span></li>`).join('')}</ul></div>`).join('');
+$('ms').innerHTML=D.nums.map(([w,a,at,n,nt,t,tt])=>`<div class="m"><h3>${w}</h3><div><div class="b"><i style="width:62%"></i>${at} in LightCraft</div><div class="b t">${n==null?'':`<i style="width:${n/a*62}%"></i>`}${n==null?'Not measured yet':nt+' now'}<span>target under ${tt}</span></div></div></div>`).join('');
+st=fresh();tell(days.find(d=>d[3]==0&&d[1]>300&&/2016/.test(d[0])));draw();rows();
+}
+</script>
+</body>
+</html>

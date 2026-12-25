@@ -1,0 +1,16 @@
+#!/bin/bash
+# basetests : runs the already-built test programs of the unchanged code, 1 thread, low priority; results in $S/base
+S=/tmp/claude-0/s/086213322344/scratchpad; R=/home/user/photo-management; D=$S/seed-full/debug/deps
+export TMPDIR=$S/tmp/base LIGHTCRAFT_CI_LOCK=off
+run() { # name dir binary
+  cd $R/$2; CARGO_MANIFEST_DIR=$PWD nice -n 15 $D/$3 --test-threads=1 > $S/base/$1.log 2>&1; echo "$1 exit $? $(grep -E '^test result' $S/base/$1.log)" >> $S/base/summary.txt; }
+: > $S/base/summary.txt
+run engine-lib crates/engine lightcraft_engine-aecbb617c86c5e69
+run engine-it crates/engine it-f0862ac11d86c4fe
+run mcp-lib crates/mcp lightcraft_mcp-662b13e05a9ebf23
+run cli apps/lightcraft-cli lightcraft_cli-6b7ddb103b52b2a6
+run app apps/lightcraft lightcraft-bdedeb4a14f20606
+run ui-lib crates/ui-egui lightcraft_ui_egui-0c7472b12b299b0c
+run ui-shutdown crates/ui-egui shutdown-ab64141019ff3b1b
+run ui-names crates/ui-egui display_names-60fbebb1d6b4cb3f
+run ui-it crates/ui-egui it-9d8068cb0c942270

@@ -1,0 +1,17 @@
+#!/bin/bash
+# diskwatch : while the disk is short, first removes build results that cargo would rebuild anyway (bin/dropstale), then, if it is
+# still short, the incremental caches of worktrees where nothing is being built. They are only a speed-up.
+S=/tmp/claude-0/s/086213322344/scratchpad
+free() { df --output=avail -m / | tail -1 | tr -d ' '; }
+while :; do
+  if [ "$(free)" -lt 6000 ]; then
+    was=$(free); for w in $S/wt/*/; do [ -d ${w}target ] && $S/bin/dropstale ${w%/}; done | grep -v ' 0 MB' | sed "s/^/$(date -u +%H:%M) $was MB free, outdated: /"
+  fi
+  if [ "$(free)" -lt 4000 ]; then
+    busy=$(for p in $(pgrep -x cargo) $(pgrep -x rustc); do readlink /proc/$p/cwd; done)
+    for w in $S/wt/*/; do w=${w%/}
+      case "$busy" in *"$w"*) ;; *) for d in $w/target/debug/incremental $w/target/release/incremental $w/target/wasm32-unknown-unknown/debug/incremental; do [ -d $d ] && { echo "$(date -u +%H:%M) $(free) MB free, dropped $(du -sm $d | cut -f1) MB: $d"; rm -rf $d; }; done ;; esac
+    done
+  fi
+  sleep 90
+done >> $S/logs/diskwatch.log 2>&1

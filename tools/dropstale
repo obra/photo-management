@@ -1,0 +1,61 @@
+#!/usr/bin/python3 -I
+"""dropstale [--dry] WORKTREE... : removes build results of workspace crates that cargo would rebuild anyway, because a source
+they were made from is newer. Only when that source was already newer when every cargo now running in the worktree began."""
+import json, os, re, subprocess, sys, time
+dry = '--dry' in sys.argv
+def newest(folder):
+    best = 0
+    for base, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if d not in ('target', '.git')]
+        for f in files:
+            if f.endswith(('.rs', '.toml')): best = max(best, os.lstat(os.path.join(base, f)).st_mtime)
+    return best
+def running(tree):
+    first = time.time()
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if not os.readlink(f'/proc/{pid}/cwd').startswith(tree): continue
+            if open(f'/proc/{pid}/comm').read().strip() not in ('cargo', 'rustc'): continue
+            first = min(first, os.stat(f'/proc/{pid}').st_mtime)
+        except OSError: pass
+    return first - 30
+total = 0
+for tree in [a for a in sys.argv[1:] if not a.startswith('--')]:
+    tree = os.path.realpath(tree); target = tree + '/target'
+    if not os.path.isdir(target): continue
+    out = subprocess.run(['cargo', 'metadata', '--offline', '--no-deps', '--format-version', '1'], cwd=tree, capture_output=True, text=True)
+    if out.returncode: print('no metadata', tree); continue
+    packages = {p['name']: p for p in json.loads(out.stdout)['packages']}
+    folder = {n: os.path.dirname(p['manifest_path']) for n, p in packages.items()}
+    changed = {n: newest(f) for n, f in folder.items()}
+    memo = {}
+    def when(name):
+        if name not in memo:
+            memo[name] = changed[name]
+            memo[name] = max([changed[name]] + [when(d['name']) for d in packages[name]['dependencies'] if d['name'] in packages and d['name'] != name and d.get('kind') != 'dev'])
+        return memo[name]
+    before = running(tree)
+    of_lib = {t['name'].replace('-', '_'): n for n, p in packages.items() for t in p['targets'] if set(t['kind']) & {'lib', 'rlib', 'cdylib', 'proc-macro'}}
+    freed = 0
+    for base in ('debug', 'release', 'wasm32-unknown-unknown/debug', 'x86_64-pc-windows-gnu/debug'):
+        deps = f'{target}/{base}/deps'
+        if not os.path.isdir(deps): continue
+        for f in os.listdir(deps):
+            m = re.fullmatch(r'(?:lib)?([a-z0-9_]+)-([0-9a-f]{16})(\.rlib|\.rmeta|\.exe)?', f)
+            if not m: continue
+            path = f'{deps}/{f}'; st = os.lstat(path)
+            if st.st_size < 2e6: continue
+            name = of_lib.get(m[1])
+            if not name:   # an integration test or a program: the .d file beside it names its sources
+                try: text = open(f'{deps}/{m[1]}-{m[2]}.d').read(200000)
+                except OSError: continue
+                name = next((n for n, d in folder.items() if re.search(re.escape(os.path.relpath(d, tree)) + r'/', text.split('\n')[0])), None)
+            if not name: continue
+            dev = [when(d['name']) for d in packages[name]['dependencies'] if d['name'] in packages and d['name'] != name] if not m[3] else []
+            t = max([when(name)] + dev)
+            if st.st_mtime < t < before:
+                if st.st_nlink == 1 or m[3] is None: freed += st.st_size if st.st_nlink == 1 else 0
+                if not dry: os.unlink(path)
+                elif st.st_nlink == 1: print(f'  {st.st_size/1e6:6.0f} MB {base}/{f} [{name}]')
+    print(f'{os.path.basename(tree)}: {freed/1e6:.0f} MB'); total += freed
+print(f'total {total/1e6:.0f} MB')
