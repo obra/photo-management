@@ -266,7 +266,8 @@ impl Catalog {
             }
         }
         for (id, stack) in &self.stacks {
-            let mut rows: Vec<usize> = stack.photos.iter().filter_map(|p| columns.row_of(*p)).filter(|row| hands.get(*row) == Some(&hand(*id))).collect();
+            let mut rows: Vec<usize> =
+                stack.photos.iter().filter_map(|p| columns.row_of(*p)).filter(|row| hands.get(*row) == Some(&hand(*id))).collect();
             rows.sort_unstable();
             rows.dedup();
             if rows.iter().filter(|row| in_library(columns.tags_at(**row))).count() < 2 {

@@ -94,7 +94,16 @@ pub struct Listing {
 impl Listing {
     /// The photos of `cat` that match `filter`, in `sort` order; with `stacked`, as [`Catalog::arrange_stacks`] shows them.
     pub fn of(cat: &Catalog, filter: Filter, sort: Sort, stacked: bool) -> Listing {
-        let mut list = Listing { filter, sort, stacked, kept: false, revision: cat.revision, outside: Outside::default(), found: Arc::default(), shown: Arc::default() };
+        let mut list = Listing {
+            filter,
+            sort,
+            stacked,
+            kept: false,
+            revision: cat.revision,
+            outside: Outside::default(),
+            found: Arc::default(),
+            shown: Arc::default(),
+        };
         list.work_out(cat, None);
         list
     }

@@ -166,7 +166,9 @@ fn grouped(words: &[Word]) -> bool {
 
 #[derive(Debug)]
 enum Part {
-    Open { negated: bool },
+    Open {
+        negated: bool,
+    },
     Close,
     Operator(Operator),
     /// `None`: there is a problem with it.
@@ -345,5 +347,9 @@ fn read_term(word: &str) -> (TokenKind, Result<Node, What>) {
 
 /// Whether someone who writes `name:value` means a field: not a disk, a time, an address or a word before a colon.
 fn is_a_field_to_be(name: &str, value: &str) -> bool {
-    name.chars().count() > 1 && name.chars().all(char::is_alphabetic) && !unquote(value).is_empty() && !value.starts_with("//") && !value.starts_with('\\')
+    name.chars().count() > 1
+        && name.chars().all(char::is_alphabetic)
+        && !unquote(value).is_empty()
+        && !value.starts_with("//")
+        && !value.starts_with('\\')
 }

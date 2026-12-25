@@ -186,7 +186,10 @@ fn a_search_is_said_in_words() {
         ("raws", "Photos matching “raws”"),
         ("kind:raw (rating:5 OR has:gps)", "Raws (rated 5 or with a place on the map)"),
         ("camera:nikon", "Photos taken with a camera called “nikon”"),
-        ("album:best burst:10+ -picks last:30d", "Photos in an album called “best”, in stacks of 10 or more, that are not picks and from the last 30 days"),
+        (
+            "album:best burst:10+ -picks last:30d",
+            "Photos in an album called “best”, in stacks of 10 or more, that are not picks and from the last 30 days",
+        ),
     ] {
         assert_eq!(c.read_search(text).description, words, "{text}");
     }
@@ -198,10 +201,7 @@ fn a_search_is_said_in_words() {
 fn a_word_goes_on_with_what_the_library_has() {
     let c = six();
     let next = |text: &str| -> Vec<(String, Option<usize>)> {
-        c.complete_search(text, text.len(), 5)
-            .into_iter()
-            .map(|n| (format!("{}{}{}", &text[..n.start], n.insert, &text[n.end..]), n.count))
-            .collect()
+        c.complete_search(text, text.len(), 5).into_iter().map(|n| (format!("{}{}{}", &text[..n.start], n.insert, &text[n.end..]), n.count)).collect()
     };
     let one = |text: &str, count| (text.to_string(), count);
     assert_eq!(next("one cam"), [one("one camera:", None)]);

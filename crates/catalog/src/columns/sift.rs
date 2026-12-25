@@ -499,9 +499,8 @@ impl<'a> Sieve<'a> {
 
     fn number(&self, quantity: Quantity, spans: Vec<Span>) -> Step<'a> {
         let whole = |of: fn(&Chunk) -> &[u32], spans: Vec<Span>| Step::Number(of, Box::new(move |v| quantity.passes(v.into(), &spans)));
-        let fraction = |of: fn(&Chunk) -> &[u32], spans: Vec<Span>| {
-            Step::Number(of, Box::new(move |v| quantity.passes(f64::from(f32::from_bits(v)), &spans)))
-        };
+        let fraction =
+            |of: fn(&Chunk) -> &[u32], spans: Vec<Span>| Step::Number(of, Box::new(move |v| quantity.passes(f64::from(f32::from_bits(v)), &spans)));
         match quantity {
             Quantity::Rating => same(By::Tags(tag::RATING), move |p| quantity.passes(p.rating.into(), &spans)),
             Quantity::Iso => whole(|c| &c.facts.iso, spans),

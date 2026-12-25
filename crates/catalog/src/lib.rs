@@ -33,8 +33,8 @@ pub mod opened_folder;
 pub mod pairs;
 pub mod query;
 pub mod rules;
-pub mod search;
 pub mod safe_file;
+pub mod search;
 pub mod settings;
 pub mod shared;
 pub mod stacks;
@@ -824,7 +824,9 @@ impl Catalog {
     /// Every smart album's [`Filter::prepare_one`], worked out once for the albums as they are
     /// (so a photo asked about does not prepare the album's rules again).
     fn plans(&self) -> &std::collections::HashMap<AlbumId, query::Prepared> {
-        self.plans.plans.get_or_init(|| self.albums.values().filter_map(|a| a.smart.as_ref().map(|rules| (a.id, rules.prepare_one(self).of_an_album()))).collect())
+        self.plans.plans.get_or_init(|| {
+            self.albums.values().filter_map(|a| a.smart.as_ref().map(|rules| (a.id, rules.prepare_one(self).of_an_album()))).collect()
+        })
     }
 
     /// Whether rules must be tested as written, not cheapest first ([`Filter::prepare`]): some smart

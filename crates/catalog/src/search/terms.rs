@@ -166,7 +166,10 @@ pub(crate) enum Term {
     Keyword(Vec<(String, bool)>),
     Person(Vec<String>),
     /// Part of the name of an album the photo is in; `smart`: of a smart one too.
-    Album { names: Vec<String>, smart: bool },
+    Album {
+        names: Vec<String>,
+        smart: bool,
+    },
     /// It came with the last import.
     LastImport,
     Has(Has),
@@ -446,8 +449,7 @@ impl Term {
         }
     }
 
-    /// What of a photo it reads, but for the albums' own rules ([`Term::Album`]) and what is no photo's
-    /// ([`Term::reads_the_library`]).
+    /// What of a photo it reads, including the albums' own rules ([`Term::Album`]).
     pub(crate) fn reads(&self) -> Aspects {
         match self {
             Term::Word(_) => Aspects::META.with(Aspects::FILE).with(Aspects::KEYWORDS).with(Aspects::KEYWORD_LIST),
@@ -548,4 +550,3 @@ impl Node {
         self.terms().iter().flat_map(named).collect()
     }
 }
-

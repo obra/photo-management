@@ -258,9 +258,7 @@ pub(crate) fn op(d: &mut Dice, c: &Catalog) -> Op {
             None => Op::SetStopHint { id, hint: crate::StopHint::Join },
         },
         25 => Op::SetStopHint { id, hint: d.of(&[crate::StopHint::None, crate::StopHint::Break, crate::StopHint::Join]) },
-        26 => Op::SetLibrarySettings {
-            settings: crate::LibrarySettings { pairs: d.one_in(2), stack_gap_ms: d.of(&[2000, 2000, 500, 30_000]) },
-        },
+        26 => Op::SetLibrarySettings { settings: crate::LibrarySettings { pairs: d.one_in(2), stack_gap_ms: d.of(&[2000, 2000, 500, 30_000]) } },
         27 => Op::RenameAlbum { id: AlbumId(d.roll(6) as u64 + 1), name: d.text(&["Best of", "Rest", "best"]) },
         1 => c.delete_permanently_ops(id),
         2 => Op::SetRating { id, rating: d.roll(6) as u8 },
@@ -637,7 +635,8 @@ pub(crate) fn assert_current(c: &Catalog) {
         let chunk = &of.chunks[row / ROWS];
         let r = chunk.row(row % ROWS)?;
         let pools = &of.pools;
-        let texts = [pools.gear.get(r.gear), pools.folder.get(r.folder), pools.keywords.get(r.keywords), pools.body.get(r.body), pools.place.get(r.place)];
+        let texts =
+            [pools.gear.get(r.gear), pools.folder.get(r.folder), pools.keywords.get(r.keywords), pools.body.get(r.body), pools.place.get(r.place)];
         let own = (texts.map(str::to_string), chunk.text_of(row % ROWS).to_string());
         let pair = (of.id_at(of.lead_of(row)), of.companions_at(row).to_vec());
         Some((r.tags, r.captured, r.imported, r.name, r.facts, own, of.stack_at(row), pair))

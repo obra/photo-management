@@ -164,3 +164,19 @@ fn a_filter_reads_what_its_album_reads() {
     assert_eq!(**list.photos(), vec![PhotoId(3), PhotoId(1)]);
     assert_eq!(c.photos_changed_since(c.revision, Sort { key: SortKey::Rating, ..Default::default() }.reads()), Some(vec![]));
 }
+
+/// A batch larger than change history must not strand a stale list, even when all photos
+/// cross the rating threshold together. Verify the refreshed list with an arithmetic oracle.
+#[test]
+fn a_large_batch_refreshes_every_changed_photo() {
+    let mut c = roll(8300);
+    let filter = Filter { text: "rating:4+".into(), ..Default::default() };
+    let sort = Sort { ascending: true, ..Default::default() };
+    let mut list = Listing::of(&c, filter, sort, false);
+    assert!(list.photos().is_empty());
+    c.apply(Op::Batch { ops: (1..=8300).map(|id| Op::SetRating { id: PhotoId(id), rating: if id % 2 == 0 { 5 } else { 3 } }).collect() }).unwrap();
+    list.refresh(&c, None);
+    let mut got = list.photos().to_vec();
+    got.sort_unstable();
+    assert_eq!(got, (2..=8300).step_by(2).map(PhotoId).collect::<Vec<_>>());
+}

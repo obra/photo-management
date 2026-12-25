@@ -15,7 +15,16 @@ pub(super) fn read(field: Field, value: &str) -> Result<Node, What> {
     // (these took nothing for an answer before: `camera:` is every photo's, `edited:` those that aren't)
     let can_be_empty = matches!(
         field,
-        Field::Flag | Field::Edited | Field::Copy | Field::Date | Field::Camera | Field::Lens | Field::Film | Field::FilmCamera | Field::FilmLens | Field::Name
+        Field::Flag
+            | Field::Edited
+            | Field::Copy
+            | Field::Date
+            | Field::Camera
+            | Field::Lens
+            | Field::Film
+            | Field::FilmCamera
+            | Field::FilmLens
+            | Field::Name
     );
     if whole.trim().is_empty() && !can_be_empty {
         return Err(What::NoValue { field: field.name(), expected: field.expected() });

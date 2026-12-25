@@ -94,7 +94,8 @@ impl Catalog {
         }
         let mut names: Vec<(Field, Counted)> = Vec::new();
         for field in NAMED {
-            names.extend(self.names(field, &typed).into_iter().filter(|(name, _)| begins(&name.to_lowercase(), &typed) < 2).map(|name| (field, name)));
+            names
+                .extend(self.names(field, &typed).into_iter().filter(|(name, _)| begins(&name.to_lowercase(), &typed) < 2).map(|name| (field, name)));
         }
         names.sort_by_key(|(_, (_, count))| std::cmp::Reverse(count.unwrap_or(0)));
         found.extend(names.into_iter().map(|(field, (label, count))| {

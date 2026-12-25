@@ -277,7 +277,11 @@ impl Words<'_> {
             None => "nothing".to_string(),
             Some(l) => self.cat.custom_label_name(l).map_or_else(|| format!("{l:?}").to_lowercase(), |name| format!("“{name}”")),
         };
-        if labels.is_empty() { format!("labelled {}", quoted(names)) } else { format!("labelled {}", listed(labels.into_iter().map(name).collect(), "or")) }
+        if labels.is_empty() {
+            format!("labelled {}", quoted(names))
+        } else {
+            format!("labelled {}", listed(labels.into_iter().map(name).collect(), "or"))
+        }
     }
 
     fn text(&self, of: TextOf, texts: &[String]) -> String {

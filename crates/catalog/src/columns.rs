@@ -362,19 +362,7 @@ pub(crate) struct Row {
 
 impl Row {
     fn empty(id: PhotoId) -> Row {
-        Row {
-            id,
-            tags: 0,
-            captured: 0,
-            imported: 0,
-            name: 0,
-            folder: 0,
-            gear: 0,
-            keywords: 0,
-            body: 0,
-            place: 0,
-            facts: Facts::NONE,
-        }
+        Row { id, tags: 0, captured: 0, imported: 0, name: 0, folder: 0, gear: 0, keywords: 0, body: 0, place: 0, facts: Facts::NONE }
     }
 }
 
@@ -866,7 +854,9 @@ impl Columns {
         let Some(row) = self.row_of(id) else { return p.is_none_or(|p| self.append(p)) };
         let was = self.chunks.get(row / ROWS).and_then(|c| c.row(row % ROWS));
         let mut text = String::new();
-        let mut now = p.map_or(Row::empty(id), |p| Reader { near: was.map_or(Near::default(), Near::from), ..Default::default() }.read(p, &mut self.pools, &mut text));
+        let mut now = p.map_or(Row::empty(id), |p| {
+            Reader { near: was.map_or(Near::default(), Near::from), ..Default::default() }.read(p, &mut self.pools, &mut text)
+        });
         // (which pair it is in is found out next)
         now.tags |= was.map_or(0, |was| was.tags & tag::PAIR);
         if let Some(chunk) = self.chunks.get_mut(row / ROWS) {
@@ -1005,7 +995,13 @@ pub(crate) struct Kept {
 /// A copy shares the chunks.
 impl Clone for Kept {
     fn clone(&self) -> Self {
-        Kept { columns: self.columns.clone(), orders: self.orders.clone(), stops: self.stops.clone(), last_import: Default::default(), stale: self.stale.clone() }
+        Kept {
+            columns: self.columns.clone(),
+            orders: self.orders.clone(),
+            stops: self.stops.clone(),
+            last_import: Default::default(),
+            stale: self.stale.clone(),
+        }
     }
 }
 
@@ -1065,7 +1061,7 @@ impl Kept {
     pub(crate) fn settle(&mut self, photos: &std::collections::BTreeMap<PhotoId, Arc<Photo>>) -> Option<Vec<PhotoId>> {
         let mut paired = Vec::new();
         for id in std::mem::take(&mut self.stale) {
-            let Some(columns) = self.columns.get_mut() else { return None };
+            let columns = self.columns.get_mut()?;
             if !columns.refresh(id, photos.get(&id).map(|p| &**p), &mut paired) {
                 self.columns.take();
                 return None;

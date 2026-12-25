@@ -199,7 +199,8 @@ fn a_flag_leaves_the_stops_alone() {
 fn photos_that_say_only_the_day_are_stops_of_their_own() {
     let mut c = Catalog::new();
     for id in 1..=6 {
-        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("/scans/{id}.jpg") }, &format!("{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
+        let mut p =
+            Photo::new(PhotoId(id), Source::File { path: format!("/scans/{id}.jpg") }, &format!("{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
         p.captured = Some(if id < 4 { "1987".into() } else { "1987-06-01T10:00:00".into() });
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
