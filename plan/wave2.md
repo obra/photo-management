@@ -2,6 +2,8 @@
 
 The task given to each builder, and what its reviewer was told to attack. Made from `scripts/wave2.js`. Section numbers are those of `docs/design.md`; `research/` is beside this folder.
 
+Order: `run` and `view` first. `survey` needs the reads crate (pull request 6) and `run`. `archive` needs the storage and ingest branches. `oldlib` needs ingest, and changes the same file as `run` (`engine/src/sidecar.rs`). For the APIs under `run`, read `reports/cull-reviewed.md` and the API section of `reports/query-stopped.md`. Where a task says "own-file list", it means the folders and files an import must stay out of (`DATA_FOLDERS` in `engine/src/library.rs`). In `cull.option`, `plain` hides everything the machine says: standings, recommendations and issues.
+
 
 ## run
 
@@ -72,6 +74,7 @@ Build on the catalog's new columns, change tracking, list patches, stops and pai
 - The account of the current source (design 8.1): `library.account` with photos, stacks, picked, rejected, undecided, skipped in the open run, hidden by filters, companions folded away.
 - Navigation: next/previous undecided, next/previous stack, first/last, jump to a date, all without copying the list.
 - Counters for the sidebar (folders, dates, keywords, cameras, albums) follow edits.
+- *Added after the pause, because no part owned it:* **raw+JPEG pairs outside a run.** Flags, stars, labels, deleting, putting back, renaming and moving carry both files; about 60 loops over `catalog.photos()` in the engine still count the JPEG as a photo of its own (details in `reports/query-stopped.md`). Turn `LibrarySettings::pairs` on by default only when this is done.
 Budget at 1,000,000 photos in release, measured by an ignored engine test or example that you add: flag one photo with the grid's list and all counters up to date under 6 ms; expand a stack under 10 ms; change of source or sort under 8 ms on the calling thread; select all then flag responds within 100 ms on the calling thread.
 Run the engine's and ui-egui's suites at the end; upstream tests that assert a catalog op for collapsing stacks change on purpose.
 

@@ -180,3 +180,13 @@ Read docs/design.md sections 1, 2 and 9 and AGENTS.md ("This repository"), resea
 5. Default theme: dark first. Do not redesign; the Cull view is built by someone else.
 Take screenshots before and after (`lightcraft-cli snapshot --demo`, or the UI tests' screenshot path) of the main window, About and Settings; look at them yourself with the Read tool and fix what looks wrong. Save the final ones in $WORK/shots/brand/.
 Run the ui-egui and engine test suites at the end and report any failure you did not cause, with evidence that the base has it too.
+
+### What the reviewer attacks
+
+*Written after the pause, from the audit; no review of this part has been done.*
+
+- Folders (`crates/engine/src/config.rs`, `library.rs`): with LightCraft installed, can any start, setting, environment variable or crash make Teststrip write into LightCraft's folders, or open its library without being asked? Try a first start, a second start, a portable copy, `LIGHTCRAFT_CONFIG_DIR`, `LIGHTCRAFT_LIBRARY`, and a library from an older and a newer LightCraft.
+- Flags (`crates/engine/src/cmd/cull.rs`): can any way of running the automatic culling change a flag, star or label that a person set? Dialog, command line, MCP, undo, redo.
+- Text (`crates/ui-egui/src/i18n.rs`): the name is replaced as text is shown. Look for credits, file formats, links and other languages where the replacement is wrong, and for places that bypass it.
+- What was removed: does anything still contact LightCraft's servers, or lead to a dead menu entry, setting or link?
+- Packages: build one for each system you can. None was ever built with the new names.

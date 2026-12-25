@@ -62,7 +62,7 @@ This part lets Teststrip add whole drives and folders to a library in place, wit
 5. Read sidecars for single chosen files. Key folders by something lossless when a name is not UTF-8. Write a line for partly done folders at cancel or interruption so the count matches the library.
 6. Fetch the camera samples (`cargo xtask corpus --download`, needs network) and run the test `camera_files_read_in_part_say_what_the_whole_file_says` before trusting header reads on a real archive. Measure NEF speed, which takes the slower checked path.
 7. Work through the rest of the review list in wf/wave1.js: folder changing while walked, file replaced between read and commit, clock skew, quit during a commit, disk full, two imports of the same tree, remounted drive.
-8. Merge in the planned order: reads, query, store, ingest, brand. Resolve the three known conflicts, then rerun the engine suite, especially `an_import_cut_short_anywhere_ends_as_one_that_was_not` on the new storage.
+8. Merge in the order that `STATUS.md` gives (the original order was reads, query, store, ingest, brand). Resolve the three known conflicts, then rerun the engine suite, especially `an_import_cut_short_anywhere_ends_as_one_that_was_not` on the new storage.
 9. Measure on disk at a million files and through the window's pump. Detect network and spinning drives on macOS.
 10. Update docs/design.md (commands, record format, one walk per drive) and ask the owner about shipping HEVC decoding by default. The interface comes later, in wave 3.
 

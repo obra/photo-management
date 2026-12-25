@@ -17,5 +17,9 @@ Reading hints
 - File and line numbers in `research/` are for LightCraft at commit `a85e76c7e`, the import this fork starts from. `git show a85e76c7e:path` shows the file they mean.
 - "Uncommitted" and "worktree" in the audits: that work is now the last commit, titled "Paused: ...", on the branch `paused/<part>`.
 - `$WORK` was a scratch folder on a machine that no longer exists. Whatever mattered from it is here. `cq` was a wrapper for `cargo`; read it as `cargo`.
+- Files that have another name here: `$WORK/wf/wave1.js` is `plan/scripts/wave1.js`; `baseline-1m.txt` and `bench-1m.txt` are `measurements/lightcraft-1m-photos.txt`; `feedback-reads.md` is `reports/reads-on-real-pictures.md`.
+- `reports/wave1.md` and `reports/wave2.md`, which the plans mention, were never written. They mean the reports in this folder about the parts of that wave.
+- `$WORK/shoot`, the test shoot, is not here. It was made with `tools/make_shoot.py` (on the main line) from eight public-domain or CC0 pictures: `python3 tools/make_shoot.py OUT PICTURE... --stops 24 --long-edge 2400`. Any eight sharp pictures of your own will do.
+- Merge order: go by `STATUS.md`, not by an audit.
 - `docs/design.md` in the repository wins over anything here.
 - `research/landscape.md` was written from search results, not from the pages themselves; it says how far to trust each claim.

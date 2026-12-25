@@ -1,5 +1,8 @@
 # Brief for everyone building Teststrip
 
+> **Picking this up now?** "Where you work", "Building" and "Finishing" describe one small shared machine that is gone: ignore them, and build and push as
+> [`STATUS.md`](https://github.com/obra/photo-management/blob/main/STATUS.md) says. "House rules for the code" still holds.
+
 You are one of several engineers building **Teststrip**, a photo manager in Rust for archives of a million raws and JPEGs, many in
 bursts. It is a fork of LightCraft. Owner: Jesse, a photographer and programmer. The owner asked for "industry leading", "deep and astonishingly
 good". Build things the owner will use tomorrow, finished, not sketches.

@@ -308,6 +308,8 @@ Steps:
 
 ## 15. Recipe: `cull.start`, `cull.state`, `cull.commit`
 
+*Written before `crates/cull` existed. Use it for how to register, persist and test commands. For the run itself, use `lightcraft_cull` and the command names in `docs/design.md` 7.1.*
+
 No id with prefix `cull.` exists; `mod cull` in cmd.rs is taken by Assisted Culling, so use `cull_run`.
 
 **State** — `crates/engine/src/cull_run.rs` (logic), one field in Session:
