@@ -135,52 +135,78 @@ proptest! {
     /// album counts that ask how large they are.
     #[test]
     fn stops_follow_the_photos_and_their_pictures(seed in any::<u64>()) {
-        let d = &mut Dice(seed);
-        let mut c = library(d);
-        let mut hashes: HashMap<PhotoId, u64> = HashMap::new();
-        let burst = |text: &str| Filter { text: text.into(), ..Default::default() };
-        let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("burst:2+ -picks"))), ..Album::new(AlbumId(90), "Bursts") } });
-        let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("import:last OR album:best"))), ..Album::new(AlbumId(91), "Last") } });
-        let mut views: Vec<(Filter, bool)> =
-            ["burst:2+", "burst:1 undecided", "import:last", "album:best", "album:last"].into_iter().map(|text| (burst(text), d.one_in(2))).collect();
-        views.push((filter(d, 2), false));
-        let list = |c: &Catalog, (filter, stacked): &(Filter, bool)| Listing::of(c, filter.clone(), Sort::default(), *stacked);
-        let mut lists: Vec<Listing> = views.iter().map(|view| list(&c, view)).collect();
-        let mut tally = AlbumTally::of(&c);
-        let (mut last, mut generation) = (frames(&c.stops()), c.stops_generation());
-        for step in 0..16 {
-            match d.roll(5) {
-                0 => {
-                    let new: Vec<(PhotoId, u64)> = (0..d.roll(6)).map(|_| (PhotoId(d.roll(24) as u64 + 1), if d.one_in(3) { u64::MAX } else { 1 << d.roll(3) })).collect();
-                    hashes.extend(new.iter().copied());
-                    c.add_look_hashes(&new);
-                }
-                1 => {
-                    hashes.retain(|_, _| !d.one_in(4));
-                    c.set_look_hashes(Arc::new(hashes.clone()));
-                }
-                _ => {
-                    let _ = c.apply(op(d, &c));
-                }
-            }
-            if d.one_in(3) {
-                continue;
-            }
-            let now = frames(&c.stops());
-            prop_assert_eq!(&now, &frames(&anew(&c, &hashes)), "step {}", step);
-            prop_assert!(now == last || c.stops_generation() != generation, "step {}: a change is told", step);
-            (last, generation) = (now, c.stops_generation());
-            for (followed, view) in lists.iter_mut().zip(&views) {
-                followed.refresh(&c, None);
-                prop_assert_eq!(followed.photos().clone(), list(&c, view).photos().clone(), "step {}: {:?}", step, view);
-            }
-            if !tally.update(&c) {
-                tally = AlbumTally::of(&c);
-            }
-            let made = AlbumTally::of(&c);
-            prop_assert_eq!(tally.counts(), made.counts(), "step {}", step);
-        }
+        follow_stops_seed(seed)?;
     }
+}
+
+#[test]
+fn named_album_listing_after_random_edit_regression() {
+    follow_stops_seed(12042596204703332994).unwrap();
+}
+
+fn follow_stops_seed(seed: u64) -> std::result::Result<(), TestCaseError> {
+    let d = &mut Dice(seed);
+    let mut c = library(d);
+    let mut hashes: HashMap<PhotoId, u64> = HashMap::new();
+    let burst = |text: &str| Filter { text: text.into(), ..Default::default() };
+    let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("burst:2+ -picks"))), ..Album::new(AlbumId(90), "Bursts") } });
+    let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("import:last OR album:best"))), ..Album::new(AlbumId(91), "Last") } });
+    let mut views: Vec<(Filter, bool)> =
+        ["burst:2+", "burst:1 undecided", "import:last", "album:best", "album:last"].into_iter().map(|text| (burst(text), d.one_in(2))).collect();
+    views.push((filter(d, 2), false));
+    let list = |c: &Catalog, (filter, stacked): &(Filter, bool)| Listing::of(c, filter.clone(), Sort::default(), *stacked);
+    let mut lists: Vec<Listing> = views.iter().map(|view| list(&c, view)).collect();
+    let mut tally = AlbumTally::of(&c);
+    let (mut last, mut generation) = (frames(&c.stops()), c.stops_generation());
+    let mut edits = Vec::new();
+    for step in 0..16 {
+        match d.roll(5) {
+            0 => {
+                let new: Vec<(PhotoId, u64)> =
+                    (0..d.roll(6)).map(|_| (PhotoId(d.roll(24) as u64 + 1), if d.one_in(3) { u64::MAX } else { 1 << d.roll(3) })).collect();
+                hashes.extend(new.iter().copied());
+                c.add_look_hashes(&new);
+            }
+            1 => {
+                hashes.retain(|_, _| !d.one_in(4));
+                c.set_look_hashes(Arc::new(hashes.clone()));
+            }
+            _ => {
+                let edit = op(d, &c);
+                edits.push(match &edit {
+                    Op::AddPhoto { photo } => format!("{step}: AddPhoto {:?}", photo.id),
+                    _ => format!("{step}: {edit:?}"),
+                });
+                let _ = c.apply(edit);
+            }
+        }
+        if d.one_in(3) {
+            continue;
+        }
+        let now = frames(&c.stops());
+        prop_assert_eq!(&now, &frames(&anew(&c, &hashes)), "step {}", step);
+        prop_assert!(now == last || c.stops_generation() != generation, "step {}: a change is told", step);
+        (last, generation) = (now, c.stops_generation());
+        for (followed, view) in lists.iter_mut().zip(&views) {
+            followed.refresh(&c, None);
+            let fresh = list(&c, view);
+            if followed.photos() != fresh.photos() {
+                eprintln!("edits: {edits:#?}");
+                eprintln!("albums: {:#?}", c.albums().collect::<Vec<_>>());
+                eprintln!(
+                    "fresh vs scalar: {:?}",
+                    fresh.photos().iter().map(|id| (*id, view.0.matches(c.photo(*id).unwrap(), &c))).collect::<Vec<_>>()
+                );
+            }
+            prop_assert_eq!(followed.photos().clone(), fresh.photos().clone(), "step {}: {:?}", step, view);
+        }
+        if !tally.update(&c) {
+            tally = AlbumTally::of(&c);
+        }
+        let made = AlbumTally::of(&c);
+        prop_assert_eq!(tally.counts(), made.counts(), "step {}", step);
+    }
+    Ok(())
 }
 
 /// An edit that has nothing to do with the stops leaves them where they are.
