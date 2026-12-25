@@ -73,6 +73,8 @@ pub(crate) const SPAN: u64 = 4096;
 const SUFFIX: &str = ".seg";
 const POINT: &str = "point-";
 const KEPT: &str = "kept-";
+const BACKUP_PIN: &str = "backup-pin-";
+const PIN_SUFFIX: &str = ".hold";
 /// Most threads that read or write segments at once.
 const MAX_READERS: usize = 8;
 const MAX_WRITERS: usize = 4;
@@ -1110,6 +1112,23 @@ pub(crate) fn set_aside(store: &mut dyn Store, snapshot: &[u8], seq: u64, photos
     Ok(name)
 }
 
+/// A durable pin must exist before a worker can read a point's files. It is deliberately
+/// not a segment suffix: normal thinning never removes a pin. A crash leaves a harmless
+/// storage leak; never guess that an unreadable or unrecognized pin can be ignored.
+pub(crate) fn pin_backup(store: &mut dyn Store, point: &str) -> io::Result<String> {
+    if !is_point(point) || point.contains(['/', '\\']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid backup point"));
+    }
+    let name = format!("{FOLDER}/{BACKUP_PIN}{point}{PIN_SUFFIX}");
+    store.write_new_with(&name, &mut |w| w.write_all(b"Teststrip backup source pin\n"))?;
+    store.sync_folder(FOLDER)?;
+    Ok(name)
+}
+
+fn pinned_point(name: &str) -> Option<&str> {
+    name.strip_prefix(BACKUP_PIN).and_then(|s| s.strip_suffix(PIN_SUFFIX)).filter(|s| is_point(s) && !s.contains(['/', '\\']))
+}
+
 const DAY: i64 = 86_400;
 /// How many points stay whatever their age.
 const NEWEST: usize = 5;
@@ -1152,13 +1171,21 @@ fn sweep(store: &mut dyn Store, bytes: u64, now: i64, hold: &[&str], new: &New) 
     let live = store.read(SNAPSHOT)?.and_then(|text| Manifest::read(&text).ok());
     // (one that has lost a file can't be opened any more; what was set aside is all that is left of a damaged library)
     let found: Vec<Found> = find_points(store, &there)?.into_iter().filter(|f| f.point.missing == 0 || f.point.kept).collect();
+    let mut pins = HashSet::new();
+    for name in there.keys().filter(|name| name.starts_with(BACKUP_PIN)) {
+        let point = pinned_point(name).ok_or_else(|| io::Error::other("unrecognized backup source pin; not tidying segments"))?;
+        if !found.iter().any(|f| f.point.name == point && f.point.missing == 0) {
+            return Err(io::Error::other("backup source pin refers to an unavailable point; not tidying segments"));
+        }
+        pins.insert(point);
+    }
     let ages: Vec<_> = found.iter().map(|f| (f.point.at, f.point.kept)).collect();
     let budget = bytes.saturating_mul(POINTS_SHARE).saturating_add(POINTS_FLOOR);
     let mut needed: HashSet<String> = live.iter().flat_map(Manifest::all_files).map(|f| f.file.clone()).collect();
     let mut extra = 0u64;
     for (i, (f, stays)) in found.iter().zip(thin(&ages, now)).enumerate() {
         let own = f.files().filter(|f| !needed.contains(&f.file)).map(|f| f.bytes).sum::<u64>();
-        let held = hold.contains(&f.point.name.as_str());
+        let held = hold.contains(&f.point.name.as_str()) || pins.contains(f.point.name.as_str());
         if held || (stays && (i < ALWAYS || extra.saturating_add(own) <= budget)) {
             extra = extra.saturating_add(own);
             needed.insert(f.point.name.clone());
@@ -1170,7 +1197,7 @@ fn sweep(store: &mut dyn Store, bytes: u64, now: i64, hold: &[&str], new: &New) 
     // (a point goes before the files it is made of)
     gone.sort_by_key(|name| !is_point(name));
     // another program may have saved the library meanwhile, with files that were left over a moment ago
-    if listed(store)?.keys().any(|name| is_point(name) && !there.contains_key(name)) {
+    if listed(store)?.keys().any(|name| (is_point(name) || name.starts_with(BACKUP_PIN)) && !there.contains_key(name)) {
         return Ok(());
     }
     gone.into_iter().try_for_each(|name| store.remove(&format!("{FOLDER}/{name}")))
@@ -1315,4 +1342,39 @@ pub(crate) fn as_if_newer(store: &mut dyn Store, name: &str) {
     let text = m.text().unwrap();
     let file = pack(h.kind, (h.index, h.seq, h.photos), |w| w.write_all(text.as_bytes())).unwrap();
     store.write_atomic(&path, &file).unwrap();
+}
+
+#[cfg(test)]
+mod backup_pin_tests {
+    use super::*;
+
+    #[test]
+    fn durable_backup_pin_protects_a_point_past_normal_retention() {
+        let mut store = crate::MemStore { folders: true, ..Default::default() };
+        let old = set_aside(&mut store, b"{}", 1, Some(1), 0).unwrap();
+        let pin = pin_backup(&mut store, &old).unwrap();
+        for seq in 2..=10 {
+            set_aside(&mut store, b"{}", seq, Some(1), 0).unwrap();
+        }
+        let new = New::in_folder(&mut store).unwrap();
+        sweep(&mut store, 100, 90 * DAY, &[], &new).unwrap();
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_some());
+        store.remove(&pin).unwrap();
+        let new = New::in_folder(&mut store).unwrap();
+        sweep(&mut store, 100, 90 * DAY, &[], &new).unwrap();
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unrecognized_backup_pin_refuses_collection() {
+        let mut store = crate::MemStore { folders: true, ..Default::default() };
+        let old = set_aside(&mut store, b"{}", 1, Some(1), 0).unwrap();
+        for seq in 2..=10 {
+            set_aside(&mut store, b"{}", seq, Some(1), 0).unwrap();
+        }
+        store.write_new_with(&format!("{FOLDER}/{BACKUP_PIN}unknown"), &mut |w| w.write_all(b"pin")).unwrap();
+        let new = New::in_folder(&mut store).unwrap();
+        assert!(sweep(&mut store, 100, 90 * DAY, &[], &new).is_err());
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_some());
+    }
 }

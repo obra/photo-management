@@ -1267,6 +1267,20 @@ impl Session {
         Ok(lib.journal.backup_to(&self.catalog, target, &Arc::default())?)
     }
 
+    /// Keep the native source lock alive while an immutable pinned point is copied,
+    /// even if the person opens another library in the meantime.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_catalog_backup(&mut self) -> Result<(lightcraft_catalog::PreparedBackup, Arc<LibraryLock>)> {
+        if self.interaction.is_some() {
+            return Err(EngineError::Other("Finish the current edit before backing up a catalog".into()));
+        }
+        self.save_before_switch()?;
+        let lib = self.library.as_mut().filter(|l| l.on_disk).ok_or_else(|| EngineError::Other("a native library must be open".into()))?;
+        let lock = lib.lock.as_ref().filter(|l| l.held()).cloned().ok_or_else(|| EngineError::Other("the library needs an exclusive lock".into()))?;
+        let prepared = lib.journal.prepare_backup(&self.catalog, &Arc::default())?;
+        Ok((prepared, lock))
+    }
+
     /// Whether `dir` is the library this session has open.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_open(&self, dir: &Path) -> bool {

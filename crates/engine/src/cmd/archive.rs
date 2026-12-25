@@ -120,8 +120,17 @@ pub fn specs() -> Vec<CommandSpec> {
             let report = s.open_mended_library(Path::new(string(p,"path","library.openMended")?))?;
             Ok(json!({"lost":report.lost,"failed":report.failed}))
         }),
-        cmd!(query "library.backupNow", "Back Up Catalog", [], None, "{directory: new, empty, or this library’s backup folder} → {backup, catalogOnly}", native, |s,p| {
-            crate::archive::backup::backup_now(s, Path::new(string(p,"directory","library.backupNow")?))
+        cmd!(query "library.backupNow", "Back Up Catalog", [], None, "{directory: new, empty, or this library’s backup folder, background?: false} → {backup, catalogOnly} or {running}", native, |s,p| {
+            let directory=Path::new(string(p,"directory","library.backupNow")?);
+            if p.get("background").and_then(Value::as_bool)==Some(true) {
+                crate::archive::backup::backup_background(s,directory)
+            } else {
+                crate::archive::backup::backup_now(s,directory)
+            }
+        }),
+        cmd!(query "library.backupState", "Catalog Backup Progress", [], None, "{waitMs?: 0..2000} → {running, backup?}", always, |s,p| {
+            let wait=p.get("waitMs").map(|v|v.as_u64().filter(|v|*v<=2000).ok_or_else(||bad("library.backupState","waitMs must be between 0 and 2000"))).transpose()?.unwrap_or(0);
+            crate::archive::backup::backup_state(s,wait)
         }),
         cmd!(query "library.backups", "Catalog Backups", [], None, "{directory} → [points]", always, |_,p| {
             Ok(json!(crate::archive::backup::backups(Path::new(string(p,"directory","library.backups")?))?))

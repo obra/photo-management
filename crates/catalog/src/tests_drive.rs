@@ -763,3 +763,29 @@ fn a_full_backup_drive_retains_the_complete_earlier_point() {
     assert_eq!(old.photo(PhotoId(1)).unwrap().rating, 0);
     assert_eq!(Journal::points(&mut target).unwrap().len(), 1);
 }
+
+#[test]
+fn a_prepared_backup_uses_its_pinned_catalog_even_after_source_edits() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1), photo(SPAN + 1)]);
+    let prepared = j.prepare_backup(&c, &Arc::default()).unwrap();
+    assert!(source.files().keys().any(|name| name.contains("backup-pin-")));
+    change(&mut j, &mut c, vec![rate(1, 5)]);
+    j.snapshot(&c).unwrap();
+    let report = prepared.copy_to(&mut target).unwrap();
+    assert!(!source.files().keys().any(|name| name.contains("backup-pin-")));
+    let old = Journal::open_point(&mut target, &report.point, &Arc::default()).unwrap();
+    assert_eq!(old.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(c.photo(PhotoId(1)).unwrap().rating, 5);
+}
+
+#[test]
+fn abandoned_backup_source_pin_is_retained() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1)]);
+    drop(j.prepare_backup(&c, &Arc::default()).unwrap());
+    assert!(source.files().keys().any(|name| name.contains("backup-pin-")));
+}

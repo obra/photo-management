@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use lightcraft_catalog::{FsStore, Journal, LibraryLock, Point, Store};
 use serde_json::{Value, json};
@@ -123,6 +124,9 @@ fn empty_destination(dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn backup_now(s: &mut Session, directory: &Path) -> Result<Value> {
+    if s.archive_backup.is_some() {
+        return Err(invalid("finish polling the current background catalog backup first"));
+    }
     if s.interaction.is_some() {
         return Err(invalid("Finish the current edit before backing up a catalog"));
     }
@@ -131,6 +135,68 @@ pub(crate) fn backup_now(s: &mut Session, directory: &Path) -> Result<Value> {
     let _task = s.activity.start("catalogBackup", "Backing up catalog", crate::activity::Cancel::No);
     let report = s.backup_catalog_to(&mut target)?;
     Ok(json!({"directory":target.dir().display().to_string(), "backup":report, "catalogOnly":true}))
+}
+
+/// The worker owns the source lock and the durable source pin until copying has ended.
+/// The session's receiver is not a write capability and may safely be dropped.
+pub(crate) struct Worker {
+    received: mpsc::Receiver<Result<Value>>,
+}
+
+pub(crate) fn backup_background(s: &mut Session, directory: &Path) -> Result<Value> {
+    if s.archive_backup.is_some() {
+        return Err(invalid("finish polling the current background catalog backup first"));
+    }
+    if s.interaction.is_some() {
+        return Err(invalid("Finish the current edit before backing up a catalog"));
+    }
+    let (source, id) = source_identity(s)?;
+    // A snapshot and durable source pin are the brief foreground preflight. The
+    // potentially slow destination access and immutable-segment copying run later.
+    let (prepared, source_lock) = s.prepare_catalog_backup()?;
+    let directory = directory.to_path_buf();
+    let task = s.activity.start("catalogBackup", "Backing up catalog", crate::activity::Cancel::No);
+    let (send, received) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("catalog-backup".into())
+        .spawn(move || {
+            let _source_lock = source_lock;
+            task.detail(&directory.display().to_string());
+            let result = match open_target(&directory, Some(&source), Some(&id), true) {
+                Ok((mut target, _target_lock)) => prepared
+                    .copy_to(&mut target)
+                    .map(|report| json!({"directory":target.dir().display().to_string(),"backup":report,"catalogOnly":true}))
+                    .map_err(Into::into),
+                Err(e) => {
+                    prepared.discard();
+                    Err(e)
+                }
+            };
+            let _ = send.send(result);
+        })
+        .map_err(io)?;
+    s.archive_backup = Some(Worker { received });
+    Ok(json!({"running":true,"catalogOnly":true}))
+}
+
+pub(crate) fn backup_state(s: &mut Session, wait_ms: u64) -> Result<Value> {
+    let Some(worker) = s.archive_backup.as_ref() else {
+        return Ok(json!({"running":false}));
+    };
+    match worker.received.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(json!({"running":true,"catalogOnly":true})),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            s.archive_backup = None;
+            Err(invalid("catalog backup worker stopped; inspect retained earlier backup points before trying again"))
+        }
+        Ok(result) => {
+            s.archive_backup = None;
+            result.map(|mut report| {
+                report["running"] = json!(false);
+                report
+            })
+        }
+    }
 }
 
 pub(crate) fn backups(directory: &Path) -> Result<Vec<Point>> {
@@ -225,6 +291,35 @@ mod tests {
         assert!(s.execute("library.backupNow", &json!({"directory":other})).is_err());
         assert!(!other.join(lightcraft_catalog::lock::LOCK).exists());
         assert_eq!(std::fs::read_to_string(other.join("notes.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn background_catalog_backup_keeps_its_source_after_switching_libraries() {
+        let tmp = Scratch::new("background-switch");
+        let dir = tmp.path().join("library");
+        let backup = tmp.path().join("backup");
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let photo = Photo::new(PhotoId(1), Source::File { path: "/fixture/background.jpg".into() }, "background.jpg", "JPEG", 100, 100, "fixture");
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        assert_eq!(s.execute("library.backupNow", &json!({"directory":backup,"background":true})).unwrap()["running"], true);
+        s.execute("photo.flag", &json!({"ids":[1],"flag":"pick"})).unwrap();
+        s.open_library(tmp.path().join("other"), false).unwrap();
+        let mut report = None;
+        for _ in 0..20 {
+            let state = s.execute("library.backupState", &json!({"waitMs":2000})).unwrap();
+            if state["running"] == false {
+                report = Some(state);
+                break;
+            }
+        }
+        let report = report.expect("background backup finished");
+        assert_eq!(report["backup"]["photos"], 1);
+        let point = report["backup"]["point"].as_str().unwrap();
+        let mut saved = FsStore::open(&backup).unwrap();
+        let catalog = Journal::open_point(&mut saved, point, &Arc::default()).unwrap();
+        assert_eq!(catalog.photo(PhotoId(1)).unwrap().flag, Flag::None);
+        assert!(s.catalog.is_empty());
     }
     #[cfg(unix)]
     #[test]

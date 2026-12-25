@@ -722,6 +722,9 @@ pub struct Session {
     /// At most one explicit archive verification batch, including a cancelled drive that has not answered yet.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) archive_verify: Option<archive::verify::Worker>,
+    /// An independently locked catalog backup may finish after the current library changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_backup: Option<archive::backup::Worker>,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -1013,6 +1016,8 @@ impl Session {
             ingest: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             archive_verify: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_backup: None,
             clipboard: None,
             meta_clipboard: None,
             browse: None,
