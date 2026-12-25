@@ -137,7 +137,9 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, format!("unknown parameter `{key}`")));
                 }
                 let no_trash = NoTrash::read(p, C)?;
-                let ids = s.targets(p)?;
+                // A retry report authorizes only the exact paths/IDs in that report;
+                // pairing must never expand a prior authorization.
+                let ids = if matches!(no_trash, NoTrash::Retry(_)) { s.targets(p)? } else { s.gesture_files(p)? };
                 trash_files(s, &ids, no_trash, C)
             }
         ),
