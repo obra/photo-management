@@ -459,6 +459,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         project(s, &mut photo, asset, &people, update_existing, true);
         s.pin_import_denoisers(&mut photo, &mut default_denoiser);
         by_old.insert(asset.id.clone(), id);
+        by_folded.entry(path_key.to_lowercase()).or_default().push(id);
         by_path.entry(path_key).or_default().push(id);
         planned_paths.insert(id, asset.path.clone());
         assigned.insert(id);
