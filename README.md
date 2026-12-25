@@ -4,12 +4,16 @@ A photo manager for a lifetime of pictures: a million raws and JPEGs, many of th
 Written in Rust. Runs on macOS, Windows and Linux. Your files stay where they are and are never written to.
 
 > This is a fork under construction. [`docs/design.md`](docs/design.md) says what is being built and the rules it keeps.
+> [`STATUS.md`](https://github.com/obra/photo-management/blob/main/STATUS.md) says what is done, what is left and how to pick it up.
 
 ## Run it
 
 ```sh
-cargo run --release -p lightcraft
+cargo run --release -p lightcraft -- --memory   # demo photos, saves nothing
 ```
+
+Without `--memory` it opens the last library used. If that is a LightCraft library, it upgrades it, and LightCraft can then no longer
+open it.
 
 The first build takes a while. `cargo run --release -p lightcraft-cli -- --help` lists the command line; everything the app does is
 also a command there.

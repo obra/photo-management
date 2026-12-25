@@ -13,8 +13,9 @@ on:
 permissions:
   contents: read
 
+# Any label starts this workflow; one other than `ci` gets a group of its own, so it does not cancel a run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci' && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
