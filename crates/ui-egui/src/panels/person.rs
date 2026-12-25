@@ -37,6 +37,7 @@ pub struct Face {
 pub struct PersonPage {
     pub name: String,
     pub total: usize,
+    pub name_only_photos: usize,
     pub confirmed: Arc<[Face]>,
     pub more: Vec<Face>,
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
@@ -63,6 +64,7 @@ pub fn parse(v: &Value) -> PersonPage {
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        name_only_photos: v["nameOnlyPhotos"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
         confirmed: faces("confirmed").into(),
         more: faces("more"),
         ready: v["ready"] == true,
@@ -97,6 +99,7 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
         page.total = previous.total;
+        page.name_only_photos = previous.name_only_photos;
         page.confirmed = previous.confirmed.clone();
         i
     } else {
@@ -206,6 +209,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         let count = if page.total == 1 { "1 face".to_string() } else { format!("{} faces", page.total) };
         ui.label(RichText::new(count).color(t.text_dim));
+        if page.name_only_photos > 0 {
+            ui.label(RichText::new(format!("{} named photos without face boxes", page.name_only_photos)).color(t.text_dim));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
             let photos = Button::new(crate::i18n::tr("Show photos"))
@@ -228,6 +234,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     });
     ui.add_space(gap.stack);
     if page.total == 0 {
+        if page.name_only_photos > 0 {
+            super::empty_message(
+                ui,
+                ui.available_rect_before_wrap(),
+                "Names imported from Teststrip",
+                "These confirmed names have no face boxes. Use Show photos to see their photos.",
+            );
+            return;
+        }
         super::empty_message(
             ui,
             ui.available_rect_before_wrap(),

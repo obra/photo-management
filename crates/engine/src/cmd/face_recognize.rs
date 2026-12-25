@@ -299,7 +299,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let mut name_only_photos = 0;
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+        let before = total;
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
                 continue;
@@ -312,6 +314,14 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
                 confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
             }
         }
+        if total == before
+            && let Some(tag) = ph.meta.confirmed_people.iter().find(|tag| tag.name.trim().to_lowercase() == key)
+        {
+            if total == 0 && name_only_photos == 0 {
+                shown = tag.name.trim().to_owned();
+            }
+            name_only_photos += 1;
+        }
     }
     let similar = if total > 0 {
         imp::similar(s, &key, limit, budget)
@@ -319,7 +329,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "nameOnlyPhotos": name_only_photos, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
