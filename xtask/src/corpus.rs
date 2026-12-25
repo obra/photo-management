@@ -34,7 +34,26 @@ const D750_COLORCHECKER: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub(crate) fn cmd_corpus(download: bool) -> Result<(), String> {
+/// The small cross-format gate for a first test of partial image-header reads.
+const SAMPLE_NAMES: &[&str] = &[
+    "coverage-915.dng",
+    "coverage-939.dng",
+    "coverage-3372.dng",
+    "coverage-3009.dng",
+    "coverage-5140.dng",
+    "coverage-8041.dng",
+    "coverage-4720.nef",
+    "arw-sony-a7m3-compressed.arw",
+    "cr2-canon-40d.cr2",
+    "cr3-canon-m50-craw.cr3",
+    "raf-fuji-xa2-12bit-bayer.raf",
+    "rw2-panasonic-g9.rw2",
+    "orf-olympus-e1.orf",
+    "pef-pentax-k10d.pef",
+    "srw-samsung-nx10.srw",
+];
+
+pub(crate) fn cmd_corpus(download: bool, sample: bool) -> Result<(), String> {
     let corpus = root().join("corpus");
     println!(
         "Test corpora live under {} (git-ignored, never committed).
@@ -50,8 +69,16 @@ Tests that use a corpus skip cleanly when it is absent.
         return Ok(());
     }
     let mut bad = Vec::new();
-    fetch_pinned(&corpus.join("raw"), RAW_SAMPLES, &mut bad)?;
-    fetch_pinned(&corpus.join("d750-colorchecker"), D750_COLORCHECKER, &mut bad)?;
+    if sample {
+        let chosen: Vec<_> = RAW_SAMPLES.iter().copied().filter(|row| SAMPLE_NAMES.contains(&row.0)).collect();
+        if chosen.len() != SAMPLE_NAMES.len() {
+            return Err("the representative corpus contains an unknown sample name".into());
+        }
+        fetch_pinned(&corpus.join("raw"), &chosen, &mut bad)?;
+    } else {
+        fetch_pinned(&corpus.join("raw"), RAW_SAMPLES, &mut bad)?;
+        fetch_pinned(&corpus.join("d750-colorchecker"), D750_COLORCHECKER, &mut bad)?;
+    }
     if bad.is_empty() {
         return Ok(());
     }

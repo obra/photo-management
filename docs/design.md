@@ -301,7 +301,12 @@ photo and content and versioned; never to the catalog, its log or the undo histo
 ### 7.3 Archive
 
 - **Adding an archive in place** reads headers only, streams, survives a hung drive, has no entry limit, skips system folders,
-  resumes, and never loses count: found = added + already here + refused (with reasons).
+  resumes, and accounts for files: found = added + already here + refused (with reasons) + waiting while an import runs.
+  `ingest.start {paths, exclude?, keywords?, album?, wait?}`, `ingest.state`, `ingest.pump {budgetMs?}`, `ingest.pause`,
+  `ingest.resume {id?, wait?}`, `ingest.cancel`, `ingest.sessions`, `ingest.report {id, format?}`, `ingest.retry {id, wait?}`.
+  The append-only `ingests/<id>.jsonl` ledger records root identities, completed folders, incomplete folder counts, refusals,
+  and state transitions. Resume revisits incomplete folders; retry handles refusals of finished imports. A history step
+  removes only photos added since that step began, so a reopened library's existing photos survive undoing a later retry.
 - **An older Teststrip library** (the Mac app's SQLite file) and its sidecars (`ts:Pick`, `ts:Rotation`) bring their picks, rejects, stars, labels,
   keywords and people with them: `library.importTeststrip`. Its unconfirmed machine labels are left behind.
 - **Volumes** have an identity. A photo on an unplugged drive is offline, not missing; browsing, searching and culling keep working.

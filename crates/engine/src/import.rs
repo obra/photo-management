@@ -52,6 +52,8 @@ pub(crate) use auto_read::read_pool as auto_read_pool;
 pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use commit::photo_in_place;
 pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
@@ -66,6 +68,8 @@ pub use files::{
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use job::import_sidecar;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use job::with_verified_source;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
