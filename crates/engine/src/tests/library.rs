@@ -1086,3 +1086,37 @@ fn navigation_invert_and_undecided_follow_visible_order() {
     s.execute("library.last", &json!({})).unwrap();
     assert_eq!(s.selection.active, ids.last().copied());
 }
+
+#[test]
+fn stop_fold_is_view_state_and_whole_reject_is_explicit() {
+    use lightcraft_catalog::{Flag, Op, Stack, StackId};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetFlag { id: a, flag: Flag::None },
+                Op::SetFlag { id: b, flag: Flag::None },
+                Op::AddStack { stack: Stack { id: StackId(9001), photos: vec![a, b], collapsed: false } },
+            ],
+        })
+        .unwrap();
+    let revision = s.catalog.revision;
+    let before = s.visible_cloned();
+    s.execute("library.stopCollapsed", &json!({"id": a.0, "collapsed": true})).unwrap();
+    assert_eq!(s.catalog.revision, revision, "folding is not a catalog edit");
+    let folded = s.visible_cloned();
+    assert_eq!(folded.len(), before.len() - 1);
+    let (lead, hidden) = if folded.contains(&a) { (a, b) } else { (b, a) };
+    s.selection = crate::Selection { ids: vec![lead, hidden], active: Some(lead) };
+    s.execute("photo.reject", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lead).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::None);
+    s.execute("photo.rejectStack", &json!({"id": lead.0})).unwrap();
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::Reject);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::None);
+    s.execute("library.stopCollapsed", &json!({"id": lead.0, "collapsed": false})).unwrap();
+    assert_eq!(s.visible_cloned(), before);
+}

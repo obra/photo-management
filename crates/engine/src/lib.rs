@@ -3555,6 +3555,7 @@ impl Session {
             self.visible_gen,
             self.visible_content_gen,
             self.visible_layout_gen,
+            self.stop_folds.clone(),
             self.view_followed,
             self.view_worked_out,
         );
@@ -3572,6 +3573,7 @@ impl Session {
             self.visible_gen,
             self.visible_content_gen,
             self.visible_layout_gen,
+            self.stop_folds,
             self.view_followed,
             self.view_worked_out,
         ) = kept;
