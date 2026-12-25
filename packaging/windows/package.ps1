@@ -118,7 +118,10 @@ Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item (Join-Path $Bin 'teststrip.exe'), (Join-Path $Bin 'teststrip-cli.exe') $Stage
 # The bundled egui font MIT notice is required even without optional craft-fonts.
-Copy-Item -LiteralPath (Join-Path $Root 'NOTICE') -Destination $Stage
+foreach ($f in 'NOTICE', 'LICENSE-APACHE', 'LICENSE-MIT') {
+  Copy-Item -LiteralPath (Join-Path $Root $f) -Destination $Stage
+}
+Copy-Item -LiteralPath (Join-Path $Root 'assets\ATTRIBUTION.md') -Destination $Stage
 # Include the embedded fonts' unmodified OFL texts in both installer and portable releases.
 . (Join-Path $PSScriptRoot 'font-licences.ps1')
 Write-FontLicences (Join-Path $Stage 'FONT-LICENCES.txt') (Join-Path $Root 'assets\fonts\OFL-Inter.txt') $env:CRAFT_FONTS_DIR
@@ -161,7 +164,7 @@ New-Item -ItemType Directory -Force -Path $Portable | Out-Null
 Copy-Item (Join-Path $Stage '*.exe') $Portable
 # The ZIP is portable by default; keep the marker out of the MSI staging directory.
 Set-Content -LiteralPath (Join-Path $Portable 'portable.txt') -Encoding Ascii -Value 'Teststrip portable mode: settings are stored in TeststripData beside the executable when that folder is writable. Otherwise, they are stored in %APPDATA%\Teststrip. TESTSTRIP_CONFIG_DIR takes precedence over both locations.'
-Copy-Item (Join-Path $Stage 'FONT-LICENCES.txt') $Portable
+Copy-Item (Join-Path $Stage 'FONT-LICENCES.txt'), (Join-Path $Stage 'ATTRIBUTION.md') $Portable
 foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE') {
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Portable }

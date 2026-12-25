@@ -12,7 +12,10 @@
     "Util"
   ],
   "payloads": [
+    "ATTRIBUTION.md",
     "FONT-LICENCES.txt",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "NOTICE",
     "teststrip-cli.exe",
     "teststrip.exe"

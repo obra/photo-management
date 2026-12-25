@@ -172,6 +172,15 @@
       <Component Id="TeststripNotice">
         <File Id="TeststripNoticeFile" Source="$(var.BinDir)\NOTICE" KeyPath="yes" />
       </Component>
+      <Component Id="TeststripMitLicence">
+        <File Id="TeststripMitLicenceFile" Source="$(var.BinDir)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="TeststripApacheLicence">
+        <File Id="TeststripApacheLicenceFile" Source="$(var.BinDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="TeststripAttribution">
+        <File Id="TeststripAttributionFile" Source="$(var.BinDir)\ATTRIBUTION.md" KeyPath="yes" />
+      </Component>
       <Component Id="TeststripFontLicences">
         <File Id="TeststripFontLicencesFile" Source="$(var.BinDir)\FONT-LICENCES.txt" KeyPath="yes" />
       </Component>
