@@ -1,12 +1,12 @@
-//! The free-text search and smart albums' Text rules read a photo's lower-cased text from a cache
-//! ([`crate::index`]) rather than lower-casing every field of every photo on every keystroke. The
-//! cache must give the matches the fields give, and follow every edit of a field it holds.
+//! The free-text search and smart albums' Text rules read a photo's lower-cased text from what the catalog
+//! keeps of it (the search from [`crate::columns`], the rules from [`crate::index`]) rather than lower-casing
+//! every field of every photo on every keystroke. What is kept must give the matches the fields give, and
+//! follow every edit of a field it holds.
 
 use lightcraft_meta::{Rect, Region, RegionKind};
 use serde_json::json;
 
 use super::*;
-use crate::index::PhotoText;
 
 fn photo(id: u64, file: &str) -> Photo {
     Photo::new(PhotoId(id), Source::Demo { scene: 1 }, file, "JPEG", 60, 40, "2026-01-01T00:00:00")
@@ -65,13 +65,14 @@ fn before_text_matches(p: &Photo, t: &str) -> bool {
 fn before_matches(p: &Photo, text: &str) -> bool {
     text.split_whitespace().all(|tok| {
         let t = tok.to_lowercase();
+        let t = t.trim_matches('"');
         match t.split_once(':') {
             Some(("camera", val)) => p.meta.camera.to_lowercase().contains(val),
             Some(("lens", val)) => p.meta.lens.to_lowercase().contains(val),
             Some(("name" | "file", val)) => p.file_name.to_lowercase().contains(val),
             Some(("rating", val)) => p.rating.to_string() == val,
             Some(("kw" | "keyword", val)) => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
-            _ => before_text_matches(p, &t),
+            _ => before_text_matches(p, t),
         }
     })
 }
@@ -110,7 +111,7 @@ const QUERIES: &[&str] = &[
     "camera:r5",
     "lens:rf24",
     "lens:",
-    "title:trip",
+    "\"title:trip\"",
     "abcdef",
     "abc def",
     "ǆ",
@@ -134,8 +135,7 @@ fn expected(c: &Catalog, text: &str) -> Vec<u64> {
     c.photos().filter(|p| !p.deleted && before_matches(p, text)).map(|p| p.id.0).collect()
 }
 
-/// A search finds what the fields hold, whether it asks for one photo at a time, as a pass over the
-/// library that makes the cache, or one photo after that.
+/// A search finds what the fields hold, whether it asks one photo at a time or is a pass over the library.
 #[test]
 fn search_matches_as_the_fields_do() {
     let c = library();
@@ -144,18 +144,11 @@ fn search_matches_as_the_fields_do() {
         let f = Filter { text: q.into(), ..Default::default() };
         one_by_one.push(c.photos().filter(|p| f.matches(p, &c)).map(|p| p.id.0).collect::<Vec<_>>());
     }
-    assert!(c.photos().all(|p| c.search_text(p, false).is_none()), "testing one photo makes no cache for the library");
     for (q, got) in QUERIES.iter().zip(&one_by_one) {
         assert_eq!(*got, expected(&c, q), "{q:?}, one photo at a time");
     }
     for q in QUERIES.iter().copied() {
         assert_eq!(shown(&c, q), expected(&c, q), "{q:?}, a pass over the library");
-    }
-    assert!(c.photos().all(|p| c.search_text(p, false).is_some()), "a pass made the cache");
-    for q in QUERIES.iter().copied() {
-        let f = Filter { text: q.into(), ..Default::default() };
-        let got: Vec<u64> = c.photos().filter(|p| f.matches(p, &c)).map(|p| p.id.0).collect();
-        assert_eq!(got, expected(&c, q), "{q:?}, one photo at a time, with the cache");
     }
 }
 
@@ -189,10 +182,8 @@ fn text_rule(op: &str, value: &str) -> Filter {
 
 /// What the cache holds is what a scan of the photos would give it, and every photo's is used.
 fn assert_current(c: &Catalog) {
+    crate::columns::tests::assert_current(c);
     for p in c.photos() {
-        let kept = c.search_text(p, false).unwrap_or_else(|| panic!("photo {}: no text kept, or kept for another place", p.id.0));
-        let now = PhotoText::of(p);
-        assert_eq!(kept.text(), now.text(), "photo {}", p.id.0);
         assert_eq!(c.rule_text_of(p), Some(crate::rules::rule_text(p).as_str()), "photo {}: the Text rule's text", p.id.0);
     }
 }
@@ -356,13 +347,12 @@ fn the_cache_follows_a_photo_that_others_hold() {
     assert_eq!((found(&c, "after"), found(&c, "istanbul")), (1, 0));
 }
 
-/// A catalog read from a snapshot or cloned starts with no cache and builds its own.
+/// A clone has a text of its own: an edit of one doesn't show in the other.
 #[test]
-fn a_clone_builds_its_own() {
+fn a_clone_keeps_its_own() {
     let mut c = library();
     warm(&c);
     let mut copy = c.clone();
-    assert!(copy.photos().all(|p| copy.search_text(p, false).is_none()));
     assert_eq!(found(&copy, "ōsaka"), 1);
     warm(&copy);
     let mut meta = copy.photo(PhotoId(1)).unwrap().meta.clone();

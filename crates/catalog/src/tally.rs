@@ -2,12 +2,15 @@
 //!
 //! A smart album's count asks every photo whether its rules hold. Asked again after every edit, that is a pass over
 //! the library for each smart album each time a keyword is given. [`AlbumTally`] remembers which photos each smart
-//! album holds, and after a small edit asks only the photos the edit touched ([`Catalog::touched_since`]). An op
-//! that changes more than photos of its own (an album's rules or photos, a stack) has to be counted whole again
-//! ([`AlbumTally::of`]): the caller decides where (the app does it off the UI thread).
+//! album holds, and after a small edit asks only the photos the edit touched ([`Catalog::touched_since`]), those put
+//! in a stack or an album or taken out included. An op that changes what any photo matches (a smart album's rules, a
+//! synonym) has to be counted whole again ([`AlbumTally::of`]): the caller decides where (the app does it off the UI
+//! thread).
 
 use std::collections::{HashMap, HashSet};
 
+use crate::columns::Rows;
+use crate::listing::Outside;
 use crate::query::Filter;
 use crate::rules::{AlbumPass, MAX_ALBUM_DEPTH};
 use crate::{Album, AlbumId, Aspects, Catalog, PhotoId};
@@ -34,6 +37,13 @@ pub(crate) enum Members {
 impl Members {
     fn none() -> Members {
         Members::Bits { words: Vec::new(), len: 0 }
+    }
+
+    /// The photos of `rows`.
+    fn of(cat: &Catalog, rows: &Rows) -> Members {
+        let mut held = Members::none();
+        rows.iter().filter_map(|row| cat.columns().id_at(row)).for_each(|id| held.set(id, true));
+        held
     }
 
     fn len(&self) -> usize {
@@ -108,6 +118,7 @@ impl Members {
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
+    outside: Outside,
     counts: HashMap<AlbumId, usize>,
     /// The smart albums' photos.
     members: HashMap<AlbumId, Members>,
@@ -115,13 +126,23 @@ pub struct AlbumTally {
 
 impl AlbumTally {
     /// Counted from every photo.
+    pub fn of(cat: &Catalog) -> AlbumTally {
+        let smart: Vec<AlbumId> = cat.albums().filter(|a| a.is_smart()).map(|a| a.id).collect();
+        let Some(held) = cat.sift_albums(&smart) else { return AlbumTally::one_by_one(cat) };
+        let members: HashMap<AlbumId, Members> = smart.into_iter().zip(held.into_iter().map(|rows| Members::of(cat, &rows))).collect();
+        let mut counts: HashMap<AlbumId, usize> = members.iter().map(|(id, held)| (*id, held.len())).collect();
+        counts.extend(cat.albums().filter(|a| !a.is_smart()).map(|a| (a.id, cat.album_count(a.id))));
+        AlbumTally { revision: cat.revision, outside: Outside::of(cat.smart_searches(), cat), counts, members }
+    }
+
+    /// [`AlbumTally::of`] in a library where a smart album tests itself, asked photo by photo.
     ///
     /// A smart album that tests another (`album is #14`) reads that album's photos, counted once for the whole
     /// pass, instead of working its rules out again for every photo: albums are counted shortest chain first.
     /// The photos are kept only until this function returns, so they can't be older than the catalog counted.
     /// An album whose rules lead into a loop, or through a chain too deep to be sure of, is counted by its rules
     /// as before: the pass ends before the first of them (they sort last), so nothing they evaluate reads it.
-    pub fn of(cat: &Catalog) -> AlbumTally {
+    fn one_by_one(cat: &Catalog) -> AlbumTally {
         let heights = chain_heights(cat);
         let height_of = |id: AlbumId| heights.get(&id).copied().flatten().filter(|h| *h <= MAX_ALBUM_DEPTH);
         let mut smart: Vec<AlbumId> = cat.albums().filter(|a| a.is_smart()).map(|a| a.id).collect();
@@ -155,7 +176,7 @@ impl AlbumTally {
         for album in cat.albums().filter(|a| !a.is_smart()) {
             counts.insert(album.id, cat.album_count(album.id));
         }
-        AlbumTally { revision: cat.revision, counts, members }
+        AlbumTally { revision: cat.revision, outside: Outside::of(cat.smart_searches(), cat), counts, members }
     }
 
     /// The count of each album.
@@ -176,6 +197,9 @@ impl AlbumTally {
     /// its revisions: a library that is loaded takes a range of its own (and then nothing is followed), but two
     /// catalogs both counting from 0 look like one.
     pub fn update(&mut self, cat: &Catalog) -> bool {
+        if Outside::of(cat.smart_searches(), cat) != self.outside {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }
@@ -188,9 +212,9 @@ impl AlbumTally {
         }
     }
 
-    /// The counts after ops that touched only `touched`: each smart album asks those photos again; an album of
-    /// chosen photos counts again only when a photo came, went or was deleted (who is in it did not change: that
-    /// is an op on the album, and not followed).
+    /// The counts after ops that touched only `touched`: each smart album asks those photos again; the albums of
+    /// chosen photos count again only when one of them came, went or got other photos, or when a photo came, went or
+    /// was deleted.
     fn follow(&mut self, cat: &Catalog, touched: &[PhotoId], changed: Aspects) {
         for (album, held) in &mut self.members {
             for id in touched {
@@ -198,7 +222,8 @@ impl AlbumTally {
             }
             self.counts.insert(*album, held.len());
         }
-        if changed.any_of(Aspects::PRESENCE) {
+        if changed.any_of(Aspects::PRESENCE.with(Aspects::ALBUM)) {
+            self.counts.retain(|id, _| cat.album(*id).is_some());
             for album in cat.albums().filter(|a| !a.is_smart()) {
                 self.counts.insert(album.id, cat.album_count(album.id));
             }

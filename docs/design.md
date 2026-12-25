@@ -77,7 +77,7 @@ Measured by `crates/catalog/examples/archive_bench.rs`, which is also how change
 
 A raw and a camera JPEG/HEIF with the same folder and stem, whose capture times agree when both are known and whose
 cameras agree when both are known, are one photo. The raw leads; the JPEG is its *companion*. This is a derived index
-(`Catalog::companion_of`, `Catalog::companions`), not a stored field. While pairing is on (the default for a library),
+(`Catalog::companion_of`, `Catalog::companions`), not a stored field. While pairing is on (the planned default once engine gestures carry both files; until then, off),
 companions are left out of every list and every count, flags/ratings/labels set on the lead are set on the companion too (one
 undo step, one sidecar, the raw's), and moves and cleanup carry both. Where an older library holds different decisions
 on the two, the lead's win, and the difference is listed once so it can be looked at. "JPEG" and "raw" in a search look

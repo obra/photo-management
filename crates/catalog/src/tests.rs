@@ -1117,6 +1117,30 @@ fn an_album_filter_counts_in_loops() {
     assert!(shown.iter().all(|s| !s.starts_with("rule :")), "{shown:?}");
 }
 
+/// Photos of one capture time stand in the order of their file names, as a camera numbers a burst, whenever each was
+/// imported; what was imported when decides between two of the same name (two cards), and the id after that.
+#[test]
+fn photos_of_one_capture_time_sort_by_name_then_by_import() {
+    let mut c = Catalog::new();
+    let mut add = |name: &str, captured: &str, imported: &str| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 0 }, name, "JPEG", 100, 100, imported);
+        p.captured = Some(captured.into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let (noon, day_1, day_2) = ("2026-05-10T12:00:00", "2026-06-01T00:00:00", "2026-06-02T00:00:00");
+    let later_card = add("IMG_2.jpg", noon, day_2);
+    let tenth = add("IMG_10.jpg", noon, day_1);
+    let first_card = add("img_2.jpg", noon, day_1);
+    let same_card = add("IMG_2.jpg", noon, day_1);
+    let just_after = add("IMG_1.jpg", "2026-05-10T12:00:00.25", day_1);
+    // (the zone is not read: a photo sorts by the time its camera showed)
+    let elsewhere = add("IMG_3.jpg", "2026-05-10T12:00:00+09:00", day_1);
+    let ascending = Sort { ascending: true, ..Default::default() };
+    assert_eq!(c.query(&Filter::default(), &ascending), vec![first_card, same_card, later_card, elsewhere, tenth, just_after]);
+}
+
 #[test]
 fn undated_photos_group_under_unknown_date_and_sort_together() {
     let mut c = Catalog::new();
@@ -1132,13 +1156,14 @@ fn undated_photos_group_under_unknown_date_and_sort_together() {
     let p_undated1 = add_photo(&mut c, "undated1.jpg", None, "2026-10-05T00:00:00");
     let p_undated2 = add_photo(&mut c, "undated2.jpg", None, "2026-10-02T00:00:00");
 
-    // Descending sort (default, newest first): dated photos first (newest to oldest), undated photos at the end
+    // Descending sort (default, newest first): dated photos first (newest to oldest), undated photos at the end, by name
+    // like all photos of one time (whichever was imported first)
     let desc = c.query(&Filter::default(), &Sort { key: SortKey::CaptureDate, ascending: false, ..Default::default() });
-    assert_eq!(desc, vec![p_dated2, p_dated1, p_undated1, p_undated2]);
+    assert_eq!(desc, vec![p_dated2, p_dated1, p_undated2, p_undated1]);
 
     // Ascending sort (oldest first): undated photos at the beginning, dated photos from oldest to newest
     let asc = c.query(&Filter::default(), &Sort { key: SortKey::CaptureDate, ascending: true, ..Default::default() });
-    assert_eq!(asc, vec![p_undated2, p_undated1, p_dated1, p_dated2]);
+    assert_eq!(asc, vec![p_undated1, p_undated2, p_dated1, p_dated2]);
 
     // date_runs groups undated photos under Unknown Date
     let runs = c.date_runs(&desc, SortKey::CaptureDate, GroupBy::Day);
@@ -1425,9 +1450,8 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::{cmp_name, NameKey};
+        use crate::query::cmp_name;
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
-        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
@@ -1550,12 +1574,14 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     c.apply(Op::Relink { id: a, file_name: "m.jpg".into(), source: Source::File { path: "/p/m.jpg".into() }, format: None, kind: None }).unwrap();
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "each once, in id order");
-    // an op that changes no photo of its own is remembered, and is not in the answer (touched_since gives up on it)
+    // an op that changes no photo of its own is remembered, and is not in the answer (touched_since names the photos
+    // the album has now)
     let before = c.revision;
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album { photos: vec![a], ..Album::new(album, "Trip") } }).unwrap();
     assert_eq!(c.photos_changed_since(before, files), Some(vec![]));
-    assert_eq!(c.touched_since(before), None);
+    assert_eq!(c.photos_changed_since(before, Aspects::ALBUM), Some(vec![a]));
+    assert_eq!(c.touched_since(before), Some(vec![a]));
     assert_eq!(c.photos_changed_since(start, files), Some(vec![a, b, new]), "what came before it is still known");
     // not known: a revision that is not this catalog's past, and one set from outside (a library just loaded)
     assert_eq!(c.photos_changed_since(c.revision + 5, files), None);
@@ -1592,12 +1618,19 @@ fn photo_ops_record_touched_ids_and_changed_aspects() {
     c.apply(Op::RemovePhoto { id: b }).unwrap();
     assert_eq!(c.touched_since(before), Some(vec![b]));
     assert!(c.aspects_since(before).is_some_and(|x| x.any_of(Aspects::PRESENCE) && x.any_of(Aspects::FILE)));
-    // an op that changes more than photos of its own: nothing is said of what came before it
+    // an op that changes an album says so, of no photo when the album holds none
     let before = c.revision;
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album::new(album, "Trip") }).unwrap();
+    assert_eq!(c.touched_since(before), Some(vec![]));
+    assert_eq!(c.aspects_since(before), Some(Aspects::ALBUM));
+    // an op that can change what any photo matches: nothing is said of what came before it
+    let before = c.revision;
+    let smart = Album { smart: Some(Default::default()), ..Album::new(c.alloc_album_id(), "Smart") };
+    c.apply(Op::AddAlbum { album: smart }).unwrap();
     assert_eq!(c.touched_since(before), None);
     assert_eq!(c.aspects_since(start), None);
+    assert_eq!(c.photo_aspects_since(before), Some(Aspects::ALBUM), "but of the photos themselves, it is known");
     assert_eq!(c.touched_since(c.revision), Some(vec![]), "from after it, it is known again");
 }
 
@@ -1608,7 +1641,7 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     let album = c.alloc_album_id();
     c.apply(Op::AddAlbum { album: Album::new(album, "Trip") }).unwrap();
     // a batch that fails midway is undone as a whole; a batch in a batch is remembered photo by photo; a batch
-    // with an op that changes more than photos is not
+    // with an op that can change what any photo matches is not
     let before = c.revision;
     c.revision = 7 << 32;
     assert_eq!(c.touched_since(before), None);
@@ -1626,6 +1659,10 @@ fn history_handles_loaded_revisions_failed_batches_and_retention() {
     assert_eq!(c.touched_since(before), Some(vec![a]));
     let before = c.revision;
     c.apply(Op::Batch { ops: vec![Op::SetRating { id: a, rating: 3 }, Op::RenameAlbum { id: album, name: "Journey".into() }] }).unwrap();
+    assert_eq!(c.touched_since(before), Some(vec![a]));
+    let before = c.revision;
+    let named = Op::SetLabelName { label: ColorLabel::Red, name: Some("Keep".into()) };
+    c.apply(Op::Batch { ops: vec![Op::SetRating { id: a, rating: 2 }, named] }).unwrap();
     assert_eq!(c.touched_since(before), None);
     // the keyword list changes no photo: what was touched stays known, and the list is said to have changed
     let before = c.revision;

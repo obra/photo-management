@@ -2,21 +2,29 @@
 //! them shot in bursts, opened, searched, sorted, culled and saved.
 //!
 //! ```text
-//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [own-wb]
+//! cargo run --release -p lightcraft-catalog --example archive_bench -- <new scratch dir> [photos=1000000] [own-wb] [queries]
+//! archive_bench <scratch dir> open
 //! archive_bench <new scratch dir> legacy-create [photos=1000000]
 //! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
-//! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
+//! The full benchmark creates a new scratch directory and removes it on completion; it refuses an existing directory.
+//! `queries` leaves out saving and opening and does not touch the named directory. Prints one
+//! `bench <name> <wall ms> <thread ms>` line per measurement and
 //! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
-//! at most. `own-wb`: every raw press has the white balance the camera measured, not one for all.
+//! at most. On platforms without the Linux thread-time counter, the two times are both wall time.
+//! `own-wb`: every raw press has the white balance the camera measured, not one for all.
 
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, HistoryStep, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_catalog::tally::AlbumTally;
+use lightcraft_catalog::{
+    Album, AlbumId, Catalog, Filter, Flag, FsStore, GroupBy, HistoryStep, Journal, LibrarySettings, Listing, MediaKind, Op, Photo, PhotoId, Sort,
+    SortKey, Source, StopHint,
+};
 use lightcraft_develop::DevelopSettings;
 
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -136,26 +144,49 @@ fn brighter(p: &Photo) -> [Op; 2] {
     [Op::SetDevelop { id: p.id, settings, label, edited: None }, Op::PushHistory { id: p.id, step }]
 }
 
+/// The time since `t`, and of that the time this thread ran (Linux), which other programs on the machine don't add to.
+struct Watch(Instant, Option<f64>);
+
+impl Watch {
+    fn start() -> Watch {
+        Watch(Instant::now(), Watch::ran())
+    }
+
+    /// How long this thread has run, in ms.
+    fn ran() -> Option<f64> {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        s.split_whitespace().next()?.parse::<f64>().ok().map(|ns| ns / 1e6)
+    }
+
+    fn stop(self) -> (f64, f64) {
+        let ran = Watch::ran().zip(self.1).map(|(now, then)| now - then);
+        let all = ms(self.0);
+        (all, ran.unwrap_or(all))
+    }
+}
+
 /// Best of three.
 fn time<T>(what: &str, mut f: impl FnMut() -> T) -> T {
-    let t = Instant::now();
+    let t = Watch::start();
     let mut last = f();
-    let mut best = ms(t);
-    if best < 4_000.0 {
+    let mut best = t.stop();
+    if best.0 < 4_000.0 {
         for _ in 0..2 {
-            let t = Instant::now();
+            let t = Watch::start();
             last = f();
-            best = best.min(ms(t));
+            let now = t.stop();
+            best = (best.0.min(now.0), best.1.min(now.1));
         }
     }
-    println!("bench {what} {best:.2}");
+    println!("bench {what} {:.2} {:.2}", best.0, best.1);
     last
 }
 
 fn once<T>(what: &str, f: impl FnOnce() -> T) -> T {
-    let t = Instant::now();
+    let t = Watch::start();
     let r = f();
-    println!("bench {what} {:.2}", ms(t));
+    let (all, ran) = t.stop();
+    println!("bench {what} {all:.2} {ran:.2}");
     r
 }
 
@@ -238,7 +269,7 @@ fn legacy_upgrade(dir: &std::path::Path) -> Res<()> {
 
 fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
-    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos] [own-wb]")?);
+    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <new scratch dir> [photos] [own-wb] [queries]")?);
     let photos = args.next();
     match photos.as_deref() {
         Some("open") => return open_alone(&dir),
@@ -247,19 +278,28 @@ fn main() -> Res<()> {
         _ => {}
     }
     let n: u64 = photos.map_or(Ok(1_000_000), |a| a.parse())?;
-    let own_wb = args.next().is_some_and(|a| a == "own-wb");
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut own_wb = false;
+    let mut only_queries = false;
+    for mode in args {
+        match mode.as_str() {
+            "own-wb" => own_wb = true,
+            "queries" => only_queries = true,
+            _ => return Err(format!("unknown benchmark mode: {mode}").into()),
+        }
+    }
+    if n == 0 {
+        return Err("the benchmark requires at least one photo".into());
+    }
+    if only_queries {
+        let mut cat = generated(n, own_wb)?;
+        return queries(&mut cat, n);
+    }
+
+    // All subsequent writes are confined to a new disposable directory.
+    std::fs::create_dir(&dir)?;
     mem("start");
     {
-        let photos = once("generate", || archive(n, own_wb));
-        let mut cat = Catalog::new();
-        once("add_all", || -> Res<()> {
-            for p in photos {
-                cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
-            }
-            Ok(())
-        })?;
-        mem("built");
+        let cat = generated(n, own_wb)?;
         let (mut j, _, _) = Journal::open(Box::new(FsStore::open(&dir)?))?;
         once("snapshot_first", || j.snapshot(&cat))?;
         println!("size snapshot_bytes_per_photo {:.0}", j.snapshot_bytes() as f64 / n as f64);
@@ -276,22 +316,91 @@ fn main() -> Res<()> {
     mem("opened");
     assert_eq!(cat.len() as u64, n);
 
+    // Keep query-only edits out of the storage workload; every subsequent edit on the saved
+    // catalog is also journaled, so the storage timings describe a valid library state.
+    let mut query_cat = cat.clone();
+    queries(&mut query_cat, n)?;
+    drop(query_cat);
+    let view = cat.query(&Filter::default(), &Sort::default());
+    let lead = mid(&view)?;
+    let pick = Op::SetFlag { id: lead, flag: Flag::Pick };
+    time("append_one_fsync", || -> Res<()> {
+        cat.apply(pick.clone())?;
+        j.append(&[pick.clone()])?;
+        Ok(())
+    })?;
+    once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_background_total", || j.wait())?;
+
+    // A shoot is culled, one photo at a time, and the library saved.
+    let shoot: Vec<PhotoId> = view.iter().skip(n as usize / 4).take(300).copied().collect();
+    for id in shoot {
+        let op = Op::SetFlag { id, flag: Flag::Reject };
+        cat.apply(op.clone())?;
+        j.append(&[op])?;
+    }
+    once("snapshot_cull_300_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_cull_300_total", || j.wait())?;
+    println!("size on_disk_after_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
+    let points = Journal::points(&mut FsStore::open(&dir)?)?;
+    let oldest = points.last().ok_or("no earlier state is kept")?;
+    let mut store = FsStore::open(&dir)?;
+    let then = once("open_point", || Journal::open_point(&mut store, &oldest.name, &Default::default()))?;
+    println!("size points {} photos {}", points.len(), then.len());
+    drop(then);
+
+    edit_every_photo(cat, j, &dir)?;
+    mem("end");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+fn generated(n: u64, own_wb: bool) -> Res<Catalog> {
+    let photos = once("generate", || archive(n, own_wb));
+    let mut cat = Catalog::new();
+    once("add_all", || -> Res<()> {
+        for p in photos {
+            cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+        }
+        Ok(())
+    })?;
+    mem("built");
+    Ok(cat)
+}
+
+/// The first query that needs something worked out, and then the same again.
+fn first_and_again(cat: &Catalog, what: &str, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
+    once(&format!("{what}_first"), || cat.query(filter, sort));
+    time(what, || cat.query(filter, sort))
+}
+
+fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
     let all = Filter::default();
     let sort = Sort::default();
-    let view = once("query_all_cold", || cat.query(&all, &sort));
-    time("query_all_capture_date", || cat.query(&all, &sort));
-    time("query_all_file_name", || cat.query(&all, &Sort { key: SortKey::FileName, ..sort }));
-    time("query_all_rating", || cat.query(&all, &Sort { key: SortKey::Rating, ..sort }));
-    time("query_picks", || cat.query(&Filter { flag: Some(Flag::Pick), ..Default::default() }, &sort));
-    time("query_year", || cat.query(&Filter { date: Some("2016".into()), ..Default::default() }, &sort));
-    once("query_text_cold", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
-    mem("text_index");
-    time("query_text", || cat.query(&Filter { text: "subject 42".into(), ..Default::default() }, &sort));
-    time("query_field_iso", || cat.query(&Filter { text: "iso:>800 camera:sony".into(), ..Default::default() }, &sort));
+    // what the photos' columns cost, made for the first question
+    once("count_all_cold", || cat.count(&all));
+    mem("columns");
+    let view = first_and_again(cat, "query_all_capture_date", &all, &sort);
+    first_and_again(cat, "query_all_file_name", &all, &Sort { key: SortKey::FileName, ..sort });
+    first_and_again(cat, "query_all_rating", &all, &Sort { key: SortKey::Rating, ..sort });
+    first_and_again(cat, "query_all_import_date", &all, &Sort { key: SortKey::ImportDate, ..sort });
+    first_and_again(cat, "query_all_file_size", &all, &Sort { key: SortKey::FileSize, ..sort });
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    let rules = |r: serde_json::Value| -> Res<Filter> { Ok(Filter { rule_set: Some(serde_json::from_value(r)?), ..Default::default() }) };
+    first_and_again(cat, "query_picks", &Filter { flag: Some(Flag::Pick), ..Default::default() }, &sort);
+    first_and_again(cat, "query_year", &Filter { date: Some("2016".into()), ..Default::default() }, &sort);
+    first_and_again(cat, "query_text", &text("subject 42"), &sort);
+    first_and_again(cat, "query_text_name", &text("img_4242"), &sort);
+    first_and_again(cat, "query_field_iso", &text("iso:>800 camera:sony"), &sort);
+    let smart = serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": 3}, {"field": "camera", "op": "contains", "value": "sony"},
+        {"field": "captureDate", "op": "after", "value": "2015"}]});
+    first_and_again(cat, "query_rules", &rules(smart)?, &sort);
+    searches(cat, mid(&view)?, &sort)?;
     time("count_rejects", || cat.count(&Filter { flag: Some(Flag::Reject), ..Default::default() }));
     time("date_groups", || cat.date_groups());
     time("date_runs", || cat.date_runs(&view, SortKey::CaptureDate, GroupBy::Day));
     time("folder_tree", || cat.folder_tree());
+    once("keywords_first", || cat.keywords());
     time("keywords", || cat.keywords());
     time("people", || cat.people());
     time("arrange_stacks", || cat.arrange_stacks(&view));
@@ -299,14 +408,13 @@ fn main() -> Res<()> {
     mem("queried");
 
     // culling: one flag change and what the view has to do to follow it
-    let mid = view.get(view.len() / 2).copied().ok_or("empty archive")?;
+    let mid = mid(&view)?;
     let mut k = 0u32;
     time("flag_one_apply", || {
         k += 1;
         cat.apply(Op::SetFlag { id: mid, flag: if k.is_multiple_of(2) { Flag::Pick } else { Flag::None } })
     })?;
     time("follow_one", || cat.follow(&view, &[mid], &all, &sort, None));
-    time("append_one_fsync", || j.append(&[Op::SetFlag { id: mid, flag: Flag::Pick }]))?;
     let burst: Vec<PhotoId> = view.iter().skip(n as usize / 3).take(20).copied().collect();
     time("commit_burst_20", || {
         k += 1;
@@ -333,28 +441,114 @@ fn main() -> Res<()> {
         let list = cat.follow(&view, &[mid], &all, &sort, None);
         Ok(cat.arrange_stacks(&list))
     })?;
-    once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
-    once("snapshot_background_total", || j.wait())?;
+    followed(cat, mid, burst.first().copied().ok_or("empty archive")?)?;
+    mem("culled");
+    Ok(())
+}
 
-    // a shoot is culled, one photo at a time, and the library saved
-    let shoot: Vec<PhotoId> = view.iter().skip(n as usize / 4).take(300).copied().collect();
-    for id in shoot {
-        let op = Op::SetFlag { id, flag: Flag::Reject };
-        cat.apply(op.clone())?;
-        j.append(&[op])?;
+fn mid(view: &[PhotoId]) -> Res<PhotoId> {
+    Ok(view.get(view.len() / 2).copied().ok_or("empty archive")?)
+}
+
+/// Stops, pairs, the search language and what is counted for a list.
+fn searches(cat: &mut Catalog, mid: PhotoId, sort: &Sort) -> Res<()> {
+    let all = Filter::default();
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    let stops = once("stops_first", || cat.stops());
+    println!("size stops {} of {} photos, {} stacks", stops.len(), stops.photos(), stops.stacks());
+    drop(stops);
+    mem("stops");
+    let mut k = 0u8;
+    let mut edit = |what: &str, op: &dyn Fn(u8) -> Op| -> Res<()> {
+        time(what, || {
+            k += 1;
+            cat.apply(op(k % 2)).map(|_| cat.stops().len())
+        })?;
+        Ok(())
+    };
+    edit("stops_after_a_flag", &|k| Op::SetFlag { id: mid, flag: if k == 0 { Flag::Pick } else { Flag::None } })?;
+    edit("stops_after_a_rename", &|k| Op::SetFile {
+        id: mid,
+        file_name: format!("moved_{k}.CR2"),
+        source: Source::File { path: format!("/Volumes/Archive/moved_{k}.CR2") },
+    })?;
+    let hint = |k: u8| if k == 0 { StopHint::Break } else { StopHint::Join };
+    edit("stops_after_a_split", &|k| Op::SetStopHint { id: mid, hint: hint(k) })?;
+    edit("stops_after_a_capture_time", &|k| Op::SetCaptured { id: mid, captured: Some(format!("20{}6-05-14T10:00:00", k)) })?;
+
+    let pairs = |pairs| Op::SetLibrarySettings { settings: LibrarySettings { pairs, ..Default::default() } };
+    cat.apply(pairs(false))?;
+    let unpaired = cat.count(&all);
+    once("pair_all", || cat.apply(pairs(true)))?;
+    println!("size companions {}", unpaired - cat.count(&all));
+    time("companion_of_1000", || (1..=1000).filter(|id| cat.companion_of(PhotoId(id * 900)).is_some()).count());
+
+    for (name, words) in [
+        ("query_compound", "(picks OR rating:4+) date:2009..2016 camera:nikon,canon iso:400..1600 -keyword:places"),
+        ("query_or_of_words", "\"subject 42\" OR img_4242 OR lens:85mm"),
+        ("query_burst", "burst:10+ undecided"),
+        ("query_folder", "folder:2016 -has:gps"),
+        ("query_has_jpeg", "has:raw has:jpeg"),
+    ] {
+        let found = first_and_again(cat, name, &text(words), sort);
+        println!("size {name} {}", found.len());
     }
-    once("snapshot_cull_300_blocking", || j.snapshot_in_background(&cat))?;
-    once("snapshot_cull_300_total", || j.wait())?;
-    println!("size on_disk_after_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
-    let points = Journal::points(&mut FsStore::open(&dir)?)?;
-    let oldest = points.last().ok_or("no earlier state is kept")?;
-    let mut store = FsStore::open(&dir)?;
-    let then = once("open_point", || Journal::open_point(&mut store, &oldest.name, &Default::default()))?;
-    println!("size points {} photos {}", points.len(), then.len());
-    drop(then);
+    time("read_search", || cat.read_search("picks date:2016 camera:d750 -keyword:travel (rating:3+ OR burst:10+)"));
+    time("complete_search_word", || cat.complete_search("subj", 4, 10));
+    time("complete_search_date", || cat.complete_search("date:2016", 9, 10));
+    let shown = text("undecided");
+    time("tallies", || cat.tallies(&all, &shown));
+    time("calendar", || cat.calendar(&all));
+    Ok(())
+}
 
-    edit_every_photo(cat, j, &dir)?;
-    mem("end");
-    let _ = std::fs::remove_dir_all(&dir);
+/// The same edits with the lists and the counts kept, and brought up to date by what each edit touched.
+fn followed(cat: &mut Catalog, mid: PhotoId, stacked: PhotoId) -> Res<()> {
+    let smart = [
+        serde_json::json!({"rules": [{"field": "flag", "op": "is", "value": "pick"}, {"field": "rating", "op": "gte", "value": 3}]}),
+        serde_json::json!({"rules": [{"field": "camera", "op": "contains", "value": "sony"}, {"field": "stacked", "op": "is", "value": true}]}),
+        serde_json::json!({"rules": [{"field": "missing", "op": "is", "value": "keywords"}, {"field": "flag", "op": "isNot", "value": "rejected"}]}),
+    ];
+    for (id, rules) in (1..).zip(smart) {
+        let filter = Filter { rule_set: Some(serde_json::from_value(rules)?), ..Default::default() };
+        let album = Album { smart: Some(Box::new(filter)), ..Album::new(AlbumId(id), "Smart") };
+        cat.apply(Op::AddAlbum { album })?;
+    }
+    let mut tally = time("album_tally", || AlbumTally::of(cat));
+    time("library_counts", || cat.library_counts());
+    time("gear_counts", || cat.gear_counts());
+    let by_date = Sort::default();
+    let kept = Filter { flags: vec![Flag::None, Flag::Pick], ..Default::default() };
+    let mut all = once("listing_all", || Listing::of(cat, Filter::default(), by_date, true));
+    let mut left = once("listing_not_rejected", || Listing::of(cat, kept, by_date, true));
+    let mut rated = once("listing_by_rating", || Listing::of(cat, Filter::default(), Sort { key: SortKey::Rating, ..by_date }, true));
+    let mut k = 0u8;
+    let mut press = |what: &str, list: &mut Listing, op: &dyn Fn(u8) -> Op| -> Res<()> {
+        time(what, || -> Res<()> {
+            k += 1;
+            cat.apply(op(k % 2))?;
+            list.refresh(cat, None);
+            if !tally.update(cat) {
+                tally = AlbumTally::of(cat);
+            }
+            cat.library_counts();
+            Ok(())
+        })
+    };
+    let flag = |k: u8| Op::SetFlag { id: mid, flag: if k == 0 { Flag::Reject } else { Flag::Pick } };
+    press("key_press_flag", &mut all, &flag)?;
+    press("key_press_flag_leaves_the_list", &mut left, &flag)?;
+    press("key_press_rate_moves_in_the_list", &mut rated, &|k| Op::SetRating { id: mid, rating: 2 + k })?;
+    let stack = cat.stack_of(stacked).or_else(|| cat.stacks().next()).cloned().ok_or("no stacks")?;
+    all.refresh(cat, None);
+    let mut collapsed = stack.collapsed;
+    time("open_or_close_a_stack", || -> Res<()> {
+        collapsed = !collapsed;
+        cat.apply(Op::SetStack { id: stack.id, photos: stack.photos.clone(), collapsed })?;
+        all.refresh(cat, None);
+        Ok(())
+    })?;
+    let shown = all.photos().clone();
+    time("date_runs_stacked", || cat.date_runs(&shown, SortKey::CaptureDate, GroupBy::Day));
     Ok(())
 }

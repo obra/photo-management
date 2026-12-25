@@ -239,7 +239,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
+            "partial Filter: {text?: search (AND, OR, NOT, parentheses, quoted words, fields such as camera:d850, rating:4+, keyword:Travel or -keyword:Travel; returns search problems alongside count), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
@@ -282,9 +282,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 if p.get("album").is_some_and(|a| !a.is_null()) && f.album.is_some_and(|a| s.catalog.album(a).is_none()) {
                     return Err(bad("library.filter", "no such album"));
                 }
+                let reading =
+                    (p.get("text").is_some() || !lightcraft_catalog::search::problems(&f.text).is_empty()).then(|| s.catalog.read_search(&f.text));
                 s.filter = f;
                 s.shelved_filter = None;
-                Ok(json!({"count": s.visible().len()}))
+                let count = s.visible().len();
+                Ok(match reading {
+                    Some(search) => json!({"count": count, "search": search}),
+                    None => json!({"count": count}),
+                })
             }
         ),
         cmd!(

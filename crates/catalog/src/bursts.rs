@@ -44,7 +44,7 @@ impl Catalog {
     /// Every burst: its number → its photos (deleted ones left out), pick first.
     pub fn burst_index(&self) -> HashMap<u32, Vec<PhotoId>> {
         let mut by: HashMap<u32, Vec<&Photo>> = HashMap::new();
-        for p in self.photos.values().filter(|p| !p.deleted) {
+        for p in self.photos.values().filter(|p| !p.deleted && self.companion_of(p.id).is_none()) {
             if let Some(g) = p.analysis.and_then(|a| a.group) {
                 by.entry(g).or_default().push(&**p);
             }

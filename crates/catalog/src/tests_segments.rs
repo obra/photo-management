@@ -512,3 +512,20 @@ fn an_earlier_state_is_opened_to_look_at_and_the_library_put_back_to_it() {
     drop(j);
     assert_eq!(open(&m).1.to_snapshot(), before);
 }
+
+#[test]
+fn segmented_library_settings_survive_snapshot_and_reopen() {
+    let m = drive();
+    let (mut j, mut c, _) = open(&m);
+    change(&mut j, &mut c, spread(3));
+    j.snapshot(&c).unwrap();
+    let settings = LibrarySettings { pairs: true, stack_gap_ms: 4_000 };
+    change(&mut j, &mut c, vec![Op::SetLibrarySettings { settings }]);
+    j.snapshot(&c).unwrap();
+    assert!(!segment_files(&m).is_empty());
+    drop(j);
+    let (_, back, report) = open(&m);
+    assert_eq!(report.replayed, 0);
+    assert_eq!(*back.settings(), settings);
+    assert_eq!(back.len(), 3);
+}
