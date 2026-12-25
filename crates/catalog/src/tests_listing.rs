@@ -182,3 +182,37 @@ fn a_large_batch_refreshes_every_changed_photo() {
     got.sort_unstable();
     assert_eq!(got, (2..=8300).step_by(2).map(PhotoId).collect::<Vec<_>>());
 }
+
+/// Delta album edits update cached filtered lists as well as the catalog's membership index.
+/// The same applies to undo of a delta: neither adding nor removing a photo mutates its record.
+#[test]
+fn album_delta_membership_refreshes_existing_listing() {
+    let mut c = roll(3);
+    let album_id = AlbumId(1);
+    let mut album = crate::Album::new(album_id, "Album");
+    album.photos.push(PhotoId(1));
+    c.apply(Op::AddAlbum { album }).unwrap();
+    let filter = Filter { album: Some(album_id), ..Default::default() };
+    let sort = Sort::default();
+    let mut list = Listing::of(&c, filter.clone(), sort, false);
+    let mut followed = c.query(&filter, &sort);
+    assert_eq!(*list.photos().as_ref(), vec![PhotoId(1)]);
+
+    let mut apply = |c: &mut Catalog, op: Op| {
+        let revision = c.revision;
+        let inverse = c.apply(op).unwrap();
+        list.refresh(c, None);
+        let touched = c.touched_since(revision).unwrap();
+        followed = c.follow(&followed, &touched, &filter, &sort, None);
+        assert_eq!(*list.photos().as_ref(), c.query(&filter, &sort));
+        assert_eq!(followed, c.query(&filter, &sort));
+        inverse
+    };
+    let add = c.album(album_id).unwrap().add_op(&[PhotoId(2)]).unwrap();
+    let undo_add = apply(&mut c, add);
+    let remove = c.album(album_id).unwrap().remove_op(&[PhotoId(1)]).unwrap();
+    let undo_remove = apply(&mut c, remove);
+    apply(&mut c, undo_remove);
+    apply(&mut c, undo_add);
+    assert_eq!(c.query(&filter, &sort), vec![PhotoId(1)]);
+}

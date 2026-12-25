@@ -292,6 +292,225 @@ pub fn keeps_out(folder: &Path, library: &Path) -> bool {
     LibraryFolder::new(library).keeps_out(folder)
 }
 
+/// Folders that hold no photos of the person's own, by name (any letter case, `*` for anything): what NAS systems,
+/// operating systems and other photo applications keep beside the pictures. [`stream`] never enters them, wherever they
+/// are below the folder that was chosen.
+pub const SYSTEM_FOLDERS: &[&str] = &[
+    "@eaDir",
+    "@__thumb",
+    "#recycle",
+    "#snapshot",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    ".Trashes",
+    ".Trash-*",
+    ".Spotlight-V100",
+    ".fseventsd",
+    "*.lrdata",
+    "*.lrcat-data",
+    "*.lrlibrary",
+    "*.photoslibrary",
+    "*.aplibrary",
+    "*.migratedphotolibrary",
+    "*.cocatalog",
+];
+
+/// The folders one inside the other that [`stream`] follows: deeper than people nest them, and an end to a folder
+/// mounted inside itself.
+const MAX_STREAM_DEPTH: usize = 128;
+
+/// What [`stream`] leaves out: [`SYSTEM_FOLDERS`], and the names and paths the person added.
+#[derive(Clone, Debug, Default)]
+pub struct LeaveOut {
+    /// Patterns for one name, lower case.
+    names: Vec<String>,
+    /// Whole paths.
+    paths: Vec<PathBuf>,
+}
+
+impl LeaveOut {
+    /// `more`: folder or file names (`Exports`, `*.tmp`, any letter case), or whole paths.
+    pub fn new(more: &[String]) -> LeaveOut {
+        let mut out = LeaveOut { names: SYSTEM_FOLDERS.iter().map(|n| n.to_lowercase()).collect(), paths: Vec::new() };
+        for entry in more.iter().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+            if entry.contains(['/', '\\']) {
+                out.paths.push(PathBuf::from(entry));
+            } else {
+                out.names.push(entry.to_lowercase());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        self.names.iter().any(|p| matches_pattern(p, &name)) || self.paths.iter().any(|p| p == path)
+    }
+}
+
+/// Whether `name` is `pattern`, in which `*` stands for any number of characters and `?` for one.
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0, 0);
+    // where the last `*` was, and how much of the name it stands for so far
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match p.get(pi) {
+            Some('*') => {
+                star = Some((pi, ni));
+                pi += 1;
+            }
+            Some(c) if *c == '?' || Some(c) == n.get(ni) => {
+                pi += 1;
+                ni += 1;
+            }
+            _ => {
+                let Some((at, taken)) = star else { return false };
+                star = Some((at, taken + 1));
+                pi = at + 1;
+                ni = taken + 1;
+            }
+        }
+    }
+    p.iter().skip(pi).all(|c| *c == '*')
+}
+
+/// A folder [`stream`] listed.
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub dir: PathBuf,
+    /// The names of its files, links to files included, in name order. Hidden files are not in it.
+    pub files: Vec<std::ffi::OsString>,
+    /// Hidden files, and hidden folders not entered.
+    pub hidden: usize,
+    /// What the [`LeaveOut`] keeps the walk out of.
+    pub left_out: Vec<PathBuf>,
+    /// The listing was read to its end; an entry that can't be read is an error of its own (`false`).
+    pub complete: bool,
+    /// The folder's modification time, when it is old enough to tell a later change.
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// What [`stream`] hands over.
+#[derive(Debug)]
+pub enum Streamed {
+    /// About to list this folder, or some way into a long one (this many entries): the walk is alive.
+    Listing(PathBuf, usize),
+    Folder(Listed),
+    /// A folder that can't be listed: no permission, gone, a drive that failed. The walk goes on beside it.
+    Unreadable(PathBuf, std::io::Error),
+}
+
+/// List `root` and every folder below it, however many files there are, handing each folder over as soon as it is
+/// listed (parents before children, neighbours in name order), so that work on the first folder starts while the walk is
+/// still under way and nothing but the folders still to visit is held. `each` answers whether to go on.
+///
+/// It stays out of what `leave_out` names, hidden folders, the open library's own folders ([`keeps_out`]) and the caches
+/// of other libraries of this app. `root` itself is always listed. A link to a folder is followed when it leads out of
+/// `root`, once, so no loop is walked and no folder is handed over twice.
+pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &mut dyn FnMut(Streamed) -> bool) {
+    let library = library.map(LibraryFolder::new);
+    let mut links = Links { root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()), followed: Vec::new() };
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if library.as_ref().is_some_and(|l| l.keeps_out(&dir)) {
+            continue;
+        }
+        if depth > MAX_STREAM_DEPTH {
+            let why = std::io::Error::new(std::io::ErrorKind::InvalidInput, "folders are nested too deeply");
+            if !each(Streamed::Unreadable(dir, why)) {
+                return;
+            }
+            continue;
+        }
+        if !each(Streamed::Listing(dir.clone(), 0)) {
+            return;
+        }
+        let modified = settled_time(&dir);
+        let step = match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut listed = Listed { dir, modified, complete: true, ..Default::default() };
+                let Some(mut below) = list_folder(&mut listed, entries, leave_out, library.as_ref(), &mut links, each) else { return };
+                below.sort_unstable();
+                stack.extend(below.into_iter().rev().map(|d| (d, depth + 1)));
+                Streamed::Folder(listed)
+            }
+            Err(e) => Streamed::Unreadable(dir, e),
+        };
+        if !each(step) {
+            return;
+        }
+    }
+}
+
+/// The folders [`stream`] reached through links.
+struct Links {
+    root: PathBuf,
+    followed: Vec<PathBuf>,
+}
+
+impl Links {
+    /// Whether the folder link at `path` leads somewhere the walk doesn't get to on its own.
+    fn follow(&mut self, path: &Path) -> bool {
+        let Ok(to) = std::fs::canonicalize(path) else { return false };
+        // (a link to a folder above the walk's own would walk it again under another name)
+        if to.starts_with(&self.root) || self.root.starts_with(&to) || self.followed.iter().any(|f| to.starts_with(f)) {
+            return false;
+        }
+        self.followed.push(to);
+        true
+    }
+}
+
+/// How many entries of one folder are read between two signs of life.
+const LISTING_STEP: usize = 1000;
+
+/// Fill `listed` from `entries`; returns the folders in it to visit, or `None` when `each` ended the walk.
+fn list_folder(
+    listed: &mut Listed,
+    entries: std::fs::ReadDir,
+    leave_out: &LeaveOut,
+    library: Option<&LibraryFolder<'_>>,
+    links: &mut Links,
+    each: &mut dyn FnMut(Streamed) -> bool,
+) -> Option<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for (n, entry) in entries.enumerate() {
+        if n > 0 && n.is_multiple_of(LISTING_STEP) && !each(Streamed::Listing(listed.dir.clone(), n)) {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            listed.complete = false;
+            continue;
+        };
+        let path = entry.path();
+        let kind = entry.file_type();
+        let is_link = kind.as_ref().map_or(true, |t| t.is_symlink());
+        let is_folder = if is_link { path.is_dir() } else { kind.is_ok_and(|t| t.is_dir()) };
+        if leave_out.holds(&path) || (is_link && library.is_some_and(|library| library.keeps_file_out(&path))) {
+            listed.left_out.push(path);
+            continue;
+        }
+        let name = entry.file_name();
+        // (asking macOS whether a file is hidden is a look at the file: a million of them, for a flag no photo carries)
+        let hidden = if is_folder || cfg!(windows) { is_hidden_entry(&entry) } else { name.to_string_lossy().starts_with('.') };
+        if hidden {
+            listed.hidden += 1;
+        } else if !is_folder {
+            listed.files.push(name);
+        } else if !is_link || links.follow(&path) {
+            folders.push(path);
+        }
+    }
+    listed.files.sort_unstable();
+    // another library of this app: its thumbnails and previews are not photos, what was copied into it is
+    if listed.files.iter().any(|f| f.to_str().is_some_and(|f| f == lightcraft_catalog::journal::SNAPSHOT || f == lightcraft_catalog::journal::LOG)) {
+        let cache = |f: &PathBuf| f.file_name().is_some_and(|n| n != "Originals" && crate::library::DATA_FOLDERS.iter().any(|d| n == *d));
+        listed.left_out.extend(folders.extract_if(.., |f| cache(f)));
+    }
+    Some(folders)
+}
+
 /// [`files_in`], entering a folder below `root` only when `enter` accepts it: a folder it turns
 /// down is neither listed nor counted against `limits` (e.g. a NAS's `@eaDir` thumbnail folders,
 /// which can hold more entries than the photos beside them).
@@ -1121,5 +1340,80 @@ mod tests {
         assert!(w.files.len() <= 2, "{w:?}");
         assert!(w.files.iter().any(|p| p.ends_with("a/b/p.jpg")), "{w:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Everything [`stream`] hands over: the folders it listed and the files in them, relative to `root`, and what it left.
+    fn streamed(root: &Path, leave_out: &LeaveOut) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (mut folders, mut files, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        let short = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+        stream(root, None, leave_out, &mut |step| {
+            if let Streamed::Folder(l) = step {
+                folders.push(short(&l.dir));
+                files.extend(l.files.iter().map(|f| short(&l.dir.join(f))));
+                left.extend(l.left_out.iter().map(|p| short(p)));
+            }
+            true
+        });
+        (folders, files, left)
+    }
+
+    /// Given an archive with folders of a NAS, of another photo application and of another library of this app, and a pattern
+    /// of the person's own, when it is streamed, then only the photos' folders are entered, each before the next, and what
+    /// was left out is said.
+    #[test]
+    fn a_stream_stays_out_of_folders_that_hold_no_photos_of_their_own() {
+        let root = tmp("stream");
+        let write = |p: &str| {
+            let p = root.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        let kept = ["b/1.jpg", "b/2.jpg", "b/x/3.jpg", "c.jpg", "old library/Originals/4.jpg", "old library/catalog.snap"];
+        kept.iter().for_each(|p| write(p));
+        let left = ["b/@eaDir/1.jpg/thumb.jpg", "#Recycle/5.jpg", "Photos.lrlibrary/6.jpg", "Previews.LRDATA/7.jpg", "b/Exports 2009/8.jpg"];
+        left.iter().for_each(|p| write(p));
+        write("old library/thumbs/9.jpg");
+        write(".hidden/10.jpg");
+        let (folders, files, out) = streamed(&root, &LeaveOut::new(&["exports*".into()]));
+        assert_eq!(files.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), kept.into());
+        assert_eq!(folders, ["", "b", "b/x", "old library", "old library/Originals"]);
+        assert_eq!(out.len(), left.len() + 1, "{out:?}");
+        // a folder that was chosen is listed whatever its name
+        assert_eq!(streamed(&root.join("Previews.LRDATA"), &LeaveOut::default()).1, ["7.jpg"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Given links back up, to a sibling and out of the folder (twice), when it is streamed, then it ends, and every folder
+    /// is listed once.
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_follows_a_link_out_once_and_no_loop() {
+        let (root, other) = (tmp("stream-links"), tmp("stream-links-other"));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/1.jpg"), "x").unwrap();
+        std::fs::write(other.join("2.jpg"), "x").unwrap();
+        for (to, at) in
+            [(&root, "a/up"), (&root.join("a"), "again"), (&other, "out"), (&other, "out again"), (&root.parent().unwrap().to_path_buf(), "above")]
+        {
+            std::os::unix::fs::symlink(to, root.join(at)).unwrap();
+        }
+        assert_eq!(streamed(&root, &LeaveOut::default()).1, ["a/1.jpg", "out/2.jpg"]);
+        let mut seen = 0;
+        stream(&root, None, &LeaveOut::default(), &mut |_| {
+            seen += 1;
+            false
+        });
+        assert_eq!(seen, 1, "it ends when it is told to");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn a_pattern_stands_for_whole_names() {
+        for (pattern, name, is) in
+            [("*.tmp", "a.tmp", true), ("*.tmp", "a.tmp.jpg", false), ("a?c*", "abcd", true), ("exports", "exports 2", false), ("*", "", true)]
+        {
+            assert_eq!(matches_pattern(pattern, name), is, "{pattern} {name}");
+        }
     }
 }

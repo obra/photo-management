@@ -753,6 +753,10 @@ impl Catalog {
         self.next_photo = id.0.saturating_add(1);
         id
     }
+    /// The number the next photo gets ([`Catalog::alloc_photo_id`]): no photo ever had it or one above it.
+    pub fn next_photo_id(&self) -> PhotoId {
+        PhotoId(self.next_photo.max(1))
+    }
     pub fn alloc_album_id(&mut self) -> AlbumId {
         let id = AlbumId(self.next_album.max(1));
         self.next_album = id.0.saturating_add(1);

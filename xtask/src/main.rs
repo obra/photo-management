@@ -102,7 +102,7 @@ commands:
                   (alias --no-fail-fast), which runs them all and names each that failed; --doc runs the
                   doctests after them. LIGHTCRAFT_NEXTEST=1 runs the tests under cargo nextest
                   (--test-threads N and --nocapture become its options; ARGS are its filters)
-  corpus [--download]
+  corpus [--download] [--sample]
                   show where test corpora live; --download fetches PngSuite and CC0 raw samples (raw.pixls.us) into corpus/ and checks their sha256
   stats [--exact] count tests and lines per crate (--exact: ask the test harness via `-- --list`)
   raw-frame [--json] FILE…
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
         Some("ci") => cmd_ci(&rest),
         Some("shard-map") => shard::cmd_shard_map(&rest),
         Some("test") => test::run(&rest),
-        Some("corpus") => cmd_corpus(rest.contains(&"--download")),
+        Some("corpus") => cmd_corpus(rest.contains(&"--download"), rest.contains(&"--sample")),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("raw-frame") => cmd_raw_frame(&rest),
         Some("-h" | "--help" | "help") | None => {
