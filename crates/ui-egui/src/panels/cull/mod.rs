@@ -457,7 +457,7 @@ pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
     }
 }
 pub(crate) fn busy(app: &LightcraftApp) -> bool {
-    app.ui.view == ViewMode::Cull && app.cull_view.busy
+    app.ui.view == ViewMode::Cull && (app.cull_view.busy || app.cull_view.textures.waiting)
 }
 
 /// A bounded strip centered at the current stop, independent of total library size.
@@ -498,6 +498,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let Some(s) = snapshot(app) else { return };
     app.cull_view.presentation = Presentation { context: Some(s.target), ..Default::default() };
+    if s.target.photo != 0 && matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
+        pictures::warm_stage_texture(app, ui.ctx(), PhotoId(s.target.photo));
+    }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
     egui::Panel::top("cull-header").exact_size(44.0).frame(frame).show(ui, |ui| header(app, ui, &s));

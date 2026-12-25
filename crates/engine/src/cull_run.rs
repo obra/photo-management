@@ -461,7 +461,15 @@ impl Session {
 
     /// A renderer acknowledgment is not a flag; edits/reloads invalidate it even after the picture leaves RAM.
     pub fn cull_seen_decision(&self, id: PhotoId) -> bool {
-        self.cull_run.as_ref().and_then(|r| r.presented.get(&id)).copied().zip(self.survey_stamp(id)).is_some_and(|(seen, current)| seen == current)
+        self.cull_seen_stamp(id).is_some()
+    }
+
+    /// The stamp of a still-current observed image, even after the survey's
+    /// decoded picture has left its bounded cache. Lets the UI retain only an
+    /// exact, already-presented texture while the worker fetches another one.
+    pub fn cull_seen_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        let seen = self.cull_run.as_ref()?.presented.get(&id).copied()?;
+        (self.survey_stamp(id) == Some(seen)).then_some(seen)
     }
 
     /// Update the current and nearby frozen stops, using only current measurements.
@@ -502,15 +510,14 @@ impl Session {
             if !bracket && let Some((clear, tied)) = comparable(&v, frames.len()) {
                 let first = frames[0];
                 // Keep all measured traits in frozen order; never teach from a missing frame.
-                let traits =
-                    frames
-                        .iter()
-                        .enumerate()
-                        .map(|(i, id)| {
-                            self.cull_traits(*id)
-                                .map(|t| if frames.len() > 1 { t.with(Trait::Lateness, i as f32 / (frames.len() - 1) as f32) } else { t })
-                        })
-                        .collect::<Option<Vec<_>>>();
+                let traits = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        self.cull_traits(*id)
+                            .map(|t| if frames.len() > 1 { t.with(Trait::Lateness, i as f32 / (frames.len() - 1) as f32) } else { t })
+                    })
+                    .collect::<Option<Vec<_>>>();
                 let personalized = traits.and_then(|traits| self.cull_taste_inputs(first, &frames, traits, tied));
                 let best = clear.and_then(|i| frames.get(i).copied()).or(personalized);
                 self.cull_recommend(first, best);

@@ -16,15 +16,22 @@ struct Key {
     stamp: Hash128,
     width: usize,
     height: usize,
+    quality: u8,
 }
 #[derive(Default)]
 pub(super) struct Cache {
     textures: HashMap<Key, TextureHandle>,
     used: HashSet<Key>,
+    large_uploads: usize,
+    small_uploads: usize,
+    pub(super) waiting: bool,
 }
 impl Cache {
     pub(super) fn begin(&mut self) {
         self.used.clear();
+        self.large_uploads = 0;
+        self.small_uploads = 0;
+        self.waiting = false;
     }
     pub(super) fn clear(&mut self) {
         self.textures.clear();
@@ -33,19 +40,77 @@ impl Cache {
     pub(super) fn finish(&mut self) {
         self.textures.retain(|key, _| self.used.contains(key));
     }
-    fn get(&mut self, ctx: &egui::Context, id: PhotoId, pic: &CullPicture) -> TextureHandle {
+    fn get(&mut self, ctx: &egui::Context, id: PhotoId, pic: &CullPicture) -> Option<Painted> {
         let image = &pic.image;
-        let key = Key { id, stamp: pic.stamp, width: image.width, height: image.height };
+        let key = Key {
+            id,
+            stamp: pic.stamp,
+            width: image.width,
+            height: image.height,
+            quality: match pic.quality {
+                Quality::StandIn => 0,
+                Quality::Decision => 1,
+                Quality::Full => 2,
+            },
+        };
+        if let Some(tex) = self.textures.get(&key) {
+            self.used.insert(key);
+            return Some(Painted { key, tex: tex.clone() });
+        }
+        // Bound uploads in a frame: a page of newly decoded photos cannot
+        // stop the event loop while all of their full textures are created.
+        let large = image.width.max(image.height) > 512;
+        if (large && self.large_uploads >= 1) || (!large && self.small_uploads >= 8) {
+            self.waiting = true;
+            ctx.request_repaint();
+            return None;
+        }
+        if large {
+            self.large_uploads += 1;
+        } else {
+            self.small_uploads += 1;
+        }
+        let tex = ctx.load_texture(format!("cull-picture-{}", id.0), crate::render::color_image(image), egui::TextureOptions::LINEAR);
+        self.textures.insert(key, tex.clone());
         self.used.insert(key);
-        self.textures
-            .entry(key)
-            .or_insert_with(|| {
-                let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.as_bytes());
-                ctx.load_texture(format!("cull-picture-{}", id.0), pixels, egui::TextureOptions::LINEAR)
-            })
-            .clone()
+        Some(Painted { key, tex })
+    }
+
+    fn observed(&mut self, id: PhotoId, stamp: Hash128) -> Option<Painted> {
+        let (&key, tex) = self
+            .textures
+            .iter()
+            .filter(|(key, _)| key.id == id && key.stamp == stamp && key.quality > 0)
+            .max_by_key(|(key, _)| (key.quality, key.width.max(key.height)))?;
+        self.used.insert(key);
+        Some(Painted { key, tex: tex.clone() })
     }
 }
+struct Painted {
+    key: Key,
+    tex: TextureHandle,
+}
+
+fn current(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, target: usize) -> Option<Painted> {
+    let picture = app.session.cull_picture(id, target);
+    if let Some(pic) = picture.as_ref()
+        && let Some(painted) = app.cull_view.textures.get(ctx, id, pic)
+    {
+        return Some(painted);
+    }
+    // These exact pixels were already observed and remain current; the
+    // worker's LRU may evict them while a page is being examined.
+    let stamp = app.session.cull_seen_stamp(id)?;
+    app.cull_view.textures.observed(id, stamp)
+}
+fn edge(app: &LightcraftApp, id: PhotoId, zoom: bool) -> usize {
+    if zoom { app.session.catalog.photo(id).map_or(2048, |p| p.width.max(p.height).min(8192) as usize).max(2048) } else { 2048 }
+}
+pub(super) fn warm_stage_texture(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+    let want = edge(app, id, app.cull_view.zoom);
+    let _ = current(app, ctx, id, want);
+}
+
 fn fit(area: Rect, aspect: f32) -> Rect {
     let w = area.width().min(area.height() * aspect).max(1.0);
     Rect::from_center_size(area.center(), vec2(w, w / aspect.max(0.001)))
@@ -53,16 +118,15 @@ fn fit(area: Rect, aspect: f32) -> Rect {
 
 /// Paint a photo from its current derived key. We never acknowledge a thumbnail
 /// or request an original synchronously from a draw pass.
-fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: usize, zoom: bool) -> Option<CullPicture> {
+fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: usize, zoom: bool) -> Option<Painted> {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(area, 3.0, t.skeleton);
-    let pic = app.session.cull_picture(id, target_px)?;
-    let tex = app.cull_view.textures.get(ui.ctx(), id, &pic);
-    let ratio = pic.image.width.max(1) as f32 / pic.image.height.max(1) as f32;
+    let pic = current(app, ui.ctx(), id, target_px)?;
+    let ratio = pic.key.width.max(1) as f32 / pic.key.height.max(1) as f32;
     let fitted = fit(area, ratio);
     let (r, uv) = if zoom {
         let ppp = ui.ctx().pixels_per_point();
-        let native = vec2(pic.image.width as f32, pic.image.height as f32) / ppp;
+        let native = vec2(pic.key.width as f32, pic.key.height as f32) / ppp;
         let visible = vec2((area.width() / native.x).min(1.0), (area.height() / native.y).min(1.0));
         let c = app.cull_view.center;
         let x = c.x.clamp(visible.x / 2.0, 1.0 - visible.x / 2.0);
@@ -71,8 +135,12 @@ fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: us
     } else {
         (fitted, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)))
     };
-    let tint = if target_px > 256 && pic.quality == Quality::StandIn { Color32::from_gray(128) } else { Color32::WHITE };
-    ui.painter().image(tex.id(), r, uv, tint);
+    let tint = if target_px > 256 && pic.key.quality == 0 { Color32::from_gray(128) } else { Color32::WHITE };
+    ui.painter().image(pic.tex.id(), r, uv, tint);
+    if app.cull_view.mode == Mode::Stage && target_px > 256 && super::target(app).is_some_and(|target| target.photo == id.0) {
+        app.image_rect = Some(r);
+        app.loupe_shown = Some((id, "Cull"));
+    }
     Some(pic)
 }
 pub(super) fn thumbnail(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, selected: bool, mark: Mark) {
@@ -94,22 +162,24 @@ fn label(ui: &Ui, at: Pos2, text: &str) {
 /// A visual decision-sized image, drawn on screen as the actual photo, is
 /// acknowledged against its exact stamp. A load that finishes on another
 /// frame/library cannot satisfy an armed Return.
-fn shown(app: &mut LightcraftApp, id: PhotoId, pic: &CullPicture) -> bool {
-    if pic.quality == Quality::StandIn {
+fn shown(app: &mut LightcraftApp, id: PhotoId, pic: &Painted) -> bool {
+    if pic.key.quality == 0 {
         return false;
     }
     if !app.session.cull_seen_decision(id) {
-        app.cull_view.presentation.shown.push((id, pic.stamp));
+        app.cull_view.presentation.shown.push((id, pic.key.stamp));
     }
     true
 }
 
 fn tile(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect, zoom: bool) -> bool {
-    let px = if zoom { app.session.catalog.photo(PhotoId(id)).map_or(2048, |p| p.width.max(p.height).min(8192) as usize).max(2048) } else { 2048 };
+    let px = edge(app, PhotoId(id), zoom);
     let pic = draw(app, ui, PhotoId(id), area, px, zoom);
-    let ready = pic.as_ref().is_some_and(|p| p.quality != Quality::StandIn);
+    let ready = pic.as_ref().is_some_and(|p| p.key.quality > 0);
     if !ready {
         label(ui, area.center(), tr("Rendering picture…"));
+    } else if zoom && pic.as_ref().is_some_and(|p| p.key.quality < 2) {
+        label(ui, area.left_bottom() - vec2(-85.0, 14.0), tr("Loading full detail…"));
     }
     // A clipped or discarded pass is not a board observation.
     ready && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && pic.as_ref().is_some_and(|p| shown(app, PhotoId(id), p))
@@ -174,7 +244,7 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             }
         }
         if response.dragged() && zoom {
-            let delta = response.drag_delta();
+            let delta = ui.input(|i| i.pointer.delta());
             app.cull_view.armed = None;
             app.cull_view.center -= vec2(delta.x / area.width(), delta.y / area.height());
             app.cull_view.center = pos2(app.cull_view.center.x.clamp(0.0, 1.0), app.cull_view.center.y.clamp(0.0, 1.0));
@@ -248,8 +318,7 @@ pub(super) fn ab_keep(app: &mut LightcraftApp, left: bool) {
 }
 /// Reuse the stage texture with a face's normalized crop UVs.
 pub(super) fn face(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, rect: Rect, uv: Rect) {
-    if let Some(pic) = app.session.cull_picture(id, 2048) {
-        let tex = app.cull_view.textures.get(ui.ctx(), id, &pic);
-        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+    if let Some(pic) = current(app, ui.ctx(), id, 2048) {
+        ui.painter().image(pic.tex.id(), rect, uv, Color32::WHITE);
     }
 }
