@@ -23,6 +23,7 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
+    ("cull", Icon::Survey, ViewMode::Cull, "Cull these (Cmd+R)"),
     ("people", Icon::Subject, ViewMode::People, "People"),
     ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
 ];
@@ -58,7 +59,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     second_window_button(app, ui);
                     // Keep the rating/flag pill and its gap beside the full view/sort row;
                     // otherwise the compact View menu preserves those culling controls.
-                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
+                    if ui.available_width() >= 323.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));

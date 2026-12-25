@@ -157,6 +157,7 @@ pub struct LightcraftApp {
     pub caches: Caches,
     pub session: Session,
     pub ui: UiState,
+    pub(crate) cull_view: panels::cull::State,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,

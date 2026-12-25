@@ -88,6 +88,7 @@ impl LightcraftApp {
         Self {
             session,
             ui: UiState::default(),
+            cull_view: Default::default(),
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),

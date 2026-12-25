@@ -240,6 +240,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.detail",
             "view.compare",
             "view.survey",
+            "view.cull",
             "view.reference",
             "view.people",
             "---",
@@ -578,6 +579,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.compare" => Some(u.view == ViewMode::Compare),
         "compare.topBottom" => Some(u.compare_top_bottom),
         "view.survey" => Some(u.view == ViewMode::Survey),
+        "view.cull" => Some(u.view == ViewMode::Cull),
         "view.people" => Some(u.view == ViewMode::People),
         "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
         "map.navigator" => Some(u.map.navigator_open),
@@ -1234,6 +1236,9 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
+    if let Some(r) = crate::panels::cull::menu_decision(app, id, &params) {
+        return r;
+    }
     let culling_cmd = matches!(
         id,
         "photo.rate"

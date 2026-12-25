@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 craft = { workspace = true }
+chrono = { workspace = true }
 craft-fonts-build = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-meta = { workspace = true }
@@ -23,6 +24,8 @@ web-time = { workspace = true }
 lightcraft-engine = { workspace = true }
 lightcraft-slideshow = { workspace = true }
 lightcraft-preview = { workspace = true }
+lightcraft-cull = { workspace = true }
+lightcraft-reads = { workspace = true }
 egui = { workspace = true }
 egui_extras = { workspace = true }
 serde = { workspace = true }

@@ -444,3 +444,19 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
 }
+
+#[test]
+fn board_manual_keeps_do_not_write_flags_before_commit() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    call(&mut s, "cull.board", json!({}));
+    let count = s.commits();
+    let r = call(&mut s, "cull.boardKeepOnly", json!({"photo":b.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0]));
+    assert_eq!(r["rows"][0]["chosen"], true);
+    let r = call(&mut s, "cull.boardToggle", json!({"photo":c.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0, c.0]));
+    assert!(s.execute("cull.boardToggle", &json!({"photo":d.0})).is_err());
+    assert_eq!(s.commits(), count);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None; 3]);
+}

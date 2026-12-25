@@ -8,6 +8,8 @@ pub enum ViewMode {
     PhotoGrid,
     SquareGrid,
     Detail,
+    /// Focused, frozen culling run.
+    Cull,
     /// Two photos side by side (select | candidate), synced zoom.
     Compare,
     /// The selected photos tiled.
