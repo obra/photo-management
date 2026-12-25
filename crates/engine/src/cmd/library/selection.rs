@@ -60,8 +60,8 @@ impl Session {
             if album != shown {
                 return None;
             }
-            let visible: HashSet<_> = self.visible().iter().copied().collect();
-            retain_visible(&mut selection, &visible);
+            let visible = self.visible_positions();
+            retain_visible(&mut selection, |id| visible.contains_key(id));
             if selection.active.is_some() {
                 self.selection = selection;
             }
@@ -75,9 +75,9 @@ impl Session {
     }
 }
 
-fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
-    selection.ids.retain(|id| visible.contains(id));
-    selection.active = selection.active.filter(|id| visible.contains(id)).or_else(|| selection.ids.first().copied());
+fn retain_visible(selection: &mut Selection, visible: impl Fn(&PhotoId) -> bool) {
+    selection.ids.retain(&visible);
+    selection.active = selection.active.filter(visible).or_else(|| selection.ids.first().copied());
 }
 
 /// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
@@ -86,13 +86,13 @@ fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
 pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let visible = s.visible_shared().1;
-    let remaining: HashSet<_> = visible.iter().copied().collect();
-    retain_visible(&mut s.selection, &remaining);
+    let remaining = s.visible_positions();
+    retain_visible(&mut s.selection, |id| remaining.contains_key(id));
     if s.selection.active.is_none()
         && let Some(at) = at
     {
         // Keep culling near the deleted photo: next visible survivor, or the previous one at the end.
-        let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains(id));
+        let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains_key(id));
         // A collapsed stack may reveal a member absent from the old order.
         s.selection = neighbour.or_else(|| visible.first()).copied().map(Selection::single).unwrap_or_default();
     }
@@ -220,14 +220,14 @@ pub(super) fn cull(s: &mut Session, p: &Value, edit: impl FnOnce(&mut Session) -
     let named = [p.get("ids"), p.get("id")].into_iter().any(|t| t.is_some_and(|t| !t.is_null()));
     // the view as it was, then an open drag ends first, as its own undo step (the selection may
     // move on; the drag itself can take the photo out of the view)
-    let before = (!named).then(|| s.visible_shared().1);
+    let before = (!named).then(|| (s.visible_shared().1, s.visible_positions()));
     if !named {
         s.end_interaction()?;
     }
     let active = s.selection.active;
     let v = edit(s)?;
-    if let Some(before) = before
-        && active.is_some_and(|a| before.contains(&a) && !s.visible().contains(&a))
+    if let Some((before, positions)) = before
+        && active.is_some_and(|a| positions.contains_key(&a) && !s.visible_positions().contains_key(&a))
     {
         select_after_deletion(s, &before);
         s.active_mask = None;
