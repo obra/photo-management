@@ -2,6 +2,7 @@
 //! and the program goes on. (Where the program stops as well: `tests_crash`.)
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -24,11 +25,13 @@ enum Fault {
     Unanswered,
 }
 
+type Pick = Box<dyn FnMut(usize, &str) -> bool + Send>;
+
 #[derive(Default)]
 struct Shelf {
     files: Files,
-    /// What another program does right before a call.
-    meanwhile: Option<(usize, Box<dyn FnOnce() + Send>)>,
+    /// What another program does right before the first call this picks, by its number and what it does.
+    meanwhile: Option<(Pick, Box<dyn FnOnce() + Send>)>,
     calls: usize,
     /// The first call that goes wrong, and how many do.
     bad: Option<(usize, usize, Fault)>,
@@ -72,11 +75,11 @@ impl Drive {
     }
 
     /// One call: `whole` is what it does, `half` what it does when it is cut short.
-    fn call<T>(&self, whole: impl FnOnce(&mut Files) -> T, half: impl FnOnce(&mut Files)) -> io::Result<T> {
+    fn call<T>(&self, what: &str, whole: impl FnOnce(&mut Files) -> T, half: impl FnOnce(&mut Files)) -> io::Result<T> {
         let mut s = self.shelf.lock().unwrap();
         let k = s.calls;
         s.calls += 1;
-        if s.meanwhile.as_ref().is_some_and(|(at, _)| *at == k) {
+        if s.meanwhile.as_mut().is_some_and(|(pick, _)| pick(k, what)) {
             let (_, act) = s.meanwhile.take().unwrap();
             drop(s);
             act();
@@ -110,16 +113,20 @@ impl Drive {
 
 impl Store for Drive {
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        self.call(|f| f.get(name).cloned(), |_| ())
+        self.call(&format!("read {name}"), |f| f.get(name).cloned(), |_| ())
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        self.call(|f| drop(f.insert(name.into(), data.to_vec())), |_| ())
+        self.call(&format!("write {name}"), |f| drop(f.insert(name.into(), data.to_vec())), |_| ())
     }
     fn write_new_file(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
-        if self.shelf.lock().unwrap().files.contains_key(name) {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        self.call(|f| drop(f.insert(name.into(), data.to_vec())), |f| drop(f.insert(name.into(), data[..data.len() / 2].to_vec())))
+        let add = |f: &mut Files, data: &[u8]| match f.entry(name.into()) {
+            Entry::Occupied(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Entry::Vacant(v) => {
+                v.insert(data.to_vec());
+                Ok(())
+            }
+        };
+        self.call(&format!("write {name}"), |f| add(f, data), |f| drop(add(f, &data[..data.len() / 2])))?
     }
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
         let mut data = Vec::new();
@@ -127,17 +134,17 @@ impl Store for Drive {
         self.write_new_file(name, &data).map(|()| data.len() as u64)
     }
     fn sync(&mut self) -> io::Result<()> {
-        self.call(|_| (), |_| ())
+        self.call("sync", |_| (), |_| ())
     }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         let add = |f: &mut Files, data: &[u8]| f.entry(name.into()).or_default().extend_from_slice(data);
-        self.call(|f| add(f, data), |f| add(f, &data[..data.len() / 2]))
+        self.call(&format!("append {name}"), |f| add(f, data), |f| add(f, &data[..data.len() / 2]))
     }
     fn truncate(&mut self, name: &str, len: u64) -> io::Result<()> {
-        self.call(|f| f.get_mut(name).map_or((), |d| d.truncate(len as usize)), |_| ())
+        self.call(&format!("truncate {name}"), |f| f.get_mut(name).map_or((), |d| d.truncate(len as usize)), |_| ())
     }
     fn remove(&mut self, name: &str) -> io::Result<()> {
-        self.call(|f| drop(f.remove(name)), |_| ())
+        self.call(&format!("remove {name}"), |f| drop(f.remove(name)), |_| ())
     }
     fn describe(&self) -> String {
         "a drive with moods".into()
@@ -149,17 +156,17 @@ impl Store for Drive {
         true
     }
     fn create_folder(&mut self, _: &str) -> io::Result<()> {
-        self.call(|_| (), |_| ())
+        self.call("create_folder", |_| (), |_| ())
     }
     fn list(&mut self, folder: &str) -> io::Result<Vec<(String, u64)>> {
         let inside = |name: &String| name.strip_prefix(folder)?.strip_prefix('/').map(str::to_string);
-        self.call(|f| f.iter().filter_map(|(name, data)| Some((inside(name)?, data.len() as u64))).collect(), |_| ())
+        self.call(&format!("list {folder}"), |f| f.iter().filter_map(|(name, data)| Some((inside(name)?, data.len() as u64))).collect(), |_| ())
     }
     fn sync_folder(&mut self, _: &str) -> io::Result<()> {
-        self.call(|_| (), |_| ())
+        self.call("sync_folder", |_| (), |_| ())
     }
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {
-        self.call(|f| f.keys().any(|n| n.starts_with(&format!("{name}/"))), |_| ())
+        self.call(&format!("has_folder {name}"), |f| f.keys().any(|n| n.starts_with(&format!("{name}/"))), |_| ())
     }
 }
 
@@ -504,7 +511,8 @@ fn another_program_can_save_the_library_at_any_step_of_ours() {
             };
             {
                 let mut s = drive.shelf.lock().unwrap();
-                s.meanwhile = Some((s.calls + at, Box::new(act)));
+                let at = s.calls + at;
+                s.meanwhile = Some((Box::new(move |k, _| k == at), Box::new(act)));
             }
             // (it may take another try: files of ours that nothing named yet are taken for left over ones)
             if ours.snapshot(&c).is_err() {
@@ -523,6 +531,44 @@ fn another_program_can_save_the_library_at_any_step_of_ours() {
         let last = steps.find(|at| !during(*at));
         assert!(last.is_some_and(|n| n > 15), "{last:?}");
     }
+}
+
+/// The other's save is under way before ours, and gets done while we tidy up after ours: its files, which nothing named
+/// when we looked, aren't taken for left over ones.
+#[test]
+fn a_save_that_ends_while_we_tidy_up_keeps_its_files() {
+    let (files, _) = library(true);
+    let drive = Drive::holding(&files);
+    let (mut ours, mut c, _) = open(&drive, true).unwrap();
+    let (mut theirs, mut other, _) = open(&drive, true).unwrap();
+    c.apply(rate(2 * SPAN, 5)).unwrap();
+    other.apply(edit(1, -1.0, 4100.0)).unwrap();
+    let their_state = other.to_snapshot();
+    let meanwhile = |pick: Pick, act: Box<dyn FnOnce() + Send>| drive.shelf.lock().unwrap().meanwhile = Some((pick, act));
+    let ((waits, waiting), (go_on, gone_on)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    meanwhile(
+        Box::new(|_, what| what.starts_with("write catalog.segments/point-")),
+        Box::new(move || {
+            waits.send(()).unwrap();
+            gone_on.recv().unwrap()
+        }),
+    );
+    let their_save = std::thread::spawn(move || theirs.snapshot(&other).unwrap());
+    waiting.recv().unwrap();
+    // (we read `catalog.snap` to see whether it is ours still, then for what is needed. After that come the points)
+    let mut reads = 0;
+    let tidying = move |_, what: &str| {
+        reads += usize::from(what == "read catalog.snap");
+        reads == 2 && what.starts_with("read catalog.segments/")
+    };
+    let done = move || {
+        go_on.send(()).unwrap();
+        their_save.join().unwrap()
+    };
+    meanwhile(Box::new(tidying), Box::new(done));
+    ours.snapshot(&c).unwrap();
+    assert!(drive.shelf.lock().unwrap().meanwhile.is_none(), "it came while we tidied up");
+    assert!(read(&drive.files(), true).to_snapshot() == their_state);
 }
 
 /// One bit or byte of a library that isn't as it was: it is refused, or the change is one nobody can see. A log's last

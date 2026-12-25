@@ -399,12 +399,18 @@ struct Place {
     wb: Option<(f64, f64)>,
 }
 
+/// An entry of a [`Table`]: its number, and its white balance.
+type Entry = (u32, (f64, f64));
+
 /// Settings values and their masks' grids, each written once, and where they are.
 #[derive(Default)]
 pub(crate) struct Table {
     grids: HashMap<Arc<str>, u32>,
     /// By what they say but for their white balance ([`Table::digest`]): each entry's number, and its white balance.
-    entries: HashMap<(u64, u64), (u32, (f64, f64))>,
+    entries: HashMap<(u64, u64), Entry>,
+    /// The entry of the value that was added last, without its white balance: what most of a preset given to many photos
+    /// is found by, as a comparison takes far less than their JSON. (One that holds a negative zero isn't kept here.)
+    last: Option<(DevelopSettings, Entry)>,
     hashes: (RandomState, RandomState),
     /// Where the value at each address is.
     places: HashMap<*const DevelopSettings, Place>,
@@ -436,29 +442,34 @@ impl Table {
         });
         new.iter().try_for_each(|grid| out(Part::Grid(&serde_json::to_string(grid)?)))?;
         let wb = (s.wb.temp, s.wb.tint);
-        let known = lightcraft_develop::with_grid_interner(own, || {
-            let mut rest = DevelopSettings::clone(s);
-            (rest.wb.temp, rest.wb.tint) = (0.0, 0.0);
-            let digest = self.digest(&serde_json::to_string(&rest)?);
-            match self.entries.get(&digest) {
-                Some(known) => Ok((digest, Ok(*known))),
-                None => serde_json::to_string(s).map(|text| (digest, Err(text))),
-            }
-        });
-        let place = match known.unwrap_or_else(|| Err(serde::ser::Error::custom("a settings table inside a snapshot")))? {
-            (_, Ok((entry, its))) => {
-                let same = its.0.to_bits() == wb.0.to_bits() && its.1.to_bits() == wb.1.to_bits();
-                Place { entry, wb: (!same).then_some(wb) }
-            }
-            (digest, Err(text)) => {
-                let entry = self.entries.len() as u32;
-                self.entries.insert(digest, (entry, wb));
-                out(Part::Settings(&text))?;
-                Place { entry, wb: None }
+        let mut rest = DevelopSettings::clone(s);
+        (rest.wb.temp, rest.wb.tint) = (0.0, 0.0);
+        let last = self.last.as_ref().filter(|(last, _)| *last == rest && !has_negative_zero(&rest)).map(|(_, entry)| *entry);
+        let (entry, its) = match last {
+            Some(last) => last,
+            None => {
+                let entry = lightcraft_develop::with_grid_interner(own, || self.entry_of(s, &rest, out))
+                    .unwrap_or_else(|| Err(io::Error::other("a settings table inside a snapshot")))?;
+                self.last = (!has_negative_zero(&rest)).then_some((rest, entry));
+                entry
             }
         };
+        let same = its.0.to_bits() == wb.0.to_bits() && its.1.to_bits() == wb.1.to_bits();
+        let place = Place { entry, wb: (!same).then_some(wb) };
         self.places.insert(Arc::as_ptr(s), place);
         Ok(())
+    }
+
+    /// The entry of `s`, a new one where there is none yet. `rest`: `s` without its white balance.
+    fn entry_of(&mut self, s: &DevelopSettings, rest: &DevelopSettings, out: &mut dyn FnMut(Part<'_>) -> io::Result<()>) -> io::Result<Entry> {
+        let digest = self.digest(&serde_json::to_string(rest)?);
+        if let Some(known) = self.entries.get(&digest) {
+            return Ok(*known);
+        }
+        out(Part::Settings(&serde_json::to_string(s)?))?;
+        let entry = (self.entries.len() as u32, (s.wb.temp, s.wb.tint));
+        self.entries.insert(digest, entry);
+        Ok(entry)
     }
 
     /// 128 bits that stand for `text`, which isn't kept: the settings of a long history would take more memory than the
