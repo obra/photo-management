@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use lightcraft_cull::Key;
 use lightcraft_cull::run::{Arm, Counts, Mark, Moved, Place, Press, Run, Scope};
-use lightcraft_cull::stops::{Rules, Shot, Stops, restrict, split};
+use lightcraft_cull::stops::{Rules, Shot, Stops, Why, restrict, split};
 use proptest::prelude::{prop, prop_assert, prop_assert_eq, proptest};
 
 use crate::library::{Library, choice, library, small_rules};
@@ -115,16 +115,17 @@ proptest! {
         let Some(commit) = both.run.plan_commit() else { return Ok(()) };
         let own: BTreeSet<Key> = both.run.stops().frames(commit.stop as usize).iter().copied().collect();
         prop_assert_eq!(Some(commit.keep), both.run.staged());
+        // (a bracket is kept whole)
+        let beside = if both.run.stops().why(commit.stop as usize) == Why::Bracket { Mark::Pick } else { Mark::Reject };
         for (key, mark) in commit.marks() {
             prop_assert!(own.contains(&key));
-            prop_assert!(key == commit.keep || (mark == Mark::Reject && both.marks()[&key] == Mark::None && both.run.shows(key)));
+            prop_assert!(key == commit.keep || (mark == beside && both.marks()[&key] == Mark::None && both.run.shows(key)));
         }
         prop_assert!(commit.also_kept.iter().all(|key| both.marks()[key] == Mark::Pick));
 
-        // Everything that was undecided in the library's stop is accounted for: kept, rejected or left out.
+        // Everything that was undecided in the library's stop is accounted for: kept, kept with its bracket, rejected or left out.
         let whole: BTreeSet<Key> = all.frames(all.stop_of(commit.keep).unwrap()).iter().copied().collect();
-        let mut told: BTreeSet<Key> = commit.reject.iter().chain(&commit.also_kept).chain(&commit.left_out).copied().collect();
-        told.insert(commit.keep);
+        let told: BTreeSet<Key> = commit.marks().map(|(key, _)| key).chain(commit.also_kept.iter().chain(&commit.left_out).copied()).collect();
         prop_assert!(whole.difference(&told).all(|key| both.marks()[key] == Mark::Reject));
 
         let before = both.marks().clone();
