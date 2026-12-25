@@ -248,3 +248,75 @@ fn preview_130000_already_cataloged_photos() {
     assert_eq!(s.catalog.len(), N as usize);
     assert!(elapsed.as_secs_f64() < 60.0, "preview took {elapsed:?}");
 }
+
+#[test]
+fn older_minimal_schema_normalized_paths_and_ambiguous_duplicates() {
+    let dir = TestDir::new("oldlib-minimal");
+    let db = dir.join("old.sqlite");
+    let decomposed = dir.join("Cafe\u{301}.jpg");
+    let composed = dir.join("Café.jpg");
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: composed.to_str().unwrap().into() }, "Café.jpg", "JPEG", 48, 32, "then");
+    p.rating = 5;
+    p.flag = Flag::Pick;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    fixture::write(
+        &db,
+        &[Table {
+            name: "assets",
+            columns: "id TEXT PRIMARY KEY, original_path TEXT, metadata_json TEXT",
+            rows: vec![
+                vec![text("one"), text(decomposed.to_str().unwrap()), text(r#"{"rating":2,"flag":"reject"}"#)],
+                vec![text("two"), text(composed.to_str().unwrap()), text(r#"{"rating":1}"#)],
+            ],
+        }],
+    );
+    let preview = s.execute(COMMAND, &json!({"path":db})).unwrap();
+    assert_eq!((preview["matched"].as_u64(), preview["failed"].as_u64()), (Some(1), Some(1)));
+    let applied = s.execute(COMMAND, &json!({"path":db,"preview":false,"updateExisting":true})).unwrap();
+    assert_eq!(applied["changed"], 1);
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().flag), (2, Flag::Reject));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(id).unwrap().rating, s.catalog.photo(id).unwrap().flag), (5, Flag::Pick));
+}
+
+#[test]
+fn bonded_confirmed_decisions_and_conflicting_picks_remain_distinct() {
+    let dir = TestDir::new("oldlib-bond");
+    let db = dir.join("old.sqlite");
+    let raw = dir.join("a.dng");
+    let jpg = dir.join("a.jpg");
+    let mut s = Session::new();
+    for (i, path) in [(1, &raw), (2, &jpg)] {
+        s.catalog
+            .apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(
+                    PhotoId(i),
+                    Source::File { path: path.to_str().unwrap().into() },
+                    path.file_name().unwrap().to_str().unwrap(),
+                    "JPEG",
+                    48,
+                    32,
+                    "then",
+                )),
+            })
+            .unwrap();
+    }
+    fixture::write(
+        &db,
+        &[Table {
+            name: "assets",
+            columns: ASSETS,
+            rows: vec![
+                row("raw", &raw, json!({"flag":"pick","rating":4,"aiUnconfirmedFields":["rating"]}), 0, None, Some("jpg")),
+                row("jpg", &jpg, json!({"flag":"reject","rating":3,"colorLabel":"blue"}), 0, None, None),
+            ],
+        }],
+    );
+    let report = s.execute(COMMAND, &json!({"path":db,"preview":false})).unwrap();
+    assert_eq!(report["changed"], 2);
+    assert_eq!((s.catalog.photo(PhotoId(1)).unwrap().rating, s.catalog.photo(PhotoId(1)).unwrap().flag), (3, Flag::Pick));
+    assert_eq!((s.catalog.photo(PhotoId(2)).unwrap().rating, s.catalog.photo(PhotoId(2)).unwrap().flag), (3, Flag::Reject));
+    assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("conflicting flag"))));
+}
