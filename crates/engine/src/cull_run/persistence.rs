@@ -1,0 +1,225 @@
+//! Native, debounced run-only metadata writer. Catalog flags are never written here.
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use lightcraft_cull::run::{Saved, StateChange};
+use serde::{Deserialize, Serialize};
+
+const LIMIT: u64 = 128 * 1024 * 1024;
+const ACTIVE: &str = "active.json";
+const DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct Membership {
+    pub serial: u64,
+    pub name: String,
+    pub source: String,
+    pub partition: lightcraft_cull::stops::FrozenStops,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct Checkpoint {
+    pub serial: u64,
+    pub position: Saved,
+    pub plain: bool,
+    #[serde(default)]
+    pub pace: lightcraft_cull::backlog::Pace,
+    #[serde(default)]
+    pub taste: lightcraft_cull::taste::Taste,
+}
+fn members_file(serial: u64) -> String {
+    format!("run-{serial}.members.json")
+}
+fn state_file(serial: u64) -> String {
+    format!("run-{serial}.state.json")
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("cull run file is too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    lightcraft_catalog::safe_file::write_atomic(path, &bytes)
+}
+fn require_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(info) if !info.is_dir() || info.file_type().is_symlink() => Err(io::Error::other("cull-runs is not a regular directory")),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(dir),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
+    let dir = dir.join(super::DIR);
+    let serial: u64 = match read(&dir.join(ACTIVE)) {
+        Ok(serial) => serial,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let membership: Membership = read(&dir.join(members_file(serial)))?;
+    let checkpoint: Checkpoint = read(&dir.join(state_file(serial)))?;
+    if membership.serial != serial || checkpoint.serial != serial {
+        return Err(io::Error::other("cull run metadata does not match its membership"));
+    }
+    Ok(Some((membership, checkpoint)))
+}
+
+#[derive(Debug)]
+enum Message {
+    Update { position: Saved, plain: bool, states: Vec<StateChange>, pace: lightcraft_cull::backlog::Pace, taste: lightcraft_cull::taste::Taste },
+    Flush(mpsc::Sender<io::Result<()>>),
+}
+
+#[derive(Debug)]
+pub(super) struct Writer {
+    tx: mpsc::Sender<Message>,
+    problem: Arc<Mutex<Option<String>>>,
+}
+
+impl Writer {
+    pub fn start(dir: &Path, membership: Membership, checkpoint: Checkpoint, create: bool) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let problem: Arc<Mutex<Option<String>>> = Default::default();
+        let worker = Worker::new(dir.join(super::DIR), membership, checkpoint, create, Arc::clone(&problem));
+        std::thread::Builder::new().name("cull-run-writer".into()).spawn(move || worker.serve(rx))?;
+        Ok(Self { tx, problem })
+    }
+    pub fn update(
+        &self,
+        position: Saved,
+        plain: bool,
+        states: Vec<StateChange>,
+        pace: lightcraft_cull::backlog::Pace,
+        taste: lightcraft_cull::taste::Taste,
+    ) {
+        if self.tx.send(Message::Update { position, plain, states, pace, taste }).is_err() {
+            *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
+        }
+    }
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    pub fn flush(&self) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Message::Flush(tx)).map_err(io::Error::other)?;
+        rx.recv_timeout(Duration::from_secs(3)).map_err(io::Error::other)?
+    }
+}
+struct Worker {
+    dir: PathBuf,
+    membership: Membership,
+    checkpoint: Checkpoint,
+    seen: BTreeSet<u64>,
+    skipped: BTreeSet<u64>,
+    fresh: BTreeSet<u64>,
+    board: BTreeSet<u64>,
+    create: bool,
+    dirty: bool,
+    problem: Arc<Mutex<Option<String>>>,
+}
+impl Worker {
+    fn new(dir: PathBuf, membership: Membership, mut checkpoint: Checkpoint, create: bool, problem: Arc<Mutex<Option<String>>>) -> Self {
+        // Hostile saved sets are range-encoded: examine only actual member IDs,
+        // never expand untrusted ranges into potentially enormous allocations.
+        let keys = membership.partition.keys();
+        let collect = |set: &lightcraft_cull::Keys| keys.iter().copied().filter(|key| set.contains(*key)).collect();
+        let seen = collect(&checkpoint.position.seen);
+        let skipped = collect(&checkpoint.position.skipped);
+        let fresh = collect(&checkpoint.position.fresh);
+        let board = collect(&checkpoint.position.on_board);
+        checkpoint.position.seen = Default::default();
+        checkpoint.position.skipped = Default::default();
+        checkpoint.position.fresh = Default::default();
+        checkpoint.position.on_board = Default::default();
+        Self { dir, membership, checkpoint, seen, skipped, fresh, board, create, dirty: create, problem }
+    }
+    fn save(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        require_dir(&self.dir)?;
+        let serial = self.membership.serial;
+        if self.create {
+            write(&self.dir.join(members_file(serial)), &self.membership)?;
+        }
+        self.checkpoint.position.seen = self.seen.iter().copied().collect();
+        self.checkpoint.position.skipped = self.skipped.iter().copied().collect();
+        self.checkpoint.position.fresh = self.fresh.iter().copied().collect();
+        self.checkpoint.position.on_board = self.board.iter().copied().collect();
+        write(&self.dir.join(state_file(serial)), &self.checkpoint)?;
+        if self.create {
+            write(&self.dir.join(ACTIVE), &serial)?;
+            self.create = false;
+        }
+        self.dirty = false;
+        Ok(())
+    }
+    fn attempt(&mut self) -> io::Result<()> {
+        let result = self.save();
+        *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+    fn update(
+        &mut self,
+        position: Saved,
+        plain: bool,
+        states: Vec<StateChange>,
+        pace: lightcraft_cull::backlog::Pace,
+        taste: lightcraft_cull::taste::Taste,
+    ) {
+        self.checkpoint.pace = pace;
+        self.checkpoint.taste = taste;
+        self.checkpoint.position = position;
+        self.checkpoint.plain = plain;
+        fn set(set: &mut BTreeSet<u64>, key: u64, on: bool) {
+            if on {
+                set.insert(key);
+            } else {
+                set.remove(&key);
+            }
+        }
+        for state in states {
+            set(&mut self.seen, state.key, state.seen);
+            set(&mut self.skipped, state.key, state.skipped);
+            set(&mut self.fresh, state.key, state.fresh);
+            set(&mut self.board, state.key, state.on_board);
+        }
+        self.dirty = true;
+    }
+    fn serve(mut self, rx: mpsc::Receiver<Message>) {
+        let mut due = Instant::now();
+        loop {
+            if self.dirty && Instant::now() >= due {
+                let _ = self.attempt();
+                due = Instant::now() + DEBOUNCE;
+            }
+            let timeout = if self.dirty { due.saturating_duration_since(Instant::now()) } else { Duration::from_secs(60) };
+            match rx.recv_timeout(timeout) {
+                Ok(Message::Update { position, plain, states, pace, taste }) => {
+                    if !self.dirty {
+                        due = Instant::now() + DEBOUNCE;
+                    }
+                    self.update(position, plain, states, pace, taste);
+                }
+                Ok(Message::Flush(reply)) => {
+                    let _ = reply.send(self.attempt());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = self.attempt();
+                    break;
+                }
+            }
+        }
+    }
+}

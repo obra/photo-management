@@ -1100,6 +1100,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         album_selection: None,
         trash: None,
         sort: None,
+        cull_cursor: None,
         preserve_faces: None,
         leave_sidecars: false,
     });
@@ -1171,6 +1172,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         album_selection: None,
         trash: None,
         sort: None,
+        cull_cursor: None,
         preserve_faces: None,
         leave_sidecars: false,
     });

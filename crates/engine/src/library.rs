@@ -67,7 +67,7 @@ pub fn is_own_file(name: &str) -> bool {
 /// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
 pub const DATA_FOLDERS: &[&str] =
-    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR, crate::cull_run::DIR];
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// ([`is_own_file`]) means the folder that holds it. Any other
@@ -1188,6 +1188,7 @@ impl Session {
     }
 
     pub(crate) fn save_before_switch(&mut self) -> Result<()> {
+        self.flush_cull()?;
         self.finish_preview_budget();
         let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
@@ -1321,6 +1322,9 @@ impl Session {
             self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
         }
         self.undo.clear();
+        self.cull_run = None;
+        self.cull_pace = Default::default();
+        self.cull_taste = Default::default();
         self.redo.clear();
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
@@ -1514,6 +1518,7 @@ impl Session {
             folder,
             lock: lock.take(),
         });
+        self.restore_cull();
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -1822,6 +1827,7 @@ impl Session {
     }
 
     fn closing_snapshot(&mut self) -> Result<()> {
+        self.flush_cull()?;
         if self.library.is_none() {
             return Ok(());
         }

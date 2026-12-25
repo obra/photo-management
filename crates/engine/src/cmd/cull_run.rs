@@ -1,0 +1,358 @@
+//! Commands shared by the desktop, CLI and MCP for one cull run.
+use lightcraft_catalog::{ColorLabel, Op};
+use lightcraft_cull::board::Board;
+use lightcraft_cull::run::{Mark, Moved, Place, Run, Scope};
+use serde_json::{Value, json};
+
+use super::{CommandSpec, always, bad, cmd};
+use crate::{Result, Session, cull_run};
+
+fn has_run(s: &Session) -> std::result::Result<(), String> {
+    if s.cull_run.is_some() { Ok(()) } else { Err("no cull run is open".into()) }
+}
+
+fn state(s: &mut Session, _: &Value) -> Result<Value> {
+    s.sync_cull();
+    let Some(cull) = &s.cull_run else { return Ok(json!({"active":false})) };
+    let run = cull.run();
+    let pos = run.place();
+    let frames: Vec<Value> = run
+        .stops()
+        .frames(pos.stop as usize)
+        .iter()
+        .filter(|key| run.shows(**key))
+        .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"skipped":run.is_skipped(*key)}))
+        .collect();
+    let plan = cull.plan().map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
+    Ok(json!({"active":true,"run":cull.serial,"name":cull.name,"photo":cull.staged(),"place":pos,"position":run.position(),
+      "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
+      "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
+      "frames":frames,"why":format!("{:?}",run.stops().why(pos.stop as usize)),"plan":plan,
+      "saveProblem":cull.save_problem(),"recommended":if cull.plain {None}else{run.best(pos.stop)} }))
+}
+
+fn start(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = if p.get("ids").is_some() || p.get("id").is_some() || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
+    let name = p.get("name").and_then(Value::as_str).unwrap_or("Cull run").to_owned();
+    let explicit = p.get("ids").is_some() || p.get("id").is_some() || s.selection.ids.len() > 1;
+    let source = if explicit {
+        let mut keys: Vec<_> = ids.iter().map(|id| s.catalog.shown_for(*id).0).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        json!({"selection":keys}).to_string()
+    } else {
+        json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow}).to_string()
+    };
+    let restart = p.get("restart").and_then(Value::as_bool).unwrap_or(false);
+    s.start_cull(&ids, name, source, restart)?;
+    state(s, p)
+}
+
+fn moved(s: &mut Session, movement: Option<Moved>) -> Result<Value> {
+    let mut result = state(s, &Value::Null)?;
+    result["moved"] = json!(match movement {
+        Some(Moved::To(_)) => "to",
+        Some(Moved::Finished) => "finished",
+        _ => "edge",
+    });
+    Ok(result)
+}
+fn navigation(s: &mut Session, f: impl FnOnce(&mut Run) -> Moved) -> Result<Value> {
+    let movement = s.cull_moved(f);
+    moved(s, movement)
+}
+
+fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
+    s.sync_cull();
+    let key = s.cull_run.as_ref().and_then(|r| r.staged()).ok_or_else(|| bad(cmd, "no shown frame is staged"))?;
+    if let Some(photo) = p.get("photo")
+        && photo.as_u64() != Some(key)
+    {
+        return Err(bad(cmd, "the frame on stage has changed"));
+    }
+    Ok(key)
+}
+fn commit(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.commit";
+    staged(s, p, C)?;
+    s.end_interaction()?;
+    let plan = s.cull_run.as_ref().and_then(|r| r.plan()).ok_or_else(|| bad(C, "nothing to commit"))?;
+    let cursor = s.cull_cursor();
+    let lesson = s.cull_lesson(&plan);
+    let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
+    let changed = s.cull_flags(plan.marks(), "Commit stack")?;
+    let movement = s.cull_run.as_mut().map(|r| r.run.committed());
+    s.cull_paced(plan.stop, movement == Some(Moved::Finished), frames);
+    s.remember_cull_cursor(cursor, changed);
+    s.cull_learn(lesson, changed);
+    let mut r = moved(s, movement)?;
+    r["kept"] = json!(plan.keep);
+    r["alsoKept"] = json!(plan.also_kept);
+    r["exposures"] = json!(plan.exposures);
+    r["wasRejected"] = json!(plan.was_rejected);
+    r["rejected"] = json!(plan.reject);
+    r["leftOut"] = json!(plan.left_out);
+    Ok(r)
+}
+fn keep(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.keep";
+    // The comparison names the chosen frame explicitly. A stale or hidden
+    // frame must not turn the comparison into a decision about a different photo.
+    let active = staged(s, &Value::Null, C)?;
+    let keys = [p.get("left"), p.get("right")];
+    let key = match keys {
+        [Some(left), None] => left.as_u64(),
+        [None, Some(right)] => right.as_u64(),
+        _ => None,
+    }
+    .ok_or_else(|| bad(C, "name the chosen left or right photo id"))?;
+    let valid = s.cull_run.as_ref().is_some_and(|cull| {
+        let run = cull.run();
+        run.shows(key) && run.stops().stop_of(key) == run.stops().stop_of(active)
+    });
+    if !valid {
+        return Err(bad(C, "chosen frame is not in the shown stack"));
+    }
+    if let Some(cull) = &mut s.cull_run {
+        cull.run.go_to(key);
+    }
+    commit(s, &json!({"photo":key}))
+}
+fn skip(s: &mut Session, _: &Value) -> Result<Value> {
+    let Some(cull) = &mut s.cull_run else { return Err(bad("cull.skip", "no run")) };
+    let before = cull.run.place().stop;
+    let frames = cull.run.stops().frames(before as usize).len();
+    let movement = cull.run.skip();
+    s.cull_paced(before, movement == Moved::Finished, frames);
+    moved(s, Some(movement))
+}
+fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> {
+    let key = staged(s, p, "cull decision")?;
+    s.end_interaction()?;
+    let cursor = s.cull_cursor();
+    let changed = s.cull_flags([(key, mark)], label)?;
+    let movement = s.cull_run.as_mut().map(|r| r.run.decided(key, mark, true));
+    s.remember_cull_cursor(cursor, changed);
+    moved(s, movement)
+}
+fn go(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(id) = p.get("photo") {
+        let id = id.as_u64().ok_or_else(|| bad("cull.go", "photo must be a whole number"))?;
+        navigation(s, |r| if r.shows(id) { r.go_to(id) } else { Moved::Edge })
+    } else {
+        let stop =
+            p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("cull.go", "supply a photo or stop"))?;
+        let frame = p.get("frame").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
+        navigation(s, |r| match frame {
+            None if r.stops().frames(stop as usize).iter().any(|id| r.shows(*id)) => r.go_to_stop(stop),
+            Some(frame) if r.stops().frames(stop as usize).get(frame as usize).is_some_and(|id| r.shows(*id)) => r.go(Place { stop, frame }),
+            _ => Moved::Edge,
+        })
+    }
+}
+fn scope(s: &mut Session, p: &Value) -> Result<Value> {
+    let scope = p.get("scope").map(|v| serde_json::from_value::<Scope>(v.clone()).map_err(|_| bad("cull.scope", "unknown scope"))).transpose()?;
+    navigation(s, |r| r.set_scope(scope.unwrap_or_else(|| r.scope().next())))
+}
+fn option(s: &mut Session, p: &Value) -> Result<Value> {
+    let parse = |key: &str| p.get(key).map(|v| v.as_bool().ok_or_else(|| bad("cull.option", format!("{key} must be true or false")))).transpose();
+    let (auto, best, plain) = (parse("autoAdvance")?, parse("landOnBest")?, parse("plain")?);
+    if let Some(r) = &mut s.cull_run {
+        if let Some(v) = auto {
+            r.run.set_auto_advance(v);
+        }
+        if let Some(v) = best {
+            r.run.set_land_on_best(v);
+        }
+        if let Some(v) = plain {
+            r.plain = v;
+        }
+    }
+    state(s, p)
+}
+fn rate(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = staged(s, p, "cull.rate")?;
+    let rating = p.get("rating").and_then(Value::as_u64).filter(|v| *v <= 5).ok_or_else(|| bad("cull.rate", "rating must be 0..5"))? as u8;
+    let ops = cull_run::targets(&s.catalog, id)
+        .into_iter()
+        .filter_map(|id| (s.catalog.photo(id)?.rating != rating).then_some(Op::SetRating { id, rating }))
+        .collect::<Vec<_>>();
+    if !ops.is_empty() {
+        s.commit("Rate photo", Op::Batch { ops })?;
+    }
+    state(s, p)
+}
+fn label(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = staged(s, p, "cull.label")?;
+    let label = match p.get("label") {
+        Some(Value::Null) => None,
+        Some(Value::String(v)) if v.eq_ignore_ascii_case("none") => None,
+        Some(Value::String(v)) => Some(ColorLabel::parse(v).ok_or_else(|| bad("cull.label", "unknown label"))?),
+        _ => return Err(bad("cull.label", "supply a label or null")),
+    };
+    let ops = cull_run::targets(&s.catalog, id)
+        .into_iter()
+        .filter_map(|id| (s.catalog.photo(id)?.label != label).then_some(Op::SetLabel { id, label }))
+        .collect::<Vec<_>>();
+    if !ops.is_empty() {
+        s.commit("Label photo", Op::Batch { ops })?;
+    }
+    state(s, p)
+}
+fn summary(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut r = state(s, p)?;
+    if p.get("ids").and_then(Value::as_bool) == Some(true)
+        && let Some(run) = s.cull_run.as_ref().map(|r| r.run())
+    {
+        let mut buckets: [Vec<u64>; 5] = Default::default();
+        for &key in run.stops().all() {
+            let i = match run.mark(key) {
+                Some(Mark::Pick) => 0,
+                Some(Mark::Reject) => 1,
+                _ if !run.is_seen(key) => 2,
+                _ if run.is_skipped(key) => 3,
+                _ => 4,
+            };
+            buckets[i].push(key);
+        }
+        let [picked, rejected, never_seen, skipped, undecided] = buckets;
+        r["ids"] = json!({"picked":picked,"rejected":rejected,"neverSeen":never_seen,"skipped":skipped,"undecided":undecided});
+    }
+    Ok(r)
+}
+fn board(s: &mut Session, p: &Value) -> Result<Value> {
+    s.sync_cull();
+    let Some(cull) = &mut s.cull_run else { return Err(bad("cull.board", "no cull run is open")) };
+    let rows =
+        p.get("rows").map(|v| v.as_u64().filter(|v| (1..=100).contains(v)).ok_or_else(|| bad("cull.board", "rows must be 1..100"))).transpose()?;
+    let board = cull.board.get_or_insert_with(|| Board::open(&cull.run, rows.unwrap_or(10) as usize));
+    if let Some(rows) = rows {
+        board.set_rows_per_page(&cull.run, rows as usize);
+    }
+    if let Some(page) = p.get("page") {
+        let page = page.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad("cull.board", "invalid page"))?;
+        board.turn_to(&cull.run, page);
+    }
+    board.refresh(&cull.run);
+    board_state(cull)
+}
+fn board_state(cull: &cull_run::CullRun) -> Result<Value> {
+    let board = cull.board.as_ref().ok_or_else(|| bad("cull.board", "board is not open"))?;
+    let rows: Vec<Value> = board
+        .rows()
+        .iter()
+        .map(|r| json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"onScreen":r.on_screen}))
+        .collect();
+    Ok(json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows}))
+}
+fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
+    s.sync_cull();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardSeen", "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardSeen", "board is not open"))?;
+    board.refresh(&cull.run);
+    let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("cull.boardSeen", "invalid stop"))?;
+    let frames: Vec<u64> = serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null))
+        .map_err(|_| bad("cull.boardSeen", "supply the fully displayed frames"))?;
+    if !board.rows().iter().any(|r| r.stop == stop && r.frames == frames) {
+        return Err(bad("cull.boardSeen", "board row has changed"));
+    }
+    board.on_screen(&mut cull.run, stop);
+    board_state(cull)
+}
+fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_cull::board::{Choice, plan};
+    #[derive(serde::Deserialize)]
+    struct RowChoice {
+        stop: u32,
+        keep: Vec<u64>,
+    }
+    let rows: Vec<RowChoice> = serde_json::from_value(p.get("rows").cloned().unwrap_or(Value::Null))
+        .map_err(|_| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
+    s.sync_cull();
+    s.end_interaction()?;
+    let cursor = s.cull_cursor();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?;
+    board.refresh(&cull.run);
+    let mut choices = Vec::new();
+    let mut used = std::collections::BTreeSet::new();
+    for row in rows {
+        if !used.insert(row.stop) {
+            return Err(bad("cull.boardCommit", "duplicate stop"));
+        }
+        let seen = board
+            .rows()
+            .iter()
+            .find(|r| r.stop == row.stop && r.on_screen)
+            .ok_or_else(|| bad("cull.boardCommit", "a row was not fully seen or has changed"))?;
+        if row.keep.iter().any(|key| !seen.frames.contains(key)) {
+            return Err(bad("cull.boardCommit", "a keep is not in the displayed row"));
+        }
+        choices.push(Choice { stop: row.stop, keep: row.keep });
+    }
+    let commit = plan(&cull.run, &choices);
+    let changed = s.cull_flags(commit.marks(), "Commit review board")?;
+    let Some(cull) = &mut s.cull_run else { return Err(bad("cull.boardCommit", "board closed")) };
+    if let Some(board) = &mut cull.board {
+        board.committed(&mut cull.run, &commit);
+    }
+    s.remember_cull_cursor(cursor, changed);
+    let cull = s.cull_run.as_ref().ok_or_else(|| bad("cull.boardCommit", "board closed"))?;
+    let mut result = board_state(cull)?;
+    result["changed"] = json!(commit.marks().count());
+    result["leftAlone"] = json!(commit.left_alone);
+    Ok(result)
+}
+fn hint(s: &mut Session, p: &Value, hint: lightcraft_catalog::StopHint) -> Result<Value> {
+    let id = staged(s, p, "cull stack")?;
+    let id = lightcraft_catalog::PhotoId(id);
+    let cursor = s.cull_cursor();
+    let changed = s.catalog.photo(id).is_some_and(|photo| photo.stop_hint != hint);
+    if changed {
+        s.commit("Change stack", Op::SetStopHint { id, hint })?;
+        if let Some(cull) = &mut s.cull_run {
+            let stops = s.catalog.stops().restrict_to(cull.run.stops().all());
+            cull.run.restack(stops);
+            cull.board = None;
+        }
+        s.remember_cull_cursor(cursor, true);
+    }
+    state(s, p)
+}
+
+fn taste(s: &mut Session, _: &Value) -> Result<Value> {
+    Ok(json!({"report":s.cull_taste.report(),"habits":s.cull_taste.habits()}))
+}
+fn taste_reset(s: &mut Session, p: &Value) -> Result<Value> {
+    s.cull_taste.forget();
+    taste(s, p)
+}
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?}",always,start),
+        cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,_|navigation(s,Run::next_stop)),
+        cmd!(query "cull.previousStop","Previous stop",[],None,"{}",has_run,|s,_|navigation(s,Run::prev_stop)),
+        cmd!(query "cull.nextFrame","Next frame",[],None,"{}",has_run,|s,_|navigation(s,Run::next_frame)),
+        cmd!(query "cull.previousFrame","Previous frame",[],None,"{}",has_run,|s,_|navigation(s,Run::prev_frame)),
+        cmd!(query "cull.go","Go to photo",[],None,"{photo?|stop?,frame?}",has_run,go),
+        cmd!(query "cull.skip","Skip photo",[],None,"{}",has_run,skip),
+        cmd!("cull.pick", "Pick photo", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::Pick, "Pick photo")),
+        cmd!("cull.reject", "Reject photo", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::Reject, "Reject photo")),
+        cmd!("cull.clear", "Clear flag", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::None, "Clear flag")),
+        cmd!("cull.rate", "Rate photo", [], None, "{photo?,rating}", has_run, rate),
+        cmd!("cull.label", "Label photo", [], None, "{photo?,label}", has_run, label),
+        cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?}", has_run, keep),
+        cmd!("cull.commit", "Commit stack", [], None, "{photo?}", has_run, commit),
+        cmd!(query "cull.scope","What to show",[],None,"{scope?}",has_run,scope),
+        cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?}",has_run,option),
+        cmd!(query "cull.board","Review board",[],None,"{page?,rows?}",has_run,board),
+        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames}",has_run,board_seen),
+        cmd!("cull.boardCommit", "Commit review board", [], None, "{rows:[{stop,keep}]}", has_run, board_commit),
+        cmd!("cull.splitStack", "Split stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Break)),
+        cmd!("cull.joinStack", "Join stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Join)),
+        cmd!(read "cull.taste","Cull taste",[],None,"{}",always,taste),
+        cmd!(query "cull.tasteReset","Reset cull taste",[],None,"{}",always,taste_reset),
+        cmd!(read "cull.summary","Cull summary",[],None,"{ids?}",always,summary),
+    ]
+}

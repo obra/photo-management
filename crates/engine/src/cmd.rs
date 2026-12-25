@@ -6,12 +6,14 @@
 
 mod activity;
 mod aidefringe;
+mod backlog;
 mod before;
 pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
 pub mod crop_aspects;
 mod cull;
+mod cull_run;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
@@ -197,6 +199,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(dcp_profiles::specs());
         v.extend(mask_effects::specs());
         v.extend(cull::specs());
+        v.extend(cull_run::specs());
+        v.extend(backlog::specs());
         v.extend(convert::specs());
         v.extend(convert::edit_specs());
         v.extend(merge::specs());

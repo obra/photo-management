@@ -140,6 +140,47 @@ pub struct Stops {
     rules: Rules,
 }
 
+/// A frozen run's partition. The index and tallies are derived and never serialized.
+/// File contents are validated before they can be used as a partition.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenStops {
+    frames: Vec<Key>,
+    starts: Vec<u32>,
+    why: Vec<Why>,
+    moments: Vec<i64>,
+    left_out: Notes<Key>,
+    rules: Rules,
+}
+
+impl FrozenStops {
+    pub fn keys(&self) -> &[Key] {
+        &self.frames
+    }
+
+    pub fn into_stops(self) -> Option<Stops> {
+        let empty = self.frames.is_empty() && self.starts.is_empty() && self.why.is_empty() && self.moments.is_empty() && self.left_out.is_empty();
+        if empty {
+            return Some(Stops::default());
+        }
+        let valid = self.starts.first() == Some(&0)
+            && self.starts.last().copied().map(|n| n as usize) == Some(self.frames.len())
+            && self.starts.len() == self.why.len().checked_add(1)?
+            && self.why.len() == self.moments.len()
+            && self.starts.windows(2).all(|ends| ends[0] < ends[1])
+            && self.left_out.iter().all(|(stop, _)| (*stop as usize) < self.why.len())
+            && self.left_out.windows(2).all(|notes| notes[0].0 <= notes[1].0);
+        if !valid {
+            return None;
+        }
+        let (stops, duplicate) = Stops::assemble(
+            Parts { frames: self.frames, starts: self.starts, why: self.why, moments: self.moments, left_out: self.left_out, ..Parts::default() },
+            self.rules,
+        );
+        if duplicate || stops.left_out.iter().any(|(_, key)| stops.position(*key).is_some()) { None } else { Some(stops) }
+    }
+}
+
 const RANK: usize = 1024;
 
 /// What a partition is made of, before the ways into it are.
@@ -175,6 +216,19 @@ impl Parts {
 }
 
 impl Stops {
+    /// Membership, order and stop kind are frozen together, not reconstructed from
+    /// a later search or from a later set of look-alike measurements.
+    pub fn freeze(&self) -> FrozenStops {
+        FrozenStops {
+            frames: self.frames.clone(),
+            starts: self.starts.clone(),
+            why: self.why.clone(),
+            moments: self.moments.clone(),
+            left_out: self.left_out.clone(),
+            rules: self.rules,
+        }
+    }
+
     /// The partition, and whether some photo was in it twice.
     fn assemble(parts: Parts, rules: Rules) -> (Stops, bool) {
         let (index, twice) = Index::build(&parts.frames);

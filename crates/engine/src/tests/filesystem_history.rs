@@ -593,6 +593,7 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             album_selection: None,
             trash: None,
             sort: None,
+            cull_cursor: None,
             preserve_faces: None,
             leave_sidecars: false,
         };
@@ -653,6 +654,7 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
             album_selection: None,
             trash: None,
             sort: None,
+            cull_cursor: None,
             preserve_faces: None,
             leave_sidecars: false,
         };
@@ -764,6 +766,7 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
             album_selection: None,
             trash: None,
             sort: None,
+            cull_cursor: None,
             preserve_faces: None,
             leave_sidecars: false,
         };
@@ -885,6 +888,7 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 album_selection: None,
                 trash: None,
                 sort: None,
+                cull_cursor: None,
                 preserve_faces: None,
                 leave_sidecars: false,
             };
@@ -939,6 +943,7 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
                 album_selection: None,
                 trash: None,
                 sort: None,
+                cull_cursor: None,
                 preserve_faces: None,
                 leave_sidecars: false,
             };

@@ -52,12 +52,19 @@ impl Default for Saved {
     }
 }
 
+/// One small change to run-only state (not a catalog flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateChange {
+    pub key: Key,
+    pub seen: bool,
+    pub skipped: bool,
+    pub fresh: bool,
+    pub on_board: bool,
+}
+
 impl Run {
-    pub fn save(&self) -> Saved {
-        let those = |is: &dyn Fn(&State) -> bool| {
-            let states = self.stops.all().iter().zip(self.ledger.states());
-            states.filter(|(_, state)| is(state)).map(|(key, _)| *key).collect()
-        };
+    /// A small snapshot of navigation/settings, excluding per-photo sets.
+    pub fn save_position(&self) -> Saved {
         let at_ms = match self.stops.when(self.place.stop as usize) {
             Some(When::At(at)) => Some(at),
             _ => None,
@@ -70,10 +77,40 @@ impl Run {
             auto_advance: self.auto_advance,
             land_on_best: self.land_on_best,
             told: self.told,
+            ..Saved::default()
+        }
+    }
+
+    /// Only photos whose run-only state changed since the last drain. The writer can
+    /// maintain a compact set off the calling thread; catalog marks are never copied.
+    pub fn drain_state_changes(&mut self) -> Vec<StateChange> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .filter_map(|key| {
+                let pos = self.stops.position(key)?;
+                let state = self.ledger.state(pos);
+                Some(StateChange {
+                    key,
+                    seen: state.has(State::SEEN),
+                    skipped: state.has(State::SKIPPED),
+                    fresh: state.has(State::FRESH),
+                    on_board: state.decided_on_board(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn save(&self) -> Saved {
+        let those = |is: &dyn Fn(&State) -> bool| {
+            let states = self.stops.all().iter().zip(self.ledger.states());
+            states.filter(|(_, state)| is(state)).map(|(key, _)| *key).collect()
+        };
+        Saved {
             seen: those(&|state| state.has(State::SEEN)),
             skipped: those(&|state| state.has(State::SKIPPED)),
             fresh: those(&|state| state.has(State::FRESH)),
             on_board: those(&|state| state.decided_on_board()),
+            ..self.save_position()
         }
     }
 
@@ -147,6 +184,7 @@ impl Run {
         run.land_on_best = self.land_on_best;
         run.told = self.told.filter(|_| run.only_skipped_left().is_some());
         run.come_back(self.staged(), place);
+        run.changed.append(&mut self.changed);
         *self = run;
     }
 }

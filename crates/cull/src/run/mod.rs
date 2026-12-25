@@ -18,7 +18,7 @@ use crate::backlog::Work;
 use crate::stops::{Stops, Why};
 pub use arm::{Arm, Press};
 use ledger::{Classes, Ledger, State};
-pub use saved::Saved;
+pub use saved::{Saved, StateChange};
 
 /// The person's decision about a photo, and nothing else's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,6 +166,8 @@ pub struct Run {
     told: Option<usize>,
     /// The stops with something undecided, by size.
     work: Work,
+    /// Recently changed run-only facts, drained by a persistence caller.
+    changed: std::collections::BTreeSet<Key>,
 }
 
 impl Run {
@@ -198,6 +200,7 @@ impl Run {
             best: HashMap::new(),
             told: None,
             work,
+            changed: Default::default(),
         };
         run.told = run.only_skipped_left();
         run
@@ -343,7 +346,7 @@ impl Run {
             for pos in 0..self.stops.photos() {
                 let state = self.ledger.state(pos);
                 if state.has(State::FRESH) {
-                    self.ledger.set(pos, state.with(State::FRESH, false));
+                    self.set_state(pos, state.with(State::FRESH, false));
                 }
             }
         }
@@ -404,10 +407,17 @@ impl Run {
         self.here()
     }
 
+    fn set_state(&mut self, pos: usize, state: State) {
+        if self.ledger.state(pos) != state {
+            self.changed.insert(self.stops.all()[pos]);
+            self.ledger.set(pos, state);
+        }
+    }
+
     fn saw(&mut self, pos: usize) {
         let state = self.ledger.state(pos);
         if !state.has(State::SEEN) {
-            self.ledger.set(pos, state.with(State::SEEN, true).with(State::FRESH, self.scope == Scope::NeverSeen));
+            self.set_state(pos, state.with(State::SEEN, true).with(State::FRESH, self.scope == Scope::NeverSeen));
         }
     }
 
@@ -467,7 +477,7 @@ impl Run {
         let Some(pos) = self.pos() else { return Moved::Edge };
         let state = self.ledger.state(pos);
         if state.mark() == Mark::None {
-            self.ledger.set(pos, state.with(State::SKIPPED, true));
+            self.set_state(pos, state.with(State::SKIPPED, true));
             if self.has_run_out() {
                 return Moved::Finished;
             }
@@ -580,7 +590,7 @@ impl Run {
             By::Stage if mark != Mark::None => old.marked_on_board(Mark::None),
             _ => old,
         };
-        self.ledger.set(pos, new.marked(mark));
+        self.set_state(pos, new.marked(mark));
         let (was_open, is_open) = (old.mark() == Mark::None, mark == Mark::None);
         if is_open {
             self.told = None;

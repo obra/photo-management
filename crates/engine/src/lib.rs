@@ -32,6 +32,7 @@ pub mod contact_sheet;
 pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
+pub mod cull_run;
 pub mod demo;
 pub mod denoise;
 pub mod devices;
@@ -304,6 +305,7 @@ pub struct UndoEntry {
     /// The session's sort the step changed along with the catalog ([`SortSwap`]): a drag in another sort
     /// switches the view to Custom Order, and undoing it brings the sort shown before back (issue #6373).
     pub(crate) sort: Option<SortSwap>,
+    pub(crate) cull_cursor: Option<cull_run::CursorSwap>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
@@ -598,6 +600,10 @@ pub struct Session {
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
     pub catalog: Catalog,
+    pub cull_run: Option<cull_run::CullRun>,
+    cull_serial: u64,
+    pub(crate) cull_pace: lightcraft_cull::backlog::Pace,
+    pub(crate) cull_taste: lightcraft_cull::taste::Taste,
     pub source: LibrarySource,
     pub filter: Filter,
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
@@ -944,6 +950,10 @@ impl Session {
             kept_own_profile: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
+            cull_run: None,
+            cull_serial: 0,
+            cull_pace: Default::default(),
+            cull_taste: Default::default(),
             source: LibrarySource::All,
             filter: Filter::default(),
             shelved_filter: None,
@@ -1287,6 +1297,10 @@ impl Session {
         if self.depth == 0 {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
+            self.sync_cull();
+            if id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.summary") || matches!(id, "edit.undo" | "edit.redo") {
+                self.queue_cull();
+            }
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         if self.depth == 0 && self.library.is_some() {
@@ -1413,6 +1427,7 @@ impl Session {
             stem_shares: rename::StemShares::new(),
             album_selection,
             sort: None,
+            cull_cursor: None,
             preserve_faces,
             leave_sidecars: false,
         });
@@ -1767,6 +1782,9 @@ impl Session {
         }
         // Steps that leave the sidecars alone are not folded with steps that don't: undoing the folded step would
         // either rewrite a sidecar never read, or leave the others' sidecars behind.
+        if entries.iter().any(|e| e.cull_cursor.is_some()) {
+            return;
+        }
         let leave_sidecars = entries.iter().all(|e| e.leave_sidecars);
         let apart = |e: &UndoEntry| !leave_sidecars && e.leave_sidecars;
         // whether each step kept apart can move past the folded ones on that side of it
@@ -1795,6 +1813,7 @@ impl Session {
             stem_shares,
             album_selection: None,
             sort: None,
+            cull_cursor: None,
             preserve_faces: None,
             leave_sidecars,
         };
@@ -2049,6 +2068,7 @@ impl Session {
         let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
+        let cull_cursor = self.put_back_cull_cursor(e.cull_cursor);
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
@@ -2065,6 +2085,7 @@ impl Session {
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             sort,
+            cull_cursor,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
@@ -2100,6 +2121,7 @@ impl Session {
             // The catalog reversal leaves the Trash files where they are.
             trash: None,
             sort: None,
+            cull_cursor: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         })
@@ -2180,6 +2202,7 @@ impl Session {
         let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
+        let cull_cursor = self.put_back_cull_cursor(e.cull_cursor);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
@@ -2199,6 +2222,7 @@ impl Session {
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             sort,
+            cull_cursor,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
