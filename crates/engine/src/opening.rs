@@ -87,7 +87,8 @@ impl Session {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use lightcraft_catalog::{FsStore, Journal, Op, Photo, PhotoId, Source};
     use serde_json::json;
