@@ -234,6 +234,45 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     assert!(b > a + 10.0, "{a} → {b}");
 }
 
+/// A legacy environment may be inherited from a running LightCraft installation. The CLI
+/// uses Teststrip's own configuration and an explicitly requested library, not either upstream path.
+#[test]
+fn upstream_environment_cannot_redirect_teststrip_to_an_upstream_library() {
+    let root = tmp("brand-environment");
+    let old_config = root.join("upstream-settings");
+    let old_library = root.join("upstream-library");
+    let ours = root.join("explicit-library");
+    let home = root.join("home");
+    std::fs::create_dir_all(&old_config).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let prefs = json!({"settings": {"library_path": old_library}});
+    let prefs_path = old_config.join("ui.json");
+    std::fs::write(&prefs_path, prefs.to_string()).unwrap();
+    let output = Command::new(binary())
+        .args(["run", "--library"])
+        .arg(&ours)
+        .arg("library.info")
+        .env_remove("TESTSTRIP_CONFIG_DIR")
+        .env_remove("TESTSTRIP_LIBRARY")
+        .env("LIGHTCRAFT_CONFIG_DIR", &old_config)
+        .env("LIGHTCRAFT_LIBRARY", &old_library)
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("XDG_CACHE_HOME", &home)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("ignores LIGHTCRAFT_CONFIG_DIR"), "{stderr}");
+    assert!(ours.join("catalog.snap").exists(), "explicit library was not opened");
+    assert!(!old_library.exists(), "upstream library was opened");
+    assert_eq!(std::fs::read_to_string(&prefs_path).unwrap(), prefs.to_string());
+    assert_eq!(std::fs::read_dir(&old_config).unwrap().count(), 1, "upstream settings were written");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
 /// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
 /// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
