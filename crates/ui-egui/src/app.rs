@@ -129,7 +129,8 @@ impl LightcraftApp {
             max_texture_side: MAX_TEXTURE_SIDE,
             clock: AppClock::new(),
             accesskit_language: None,
-            selection_seen: (0, 0),
+            selection_seen: (Vec::new(), 0),
+            selection_members: Default::default(),
             slideshow_hidden_at: None,
             slideshow_auto_paused: false,
             dropped_files: vec![],
@@ -427,11 +428,28 @@ impl LightcraftApp {
     /// back as two. Each command and each finished UI pass looks at the selection.
     pub(crate) fn selection_changes(&mut self) -> u64 {
         let s = &self.session.selection;
-        let key = if s.ids.is_empty() { crate::key_of(s.active.as_slice()) } else { crate::key_of(s.ids.as_slice()) };
-        if key != self.selection_seen.0 {
-            self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
+        let ids = if s.ids.is_empty() { s.active.as_slice() } else { s.ids.as_slice() };
+        if ids != self.selection_seen.0.as_slice() {
+            self.selection_seen.0.clear();
+            self.selection_seen.0.extend_from_slice(ids);
+            self.selection_seen.1 = self.selection_seen.1.wrapping_add(1);
+            self.selection_members.clear();
+            self.selection_members.extend(ids.iter().copied());
         }
         self.selection_seen.1
+    }
+
+    /// A cell must not linearly scan Select All for every visible thumbnail.
+    /// Updated before drawing and after every command.
+    pub(crate) fn selection_state(&self, id: lightcraft_catalog::PhotoId) -> lightcraft_engine::SelectionState {
+        use lightcraft_engine::SelectionState;
+        if self.session.selection.active == Some(id) {
+            SelectionState::Active
+        } else if self.selection_members.contains(&id) {
+            SelectionState::Selected
+        } else {
+            SelectionState::NotSelected
+        }
     }
 
     // Two commands between frames can remove a face and put an identical

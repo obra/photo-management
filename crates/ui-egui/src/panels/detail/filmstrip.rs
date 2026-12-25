@@ -179,7 +179,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
             crate::panels::grid::request_thumb(app, *id, px, 8);
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
-            let state = app.session.selection.state_of(*id);
+            let state = app.selection_state(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;
             // the same name as the grid's cell for this photo (file, rating, flag, label), and whether it is selected
             let name = app.session.catalog.photo(*id).map(|p| crate::panels::grid::photo_spoken(&app.session.catalog, p)).unwrap_or_default();

@@ -675,6 +675,7 @@ impl LightcraftApp {
 
     /// Presentation only: the window's panels, dialogs and overlays.
     pub(super) fn draw_window(&mut self, ui: &mut egui::Ui) {
+        self.selection_changes();
         let ctx = ui.ctx().clone();
         let t0 = monotonic_ms();
         panels::notices::begin_draw(self);

@@ -940,7 +940,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let CellView { square, onscreen, ppp, stack } = view;
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
-    let state = app.session.selection.state_of(id);
+    let state = app.selection_state(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let p = ui.painter();
     let img_rect = if square {
