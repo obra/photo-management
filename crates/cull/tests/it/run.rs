@@ -391,6 +391,9 @@ fn what_is_made_ready_is_what_is_needed_soonest() {
     run.set_best(0, Some(11));
     run.go_to(22);
     assert_eq!(run.warm(3), [22, 23, 24, 21, 20, 31, 40, 50, 11, 30]);
+    for limit in 0..=12 {
+        assert_eq!(run.warm_bounded(3, limit), run.warm(3).into_iter().take(limit).collect::<Vec<_>>());
+    }
     // What the scope hides is not visited, so it is not made.
     run.sync(&[23, 31, 50], |_| Mark::Reject);
     run.set_scope(Scope::Undecided);
