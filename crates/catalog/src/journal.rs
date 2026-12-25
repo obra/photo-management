@@ -114,6 +114,7 @@
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 1001 | Teststrip’s first: stack starts, source file facts and imports; large libraries in segments, album deltas, shared log settings, and library settings | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record, `Op::SetLibrarySettings`, `Catalog.settings` |
+//! | 1002 | confirmed named people imported without face geometry | `Meta.confirmed_people` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -212,7 +213,8 @@ const INFRARED_FORMAT_VERSION: u32 = 30;
 const STOP_HINT_FORMAT_VERSION: u32 = 1001;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = STOP_HINT_FORMAT_VERSION;
+const CONFIRMED_PEOPLE_FORMAT_VERSION: u32 = 1002;
+pub const VERSION: u32 = CONFIRMED_PEOPLE_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -1750,9 +1752,12 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
+        let people = behind < CONFIRMED_PEOPLE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::AddPhoto { photo } if people && !photo.meta.confirmed_people.is_empty() => return true,
+                Op::SetMeta { meta, .. } if people && !meta.confirmed_people.is_empty() => return true,
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,

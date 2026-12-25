@@ -129,6 +129,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let mut matched = 0usize;
     let mut other = false;
     let mut faces = 0usize;
+    let mut tags = 0usize;
     let mut ops = Vec::new();
     let ids: Vec<_> = s.catalog.photos().filter(|ph| ph.in_library()).map(|ph| ph.id).collect();
     for id in ids {
@@ -149,10 +150,26 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
                 other = true;
             }
         }
-        if indexes.is_empty() {
+        let mut tag_indexes = Vec::new();
+        for (i, tag) in ph.meta.confirmed_people.iter().enumerate() {
+            let key = tag.name.trim().to_lowercase();
+            if key == from_key {
+                matched += 1;
+                if tag.name != to {
+                    tag_indexes.push(i);
+                }
+            } else if key == to_key {
+                other = true;
+            }
+        }
+        if indexes.is_empty() && tag_indexes.is_empty() {
             continue;
         }
         let mut meta = ph.meta.clone();
+        for i in tag_indexes {
+            meta.confirmed_people[i].name = to.clone();
+            tags += 1;
+        }
         for i in indexes {
             if let Some(region) = meta.regions.get_mut(i) {
                 region.name = Some(to.clone());
@@ -164,7 +181,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     if matched == 0 {
         return Err(bad(C, format!("no person named {from}")));
     }
-    if faces == 0 {
+    if faces == 0 && tags == 0 {
         return Err(bad(C, format!("{to} is already their name")));
     }
     if other && !merge {
@@ -181,7 +198,11 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     {
         f.person = Some(to.clone());
     }
-    Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
+    let mut result = json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other});
+    if tags > 0 {
+        result["confirmedPhotoNames"] = json!(tags);
+    }
+    Ok(result)
 }
 
 /// Most faces `faces.unnamed` lists.

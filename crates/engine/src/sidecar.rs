@@ -293,6 +293,21 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     {
         out.flag = Some(f);
     }
+    let property = |key: &str| d.properties.get(key).and_then(|v| v.first()).map(|v| v.trim());
+    if out.flag.is_none() {
+        out.flag = property("ts:Pick")
+            .and_then(Flag::parse)
+            .or_else(|| {
+                property("xmpDM:pick").and_then(|v| match v {
+                    "1" => Some(Flag::Pick),
+                    "-1" => Some(Flag::Reject),
+                    "0" => Some(Flag::None),
+                    _ => Flag::parse(v),
+                })
+            })
+            // Dynamic media's good flag is positive evidence only; false is not a reject decision.
+            .or_else(|| property("xmpDM:good").filter(|v| v.eq_ignore_ascii_case("true") || *v == "1").map(|_| Flag::Pick));
+    }
     if let Some(l) = &m.label {
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
@@ -376,6 +391,20 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         }
         None => None,
     };
+    if let Some(rotation) = property("ts:Rotation").and_then(|v| v.parse::<i32>().ok()).filter(|v| v % 90 == 0) {
+        use lightcraft_meta::Orientation;
+        let orientation = match rotation.rem_euclid(360) {
+            90 => Orientation::Rotate90,
+            180 => Orientation::Rotate180,
+            270 => Orientation::Rotate270,
+            _ => Orientation::Normal,
+        };
+        match &mut out.develop {
+            None => out.develop = Some(DevelopPatch::Partial(serde_json::json!({"orientation":orientation}))),
+            Some(DevelopPatch::Partial(partial)) if partial.get("orientation").is_none() => partial["orientation"] = serde_json::json!(orientation),
+            _ => {}
+        }
+    }
     Ok(out)
 }
 
@@ -1067,7 +1096,32 @@ pub fn sidecar_packet_with(
             lc.push((key, value.as_str()));
         }
     }
-    lightcraft_meta::write_xmp_lc(&meta, &lc)
+    let packet = lightcraft_meta::write_xmp_lc(&meta, &lc);
+    // Old Teststrip accepts only pick/reject strings, not "none". Remove its
+    // stale attributes on save, and write only representable quarter turns.
+    let mut attrs = format!(" xmlns:ts=\"{}\" xmlns:xmpDM=\"{}\"", lightcraft_meta::TS_NS, lightcraft_meta::DM_NS);
+    if p.flag != Flag::None {
+        attrs += &format!(" ts:Pick=\"{flag}\"");
+    }
+    let pick = match p.flag {
+        Flag::Pick => 1,
+        Flag::Reject => -1,
+        Flag::None => 0,
+    };
+    attrs += &format!(" xmpDM:pick=\"{pick}\"");
+    if p.flag == Flag::Pick {
+        attrs += " xmpDM:good=\"True\"";
+    }
+    use lightcraft_meta::Orientation;
+    if let Some(degrees) = match p.develop.orientation {
+        Orientation::Rotate90 => Some(90),
+        Orientation::Rotate180 => Some(180),
+        Orientation::Rotate270 => Some(270),
+        _ => None,
+    } {
+        attrs += &format!(" ts:Rotation=\"{degrees}\"");
+    }
+    packet.replacen("<rdf:Description", &format!("<rdf:Description{attrs}"), 1)
 }
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
@@ -1125,6 +1179,10 @@ pub const OWNED: &[&str] = &[
     "xmpRights:UsageTerms",
     "xmpRights:WebStatement",
     "lc:*",
+    "ts:Pick",
+    "ts:Rotation",
+    "xmpDM:pick",
+    "xmpDM:good",
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
