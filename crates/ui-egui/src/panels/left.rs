@@ -552,3 +552,29 @@ pub(crate) fn folder_branch_command(
         }),
     }
 }
+
+/// A receipt is a real import number, not a guessed date. The count in a
+/// receipt is historical, not the live source count, so these rows show no
+/// misleading badges. Opening the section requests history on a worker.
+fn import_source_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    egui::CollapsingHeader::new(crate::i18n::tr("Imports")).id_salt("shell-import-sources").default_open(false).show(ui, |ui| {
+        crate::import_shell::request_source_history(app);
+        let ids = crate::import_shell::source_ids(app);
+        let chosen = if let LibrarySource::Import(id) = app.session.source { Some(format!("import:{id}")) } else { None };
+        let rows = ids.iter().map(|id| SideRow::new(format!("import:{id}"), "clock", crate::i18n::tr_format!("Import {id}", id = id))).collect();
+        let out = side_list(ui, SideSpec::new("import-sources", crate::i18n::tr("Imports"), false).flat().selected(chosen.as_deref()), rows);
+        for event in out.events {
+            if let SideEvent::Activate(key) = event
+                && let Some(id) = key.strip_prefix("import:").and_then(|v| v.parse::<u32>().ok())
+            {
+                let _ = app.run("library.source", json!({"kind":"import","id":id}));
+            }
+        }
+        if ids.is_empty() {
+            ui.label(crate::i18n::tr("No import receipts found yet."));
+        }
+    });
+}

@@ -16,6 +16,7 @@ pub(crate) struct State {
     state: Value,
     last_notified: Option<(u64, String)>,
     history: Vec<Value>,
+    history_loaded: bool,
     receipt: Option<Value>,
     message: Option<String>,
     legacy: Option<Legacy>,
@@ -286,6 +287,7 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             Ok(Ok(v)) => {
                 if let Some(s) = v["sessions"].as_array() {
                     app.import_shell.history = s.clone();
+                    app.import_shell.history_loaded = true;
                 }
                 if v.get("receipt").is_some() {
                     app.import_shell.receipt = Some(v["receipt"].clone());
@@ -563,3 +565,22 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "import_shell_tests.rs"]
 mod tests;
+
+pub(crate) fn source_ids(app: &LightcraftApp) -> Vec<u32> {
+    let state = &app.import_shell;
+    let mut ids: Vec<_> = state.history.iter().filter_map(|v| v["id"].as_u64().and_then(|id| u32::try_from(id).ok())).collect();
+    for v in [&state.state, &state.state["last"]] {
+        if let Some(id) = v["id"].as_u64().and_then(|id| u32::try_from(id).ok())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids
+}
+pub(crate) fn request_source_history(app: &mut LightcraftApp) {
+    if !app.import_shell.history_loaded {
+        refresh_history(app, None);
+    }
+}

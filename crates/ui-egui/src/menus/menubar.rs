@@ -239,6 +239,13 @@ const LAYOUT: &[(&str, &[&str])] = &[
     (
         "View",
         &[
+            "lens.cull",
+            "lens.grid",
+            "lens.loupe",
+            "lens.compare",
+            "lens.map",
+            "lens.people",
+            "---",
             "view.photoGrid",
             "view.squareGrid",
             "view.detail",

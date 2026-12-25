@@ -604,6 +604,9 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if let Some(result) = crate::shell_nav::command(app, id, p) {
+        return Some(result);
+    }
     if let Some(result) = crate::import_shell::command(app, id, p) {
         return Some(result);
     }

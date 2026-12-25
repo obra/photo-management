@@ -44,6 +44,7 @@ pub mod recheck;
 pub mod region;
 pub mod reload;
 pub mod render;
+mod shell_nav;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod softpaint;
@@ -450,6 +451,7 @@ pub struct LightcraftApp {
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
     pub(crate) import_shell: import_shell::State,
+    pub(crate) shell_nav: shell_nav::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
     /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
