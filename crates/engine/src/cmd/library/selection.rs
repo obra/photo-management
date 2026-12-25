@@ -269,7 +269,7 @@ pub(super) fn row_step(p: &Value) -> isize {
 }
 
 pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
-    let targets = s.gesture_files(p)?;
+    let targets = s.targets(p)?;
     let mut ops = Vec::new();
     for id in targets {
         if let Some(before) = s.develop_of(id) {
@@ -296,7 +296,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
 }
 
 pub(super) fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
-    let targets = s.gesture_files(p)?;
+    let targets = s.targets(p)?;
     let mut ops = Vec::new();
     for id in targets {
         if let Some(d) = s.develop_of(id) {
@@ -494,7 +494,7 @@ enum Unit {
 /// The photos a keyboard move takes: `ids`, else the selection; a photo outside the album shown is an error.
 fn move_targets(s: &Session, p: &Value, c: &str) -> Result<(AlbumId, Vec<PhotoId>)> {
     let a = custom_album(s).ok_or_else(|| bad(c, "open a regular album to change its Custom Order"))?;
-    let targets = s.gesture_files(p)?;
+    let targets = s.targets(p)?;
     let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
     // as `album.orderPhotos`: a photo outside the album is an error, not a move of the others
     if let Some(outside) = targets.iter().find(|id| !members.contains(id)) {

@@ -89,7 +89,7 @@ impl Catalog {
     }
 
     pub fn library_counts(&self) -> LibraryCounts {
-        let deleted = (tag::LIVE | tag::DELETED, tag::LIVE | tag::DELETED);
+        let deleted = (tag::LIVE | tag::DELETED | tag::COMPANION, tag::LIVE | tag::DELETED);
         let kinds = [(SHOWN, tag::LIVE), (SHOWN | tag::PICK, tag::LIVE | tag::PICK), (SHOWN | tag::REJECT, tag::LIVE | tag::REJECT), deleted];
         // (one sum at a time over a short column: that many rows are counted at once)
         let count = |(mask, want): (u32, u32)| {

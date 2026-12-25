@@ -210,3 +210,13 @@ fn library_settings_survive_replay_and_snapshot() {
     let (_, c, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!(*c.settings(), settings);
 }
+
+/// Recently Deleted counts and lists one tombstone per exposure, just as All Photos does.
+#[test]
+fn pair_tombstones_stay_together() {
+    let mut c = library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG")]);
+    c.apply(Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(1), deleted: true }, Op::SetDeleted { id: PhotoId(2), deleted: true }] }).unwrap();
+    pairs_agree(&c).unwrap();
+    assert_eq!(c.library_counts().deleted, 1);
+    assert_eq!(c.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()), vec![PhotoId(1)]);
+}
