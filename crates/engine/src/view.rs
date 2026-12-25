@@ -302,3 +302,30 @@ mod selection_state_tests {
         assert_eq!(s.state_of(PhotoId(9)), SelectionState::NotSelected);
     }
 }
+
+#[cfg(test)]
+mod shell_source_tests {
+    use super::*;
+    use crate::Session;
+    use lightcraft_catalog::{Photo,Source,Op,Flag};
+    use serde_json::json;
+    #[test]
+    fn import_and_decision_sources_do_not_replace_the_users_filter() {
+        let mut s=Session::new();
+        for (i,name,flag,ingest) in [(1,"red.jpg",Flag::Reject,7),(2,"red-two.jpg",Flag::None,7),(3,"blue.jpg",Flag::Pick,8)] {
+            let mut p=Photo::new(PhotoId(i),Source::Demo{scene:0},name,"JPEG",48,32,"then");
+            p.flag=flag;p.ingest=Some(ingest);
+            s.catalog.apply(Op::AddPhoto{photo:Box::new(p)}).unwrap();
+        }
+        s.execute("library.filter",&json!({"text":"red"})).unwrap();
+        s.execute("library.source",&json!({"kind":"rejects"})).unwrap();
+        assert_eq!(s.filter.text,"red");
+        assert_eq!(s.visible(), &[PhotoId(1)]);
+        s.execute("library.source",&json!({"kind":"notCulled"})).unwrap();
+        assert_eq!(s.filter.text,"red");
+        assert_eq!(s.visible(), &[PhotoId(2)]);
+        s.execute("library.source",&json!({"kind":"import","id":7})).unwrap();
+        assert_eq!(s.filter.text,"red");
+        assert_eq!(s.visible().len(),2);
+    }
+}
