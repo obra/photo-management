@@ -174,7 +174,7 @@ fn a_heif_is_read_without_its_pictures_or_says_why_it_cannot_be_opened() {
         assert_same("a.heic", &bytes, 25);
     } else {
         let mut file = counted(&bytes);
-        let Err(HeaderError::Refused(why)) = probe_header("a.heic", &mut file) else { panic!("opened without a decoder") };
+        let Err(HeaderError::Unsupported(why)) = probe_header("a.heic", &mut file) else { panic!("opened without a decoder") };
         assert!(why.contains("isn't included"), "{why}");
         assert!(file.read * 4 < bytes.len() as u64, "a file nothing can open is not read whole");
     }

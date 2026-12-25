@@ -549,7 +549,7 @@ fn a_real_folder_is_accounted_for_file_by_file() {
     write("one/@eaDir/a.jpg/thumb.jpg", &jpeg(1));
     write("two/copy of a.jpg", &jpeg(3));
     write("two/exports/c.jpg", &jpeg(7));
-    let mut s = Session::new();
+    let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
     let start = json!({"paths": [photos], "exclude": ["Exports"], "wait": true});
     let id = run(&mut s, "ingest.start", start)["id"].clone();
