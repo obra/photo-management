@@ -1,4 +1,4 @@
-# LightCraft in the browser
+# Teststrip in the browser
 
 `apps/lightcraft-web` runs the same egui UI as the desktop app (`crates/ui-egui`) in the browser,
 compiled to WebAssembly and drawn with WebGL2 (eframe's `glow` backend).

@@ -7,22 +7,22 @@ Finder scripting on CI, nothing extra installed in the signing job).
 
 | File | What |
 |---|---|
-| `background.svg` | Source of the background: the app icon (`assets/app-icon/lightcraft.svg`, linked, not copied) cropped as a cover on the LightCraft colour field (`#f2a516`), Ink and Paper. Its text (Inter, JetBrains Mono) is outlined, so rendering it needs no fonts. |
+| `background.svg` | Source of the background: the app icon (`assets/app-icon/teststrip.svg`, linked, not copied) its strip on the tile's near-black as a side panel, and an arrow between Finder's two icons. No text, so rendering it needs no fonts. |
 | `background.tiff` | The background at 1x (660 × 400 px, 72 dpi) and 2x (1320 × 800 px, 144 dpi) in one HiDPI TIFF (Deflate, sRGB). Goes to `.background/background.tiff`. |
-| `dmg-layout.DS_Store` | Finder's view settings for the volume: window size, icon size 128, LightCraft.app at (326, 205), `Applications` at (574, 205), and the background. Goes to `.DS_Store` in the image; named so it isn't mistaken for (or ignored like) a Finder-generated `.DS_Store`. |
+| `dmg-layout.DS_Store` | Finder's view settings for the volume: window size, icon size 128, Teststrip.app at (326, 205), `Applications` at (574, 205), and the background. Goes to `.DS_Store` in the image; named so it isn't mistaken for (or ignored like) a Finder-generated `.DS_Store`. |
 | `generate.py` | Writes `background.tiff` and `dmg-layout.DS_Store` from the SVG and the layout above. |
 
 ## The volume name has no version
 
-The mounted volume is called `LightCraft`, not `LightCraft <version>`. The layout points at the background
+The mounted volume is called `Teststrip`, not `Teststrip <version>`. The layout points at the background
 through an alias that includes the volume name, and Finder resolves it by that name: with a
 versioned name the window keeps its size and icon positions but shows no background (tested).
-The DMG file name (`lightcraft-<version>-macos-<arch>.dmg`) still carries the version.
+The DMG file name (`teststrip-<version>-macos-<arch>.dmg`) still carries the version.
 
 ## Rules
 
 - **Finder draws the icon labels in black in light and dark mode** when a window has a background,
-  so the area under both icons stays light (Paper).
+  so the area under both icons stays light.
 - **Nothing goes inside the icon boxes:** artwork keeps 10 pt clear of each 128 pt icon box and of
   the label strip under it.
 
@@ -40,5 +40,3 @@ SVG renders without any fonts, and `dmg-layout.DS_Store` is written from scratch
 alias holding only the volume name and `/.background/background.tiff`. If you add text to the SVG,
 outline it (`usvg` from resvg converts text to paths). The window is 660 × 432 with Finder's 32 pt
 title bar; the content area is 660 × 400.
-
-This follows VectorCraft's `packaging/macos/dmg/` (storytold/vectorcraft#493).

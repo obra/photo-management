@@ -12,8 +12,8 @@ Written in Rust. Runs on macOS, Windows and Linux. Your files stay where they ar
 cargo run --release -p lightcraft -- --memory   # demo photos, saves nothing
 ```
 
-Without `--memory` it opens the last library used. If that is a LightCraft library, it upgrades it, and LightCraft can then no longer
-open it.
+Without `--memory` it opens the last library used. Opening a LightCraft library upgrades it, and LightCraft can then no longer open it
+(a backup of the old catalog stays beside it).
 
 The first build takes a while. `cargo run --release -p lightcraft-cli -- --help` lists the command line; everything the app does is
 also a command there.

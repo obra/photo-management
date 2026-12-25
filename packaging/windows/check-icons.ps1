@@ -7,7 +7,7 @@
   have the extension of the shortcut's target. ICE50 doesn't catch an .ico Id on a shortcut to an
   .exe, and WiX builds it without a warning (issue #6402).
 #>
-param([string] $WxsPath = (Join-Path $PSScriptRoot 'lightcraft.wxs'))
+param([string] $WxsPath = (Join-Path $PSScriptRoot 'teststrip.wxs'))
 $ErrorActionPreference = 'Stop'
 [xml] $wxs = Get-Content -LiteralPath $WxsPath -Raw
 $ns = [Xml.XmlNamespaceManager]::new($wxs.NameTable)

@@ -4,10 +4,13 @@
 
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
+use lightcraft_engine::product;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const LOG: &str = concat!(product::program!(), ".log");
+const OLDER_LOG: &str = concat!(product::program!(), ".1.log");
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(60);
 
@@ -17,9 +20,9 @@ fn log_dir(tag: &str) -> (std::path::PathBuf, String) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let home = crate::bug_report::home_dir().unwrap_or_else(|| "/home/someone".into());
-    let current = dir.join("lightcraft.log");
+    let current = dir.join(LOG);
     std::fs::write(&current, format!("10:00 INFO start\n10:01 WARN import: {home}/Pictures/Ann birthday.CR2: no preview\n")).unwrap();
-    std::fs::write(dir.join("lightcraft.1.log"), "09:00 ERROR the run before\n").unwrap();
+    std::fs::write(dir.join(OLDER_LOG), "09:00 ERROR the run before\n").unwrap();
     (dir, current.to_string_lossy().to_string())
 }
 
@@ -58,9 +61,9 @@ fn the_report_file_and_the_issue_hold_what_was_chosen() {
     let path = r["result"]["path"].as_str().expect("a report file").to_string();
     assert!(path.starts_with(&dir.to_string_lossy().to_string()) && path.ends_with(".txt"), "{path}");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("Export hangs at 90 %") && text.contains("Version: ") && text.contains("== lightcraft.log =="), "{text}");
+    assert!(text.contains("Export hangs at 90 %") && text.contains("Version: ") && text.contains(&format!("== {LOG} ==")), "{text}");
     // this run's log only, with the home folder and the photo's name hidden
-    assert!(!text.contains("lightcraft.1.log") && !text.contains("the run before"), "{text}");
+    assert!(!text.contains(OLDER_LOG) && !text.contains("the run before"), "{text}");
     assert!(!text.contains("Ann birthday"), "{text}");
     // the home folder becomes `~` only where there is one to find (CI runners may have none)
     if crate::bug_report::home_dir().is_some() {
@@ -68,11 +71,7 @@ fn the_report_file_and_the_issue_hold_what_was_chosen() {
     }
     assert_eq!(*revealed.lock().unwrap(), vec![path.clone()]);
     let url = opened.lock().unwrap().last().cloned().expect("the issue opened");
-    assert!(
-        url.starts_with("https://github.com/storytold/lightcraft/issues/new?title=Bug%3A%20Export%20hangs")
-            && url.len() <= crate::bug_report::MAX_URL,
-        "{url}"
-    );
+    assert!(url.starts_with(&format!("{}?title=Bug%3A%20Export%20hangs", product::ISSUES)) && url.len() <= crate::bug_report::MAX_URL, "{url}");
     assert!(!url.contains("birthday"), "{url}");
 
     // the previous run's log too, names shown when asked; a second report in the same second gets a
@@ -81,11 +80,11 @@ fn the_report_file_and_the_issue_hold_what_was_chosen() {
     let first = h.request("engine.execute", json!({"command": "app.reportBug", "params": {"create": true, "what": "First"}}), T);
     let r = h.request("engine.execute", json!({"command": "app.reportBug", "params": {"create": true, "previousLogs": true, "private": false}}), T);
     let (a, b) = (first["result"]["path"].as_str().unwrap(), r["result"]["path"].as_str().unwrap());
-    assert!(a.ends_with("lightcraft-report-20261110090000.txt") && b.ends_with("lightcraft-report-20261110090000-2.txt"), "{a} {b}");
+    assert!(a.ends_with("-report-20261110090000.txt") && b.ends_with("-report-20261110090000-2.txt"), "{a} {b}");
     assert!(std::fs::read_to_string(a).unwrap().contains("First"), "the first report is kept");
     let text = std::fs::read_to_string(b).unwrap();
-    assert!(text.contains("== lightcraft.1.log ==") && text.contains("the run before") && text.contains("Ann birthday.CR2"), "{text}");
-    assert_eq!(r["result"]["logs"], json!(["lightcraft.log", "lightcraft.1.log"]));
+    assert!(text.contains(&format!("== {OLDER_LOG} ==")) && text.contains("the run before") && text.contains("Ann birthday.CR2"), "{text}");
+    assert_eq!(r["result"]["logs"], json!([LOG, OLDER_LOG]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -104,7 +103,7 @@ fn the_dialog_previews_the_issue_and_creates_the_report() {
         assert!(has(&h, id), "no {id}");
     }
     let text = h.painted_text().join("\n");
-    assert!(text.contains("Create Report") && text.contains("### What happened") && text.contains("lightcraft.log"), "{text}");
+    assert!(text.contains("Create Report") && text.contains("### What happened") && text.contains(LOG), "{text}");
     // the preview hides what the report hides
     assert!(text.contains("<photo>.CR2") && !text.contains("Ann birthday"), "{text}");
     let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
@@ -147,7 +146,7 @@ fn a_report_that_cant_be_written_keeps_the_dialog() {
     // the report goes next to the log: under a plain file it can't be written, for any user (root too)
     let blocker = dir.join("not-a-folder");
     std::fs::write(&blocker, "").unwrap();
-    h.app.services.log_file = Some(blocker.join("lightcraft.log").to_string_lossy().to_string());
+    h.app.services.log_file = Some(blocker.join(LOG).to_string_lossy().to_string());
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "the report file can't be written: {r}");
     match &h.app.ui.dialog {
@@ -170,8 +169,7 @@ fn a_file_manager_that_fails_still_opens_the_issue() {
     let path = r["result"]["path"].as_str().expect("a report file");
     assert!(std::fs::read_to_string(path).unwrap().contains("Export hangs"));
     assert_eq!(opened.lock().unwrap().len(), 1, "the issue opened");
-    let reports =
-        std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("lightcraft-report-")).count();
+    let reports = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-report-")).count();
     assert_eq!(reports, 1, "one report file");
     let _ = std::fs::remove_dir_all(&dir);
 }

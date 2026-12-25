@@ -126,7 +126,7 @@ fn assert_refused_untouched(m: &MemStore) {
     let e = Journal::open(Box::new(m.clone())).err().expect("refused");
     assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
     let msg = e.to_string();
-    assert!(msg.contains("newer version of LightCraft") && msg.contains("left unchanged"), "{msg}");
+    assert!(msg.contains(concat!("newer version of ", lightcraft_product::name!())) && msg.contains("left unchanged"), "{msg}");
     assert_eq!(*m.files.lock().unwrap(), before, "nothing modified, nothing renamed");
 }
 
@@ -2074,7 +2074,9 @@ fn numbers_between_lightcrafts_formats_and_ours_are_refused() {
         let bytes = snap_at(version, &base, "");
         files.set(SNAPSHOT, bytes.clone());
         let e = Journal::open(Box::new(files.clone())).err();
-        assert!(matches!(e, Some(CatalogError::Newer(_))), "v{version}: {e:?}");
+        assert!(matches!(e, Some(CatalogError::NewerUpstream(_))), "v{version}: {e:?}");
+        let msg = e.expect("refused").to_string();
+        assert!(msg.contains("newer version of LightCraft") && msg.contains("update LightCraft") && msg.contains("left unchanged"), "{msg}");
         assert_eq!(files.get(SNAPSHOT), Some(bytes));
     }
 }

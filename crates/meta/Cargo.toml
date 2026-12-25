@@ -9,6 +9,7 @@ description = "LightCraft metadata: EXIF, XMP, IPTC (L1)"
 workspace = true
 
 [dependencies]
+lightcraft-product = { workspace = true }
 craft-raw = { workspace = true }
 craft-tiff = { workspace = true }
 craft-metadata = { workspace = true }

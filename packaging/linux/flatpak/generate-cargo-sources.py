@@ -388,7 +388,7 @@ def main() -> int:
     generator = patched_upstream(download_upstream())
 
     cancelled = None
-    with tempfile.TemporaryDirectory(prefix="lightcraft-flatpak-generator-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="teststrip-flatpak-generator-") as tmpdir:
         script = Path(tmpdir) / "flatpak-cargo-generator.py"
         script.write_bytes(generator)
 

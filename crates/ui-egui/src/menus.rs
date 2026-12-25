@@ -115,7 +115,7 @@ pub fn menu_entries(app: &LightcraftApp) -> Vec<MenuEntry> {
         .filter(|c| !c.3.is_empty())
         .map(|(id, label, sc, m)| MenuEntry {
             id: id.to_string(),
-            label: label.to_string(),
+            label: lightcraft_engine::product::named(label).into_owned(),
             menu: m.split('>').map(str::to_string).collect(),
             shortcut: crate::shortcuts::binding(&app.ui.settings.keymap, id, *sc).map(str::to_string),
             enabled: ui_enabled(app, id),

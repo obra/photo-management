@@ -5,9 +5,20 @@
 //! message catalog (`locales/<code>.json`, embedded at build time). Adding a language is that entry
 //! plus its catalogs and the corresponding language command in `menus.rs`. Settings read the
 //! locale table, while the control channel uses the command mapping.
+//!
+//! Messages are shared with LightCraft, the app this one is a fork of, so the catalogs and the messages they
+//! translate say "LightCraft" where they name the app. People read [`NAME`] instead: [`tr`] and `tr_format!`
+//! put it in, in every language. A message no catalog has names the app with the constant itself (a test
+//! finds one that doesn't).
 
-use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    sync::OnceLock,
+};
 
+use lightcraft_engine::product::{self, NAME, UPSTREAM};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The language table.
@@ -56,6 +67,11 @@ macro_rules! language_table {
                     Some(json) => match serde_json::from_str::<BTreeMap<String, String>>(json) {
                         Ok(mut messages) => {
                             messages.retain(|_, text| !text.is_empty());
+                            for text in messages.values_mut() {
+                                if let Cow::Owned(named) = product::named(text) {
+                                    *text = named;
+                                }
+                            }
                             messages
                         }
                         Err(error) => {
@@ -227,8 +243,8 @@ pub fn language() -> Locale {
 }
 
 /// The craft framework's own words (its dialogs' titles and buttons, menus, tooltips, table headers, common actions)
-/// in LightCraft's language, for the whole window: the framework reads them from the `Host` the app gives each frame
-/// (`FrameInput::host`), through craft-i18n catalogs. These are LightCraft's own catalogs, keyed by English text as
+/// in the app's language, for the whole window: the framework reads them from the `Host` the app gives each frame
+/// (`FrameInput::host`), through craft-i18n catalogs. These are the app's own catalogs, keyed by English text as
 /// the framework asks for its words ([`framework_catalogs`]). One host per language, kept: a new host is a new
 /// generation to the framework, which builds every view again. English has none, so its words stay the framework's
 /// own as before.
@@ -243,30 +259,27 @@ pub(crate) fn framework_host(language: Locale) -> Option<std::sync::Arc<craft::h
         .entry(language)
         .or_insert_with(|| {
             let (i18n, lang) = (framework_catalogs(), framework_lang(language)?);
-            let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+            let app = craft::host::AppInfo { id: lightcraft_engine::product::PROGRAM, name: NAME, version: env!("CARGO_PKG_VERSION") };
             Some(Arc::new(craft::host::Host::builder(app).i18n(Arc::clone(i18n)).lang(lang).build()))
         })
         .clone()
 }
 
 /// The host English frames get: no catalogs, so the framework's words stay its own, but it names the app, so the
-/// framework's `{app}` words (Settings › AI Agents: "When LightCraft is closed") don't come out blank. Kept, as
+/// framework's `{app}` words (Settings › AI Agents: "When {app} is closed") don't come out blank. Kept, as
 /// [`framework_host`]'s are: a new host is a new generation.
 pub(crate) fn english_host() -> std::sync::Arc<craft::host::Host> {
     static HOST: std::sync::OnceLock<std::sync::Arc<craft::host::Host>> = std::sync::OnceLock::new();
-    let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+    let app = craft::host::AppInfo { id: lightcraft_engine::product::PROGRAM, name: NAME, version: env!("CARGO_PKG_VERSION") };
     std::sync::Arc::clone(HOST.get_or_init(|| std::sync::Arc::new(craft::host::Host::builder(app).build())))
 }
-
-/// The application name the framework's `{app}` words stand for.
-const APP_NAME: &str = "LightCraft";
 
 /// `language` in [`framework_catalogs`].
 pub(crate) fn framework_lang(language: Locale) -> Option<craft::i18n::Lang> {
     framework_catalogs().from_code(language.code())
 }
 
-/// LightCraft's catalogs as craft-i18n catalogs, built once: a row per translated message (a `"<context>|<source>"`
+/// The app's catalogs as craft-i18n catalogs, built once: a row per translated message (a `"<context>|<source>"`
 /// key is a row of that context), and for a message that names the app ("About LightCraft") the same row with
 /// `{app}` in its place, as the framework's words write it ("About {app}"). Rows craft-i18n would refuse (different
 /// placeholders, a trailing … on one side only, control characters) are left out, so they stay English rather than
@@ -326,8 +339,8 @@ fn craft_catalog(language: Locale) -> String {
             }
             _ => add("", key, translation),
         }
-        if key.contains(APP_NAME) && translation.contains(APP_NAME) && !key.contains("{app}") {
-            add("", &key.replace(APP_NAME, "{app}"), &translation.replace(APP_NAME, "{app}"));
+        if key.contains(UPSTREAM) && translation.contains(NAME) && !key.contains("{app}") {
+            add("", &key.replace(UPSTREAM, "{app}"), &translation.replace(NAME, "{app}"));
         }
     }
     rows
@@ -378,20 +391,49 @@ fn tr_ctx_in<'a>(language: Locale, context: &str, source: &'a str) -> &'a str {
 /// out for as long as the `'static` key it was looked up by.
 fn tr_in(language: Locale, source: &str) -> &str {
     if language.catalog().is_empty() {
-        return source;
+        return named(source);
     }
     thread_local! {
         static VERBATIM: RefCell<BTreeMap<Locale, BTreeMap<String, &'static str>>> = const { RefCell::new(BTreeMap::new()) };
     }
-    VERBATIM.with_borrow_mut(|cache| {
-        let verbatim = cache.entry(language).or_insert_with(|| catalog_verbatim(language));
-        verbatim.get(source).copied().unwrap_or(source)
-    })
+    VERBATIM
+        .with_borrow_mut(|cache| {
+            let verbatim = cache.entry(language).or_insert_with(|| catalog_verbatim(language));
+            verbatim.get(source).copied()
+        })
+        .unwrap_or_else(|| named(source))
 }
 
-/// One language's catalog keyed for lookup, with values that outlive the catalog's own borrow.
+/// `message` with the app called by its name, when it names it.
+fn renamed(message: &str) -> Option<String> {
+    match product::named(message) {
+        Cow::Owned(named) => Some(named),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// An untranslated message with the app called by its name. Only the messages the catalogs know are changed, so a
+/// folder called "LightCraft Library" in a text made at run time stays as it is; a text that doesn't name the app
+/// costs one search through it.
+fn named(source: &str) -> &str {
+    static NAMED: OnceLock<HashMap<&'static str, String>> = OnceLock::new();
+    if !product::names_it(source) {
+        return source;
+    }
+    NAMED
+        .get_or_init(|| {
+            Locale::ALL.iter().flat_map(|language| language.catalog().keys()).filter_map(|key| Some((key.as_str(), renamed(key)?))).collect()
+        })
+        .get(source)
+        .map_or(source, String::as_str)
+}
+
+/// One language's catalog keyed for lookup, with values that outlive the catalog's own borrow. A message that names
+/// the app is found by either name: the engine's own texts already say [`NAME`].
 fn catalog_verbatim(language: Locale) -> BTreeMap<String, &'static str> {
-    language.catalog().iter().map(|(key, value)| (key.clone(), value.as_str())).collect()
+    let messages = language.catalog();
+    let shared = messages.iter().filter_map(|(key, value)| Some((renamed(key)?, value.as_str())));
+    messages.iter().map(|(key, value)| (key.clone(), value.as_str())).chain(shared).collect()
 }
 
 /// `"s"` for a count other than one: the plural ending of English messages. Computed before a [`tr_format!`] rather

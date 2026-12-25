@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-default-run = "lightcraft"
+default-run = "teststrip"
+
+[[bin]]
+name = "teststrip"
+path = "src/main.rs"
 
 [lints]
 workspace = true
@@ -39,7 +43,8 @@ pollster = { workspace = true }
 log = { workspace = true }
 
 [build-dependencies]
-# Icon + VERSIONINFO for lightcraft.exe; build.rs only uses it when targeting Windows.
+lightcraft-product = { workspace = true }
+# Icon + VERSIONINFO for teststrip.exe; build.rs only uses it when targeting Windows.
 winresource = "0.1"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
@@ -67,7 +72,6 @@ block2 = { workspace = true }
 lightcraft-testkit = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-craft-update = { workspace = true }
 # the explicit Nightly AppUserModelID, before any window exists (`process_identity`)
 winsafe = { version = "0.0.29", features = ["shell"] }
 # the colour profile of the monitor showing the window (`win_screen_profile`)

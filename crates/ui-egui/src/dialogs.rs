@@ -1,6 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
 use lightcraft_develop::{ControlSpec, Section, SettingsGroup, Track};
+use lightcraft_engine::product;
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -43,7 +44,6 @@ pub mod print_view;
 pub mod rules_editor;
 pub mod settings;
 pub mod slideshow_export;
-pub mod updates_ui;
 
 /// About dialog tabs: (widget id suffix, label). The credits come from `crate::credits`.
 pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "Contributors"), ("models", "Models")];
@@ -87,11 +87,7 @@ pub(crate) const WELCOME_PAGES: [(&str, &str, &str); 6] = [
         "Open a photo to develop it: exposure, colour, detail and masks, all non-destructive. Use View › Before/After Side by Side to compare before and after.",
         "View › Detail View.",
     ),
-    (
-        "Cull a shoot",
-        "Assisted Culling scores focus and exposure, finds bursts, and flags blurry shots as rejects, so the keepers surface fast.",
-        "Photo › Assisted Culling…",
-    ),
+    ("Cull a shoot", "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.", "Photo › Assisted Culling…"),
     (
         "Share your work",
         "Export renders JPEG, PNG, TIFF, WebP and more, sized as you like; Print lays a photo out on a page as PDF.",
@@ -1459,7 +1455,8 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
     CACHE.with_borrow_mut(|cache| match cache {
         Some((cached, blocks)) if *cached == language => blocks.clone(),
         _ => {
-            let blocks: std::rc::Rc<[WhatsNewBlock]> = whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(crate::i18n::tr(line))).into();
+            let blocks: std::rc::Rc<[WhatsNewBlock]> =
+                whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(&product::named(crate::i18n::tr(line)))).into();
             *cache = Some((language, blocks.clone()));
             blocks
         }
@@ -1470,6 +1467,13 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
 fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::WhatsNew = dlg else { return };
+    let whose = crate::i18n::tr_format!(
+        "{app} is based on {other}. These are the notes of {other}'s releases.",
+        app = product::NAME,
+        other = product::UPSTREAM
+    );
+    ui.label(egui::RichText::new(whose).color(t.text));
+    ui.add_space(gap.item);
     egui::ScrollArea::vertical().max_height(list_height(ui, 460.0)).auto_shrink([false, true]).show(ui, |ui| {
         for block in whats_new_cached().iter() {
             match block {
@@ -2520,15 +2524,11 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
         None => crate::channel::display_version(),
     };
     let info = AboutInfo::new(crate::channel::name(), crate::i18n::tr("A clean-room, pure-Rust photo library and raw developer."), version)
-        .community(AboutLink::new(crate::i18n::tr("Join the ArtCraft Discord"), crate::links::DISCORD))
-        .links([
-            AboutLink::new(crate::i18n::tr("LightCraft website"), crate::links::APP_PAGE),
-            AboutLink::new(crate::i18n::tr("Source code on GitHub"), crate::links::GITHUB),
-            AboutLink::new(crate::i18n::tr("ArtCraft — more creative apps"), crate::links::WEBSITE),
-        ])
-        .built_with(crate::i18n::tr_format!(
-            "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
-            crate::theme::font_credits(app.chinese_font.is_some())
+        .links([AboutLink::new(crate::i18n::tr("Source code on GitHub"), product::WEBSITE)])
+        .built_with(format!(
+            "{}. {}",
+            crate::i18n::tr(product::CREDIT),
+            crate::i18n::tr_format!("MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.", crate::theme::font_credits(app.chinese_font.is_some()))
         ));
     // The app owns the open state. An unbound dialog remembers that OK closed it and opens only a backdrop next time.
     let dialog = AboutDialog::new(&info, credits::framework_credits()).opened(Bind::given(true));

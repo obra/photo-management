@@ -228,7 +228,7 @@ as described below, then run:
 
 ```sh
 cargo build --release --locked -p lightcraft-segment --bin lightcraft-sam3-worker
-target/release/lightcraft-sam3-worker "$HOME/Library/Application Support/LightCraft/models/sam3" 127.0.0.1:8793
+target/release/lightcraft-sam3-worker "$HOME/Library/Application Support/org.teststrip.Teststrip/models/sam3" 127.0.0.1:8793
 ```
 
 On the editing computer, start an SSH tunnel in one terminal and LightCraft in another:
@@ -293,8 +293,8 @@ The model is fetched from an ordered list of mirrors: base URLs where `<base>/mo
 
 1. `LIGHTCRAFT_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
 2. the file `models/sam3-mirrors.txt` in LightCraft's settings folder (one URL per line, `#`
-   comments) — `~/Library/Application Support/LightCraft/` (macOS), `%APPDATA%\LightCraft\`
-   (Windows), `~/.config/lightcraft/` (Linux);
+   comments) — `~/Library/Application Support/org.teststrip.Teststrip/` (macOS), `%APPDATA%\Teststrip\`
+   (Windows), `~/.config/teststrip/` (Linux);
 3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`.
 
 > **Maintainers:** the built-in list is **empty** until LightCraft's own CDN locations exist

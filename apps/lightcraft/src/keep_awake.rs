@@ -11,6 +11,7 @@
 //! `beginActivityWithOptions:reason:` would need `endActivity:`, an `unsafe` method, and this crate forbids `unsafe`.
 //! Activities belong to the process, not to the thread that began them.
 
+use lightcraft_engine::product::NAME;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use block2::RcBlock;
@@ -95,7 +96,7 @@ mod tests {
 
     #[test]
     fn a_hold_shows_in_the_power_assertions_until_it_is_dropped() {
-        let reason = format!("LightCraft test hold {}", std::process::id());
+        let reason = format!("{NAME} test hold {}", std::process::id());
         let mut hold = None;
         assert!(begin(&reason, &mut hold), "the helper thread starts");
         assert!(wait_for(&reason, true), "pmset lists the activity while the hold lives");
@@ -105,8 +106,8 @@ mod tests {
 
     #[test]
     fn a_new_reason_replaces_the_old_one() {
-        let first = format!("LightCraft first hold {}", std::process::id());
-        let second = format!("LightCraft second hold {}", std::process::id());
+        let first = format!("{NAME} first hold {}", std::process::id());
+        let second = format!("{NAME} second hold {}", std::process::id());
         let mut hold = None;
         assert!(begin(&first, &mut hold));
         assert!(wait_for(&first, true));

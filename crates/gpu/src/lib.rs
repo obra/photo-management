@@ -104,6 +104,9 @@ fn mark_broken(reason: &str) {
     BROKEN.store(true, Ordering::Relaxed);
 }
 
+/// Why GPU work is refused once the process is ending.
+const CLOSING: &str = concat!(lightcraft_product::name!(), " is closing");
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn record_fallback(reason: String) {
     *LAST_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
@@ -120,7 +123,7 @@ pub fn unavailable_reason() -> Option<String> {
         return Some("disabled by the GPU rendering preference (app.gpu)".into());
     }
     if shutting_down() {
-        return Some("LightCraft is closing".into());
+        return Some(CLOSING.into());
     }
     if BROKEN.load(Ordering::Relaxed) {
         let r = BROKEN_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "device error".into());
@@ -868,7 +871,7 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
     if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return Err("GPU rendering is off".into());
     }
-    let _work = exit::enter().ok_or("LightCraft is closing")?;
+    let _work = exit::enter().ok_or(CLOSING)?;
     let mut declined = None;
     let g = GPU.get_or_init(|| {
         let adopted = if info.device_type == wgpu::DeviceType::Cpu {

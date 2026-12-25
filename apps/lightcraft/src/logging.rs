@@ -2,9 +2,9 @@
 //!
 //! It replaces the stderr-only `StderrLog` that `main.rs` used to install. A launch from a
 //! desktop menu or the Dock has no terminal, so the file is what a bug report can attach:
-//! `<settings folder>/logs/lightcraft.log`, next to `ui.json` (`config_dir` in `main.rs`; Linux
-//! `$XDG_CONFIG_HOME/lightcraft/logs`, by default `~/.config/lightcraft/logs`). Never in the
-//! library folder. Each start moves the previous log to `lightcraft.1.log` (and that one to `.2`),
+//! `<settings folder>/logs/teststrip.log`, next to `ui.json` (`config_dir` in `main.rs`; Linux
+//! `$XDG_CONFIG_HOME/teststrip/logs`, by default `~/.config/teststrip/logs`). Never in the
+//! library folder. Each start moves the previous log to `teststrip.1.log` (and that one to `.2`),
 //! so the log of a run that crashed survives the next launch. Runs with `LIGHTCRAFT_NO_PREFS`
 //! (tests, scripts) log to standard error only, so they don't rotate away the user's own logs.
 //!
@@ -20,7 +20,7 @@
 //! written leaves standard error as the only sink. Panics that escape everything are added to the
 //! file by [`AppLogger::record_panic`] (the default hook already printed them on standard error).
 //!
-//! This is the desktop app's logger only; `lightcraft-cli` doesn't share a process with it.
+//! This is the desktop app's logger only; `teststrip-cli` doesn't share a process with it.
 
 use std::fs::File;
 use std::io::Write;
@@ -28,11 +28,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError, TryLockError};
 use std::time::SystemTime;
 
+use lightcraft_engine::product;
 use log::LevelFilter;
 
 /// The current log file's name inside the log folder.
-pub const LOG_FILE: &str = "lightcraft.log";
-/// How many previous logs are kept (`lightcraft.1.log` … `lightcraft.<KEEP>.log`).
+pub const LOG_FILE: &str = concat!(product::program!(), ".log");
+/// How many previous logs are kept (`teststrip.1.log` … `teststrip.<KEEP>.log`).
 pub const KEEP: usize = 2;
 /// The log file stops growing past this size (a runaway warning can't fill the disk).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -146,7 +147,7 @@ fn utc_parts(secs: i64, nanos: u32) -> (i64, chrono::NaiveDateTime) {
 }
 
 fn numbered(dir: &Path, n: usize) -> PathBuf {
-    if n == 0 { dir.join(LOG_FILE) } else { dir.join(format!("lightcraft.{n}.log")) }
+    if n == 0 { dir.join(LOG_FILE) } else { dir.join(format!("{}.{n}.log", product::PROGRAM)) }
 }
 
 /// Shift the previous logs up one (`.log` → `.1.log` → … → `.<KEEP>.log`, the oldest dropped)
@@ -342,7 +343,7 @@ pub fn install() -> Option<&'static AppLogger> {
 }
 
 /// Chain a panic hook after the current one (the engine guard's when there is a crash log: standard
-/// error plus `lightcraft-panics.log` in the settings folder) that also puts the panic in the log file.
+/// error plus `teststrip-panics.log` in the settings folder) that also puts the panic in the log file.
 pub fn record_panics(logger: &'static AppLogger) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

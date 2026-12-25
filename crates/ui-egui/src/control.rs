@@ -173,6 +173,7 @@ pub fn all_commands(app: &LightcraftApp) -> Value {
         .collect();
     for (id, label, sc, menu) in crate::menus::ui_commands() {
         let sc = crate::shortcuts::binding(keymap, id, *sc);
+        let label = lightcraft_engine::product::named(label);
         v.push(json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true}));
     }
     Value::Array(v)
@@ -866,7 +867,9 @@ pub const NO_EXPORT_FOLDER: &str = "Choose an export folder first.";
 /// when `USERPROFILE` isn't set. Empty only when there is neither a Pictures folder nor a home
 /// folder: the export then asks for a folder ([`NO_EXPORT_FOLDER`]) instead of writing anywhere.
 pub fn default_export_dir() -> String {
-    lightcraft_engine::library::pictures_folder().map(|p| p.join("LightCraft Exports").to_string_lossy().into_owned()).unwrap_or_default()
+    lightcraft_engine::library::pictures_folder()
+        .map(|p| p.join(concat!(lightcraft_engine::product::name!(), " Exports")).to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The selection in export order, used for both immediate and deferred exports.

@@ -34,9 +34,10 @@ impl WindowBackend {
         (self == Self::WaylandFallback).then(|| {
             Notice::new(
                 GRAPHICS_PROBLEM,
-                lightcraft_ui_egui::i18n::tr(
-                    "LightCraft could not reach the X server, so it opened on Wayland. Dropping files from a file manager does not work in this session; use Import instead.",
-                ),
+                lightcraft_ui_egui::i18n::tr(concat!(
+                    lightcraft_engine::product::name!(),
+                    " could not reach the X server, so it opened on Wayland. Dropping files from a file manager does not work in this session; use Import instead.",
+                )),
             )
         })
     }

@@ -14,7 +14,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, IdbDatabase};
 
-const IDB_NAME: &str = "lightcraft";
+const IDB_NAME: &str = "teststrip";
 const IDB_STORE: &str = "files";
 
 #[derive(Clone)]
