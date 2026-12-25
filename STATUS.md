@@ -1,6 +1,6 @@
 # Teststrip: status and handover
 
-*As of 25 December 2026. Work is paused.*
+*As of 25 December 2026 (evening). Work has resumed; foundation #1 is verified and integrated.*
 
 Teststrip is a photo manager for a lifetime of pictures: a million raws and JPEGs, many of them shot in bursts, most of them never culled.
 (Culling is choosing the frames to keep and rejecting the rest.)
@@ -10,10 +10,9 @@ of bursts, speed at a million photos, and safety for the files themselves.
 
 **Where it stands, in short**
 
-- `main` holds only this file and a README. All code is in six open draft pull requests.
-- The plan has four stages: foundations, engine, interface, proof. Only the foundations have been started: **two of seven parts are finished**, five are
-  written but not ready to merge.
-- **Nothing new is visible in the app yet.** Build it today and you get LightCraft, working. The new screens exist only as a design.
+- `main` contains the LightCraft import, Teststrip design, culling logic and preview packs. The five remaining foundation pull requests are still open pending the combined gate.
+- All five remaining foundation branches have received review fixes. The integrated catalog gate passed on Linux; the full combined [CI run](https://github.com/obra/photo-management/actions/runs/51867666221) is still running.
+- Engine and interface implementation is underway on the private integration branch `dot/stage-wave3-next`. The app itself is not yet verified; the temporary validation PRs are not product merges.
 
 New here? Read this page, then go to [Start from zero](#start-from-zero).
 
@@ -21,12 +20,12 @@ New here? Read this page, then go to [Start from zero](#start-from-zero).
 
 | What | Where | State |
 |---|---|---|
-| The main line: LightCraft, the design, culling logic, preview storage | [#1](https://github.com/obra/photo-management/pull/1), branch `claude/lucid-cray-w0bqot` | Finished. Lint errors in five LightCraft test files must be fixed before CI can pass |
-| Name, icon, folders, packages | [#2](https://github.com/obra/photo-management/pull/2), `paused/brand` | Nearly done, not reviewed |
-| Catalog storage | [#3](https://github.com/obra/photo-management/pull/3), `paused/store` | Built, review half done |
-| Search, lists, stacks, raw+JPEG pairs | [#4](https://github.com/obra/photo-management/pull/4), `paused/query` | Fast lists built and measured, the rest written; nothing reviewed |
-| Adding whole drives | [#5](https://github.com/obra/photo-management/pull/5), `paused/ingest` | Nearly complete, two serious bugs, not reviewed |
-| Measuring focus, shake, light and faces | [#6](https://github.com/obra/photo-management/pull/6), `paused/reads` | Being reworked, 5 tests fail |
+| The main line: LightCraft, the design, culling logic, preview storage | [#1](https://github.com/obra/photo-management/pull/1), `main` | Merged with full ancestry; [Linux lint and all four test shards passed](https://github.com/obra/photo-management/actions/runs/51861382341) |
+| Name, icon, folders, packages | [#2](https://github.com/obra/photo-management/pull/2), `paused/brand` | Review fixes pushed; combined CI pending |
+| Catalog storage | [#3](https://github.com/obra/photo-management/pull/3), `paused/store` | Review fixes and focused catalog tests passed; combined CI pending |
+| Search, lists, stacks, raw+JPEG pairs | [#4](https://github.com/obra/photo-management/pull/4), `paused/query` | Review fixes, randomized smart-album regression and catalog gate passed; combined CI pending |
+| Adding whole drives | [#5](https://github.com/obra/photo-management/pull/5), `paused/ingest` | Review fixes and focused ingest tests passed; combined CI pending |
+| Measuring focus, shake, light and faces | [#6](https://github.com/obra/photo-management/pull/6), `paused/reads` | Native focused tests passed; combined CI pending |
 | Plans, research, audits, measurements | [`paused/notes`](https://github.com/obra/photo-management/tree/paused/notes) | Reference only, never merged |
 
 The document that rules them all is
@@ -43,7 +42,7 @@ need more than 20 GB). On Linux the window also needs a few system libraries. On
 
 ```sh
 git clone https://github.com/obra/photo-management && cd photo-management
-git switch claude/lucid-cray-w0bqot      # until #1 is merged; after that, stay on main
+git switch main                         # foundations are being merged here
 cargo run --release -p lightcraft -- --memory   # demo photos, saves nothing
 ```
 
@@ -86,20 +85,13 @@ python3 tools/make_shoot.py my-shoot one.jpg two.jpg three.jpg
 
 ### 3. Do, in this order
 
-1. **Get #1 through CI and merge it.** CI has never run on it.
-   - Expect the lint job to fail first: with a current Rust, about 20 `drop_non_drop` errors in five LightCraft test files under `crates/ui-egui/src`
-     (`icon_button_tests.rs`, `tests_text_button.rs`, `interaction_tests.rs`, `history_sdk_action_tests.rs`, `point_color_controls_tests.rs`). Fix those lines;
-     do not switch the lint off. Until then `cargo xtask ci` stops there, before any test.
-   - To start CI, mark the pull request ready, or add a label called `ci` (create it first). Do one of the two. **A new push does not start CI again**:
-     remove the label and add it again. Each start runs five jobs, up to an hour each, on the owner's GitHub Actions minutes, so ask first.
-   - The four test jobs may run out of memory or disk on GitHub's small machines for private repositories. If a job dies without a failed test, that is the
-     likely reason. Then use a larger runner, or run `cargo xtask ci` on a computer with 16 GB.
-   - Merge with **"Create a merge commit"**. Squashing would drop LightCraft's 12,000 commits, so later fixes from LightCraft could no longer be merged,
-     and the other five pull requests would conflict.
+1. **Get #1 through CI and merge it. Done.** The lint fixes and all four Linux test shards passed. The true merge commit preserves LightCraft's full history.
+   - To start CI for later drafts, mark the pull request ready, or add the `ci` label. Do one of the two. **A new push does not start CI again**:
+     remove the label and add it again. Each full start runs five jobs, which can take well over an hour on small runners.
 2. **Finish and merge the five foundation parts**, one at a time: #2, #3, #4, #5. #6 can go in at any point before `survey` needs it, since nothing
    conflicts with it. Each pull request has a checklist, and each still needs a review. After each merge, bring `main` into the next branch. (Some audits suggest
    another order; this one replaces it.) In #3, opening libraries in the background and the commands for earlier states can wait for `shell` and `archive`.
-3. **Build the engine**, then **the interface**, then **prove it**. See [What is planned](#what-is-planned).
+3. **Build the engine**, then **the interface**, then **prove it**. Work is underway on `dot/stage-wave3-next`, with source-only and tested components clearly distinguished. See [What is planned](#what-is-planned).
 
 The best first task for a newcomer is **#2**: the open items are small, and it teaches you the layout of the code. The review is its largest item, and someone
 else should do it. Its questions for the owner need not hold it up. Until there is an answer, stop using `LIGHTCRAFT_LIBRARY` (one line in `library_override()`), which is

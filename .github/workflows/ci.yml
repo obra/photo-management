@@ -1,0 +1,42 @@
+name: CI
+
+# One plain Linux gate. The upstream project's release, nightly, signing and multi-platform workflows depend on its own
+# shared actions and secrets, so they are not kept here. It does not run on draft pull requests: a cold build of this
+# workspace takes most of an hour.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [ready_for_review, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Any label starts this workflow; one other than `ci` gets a group of its own, so it does not cancel a run.
+concurrency:
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci' && format('-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["--lint", "--shard 1/4", "--shard 2/4", "--shard 3/4", "--shard 4/4"]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_TEST_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show && rustup target add wasm32-unknown-unknown
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - run: cargo xtask ci ${{ matrix.leg }}
