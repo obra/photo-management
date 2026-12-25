@@ -1097,20 +1097,22 @@ pub fn sidecar_packet_with(
         }
     }
     let packet = lightcraft_meta::write_xmp_lc(&meta, &lc);
-    // Old Teststrip accepts only pick/reject strings, not "none". Remove its
-    // stale attributes on save, and write only representable quarter turns.
-    let mut attrs = format!(" xmlns:ts=\"{}\" xmlns:xmpDM=\"{}\"", lightcraft_meta::TS_NS, lightcraft_meta::DM_NS);
+    // Emit managed properties as RDF elements so the generic merge reader
+    // can carry them into existing packets, including aliases. Old Teststrip
+    // accepts only pick/reject strings, not "none"; omit the latter.
+    let attrs = format!(" xmlns:ts=\"{}\" xmlns:xmpDM=\"{}\"", lightcraft_meta::TS_NS, lightcraft_meta::DM_NS);
+    let mut elements = String::new();
     if p.flag != Flag::None {
-        attrs += &format!(" ts:Pick=\"{flag}\"");
+        elements += &format!("<ts:Pick>{flag}</ts:Pick>\n");
     }
     let pick = match p.flag {
         Flag::Pick => 1,
         Flag::Reject => -1,
         Flag::None => 0,
     };
-    attrs += &format!(" xmpDM:pick=\"{pick}\"");
+    elements += &format!("<xmpDM:pick>{pick}</xmpDM:pick>\n");
     if p.flag == Flag::Pick {
-        attrs += " xmpDM:good=\"True\"";
+        elements += "<xmpDM:good>True</xmpDM:good>\n";
     }
     use lightcraft_meta::Orientation;
     if let Some(degrees) = match p.develop.orientation {
@@ -1119,9 +1121,13 @@ pub fn sidecar_packet_with(
         Orientation::Rotate270 => Some(270),
         _ => None,
     } {
-        attrs += &format!(" ts:Rotation=\"{degrees}\"");
+        elements += &format!("<ts:Rotation>{degrees}</ts:Rotation>\n");
     }
-    packet.replacen("<rdf:Description", &format!("<rdf:Description{attrs}"), 1)
+    packet.replacen("<rdf:Description", &format!("<rdf:Description{attrs}"), 1).replacen(
+        "</rdf:Description>",
+        &format!("{elements}</rdf:Description>"),
+        1,
+    )
 }
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
