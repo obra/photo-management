@@ -1,16 +1,17 @@
-//! A flat, descriptor-relative catalog journal store for restricted automation.
+//! A descriptor-relative catalog journal store for restricted automation.
 //! Existing libraries are read-only until the current-format catalog has been validated.
-//! No segments, migrations, repairs, arbitrary preferences, or background file writers.
+//! Only the native generated segment namespace; no migration/repair, arbitrary preferences,
+//! or background file writers.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::catalog::{
-    Store,
+    SEGMENTS_FOLDER, Store,
     journal::{LOG, SNAPSHOT, VERSION},
     lock::LOCK,
 };
@@ -20,7 +21,8 @@ use serde::Deserialize;
 
 use super::{MAX_FILE_BYTES, Root};
 
-const SEGMENTS: &str = "segments";
+const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+const MAX_SEGMENT_ENTRIES: usize = 100_000;
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -40,6 +42,7 @@ struct LockedDirectory {
     fd: OwnedFd,
     path: PathBuf,
     lock: File,
+    segments: Mutex<Option<Arc<OwnedFd>>>,
     writable: AtomicBool,
 }
 
@@ -57,6 +60,33 @@ pub(super) struct ConfinedStore {
     existing: bool,
 }
 
+// Native writer emits <index>-<seq>[-<copy>].seg, tables-<seq>, point-<seq>
+// and kept-<seq>. Arbitrary names in a manifest are not capabilities.
+fn segment_name(name: &str) -> io::Result<()> {
+    let valid = || {
+        if name.len() > 128 {
+            return false;
+        }
+        let Some(stem) = name.strip_suffix(".seg") else { return false };
+        let mut fields = stem.split('-');
+        let Some(first) = fields.next() else { return false };
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok();
+        if !(number(first) || matches!(first, "tables" | "point" | "kept")) {
+            return false;
+        }
+        if !fields.next().is_some_and(number) {
+            return false;
+        }
+        if let Some(copy) = fields.next() {
+            if !number(copy) {
+                return false;
+            }
+        }
+        fields.next().is_none()
+    };
+    if valid() { Ok(()) } else { Err(other("invalid native segment file name")) }
+}
+
 fn entry(dir: &OwnedFd, name: &str) -> io::Result<Option<fs::Stat>> {
     flat(name)?;
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -71,6 +101,24 @@ fn regular(dir: &OwnedFd, name: &str) -> io::Result<bool> {
         Some(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile && info.st_nlink == 1 => Ok(true),
         Some(_) => Err(other(format!("{name} is not a single-link regular file; symlinks, hard links, and special files are refused"))),
         None => Ok(false),
+    }
+}
+
+fn named_file(dir: &OwnedFd, name: &str, held: &File) -> io::Result<()> {
+    let md = held.metadata()?;
+    let named = entry(dir, name)?;
+    if md.is_file()
+        && md.nlink() == 1
+        && named.is_some_and(|i| {
+            FileType::from_raw_mode(i.st_mode) == FileType::RegularFile
+                && i.st_nlink == 1
+                && i.st_dev as u64 == md.dev()
+                && i.st_ino as u64 == md.ino()
+        })
+    {
+        Ok(())
+    } else {
+        Err(other(format!("confined {name} was replaced or linked")))
     }
 }
 
@@ -121,15 +169,29 @@ impl ConfinedStore {
             return Err("read/write roots do not reach the same library directory".into());
         }
         let display = PathBuf::from(write.path(&write_parts)?);
+        if entry(&w, "catalog.backup-owner").map_err(super::error)?.is_some() {
+            return Err("a catalog archive backup is not an editable library".into());
+        }
         // Use the native library's lock file and OS advisory lock, so an ordinary desktop/CLI
         // opener cannot race this catalog. Keep the descriptor for the journal's full lifetime.
         let lock = open_regular(&w, LOCK, OFlags::RDWR | OFlags::CREATE).map_err(super::error)?;
         lock.try_lock().map_err(|e| format!("cannot exclusively lock confined library: {e}"))?;
+        named_file(&w, LOCK, &lock).map_err(super::error)?;
+        if entry(&w, "catalog.backup-owner").map_err(super::error)?.is_some() {
+            return Err("a catalog archive backup is not an editable library".into());
+        }
         let snapshot = bounded_read(&w, SNAPSHOT).map_err(super::error)?;
         let log = bounded_read(&w, LOG).map_err(super::error)?;
-        if entry(&w, SEGMENTS).map_err(super::error)?.is_some() {
-            return Err("segmented catalogs are not yet supported by confined automation".into());
+        if entry(&w, "segments").map_err(super::error)?.is_some() {
+            return Err("unknown legacy segments layout".into());
         }
+        let segments = match entry(&w, SEGMENTS_FOLDER).map_err(super::error)? {
+            None => None,
+            Some(info) if FileType::from_raw_mode(info.st_mode) == FileType::Directory => {
+                Some(Arc::new(fs::openat(&w, SEGMENTS_FOLDER, DIR_FLAGS, Mode::empty()).map_err(super::error)?))
+            }
+            _ => return Err("linked or invalid catalog segment directory".into()),
+        };
         let existing = snapshot.is_some();
         if let Some(bytes) = &snapshot {
             #[derive(Deserialize)]
@@ -153,7 +215,13 @@ impl ConfinedStore {
                 }
             }
         }
-        Ok(Self { inner: Arc::new(LockedDirectory { fd: w, path: display, lock, writable: AtomicBool::new(!existing) }), existing })
+        let mut store = Self {
+            inner: Arc::new(LockedDirectory { fd: w, path: display, lock, segments: Mutex::new(segments), writable: AtomicBool::new(!existing) }),
+            existing,
+        };
+        // Reject linked segment entries even if not named by the current manifest.
+        store.list(SEGMENTS_FOLDER).map_err(super::error)?;
+        Ok(store)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -167,10 +235,48 @@ impl ConfinedStore {
     }
     fn writable(&self) -> io::Result<()> {
         if self.inner.writable.load(Ordering::SeqCst) {
-            Ok(())
+            named_file(&self.inner.fd, LOCK, &self.inner.lock)
         } else {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "catalog validation pending; migration and repair are not allowed"))
         }
+    }
+
+    // Preserve the segment directory descriptor for the life of the journal. Its name must
+    // still identify the same directory; refuse after a move or replacement.
+    fn segment_dir(&self, create: bool) -> io::Result<Option<Arc<OwnedFd>>> {
+        let mut held = self.inner.segments.lock().map_err(|_| other("confined segment lock poisoned"))?;
+        let parent = &self.inner.fd;
+        let info = entry(parent, SEGMENTS_FOLDER)?;
+        if let Some(existing) = held.as_ref() {
+            let pinned = fs::fstat(existing.as_ref())?;
+            if !info
+                .is_some_and(|i| FileType::from_raw_mode(i.st_mode) == FileType::Directory && (i.st_dev, i.st_ino) == (pinned.st_dev, pinned.st_ino))
+            {
+                return Err(other("confined segment directory was replaced or moved"));
+            }
+            return Ok(Some(Arc::clone(existing)));
+        }
+        if info.is_some() {
+            return Err(other("unexpected segment directory appeared"));
+        }
+        if !create {
+            return Ok(None);
+        }
+        self.writable()?;
+        fs::mkdirat(parent, SEGMENTS_FOLDER, PRIVATE | Mode::XUSR)?;
+        fs::fsync(parent)?;
+        let dir = Arc::new(fs::openat(parent, SEGMENTS_FOLDER, DIR_FLAGS, Mode::empty())?);
+        *held = Some(Arc::clone(&dir));
+        Ok(Some(dir))
+    }
+    fn segment_path<'a>(&self, name: &'a str) -> io::Result<Option<(&'a str, Arc<OwnedFd>)>> {
+        let Some((folder, file)) = name.split_once('/') else { return Ok(None) };
+        if folder != SEGMENTS_FOLDER {
+            return Err(other("unsupported catalog subdirectory"));
+        }
+        segment_name(file)?;
+        let dir = self.segment_dir(false)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "segment directory is missing"))?;
+        Ok(Some((file, dir)))
     }
 
     // Write a complete private temporary file and atomically rename to the catalog name inside
@@ -194,10 +300,14 @@ impl ConfinedStore {
             let result = file
                 .write_all(bytes)
                 .and_then(|()| file.sync_all())
+                .and_then(|()| self.writable())
+                .and_then(|()| named_file(dir, &temp, &file))
                 .and_then(|()| regular(dir, name).map(drop))
                 .and_then(|()| fs::renameat(dir, &temp, dir, name).map_err(io::Error::from))
-                .and_then(|()| fs::fsync(dir).map_err(io::Error::from));
-            if result.is_err() {
+                .and_then(|()| named_file(dir, name, &file))
+                .and_then(|()| fs::fsync(dir).map_err(io::Error::from))
+                .and_then(|()| self.writable());
+            if result.is_err() && named_file(dir, &temp, &file).is_ok() {
                 let _ = fs::unlinkat(dir, &temp, AtFlags::empty());
             }
             return result;
@@ -208,53 +318,142 @@ impl ConfinedStore {
 
 impl Store for ConfinedStore {
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        bounded_read(&self.inner.fd, name)
+        named_file(&self.inner.fd, LOCK, &self.inner.lock)?;
+        match self.segment_path(name) {
+            Ok(Some((file, dir))) => bounded_read(dir.as_ref(), file),
+            Ok(None) => bounded_read(&self.inner.fd, name),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
     fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
-        if !regular(&self.inner.fd, name)? {
+        named_file(&self.inner.fd, LOCK, &self.inner.lock)?;
+        let segment = match self.segment_path(name) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let (dir, file) = segment.as_ref().map_or((&self.inner.fd, name), |(file, dir)| (dir.as_ref(), *file));
+        if !regular(dir, file)? {
             return Ok(None);
         }
-        Ok(Some(open_regular(&self.inner.fd, name, OFlags::RDONLY)?.metadata()?.len()))
+        Ok(Some(open_regular(dir, file, OFlags::RDONLY)?.metadata()?.len()))
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.atomic(name, data)
     }
+    fn appends_in_place(&self) -> bool {
+        false
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.writable()?;
-        let mut f = open_regular(&self.inner.fd, name, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?;
-        if f.metadata()?.len().saturating_add(data.len() as u64) > MAX_FILE_BYTES {
+        // Replace, never append through an extant inode that may be linked elsewhere.
+        let mut old = bounded_read(&self.inner.fd, name)?.unwrap_or_default();
+        if (old.len() as u64).saturating_add(data.len() as u64) > MAX_FILE_BYTES {
             return Err(other("confined catalog log exceeds 512 MiB"));
         }
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::fsync(&self.inner.fd)?;
-        Ok(())
+        old.extend_from_slice(data);
+        self.atomic(name, &old)
     }
     fn truncate(&mut self, name: &str, len: u64) -> io::Result<()> {
         self.writable()?;
-        let f = match open_regular(&self.inner.fd, name, OFlags::WRONLY) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if len > f.metadata()?.len() {
+        let Some(mut old) = bounded_read(&self.inner.fd, name)? else { return Ok(()) };
+        if len > old.len() as u64 {
             return Err(other("refusing to extend confined catalog while truncating"));
         }
-        f.set_len(len)?;
-        f.sync_all()
+        old.truncate(len as usize);
+        self.atomic(name, &old)
     }
     fn remove(&mut self, name: &str) -> io::Result<()> {
         self.writable()?;
-        if regular(&self.inner.fd, name)? {
-            fs::unlinkat(&self.inner.fd, name, AtFlags::empty())?;
+        let segment = match self.segment_path(name) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let (dir, file) = segment.as_ref().map_or((&self.inner.fd, name), |(file, dir)| (dir.as_ref(), *file));
+        if regular(dir, file)? {
+            fs::unlinkat(dir, file, AtFlags::empty())?;
         }
-        fs::fsync(&self.inner.fd)?;
+        fs::fsync(dir)?;
         Ok(())
     }
     fn describe(&self) -> String {
-        format!("confined flat catalog at {}", self.inner.path.display())
+        format!("confined catalog at {}", self.inner.path.display())
+    }
+    fn supports_folders(&self) -> bool {
+        true
+    }
+    fn create_folder(&mut self, folder: &str) -> io::Result<()> {
+        self.writable()?;
+        if folder != SEGMENTS_FOLDER {
+            return Err(other("unsupported catalog subdirectory"));
+        }
+        let _ = self.segment_dir(true)?;
+        Ok(())
+    }
+    fn list(&mut self, folder: &str) -> io::Result<Vec<(String, u64)>> {
+        if folder != SEGMENTS_FOLDER {
+            return Err(other("unsupported catalog subdirectory"));
+        }
+        let Some(dir) = self.segment_dir(false)? else { return Ok(Vec::new()) };
+        let mut result = Vec::new();
+        let mut entries = Dir::read_from(dir.as_ref())?;
+        let mut count = 0usize;
+        while let Some(e) = entries.read() {
+            let e = e?;
+            count += 1;
+            if count > MAX_SEGMENT_ENTRIES {
+                return Err(other("confined segment directory contains too many entries"));
+            }
+            let bytes = e.file_name().to_bytes();
+            if !bytes.ends_with(b".seg") {
+                continue;
+            }
+            let name = e.file_name().to_str().map_err(other)?;
+            segment_name(name)?;
+            if regular(dir.as_ref(), name)? {
+                let length = open_regular(dir.as_ref(), name, OFlags::RDONLY)?.metadata()?.len();
+                if length > MAX_FILE_BYTES {
+                    return Err(other("confined segment exceeds 512 MiB"));
+                }
+                result.push((name.to_owned(), length));
+            }
+        }
+        Ok(result)
+    }
+    fn write_new_file(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
+        self.writable()?;
+        if data.len() as u64 > MAX_FILE_BYTES {
+            return Err(other("confined segment exceeds 512 MiB"));
+        }
+        let (name, dir) = self.segment_path(name)?.ok_or_else(|| other("an immutable segment path is required"))?;
+        let mut f = open_regular(dir.as_ref(), name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+        // A crash may leave an unreferenced partial file, but the journal never publishes
+        // its manifest before all referenced segment files are durable.
+        let result = named_file(dir.as_ref(), name, &f)
+            .and_then(|()| f.write_all(data))
+            .and_then(|()| f.sync_all())
+            .and_then(|()| named_file(dir.as_ref(), name, &f))
+            .and_then(|()| self.writable());
+        if result.is_err() && named_file(dir.as_ref(), name, &f).is_ok() {
+            let _ = fs::unlinkat(dir.as_ref(), name, AtFlags::empty());
+        }
+        result
+    }
+    fn sync_folder(&mut self, folder: &str) -> io::Result<()> {
+        self.writable()?;
+        if folder != SEGMENTS_FOLDER {
+            return Err(other("unsupported catalog subdirectory"));
+        }
+        let dir = self.segment_dir(false)?.ok_or_else(|| other("segment directory is missing"))?;
+        fs::fsync(dir.as_ref())?;
+        Ok(())
     }
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {
+        if name == SEGMENTS_FOLDER {
+            return Ok(self.segment_dir(false)?.is_some());
+        }
         match entry(&self.inner.fd, name)? {
             None => Ok(false),
             Some(info) => match FileType::from_raw_mode(info.st_mode) {

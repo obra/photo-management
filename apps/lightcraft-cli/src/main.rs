@@ -50,8 +50,8 @@ USAGE:
         --keep-going      continue after a failed command
   lightcraft-cli mcp --automation-read-root DIR --automation-write-root DIR [OPTIONS] [FILES/FOLDERS…]
       Confined, headless MCP over stdio on Unix. Both absolute existing directories are required;
-      optional --library DIR must be inside both roots and contain a current flat catalog (or be empty);
-      live/remote windows and segmented catalogs are refused.
+      optional --library DIR must be inside both roots and contain a current catalog (or be empty);
+      live/remote windows are refused.
       Only reviewed commands and bounded file imports, rendering and PNG/JPEG exports are exposed.
         --headless        accepted for compatibility; the confined session is always headless
         --demo            start with the procedurally generated demo library
@@ -431,7 +431,7 @@ fn serve_confined_mcp(read: &str, write: &str, library: Option<&str>, demo: bool
     if let Some(path) = library {
         backend.open_library(path, demo)?;
     }
-    let mut warnings = vec!["Confined session: only listed commands and explicit add-in-place imports (no sidecars), bounded rendering and exact new PNG/JPEG exports are supported. Live windows, segmented catalogs, migration/repair, ingest, archive, and arbitrary filesystem commands are refused.".into()];
+    let mut warnings = vec!["Confined session: only listed commands and explicit add-in-place imports (no sidecars), bounded rendering and exact new PNG/JPEG exports are supported. Live windows, migration/repair, ingest, archive, and arbitrary filesystem commands are refused.".into()];
     if !files.is_empty() {
         let report = backend.import_files(&json!({"paths": files}))?;
         if report["rejected"].as_array().is_some_and(|r| !r.is_empty()) {

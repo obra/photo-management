@@ -1,4 +1,4 @@
-//! Restricted automation with optional flat catalog persistence. Hold directory capabilities and traverse every component
+//! Restricted automation with optional native catalog persistence. Hold directory capabilities and traverse every component
 //! using no-follow opens relative to an already-open directory. Arbitrary engine commands,
 //! remote windows, copying/moving, sidecars, and dynamic export locations
 //! are not exposed here until their filesystem operations can use the same capabilities.
@@ -203,7 +203,7 @@ const COMMANDS: &[&str] = &[
     "app.export",
 ];
 
-/// A capability-limited backend with optional flat catalog persistence.
+/// A capability-limited backend with optional native catalog persistence.
 pub struct Confined {
     read: Arc<Root>,
     write: Root,
@@ -233,7 +233,7 @@ impl Confined {
         Ok(Self { read, write, inner: Headless::new(session), persistent: false })
     }
 
-    /// A flat catalog must be explicitly selected within both roots. Validate every original
+    /// A catalog must be explicitly selected within both roots. Validate every original
     /// before adoption and enable journal writes only after all checks pass.
     pub fn open_library(&mut self, path: &str, demo: bool) -> Result<(), String> {
         if self.persistent {
@@ -277,8 +277,8 @@ impl Confined {
             })
             .map_err(error)?;
         self.inner.session.xmp.auto_write = false;
-        self.inner.session.persist().map_err(error)?;
         self.persistent = true;
+        self.inner.session.persist().map_err(error)?;
         Ok(())
     }
 
@@ -383,7 +383,7 @@ impl Confined {
 
 impl Backend for Confined {
     fn describe(&self) -> String {
-        if self.persistent { "confined flat catalog" } else { "confined in-memory" }.into()
+        if self.persistent { "confined persistent catalog" } else { "confined in-memory" }.into()
     }
     fn has_ui(&self) -> bool {
         false
@@ -394,7 +394,7 @@ impl Backend for Confined {
     fn agent_folders(&self) -> Value {
         json!({"read_folder": self.read.canonical, "write_folder": self.write.canonical, "confined": true,
             "persistent": self.persistent,
-            "note": "Automation using pinned roots. Only validated flat catalogs are supported. Live windows, segmented catalogs, ingest and arbitrary filesystem commands are unavailable."})
+            "note": "Automation using pinned roots. Only validated current-format catalogs are supported. Live windows, ingest and arbitrary filesystem commands are unavailable."})
     }
     fn allows_tool(&self, name: &str) -> bool {
         if let Some(id) = name.strip_prefix("cmd_") {
@@ -627,6 +627,115 @@ mod tests {
         std::fs::hard_link(hostile.join(SNAPSHOT), linked.join(SNAPSHOT)).unwrap();
         assert!(b.open_library(linked.to_str().unwrap(), false).is_err());
         drop(b);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn segmented_catalog_crosses_inline_threshold_and_reopens_safely() {
+        use lightcraft_engine::catalog::{
+            Photo, SEGMENTS_FOLDER,
+            journal::{Journal, SnapshotPolicy},
+        };
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let approved = root.join("read");
+        let lib = approved.join("segments-test");
+        std::fs::create_dir(&lib).unwrap();
+        let path = approved.to_str().unwrap();
+        let library = lib.to_str().unwrap();
+        let read = Root::new(path).unwrap();
+        let write = Root::new(path).unwrap();
+        let store = ConfinedStore::open(&read, &write, library).unwrap();
+        let (mut journal, mut cat, _) = Journal::open(Box::new(store)).unwrap();
+        let count = SnapshotPolicy::default().inline_settings + 1;
+        for n in 0..count {
+            let id = cat.alloc_photo_id();
+            let mut photo = Photo::new(id, Source::Demo { scene: n as u32 % 4 }, "demo", "PNG", 32, 32, "2026-12-25");
+            if n == 0 {
+                photo.meta.keywords = vec!["one\ntwo".into()];
+            }
+            cat.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        journal.snapshot(&cat).unwrap();
+        drop(journal);
+        let snapshot: Value = serde_json::from_slice(&std::fs::read(lib.join(SNAPSHOT)).unwrap()).unwrap();
+        assert!(snapshot["files"].is_array(), "real native segment threshold should produce a manifest");
+        let folder = lib.join(SEGMENTS_FOLDER);
+        assert!(folder.is_dir());
+        let mut b = Confined::new(path, path, false).unwrap();
+        b.open_library(library, false).unwrap();
+        assert_eq!(b.inner.session.catalog.len(), count);
+        let original = b.inner.session.catalog.photo(PhotoId(1)).unwrap();
+        assert_eq!(original.meta.keywords, ["one\ntwo"]); // no automatic catalog maintenance
+        let id = b.inner.session.catalog.photos().next().unwrap().id;
+        b.call("engine.execute", json!({"command":"photo.rate","params":{"ids":[id.0],"rating":5}})).unwrap();
+        b.inner.session.close_library().unwrap();
+        drop(b);
+        let mut b = Confined::new(path, path, false).unwrap();
+        b.open_library(library, false).unwrap();
+        assert_eq!(b.inner.session.catalog.photo(id).unwrap().rating, 5);
+        drop(b);
+
+        // A symlink at a generated name (even one not currently referenced) is refused.
+        let outside = root.join("other");
+        std::fs::write(&outside, b"not a segment").unwrap();
+        symlink(&outside, folder.join("point-999999.seg")).unwrap();
+        let mut b = Confined::new(path, path, false).unwrap();
+        assert!(b.open_library(library, false).is_err());
+        std::fs::remove_file(folder.join("point-999999.seg")).unwrap();
+        std::fs::hard_link(&outside, folder.join("point-999999.seg")).unwrap();
+        assert!(b.open_library(library, false).is_err());
+        std::fs::remove_file(folder.join("point-999999.seg")).unwrap();
+        // Simulate a partial immutable file left before manifest publication. Reopen uses
+        // the previous complete manifest, not the unreferenced file.
+        std::fs::write(folder.join("point-999999.seg"), b"partial").unwrap();
+        b.open_library(library, false).unwrap();
+        assert_eq!(b.inner.session.catalog.len(), count);
+        drop(b);
+
+        // A segmented manifest containing an outside reference is refused before adoption.
+        let hostile = approved.join("hostile-segmented");
+        std::fs::create_dir(&hostile).unwrap();
+        let store = ConfinedStore::open(&read, &write, hostile.to_str().unwrap()).unwrap();
+        let (mut journal, mut cat, _) = Journal::open(Box::new(store)).unwrap();
+        for n in 0..count {
+            let id = cat.alloc_photo_id();
+            let source =
+                if n == count - 1 { Source::File { path: outside.to_str().unwrap().to_owned() } } else { Source::Demo { scene: n as u32 % 4 } };
+            let photo = Photo::new(id, source, "fixture", "PNG", 32, 32, "2026-12-25");
+            cat.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        journal.snapshot(&cat).unwrap();
+        drop(journal);
+        let mut b = Confined::new(path, path, false).unwrap();
+        assert!(b.open_library(hostile.to_str().unwrap(), false).is_err());
+        assert_eq!(b.inner.session.catalog.len(), 0);
+        drop(b);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persistent_store_refuses_replaced_lease_and_archive_backup() {
+        use lightcraft_engine::catalog::lock::LOCK;
+        let root = fixture();
+        let approved = root.join("read");
+        let lib = approved.join("lease");
+        std::fs::create_dir(&lib).unwrap();
+        let path = approved.to_str().unwrap();
+        let read = Root::new(path).unwrap();
+        let write = Root::new(path).unwrap();
+        let mut store = ConfinedStore::open(&read, &write, lib.to_str().unwrap()).unwrap();
+        std::fs::rename(lib.join(LOCK), lib.join("displaced-lock")).unwrap();
+        std::fs::write(lib.join(LOCK), b"replacement").unwrap();
+        assert!(store.write_atomic(SNAPSHOT, b"must not publish").is_err());
+        assert!(!lib.join(SNAPSHOT).exists());
+        drop(store);
+
+        let backup = approved.join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("catalog.backup-owner"), b"owner").unwrap();
+        assert!(ConfinedStore::open(&read, &write, backup.to_str().unwrap()).is_err());
+        assert!(!backup.join(LOCK).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

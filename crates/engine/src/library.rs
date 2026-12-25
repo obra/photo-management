@@ -1176,11 +1176,16 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
-        self.open_library_in_checked(stores, seed_demo, |_, _| Ok(()))
+        if stores.on_disk {
+            return Err(EngineError::Other("Native libraries must be opened with the directory lock through open_library".to_string()));
+        }
+        self.open_stores(stores, seed_demo, &mut None, None)?;
+        self.loaded_report()
     }
 
     /// Open host-provided storage, validating the loaded catalog before adopting it.
-    /// The host must also prevent any migration/repair writes during the read if required.
+    /// Skips automatic catalog maintenance; the host must also prevent migration/repair
+    /// writes during the read if required.
     pub fn open_library_in_checked(
         &mut self,
         stores: LibraryStores,
@@ -1193,7 +1198,7 @@ impl Session {
         self.save_before_switch()?;
         let read = stores.read(self.denoise.models_dir.as_deref(), &Arc::default())?;
         validate(&read.catalog, &read.report)?;
-        self.adopt(read, seed_demo, &mut None, None)?;
+        self.adopt_with_maintenance(read, seed_demo, &mut None, None, false)?;
         self.loaded_report()
     }
 
@@ -1273,6 +1278,17 @@ impl Session {
         seed_demo: bool,
         lock: &mut Option<Arc<LibraryLock>>,
         folder: Option<OpenedFolder>,
+    ) -> Result<()> {
+        self.adopt_with_maintenance(read, seed_demo, lock, folder, true)
+    }
+
+    fn adopt_with_maintenance(
+        &mut self,
+        read: ReadLibrary,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+        maintenance: bool,
     ) -> Result<()> {
         let ReadLibrary { dir, mut files, on_disk, mut journal, mut catalog, report } = read;
         // Cancel before changing any session state. If an unlink is already
@@ -1412,7 +1428,7 @@ impl Session {
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
         self.slide_titles = prefs.slide_titles.sanitized();
-        self.forget_local_days = prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS);
+        self.forget_local_days = if maintenance { prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS) } else { 0 };
         self.hold_view = prefs.hold_view;
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)
@@ -1545,7 +1561,8 @@ impl Session {
         }
         // keywords read whole from a list a line long (before they were split) become one each
         let journaled = self.pending_log.len();
-        if (self.split_multiline_keywords() > 0 || self.pending_log.len() > journaled)
+        if maintenance
+            && (self.split_multiline_keywords() > 0 || self.pending_log.len() > journaled)
             && let Err(e) = self.persist()
         {
             log::error!("library: {e}");
