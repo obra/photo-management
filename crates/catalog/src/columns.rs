@@ -707,7 +707,7 @@ impl Columns {
         // photos a library lost their place; not in a library whose ids are far apart
         let filled = usize::try_from(span).unwrap_or(usize::MAX) <= cat.photos.len().saturating_mul(2).saturating_add(ROWS);
         let mut slots: Vec<(PhotoId, Option<&Photo>)> = Vec::with_capacity(cat.photos.len());
-        for (id, p) in &cat.photos {
+        for (id, p) in cat.photos.iter() {
             while filled && slots.last().is_some_and(|(last, _)| last.0 + 1 < id.0) {
                 let next = slots.last().map_or(id.0, |(last, _)| last.0 + 1);
                 slots.push((PhotoId(next), None));
