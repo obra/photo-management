@@ -412,7 +412,23 @@ mod imp {
         }
         let job = s.preview_job(id, EDGE, EDGE, false, &DevelopSettings::default())?;
         let preview = s.scan_preview_of(&photo);
-        Some(Prepared { tag, epoch: s.faces.epoch, id, content: crate::media::content_key(&photo), job, preview, todo, detect, detector })
+        let share = crate::import::has_import_look(&photo);
+        let (detected, kept) =
+            if detector.is_some() && share { s.survey_faces_for_people(id).map_or((None, None), |(f, img)| (Some(f), img)) } else { (None, None) };
+        Some(Prepared {
+            tag,
+            epoch: s.faces.epoch,
+            id,
+            content: crate::media::content_key(&photo),
+            job,
+            preview,
+            todo,
+            detect,
+            detector,
+            detected,
+            kept,
+            share,
+        })
     }
 
     /// The faces the detector found in a photo that had none become its face regions: unnamed, marked as detected (so a
@@ -446,12 +462,15 @@ mod imp {
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
-    fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
+    fn ingest(s: &mut Session, mut d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
         if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
             return (0, 0);
+        }
+        if let Some(faces) = d.survey_faces.take() {
+            s.survey_share_people_faces(d.id, faces);
         }
         if d.detect_wanted {
             match &d.found {
@@ -770,6 +789,10 @@ mod imp {
         let visible = std::mem::replace(&mut s.media.availability, prefetch);
         while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
+            if s.survey_people_should_wait(id) {
+                s.faces.queue.push(id);
+                break;
+            }
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
                 s.faces.in_flight.insert(id);
@@ -1061,7 +1084,7 @@ mod imp {
 
         fn finished(s: &Session, id: PhotoId, found: Option<Vec<Rect>>, results: Vec<(Rect, Option<Vec<f32>>, Rect)>) -> Done {
             let content = s.catalog.photo(id).map(|p| crate::media::content_key(p)).unwrap_or_default();
-            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found }
+            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found, survey_faces: None }
         }
 
         #[test]

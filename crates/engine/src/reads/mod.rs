@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 const MAX_RECORD: usize = 64 * 1024;
-const MAGIC: &[u8] = b"TSREAD02";
+const MAGIC: &[u8] = b"TSREAD04";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +24,7 @@ pub enum Faces {
 pub struct FaceBox {
     pub rect: [f32; 4],
     pub landmarks: [(f32, f32); 5],
+    pub score: f32,
 }
 
 #[derive(Clone)]
@@ -78,7 +79,20 @@ fn encode(id: PhotoId, entry: Option<&Entry>) -> io::Result<Vec<u8>> {
             Faces::Failed => 2,
         });
         e.summary.write(&mut out);
-        out.extend(serde_json::to_vec(&e.boxes)?);
+        let count = u16::try_from(e.boxes.len()).map_err(|_| invalid())?;
+        if count > 255 {
+            return Err(invalid());
+        }
+        out.extend(count.to_le_bytes());
+        for f in &e.boxes {
+            let values = f.rect.into_iter().chain(f.landmarks.into_iter().flat_map(|(x, y)| [x, y])).chain([f.score]);
+            for x in values {
+                if !x.is_finite() {
+                    return Err(invalid());
+                }
+                out.extend(x.to_le_bytes());
+            }
+        }
     } else {
         out.push(0);
     }
@@ -112,7 +126,21 @@ fn decode(mut data: &[u8]) -> Option<(PhotoId, Option<Entry>)> {
         _ => return None,
     };
     let summary = Summary::read(&mut data).ok()??;
-    let boxes = serde_json::from_slice(data).ok()?;
+    let count = u16::from_le_bytes(number(&mut data)?) as usize;
+    if count > 255 || data.len() != count * 60 {
+        return None;
+    }
+    let mut boxes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut v = [0f32; 15];
+        for x in &mut v {
+            *x = f32::from_le_bytes(number(&mut data)?);
+            if !x.is_finite() {
+                return None;
+            }
+        }
+        boxes.push(FaceBox { rect: v[..4].try_into().ok()?, landmarks: std::array::from_fn(|i| (v[4 + 2 * i], v[5 + 2 * i])), score: v[14] });
+    }
     Some((id, Some(Entry { key, source, faces, boxes, summary })))
 }
 
@@ -268,12 +296,18 @@ mod tests {
         let id = PhotoId(7);
         let key = Hash128(9);
         let summary = lightcraft_reads::measure(&lightcraft_reads::Input::default()).summary().clone();
-        let entry = Entry { key, source: Source::Unknown, faces: Faces::NotAnalyzed, boxes: vec![], summary };
+        let entry = Entry {
+            key,
+            source: Source::Unknown,
+            faces: Faces::Analyzed,
+            boxes: vec![FaceBox { rect: [0.1, 0.2, 0.7, 0.8], landmarks: [(0.4, 0.4); 5], score: 0.8 }],
+            summary,
+        };
         store.put(id, entry.clone()).unwrap();
         drop(store);
         OpenOptions::new().append(true).open(dir.join("records")).unwrap().write_all(&[1, 2]).unwrap();
         let store = Store::open(&dir, true).unwrap();
-        assert!(store.get(id, key).is_some());
+        assert_eq!(store.get(id, key).unwrap().boxes[0].score, 0.8);
         assert!(store.get(id, Hash128(8)).is_none());
         store.forget(id).unwrap();
         store.put(id, entry).unwrap();

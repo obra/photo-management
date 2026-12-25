@@ -157,6 +157,12 @@ pub(crate) struct Prepared {
     /// The YuNet detector, when the user has installed it: faces are aligned by its landmarks, and it finds the faces of
     /// photos that have none. Without it a scan only embeds the faces the photos already have, cut by their boxes.
     pub detector: Option<Arc<Detector>>,
+    /// Survey detections in the same upright, unedited picture, with their confidence and landmarks.
+    pub detected: Option<Vec<Face>>,
+    /// Survey's already decoded decision picture where it is suitable for the existing recognition path.
+    pub kept: Option<Arc<lightcraft_raster::Rgba8>>,
+    /// The current photo has the camera's original geometry; a fresh successful detection can be shared.
+    pub share: bool,
 }
 
 /// The embeddings made for a [`Prepared`]; `None` for a face that could not be embedded.
@@ -171,6 +177,8 @@ pub(crate) struct Done {
     pub detect_wanted: bool,
     /// What the detector found (their embeddings are in `results`); `None` when the photo could not be searched.
     pub found: Option<Vec<Rect>>,
+    /// Fresh successful detector outputs, never a failed/absent detector reported as empty.
+    pub survey_faces: Option<Vec<Face>>,
 }
 
 fn overlap(a: &Rect, f: &Face) -> f32 {
@@ -192,22 +200,29 @@ fn face_rect(f: &Face) -> Option<Rect> {
 
 /// Do the work for one photo. Never panics: whatever goes wrong, its faces come back as `None`.
 pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
-    let Prepared { tag, epoch, id, content, job, preview, todo, detect, detector } = p;
+    let Prepared { tag, epoch, id, content, job, preview, todo, detect, detector, detected, kept, share } = p;
     let fallback = |todo: Vec<Rect>| todo.into_iter().map(|r| (r, None, r)).collect::<Vec<_>>();
     let rects = todo.clone();
     let run = catch_unwind(AssertUnwindSafe(|| {
-        let from_preview = preview.and_then(|(path, load)| load(&path, EDGE)).filter(|img| img.width.max(img.height) >= MIN_PREVIEW_EDGE);
-        let image = match from_preview {
-            Some(img) => img,
-            None => match job.run().rendered {
-                Ok(rendered) => rendered.image,
-                Err(_) => return (fallback(todo), None),
-            },
+        let image = if let Some(kept) = kept {
+            kept
+        } else {
+            let from_preview = preview.and_then(|(path, load)| load(&path, EDGE)).filter(|img| img.width.max(img.height) >= MIN_PREVIEW_EDGE);
+            match from_preview {
+                Some(img) => Arc::new(img),
+                None => match job.run().rendered {
+                    Ok(rendered) => Arc::new(rendered.image),
+                    Err(_) => return (fallback(todo), None, None),
+                },
+            }
         };
         let (w, h) = (image.width, image.height);
         let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
         // the detector's landmarks, where it finds the same face: faces are aligned by them, not cut by a box
-        let detected = detector.as_deref().and_then(|d| d.detect(&rgb, w, h, &Options { score: 0.5, ..Options::default() }).ok());
+        let fresh = detected.is_none();
+        let detected =
+            detected.or_else(|| detector.as_deref().and_then(|d| d.detect(&rgb, w, h, &Options { score: 0.5, ..Options::default() }).ok()));
+        let survey_faces = (fresh && share && w.max(h) >= 1600).then(|| detected.clone()).flatten();
         let found = detected.clone().unwrap_or_default();
         let img = Rgb { data: &rgb, width: w, height: h };
         let (iw, ih) = embedder.input_size();
@@ -251,10 +266,10 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
         let mut embedded = embedder.embed_faces(&crops).into_iter();
         let results: Vec<(Rect, Option<Vec<f32>>, Rect)> =
             faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().and_then(Result::ok)), view)).collect();
-        (results, new_faces)
+        (results, new_faces, survey_faces)
     }));
-    let (results, found) = run.unwrap_or_else(|_| (fallback(rects), None));
-    Done { tag, epoch, id, content, results, detect_wanted: detect, found }
+    let (results, found, survey_faces) = run.unwrap_or_else(|_| (fallback(rects), None, None));
+    Done { tag, epoch, id, content, results, detect_wanted: detect, found, survey_faces }
 }
 
 type Job = (Arc<Embedder>, Prepared);

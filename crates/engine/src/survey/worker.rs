@@ -2,7 +2,7 @@ use super::{CULL_EDGE, CullPicture, Quality, THUMB_EDGE, cache_key};
 use crate::media::{PreviewLoader, RenderJob, fit_for_display};
 use crate::reads::{Entry, FaceBox, Faces, Store};
 use lightcraft_catalog::{PhotoId, Source as Origin};
-use lightcraft_faces::yunet::{Detector, Options};
+use lightcraft_faces::yunet::{Detector, Face, Options};
 use lightcraft_preview::{
     Hash128, decode_jpeg, encode_jpeg,
     pack::{Class, Kind, PackStore},
@@ -27,6 +27,7 @@ pub(super) struct Job {
     pub render: Option<RenderJob>,
     pub old: Option<crate::media::QuickJob>,
     pub detector: Option<Arc<Detector>>,
+    pub detected: Option<Vec<Face>>,
     pub focus: Option<Rect>,
     pub bias: Option<i8>,
     pub store: Arc<Store>,
@@ -77,9 +78,19 @@ fn read_pack(pack: &PackStore, kind: Kind, key: Hash128) -> Option<Rgba8> {
     (img.width == picture.width as usize && img.height == picture.height as usize).then_some(img)
 }
 
+fn put_pack_bytes(pack: &PackStore, kind: Kind, key: Hash128, size: (u32, u32), bytes: &[u8], class: Class) -> Result<(), String> {
+    // Insert below Run, then promote. PackStore permits eviction of equal classes on put;
+    // no new run picture may make an already pinned run picture go away.
+    let insert = if class == Class::Run { Class::Keep } else { class };
+    pack.put(kind, key, size, bytes, insert).map_err(|e| e.to_string())?;
+    if class == Class::Run {
+        pack.set_class(kind, &[key], Class::Run);
+    }
+    Ok(())
+}
 fn write_pack(pack: &PackStore, kind: Kind, key: Hash128, image: &Rgba8, class: Class) -> Result<(), String> {
     let bytes = encode_jpeg(image).ok_or_else(|| "preview could not be encoded".to_owned())?;
-    pack.put(kind, key, (image.width as u32, image.height as u32), &bytes, class).map_err(|e| e.to_string())
+    put_pack_bytes(pack, kind, key, (image.width as u32, image.height as u32), &bytes, class)
 }
 
 fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
@@ -155,15 +166,24 @@ fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
 
 fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry) {
     let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-    let (status, boxes) = match &job.detector {
-        Some(d) => match d.detect(&rgb, img.width, img.height, &Options { max_faces: 64, ..Options::default() }) {
-            Ok(f) => (Faces::Analyzed, f.into_iter().map(|f| FaceBox { rect: [f.x0, f.y0, f.x1, f.y1], landmarks: f.landmarks }).collect::<Vec<_>>()),
+    let detection = job
+        .detected
+        .clone()
+        .map(Ok)
+        .or_else(|| job.detector.as_ref().map(|d| d.detect(&rgb, img.width, img.height, &Options { score: 0.5, ..Options::default() })));
+    let (status, boxes) = match detection {
+        Some(result) => match result {
+            Ok(f) => (
+                Faces::Analyzed,
+                f.into_iter().map(|f| FaceBox { rect: [f.x0, f.y0, f.x1, f.y1], landmarks: f.landmarks, score: f.score }).collect::<Vec<_>>(),
+            ),
             Err(_) => (Faces::Failed, vec![]),
         },
         None => (Faces::NotAnalyzed, vec![]),
     };
     let faces = boxes
         .iter()
+        .filter(|f| f.score >= crate::faces_worker::REGION_SCORE)
         .map(|f| FaceIn { rect: Rect::new(f.rect[0], f.rect[1], f.rect[2], f.rect[3]), landmarks: Some(f.landmarks), who: None })
         .collect::<Vec<_>>();
     let frame = Arc::new(lightcraft_reads::measure(&Input {
@@ -239,7 +259,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             let cull_key = cache_key(job.key, Kind::Cull);
             if job.keep_cull && quality != Quality::StandIn && !pack.contains(Kind::Cull, cull_key) {
                 error = if let Some(bytes) = &cull_bytes {
-                    pack.put(Kind::Cull, cull_key, (cull.width as u32, cull.height as u32), bytes, job.class).err().map(|e| e.to_string()).or(error)
+                    put_pack_bytes(pack, Kind::Cull, cull_key, (cull.width as u32, cull.height as u32), bytes, job.class).err().or(error)
                 } else {
                     write_pack(pack, Kind::Cull, cull_key, &cull, job.class).err().or(error)
                 };
@@ -250,10 +270,11 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         let frame = if need_measure
             && (existing.is_none()
                 || job.class == Class::Run
-                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && job.detector.is_some()))
+                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
         {
             let (frame, entry) = measure_picture(&job, &cull, measured_source);
-            if (existing.is_none() || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && job.detector.is_some()))
+            if (existing.is_none()
+                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
                 && let Err(e) = job.store.put(job.id, entry)
             {
                 error = Some(e.to_string());
@@ -299,12 +320,35 @@ mod tests {
             render: None,
             old: None,
             detector: None,
+            detected: None,
             focus: None,
             bias: None,
             store,
             pack: Some(pack),
             keep_cull: true,
         }
+    }
+    #[test]
+    fn a_tight_pack_refuses_new_run_picture_instead_of_evicting_pinned_one() {
+        let dir = crate::tests_xmp::temp_dir("survey-pin-budget");
+        let mut options = PackOptions::default();
+        options.culls.budget = 4096;
+        let pack = PackStore::open(&dir, &options).unwrap();
+        let bytes = vec![0u8; 1024];
+        let mut kept = Vec::new();
+        for id in 0..8 {
+            let key = Hash128(id);
+            match put_pack_bytes(&pack, Kind::Cull, key, (1, 1), &bytes, Class::Run) {
+                Ok(()) => kept.push(key),
+                Err(_) => break,
+            }
+        }
+        assert!(!kept.is_empty() && kept.len() < 8);
+        for key in kept {
+            assert!(pack.contains(Kind::Cull, key));
+        }
+        drop(pack);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn actual_jpeg_and_raw_embedded_preview_make_packs_reopen_without_original() {
