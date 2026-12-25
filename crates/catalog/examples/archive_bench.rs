@@ -326,7 +326,7 @@ fn main() -> Res<()> {
     let pick = Op::SetFlag { id: lead, flag: Flag::Pick };
     cat.apply(pick.clone())?;
     time("append_one_fsync", || -> Res<()> {
-        j.append(&[pick.clone()])?;
+        j.append(std::slice::from_ref(&pick))?;
         Ok(())
     })?;
     once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
