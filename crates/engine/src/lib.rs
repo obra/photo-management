@@ -118,7 +118,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Aspects, Catalog, CatalogError, Filter, Listing, Op, PhotoId, Refreshed, Sort};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Filter, Flag, Listing, Op, PhotoId, Refreshed, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
@@ -3579,13 +3579,16 @@ impl Session {
         let hidden = if self.filter == Filter::default() && self.narrow.is_none() {
             0
         } else {
-            ids.iter()
-                .filter(|id| {
-                    cat.photo(**id).is_some_and(|p| !filter.matches(p, cat) || self.narrow.as_ref().is_some_and(|rules| !rules.matches(p, cat)))
-                })
-                .count()
+            let mut matched = cat.query(&filter, &order);
+            if self.source == LibrarySource::Missing {
+                matched.retain(|id| cmd::missing::is_missing(cat, &self.media.availability, *id));
+            }
+            if let Some(rules) = &self.narrow {
+                matched.retain(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat)));
+            }
+            photos.saturating_sub(matched.len())
         };
-        json!({
+        serde_json::json!({
             "photos": photos, "stacks": stacks, "picked": picked, "rejected": rejected,
             "undecided": photos.saturating_sub(picked + rejected), "hiddenByFilters": hidden,
             "companionsFolded": companions,
