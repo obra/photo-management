@@ -15,7 +15,7 @@ It refuses to start without both absolute, existing directories:
 teststrip-cli mcp --automation-read-root /path/to/input --automation-write-root /path/to/output
 ```
 
-Both roots are opened and held as directory capabilities. Every component beneath a root is
+Both roots are opened and held as directory capabilities. The process uses built-in camera profiles and no external lens database (including inherited profile environment variables). Every component beneath a root is
 opened relative to that directory with no symbolic-link following. Read access is limited to
 regular files under the read root; output files must be new files within the existing write-root
 directory tree. Relative paths are relative to the relevant root. No copying/moving, sidecar
@@ -54,8 +54,7 @@ your own):
 
 ### Before restoring desktop and persistent automation
 
-The public CLI restriction is a temporary safety boundary, not a claim that feature parity is
-complete. Restoring persistent or live MCP requires a capability-aware engine I/O layer covering
+The public CLI restriction is a temporary application-level boundary for trusted local root directories, not a general operating-system sandbox or a guarantee against hostile process races, privileged device creation, malicious mount changes, or the behavior of other applications. It is not a claim that feature parity is complete. Restoring persistent or live MCP requires a capability-aware engine I/O layer covering
 catalog journals/segments, imported source paths, implicit XMP reads/writes, model/profile and
 cache paths, export naming and same-as-original destinations, merges, ingest, archive cleanup,
 trash, and every newly registered filesystem command. Check permission again at actual I/O and

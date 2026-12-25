@@ -210,6 +210,10 @@ impl Confined {
     pub fn new(read: &str, write: &str, demo: bool) -> Result<Self, String> {
         let read = Arc::new(Root::new(read)?);
         let write = Root::new(write)?;
+        // The native decoders and their render cache keys also consult process-global profile
+        // folders. Never let inherited settings or model-specific files create an indirect read.
+        lightcraft_engine::camera_profiles::disable_local_profiles();
+        lightcraft_engine::lens_profiles::disable_local_profiles();
         let mut session = if demo { Session::with_demo() } else { Session::new() };
         let r = Arc::clone(&read);
         session.media.file_loader = Some(Arc::new(move |path, edge, with| files::load_vec(r.read(path)?, edge, with)));
@@ -217,6 +221,8 @@ impl Confined {
         session.media.file_probe = Some(Arc::new(move |path| files::probe_bytes(path, &r.read(path)?)));
         let r = Arc::clone(&read);
         session.media.file_bytes = Some(Arc::new(move |path| r.read(path)));
+        let r = Arc::clone(&read);
+        session.media.availability.set_probe(Arc::new(move |path| r.components(path).and_then(|parts| r.open_file(&parts)).is_ok()));
         session.media.online_only = |_| false;
         session.xmp.auto_write = false;
         Ok(Self { read, write, inner: Headless::new(session) })
@@ -415,24 +421,22 @@ impl Backend for Confined {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "engine.commands" => {
-                let mut v = self.inner.call(method, params)?;
-                if let Some(list) = v.as_array_mut() {
-                    list.retain(|c| c["id"].as_str().is_some_and(|id| COMMANDS.contains(&id)));
-                    for command in list {
-                        match command["id"].as_str() {
-                            Some("library.import") => {
-                                command["params"] = json!("{paths: [path], mode?: add} — only allowed read-root paths, add in place, no adjacent XMP")
-                            }
-                            Some("app.export") => {
-                                command["params"] = json!(
-                                    "{path: exact new PNG or JPEG file under write root, id?, format?: png|jpeg, longEdge?: number, quality?: number}"
-                                )
-                            }
-                            _ => {}
-                        }
+                // Filter specs before consulting enabled callbacks: unreviewed commands must not
+                // run even their availability logic (some callbacks inspect external resources).
+                let mut list: Vec<Value> = lightcraft_engine::cmd::command_specs()
+                    .iter()
+                    .filter(|c| COMMANDS.contains(&c.id))
+                    .map(|c| serde_json::to_value(c.info(&self.inner.session)).unwrap_or_default())
+                    .collect();
+                for command in &mut list {
+                    if command["id"] == "library.import" {
+                        command["params"] = json!("{paths: [path], mode?: add} — only allowed read-root paths, add in place, no adjacent XMP");
                     }
                 }
-                Ok(v)
+                list.push(json!({"id":"app.export","label":"Export New File","menu":[],"shortcut":null,
+                    "params":"{path: exact new PNG or JPEG file under write root, id?, format?: png|jpeg, longEdge?: number, quality?: number}",
+                    "enabled": self.inner.session.active().is_some(), "read_only":false}));
+                Ok(Value::Array(list))
             }
             "engine.execute" => {
                 let id = params["command"].as_str().ok_or("missing command")?;
@@ -495,6 +499,51 @@ mod tests {
         assert!(write.write_new("new.png", b"new").is_ok());
         assert!(write.write_new("new.png", b"replacement").is_err());
         assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn confined_decoder_ignores_external_global_profiles() {
+        // Isolate the one-way process-wide decoder policy from the other tests.
+        if let Some(root) = std::env::var_os("TESTSTRIP_CONFINED_PROFILE_FIXTURE") {
+            let root = PathBuf::from(root);
+            let cam = "Confined fixture camera";
+            assert!(lightcraft_engine::camera_profiles::get(cam).is_some(), "external fixture is readable before confinement");
+            assert!(lightcraft_engine::lens_profiles::database().is_some(), "external lens fixture is readable before confinement");
+            let _backend = Confined::new(root.join("read").to_str().unwrap(), root.join("write").to_str().unwrap(), false).unwrap();
+            assert!(lightcraft_engine::camera_profiles::dir().is_none());
+            assert!(lightcraft_engine::camera_profiles::get(cam).is_none(), "cached external profile must not cross the boundary");
+            assert!(lightcraft_engine::camera_profiles::get("Canon EOS D60").is_some(), "bundled profiles still work");
+            assert!(lightcraft_engine::lens_profiles::dir().is_none());
+            assert!(lightcraft_engine::lens_profiles::database().is_none());
+            let _ = lightcraft_engine::camera_profiles::cache_key(); // native render path: must use bundled-only key
+            return;
+        }
+        let root = fixture();
+        let cameras = root.join("external-camera-profiles");
+        let lenses = root.join("external-lens-profiles");
+        std::fs::create_dir_all(&cameras).unwrap();
+        std::fs::create_dir_all(&lenses).unwrap();
+        let (_, bundled) = lightcraft_engine::camera_profiles::BUNDLED[0];
+        let cam = "Confined fixture camera";
+        std::fs::write(cameras.join(lightcraft_engine::camera_profiles::file_name(cam)), bundled.replace("Canon EOS D60", cam)).unwrap();
+        std::fs::write(
+            lenses.join("fixture.xml"),
+            r#"<lensdatabase>
+          <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>
+          <lens><maker>Testcam</maker><model>Testcam 18-55mm f/3.5-5.6</model><mount>T</mount><cropfactor>1.5</cropfactor>
+          <calibration><distortion model="poly3" focal="18" k1="-0.03" /></calibration></lens></lensdatabase>"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "confined::tests::confined_decoder_ignores_external_global_profiles", "--nocapture"])
+            .env("TESTSTRIP_CONFINED_PROFILE_FIXTURE", &root)
+            .env("LIGHTCRAFT_CAMERA_PROFILES", &cameras)
+            .env("LIGHTCRAFT_LENSFUN_DIR", &lenses)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "child test did not run");
         std::fs::remove_dir_all(root).unwrap();
     }
 
