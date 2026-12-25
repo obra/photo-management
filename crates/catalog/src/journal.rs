@@ -205,7 +205,6 @@ fn readable(version: u32) -> bool {
     version <= LIGHTCRAFT_VERSION || (STOP_HINT_FORMAT_VERSION..=VERSION).contains(&version)
 }
 
-
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
 /// The log is worth compacting once it is long (`max_records` or `max_bytes`) **and** has grown
