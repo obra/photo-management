@@ -191,7 +191,7 @@ pub struct Input<'a> { pub rgb: &'a [u8], pub width: usize, pub height: usize, p
 pub struct FaceIn { pub rect: Rect, pub landmarks: Option<[(f32, f32); 5]>, pub who: Option<u64> }
 pub fn measure(input: &Input) -> Frame;                       // tiles, noise, clipping, tone, hash, faces: ~0.6 MB, for the stack at hand
 impl Frame { pub fn summary(&self) -> &Summary; }
-pub struct Summary { .. }                                     // what is stored: 56 bytes, and 18 for each face
+pub struct Summary { .. }                                     // what is stored: 92 bytes (v2), and 18 for each face
 impl Summary { pub fn write(&self, out: &mut Vec<u8>); pub fn read(bytes: &mut &[u8]) -> Result<Option<Self>, Damaged>;
                pub fn is_current(&self) -> bool; pub fn look(&self) -> Option<u64>; pub fn faces(&self) -> &[FaceSummary]; .. }
 pub const LOOK_ALIKE: u32; pub fn apart(a: u64, b: u64) -> u32;   // fingerprints of `look`: this many bits apart look alike
@@ -219,14 +219,16 @@ pub fn compare(a: &Frame, b: &Frame) -> Option<Delta>;        // paired tiles, n
 - The region judged: eyes, face, focus point, sharpest connected area, whole frame, in that order. The one used is recorded and shown.
 - A frame beats another only if the median paired difference exceeds a fixed floor, what grain and light can add to it, and 2.5
   standard errors.
-- A lead does not count when something in one piece (three tiles, about 200 px) is clearly sharper in the other frame, or when the
+- A lead does not count when something in one piece (three tiles, about 200 px, or two adjacent tiles with a much stronger paired difference) is clearly sharper in the other frame, or when the
   subject is known and the other frame is the sharper one there: sharp in different places is a tie, whatever the background says.
+  Stored reads keep a compact local-detail map, so regional uncertainty also vetoes an early winner. A coarse luminance map corroborates
+  moderate changes in the look-alike fingerprint; a fingerprint alone cannot represent all changes due to blur and slight panning.
 - Issues come first, then focus. No weighted sum: a sum hides which read decided.
 - Light is held against the other frames of the same scene, and only what is well clear of the threshold in the other frame
   decides. Absolute words need a picture with next to nothing lit, or nearly all of it blown.
 - A bracket (three frames or more, each with another exposure step than the one before) has no winner and no issues of light.
 - A guess is `EyesClosed`: it narrows a tie down (`Tied` with the open-eyed ones) and never earns the ✦. A face too soft to read
-  has no guess about its eyes.
+  has no guess about its eyes. The comparison uses upper-ranked visible eye openness, so a short burst with mostly closed eyes does not define closed eyes as normal.
 - Movement is named only when one direction clearly lost more than the other in the whole area and in both halves of it. The
   camera is blamed only when the whole picture shows it.
 - The reason is data (`Sharper { percent, over }`, `OthersHaveIssues { issue, over }`, `TooClose { tied }`, `FocusMoved { tied }`,

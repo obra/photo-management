@@ -337,7 +337,7 @@ fn frame(stack: &Stack, i: usize, faces: Vec<FaceCard>, light: &Light, sharpness
     };
     let mut issues: Vec<Issue> = light.issues().collect();
     let delta = sharpness.against[i];
-    let (mut focus, motion) = if let Some(gap) = too_little(summary) {
+    let (mut focus, mut motion) = if let Some(gap) = too_little(summary) {
         (Cue::none(gap), Cue::none(gap))
     } else if let Some(behind) = sharpness.behind(i) {
         let kind = softness(delta, behind);
@@ -353,6 +353,14 @@ fn frame(stack: &Stack, i: usize, faces: Vec<FaceCard>, light: &Light, sharpness
             issues.push(own);
         }
         focus = Cue::is(Level::Poor);
+    }
+    if stack.is_bracket() {
+        if focus.gap == Some(Gap::FocusMoved) {
+            focus = Cue::none(Gap::Bracket);
+        }
+        if motion.gap == Some(Gap::FocusMoved) {
+            motion = Cue::none(Gap::Bracket);
+        }
     }
     issues.sort_by_key(|i| *i as u8);
     issues.dedup();
@@ -438,17 +446,20 @@ impl Field<'_> {
     }
 
     fn better_lit(&self, i: usize, j: usize) -> bool {
-        self.lights[i].against(&self.lights[j]) == Ordering::Greater
+        self.stack.compatible(i, j) && self.lights[i].against(&self.lights[j]) == Ordering::Greater
     }
 
     /// Whether frame `i` measurably beats frame `j`; `d` is its lead in sharpness.
     fn beats(&self, i: usize, j: usize, d: Option<Delta>) -> Option<Won> {
+        if !self.stack.compatible(i, j) {
+            return None;
+        }
         let lead = d.filter(|d| d.sharper() != Ordering::Equal).map(|d| d.detail);
         match self.lights[i].against(&self.lights[j]) {
             // Better lit, but clearly softer: that is for the person to weigh.
             Ordering::Greater => lead.is_none_or(|l| l > -SOFT).then_some(Won::ByIssue),
             Ordering::Less => None,
-            Ordering::Equal if d.is_none() => self.only_one_sharp(i, j).then_some(Won::ByIssue),
+            Ordering::Equal if (d.is_some() || self.stack.related(i, j)) && self.only_one_sharp(i, j) => Some(Won::ByIssue),
             Ordering::Equal => lead.filter(|l| *l > 0.0).map(Won::BySharpness),
         }
     }

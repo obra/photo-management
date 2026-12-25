@@ -65,7 +65,7 @@ impl Delta {
 pub(crate) const FLOOR: f32 = 0.07;
 /// Light changes fine detail a little more than coarse, through grain and compression: this much for every e-fold of contrast,
 /// which is three stops.
-const PER_LIGHT: f32 = 0.2;
+const PER_LIGHT: f32 = 0.15;
 /// Faces move, turn and blink between frames, and there are fewer tiles on them.
 const FACE_FLOOR: f32 = 0.08;
 const ERRORS: f32 = 2.5;
@@ -270,7 +270,15 @@ fn over_sharpest(t: &Tiles, noise: (f32, f32)) -> Option<Delta> {
     let from = rank(&mut best, 0.9) - INFORMATIVE;
     let sharp = |p: &&Pair| p.da.max(p.db) >= from;
     let mut all = judge(t.pairs.iter().filter(sharp), noise, Region::Whole, FLOOR)?;
-    all.elsewhere |= largest(&t.ahead(-all.detail), t.w).len() >= MOVED_TOGETHER;
+    // Two adjacent tiles can be a small subject, but demand a much larger *paired* difference
+    // than the ordinary three-tile rule: isolated changes in edge availability are not that evidence.
+    let mut strong_opposition = vec![false; t.w * t.h];
+    for p in &t.pairs {
+        if (p.da - p.db) * -all.detail.signum() > 0.55 {
+            strong_opposition[p.y * t.w + p.x] = true;
+        }
+    }
+    all.elsewhere |= largest(&t.ahead(-all.detail), t.w).len() >= MOVED_TOGETHER || largest(&strong_opposition, t.w).len() >= 2;
     if all.elsewhere {
         return Some(all);
     }

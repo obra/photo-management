@@ -4,7 +4,7 @@ use crate::compare::{self, Delta};
 use crate::exposure::{BLOWN_FACE, DARKER, FACE_DARK};
 use crate::face::EYES_TO_JUDGE;
 use crate::stack::Stack;
-use crate::stats::{median, rank};
+use crate::stats::median;
 use crate::summary::{FaceSummary, Summary, unpack, unpack_level, unpack_share};
 use crate::tone::stops;
 use crate::track::Track;
@@ -255,7 +255,11 @@ fn visible(f: &FaceSummary) -> Result<[Option<f32>; 2], Gap> {
 fn eyes(seen: &[Seen], sharpness: &[Cue]) -> Vec<Cue> {
     let soft = |c: &Cue| if c.level == Some(Level::Poor) { Err(Gap::TooSoft) } else { Ok(()) };
     let open: Vec<Result<[Option<f32>; 2], Gap>> = seen.iter().zip(sharpness).map(|(s, c)| soft(c).and(visible(s.note))).collect();
-    let usual = [0, 1].map(|side| rank(&mut open.iter().filter_map(|o| o.ok()?[side]).collect::<Vec<_>>(), 0.65).max(1e-3));
+    let usual = [0, 1].map(|side| {
+        let mut visible: Vec<f32> = open.iter().filter_map(|o| o.ok()?[side]).collect();
+        let at = ((visible.len().saturating_sub(1) as f32) * 0.65).ceil() as usize;
+        if visible.is_empty() { 1e-3 } else { visible.select_nth_unstable_by(at, f32::total_cmp).1.max(1e-3) }
+    });
     // How open each frame's eyes are against the usual: together, and the more open one.
     let share: Vec<Result<(f32, f32), Gap>> = open
         .iter()
@@ -324,7 +328,15 @@ fn versions(stack: &Stack, seen: &[Seen], cards: &mut [FaceCard]) {
     let sharpest = fine.reduce(|best, i| if lead(i, best).is_some_and(|d| d > 0.0) { i } else { best });
     let Some(best) = sharpest.filter(|_| seen.len() > 1) else { return };
     // How far each is behind; troubled ones are, by any amount.
-    let behind = |i: usize| if i == best { Some(0.0) } else if trouble[i] > least { Some(f32::MAX) } else { lead(best, i) };
+    let behind = |i: usize| {
+        if i == best {
+            Some(0.0)
+        } else if trouble[i] > least {
+            Some(f32::MAX)
+        } else {
+            lead(best, i)
+        }
+    };
     let behind: Vec<Option<f32>> = (0..seen.len()).map(behind).collect();
     let shut = |i: usize| poor(cards[i].eyes);
     let open_within = |far: f32| (0..seen.len()).any(|i| !shut(i) && behind[i].is_some_and(|d| d <= far));

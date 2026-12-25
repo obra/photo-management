@@ -83,7 +83,7 @@ impl Cells {
 }
 
 fn gather(line: &mut [Sums], values: &[f32], part: impl Fn(&mut Sums) -> &mut f32) {
-    for (s, v) in line.iter_mut().zip(values.chunks_exact(CELL)) {
+    for (s, v) in line.iter_mut().zip(values.as_chunks::<CELL>().0) {
         *part(s) += v.iter().sum::<f32>();
     }
 }

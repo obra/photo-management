@@ -269,3 +269,39 @@ fn missed_focus_is_never_called_movement() {
         }
     });
 }
+
+#[test]
+fn stored_reads_do_not_praise_a_sharp_background_over_a_soft_subject() {
+    let leaves = painted(FOLIAGE);
+    let right = leaves.softened(2.0).with(painted(LANDSCAPE), (0.5, 0.5), (0.1, 0.2));
+    let missed = leaves.clone().with(&painted(LANDSCAPE).softened(3.0), (0.5, 0.5), (0.1, 0.2));
+    each(4, |i| {
+        let mut rng = Rng::new(i);
+        let base = Shot::any(&mut rng);
+        let frames = [&right, &missed].map(|s| measure(&base.again(&mut rng, 8.0).take(s).input()));
+        let v = verdict_stored(&frames.iter().map(|f| Some(f.summary())).collect::<Vec<_>>());
+        assert!(!matches!(v.best, Best::Clear(1)), "scene {i}: {v:?}");
+    });
+}
+
+#[test]
+fn a_sharp_frame_does_not_beat_an_unrelated_soft_scene() {
+    let shot = Shot::default();
+    let a = measure(&shot.take(painted(LANDSCAPE)).input());
+    let b = measure(&shot.take(&painted(FOLIAGE).softened(22.0)).input());
+    for v in [verdict(&[&a, &b]), verdict_stored(&[Some(a.summary()), Some(b.summary())])] {
+        assert!(!matches!(v.best, Best::Clear(_)), "{v:?}");
+    }
+}
+
+#[test]
+fn a_full_resolution_picture_does_not_beat_a_soft_preview_from_another_source() {
+    let shot = Shot::default();
+    let a = shot.take(painted(LANDSCAPE));
+    let b = shot.take(&painted(LANDSCAPE).softened(22.0));
+    let a = measure(&lightcraft_reads::Input { source: lightcraft_reads::Source::File, ..a.input() });
+    let b = measure(&lightcraft_reads::Input { source: lightcraft_reads::Source::Preview, ..b.input() });
+    for v in [verdict(&[&a, &b]), verdict_stored(&[Some(a.summary()), Some(b.summary())])] {
+        assert!(!matches!(v.best, Best::Clear(_)), "{v:?}");
+    }
+}

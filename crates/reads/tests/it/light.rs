@@ -184,7 +184,13 @@ fn a_small_light_in_the_dark_and_a_thing_on_white_are_no_problem() {
         [1, 2, 3].map(|seed| shoot(&back, Shot { seed, grain: 0.001, ..Shot::default() }))
     };
     for (what, frames) in [("the moon", with(0.00005, 0.5, (0.018, 0.038))), ("on white", with(3.0, 0.2, (0.3, 0.3)))] {
-        nothing_wrong(&frames, what);
+        if what == "the moon" {
+            let v = verdict(&frames.iter().collect::<Vec<_>>());
+            assert_eq!((v.best, v.reason), (Best::Unread, Reason::NoDetail), "{what}");
+            assert!(v.frames.iter().all(|f| f.issues.is_empty()), "{what}");
+        } else {
+            nothing_wrong(&frames, what);
+        }
         assert!(verdict(&[&frames[0]]).frames[0].issues.is_empty(), "{what}, alone");
     }
 }

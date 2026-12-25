@@ -3,7 +3,7 @@ use crate::input::{Rect, Source};
 use serde::{Deserialize, Serialize};
 
 /// The version of everything measured here. Numbers from different versions are never compared; raise it when any of them changes.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Cells of the coarse grid of detail kept for later, across and down.
 pub(crate) const GRID: (usize, usize) = (6, 4);
@@ -12,7 +12,7 @@ const NO_BIAS: i8 = i8::MIN;
 /// Most faces kept for one photo.
 pub(crate) const MAX_FACES: usize = 255;
 
-/// What is kept about a photo when the pixels are gone: 56 bytes, and 18 for each face.
+/// What is kept about a photo when the pixels are gone: 92 bytes, and 18 for each face.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub(crate) version: u16,
@@ -39,6 +39,10 @@ pub struct Summary {
     pub(crate) detail: u8,
     pub(crate) focus_detail: u8,
     pub(crate) grid: [u8; GRID.0 * GRID.1],
+    /// Coarse luminance for confirming similar scenes even if a fine fingerprint changes from blur.
+    pub(crate) luminance: [u8; GRID.0 * GRID.1 / 2],
+    /// Small local detail bands, two bits per cell. Zero means not measured.
+    pub(crate) local: [u8; GRID.0 * GRID.1],
     pub(crate) faces: Vec<FaceSummary>,
 }
 
@@ -217,6 +221,8 @@ impl Summary {
         out.extend(self.look.to_le_bytes());
         out.extend(self.singles());
         out.extend(self.grid);
+        out.extend(self.luminance);
+        out.extend(self.local);
         let faces = &self.faces[..self.faces.len().min(MAX_FACES)];
         out.push(faces.len() as u8);
         for face in faces {
@@ -272,6 +278,8 @@ impl Summary {
         let [noise, middle, bright, subject, blown, blown_area, nearly_blown_area, black, subject_blown, subject_black, lit, detail, focus_detail] =
             r.take()?;
         let grid = r.take()?;
+        let luminance = r.take()?;
+        let local = r.take()?;
         let count = r.u8()?;
         let faces = (0..count).map(|_| FaceSummary::read(r)).collect::<Option<Vec<_>>>()?;
         Some(Self {
@@ -294,6 +302,8 @@ impl Summary {
             detail,
             focus_detail,
             grid,
+            luminance,
+            local,
             faces,
         })
     }

@@ -25,12 +25,12 @@ pub(crate) fn hash(small: &Plane) -> Option<u64> {
     let table: Vec<f32> =
         (0..WAVES * SIDE).map(|i| ((i / SIDE) as f32 * ((i % SIDE) as f32 + 0.5) * std::f32::consts::PI / SIDE as f32).cos()).collect();
     let mut mid = [0f32; WAVES * SIDE];
-    for (y, row) in grid.chunks_exact(SIDE).enumerate() {
+    for (y, row) in grid.as_chunks::<SIDE>().0.iter().enumerate() {
         for u in 0..WAVES {
             mid[u * SIDE + y] = row.iter().zip(&table[u * SIDE..]).map(|(a, b)| a * b).sum();
         }
     }
-    for (u, col) in mid.chunks_exact(SIDE).enumerate() {
+    for (u, col) in mid.as_chunks::<SIDE>().0.iter().enumerate() {
         for v in 0..WAVES {
             waves[v * WAVES + u] = col.iter().zip(&table[v * SIDE..]).map(|(a, b)| a * b).sum();
         }

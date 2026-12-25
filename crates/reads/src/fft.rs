@@ -43,7 +43,7 @@ impl Turns {
 
     fn plane(&self, data: &mut [Complex]) {
         let mut line = [(0.0, 0.0); SIDE];
-        for row in data.chunks_exact_mut(SIDE) {
+        for row in data.as_chunks_mut::<SIDE>().0 {
             line.copy_from_slice(row);
             self.line(&mut line);
             row.copy_from_slice(&line);

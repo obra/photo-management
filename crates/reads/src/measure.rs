@@ -66,6 +66,14 @@ pub fn measure(input: &Input) -> Frame {
     let long = w.max(h) as f32;
     out.summary.faces = out.faces.iter().map(|f| FaceSummary::of(f, out.noise, long)).collect();
     exposure(&mut out, &tone, &small);
+    for i in 0..GRID.0 * GRID.1 {
+        let (x, y) = (i % GRID.0, i / GRID.0);
+        let (x0, x1) = (x * small.w / GRID.0, (x + 1) * small.w / GRID.0);
+        let (y0, y1) = (y * small.h / GRID.1, (y + 1) * small.h / GRID.1);
+        let sum = (y0..y1).flat_map(|y| &small.row(y as isize)[x0..x1]).map(|v| f32::from(*v)).sum::<f32>();
+        let nibble = (15.0 * sum / ((x1 - x0) * (y1 - y0)).max(1) as f32 / WHITE).round() as u8;
+        out.summary.luminance[i / 2] |= nibble << (4 * (i % 2));
+    }
     detail(&mut out);
     out
 }
@@ -116,6 +124,18 @@ fn detail(out: &mut Frame) {
     for (i, cell) in out.summary.grid.iter_mut().enumerate() {
         let (x, y) = ((i % GRID.0) as f32 * gw, (i / GRID.0) as f32 * gh);
         *cell = pack(out.cells.over(x, y, x + gw, y + gh).and_then(|s| s.detail(out.noise, ENOUGH)));
+    }
+    let (gw, gh) = (gw / 2.0, gh / 2.0);
+    for i in 0..4 * GRID.0 * GRID.1 {
+        let (x, y) = ((i % (GRID.0 * 2)) as f32 * gw, (i / (GRID.0 * 2)) as f32 * gh);
+        let d = out.cells.over(x, y, (x + gw).min(out.cells.w as f32), (y + gh).min(out.cells.h as f32)).and_then(|s| s.detail(out.noise, ENOUGH));
+        let band = match d {
+            None => 0,
+            Some(d) if d < 0.5 => 1,
+            Some(d) if d < 1.2 => 2,
+            Some(_) => 3,
+        };
+        out.summary.local[i / 4] |= band << (2 * (i % 4));
     }
     out.summary.detail = pack((found.len() >= FEW).then(|| rank(&mut found, 0.9)));
 }

@@ -46,8 +46,8 @@ impl Tone {
         let mut cells = vec![[0u8; 4]; w * h];
         for y in (0..h * CELL).step_by(2) {
             let row = &input.rgb[y * input.width * 3..(y + 1) * input.width * 3];
-            for (cell, px) in cells[y / CELL * w..].iter_mut().zip(row.chunks_exact(CELL * 3)) {
-                for p in px.chunks_exact(6) {
+            for (cell, px) in cells[y / CELL * w..].iter_mut().zip(row.as_chunks::<{ CELL * 3 }>().0) {
+                for p in px.as_chunks::<6>().0 {
                     let (first, second) = top_two(p);
                     cell[Range::Blown as usize] += u8::from(second >= BLOWN);
                     cell[Range::NearlyBlown as usize] += u8::from(second >= NEARLY_BLOWN);

@@ -85,7 +85,9 @@ impl<'a> Stack<'a> {
 
     fn look_related(&self, i: usize, j: usize) -> bool {
         let look = |i: usize| self.summaries[i].and_then(Summary::look);
-        look(i).zip(look(j)).is_some_and(|(p, q)| apart(p, q) <= ANOTHER_SCENE)
+        self.summaries[i].zip(self.summaries[j]).is_some_and(|(a, b)| {
+            look(i).zip(look(j)).is_some_and(|(p, q)| apart(p, q) <= ANOTHER_SCENE || (apart(p, q) <= 28 && coarse_alike(a, b)))
+        })
     }
 
     /// The light was changed on purpose from each frame to the next.
@@ -124,6 +126,14 @@ impl<'a> Stack<'a> {
         Some(self.shifts[a]?.back().then(&self.shifts[b]?))
     }
 
+    pub fn compatible(&self, i: usize, j: usize) -> bool {
+        self.fits[i] && self.fits[j]
+    }
+
+    pub fn related(&self, i: usize, j: usize) -> bool {
+        self.compatible(i, j) && (self.shift(i, j).is_some() || self.look_related(i, j))
+    }
+
     /// `i` against every other frame: positive where `i` is sharper.
     pub fn against(&self, i: usize) -> Vec<Option<Delta>> {
         (0..self.len()).map(|j| if i == j { None } else { self.compare(i, j) }).collect()
@@ -142,6 +152,24 @@ impl<'a> Stack<'a> {
             None => None,
         }
     }
+}
+
+/// A low-resolution luminance pattern survives blur and minor pans better than the fine fingerprint.
+fn coarse_alike(a: &Summary, b: &Summary) -> bool {
+    let unpack = |s: &Summary| {
+        (0..crate::summary::GRID.0 * crate::summary::GRID.1).map(|i| f32::from((s.luminance[i / 2] >> (4 * (i % 2))) & 15)).collect::<Vec<_>>()
+    };
+    let (a, b) = (unpack(a), unpack(b));
+    let mean = |xs: &[f32]| xs.iter().sum::<f32>() / xs.len() as f32;
+    let (ma, mb) = (mean(&a), mean(&b));
+    let (mut aa, mut bb, mut ab) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(&b) {
+        let (x, y) = (x - ma, y - mb);
+        aa += x * x;
+        bb += y * y;
+        ab += x * y;
+    }
+    aa >= 1.0 && bb >= 1.0 && ab > 0.75 * (aa * bb).sqrt()
 }
 
 /// Which frames share the most common size and source.
@@ -184,8 +212,19 @@ fn stored(a: &Summary, b: &Summary, faces: &[(usize, usize)]) -> Option<Delta> {
         return None;
     }
     let share = |side: f32| lead.iter().filter(|d| **d * side > STORED_FLOOR * 1.5).count() * 5 >= lead.len();
-    let elsewhere = share(1.0) && share(-1.0);
+    let mut elsewhere = share(1.0) && share(-1.0);
     let m = middle(&mut lead);
+    // Read small local patches independently of the coarse region: a connected
+    // pair going the other way is evidence to wait for pixels, not to praise the background.
+    let (leading, other) = if m.value >= 0.0 { (a, b) } else { (b, a) };
+    let band = |s: &Summary, i: usize| (s.local[i / 4] >> (2 * (i % 4))) & 3;
+    let opposed: Vec<bool> = (0..4 * crate::summary::GRID.0 * crate::summary::GRID.1)
+        .map(|i| {
+            let (p, q) = (band(leading, i), band(other, i));
+            p != 0 && q > p
+        })
+        .collect();
+    elsewhere |= crate::tone::largest(&opposed, 2 * crate::summary::GRID.0).len() >= 2;
     Some(Delta { elsewhere, ..delta(Region::Whole, m.value, STORED_FLOOR.max(2.5 * m.error), m.count) })
 }
 

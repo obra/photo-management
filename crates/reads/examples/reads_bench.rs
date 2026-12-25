@@ -152,8 +152,6 @@ fn sharpness(scene: &Scene, label: &str, rng: &mut Rng, t: &mut Tally) {
                 t.value(&format!("moved by {len} px: degrees off"), off.min(180.0 - off));
             }
         }
-        let v = verdict(&[&moved]);
-        t.note(&format!("moved by {len} px: alone"), if v.frames[0].issues.contains(&Issue::CameraShake) { "said so" } else { "silent" });
     }
 }
 
@@ -334,7 +332,7 @@ fn picture(path: &str) -> Option<Scene> {
     let size = |n: usize| (n as f32 / Scene::blank((1, 1), 0.0).finer() / (1.0 + 2.0 * MARGIN)) as usize;
     let mut scene = Scene::blank((size(w), size(h)), 0.0);
     for (to, from) in scene.light.chunks_exact_mut(scene.w).zip(rows) {
-        for (v, p) in to.iter_mut().zip(from.chunks_exact(3)) {
+        for (v, p) in to.iter_mut().zip(from.as_chunks::<3>().0) {
             *v = 0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2]);
         }
     }

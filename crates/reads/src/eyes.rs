@@ -37,7 +37,7 @@ fn disc(patch: &[f32], skin: f32) -> f32 {
     let mut best = 0f32;
     for r in ROWS / 2 - REACH.1..=ROWS / 2 + REACH.1 {
         let mut column = [0f32; COLS];
-        for row in patch[(r - 2) * COLS..(r + 3) * COLS].chunks_exact(COLS) {
+        for row in patch[(r - 2) * COLS..(r + 3) * COLS].as_chunks::<COLS>().0 {
             for (c, v) in column.iter_mut().zip(row) {
                 *c += ((skin - v) / skin).clamp(0.0, 1.0) / 5.0;
             }

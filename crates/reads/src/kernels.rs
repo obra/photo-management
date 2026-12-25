@@ -48,7 +48,7 @@ impl Plane {
 pub(crate) fn luma(rgb: &[u8], w: usize, h: usize) -> Plane {
     let mut data = vec![0i16; w * h];
     for (out, px) in data.chunks_exact_mut(w).zip(rgb.chunks_exact(w * 3)) {
-        for (o, p) in out.iter_mut().zip(px.chunks_exact(3)) {
+        for (o, p) in out.iter_mut().zip(px.as_chunks::<3>().0) {
             *o = ((u32::from(p[0]) * 109 + u32::from(p[1]) * 366 + u32::from(p[2]) * 37 + 128) >> 8) as i16;
         }
     }
@@ -185,7 +185,7 @@ impl Row {
         for line in [2 * y, 2 * y + 1] {
             self.sobel(plane, line);
             let [xx, xy, yy] = &mut self.fine;
-            for ((((gx, gy), xx), xy), yy) in self.gx.chunks_exact(2).zip(self.gy.chunks_exact(2)).zip(xx).zip(xy).zip(yy) {
+            for ((((gx, gy), xx), xy), yy) in self.gx.as_chunks::<2>().0.iter().zip(self.gy.as_chunks::<2>().0).zip(xx).zip(xy).zip(yy) {
                 let (ax, bx, ay, by) = (f32::from(gx[0]), f32::from(gx[1]), f32::from(gy[0]), f32::from(gy[1]));
                 *xx += (ax * ax + bx * bx) * unit;
                 *xy += (ax * ay + bx * by) * unit;
@@ -257,7 +257,7 @@ fn noise(p: &Plane) -> f32 {
                 let down = c[x] - 2 * c[x + 1] + c[x + 2];
                 *d = (up - 2 * mid + down).abs();
             }
-            for ((s, l), (d, m)) in sums.iter_mut().zip(&mut light).zip(diff.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK))) {
+            for ((s, l), (d, m)) in sums.iter_mut().zip(&mut light).zip(diff.as_chunks::<BLOCK>().0.iter().zip(b.as_chunks::<BLOCK>().0)) {
                 *s += d.iter().map(|&v| i32::from(v)).sum::<i32>();
                 *l += i32::from(m[BLOCK / 2]);
             }
