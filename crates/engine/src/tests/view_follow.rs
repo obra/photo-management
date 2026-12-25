@@ -557,7 +557,7 @@ fn a_burst_search_updates_when_lookalike_reads_arrive() {
     s.execute("library.filter", &json!({"text": "burst:2+"})).unwrap();
     assert!(s.visible().is_empty());
     let revision = s.catalog.revision;
-    s.catalog.add_look_hashes(&[(ids[0], 42), (ids[1], 42)]);
+    s.catalog.add_look_hashes(&[(ids[0], 0xaaaa_aaaa_aaaa_aaaa), (ids[1], 0xaaaa_aaaa_aaaa_aaaa)]);
     assert_eq!(s.catalog.revision, revision);
     assert_eq!(s.visible().len(), 2);
 }
