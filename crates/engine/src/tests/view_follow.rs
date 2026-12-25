@@ -395,7 +395,7 @@ fn a_view_that_asks_about_the_last_days_follows_the_clock_too() {
 
 #[test]
 fn an_edit_to_many_photos_or_to_more_than_photos_is_worked_out_whole() {
-    let (mut s, ids, album, _) = library(600);
+    let (mut s, ids, album, smart) = library(600);
     s.execute("library.sort", &json!({"key": "random", "seed": 3})).unwrap();
     let _ = s.visible_cloned();
     let (followed, whole) = (s.view_followed, s.view_worked_out);
@@ -409,13 +409,17 @@ fn an_edit_to_many_photos_or_to_more_than_photos_is_worked_out_whole() {
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     let _ = s.visible_cloned();
     assert_eq!((s.view_followed, s.view_worked_out), (followed + 1, whole + 1));
-    // an album's photos changed: what that does to which view is not asked photo by photo
+    // a photo put in an album: that photo is asked again, and no other
     s.execute("album.addPhotos", &json!({"id": album, "ids": [ids[1].0]})).unwrap();
+    assert_eq!(s.visible_cloned(), s.visible_in_full());
+    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 1));
+    // a smart album's rules changed: what that does to which view is not asked photo by photo
+    s.execute("album.setRules", &json!({"id": smart, "rules": {"rating": 4}})).unwrap();
     let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 1, whole + 2));
+    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 2));
     // nothing changed: neither
     let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 1, whole + 2));
+    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 2));
 }
 
 /// A keyword created in the keyword list, inside another and given to the selected photo at once, changes no photo
@@ -501,7 +505,8 @@ fn the_albums_counts_followed_through_edits_are_the_counts_made_from_every_photo
         }
         assert_eq!(shown(&tally), fresh(&s), "after edit {step}");
     }
-    assert!(followed > 300 && whole > 20, "followed {followed} times, counted whole {whole} times");
+    // (photos put in albums and stacks are followed too)
+    assert!(followed > 300 && whole == 0, "followed {followed} times, counted whole {whole} times");
     assert!(dice.to_local > 0, "no photo moved to Local");
     // a photo deleted: the album of chosen photos it is in counts one less, without every photo being asked
     let in_album = s
