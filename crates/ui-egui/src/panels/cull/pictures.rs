@@ -6,7 +6,7 @@ use lightcraft_engine::survey::{CullPicture, Quality};
 use lightcraft_preview::Hash128;
 use std::collections::{HashMap, HashSet};
 
-use super::{Mode, Snapshot, action, button, command, contextual, target};
+use super::{Mode, Snapshot, action, button, command, contextual};
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
 use serde_json::json;
 
@@ -94,16 +94,16 @@ fn label(ui: &Ui, at: Pos2, text: &str) {
 /// A visual decision-sized image, drawn on screen as the actual photo, is
 /// acknowledged against its exact stamp. A load that finishes on another
 /// frame/library cannot satisfy an armed Return.
-pub(super) fn presented(app: &mut LightcraftApp, id: PhotoId, pic: &CullPicture) -> bool {
+fn shown(app: &mut LightcraftApp, id: PhotoId, pic: &CullPicture) -> bool {
     if pic.quality == Quality::StandIn {
         return false;
     }
-    if app.session.cull_seen_decision(id) {
-        return true;
+    if !app.session.cull_seen_decision(id) {
+        app.cull_view.presentation.shown.push((id, pic.stamp));
     }
-    let p = contextual(app, json!({"photo":id.0,"stamp":pic.stamp.to_string()}));
-    app.run("cull.presented", p).is_ok()
+    true
 }
+
 fn tile(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect, zoom: bool) -> bool {
     let px = if zoom { app.session.catalog.photo(PhotoId(id)).map_or(2048, |p| p.width.max(p.height).min(8192) as usize).max(2048) } else { 2048 };
     let pic = draw(app, ui, PhotoId(id), area, px, zoom);
@@ -112,7 +112,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect, zoom: bool) -
         label(ui, area.center(), tr("Rendering picture…"));
     }
     // A clipped or discarded pass is not a board observation.
-    ready && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && pic.as_ref().is_some_and(|p| presented(app, PhotoId(id), p))
+    ready && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && pic.as_ref().is_some_and(|p| shown(app, PhotoId(id), p))
 }
 pub(super) fn board_image(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect) -> bool {
     tile(app, ui, id, area, false)
@@ -190,19 +190,9 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             label(ui, area.center() - vec2(0.0, 32.0), tr("Keep armed · waiting for the picture"));
         }
     }
-    if let Some(now) = target(app) {
-        // The staged target may have moved during this same pass. Do not let
-        // a previously observed photo masquerade as the current painted one.
-        app.cull_view.displayed = (now == s.target).then_some(now);
-        app.cull_view.displayed_ready = active_ready && now == s.target;
-        // The stage may have moved from a pointer action earlier in this pass.
-        if app.cull_view.take_armed(now, active_ready && now == s.target) {
-            command(app, "cull.commit", now.params());
-            ui.ctx().request_repaint();
-        }
-    } else {
-        app.cull_view.armed = None;
-    }
+    // Do not acknowledge or commit from a paint attempt. The host's actual
+    // nondiscarded presentation completion consumes this exact target.
+    app.cull_view.presentation.stage = Some((s.target, active_ready));
 }
 fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: Mode, zoom: bool) -> bool {
     let ids: Vec<_> = if mode == Mode::AB {

@@ -43,12 +43,80 @@ impl Target {
     }
 }
 
+/// Observations from one drawn body. The host completion queue accepts
+/// this only after that egui pass survives layout discard, and applies it
+/// before reading input for the next frame.
+#[derive(Default)]
+pub(crate) struct Presentation {
+    context: Option<Target>,
+    shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
+    stage: Option<(Target, bool)>,
+    board_rows: Vec<(u32, Vec<u64>)>,
+}
+
+pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
+    let ready = std::mem::take(&mut app.cull_view.presentation);
+    if app.ui.view != ViewMode::Cull
+        || app.ui.dialog.is_some()
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+    {
+        Presentation::default()
+    } else {
+        ready
+    }
+}
+
+pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p: Presentation, hidden: bool) {
+    let Some(context) = p.context else {
+        return;
+    };
+    let valid = app.ui.view == ViewMode::Cull
+        && !hidden
+        && app.session.library_generation() == context.generation
+        && app.session.cull_run.as_ref().is_some_and(|r| r.serial == context.run)
+        && app.ui.dialog.is_none();
+    if !valid {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        return;
+    }
+    for (id, stamp) in p.shown {
+        if !app.session.cull_seen_decision(id) {
+            let _ =
+                app.run("cull.presented", json!({"run":context.run,"libraryGeneration":context.generation,"photo":id.0,"stamp":stamp.to_string()}));
+        }
+    }
+    for (stop, frames) in p.board_rows {
+        if frames.iter().all(|id| app.session.cull_seen_decision(PhotoId(*id))) {
+            let params = json!({"run":context.run,"libraryGeneration":context.generation,"stop":stop,"frames":frames,"requireDecisionQuality":true});
+            if let Ok(r) = app.run("cull.boardSeen", params) {
+                app.cull_view.board = r;
+            }
+        }
+    }
+    if let Some((staged, ready)) = p.stage {
+        let current = target(app);
+        let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo));
+        app.cull_view.displayed = (current == Some(staged)).then_some(staged);
+        app.cull_view.displayed_ready = ready;
+        if let Some(current) = current {
+            if app.cull_view.take_armed(current, ready) {
+                command(app, "cull.commit", current.params());
+                ctx.request_repaint();
+            }
+        } else {
+            app.cull_view.armed = None;
+        }
+    }
+}
 /// View-only state, not part of a library or undo history.
 pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) armed: Option<Target>,
     displayed: Option<Target>,
     displayed_ready: bool,
+    presentation: Presentation,
     generation: u64,
     serial: u64,
     resumed: bool,
@@ -76,6 +144,7 @@ impl Default for State {
             armed: None,
             displayed: None,
             displayed_ready: false,
+            presentation: Presentation::default(),
             generation: 0,
             serial: 0,
             resumed: false,
@@ -415,6 +484,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
     let Some(s) = snapshot(app) else { return };
+    app.cull_view.presentation = Presentation { context: Some(s.target), ..Default::default() };
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
     egui::Panel::top("cull-header").exact_size(44.0).frame(frame).show(ui, |ui| header(app, ui, &s));

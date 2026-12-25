@@ -189,10 +189,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize)
         }
     });
     if all && row["onScreen"] != true {
-        let p = contextual(app, json!({"stop":stop,"frames":ids,"requireDecisionQuality":true}));
-        if let Ok(r) = app.run("cull.boardSeen", p) {
-            app.cull_view.board = r;
-        }
+        app.cull_view.presentation.board_rows.push((stop as u32, ids));
     }
 }
 pub(super) fn backlog(app: &mut LightcraftApp) {

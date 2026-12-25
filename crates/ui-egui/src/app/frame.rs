@@ -560,6 +560,7 @@ impl LightcraftApp {
             text_pass: ctx.cumulative_pass_nr(),
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
+            cull: panels::cull::capture_presentation(self),
             library: panels::library_problem::capture_completion(self),
             client_edits: false,
             client_pastes: 0,
@@ -582,6 +583,7 @@ impl LightcraftApp {
         self.loupe_timing.end_frame(body.ui_time);
         // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
         self.renderer.frame_drawn();
+        panels::cull::apply_presentation(self, ctx, body.cull, body.hidden);
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
         self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
