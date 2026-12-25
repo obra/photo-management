@@ -3808,10 +3808,14 @@ impl Session {
     /// Rank of each visible photo, reused while membership and order are stable.
     pub(crate) fn visible_positions(&mut self) -> Arc<HashMap<PhotoId, usize>> {
         let (generation, visible) = self.visible_shared();
-        if self.gesture_members.as_ref().is_none_or(|(g, _)| *g != generation) {
-            self.gesture_members = Some((generation, Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect())));
+        if let Some((g, positions)) = &self.gesture_members
+            && *g == generation
+        {
+            return positions.clone();
         }
-        self.gesture_members.as_ref().unwrap().1.clone()
+        let positions = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
+        self.gesture_members = Some((generation, positions.clone()));
+        positions
     }
 
     /// The single exposure represented by each gesture target, with duplicates removed.
