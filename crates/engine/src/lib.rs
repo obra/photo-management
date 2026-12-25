@@ -651,6 +651,8 @@ pub struct Session {
     narrow_content_gen: u64,
     visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
+    /// Source account, cached between calls. Never used to drive each grid frame.
+    account: Option<(u64, u64, String, Value)>,
     total: Option<((u64, String), usize, Option<String>, Option<u64>)>,
     pub undo: Vec<UndoEntry>,
     /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
@@ -981,6 +983,7 @@ impl Session {
             narrow_key: None,
             narrow_content_gen: 0,
             visible_copies: 0,
+            account: None,
             total: None,
             undo: Vec::new(),
             commits: 0,
@@ -3444,6 +3447,7 @@ impl Session {
         self.base = None;
         self.visible_listing = None;
         self.visible_key = None;
+        self.account = None;
     }
 
     /// [`Session::visible`] worked out from every photo, whatever was followed before: what following an edit
@@ -3548,7 +3552,18 @@ impl Session {
     /// not the number of cells left by collapsing stacks.
     pub(crate) fn library_account(&mut self) -> Value {
         self.reconcile_view();
-        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let now = (self.clock)();
+        lightcraft_catalog::rules::set_now(Some(now.clone()));
+        let key = format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.source, self.filter, self.browse, self.library_folder, self.narrow, clock_minute(&now));
+        let revision = self.catalog.revision;
+        let generation = self.catalog.stops_generation();
+        let cached = self.source != LibrarySource::Missing;
+        if cached
+            && let Some((rev, gen, old, value)) = &self.account
+            && (*rev, *gen, old) == (revision, generation, &key)
+        {
+            return value.clone();
+        }
         let source = self.view_filter(self.source, &Filter::default());
         let filter = self.view_filter(self.source, &self.filter);
         let order = Sort::default();
@@ -3588,13 +3603,15 @@ impl Session {
             }
             photos.saturating_sub(matched.len())
         };
-        serde_json::json!({
+        let result = serde_json::json!({
             "photos": photos, "stacks": stacks, "picked": picked, "rejected": rejected,
             "undecided": photos.saturating_sub(picked + rejected), "hiddenByFilters": hidden,
             "companionsFolded": companions,
             // The run module supplies this on integration; null is not a count.
             "skippedInRun": Value::Null
-        })
+        });
+        if cached { self.account = Some((revision, generation, key, result.clone())); }
+        result
     }
 
     /// A copy of the visible list. Costs what the view holds: a frame must take [`Self::visible_shared`]
