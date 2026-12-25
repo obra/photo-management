@@ -52,7 +52,13 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             if lightcraft_engine::find_command("cull.start").is_none() {
                 return Some(fallback(app, "Cull is not available in this build"));
             }
-            let mut params = p.clone();
+            let mut params = if p.is_null() {
+                json!({})
+            } else if p.is_object() {
+                p.clone()
+            } else {
+                return Some(Err("Lens parameters must be an object".into()));
+            };
             if params.get("ids").is_none() && params.get("id").is_none() {
                 params["sourceOnly"] = json!(true);
             }
@@ -141,14 +147,12 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if app.session.source == lightcraft_engine::LibrarySource::Missing {
         app.shell_nav.account = None;
+        app.shell_nav.account_key.clear();
+        app.shell_nav.account_job = None;
         app.shell_nav.error = Some(tr("Missing-photo totals depend on the live drive check").into());
         return;
     }
     let now = ctx.input(|i| i.time);
-    if now < app.shell_nav.next_check {
-        return;
-    }
-    app.shell_nav.next_check = now + 0.25;
     let s = &app.session;
     let captured_now = (s.clock)();
     let minute = captured_now.get(..16).unwrap_or(&captured_now);
@@ -167,7 +171,12 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.shell_nav.account_key = key.clone();
         app.shell_nav.account = None;
         app.shell_nav.error = None;
+        app.shell_nav.next_check = now;
     }
+    if now < app.shell_nav.next_check {
+        return;
+    }
+    app.shell_nav.next_check = now + 0.25;
     if let Some((asked, rx)) = app.shell_nav.account_job.take() {
         match rx.try_recv() {
             Ok(Ok(value)) if asked == key => app.shell_nav.account = Some((key.clone(), value)),
@@ -293,6 +302,7 @@ mod tests;
 /// The installed lens remains in place when the source changes. Its cached
 /// comparison pair must not continue displaying the previous source.
 pub(crate) fn source_changed(app: &mut LightcraftApp) {
+    app.shell_nav.account = None;
     app.ui.compare = None;
     if app.ui.view == ViewMode::People {
         app.ui.person_page = None;
