@@ -642,12 +642,15 @@ fn undo_after_retry_in_a_new_history_keeps_earlier_photos() {
     assert_eq!(s.catalog.len(), 5);
     let old = holdings(&s);
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
-    s.commit("Rate", Op::Batch { ops: ids.iter().map(|id| Op::SetRating { id: *id, rating: 5 }).collect() }).unwrap();
+    run(&mut s, "photo.rate", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "rating": 5}));
+    s.persist().unwrap();
     s.flush_log().unwrap();
+    assert!(s.catalog.photos().all(|p| p.rating == 5));
     // Reopening resets session history but retains the ledger and existing edits.
     drop(s);
     let mut s = session(&drives);
     s.open_library(&*library, false).unwrap();
+    assert!(s.catalog.photos().all(|p| p.rating == 5), "ratings must be persisted before the retry");
     drives.refused.lock().unwrap().remove(&missing);
     run(&mut s, "ingest.retry", json!({"id": id, "wait": true}));
     assert_eq!(s.catalog.len(), 6);
