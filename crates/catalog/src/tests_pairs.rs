@@ -190,3 +190,23 @@ fn a_year_zero_alone_does_not_rule_out_a_pair() {
     pairs_agree(&c).unwrap();
     assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
 }
+
+/// Both the journal replay and the compacted catalog must retain an explicit library choice.
+#[test]
+fn library_settings_survive_replay_and_snapshot() {
+    let store = MemStore::new();
+    let (mut journal, mut c, _) = Journal::open(Box::new(store.clone())).unwrap();
+    let settings = LibrarySettings { pairs: true, stack_gap_ms: 4_000 };
+    let op = Op::SetLibrarySettings { settings };
+    c.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    drop(journal);
+
+    let (mut journal, c, _) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!(*c.settings(), settings);
+    journal.snapshot(&c).unwrap();
+    drop(journal);
+
+    let (_, c, _) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(*c.settings(), settings);
+}
