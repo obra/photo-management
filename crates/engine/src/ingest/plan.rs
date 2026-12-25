@@ -99,7 +99,10 @@ impl Context {
     /// Record an encountered mount point, without mistaking a newly encountered child mount
     /// for its parent drive. Register it only once per import.
     fn enter_volume(&self, root: &Path) -> Result<Option<String>, ()> {
-        if lock(&self.marks).iter().any(|(path, _)| path == root) {
+        // A chosen subtree already identifies its own volume. Record only mount
+        // roots newly encountered below it, not an ancestor mount (on APFS the
+        // path-based "/" fallback might refer to the System rather than Data volume).
+        if lock(&self.marks).iter().any(|(path, _)| path.starts_with(root)) {
             return Ok(None);
         }
         let (mark, live) = self.verified_mark(root).ok_or(())?;
