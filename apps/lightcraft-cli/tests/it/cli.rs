@@ -244,7 +244,7 @@ fn mcp_window_options() {
     let _ = std::fs::create_dir_all(&config);
     let agent_root = config.join("agents");
     std::fs::create_dir_all(&agent_root).unwrap();
-    std::fs::write(config.join("agent-settings.json"), json!({"read_root": agent_root, "write_root": agent_root}).to_string()).unwrap();
+    std::fs::write(config.join("agent-settings.json"), json!({"readRoot": agent_root, "writeRoot": agent_root}).to_string()).unwrap();
     let mcp = |args: &[&str], flags: &str| {
         Command::new(binary())
             .arg("mcp")
