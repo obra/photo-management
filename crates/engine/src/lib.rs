@@ -108,6 +108,7 @@ pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
 mod view;
+mod view_worker;
 pub mod walk;
 pub mod wb_sample;
 
@@ -623,6 +624,12 @@ pub struct Session {
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
     /// Another source, filter or sort is another view, and so is a smart album whose rules were changed.
     base: Option<(String, u64, Vec<PhotoId>)>,
+    /// Native interactive clients may keep the old list while a large new query runs.
+    async_views: bool,
+    async_view_min: usize,
+    view_worker: Option<view_worker::Worker>,
+    pending_view: Option<view_worker::RequestKey>,
+    pending_keep_active: bool,
     /// Fast catalog listing for ordinary non-held sources (before the special source paths).
     visible_listing: Option<(String, Listing)>,
     /// How many times the view followed an edit from the list it had, and how many times it was worked out from
@@ -971,6 +978,11 @@ impl Session {
             visible_stops_generation: None,
             hold_view: false,
             base: None,
+            async_views: false,
+            async_view_min: 50_000,
+            view_worker: None,
+            pending_view: None,
+            pending_keep_active: false,
             visible_listing: None,
             view_followed: 0,
             view_worked_out: 0,
@@ -1126,6 +1138,28 @@ impl Session {
     /// (not for a task that waited: the call that asked for it is recorded already).
     fn dispatch(&mut self, id: &str, params: &Value, journal: bool) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if self.depth == 0
+            && self.view_updating()
+            && !spec.read_only
+            && !(spec.explicit_targets && cmd::names_photos(id, params))
+            && !matches!(
+                id,
+                "library.source"
+                    | "library.filter"
+                    | "library.sort"
+                    | "library.waitView"
+                    | "edit.undo"
+                    | "edit.redo"
+                    | "library.save"
+                    | "library.close"
+            )
+        {
+            // Poll once; if still pending, a stale on-screen selection is not a target.
+            self.visible();
+            if self.view_updating() {
+                return Err(EngineError::Disabled(id.into(), "The library view is updating; wait for it before acting on this selection.".into()));
+            }
+        }
         // a command that validates the photos a call names isn't held back by the selection
         if !(spec.explicit_targets && cmd::names_photos(id, params)) {
             (spec.enabled)(self).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
@@ -3265,6 +3299,9 @@ impl Session {
     /// folding, respecting both held views and view-specific narrowing.
     /// This is a single owned list taken when the run is frozen, not per key.
     pub fn cull_source_ids(&mut self) -> Vec<PhotoId> {
+        if self.view_updating() {
+            self.wait_for_view();
+        }
         self.visible_unnarrowed();
         let mut ids = if let Some((_, listing)) = &self.visible_listing {
             listing.found().as_ref().clone()
@@ -3283,6 +3320,66 @@ impl Session {
             ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| rules.matches(p, &self.catalog)));
         }
         ids
+    }
+
+    /// Interactive native frontends opt in; CLI sessions remain synchronous.
+    pub fn set_async_views(&mut self, enabled: bool) {
+        self.async_views = enabled && !cfg!(target_arch = "wasm32");
+        if !self.async_views {
+            self.cancel_pending_view();
+        }
+    }
+
+    pub fn view_updating(&self) -> bool {
+        self.pending_view.is_some()
+    }
+
+    fn cancel_pending_view(&mut self) {
+        if let Some(worker) = &self.view_worker {
+            worker.cancel();
+        }
+        self.pending_view = None;
+    }
+
+    /// Scripts can force the current view to settle even in an interactive session.
+    pub fn wait_for_view(&mut self) -> usize {
+        let enabled = self.async_views;
+        self.async_views = false;
+        self.cancel_pending_view();
+        self.visible();
+        self.async_views = enabled;
+        if std::mem::take(&mut self.pending_keep_active) {
+            self.keep_active_in_view();
+        }
+        self.visible().len()
+    }
+
+    /// Queue a fresh view or take its completed listing. A matching request is
+    /// unique to the exact catalog revision, stop generation and query definition.
+    fn async_listing(&mut self, request: view_worker::RequestKey, filter: Filter, sort: Sort, now: String) -> Option<Option<Listing>> {
+        if self.view_worker.is_none() {
+            match view_worker::Worker::start() {
+                Ok(worker) => self.view_worker = Some(worker),
+                Err(e) => {
+                    log::warn!("view query worker unavailable: {e}");
+                    return None;
+                }
+            }
+        }
+        let worker = self.view_worker.as_ref()?;
+        if self.pending_view.as_ref() == Some(&request) {
+            return Some(worker.ready().and_then(|(key, list)| (key == request).then_some(list)));
+        }
+        worker.request(view_worker::Request {
+            key: request.clone(),
+            catalog: self.catalog.clone(),
+            filter,
+            sort,
+            stacked: self.source != LibrarySource::RecentlyDeleted,
+            now,
+        });
+        self.pending_view = Some(request);
+        Some(None)
     }
 
     /// The current source, filter and sort's photos, without [`Session::narrow`].
@@ -3312,6 +3409,11 @@ impl Session {
         let current_minute = current_now.as_deref().map(clock_minute);
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
         let stops_changed = self.visible_stops_generation.is_some_and(|generation| generation != self.catalog.stops_generation());
+        if !key_changed && !clock_changed && !stops_changed && self.view_updating() {
+            // The user returned to the already-published view while another was pending.
+            self.cancel_pending_view();
+            self.pending_keep_active = false;
+        }
         if key_changed || clock_changed || stops_changed {
             // Use this same value to evaluate relative rules and stamp the result.
             let now = current_now.unwrap_or_else(|| (self.clock)());
@@ -3345,6 +3447,39 @@ impl Session {
             let force_full = self.never_follow;
             #[cfg(not(test))]
             let force_full = false;
+            let can_async = self.async_views
+                && self.catalog.len() >= self.async_view_min
+                && self.visible_key.is_some()
+                && !holds
+                && !whole
+                && !clocked
+                && !force_full
+                && self.narrow.is_none()
+                && self.stop_folds.collapsed.is_empty()
+                && self.visible_listing.as_ref().is_none_or(|(old, _)| old != &view);
+            if can_async {
+                let stops = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
+                let request = view_worker::RequestKey { revision: self.catalog.revision, stops, view: view.clone() };
+                match self.async_listing(request, f.clone(), sort, now.clone()) {
+                    Some(Some(listing)) => {
+                        self.pending_view = None;
+                        self.base = None;
+                        self.view_worked_out += 1;
+                        self.publish_visible(Some(listing.photos().as_slice()), &key);
+                        self.visible_listing = Some((view, listing));
+                        self.visible_key = Some(key);
+                        self.visible_clock_minute = None;
+                        self.visible_stops_generation = stops;
+                        if std::mem::take(&mut self.pending_keep_active) && self.selection.active.is_none_or(|a| !self.visible.contains(&a)) {
+                            self.selection = self.visible.first().copied().map(Selection::single).unwrap_or_default();
+                        }
+                        return &self.visible;
+                    }
+                    Some(None) => return &self.visible,
+                    None => {}
+                }
+            }
+            self.cancel_pending_view();
             if !holds && !whole && !clocked && !force_full {
                 self.base = None;
                 let (listing, changed) = match self.visible_listing.take().filter(|(of, _)| *of == view) {
@@ -3557,6 +3692,8 @@ impl Session {
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
+        self.cancel_pending_view();
+        self.pending_keep_active = false;
         self.base = None;
         self.visible_listing = None;
         self.visible_key = None;
@@ -3615,6 +3752,9 @@ impl Session {
     /// them; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
         self.reconcile_view();
+        if self.view_updating() {
+            return None;
+        }
         if self.source == LibrarySource::Missing {
             return None;
         }
@@ -3751,7 +3891,11 @@ impl Session {
     /// photo the grid didn't).
     pub fn keep_active_in_view(&mut self) {
         let active = self.selection.active;
-        let vis = self.visible();
+        let vis = self.visible_shared().1;
+        if self.view_updating() {
+            self.pending_keep_active = true;
+            return;
+        }
         if active.is_some_and(|a| vis.contains(&a)) {
             return;
         }
@@ -3784,6 +3928,9 @@ impl Session {
             Some(_) => return Err(invalid("ids")),
         }
         match p.get("id") {
+            None | Some(Value::Null) if self.view_updating() => {
+                Err(EngineError::Other("The library view is updating; wait for it before acting on this selection.".into()))
+            }
             None | Some(Value::Null) => Ok(self.selected()),
             Some(v) => v.as_u64().map(|id| vec![PhotoId(id)]).ok_or_else(|| invalid("id")),
         }
@@ -3792,7 +3939,7 @@ impl Session {
     /// Explicit IDs are respected; an implicit gesture acts only on photos on screen.
     pub(crate) fn gesture_targets(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
         let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
-        if named { self.targets(p) } else { Ok(self.visible_selected()) }
+        if named || self.view_updating() { self.targets(p) } else { Ok(self.visible_selected()) }
     }
 
     /// Selection for gestures and their previews, without hidden IDs.
