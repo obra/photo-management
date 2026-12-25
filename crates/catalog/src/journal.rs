@@ -805,20 +805,26 @@ impl PreparedBackup {
     /// has no further source reads, so its pin can be removed. Lost/failed pin cleanup
     /// does not invalidate a published backup and is reported separately in the log.
     pub fn copy_to(mut self, target: &mut dyn Store) -> Result<crate::BackupReport> {
-        let result = segments::copy_backup(self.source.as_mut(), target, &self.snapshot, self.seq, self.photos, now());
-        self.release_pin();
+        let mut result = segments::copy_backup(self.source.as_mut(), target, &self.snapshot, self.seq, self.photos, now());
+        let released = self.release_pin();
+        if let Ok(report) = &mut result {
+            report.source_pin_release_uncertain = !released;
+        }
         result
     }
 
     /// The worker could not even open its destination. No read is in flight, so
     /// it can explicitly retire its source pin (plain Drop intentionally cannot).
     pub fn discard(mut self) {
-        self.release_pin();
+        let _ = self.release_pin();
     }
 
-    fn release_pin(&mut self) {
+    fn release_pin(&mut self) -> bool {
         if let Err(e) = self.source.remove(&self.pin).and_then(|()| self.source.sync_folder(segments::FOLDER)) {
             log::warn!("catalog: backup source pin retained or not synced: {e}");
+            false
+        } else {
+            true
         }
     }
 }

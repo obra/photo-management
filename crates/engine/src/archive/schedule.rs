@@ -225,9 +225,10 @@ pub(super) fn finished(s: &mut Session, attempt: &Attempt, result: &Result<Value
         }
         config.lease = None;
         match result {
-            Ok(_) => {
+            Ok(report) => {
                 config.last_success = Some(now());
-                config.last_error = None;
+                config.last_error = (report["backup"]["sourcePinReleaseUncertain"] == true)
+                    .then(|| "Backup published; source pin cleanup uncertain. Inspect library.backupPins before any explicit release.".into());
                 config.next_due = now().saturating_add(config.interval_seconds);
             }
             Err(e) => {
@@ -239,7 +240,10 @@ pub(super) fn finished(s: &mut Session, attempt: &Attempt, result: &Result<Value
         Ok(Some(config))
     })();
     match updated {
-        Ok(Some(config)) => s.archive_schedule.config = Some(config),
+        Ok(Some(config)) => {
+            s.archive_schedule.config = Some(config);
+            s.archive_schedule.error = None;
+        }
         Ok(None) => {}
         Err(e) => {
             s.archive_schedule.error = Some(e.to_string());

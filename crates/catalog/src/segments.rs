@@ -947,6 +947,9 @@ pub struct BackupReport {
     pub seq: u64,
     pub copied_segments: usize,
     pub reused_segments: usize,
+    /// A successful copy whose source pin could not be durably released may retain
+    /// extra source storage until the person inspects and explicitly releases it.
+    pub source_pin_release_uncertain: bool,
 }
 
 /// Publish a backup from a validated snapshot. Callers must hold exclusive access to both stores.
@@ -989,7 +992,7 @@ pub(crate) fn copy_backup(source: &mut dyn Store, target: &mut dyn Store, snapsh
         }
     })();
     let point = done.inspect_err(|e| new.take_back(target, e)).map_err(|e| io_error(e.error))?;
-    Ok(BackupReport { point, photos, seq, copied_segments: copied, reused_segments: reused })
+    Ok(BackupReport { point, photos, seq, copied_segments: copied, reused_segments: reused, source_pin_release_uncertain: false })
 }
 
 // ---- points

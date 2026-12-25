@@ -796,3 +796,25 @@ fn abandoned_backup_source_pin_is_retained() {
     assert!(j.backup_pins().unwrap().is_empty());
     assert!(j.preview_point(&point, &Arc::default()).unwrap().photo(PhotoId(1)).is_some());
 }
+
+#[test]
+fn successful_background_copy_reports_a_source_pin_release_failure() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1)]);
+    let prepared = j.prepare_backup(&c, &Arc::default()).unwrap();
+    let drive = source.clone();
+    source.shelf.lock().unwrap().meanwhile = Some((
+        Box::new(|_, what| what.starts_with("remove ") && what.contains("backup-pin-")),
+        Box::new(move || {
+            let mut shelf = drive.shelf.lock().unwrap();
+            shelf.bad = Some((shelf.calls - 1, 1, Fault::Refused));
+        }),
+    ));
+    let report = prepared.copy_to(&mut target).unwrap();
+    assert!(report.source_pin_release_uncertain);
+    assert!(source.calm());
+    assert_eq!(j.backup_pins().unwrap().len(), 1);
+    assert_eq!(Journal::open_point(&mut target, &report.point, &Arc::default()).unwrap().len(), 1);
+}
