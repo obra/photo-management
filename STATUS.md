@@ -44,21 +44,21 @@ need more than 20 GB). On Linux the window also needs a few system libraries. On
 ```sh
 git clone https://github.com/obra/photo-management && cd photo-management
 git switch claude/lucid-cray-w0bqot      # until #1 is merged; after that, stay on main
-cargo run --release -p lightcraft -- --memory --no-update-check   # demo photos, saves nothing
+cargo run --release -p lightcraft -- --memory   # demo photos, saves nothing
 ```
 
-> **Keep both options until #2 is merged.** Until then the app still uses LightCraft's settings, library and updates. Without `--memory` it opens the library of
-> an installed LightCraft and upgrades it, and LightCraft can then no longer open it (a backup of the old catalog is kept beside it). Without
-> `--no-update-check` it may offer you LightCraft's own releases.
+> **Keep `--memory` if LightCraft is installed on your computer.** Until #2 is merged the app uses LightCraft's settings, and without that option it opens
+> LightCraft's own library and upgrades it. LightCraft can then no longer open it (a backup of the old catalog is kept beside it). Also decline any update it
+> offers: that would be LightCraft's own release.
 
-To keep a library of your own, give it its own folders:
+To keep a library of your own, give it its own folders (without `--no-demo` it starts filled with demo photos):
 
 ```sh
-LIGHTCRAFT_CONFIG_DIR=~/teststrip-try/settings cargo run --release -p lightcraft -- --no-update-check --library ~/teststrip-try/library
+LIGHTCRAFT_CONFIG_DIR=~/teststrip-try/settings cargo run --release -p lightcraft -- --no-demo --library ~/teststrip-try/library
 ```
 
 The first build takes about 20 minutes on four cores, and the command-line tool below about as long again, because the two share little. After that only
-what you change is rebuilt. These commands were tested on 25 December 2026 from a fresh clone with nothing cached.
+what you change is rebuilt. This was tested on 25 December 2026 from a fresh clone with nothing cached.
 
 Without a screen, this draws the app into a picture:
 
@@ -90,17 +90,20 @@ python3 tools/make_shoot.py my-shoot one.jpg two.jpg three.jpg
    - Expect the lint job to fail first: with a current Rust, about 20 `drop_non_drop` errors in five LightCraft test files under `crates/ui-egui/src`
      (`icon_button_tests.rs`, `tests_text_button.rs`, `interaction_tests.rs`, `history_sdk_action_tests.rs`, `point_color_controls_tests.rs`). Fix those lines;
      do not switch the lint off. Until then `cargo xtask ci` stops there, before any test.
-   - To start CI, mark the pull request ready, or add a label called `ci` (create it first). **A new push does not start CI again**: remove the label
-     and add it again.
+   - To start CI, mark the pull request ready, or add a label called `ci` (create it first). Do one of the two. **A new push does not start CI again**:
+     remove the label and add it again. Each start runs five jobs, up to an hour each, on the owner's GitHub Actions minutes, so ask first.
+   - The four test jobs may run out of memory or disk on GitHub's small machines for private repositories. If a job dies without a failed test, that is the
+     likely reason. Then use a larger runner, or run `cargo xtask ci` on a computer with 16 GB.
    - Merge with **"Create a merge commit"**. Squashing would drop LightCraft's 12,000 commits, so later fixes from LightCraft could no longer be merged,
      and the other five pull requests would conflict.
 2. **Finish and merge the five foundation parts**, one at a time: #2, #3, #4, #5. #6 can go in at any point before `survey` needs it, since nothing
    conflicts with it. Each pull request has a checklist, and each still needs a review. After each merge, bring `main` into the next branch. (Some audits suggest
-   another order; this one replaces it.)
+   another order; this one replaces it.) In #3, opening libraries in the background and the commands for earlier states can wait for `shell` and `archive`.
 3. **Build the engine**, then **the interface**, then **prove it**. See [What is planned](#what-is-planned).
 
 The best first task for a newcomer is **#2**: the open items are small, and it teaches you the layout of the code. The review is its largest item, and someone
-else should do it. Its three questions for the owner need not hold it up: merge it as it is, and change it when there is an answer.
+else should do it. Its questions for the owner need not hold it up. Until there is an answer, stop using `LIGHTCRAFT_LIBRARY` (one line in `library_override()`), which is
+the safe choice, and leave the rest as it is.
 
 ### 4. Traps when merging the five
 
@@ -131,10 +134,11 @@ About 9,000 of LightCraft's 12,000 tests were run on its unchanged code (engine,
 them catalog, raw, pipeline and GPU, were not. If one of those fails, see whether it also fails at `a85e76c7e`, the LightCraft import, before you look for
 your own mistake.
 
-To measure speed at a million photos (needs about 5 GB of memory). **It deletes the folder you name, before and after**, so name one that does not exist:
+To measure speed at a million photos (needs about 6 GB of memory and 7 GB of disk). **It deletes the folder you name, before and after**, so name one that
+does not exist yet, on a real disk (some systems keep `/tmp` in memory):
 
 ```sh
-cargo run --release -p lightcraft-catalog --example archive_bench -- /tmp/teststrip-bench 1000000
+cargo run --release -p lightcraft-catalog --example archive_bench -- ~/teststrip-bench 1000000
 ```
 
 ## What is done
@@ -177,7 +181,7 @@ Each part has a full task description: what to build, what to measure, and what 
 | `run` | Every culling action as a command, saved so you can quit or crash and carry on. Backlog, review board, learned taste | #3, #4 |
 | `survey` | Reads each photo once in the background and makes its thumbnail, preview, face boxes and measurements, starting with the stack in front of you | #6, `run` |
 | `view` | Uses the new fast lists throughout the engine, so the app itself is quick at a million photos. Makes every action treat a raw and its JPEG as one | #4 |
-| `archive` | Recognises drives, checks files for damage, finds duplicates, cleans up rejects with a way to put everything back, backs up the library | #3, #5 |
+| `archive` | Recognises drives, checks files for damage, finds duplicates, cleans up rejects with a way to put everything back, backs up the library | #3, #4, #5; `survey` to find a picture saved twice |
 | `oldlib` | Brings picks, stars, labels, keywords and people from the older Teststrip for Mac | #5, `run` |
 
 **Interface** ([`plan/wave3.md`](https://github.com/obra/photo-management/blob/paused/notes/plan/wave3.md))
@@ -200,7 +204,7 @@ edits; off by default), every rating or flag searches the whole library (`run`);
 2. **What should "camera shake" mean?** The rework in #6 never calls missed focus "shake", but names real shake less often.
 3. **What if the camera's focus point is known, but each frame is sharp somewhere else?** #6 now calls it a tie.
 4. **Should Teststrip use LightCraft's `LIGHTCRAFT_LIBRARY` setting?** #2 does. It then upgrades that library, and LightCraft can no longer open it
-   (a backup of the old file is kept).
+   (a backup of the old file is kept). Until you decide, the answer is no.
 5. **Should "Edit in PhotoCraft" stay?** It hands a photo to an editor by LightCraft's makers.
 6. **How should a slow time-lapse be culled?** Frames more than two seconds apart each count as a stop of their own, so a time-lapse of 50,000 frames
    means 50,000 stops. Once `survey` can compare pictures, they could become one stack.
@@ -216,7 +220,8 @@ Everything so far was tested on made-up pictures and a handful of public-domain 
 - **A real network drive and a real slow disk.**
 - **Windows and macOS.** Everything was built and tested on Linux only.
 
-Until then, **try it on copies, never on your only library**.
+Until then, **try it on copies, never on your only library**. Until `archive` adds backups, one damaged catalog file can also cost the ratings and
+edits of up to 4,096 photos; the photos themselves are not touched.
 
 ## How the work was done
 
@@ -230,7 +235,7 @@ scripts are in [`plan/scripts/`](https://github.com/obra/photo-management/tree/p
 A page with a working model of the culling screen exists too; ask Jesse for access. Its source is in
 [`progress-page/`](https://github.com/obra/photo-management/tree/paused/notes/progress-page).
 
-**To bring in later LightCraft fixes:** `git remote add upstream https://github.com/storytold/lightcraft`, then merge `upstream/main` in a branch of its own. The crates keep
+**To bring in later LightCraft fixes:** `git remote add upstream https://github.com/storytold/lightcraft && git fetch --no-tags upstream`, then merge `upstream/main` in a branch of its own. The crates keep
 their `lightcraft-` names so that this stays easy. Never push LightCraft's tags here.
 
 ## Keep this page true
