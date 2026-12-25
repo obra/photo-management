@@ -1153,15 +1153,15 @@ impl Session {
     /// open library already holds a lock; otherwise use an independent read-only store.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn backup_points(&mut self, path: Option<&Path>) -> Result<Vec<lightcraft_catalog::Point>> {
-        if let Some(path) = path {
-            if self.library.as_ref().is_none_or(|l| !same_dir(&l.dir, path)) {
-                let metadata = std::fs::symlink_metadata(path).map_err(|e| EngineError::Other(e.to_string()))?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return Err(EngineError::Other("a library folder is required".into()));
-                }
-                let mut store = FsStore::open(path).map_err(|e| EngineError::Other(e.to_string()))?;
-                return Ok(Journal::points(&mut store)?);
+        if let Some(path) = path
+            && self.library.as_ref().is_none_or(|l| !same_dir(&l.dir, path))
+        {
+            let metadata = std::fs::symlink_metadata(path).map_err(|e| EngineError::Other(e.to_string()))?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(EngineError::Other("a library folder is required".into()));
             }
+            let mut store = FsStore::open(path).map_err(|e| EngineError::Other(e.to_string()))?;
+            return Ok(Journal::points(&mut store)?);
         }
         let lib = self.library.as_mut().ok_or_else(|| EngineError::Other("no library open".into()))?;
         Ok(lib.journal.earlier_points()?)
@@ -1191,7 +1191,7 @@ impl Session {
         if !reused {
             return Err(EngineError::Other("the current library folder changed; open it again before restoring".into()));
         }
-        let result = (|| {
+        let result = crate::guard::catch("catalog restore", || {
             self.save_before_switch()?;
             self.flush_log()?;
             // A failed restore may leave an uncertain manifest on disk. The live Journal must
@@ -1209,7 +1209,23 @@ impl Session {
                 let LibraryStores { dir, files, on_disk, .. } = stores;
                 Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report: LoadReport::default() })
             })
-        })();
+        });
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                // The on-disk restore may already have committed. Do not continue editing a
+                // possibly stale in-memory catalog or attempt another save through it.
+                self.library = None;
+                self.catalog = Catalog::new();
+                self.pending_log.clear();
+                self.undo.clear();
+                self.redo.clear();
+                self.selection = Selection::default();
+                self.refresh_view();
+                self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(EngineError::Other(format!("{error}; reopen the library before continuing")));
+            }
+        };
         if result.is_err()
             && reused
             && let Some(lib) = self.library.as_mut()

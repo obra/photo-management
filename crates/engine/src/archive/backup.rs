@@ -130,7 +130,7 @@ pub(crate) fn backup_now(s: &mut Session, directory: &Path) -> Result<Value> {
     let (mut target, _lock) = open_target(directory, Some(&source), Some(&id), true)?;
     let _task = s.activity.start("catalogBackup", "Backing up catalog", crate::activity::Cancel::No);
     let report = s.backup_catalog_to(&mut target)?;
-    Ok(json!({"directory":target.dir(), "backup":report, "catalogOnly":true}))
+    Ok(json!({"directory":target.dir().display().to_string(), "backup":report, "catalogOnly":true}))
 }
 
 pub(crate) fn backups(directory: &Path) -> Result<Vec<Point>> {
