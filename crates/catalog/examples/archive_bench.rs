@@ -343,10 +343,10 @@ fn searches(cat: &mut Catalog, mid: PhotoId, sort: &Sort) -> Res<()> {
     edit("stops_after_a_capture_time", &|k| Op::SetCaptured { id: mid, captured: Some(format!("20{}6-05-14T10:00:00", k)) })?;
 
     let pairs = |pairs| Op::SetLibrarySettings { settings: LibrarySettings { pairs, ..Default::default() } };
-    let shown = cat.count(&all);
     cat.apply(pairs(false))?;
-    println!("size companions {}", cat.count(&all) - shown);
+    let unpaired = cat.count(&all);
     once("pair_all", || cat.apply(pairs(true)))?;
+    println!("size companions {}", unpaired - cat.count(&all));
     time("companion_of_1000", || (1..=1000).filter(|id| cat.companion_of(PhotoId(id * 900)).is_some()).count());
 
     for (name, words) in [

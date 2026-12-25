@@ -15,7 +15,12 @@ pub(crate) fn time_parts(t: Option<&str>) -> Vec<u32> {
     let digits = |(from, to, range): (usize, usize, std::ops::RangeInclusive<u32>)| {
         t.get(from..to).filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse().ok()).filter(|v| range.contains(v))
     };
-    places.into_iter().map_while(digits).collect()
+    let mut parts: Vec<_> = places.into_iter().map_while(digits).collect();
+    // A bare year zero is not usable evidence of the capture time.
+    if parts.as_slice() == [0] {
+        parts.clear();
+    }
+    parts
 }
 
 fn agree(raw: &Photo, other: &Photo) -> bool {
@@ -100,6 +105,7 @@ fn file(id: u64, name: &str) -> Photo {
 
 fn library(photos: Vec<Photo>) -> Catalog {
     let mut c = Catalog::new();
+    c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
     c.apply(Op::Batch { ops: photos.into_iter().map(|p| Op::AddPhoto { photo: Box::new(p) }).collect() }).unwrap();
     c
 }
@@ -164,4 +170,23 @@ fn a_list_follows_the_pairs() {
     assert!(matches!(list.refresh(&c, None), Refreshed::Patched(_)));
     assert_eq!(**list.photos(), c.query(&Filter::default(), &Sort::default()));
     assert_eq!(list.photos().len(), 40);
+}
+
+/// Until engine gestures carry companions, creating a library must not hide a JPEG.
+#[test]
+fn a_new_library_shows_both_files() {
+    let mut c = Catalog::new();
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(file(1, "DSC_1.NEF")) }, Op::AddPhoto { photo: Box::new(file(2, "DSC_1.JPG")) }] })
+        .unwrap();
+    assert_eq!(shown(&c, ""), vec![1, 2]);
+}
+
+/// The independent oracle treats a missing year just like a missing capture time.
+#[test]
+fn a_year_zero_alone_does_not_rule_out_a_pair() {
+    let mut raw = file(1, "DSC_1.NEF");
+    raw.captured = Some("0000".into());
+    let c = library(vec![raw, file(2, "DSC_1.JPG")]);
+    pairs_agree(&c).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
 }

@@ -18,7 +18,8 @@ pub const MAX_STACK_GAP_MS: u32 = 60_000;
 
 impl Default for LibrarySettings {
     fn default() -> Self {
-        LibrarySettings { pairs: true, stack_gap_ms: u32::try_from(Rules::default().gap_ms).unwrap_or(MAX_STACK_GAP_MS) }
+        // The engine does not yet carry the companion through a culling or file gesture.
+        LibrarySettings { pairs: false, stack_gap_ms: u32::try_from(Rules::default().gap_ms).unwrap_or(MAX_STACK_GAP_MS) }
     }
 }
 
