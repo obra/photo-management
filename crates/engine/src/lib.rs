@@ -662,7 +662,7 @@ pub struct Session {
     visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
     /// Source account, cached between calls. Never used to drive each grid frame.
-    account: Option<(u64, u64, String, Value)>,
+    account: Option<view::Account>,
     total: Option<((u64, String), usize, Option<String>, Option<u64>)>,
     pub undo: Vec<UndoEntry>,
     /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
@@ -3819,14 +3819,48 @@ impl Session {
         let revision = self.catalog.revision;
         let generation = self.catalog.stops_generation();
         let cached = self.source != LibrarySource::Missing;
-        if cached
-            && let Some((rev, stops_gen, old, value)) = &self.account
-            && (*rev, *stops_gen, old) == (revision, generation, &key)
-        {
-            return value.clone();
-        }
         let source = self.view_filter(self.source, &Filter::default());
         let filter = self.view_filter(self.source, &self.filter);
+        if cached
+            && let Some(account) = &mut self.account
+            && account.key == key
+            && account.stops_generation == generation
+        {
+            if account.revision == revision {
+                return account.value();
+            }
+            // The ordinary source and filter still select the same photos, pair membership
+            // and stop structure cannot have changed. Follow only flags changed by the op.
+            let cat = &self.catalog;
+            let structure = Aspects::PRESENCE
+                .with(Aspects::FILE)
+                .with(Aspects::META)
+                .with(Aspects::CAPTURED)
+                .with(Aspects::ANALYSIS)
+                .with(Aspects::STACK)
+                .with(Aspects::ALBUM)
+                .with(Aspects::KEYWORD_LIST)
+                .with(Aspects::LABEL_NAME);
+            let reads = structure.with(source.reads(cat)).with(filter.reads(cat));
+            if self.narrow.is_none()
+                && !source.search_reads_library(cat)
+                && !filter.search_reads_library(cat)
+                && cat.aspects_since(account.revision).is_some_and(|a| !a.any_of(reads))
+                && let Some(changed) = cat.photos_changed_since(account.revision, Aspects::FLAG)
+            {
+                for id in changed {
+                    if let Some(old) = account.flags.get(&id).copied()
+                        && let Some(photo) = cat.photo(id)
+                    {
+                        account.remove_flag(old);
+                        account.add_flag(photo.flag);
+                        account.flags.insert(id, photo.flag);
+                    }
+                }
+                account.revision = revision;
+                return account.value();
+            }
+        }
         let order = Sort::default();
         let cat = &self.catalog;
         let mut ids = cat.query(&source, &order);
@@ -3835,11 +3869,13 @@ impl Session {
         }
         let stops = cat.stops();
         let mut stack_members = HashMap::<usize, usize>::new();
+        let mut flags = HashMap::with_capacity(ids.len());
         let mut picked = 0usize;
         let mut rejected = 0usize;
         let mut companions = 0usize;
         for id in &ids {
             if let Some(p) = cat.photo(*id) {
+                flags.insert(*id, p.flag);
                 picked += usize::from(p.flag == Flag::Pick);
                 rejected += usize::from(p.flag == Flag::Reject);
             }
@@ -3864,15 +3900,10 @@ impl Session {
             }
             photos.saturating_sub(matched.len())
         };
-        let result = serde_json::json!({
-            "photos": photos, "stacks": stacks, "picked": picked, "rejected": rejected,
-            "undecided": photos.saturating_sub(picked + rejected), "hiddenByFilters": hidden,
-            "companionsFolded": companions,
-            // The run module supplies this on integration; null is not a count.
-            "skippedInRun": Value::Null
-        });
+        let account = view::Account { revision, stops_generation: generation, key, flags, photos, stacks, picked, rejected, hidden, companions };
+        let result = account.value();
         if cached {
-            self.account = Some((revision, generation, key, result.clone()));
+            self.account = Some(account);
         }
         result
     }

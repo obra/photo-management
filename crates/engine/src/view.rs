@@ -81,6 +81,41 @@ impl LibrarySource {
     }
 }
 
+/// Counts of an explicit source account. Its flags can follow small decision
+/// edits while the source membership, shown filters and stop partition stay put.
+pub(crate) struct Account {
+    pub revision: u64,
+    pub stops_generation: u64,
+    pub key: String,
+    pub flags: std::collections::HashMap<PhotoId, lightcraft_catalog::Flag>,
+    pub photos: usize,
+    pub stacks: usize,
+    pub picked: usize,
+    pub rejected: usize,
+    pub hidden: usize,
+    pub companions: usize,
+}
+
+impl Account {
+    pub fn add_flag(&mut self, flag: lightcraft_catalog::Flag) {
+        self.picked += usize::from(flag == lightcraft_catalog::Flag::Pick);
+        self.rejected += usize::from(flag == lightcraft_catalog::Flag::Reject);
+    }
+    pub fn remove_flag(&mut self, flag: lightcraft_catalog::Flag) {
+        self.picked = self.picked.saturating_sub(usize::from(flag == lightcraft_catalog::Flag::Pick));
+        self.rejected = self.rejected.saturating_sub(usize::from(flag == lightcraft_catalog::Flag::Reject));
+    }
+    pub fn value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "photos": self.photos, "stacks": self.stacks, "picked": self.picked, "rejected": self.rejected,
+            "undecided": self.photos.saturating_sub(self.picked + self.rejected), "hiddenByFilters": self.hidden,
+            "companionsFolded": self.companions,
+            // The run module supplies this on integration; null is not a count.
+            "skippedInRun": serde_json::Value::Null
+        })
+    }
+}
+
 /// View-only folding of catalog stops. The legacy manual Stack arrangement is
 /// still applied upstream; this state also supports automatic multi-frame stops.
 #[derive(Clone, Default)]
