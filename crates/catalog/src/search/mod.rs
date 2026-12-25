@@ -43,6 +43,21 @@ pub fn problems(text: &str) -> Vec<Problem> {
     parse::Search::parse(text).problems
 }
 
+/// An older LightCraft reader can silently reinterpret text saved in a smart album.
+/// Allow only literal words and quoted phrases until the library format has been upgraded.
+pub(crate) fn needs_our_format(text: &str) -> bool {
+    let parsed = Search::parse(text);
+    !parsed.problems.is_empty()
+        || parsed.tokens.iter().any(|(token, _)| token.kind != TokenKind::Text || token.negated)
+        || words(text).any(|(_, word)| {
+            if let Some(quoted) = word.strip_prefix('"') {
+                quoted.strip_suffix('"').is_none_or(|inner| inner.contains('"'))
+            } else {
+                word.contains([':', '"']) || word.starts_with('-')
+            }
+        })
+}
+
 /// A part of a search text the interface can point at: a word, a term, an operator or a parenthesis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -1332,6 +1332,7 @@ impl Journal {
             (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata())
                 || (version < FILM_FORMAT_VERSION && names_film_field(filter))
                 || (version < JPEG_FILTER_FORMAT_VERSION && filter.jpeg_only)
+                || (version < STOP_HINT_FORMAT_VERSION && crate::search::needs_our_format(&filter.text))
         })
     }
 
