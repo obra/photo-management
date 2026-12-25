@@ -245,6 +245,10 @@ impl Store {
         self.index.read().unwrap_or_else(PoisonError::into_inner).entries.len()
     }
 
+    pub fn writable(&self) -> bool {
+        !self.on_disk || self.writer.try_lock().map_or(true, |w| w.is_some())
+    }
+
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -265,7 +269,11 @@ impl Store {
         if self.gate.get().is_some_and(|g| !g()) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "reads folder is unavailable"));
         }
-        if writer.is_none() && self.on_disk && entry.is_none() {
+        if writer.is_none() && self.on_disk {
+            if entry.is_some() {
+                self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "measured in memory; readings store is not writable"));
+            }
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "readings store is not writable"));
         }
         if let Some(file) = writer.as_mut() {
@@ -278,6 +286,9 @@ impl Store {
             if let Err(e) = result {
                 *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                 *writer = None;
+                if entry.is_some() {
+                    self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
+                }
                 return Err(e);
             }
         }

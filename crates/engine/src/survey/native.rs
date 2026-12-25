@@ -148,6 +148,11 @@ pub struct Survey {
     pinned: HashSet<Hash128>,
     detector: Option<Arc<lightcraft_faces::yunet::Detector>>,
     detector_checked: bool,
+    detector_error: Option<String>,
+    retry_at: Option<Instant>,
+    retry_secs: u64,
+    scan_total: u64,
+    scan_examined: u64,
     paused: bool,
     scan: Option<Scan>,
     auto_count: Option<usize>,
@@ -165,7 +170,6 @@ struct Scan {
     cursor: Option<PhotoId>,
     all: bool,
     undecided: bool,
-    total: u64,
     started: Instant,
 }
 
@@ -190,6 +194,11 @@ impl Default for Survey {
             pinned: HashSet::new(),
             detector: None,
             detector_checked: false,
+            detector_error: None,
+            retry_at: None,
+            retry_secs: 30,
+            scan_total: 0,
+            scan_examined: 0,
             paused: false,
             scan: None,
             auto_count: None,
@@ -244,7 +253,16 @@ fn follow(s: &mut Session) {
 
 fn detector(s: &mut Session) {
     if !s.survey.detector_checked {
-        s.survey.detector = crate::cmd::face_detect::detector(s).ok();
+        match crate::cmd::face_detect::detector(s) {
+            Ok(d) => {
+                s.survey.detector = Some(d);
+                s.survey.detector_error = None;
+            }
+            Err(e) => {
+                s.survey.detector = None;
+                s.survey.detector_error = Some(e.into_error("reads.scan").to_string());
+            }
+        }
         s.survey.detector_checked = true;
     }
 }
@@ -367,11 +385,12 @@ fn fill(s: &mut Session) {
             s.survey.scan = None;
             break;
         };
-        if !eligible(s, id) || already(s, id) {
+        let keep = s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None);
+        if s.survey.scan.as_ref().is_some_and(|scan| scan.all && scan.undecided != keep) {
             continue;
         }
-        let keep = s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None);
-        if s.survey.scan.as_ref().is_some_and(|scan| scan.undecided) && !keep {
+        s.survey.scan_examined += 1;
+        if !eligible(s, id) || already(s, id) {
             continue;
         }
         queue(s, Want { id, edge: CULL_EDGE, class: if keep { Class::Keep } else { Class::Rest }, priority: u8::from(keep) }, false);
@@ -505,6 +524,11 @@ fn collect_verdict(s: &mut Session) {
     }
 }
 
+fn retry_offline(s: &mut Session, why: &str) {
+    if (why.contains("original is unavailable") || why.contains("online only")) && s.survey.retry_at.is_none() {
+        s.survey.retry_at = Some(Instant::now() + std::time::Duration::from_secs(s.survey.retry_secs));
+    }
+}
 fn collect(s: &mut Session) {
     let mut looks = Vec::new();
     while let Ok(done) = s.survey.rx.try_recv() {
@@ -535,6 +559,7 @@ fn collect(s: &mut Session) {
                 }
                 if let Some(error) = product.error {
                     if stand_in {
+                        retry_offline(s, &error);
                         s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
                         s.survey.failed += 1;
                     }
@@ -555,6 +580,7 @@ fn collect(s: &mut Session) {
                 }
             }
             Err(e) => {
+                retry_offline(s, &e);
                 s.survey.errors.insert(done.id, (done.key, e, Instant::now()));
                 s.survey.failed += 1;
             }
@@ -653,18 +679,26 @@ impl Session {
             self.survey.scan = None;
             self.survey.pending.clear();
             self.survey.queued.clear();
+            self.survey.retry_at = None;
+            self.survey.paused = true;
         }
         if !pause && !self.survey.paused {
-            if self.survey.scan.is_none() && self.survey.auto_count != Some(self.catalog.len()) && self.library.as_ref().is_some_and(|l| l.on_disk) {
+            let retry = self.survey.retry_at.is_some_and(|at| at <= Instant::now());
+            if self.survey.scan.is_none()
+                && self.survey.pending.is_empty()
+                && self.survey.flight.is_empty()
+                && (self.survey.auto_count != Some(self.catalog.len()) || retry)
+                && self.library.as_ref().is_some_and(|l| l.on_disk)
+            {
+                if retry {
+                    self.survey.retry_at = None;
+                    self.survey.retry_secs = (self.survey.retry_secs * 2).min(300);
+                }
                 self.survey.auto_count = Some(self.catalog.len());
-                self.survey.scan = Some(Scan {
-                    ids: VecDeque::new(),
-                    cursor: None,
-                    all: true,
-                    undecided: true,
-                    total: self.catalog.len() as u64,
-                    started: Instant::now(),
-                });
+                self.survey.scan_total = self.catalog.len() as u64;
+                self.survey.scan_examined = 0;
+                self.survey.scan = Some(Scan { ids: VecDeque::new(), cursor: None, all: true, undecided: true, started: Instant::now() });
+                self.survey.activity = Some(self.activity.start("survey", "Surveying Photos", crate::activity::Cancel::Yes));
             }
             if !self.survey.pending.is_empty() || self.survey.scan.is_some() {
                 detector(self);
@@ -689,7 +723,8 @@ impl Session {
         let active =
             self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty() || self.survey.verdict_job.is_some();
         if let Some(a) = &self.survey.activity {
-            a.progress(self.survey.completed + self.survey.failed, self.survey.scan.as_ref().map_or(0, |s| s.total));
+            let remaining = (self.survey.pending.len() + self.survey.flight.len()) as u64;
+            a.progress(self.survey.scan_examined.saturating_sub(remaining).min(self.survey.scan_total), self.survey.scan_total);
         }
         if !active {
             self.survey.activity = None;
@@ -822,7 +857,7 @@ impl Session {
                 return json!({"id":id,"status":"forgotten"});
             }
             if let Some(e) = res.store.get(id, k) {
-                return json!({"id":id,"status":"measured","faces":e.faces,"boxes":e.boxes,"source":e.source,"look":e.summary.look(),"summary":e.summary});
+                return json!({"id":id,"status":"measured","faces":e.faces,"boxes":e.boxes,"source":e.source,"look":e.summary.look(),"summary":e.summary,"storeWritable":res.store.writable()});
             }
         }
         if let Some((old, why, _)) = self.survey.errors.get(&id).filter(|(old, _, at)| *old == k && at.elapsed().as_secs() < 30) {
@@ -847,8 +882,8 @@ impl Session {
         let active = self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty() || self.survey.opening.is_some();
         let elapsed = self.survey.scan.as_ref().map(|s| s.started.elapsed().as_secs_f64());
         json!({"active":active,"comparing":comparing,"faceModel":face_model,"paused":self.survey.paused,"known":known,"queued":self.survey.pending.len(),"running":self.survey.flight.len(),
-        "done":self.survey.completed,"decoded":self.survey.decoded,"unavailable":self.survey.failed,"elapsed":elapsed,"cacheBytes":self.survey.pictures.cost(),
-        "lastError":self.survey.last_error,"storeError":self.survey.resources.as_ref().and_then(|r|r.store.error()),
+        "done":self.survey.completed,"decoded":self.survey.decoded,"unavailable":self.survey.failed,"rememberedUnavailable":self.survey.errors.len(),"elapsed":elapsed,"cacheBytes":self.survey.pictures.cost(),
+        "lastError":self.survey.last_error,"faceModelError":self.survey.detector_error,"examined":self.survey.scan_examined,"total":self.survey.scan_total,"retrySeconds":self.survey.retry_at.map(|at|at.saturating_duration_since(Instant::now()).as_secs()),"storeError":self.survey.resources.as_ref().and_then(|r|r.store.error()),
         "stuck":self.survey.flight.iter().filter(|(_,f)|f.since.elapsed().as_secs()>30).map(|(id,f)|json!({"id":id,"seconds":f.since.elapsed().as_secs()})).collect::<Vec<_>>()})
     }
 
@@ -860,10 +895,18 @@ impl Session {
         self.survey.failed = 0;
         self.survey.completed = 0;
         self.survey.decoded = 0;
-        let total = ids.as_ref().map_or_else(|| self.catalog.photos().count() as u64, |v| v.len() as u64);
+        let mut ids = ids;
+        if let Some(ids) = ids.as_mut() {
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(*id));
+        }
         let all = ids.is_none();
+        self.survey.scan_total = ids.as_ref().map_or(self.catalog.len() as u64, |v| v.len() as u64);
+        self.survey.scan_examined = 0;
+        self.survey.retry_at = None;
+        self.survey.retry_secs = 30;
         self.survey.auto_count = Some(self.catalog.len());
-        self.survey.scan = Some(Scan { ids: ids.unwrap_or_default().into(), cursor: None, all, undecided: all, total, started: Instant::now() });
+        self.survey.scan = Some(Scan { ids: ids.unwrap_or_default().into(), cursor: None, all, undecided: all, started: Instant::now() });
         self.survey.activity = Some(self.activity.start("survey", "Reading Photos", crate::activity::Cancel::Yes));
         if wait {
             let started = Instant::now();
@@ -883,6 +926,9 @@ impl Session {
     }
     pub(crate) fn survey_forget(&mut self, id: PhotoId) -> crate::Result<()> {
         follow(self);
+        if self.catalog.photo(id).is_none() {
+            return Err(crate::EngineError::Other("unknown photo".into()));
+        }
         let Some(res) = &self.survey.resources else {
             return Err(crate::EngineError::Other("survey store is not ready".into()));
         };
@@ -941,7 +987,7 @@ mod tests {
         let lib = dir.join("library");
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
-        s.execute("library.import", &json!({"paths":paths})).unwrap();
+        s.execute("library.import", &json!({"paths":paths,"mode":"add"})).unwrap();
         let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
         let revision = s.catalog.revision;
         let start = Instant::now();
@@ -1005,7 +1051,7 @@ mod tests {
         std::fs::rename(&photos, dir.join("offline")).unwrap();
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
-        let warm = ids.into_iter().take(16).collect::<Vec<_>>();
+        let warm = ids.into_iter().take(20).collect::<Vec<_>>();
         let start = Instant::now();
         let mut first = None;
         loop {
@@ -1029,6 +1075,14 @@ mod tests {
             s.survey.decoded
         );
         assert_eq!(s.survey.decoded, 0);
+        let mut worst = 0f64;
+        for &id in &warm {
+            let tick = Instant::now();
+            assert!(s.cull_picture(id, CULL_EDGE).is_some_and(|pic| pic.quality != Quality::StandIn));
+            worst = worst.max(tick.elapsed().as_secs_f64() * 1000.0);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!("proof shoot warm traversal: {} frames at 10Hz, zero decision misses, worst lookup {worst:.3}ms", warm.len());
         finish(&mut s);
         s.close_library().unwrap();
         drop(s);
@@ -1046,7 +1100,7 @@ mod tests {
         let lib = dir.join("library");
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
-        s.execute("library.import", &json!({"paths":[original]})).unwrap();
+        s.execute("library.import", &json!({"paths":[original],"mode":"add"})).unwrap();
         let id = s.catalog.photos().next().unwrap().id;
         let revision = s.catalog.revision;
         let start = Instant::now();
@@ -1098,6 +1152,34 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn a_returning_original_is_picked_up_by_the_retry_scan() {
+        let dir = crate::tests_xmp::temp_dir("survey-offline-retry");
+        let original = dir.join("original.jpg");
+        fixture(&original, 7);
+        let lib = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.import", &json!({"paths":[original],"mode":"add"})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        std::fs::rename(&original, dir.join("offline.jpg")).unwrap();
+        s.survey_scan(Some(vec![id]), true).unwrap();
+        assert_eq!(s.survey_of(id)["status"], "unavailable");
+        assert!(s.survey.retry_at.is_some());
+        std::fs::rename(dir.join("offline.jpg"), &original).unwrap();
+        // Advance the scheduled retry without sleeping for 30 seconds in a test.
+        s.survey.retry_at = Some(Instant::now());
+        if let Some((_, _, at)) = s.survey.errors.get_mut(&id) {
+            *at = Instant::now() - std::time::Duration::from_secs(31);
+        }
+        finish(&mut s);
+        assert_eq!(s.survey_of(id)["status"], "measured");
+        assert_eq!(s.survey.decoded, 1);
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn survey_does_not_change_flags_ratings_or_history_and_pumps_after_resume() {
         let dir = crate::tests_xmp::temp_dir("survey-session");
         let paths: Vec<_> = (0..3)
@@ -1108,7 +1190,7 @@ mod tests {
             })
             .collect();
         let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths":paths})).unwrap();
+        s.execute("library.import", &json!({"paths":paths,"mode":"add"})).unwrap();
         let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
         assert_eq!(ids.len(), 3);
         let revision = s.catalog.revision;
@@ -1118,6 +1200,24 @@ mod tests {
         assert!(s.survey_pump(false));
         assert_eq!(s.survey.flight.len(), 0);
         s.survey_pause(false);
+        // Simulate a volume whose two reads have been blocked without returning. A distinct
+        // volume must still get both remaining worker slots.
+        let stuck = [PhotoId(u64::MAX - 1), PhotoId(u64::MAX)];
+        for id in stuck {
+            s.survey.flight.insert(id, Flight { volume: "/Volumes/stalled".into(), since: Instant::now() });
+        }
+        let started = Instant::now();
+        loop {
+            s.survey_pump(false);
+            if ids.iter().all(|&id| s.survey_of(id)["status"] == "measured") {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 60, "another volume was blocked behind a stalled reader");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for id in stuck {
+            assert!(s.survey.flight.remove(&id).is_some());
+        }
         finish(&mut s);
         for &id in &ids {
             assert_eq!(s.survey_of(id)["status"], "measured");

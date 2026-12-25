@@ -91,3 +91,13 @@ impl crate::Session {
         lightcraft_reads::judge(&vec![lightcraft_reads::Reading::Missing; frames.len()])
     }
 }
+
+impl crate::Session {
+    /// The live catalog stop's current verdict. A culling run must instead pass its frozen ids
+    /// to survey_verdict so a newly measured look-alike cannot silently change that run.
+    pub fn verdict_of(&mut self, stop: usize) -> lightcraft_reads::Verdict {
+        let stops = self.catalog.stops();
+        let ids = if stop < stops.len() { stops.frames(stop).iter().copied().map(lightcraft_catalog::PhotoId).collect::<Vec<_>>() } else { vec![] };
+        self.survey_verdict(&ids)
+    }
+}

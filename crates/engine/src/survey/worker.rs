@@ -269,6 +269,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             .unwrap_or_else(|| if cull.width.max(cull.height) > THUMB_EDGE { fit_for_display(&cull, THUMB_EDGE, THUMB_EDGE) } else { cull.clone() });
         let mut error = unavailable;
         if let Some(pack) = &job.pack {
+            pack.resume();
             let thumb_key = cache_key(job.key, Kind::Thumb);
             if source != Source::Unknown && !pack.contains(Kind::Thumb, thumb_key) {
                 error = write_pack(pack, Kind::Thumb, thumb_key, &thumb, job.class).err();

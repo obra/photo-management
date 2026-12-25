@@ -66,7 +66,7 @@ fn scan(s: &mut Session, p: &Value) -> Result<Value> {
 fn pause(s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        s.survey_pause(p.get("pause").and_then(Value::as_bool).unwrap_or(true));
+        s.survey_pause(p.get("on").or_else(|| p.get("pause")).and_then(Value::as_bool).unwrap_or(true));
         Ok(s.survey_state())
     }
     #[cfg(target_arch = "wasm32")]
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "reads.of","Readings of Photo",[],None,"{id} → derived measurements and face status",super::always,of),
         cmd!(query "reads.stack","Readings of Stack",[],None,"{id,wait?:false} → ordered ids, status and conservative verdict",super::always,stack),
         cmd!("reads.scan", "Survey Photos", [], None, "{ids?,wait?:false} → schedule derived products", super::always, scan),
-        cmd!("reads.pause", "Pause Survey", [], None, "{pause?:true} → pause or resume", super::always, pause),
+        cmd!("reads.pause", "Pause Survey", [], None, "{on?:true} → pause or resume", super::always, pause),
         cmd!("reads.forget", "Forget Readings", [], None, "{id} → forget derived readings, never an original", super::always, forget),
         cmd!(query "reads.pump","Pump Survey",[],None,"{pace?:pause|normal} → active",super::always,pump),
     ]
