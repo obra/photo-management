@@ -5,7 +5,6 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_cull::run::{Counts, Mark, Position, Scope};
 use lightcraft_reads::Verdict;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{LightcraftApp, i18n::tr, state::ViewMode, theme::Tokens};
 
@@ -132,7 +131,6 @@ pub(crate) struct State {
     textures: pictures::Cache,
     message: Option<String>,
     board: Value,
-    choices: BTreeMap<u32, BTreeSet<u64>>,
     board_cursor: (usize, usize),
     backlog: Value,
     busy: bool,
@@ -160,7 +158,6 @@ impl Default for State {
             textures: Default::default(),
             message: None,
             board: Value::Null,
-            choices: BTreeMap::new(),
             board_cursor: (0, 0),
             backlog: Value::Null,
             busy: false,
@@ -421,7 +418,7 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
         Mode::Backlog => board::start_sitting(app),
         Mode::End => {
             app.cull_view.mode = Mode::Stage;
-            action(app, "cull.scope", json!({"scope":"undecided"}));
+            action(app, "cull.scope", json!({"scope":"undecided","fromStart":true}));
         }
         _ => action(app, "cull.commit", json!({})),
     }
@@ -609,13 +606,13 @@ fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         for (scope, n) in [
             (Scope::Picks, s.counts.picked),
             (Scope::Rejects, s.counts.rejected),
-            (Scope::Undecided, s.counts.undecided),
+            (Scope::Undecided, s.counts.to_go()),
             (Scope::Skipped, s.counts.skipped),
             (Scope::NeverSeen, s.counts.never_seen),
         ] {
             if n > 0 && button(ui, &format!("{n} {}", tr(scope_name(scope))), "Review these photos") {
                 app.cull_view.mode = Mode::Stage;
-                action(app, "cull.scope", json!({"scope":scope}));
+                action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
             }
         }
         if button(ui, "Backlog", "Choose the next sitting") {

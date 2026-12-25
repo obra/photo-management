@@ -253,7 +253,12 @@ fn go(s: &mut Session, p: &Value) -> Result<Value> {
 fn scope(s: &mut Session, p: &Value) -> Result<Value> {
     context(s, p, "cull.scope")?;
     let scope = p.get("scope").map(|v| serde_json::from_value::<Scope>(v.clone()).map_err(|_| bad("cull.scope", "unknown scope"))).transpose()?;
-    navigation(s, p, |r| r.set_scope(scope.unwrap_or_else(|| r.scope().next())))
+    let from_start =
+        p.get("fromStart").map(|v| v.as_bool().ok_or_else(|| bad("cull.scope", "fromStart must be true or false"))).transpose()?.unwrap_or(false);
+    navigation(s, p, |r| {
+        let scope = scope.unwrap_or_else(|| r.scope().next());
+        if from_start { r.review(scope) } else { r.set_scope(scope) }
+    })
 }
 fn option(s: &mut Session, p: &Value) -> Result<Value> {
     context(s, p, "cull.option")?;
@@ -358,9 +363,28 @@ fn board_state(cull: &cull_run::CullRun) -> Result<Value> {
     let rows: Vec<Value> = board
         .rows()
         .iter()
-        .map(|r| json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"onScreen":r.on_screen}))
+        .map(|r| json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen}))
         .collect();
     Ok(json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows}))
+}
+fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
+    let command = if only { "cull.boardKeepOnly" } else { "cull.boardToggle" };
+    context(s, p, command)?;
+    s.sync_cull();
+    let id = p.get("photo").and_then(Value::as_u64).ok_or_else(|| bad(command, "supply a photo of this page"))?;
+    require_picture(s, p, id, command)?;
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad(command, "no review board is open"))?;
+    board.refresh(&cull.run);
+    if !board.point_at(id) {
+        return Err(bad(command, "the photo is not on this board page"));
+    }
+    if only {
+        board.keep_only(&cull.run);
+    } else {
+        board.toggle(&cull.run);
+    }
+    board_state(cull)
 }
 fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.boardSeen";
@@ -496,9 +520,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("cull.label", "Label photo", [], None, "{photo?,label,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, label),
         cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, keep),
         cmd!("cull.commit", "Commit stack", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, commit),
-        cmd!(query "cull.scope","What to show",[],None,"{scope?}",has_run,scope),
+        cmd!(query "cull.scope","What to show",[],None,"{scope?,fromStart?:false}",has_run,scope),
         cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?,observedOnly?}",has_run,option),
         cmd!(query "cull.board","Review board",[],None,"{page?,rows?}",has_run,board),
+        cmd!(query "cull.boardToggle","Toggle a board keep",[],None,"{photo,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,|s,p|board_choose(s,p,false)),
+        cmd!(query "cull.boardKeepOnly","Keep this board photo",[],None,"{photo,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,|s,p|board_choose(s,p,true)),
         cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,board_seen),
         cmd!(
             "cull.boardCommit",

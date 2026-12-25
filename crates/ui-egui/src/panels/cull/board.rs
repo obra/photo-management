@@ -14,7 +14,6 @@ pub(super) fn open(app: &mut LightcraftApp, page: Option<u64>) {
     let p = contextual(app, p);
     if let Some(r) = command(app, "cull.board", p) {
         if app.cull_view.board["page"] != r["page"] {
-            app.cull_view.choices.clear();
             app.cull_view.board_cursor = (0, 0);
         }
         app.cull_view.board = r;
@@ -26,16 +25,11 @@ fn ids(row: &Value) -> Vec<u64> {
 fn keep(row: &Value) -> BTreeSet<u64> {
     row["keep"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect()
 }
-fn chosen(app: &LightcraftApp, row: &Value) -> BTreeSet<u64> {
-    row["stop"].as_u64().and_then(|stop| app.cull_view.choices.get(&(stop as u32)).cloned()).unwrap_or_else(|| keep(row))
-}
-fn toggle(app: &mut LightcraftApp, row: &Value, id: u64) {
-    if let Some(stop) = row["stop"].as_u64() {
-        let mut keep = chosen(app, row);
-        if !keep.remove(&id) {
-            keep.insert(id);
-        }
-        app.cull_view.choices.insert(stop as u32, keep);
+fn choose(app: &mut LightcraftApp, id: u64, only: bool) {
+    let params = contextual(app, json!({"photo":id,"requireDecisionQuality":true}));
+    let command_id = if only { "cull.boardKeepOnly" } else { "cull.boardToggle" };
+    if let Some(r) = command(app, command_id, params) {
+        app.cull_view.board = r;
     }
 }
 pub(super) fn key(app: &mut LightcraftApp, key: egui::Key) -> bool {
@@ -63,7 +57,32 @@ pub(super) fn key(app: &mut LightcraftApp, key: egui::Key) -> bool {
         }
         egui::Key::Space => {
             if let Some(id) = ids(&rows[r]).get(f).copied() {
-                toggle(app, &rows[r], id);
+                choose(app, id, false);
+            }
+        }
+        egui::Key::Num1
+        | egui::Key::Num2
+        | egui::Key::Num3
+        | egui::Key::Num4
+        | egui::Key::Num5
+        | egui::Key::Num6
+        | egui::Key::Num7
+        | egui::Key::Num8
+        | egui::Key::Num9 => {
+            let index = match key {
+                egui::Key::Num1 => 0,
+                egui::Key::Num2 => 1,
+                egui::Key::Num3 => 2,
+                egui::Key::Num4 => 3,
+                egui::Key::Num5 => 4,
+                egui::Key::Num6 => 5,
+                egui::Key::Num7 => 6,
+                egui::Key::Num8 => 7,
+                _ => 8,
+            };
+            if let Some(id) = ids(&rows[r]).get(index).copied() {
+                f = index;
+                choose(app, id, true);
             }
         }
         egui::Key::G => {
@@ -83,7 +102,7 @@ pub(super) fn commit(app: &mut LightcraftApp) {
         .iter()
         .filter(|r| r["onScreen"] == true)
         .filter_map(|r| {
-            let ks = chosen(app, r);
+            let ks = keep(r);
             (!ks.is_empty()).then(|| json!({"stop":r["stop"],"keep":ks}))
         })
         .collect();
@@ -95,7 +114,6 @@ pub(super) fn commit(app: &mut LightcraftApp) {
     if let Some(r) = command(app, "cull.boardCommit", p) {
         app.cull_view.message = Some(format!("{} {} · {} {}", r["changed"], tr("changes"), r["leftAlone"], tr("left alone")));
         app.cull_view.board = r;
-        app.cull_view.choices.clear();
     }
 }
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui) {
@@ -142,7 +160,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize)
         return;
     };
     let ids = ids(row);
-    let kept = chosen(app, row);
+    let kept = keep(row);
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.monospace(format!("{} {} · {} {} · {} {}", tr("Stop"), stop + 1, ids.len(), tr("photos"), row["hidden"], tr("hidden")));
@@ -181,7 +199,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize)
             crate::widgets::register(ui, format!("cull:board:{stop}:{id}"), rect);
             if super::release_pointer_focus(&response).clicked() {
                 app.cull_view.board_cursor = (row_index, f);
-                toggle(app, row, id);
+                choose(app, id, false);
             }
         }
         if count < ids.len() {

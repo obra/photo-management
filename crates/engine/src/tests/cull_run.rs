@@ -338,7 +338,25 @@ fn board_can_present_decided_context_in_undecided_scope() {
     call(&mut s, "cull.pick", json!({"photo":ids[0].0}));
     call(&mut s, "cull.scope", json!({"scope":"undecided"}));
     call(&mut s, "cull.board", json!({"rows":1}));
-    for id in ids { ack(&mut s, id, &state); }
+    for id in ids {
+        ack(&mut s, id, &state);
+    }
     call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn board_manual_keeps_do_not_write_flags_before_commit() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    call(&mut s, "cull.board", json!({}));
+    let count = s.commits();
+    let r = call(&mut s, "cull.boardKeepOnly", json!({"photo":b.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0]));
+    assert_eq!(r["rows"][0]["chosen"], true);
+    let r = call(&mut s, "cull.boardToggle", json!({"photo":c.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0, c.0]));
+    assert!(s.execute("cull.boardToggle", &json!({"photo":d.0})).is_err());
+    assert_eq!(s.commits(), count);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None; 3]);
 }

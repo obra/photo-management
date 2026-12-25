@@ -98,7 +98,7 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
             _ => None,
         } {
             app.cull_view.mode = Mode::Stage;
-            action(app, "cull.scope", json!({"scope":scope}));
+            action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
             return Ok(Value::Null);
         }
     }
