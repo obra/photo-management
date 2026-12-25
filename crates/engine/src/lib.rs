@@ -640,6 +640,7 @@ pub struct Session {
     /// Native interactive clients may keep the old list while a large new query runs.
     async_views: bool,
     async_view_min: usize,
+    exact_view_revision: bool,
     view_worker: Option<view_worker::Worker>,
     pending_view: Option<view_worker::RequestKey>,
     pending_keep_active: bool,
@@ -1001,6 +1002,7 @@ impl Session {
             base: None,
             async_views: false,
             async_view_min: 50_000,
+            exact_view_revision: false,
             view_worker: None,
             pending_view: None,
             pending_keep_active: false,
@@ -3396,7 +3398,8 @@ impl Session {
     /// shown stays for a moment ([`ingest::Arrivals`]), so that a library is not sorted anew for every few of them.
     fn revision_to_show(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((shown, _)) = &self.visible_key
+        if !self.exact_view_revision
+            && let Some((shown, _)) = &self.visible_key
             && self.ingest.arrivals.can_wait(*shown, self.catalog.revision)
         {
             return *shown;
@@ -3415,12 +3418,11 @@ impl Session {
             found.clone()
         } else {
             let filter = self.view_filter(self.source, &self.filter);
-            let mut found = self.catalog.query(&filter, &self.view_sort());
-            if self.source == LibrarySource::Missing {
-                found.retain(|id| cmd::missing::is_missing(&self.catalog, &self.media.availability, *id));
-            }
-            found
+            self.catalog.query(&filter, &self.view_sort())
         };
+        if self.source == LibrarySource::Missing {
+            ids.retain(|id| cmd::missing::is_missing(&self.catalog, &self.media.availability, *id));
+        }
         if let Some(rules) = &self.narrow {
             lightcraft_catalog::rules::set_now(Some((self.clock)()));
             ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| rules.matches(p, &self.catalog)));
@@ -3450,13 +3452,12 @@ impl Session {
     /// Scripts can force the current view to settle even in an interactive session.
     pub fn wait_for_view(&mut self) -> usize {
         let enabled = self.async_views;
+        let exact = self.exact_view_revision;
         self.async_views = false;
+        self.exact_view_revision = true;
         self.cancel_pending_view();
-        if self.visible_key.as_ref().is_some_and(|(revision, _)| *revision != self.catalog.revision) {
-            // An exact view/run snapshot cannot use the coalesced arrivals revision.
-            self.visible_key = None;
-        }
         self.visible();
+        self.exact_view_revision = exact;
         self.async_views = enabled;
         if std::mem::take(&mut self.pending_keep_active) {
             self.keep_active_in_view();
@@ -4112,7 +4113,16 @@ impl Session {
     /// Explicit IDs are respected; an implicit gesture acts only on photos on screen.
     pub(crate) fn gesture_targets(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
         let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
-        if named || self.view_updating() { self.targets(p) } else { Ok(self.visible_selected()) }
+        if named || self.view_updating() {
+            return self.targets(p);
+        }
+        let selected = self.visible_selected();
+        // Direct source changes (not just the public filter command) can start
+        // a worker during this call. Its old order is not a gesture target.
+        if self.view_updating() {
+            return Err(EngineError::Other("The library view is updating; wait for it before acting on this selection.".into()));
+        }
+        Ok(selected)
     }
 
     /// Selection for gestures and their previews, without hidden IDs.

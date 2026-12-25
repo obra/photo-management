@@ -465,7 +465,10 @@ fn taste_reset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start)
+        },
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
