@@ -54,11 +54,24 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
                     row("c", &dir.join("missing.jpg"), json!({"rating":5}), 0, None, None),
                 ],
             },
-            Table { name: "people", columns: "id TEXT PRIMARY KEY, name TEXT", rows: vec![vec![text("person-a"), text("Ada")]] },
+            Table {
+                name: "people",
+                columns: "id TEXT PRIMARY KEY, name TEXT",
+                rows: vec![vec![text("person-a"), text("Ada")], vec![text("person-ai"), text("Ghost")]],
+            },
             Table {
                 name: "person_assets",
-                columns: "person_id TEXT, asset_id TEXT",
-                rows: vec![vec![text("person-a"), text("a")], vec![text("person-a"), text("b")]],
+                columns: "person_id TEXT, asset_id TEXT, origin TEXT",
+                rows: vec![
+                    vec![text("person-a"), text("a"), text("user")],
+                    vec![text("person-a"), text("b"), text("user")],
+                    vec![text("person-ai"), text("a"), text("ai")],
+                ],
+            },
+            Table {
+                name: "person_faces",
+                columns: "person_id TEXT, asset_id TEXT, origin TEXT",
+                rows: vec![vec![text("person-ai"), text("b"), text("ai")]],
             },
             Table {
                 name: "work_sessions",
@@ -92,6 +105,7 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
         (3, Flag::Reject, Some(ColorLabel::Blue), Orientation::Rotate90)
     );
     let people = s.catalog.people();
+    assert_eq!(people.len(), 1);
     assert_eq!((people[0].name.as_str(), people[0].count, people[0].face), ("Ada", 2, None));
     assert_eq!(s.catalog.albums().count(), 2);
     assert_eq!(applied["importBatches"], 1);

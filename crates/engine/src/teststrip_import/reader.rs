@@ -222,10 +222,16 @@ pub(super) fn read(path: &Path) -> Result<OldCatalog, String> {
         }
     }
     let people_assets = snapshot.table("person_assets", false)?;
-    // person_faces is also confirmed; machine observations and proposals are never read.
+    // Older migrations had only user links; later ones add an origin column
+    // explicitly distinguishing user-confirmed from AI proposals. A present
+    // origin must be user, never infer confirmation from an AI face row.
     let person_faces = snapshot.table("person_faces", false)?;
     for table in [&people_assets, &person_faces] {
+        let origin_stated = table.columns.iter().any(|c| c == "origin");
         for row in &table.rows {
+            if origin_stated && table.text(row, "origin") != Some("user") {
+                continue;
+            }
             if let Some((person, asset)) = table.text(row, "person_id").zip(table.text(row, "asset_id"))
                 && out.people.contains_key(person)
                 && seen.contains(asset)
