@@ -2103,3 +2103,21 @@ fn new_search_syntax_waits_for_a_teststrip_snapshot() {
         assert_eq!(journal.append(&[set]).is_ok(), allowed, "{text}");
     }
 }
+
+/// Confirmed names are persisted only after upgrading an older snapshot; a
+/// failed upgrade must not append a record an older Teststrip silently ignores.
+#[test]
+fn imported_people_require_format_1002_before_appending() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1001, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    meta.confirmed_people.push(crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() });
+    let op = Op::SetMeta { id, meta: Box::new(meta) };
+    assert!(journal.append(&[op]).is_err());
+    let rated = Op::SetRating { id, rating: 4 };
+    assert!(journal.append(&[rated]).is_ok());
+}

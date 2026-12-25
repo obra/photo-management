@@ -280,12 +280,14 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     let mut details = Vec::new();
     let mut details_count = 0;
     let mut totals = Totals::default();
-    let mut detail = |entry| {
-        if details_count >= offset && details.len() < limit {
-            details.push(entry);
-        }
-        details_count += 1;
-    };
+    macro_rules! detail {
+        ($entry:expr $(,)?) => {{
+            if details_count >= offset && details.len() < limit {
+                details.push($entry);
+            }
+            details_count += 1;
+        }};
+    }
     let now = (s.clock)();
     for asset in &old.assets {
         let people: Vec<_> = old
@@ -325,7 +327,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         let matched = exact.or(quick);
         if exact_conflict && matched.is_none() {
             totals.failed += 1;
-            detail(
+            detail!(
                 json!({"asset":asset.id, "path":asset.path, "action":"refused", "reason":"existing path has a different recorded partial identity"}),
             );
             continue;
@@ -333,7 +335,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         if let Some(ids) = matched {
             if ids.len() != 1 || assigned.contains(&ids[0]) {
                 totals.failed += 1;
-                detail(
+                detail!(
                     json!({"asset": asset.id, "path": asset.path, "action": "ambiguous", "candidates": ids.iter().map(|id| id.0).collect::<Vec<_>>()}),
                 );
                 continue;
@@ -344,7 +346,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             };
             if previous.deleted || previous.local {
                 totals.preserved += 1;
-                detail(json!({"asset":asset.id, "path":asset.path, "action":"preserved", "reason":"photo is Recently Deleted or Local"}));
+                detail!(json!({"asset":asset.id, "path":asset.path, "action":"preserved", "reason":"photo is Recently Deleted or Local"}));
                 continue;
             }
             assigned.insert(id);
@@ -361,7 +363,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             } else {
                 totals.changed += 1;
             }
-            detail(
+            detail!(
                 json!({"asset":asset.id, "path":asset.path, "action":if fields.is_empty() {"preserved"} else {"update"}, "id":id.0, "match":if exact.is_some() {"path"} else {"quickHashAndName"}, "fields":fields,"before":decisions(previous),"after":decisions(&photo)}),
             );
             ops.extend(added_ops);
@@ -370,32 +372,32 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         let file = Path::new(&asset.path);
         if library.as_ref().is_some_and(|library| library.keeps_file_out(file)) {
             totals.failed += 1;
-            detail(json!({"asset":asset.id, "path":asset.path, "action":"refused", "reason":"library-managed file"}));
+            detail!(json!({"asset":asset.id, "path":asset.path, "action":"refused", "reason":"library-managed file"}));
             continue;
         }
         let Ok(stat) = disk.stat(file) else {
             totals.missing += 1;
-            detail(json!({"asset":asset.id, "path":asset.path, "action":"missing"}));
+            detail!(json!({"asset":asset.id, "path":asset.path, "action":"missing"}));
             continue;
         };
         let probe = match disk.probe(file, &Reading::default()) {
             Ok(probe) => probe,
             Err(error) => {
                 totals.failed += 1;
-                detail(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":error.why.text()}));
+                detail!(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":error.why.text()}));
                 continue;
             }
         };
         if disk.stat(file).ok() != Some(stat) {
             totals.failed += 1;
-            detail(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":"file changed during read"}));
+            detail!(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":"file changed during read"}));
             continue;
         }
         // If an older record supplies the partial identity, compare it to the
         // file we actually read. A path reused for another photo isn't a match.
         if asset.quick.as_ref().is_some_and(|expected| *expected != probe.quick_hash) {
             totals.failed += 1;
-            detail(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":"old partial identity differs from current original"}));
+            detail!(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":"old partial identity differs from current original"}));
             continue;
         }
         let id = PhotoId(next);
@@ -416,7 +418,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         by_path.entry(path_key).or_default().push(id);
         assigned.insert(id);
         totals.added += 1;
-        detail(json!({"asset":asset.id, "path":asset.path, "action":"add", "id":id.0,"after":decisions(&photo)}));
+        detail!(json!({"asset":asset.id, "path":asset.path, "action":"add", "id":id.0,"after":decisions(&photo)}));
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
     let mut album_names: HashSet<String> = s.catalog.albums().map(|album| album.name.to_lowercase()).collect();
@@ -444,7 +446,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         album_id = album_id.checked_add(1).ok_or_else(|| bad("album ID space exhausted"))?;
         album_names.insert(name.to_lowercase());
         totals.sets += 1;
-        detail(json!({"set":set.id,"action":"album","name":name,"members":album.photos.len(),"smart":album.is_smart()}));
+        detail!(json!({"set":set.id,"action":"album","name":name,"members":album.photos.len(),"smart":album.is_smart()}));
         ops.push(Op::AddAlbum { album });
     }
     // The old app stored ingest output as sets, not a numeric ingest id.
@@ -475,7 +477,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         album.photo_order = album.photos.clone();
         album_names.insert(name.to_lowercase());
         batch_count += 1;
-        detail(json!({"batch":id,"action":"album","name":name,"members":album.photos.len()}));
+        detail!(json!({"batch":id,"action":"album","name":name,"members":album.photos.len()}));
         ops.push(Op::AddAlbum { album });
     }
     Ok(Plan {
