@@ -856,6 +856,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
             )
         },
+        cmd!(
+            "photo.rejectStack",
+            "Reject Whole Stack",
+            ["Photo", "Set Flag"],
+            None,
+            "{id: photoId} — explicitly rejects every frame of this photo's stop, including frames hidden by filters, and companions; one undo step",
+            always,
+            |s, p| {
+                let id = p.get("id").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad("photo.rejectStack", "missing photo id"))?;
+                let lead = s.catalog.shown_for(id);
+                let stops = s.catalog.stops();
+                let stop = stops.stop_of(lead.0).ok_or_else(|| bad("photo.rejectStack", "photo is not in a library stop"))?;
+                let frames = stops.frames(stop);
+                let mut result = for_targets(s, &json!({"ids": frames}), "Reject Whole Stack", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))?;
+                result["frames"] = json!(frames);
+                Ok(result)
+            }
+        ),
         CommandSpec {
             explicit_targets: true,
             ..cmd!(
