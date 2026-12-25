@@ -167,6 +167,15 @@ fn index(at: u64) -> io::Result<usize> {
     usize::try_from(at).map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "the file is too large for this machine"))
 }
 
+/// `len` zeros that take no memory, and no time, until something is written among them. Smaller buffers can come from memory
+/// the C library kept from earlier ones, which it has to clear byte by byte; from this size on they are fresh pages.
+fn untouched(len: u64) -> io::Result<Vec<u8>> {
+    const FRESH: u64 = 33 << 20;
+    let mut bytes = crate::read_file::zeroed(len.max(FRESH))?;
+    bytes.truncate(index(len)?);
+    Ok(bytes)
+}
+
 /// How a file is read in part.
 enum Kind {
     Jpeg,
@@ -190,7 +199,7 @@ struct Parts<'a> {
 
 impl<'a> Parts<'a> {
     fn new(file: &'a mut dyn ReadAt, head: &[u8], tail: Vec<u8>) -> io::Result<Self> {
-        let mut bytes = crate::read_file::zeroed(file.size())?;
+        let mut bytes = untouched(file.size())?;
         if let Some(start) = bytes.get_mut(..head.len()) {
             start.copy_from_slice(head);
         }
