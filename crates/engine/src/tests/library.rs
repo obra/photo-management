@@ -1047,3 +1047,42 @@ fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
         assert!(s.catalog.photo(id).is_some());
     }
 }
+
+#[test]
+fn source_account_separates_filtered_out_photos_and_decisions() {
+    use lightcraft_catalog::{Flag, Op};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    s.catalog.apply(Op::SetFlag { id: ids[0], flag: Flag::Pick }).unwrap();
+    s.catalog.apply(Op::SetFlag { id: ids[1], flag: Flag::Reject }).unwrap();
+    let all = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(all["photos"].as_u64(), Some(ids.len() as u64));
+    let (picked, rejected, undecided) = (all["picked"].as_u64().unwrap(), all["rejected"].as_u64().unwrap(), all["undecided"].as_u64().unwrap());
+    assert_eq!(picked + rejected + undecided, ids.len() as u64);
+    assert_eq!(all["hiddenByFilters"], 0);
+    s.execute("library.filter", &json!({"flag": "pick"})).unwrap();
+    let filtered = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(filtered["photos"], all["photos"]);
+    assert_eq!(filtered["picked"], all["picked"]);
+    assert_eq!(filtered["hiddenByFilters"].as_u64(), Some(ids.len() as u64 - picked));
+}
+
+#[test]
+fn navigation_invert_and_undecided_follow_visible_order() {
+    use lightcraft_catalog::{Flag, Op};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    for (id, flag) in [(ids[0], Flag::None), (ids[1], Flag::Pick), (ids[2], Flag::None)] {
+        s.catalog.apply(Op::SetFlag { id, flag }).unwrap();
+    }
+    s.execute("library.first", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[0]));
+    s.execute("library.nextUndecided", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[2]));
+    s.execute("library.previousUndecided", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[0]));
+    s.execute("library.invertSelection", &json!({})).unwrap();
+    assert_eq!(s.selection.ids, ids[1..]);
+    s.execute("library.last", &json!({})).unwrap();
+    assert_eq!(s.selection.active, ids.last().copied());
+}
