@@ -725,6 +725,8 @@ pub struct Session {
     /// An independently locked catalog backup may finish after the current library changes.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) archive_backup: Option<archive::backup::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_schedule: archive::schedule::Runtime,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -1018,6 +1020,8 @@ impl Session {
             archive_verify: None,
             #[cfg(not(target_arch = "wasm32"))]
             archive_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_schedule: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,

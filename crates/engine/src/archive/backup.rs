@@ -39,18 +39,27 @@ fn put_identity(store: &mut FsStore, name: &str, id: &str) -> Result<()> {
     store.sync().map_err(io)
 }
 
-fn source_identity(s: &Session) -> Result<(PathBuf, String)> {
+pub(super) fn source_identity(s: &Session) -> Result<(PathBuf, String)> {
+    source_identity_as(s, true)
+}
+
+pub(super) fn source_identity_existing(s: &Session) -> Result<(PathBuf, String)> {
+    source_identity_as(s, false)
+}
+
+fn source_identity_as(s: &Session, create: bool) -> Result<(PathBuf, String)> {
     let lib = s.library.as_ref().filter(|l| l.on_disk).ok_or_else(|| invalid("a native library must be open"))?;
     let lock = lib.lock.as_ref().filter(|l| l.held()).ok_or_else(|| invalid("the library needs an exclusive lock"))?;
     let folder = lock.folder().ok_or_else(|| invalid("can't identify the current library folder"))?;
     let mut store = FsStore::in_folder(folder.clone());
     let id = match identity(&store, SOURCE)? {
         Some(id) => id,
-        None => {
+        None if create => {
             let id = lightcraft_catalog::lock::LockOwner::this_process(crate::product::PROGRAM).token;
             put_identity(&mut store, SOURCE, &id)?;
             id
         }
+        None => return Err(invalid("this source needs a successful manual backup before scheduling")),
     };
     Ok((std::fs::canonicalize(store.dir()).map_err(io)?, id))
 }
@@ -86,7 +95,7 @@ fn target_dir(path: &Path, source: Option<&Path>, create: bool) -> Result<PathBu
     Ok(actual)
 }
 
-fn open_target(path: &Path, source: Option<&Path>, id: Option<&str>, create: bool) -> Result<(FsStore, LibraryLock)> {
+pub(super) fn open_target(path: &Path, source: Option<&Path>, id: Option<&str>, create: bool) -> Result<(FsStore, LibraryLock)> {
     let dir = target_dir(path, source, create)?;
     let mut store = FsStore::open(&dir).map_err(io)?;
     // Reject unrelated folders without leaving our lock/owner files in them.
@@ -141,20 +150,40 @@ pub(crate) fn backup_now(s: &mut Session, directory: &Path) -> Result<Value> {
 /// The session's receiver is not a write capability and may safely be dropped.
 pub(crate) struct Worker {
     received: mpsc::Receiver<Result<Value>>,
+    schedule: Option<super::schedule::Attempt>,
+}
+
+impl Worker {
+    pub(super) fn scheduled(&self) -> bool {
+        self.schedule.is_some()
+    }
 }
 
 pub(crate) fn backup_background(s: &mut Session, directory: &Path) -> Result<Value> {
+    backup_background_as(s, directory, None)
+}
+
+pub(super) fn backup_scheduled(s: &mut Session, directory: &Path, attempt: super::schedule::Attempt) -> Result<Value> {
+    backup_background_as(s, directory, Some(attempt))
+}
+
+fn backup_background_as(s: &mut Session, directory: &Path, schedule: Option<super::schedule::Attempt>) -> Result<Value> {
     if s.archive_backup.is_some() {
         return Err(invalid("finish polling the current background catalog backup first"));
     }
     if s.interaction.is_some() {
         return Err(invalid("Finish the current edit before backing up a catalog"));
     }
-    let (source, id) = source_identity(s)?;
+    let (source, id) = if schedule.is_some() { source_identity_existing(s)? } else { source_identity(s)? };
+    if schedule.as_ref().is_some_and(|a| a.source_id != id) {
+        return Err(invalid("scheduled backup source identity changed"));
+    }
     // A snapshot and durable source pin are the brief foreground preflight. The
     // potentially slow destination access and immutable-segment copying run later.
     let (prepared, source_lock) = s.prepare_catalog_backup()?;
-    let directory = directory.to_path_buf();
+    let directory = if directory.is_absolute() { directory.to_path_buf() } else { std::env::current_dir().map_err(io)?.join(directory) };
+    let check = schedule.clone();
+    let disk = crate::ingest::archive_disk(s);
     let task = s.activity.start("catalogBackup", "Backing up catalog", crate::activity::Cancel::No);
     let (send, received) = mpsc::channel();
     std::thread::Builder::new()
@@ -162,11 +191,27 @@ pub(crate) fn backup_background(s: &mut Session, directory: &Path) -> Result<Val
         .spawn(move || {
             let _source_lock = source_lock;
             task.detail(&directory.display().to_string());
-            let result = match open_target(&directory, Some(&source), Some(&id), true) {
-                Ok((mut target, _target_lock)) => prepared
-                    .copy_to(&mut target)
-                    .map(|report| json!({"directory":target.dir().display().to_string(),"backup":report,"catalogOnly":true}))
-                    .map_err(Into::into),
+            if let Some(attempt) = &check
+                && let Err(error) = attempt.target.check_path(&directory, disk.as_ref())
+            {
+                prepared.discard();
+                let _ = send.send(Err(error));
+                return;
+            }
+            let result = match open_target(&directory, Some(&source), Some(&id), check.is_none()) {
+                Ok((mut target, _target_lock)) => {
+                    if let Some(attempt) = &check
+                        && let Err(error) = attempt.target.check(&target, disk.as_ref())
+                    {
+                        prepared.discard();
+                        Err(error)
+                    } else {
+                        prepared
+                            .copy_to(&mut target)
+                            .map(|report| json!({"directory":target.dir().display().to_string(),"backup":report,"catalogOnly":true}))
+                            .map_err(Into::into)
+                    }
+                }
                 Err(e) => {
                     prepared.discard();
                     Err(e)
@@ -175,7 +220,7 @@ pub(crate) fn backup_background(s: &mut Session, directory: &Path) -> Result<Val
             let _ = send.send(result);
         })
         .map_err(io)?;
-    s.archive_backup = Some(Worker { received });
+    s.archive_backup = Some(Worker { received, schedule });
     Ok(json!({"running":true,"catalogOnly":true}))
 }
 
@@ -183,20 +228,20 @@ pub(crate) fn backup_state(s: &mut Session, wait_ms: u64) -> Result<Value> {
     let Some(worker) = s.archive_backup.as_ref() else {
         return Ok(json!({"running":false}));
     };
-    match worker.received.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => Ok(json!({"running":true,"catalogOnly":true})),
+    let result = match worker.received.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => return Ok(json!({"running":true,"catalogOnly":true})),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            s.archive_backup = None;
             Err(invalid("catalog backup worker stopped; inspect retained earlier backup points before trying again"))
         }
-        Ok(result) => {
-            s.archive_backup = None;
-            result.map(|mut report| {
-                report["running"] = json!(false);
-                report
-            })
-        }
+        Ok(result) => result.map(|mut report| {
+            report["running"] = json!(false);
+            report
+        }),
+    };
+    if let Some(attempt) = s.archive_backup.take().and_then(|worker| worker.schedule) {
+        super::schedule::finished(s, &attempt, &result);
     }
+    result
 }
 
 pub(crate) fn backups(directory: &Path) -> Result<Vec<Point>> {

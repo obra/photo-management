@@ -59,6 +59,7 @@ pub fn is_own_file(name: &str) -> bool {
         "prefs.json",
         "catalog.backup-id",
         "catalog.backup-owner",
+        "catalog.backup-schedule.json",
         "archive.verify.json",
     ]
     .iter()

@@ -2,4 +2,5 @@
 pub(crate) mod backup;
 pub(crate) mod cleanup;
 pub(crate) mod inventory;
+pub(crate) mod schedule;
 pub(crate) mod verify;

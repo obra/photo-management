@@ -132,6 +132,19 @@ pub fn specs() -> Vec<CommandSpec> {
             let wait=p.get("waitMs").map(|v|v.as_u64().filter(|v|*v<=2000).ok_or_else(||bad("library.backupState","waitMs must be between 0 and 2000"))).transpose()?.unwrap_or(0);
             crate::archive::backup::backup_state(s,wait)
         }),
+        cmd!(query "library.backupSchedule", "Schedule Catalog Backups", [], None, "{action?: state|set|disable, directory?: existing owned backup folder, intervalHours?: 1..744, confirm?: true}", native, |s,p| {
+            match optional(p,"action","library.backupSchedule")?.unwrap_or("state") {
+                "state"=>Ok(crate::archive::schedule::state(s)),
+                "set"=>{
+                    confirm(p,"library.backupSchedule")?;
+                    let hours=bounded(p,"intervalHours",24,744,"library.backupSchedule")?;
+                    let directory=Path::new(string(p,"directory","library.backupSchedule")?);
+                    crate::archive::schedule::configure(s,directory,hours)
+                }
+                "disable"=>crate::archive::schedule::disable(s),
+                _=>Err(bad("library.backupSchedule","action must be state, set or disable")),
+            }
+        }),
         cmd!(query "library.backups", "Catalog Backups", [], None, "{directory} → [points]", always, |_,p| {
             Ok(json!(crate::archive::backup::backups(Path::new(string(p,"directory","library.backups")?))?))
         }),
