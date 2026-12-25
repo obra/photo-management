@@ -80,10 +80,10 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
     result["verdict"] = json!(verdict);
     Ok(result)
 }
-fn state(s: &mut Session, _: &Value) -> Result<Value> {
+fn state(s: &mut Session, p: &Value) -> Result<Value> {
     s.sync_cull();
     // A state query must not advertise a recommendation made before an edit/reload.
-    if s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
+    if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
         s.cull_refresh_recommendations(2);
     }
     let Some(cull) = &s.cull_run else { return Ok(json!({"active":false})) };

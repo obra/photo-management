@@ -572,3 +572,32 @@ impl Session {
         })
     }
 }
+
+#[cfg(test)]
+mod survey_evidence_tests {
+    use super::*;
+    fn verdict(best: Best, reason: Reason) -> Verdict {
+        Verdict { best, reason, frames: vec![], people: vec![], early: false }
+    }
+
+    #[test]
+    fn only_comparable_exact_in_range_verdicts_can_guide_or_teach() {
+        for reason in [
+            Reason::Bracket,
+            Reason::NotAlike { tied: 2 },
+            Reason::FocusMoved { tied: 2 },
+            Reason::NoDetail,
+            Reason::StillReading { read: 1, of: 3 },
+            Reason::OnlyOneRead,
+        ] {
+            assert!(comparable(&verdict(Best::Clear(0), reason), 3).is_none());
+            assert!(comparable(&verdict(Best::Tied(vec![0, 1]), reason), 3).is_none());
+        }
+        assert!(comparable(&verdict(Best::Unread, Reason::TooClose { tied: 0 }), 3).is_none());
+        assert!(comparable(&verdict(Best::Tied(vec![0, 0]), Reason::TooClose { tied: 2 }), 3).is_none());
+        assert!(comparable(&verdict(Best::Tied(vec![0, 3]), Reason::TooClose { tied: 2 }), 3).is_none());
+        assert!(comparable(&verdict(Best::Clear(3), Reason::Sharper { percent: Some(20), over: 2 }), 3).is_none());
+        assert_eq!(comparable(&verdict(Best::Clear(1), Reason::Sharper { percent: Some(20), over: 2 }), 3), Some((Some(1), vec![1])));
+        assert_eq!(comparable(&verdict(Best::Tied(vec![0, 2]), Reason::TooClose { tied: 2 }), 3), Some((None, vec![0, 2])));
+    }
+}

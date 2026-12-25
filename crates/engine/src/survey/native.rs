@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
 use web_time::Instant;
@@ -130,6 +131,7 @@ type Signature = Vec<ReadIdentity>;
 type Judged = (Signature, Verdict);
 
 pub struct Survey {
+    retired: Arc<AtomicBool>,
     library: Option<Arc<()>>,
     opening: Option<Receiver<Resources>>,
     resources: Option<Resources>,
@@ -177,6 +179,7 @@ impl Default for Survey {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            retired: Arc::new(AtomicBool::new(false)),
             library: None,
             opening: None,
             resources: None,
@@ -214,6 +217,11 @@ impl Default for Survey {
     }
 }
 
+impl Drop for Survey {
+    fn drop(&mut self) {
+        self.retired.store(true, Ordering::Release);
+    }
+}
 fn follow(s: &mut Session) {
     if !s.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
         s.survey = Survey::default();
@@ -227,9 +235,15 @@ fn follow(s: &mut Session) {
         let (tx, rx) = mpsc::channel();
         s.survey.opening = Some(rx);
         let activity = s.activity.clone();
+        let retired = s.survey.retired.clone();
         if let Err(e) = std::thread::Builder::new().name("survey-open".into()).spawn(move || {
-            let _ = tx.send(Resources::open(dir, gate));
-            activity.wake();
+            if !retired.load(Ordering::Acquire) {
+                let resources = Resources::open(dir, gate);
+                if !retired.load(Ordering::Acquire) {
+                    let _ = tx.send(resources);
+                    activity.wake();
+                }
+            }
         }) {
             s.survey.last_error = Some(e.to_string());
             s.survey.opening = None;
@@ -455,6 +469,7 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
     Some(Job {
         id: w.id,
         key: k,
+        retired: s.survey.retired.clone(),
         target,
         thumb_only: w.edge <= THUMB_EDGE,
         original_edge: p.width.max(p.height) as usize,
