@@ -56,6 +56,24 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
     LightcraftApp::new(session, Services::default())
 }
 
+/// A LightCraft library found on the first start is told about and one click away, and is not opened or touched.
+#[test]
+fn another_apps_library_is_offered_and_left_alone() {
+    let dir = temp("otherlib");
+    let mut app = app_in(&dir);
+    let open = app.session.library.as_ref().map(|l| l.dir.clone());
+    let theirs = dir.join("theirs");
+
+    crate::panels::notices::offer_other_library(&mut app, &theirs);
+
+    let path = theirs.to_string_lossy().to_string();
+    assert!(app.notices.iter().any(|n| n.text.contains(&path) && n.text.contains(NAME)), "the notice says where it is");
+    assert!(app.ui.settings.recent_libraries.contains(&path), "File \u{203a} Open Recent Library lists it");
+    assert_eq!(app.session.library.as_ref().map(|l| l.dir.clone()), open);
+    assert!(!theirs.exists(), "nothing was written there");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
     let dir = temp("switch-damaged");

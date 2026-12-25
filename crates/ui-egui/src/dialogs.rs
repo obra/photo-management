@@ -87,11 +87,7 @@ pub(crate) const WELCOME_PAGES: [(&str, &str, &str); 6] = [
         "Open a photo to develop it: exposure, colour, detail and masks, all non-destructive. Use View › Before/After Side by Side to compare before and after.",
         "View › Detail View.",
     ),
-    (
-        "Cull a shoot",
-        "Assisted Culling scores focus and exposure and finds bursts, so the keepers surface fast. It flags photos only when you ask it to.",
-        "Photo › Assisted Culling…",
-    ),
+    ("Cull a shoot", "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.", "Photo › Assisted Culling…"),
     (
         "Share your work",
         "Export renders JPEG, PNG, TIFF, WebP and more, sized as you like; Print lays a photo out on a page as PDF.",
@@ -1472,7 +1468,7 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::WhatsNew = dlg else { return };
     let whose = crate::i18n::tr_format!(
-        "{app} is based on {other}. These notes are from the {other} versions it is based on.",
+        "{app} is based on {other}. These are the notes of {other}'s releases.",
         app = product::NAME,
         other = product::UPSTREAM
     );
