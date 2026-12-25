@@ -387,9 +387,15 @@ impl<'a> Sieve<'a> {
         steps
     }
 
-    /// The photos [`Catalog::album_contains`] finds in an album. Not to be asked while smart albums test themselves
-    /// ([`Catalog::keeps_written_order`]).
+    /// The photos [`Catalog::album_contains`] finds in an album. A name in a search
+    /// can lead to a smart album, including an old or damaged one on a loop. In a
+    /// guarded album graph, ask through the canonical scalar entry point: evaluating
+    /// the album's rules directly would bypass its loop/depth guard.
     fn album(&self, id: AlbumId) -> Step<'a> {
+        if self.cat.album(id).is_some_and(crate::Album::is_smart) && self.cat.keeps_written_order() {
+            let cat = self.cat;
+            return every(move |p| cat.album_contains(id, p));
+        }
         if let Some(held) = self.albums.borrow().get(&id) {
             return Step::Album(held.clone());
         }

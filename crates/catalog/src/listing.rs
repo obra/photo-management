@@ -508,8 +508,10 @@ pub(crate) struct Outside {
     stops: Option<u64>,
     /// The number of the last import, for one that asks for that.
     import: Option<u32>,
-    /// The albums it finds by their names.
-    albums: Vec<AlbumId>,
+    /// The albums found by each name term, including empty results. Flattening
+    /// these loses whether an album moved between two different terms (e.g.
+    /// album:old -album:new after renaming Old to New).
+    albums: Vec<Vec<AlbumId>>,
 }
 
 impl Outside {
@@ -520,7 +522,7 @@ impl Outside {
                 match term {
                     Term::Number(Quantity::Burst, _) => out.stops = out.stops.or_else(|| Some(cat.stops_generation())),
                     Term::LastImport => out.import = out.import.or_else(|| cat.last_import()),
-                    Term::Album { names, smart } => out.albums.extend(albums(names, *smart, cat).map(|a| a.id)),
+                    Term::Album { names, smart } => out.albums.push(albums(names, *smart, cat).map(|a| a.id).collect()),
                     _ => {}
                 }
             }

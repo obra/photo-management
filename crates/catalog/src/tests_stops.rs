@@ -173,7 +173,10 @@ fn follow_stops_seed(seed: u64) -> std::result::Result<(), TestCaseError> {
             }
             _ => {
                 let edit = op(d, &c);
-                edits.push(format!("{step}: {edit:?}"));
+                edits.push(match &edit {
+                    Op::AddPhoto { photo } => format!("{step}: AddPhoto {:?}", photo.id),
+                    _ => format!("{step}: {edit:?}"),
+                });
                 let _ = c.apply(edit);
             }
         }

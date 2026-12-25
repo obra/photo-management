@@ -182,3 +182,36 @@ fn a_large_batch_refreshes_every_changed_photo() {
     got.sort_unstable();
     assert_eq!(got, (2..=8300).step_by(2).map(PhotoId).collect::<Vec<_>>());
 }
+
+/// A renamed album may stop matching one name term and start matching another.
+#[test]
+fn an_album_name_moving_between_search_terms_invalidates_the_listing() {
+    let mut c = roll(2);
+    let id = AlbumId(1);
+    c.apply(Op::AddAlbum { album: crate::Album { photos: vec![PhotoId(1)], ..crate::Album::new(id, "Old") } }).unwrap();
+    let filter = Filter { text: "album:old -album:new".into(), ..Default::default() };
+    let sort = Sort::default();
+    let mut list = Listing::of(&c, filter.clone(), sort, false);
+    assert_eq!(list.photos().as_slice(), &[PhotoId(1)]);
+    c.apply(Op::RenameAlbum { id, name: "New".into() }).unwrap();
+    assert!(c.query(&filter, &sort).is_empty());
+    list.refresh(&c, None);
+    assert!(list.photos().is_empty());
+}
+
+/// Old or damaged catalogs can contain a self-referencing smart album. Its
+/// rules may look satisfied if evaluated directly, but the album itself is empty.
+#[test]
+fn named_search_respects_the_smart_album_loop_guard() {
+    let mut c = roll(2);
+    let id = AlbumId(1);
+    let rules = RuleSet { mode: Match::Any, rules: vec![Rule::Field { field: "album".into(), op: "isNot".into(), value: serde_json::json!(id.0) }] };
+    c.apply(Op::AddAlbum {
+        album: crate::Album { smart: Some(Box::new(Filter { rule_set: Some(rules), ..Default::default() })), ..crate::Album::new(id, "Best") },
+    })
+    .unwrap();
+    let filter = Filter { text: "album:best".into(), ..Default::default() };
+    assert!(c.photos().all(|p| !filter.matches(p, &c)));
+    assert!(c.query(&filter, &Sort::default()).is_empty());
+    assert!(Listing::of(&c, filter, Sort::default(), false).photos().is_empty());
+}
