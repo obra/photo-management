@@ -98,28 +98,27 @@ fn unreadable_settings_are_not_overwritten() {
     assert_eq!(files.files.get("prefs.json").unwrap(), prefs);
 }
 
-/// Issue #171: a library whose `catalog.lock` can't be locked (here a directory of that name, which
-/// opens unlocked as a file system without locks does) still opens, and the user is told it is
-/// unprotected — in `library.info` and once through the library warnings the app's notices and the
-/// CLI show. Since #2552 the warning for a folder or link at that name says to remove it instead of
-/// blaming the file system. A normally locked library says nothing.
+/// A folder or link in the place of the lock is refused before opening a writable catalog. This
+/// protects the immutable segments and older manifests from concurrent writers and collection.
+/// Removing the obstruction permits ordinary opening again.
 #[test]
-fn an_unlockable_library_opens_with_a_warning() {
+fn an_unlockable_library_is_refused_until_it_can_be_locked() {
     let lib = temp_dir("unlocked");
-    std::fs::create_dir_all(lib.join("catalog.lock")).unwrap();
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    let info = s.execute("library.info", &json!({})).unwrap();
-    let listed = info["settingsWarnings"].as_array().cloned().unwrap_or_default();
-    assert!(listed.iter().any(|w| w.as_str().is_some_and(|w| w.contains("without protection against a second program"))), "{info}");
-    assert!(listed.iter().any(|w| w.as_str().is_some_and(|w| w.contains("isn't a regular file") && !w.contains("network shares"))), "{info}");
-    let warnings = s.take_library_warnings();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    s.open_library(&lib, true).unwrap();
+    let photos = s.catalog.len();
     drop(s);
-    // the same library with a lockable lock file: no warning
-    std::fs::remove_dir_all(lib.join("catalog.lock")).unwrap();
+    std::fs::remove_file(lib.join("catalog.lock")).unwrap();
+    std::fs::create_dir(lib.join("catalog.lock")).unwrap();
     let mut s = Session::new().with_fs();
+    let err = s.check_library(&lib).unwrap_err();
+    assert!(err.to_string().contains("isn't a regular file"), "{err}");
+    let err = s.open_library(&lib, false).unwrap_err();
+    assert!(err.to_string().contains("cannot be opened for writing"), "{err}");
+    assert!(lib.join("catalog.lock").is_dir(), "the obstruction is not removed by the application");
+    std::fs::remove_dir(lib.join("catalog.lock")).unwrap();
     s.open_library(&lib, false).unwrap();
+    assert_eq!(s.catalog.len(), photos);
     assert!(s.take_library_warnings().is_empty());
     drop(s);
     let _ = std::fs::remove_dir_all(&lib);

@@ -368,6 +368,7 @@ impl Op {
             Op::SetAlbumPhotos { photos, .. } | Op::SetAlbumPhotoOrder { order: photos, .. } | Op::SetStack { photos, .. } => {
                 photos.iter().for_each(|p| out(*p))
             }
+            Op::ChangeAlbumPhotos { out: gone, put, .. } => gone.iter().chain(put.iter().flat_map(|r| &r.photos)).for_each(|p| out(*p)),
             Op::SetAlbumCover { cover, .. } => cover.iter().for_each(|p| out(*p)),
             Op::AddStack { stack } => stack.photos.iter().for_each(|p| out(*p)),
             Op::Batch { ops } => ops.iter().for_each(|o| o.photo_ids(out)),

@@ -1618,23 +1618,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     if targets.is_empty() {
                         return Ok(json!({"added": 0, "skipped": skipped}));
                     }
-                    let mut photos = al.photos.clone();
-                    let before = photos.len();
-                    // looked up, not searched for: adding thousands to a big album stays linear
-                    let mut held: std::collections::HashSet<PhotoId> = photos.iter().copied().collect();
-                    for t in targets {
-                        if held.insert(t) {
-                            photos.push(t);
-                        }
-                    }
-                    let added = photos.len() - before;
                     // all of them were there already (or none was left to add): the album is unchanged,
                     // so no undo step, and redo stays
-                    if added == 0 {
-                        return Ok(json!({"added": 0, "skipped": skipped}));
-                    }
-                    let cover = al.cover.or(photos.first().copied());
-                    s.commit("Add to Album", Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos }, Op::SetAlbumCover { id, cover }] })?;
+                    let Some(add) = al.add_op(&targets) else { return Ok(json!({"added": 0, "skipped": skipped})) };
+                    let before = al.photos.len();
+                    let cover = al.cover.or(al.photos.first().copied()).or(targets.first().copied());
+                    s.commit("Add to Album", Op::Batch { ops: vec![add, Op::SetAlbumCover { id, cover }] })?;
+                    let added = s.catalog.album(id).map_or(0, |al| al.photos.len()) - before;
                     Ok(json!({"added": added, "skipped": skipped}))
                 }
             )
@@ -1679,21 +1669,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     };
                     let al = s.catalog.album(id).ok_or_else(|| bad("album.toggleTarget", "no target album"))?;
                     // looked up, not searched for: thousands toggled in a big album stay linear
-                    let mut held: std::collections::HashSet<PhotoId> = al.photos.iter().copied().collect();
-                    let all_in = targets.iter().all(|t| held.contains(t));
-                    let photos: Vec<PhotoId> = if all_in {
-                        let targets: std::collections::HashSet<PhotoId> = targets.iter().copied().collect();
-                        al.photos.iter().copied().filter(|x| !targets.contains(x)).collect()
-                    } else {
-                        al.photos.iter().copied().chain(targets.iter().copied().filter(|t| held.insert(*t))).collect()
-                    };
-                    let name = al.name.clone();
+                    let named: std::collections::HashSet<PhotoId> = targets.iter().copied().collect();
+                    let in_already = al.photos.iter().filter(|p| named.contains(p)).count();
+                    let all_in = in_already == named.len();
                     // photos that went in or came out: what a toast can say (not the ones that were in already)
-                    let toggled = al.photos.len().abs_diff(photos.len());
-                    let cover = al.cover.filter(|c| photos.contains(c)).or(photos.first().copied());
+                    let toggled = if all_in { in_already } else { named.len() - in_already };
+                    let stays = |p: &PhotoId| !all_in || !named.contains(p);
+                    let first = al.photos.iter().copied().find(stays).or(targets.first().copied().filter(|_| !all_in));
+                    let cover = al.cover.filter(stays).or(first);
+                    let change = if all_in { al.remove_op(&targets) } else { al.add_op(&targets) };
+                    let name = al.name.clone();
                     s.commit(
                         if all_in { "Remove from Target Album" } else { "Add to Target Album" },
-                        Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos }, Op::SetAlbumCover { id, cover }] },
+                        Op::Batch { ops: change.into_iter().chain([Op::SetAlbumCover { id, cover }]).collect() },
                     )?;
                     Ok(
                         json!({"album": id.0, "name": name, "added": !all_in, "toggled": toggled, "count": s.catalog.album_count(id), "skipped": skipped}),
@@ -1717,10 +1705,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("album.clearQuick", "Clear Quick Collection", [], None, "{}", always, |s, _| {
             let Some(id) = s.catalog.quick_collection() else { return ok() };
-            s.commit(
-                "Clear Quick Collection",
-                Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: vec![] }, Op::SetAlbumCover { id, cover: None }] },
-            )?;
+            let clear = s.catalog.album(id).and_then(|al| al.remove_op(&al.photos));
+            let ops = clear.into_iter().chain([Op::SetAlbumCover { id, cover: None }]).collect();
+            s.commit("Clear Quick Collection", Op::Batch { ops })?;
             ok()
         }),
         cmd!(
@@ -1869,13 +1856,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if al.folder {
                     return Err(bad("album.removePhotos", "album folders don't hold photos"));
                 }
-                let name = al.name.clone();
-                let targets: std::collections::HashSet<PhotoId> = targets.into_iter().collect();
-                let photos: Vec<PhotoId> = al.photos.iter().copied().filter(|x| !targets.contains(x)).collect();
-                let removed = al.photos.len().saturating_sub(photos.len());
-                if removed > 0 {
-                    s.commit("Remove from Album", Op::SetAlbumPhotos { id, photos })?;
+                let (name, before) = (al.name.clone(), al.photos.len());
+                if let Some(remove) = al.remove_op(&targets) {
+                    s.commit("Remove from Album", remove)?;
                 }
+                let removed = before - s.catalog.album(id).map_or(0, |al| al.photos.len());
                 Ok(json!({"removed": removed, "album": name}))
             }
         ),

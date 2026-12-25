@@ -2,15 +2,22 @@
 //! them shot in bursts, opened, searched, sorted, culled and saved.
 //!
 //! ```text
-//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000]
+//! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [own-wb]
+//! archive_bench <new scratch dir> legacy-create [photos=1000000]
+//! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
 //! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
-//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs.
+//! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
+//! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
+//! at most. `own-wb`: every raw press has the white balance the camera measured, not one for all.
 
+use std::io::Write;
+use std::sync::Arc;
 use std::time::Instant;
 
-use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, HistoryStep, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_develop::DevelopSettings;
 
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -18,15 +25,15 @@ fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Resident memory in MB (Linux only).
-fn rss_mb() -> Option<f64> {
+/// Resident memory in MB (Linux only): now (`VmRSS`) or at most so far (`VmHWM`).
+fn memory_mb(which: &str) -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = s.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let line = s.lines().find(|l| l.starts_with(which))?;
     line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
 }
 
 fn mem(what: &str) {
-    if let Some(mb) = rss_mb() {
+    if let Some(mb) = memory_mb("VmRSS:") {
         println!("mem {what} {mb:.0}");
     }
 }
@@ -54,7 +61,7 @@ const BODIES: &[(&str, &str, &str, u32, u32, u64)] = &[
 ];
 
 /// The archive's photos: shoots on some days of twenty years, in capture order.
-fn archive(n: u64) -> Vec<Photo> {
+fn archive(n: u64, own_wb: bool) -> Vec<Photo> {
     let mut r = Rng(42);
     let mut out = Vec::with_capacity(n as usize);
     let mut day = 0i64;
@@ -70,6 +77,7 @@ fn archive(n: u64) -> Vec<Photo> {
             // a third of the presses are bursts
             let burst = if r.below(3) == 0 { 3 + r.below(18) } else { 1 };
             at += 2_000 + r.below(90_000) as i64;
+            let wb = if own_wb { (3000.0 + r.below(4000) as f64, r.below(200) as f64 / 10.0) } else { (5200.0, 3.0) };
             for f in 0..burst {
                 if out.len() as u64 >= n {
                     break;
@@ -96,8 +104,8 @@ fn archive(n: u64) -> Vec<Photo> {
                 p.meta.iso = Some(100 << r.below(6));
                 p.meta.serial_number = format!("0{}", era * 1_234_567);
                 if raw {
-                    p.as_shot_wb = Some((5200.0, 3.0));
-                    p.develop = std::sync::Arc::new(p.import_defaults());
+                    p.as_shot_wb = Some(wb);
+                    p.develop = Arc::new(p.import_defaults());
                 }
                 if r.below(4) == 0 {
                     p.meta.keywords = vec![format!("subject {}", r.below(800)), "places|italy|rome".into()];
@@ -117,6 +125,15 @@ fn archive(n: u64) -> Vec<Photo> {
         }
     }
     out
+}
+
+/// A preset for one photo: its settings, a little brighter, and the History step.
+fn brighter(p: &Photo) -> [Op; 2] {
+    let mut settings = DevelopSettings::clone(&p.develop);
+    settings.light.exposure = 0.35;
+    let (settings, label) = (Arc::new(settings), "Brighter".to_string());
+    let step = HistoryStep { label: label.clone(), settings: settings.clone(), start: false };
+    [Op::SetDevelop { id: p.id, settings, label, edited: None }, Op::PushHistory { id: p.id, step }]
 }
 
 /// Best of three.
@@ -142,14 +159,99 @@ fn once<T>(what: &str, f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// The bytes of everything in `dir`.
+fn on_disk(dir: &std::path::Path) -> std::io::Result<u64> {
+    std::fs::read_dir(dir)?.try_fold(0, |sum, e| {
+        let e = e?;
+        Ok(sum + if e.file_type()?.is_dir() { on_disk(&e.path())? } else { e.metadata()?.len() })
+    })
+}
+
+/// Open the library as a program that has just started, and say what that took.
+fn open_alone(dir: &std::path::Path) -> Res<()> {
+    let store = FsStore::open(dir)?;
+    let (_, cat, _) = once("open_alone", || Journal::open(Box::new(store)))?;
+    mem("open_alone");
+    if let Some(mb) = memory_mb("VmHWM:") {
+        println!("mem open_alone_peak {mb:.0}");
+    }
+    // (as a program that ends: taking a million photos apart is no part of this)
+    std::mem::forget(cat);
+    Ok(())
+}
+
+/// A preset is given to every photo of the library, saved, and the library opened again.
+fn edit_every_photo(mut cat: Catalog, mut j: Journal, dir: &std::path::Path) -> Res<()> {
+    let edit = Op::Batch { ops: cat.photos().flat_map(|p| brighter(p)).collect() };
+    let logged = edit.clone();
+    once("edit_all_apply", || cat.apply_new(edit))?;
+    once("edit_all_append", || j.append(&[logged]))?;
+    mem("edited_all");
+    once("edit_all_snapshot_blocking", || j.snapshot_in_background(&cat))?;
+    once("edit_all_snapshot_total", || j.wait())?;
+    println!("size edit_all_on_disk_bytes_per_photo {:.0}", on_disk(dir)? as f64 / cat.len() as f64);
+    drop(j);
+    let store = FsStore::open(dir)?;
+    let (_, back, _) = once("edit_all_open", || Journal::open(Box::new(store)))?;
+    assert!(back.photos().eq(cat.photos()), "every edit is there");
+    Ok(())
+}
+
+/// A synthetic v30 inline fixture using only the benchmark's upstream-era fields. This is not a
+/// library written by a LightCraft executable. Create it separately from the timed child so that
+/// peak memory in the upgrade measures opening, not fixture generation.
+fn legacy_create(dir: &std::path::Path, n: u64) -> Res<()> {
+    // Refuse to overwrite an existing directory, even if the caller supplied the wrong one.
+    std::fs::create_dir(dir)?;
+    let mut cat = Catalog::new();
+    for p in archive(n, true) {
+        cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+    }
+    let file = std::fs::File::create(dir.join("catalog.snap"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "{{\"format\":\"lightcraft-catalog\",\"version\":{},\"seq\":0,\"catalog\":", lightcraft_catalog::journal::LIGHTCRAFT_VERSION)?;
+    serde_json::to_writer(&mut writer, &cat)?;
+    writeln!(writer, "}}")?;
+    writer.flush()?;
+    std::fs::write(dir.join("benchmark-synthetic-v30"), n.to_string())?;
+    println!("legacy fixture {n} photos (synthetic version 30 inline)");
+    Ok(())
+}
+
+/// Open the synthetic v30 fixture in a fresh process and time the actual upgrade. The old snapshot
+/// must have been retained and the upgraded manifest must have landed before claiming success.
+fn legacy_upgrade(dir: &std::path::Path) -> Res<()> {
+    let expected: usize = std::fs::read_to_string(dir.join("benchmark-synthetic-v30"))?.parse()?;
+    let store = FsStore::open(dir)?;
+    let (journal, cat, report) = once("legacy_upgrade", || Journal::open(Box::new(store)))?;
+    if report.upgraded_from != Some(lightcraft_catalog::journal::LIGHTCRAFT_VERSION) || report.kept.is_empty() || cat.len() != expected {
+        return Err("expected a synthetic legacy fixture that was actually upgraded".into());
+    }
+    println!("legacy upgraded photos {}", cat.len());
+    println!("size upgraded_snapshot_bytes_per_photo {:.0}", journal.snapshot_bytes() as f64 / cat.len().max(1) as f64);
+    mem("legacy_upgrade");
+    if let Some(mb) = memory_mb("VmHWM:") {
+        println!("mem legacy_upgrade_peak {mb:.0}");
+    }
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
-    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos]")?);
-    let n: u64 = args.next().map_or(Ok(1_000_000), |a| a.parse())?;
+    let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos] [own-wb]")?);
+    let photos = args.next();
+    match photos.as_deref() {
+        Some("open") => return open_alone(&dir),
+        Some("legacy-create") => return legacy_create(&dir, args.next().map_or(Ok(1_000_000), |a| a.parse())?),
+        Some("legacy-upgrade") => return legacy_upgrade(&dir),
+        _ => {}
+    }
+    let n: u64 = photos.map_or(Ok(1_000_000), |a| a.parse())?;
+    let own_wb = args.next().is_some_and(|a| a == "own-wb");
     let _ = std::fs::remove_dir_all(&dir);
     mem("start");
     {
-        let photos = once("generate", || archive(n));
+        let photos = once("generate", || archive(n, own_wb));
         let mut cat = Catalog::new();
         once("add_all", || -> Res<()> {
             for p in photos {
@@ -164,6 +266,11 @@ fn main() -> Res<()> {
         mem("after_snapshot");
     }
     mem("dropped");
+    println!("size on_disk_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
+    let alone = std::process::Command::new(std::env::current_exe()?).arg(&dir).arg("open").status()?;
+    if !alone.success() {
+        return Err("the library doesn't open".into());
+    }
     let store = FsStore::open(&dir)?;
     let (mut j, mut cat, _) = once("open", || Journal::open(Box::new(store)))?;
     mem("opened");
@@ -228,8 +335,26 @@ fn main() -> Res<()> {
     })?;
     once("snapshot_background_blocking", || j.snapshot_in_background(&cat))?;
     once("snapshot_background_total", || j.wait())?;
+
+    // a shoot is culled, one photo at a time, and the library saved
+    let shoot: Vec<PhotoId> = view.iter().skip(n as usize / 4).take(300).copied().collect();
+    for id in shoot {
+        let op = Op::SetFlag { id, flag: Flag::Reject };
+        cat.apply(op.clone())?;
+        j.append(&[op])?;
+    }
+    once("snapshot_cull_300_blocking", || j.snapshot_in_background(&cat))?;
+    once("snapshot_cull_300_total", || j.wait())?;
+    println!("size on_disk_after_bytes_per_photo {:.0}", on_disk(&dir)? as f64 / n as f64);
+    let points = Journal::points(&mut FsStore::open(&dir)?)?;
+    let oldest = points.last().ok_or("no earlier state is kept")?;
+    let mut store = FsStore::open(&dir)?;
+    let then = once("open_point", || Journal::open_point(&mut store, &oldest.name, &Default::default()))?;
+    println!("size points {} photos {}", points.len(), then.len());
+    drop(then);
+
+    edit_every_photo(cat, j, &dir)?;
     mem("end");
-    drop(j);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

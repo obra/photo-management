@@ -721,7 +721,7 @@ fn close_compacts_a_long_log_of_a_large_snapshot() {
     let mut s = open(&store, true);
     let id = s.selection.active.unwrap();
     s.library.as_mut().unwrap().journal_mut().policy =
-        SnapshotPolicy { max_records: 1, max_bytes: u64::MAX, snapshot_share: 1, log_cap_bytes: u64::MAX, close_bytes: 0 };
+        SnapshotPolicy { max_records: 1, max_bytes: u64::MAX, snapshot_share: 1, log_cap_bytes: u64::MAX, close_bytes: 0, ..Default::default() };
     let before = store.files.get("catalog.snap").unwrap();
     s.execute("photo.rate", &json!({"rating": 1})).unwrap();
     assert!(!store.files.get("catalog.log").unwrap_or_default().is_empty(), "not compacted in the session");

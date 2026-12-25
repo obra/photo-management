@@ -15,19 +15,25 @@ impl Session {
             },
             change => change,
         };
-        let Op::SetAlbumPhotos { id, photos } = change else { return None };
+        let (Op::SetAlbumPhotos { id, .. } | Op::ChangeAlbumPhotos { id, .. }) = change else { return None };
         if *id != shown {
             return None;
         }
         let current = &self.catalog.album(shown)?.photos;
-        if photos.len() >= current.len() {
-            return None;
-        }
         // Check actual members, not the caller's list, which can include
         // photos outside the album. Keep this linear even for Select All.
         let mut leaving: HashSet<_> = self.selection.ids.iter().copied().chain(self.selection.active).collect();
-        for id in photos {
-            leaving.remove(id);
+        match change {
+            Op::SetAlbumPhotos { photos, .. } if photos.len() < current.len() => {
+                for id in photos {
+                    leaving.remove(id);
+                }
+            }
+            Op::ChangeAlbumPhotos { out, .. } => {
+                let out: HashSet<_> = out.iter().copied().collect();
+                leaving.retain(|id| out.contains(id));
+            }
+            _ => return None,
         }
         if leaving.is_empty() || !current.iter().any(|id| leaving.contains(id)) {
             return None;

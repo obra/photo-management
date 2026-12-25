@@ -851,7 +851,7 @@ pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
 
 /// `fs::hard_link`, failing as on a volume without hard links under `without_hard_links` (in a
 /// build with the `fault-injection` feature).
-fn hard_link(tmp: &Path, path: &Path) -> io::Result<()> {
+pub(crate) fn hard_link(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(feature = "fault-injection")]
     {
         if NO_HARD_LINKS.with(Cell::get) {

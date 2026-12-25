@@ -13,9 +13,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod album_photos;
 pub mod bursts;
 pub mod dates;
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod fault;
 pub mod folders;
@@ -31,6 +31,7 @@ pub mod opened_folder;
 pub mod query;
 pub mod rules;
 pub mod safe_file;
+mod segments;
 pub mod shared;
 pub mod stacks;
 pub mod store;
@@ -39,6 +40,7 @@ pub mod tally;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use album_photos::AlbumRun;
 pub use dates::{DateRun, GroupBy};
 pub use folders::{FolderNode, FolderRecord};
 use index::file_path;
@@ -52,6 +54,7 @@ pub use model::*;
 pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
+pub use segments::{Damaged, FOLDER as SEGMENTS_FOLDER, LoadProgress, Lost, Point};
 use serde::{Deserialize, Serialize};
 pub use store::{FsStore, MemStore, Store};
 
@@ -72,6 +75,9 @@ pub enum CatalogError {
     Corrupt(String),
     #[error("catalog storage: {0}")]
     Io(String),
+    /// A file of the library is missing, short or damaged. Nothing was read into the session and nothing was modified.
+    #[error("{0}")]
+    Damaged(Box<Damaged>),
     /// The library was written by a newer LightCraft (a newer catalog format, or a change this
     /// version doesn't know). Nothing was read into the session and nothing was modified.
     #[error("this library was written by a newer version of {name} ({0}); update {name} to open it. The library was left unchanged.", name = lightcraft_product::NAME)]
@@ -131,6 +137,7 @@ pub enum Op {
     },
     SetDevelop {
         id: PhotoId,
+        #[serde(serialize_with = "shared::serialize", deserialize_with = "shared::deserialize")]
         settings: Arc<DevelopSettings>,
         label: String,
         edited: Option<String>,
@@ -190,6 +197,15 @@ pub enum Op {
     SetAlbumPhotos {
         id: AlbumId,
         photos: Vec<PhotoId>,
+    },
+    /// Take photos out of an album, then put others in at these places of the list. Logged instead of the whole list,
+    /// which a large album would repeat for every photo added. Format version 1001.
+    ChangeAlbumPhotos {
+        id: AlbumId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        out: Vec<PhotoId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        put: Vec<AlbumRun>,
     },
     /// The album's Custom Order ([`Album::photo_order`]; empty clears it). Ids that aren't members
     /// and repeats are dropped. Format version 16.
@@ -391,6 +407,9 @@ pub struct Catalog {
     /// forgotten when an op adds or removes an album or changes rules.
     #[serde(skip)]
     plans: PlansMemo,
+    /// When the photos of each segment on disk last changed, see [`segments`].
+    #[serde(skip)]
+    stamps: segments::Stamps,
 }
 
 /// What of a photo an op changed: enough to tell which tallies of the library an edit leaves as they were (a
@@ -877,6 +896,7 @@ impl Catalog {
         let Some(first) = photos.next() else { return Ok(()) };
         let pin = resolve()?;
         for p in std::iter::once(first).chain(photos) {
+            self.stamps.mark(p.id);
             let p = Arc::make_mut(p);
             self.index.text_moved(p.id, p);
             let at_baseline = p.local_baseline.is_some_and(|b| b == p.fingerprint());
@@ -901,6 +921,7 @@ impl Catalog {
 
     /// The op being applied changes photo `id` (or adds or removes it).
     fn touch(&mut self, id: PhotoId) {
+        self.stamps.mark(id);
         // (the revision the op will make: `apply` counts up once it is done)
         self.changes.touched.push_back((self.revision.saturating_add(1), id, self.changes.now));
         while self.changes.touched.len() > MAX_TOUCHED {
@@ -1020,7 +1041,12 @@ impl Catalog {
     ///
     /// The check is made on what the edit would do to the albums, before it is done: a refused
     /// edit never touched the library, so there is nothing to take back.
+    ///
+    /// Refused, too, when a number in it isn't one: it could be saved, but the library not read again.
     pub fn apply_new(&mut self, op: Op) -> Result<Op> {
+        if shared::has_no_number(&op) {
+            return Err(CatalogError::Invalid("a number in this change isn't one, so nothing was changed".into()));
+        }
         if let Some((id, name)) = self.would_put_on_a_loop(&op) {
             return Err(CatalogError::Invalid(format!(
                 "smart album “{name}” (album {}) would include itself: its rules lead back to it through the albums they test",
@@ -1129,6 +1155,7 @@ impl Catalog {
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumPhotos { .. }
+            | Op::ChangeAlbumPhotos { .. }
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
@@ -1342,6 +1369,7 @@ impl Catalog {
                     Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: old_photos }, Op::SetAlbumPhotoOrder { id, order: old_order }] }
                 }
             }
+            Op::ChangeAlbumPhotos { id, out, put } => self.change_album_photos(id, out, put)?,
             Op::SetAlbumPhotoOrder { id, order } => {
                 let a = self.album_mut(id)?;
                 if (a.folder || a.smart.is_some()) && !order.is_empty() {
@@ -1572,7 +1600,7 @@ impl Catalog {
             .albums
             .values()
             .filter(|a| a.photos.contains(&id))
-            .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| *p != id).collect() })
+            .map(|a| Op::ChangeAlbumPhotos { id: a.id, out: vec![id], put: Vec::new() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(&[id]));
         ops.push(Op::RemovePhoto { id });
@@ -1605,7 +1633,7 @@ impl Catalog {
             .albums
             .values()
             .filter(|a| a.photos.iter().any(|p| gone.contains(p)))
-            .map(|a| Op::SetAlbumPhotos { id: a.id, photos: a.photos.iter().copied().filter(|p| !gone.contains(p)).collect() })
+            .map(|a| Op::ChangeAlbumPhotos { id: a.id, out: a.photos.iter().copied().filter(|p| gone.contains(p)).collect(), put: Vec::new() })
             .collect();
         ops.extend(self.remove_from_stacks_ops(ids));
         ops.extend(gone.iter().map(|id| Op::RemovePhoto { id: *id }));
@@ -1639,6 +1667,7 @@ impl Catalog {
         // for their address ([`index::Indexes`]), and stacks and albums change outside `apply`: nothing derived is
         // kept across a repair, and the lookups are built again when asked.
         self.index = index::Indexes::default();
+        self.stamps = segments::Stamps::default();
         // Segmentation grids shared by the snapshot this was read from (issue #2154): each
         // reference takes its grid's data, and the table is not kept — a live catalog always
         // stores the data inline, so masks render and serialize without the snapshot's table.
@@ -1667,6 +1696,12 @@ impl Catalog {
                 changed.push(format!("photo {}: {n} History step(s) beyond the newest {HISTORY_LIMIT} dropped", id.0));
             }
         }
+        self.repair_tables(&mut changed);
+        changed
+    }
+
+    /// [`Self::repair`] of everything but the photos themselves.
+    fn repair_tables(&mut self, changed: &mut Vec<String>) {
         for (id, a) in self.albums.iter_mut() {
             if a.id != *id {
                 changed.push(format!("album {} was filed as {}", a.id.0, id.0));
@@ -1754,7 +1789,6 @@ impl Catalog {
             // [`Self::keeps_written_order`] too)
             self.plans = PlansMemo::default();
         }
-        changed
     }
 
     /// Replay an op log (JSON lines) on top of `self`. A torn final line (crash mid-write) is ignored.
@@ -1785,6 +1819,24 @@ impl Catalog {
         match self.apply(op) {
             Ok(_) | Err(CatalogError::PartlyApplied { .. }) => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::replay_op`] for a library that has lost photos ([`Journal::open_mended`]): a batch that names one of them
+    /// is made as far as it can be. Every op is attempted; the first error is reported even if later ops succeeded.
+    pub(crate) fn replay_what_is_left(&mut self, op: Op) -> Result<()> {
+        match op {
+            Op::Batch { ops } => {
+                let mut done = Ok(());
+                for op in ops {
+                    let one = self.replay_what_is_left(op);
+                    if done.is_ok() {
+                        done = one;
+                    }
+                }
+                done
+            }
+            op => self.replay_op(op),
         }
     }
 
@@ -1832,6 +1884,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }
+        | Op::ChangeAlbumPhotos { .. }
         | Op::SetAlbumPhotoOrder { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }
@@ -1965,7 +2018,11 @@ mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
 #[cfg(test)]
+mod tests_crash;
+#[cfg(test)]
 mod tests_custom_order;
+#[cfg(test)]
+mod tests_drive;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
@@ -2000,6 +2057,8 @@ mod tests_rule_order;
 mod tests_scale;
 #[cfg(test)]
 mod tests_search_text;
+#[cfg(test)]
+mod tests_segments;
 #[cfg(test)]
 mod tests_shared;
 #[cfg(test)]
