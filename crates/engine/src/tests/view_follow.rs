@@ -534,3 +534,18 @@ fn the_albums_counts_followed_through_edits_are_the_counts_made_from_every_photo
         assert_eq!(shown(&AlbumTally::of(&s.catalog)), fresh(&s));
     }
 }
+
+/// Importing one more frame changes the result for the already present one too.
+#[test]
+fn a_burst_search_rechecks_the_other_frames_when_a_frame_is_added() {
+    let (mut s, _, ids) = relative_clock_session(&["2026-10-23T12:00:00"]);
+    s.execute("library.filter", &json!({"text": "burst:2+"})).unwrap();
+    assert!(s.visible().is_empty());
+
+    let mut p = s.catalog.photo(ids[0]).unwrap().as_ref().clone();
+    p.id = PhotoId(2);
+    p.file_name = "synthetic-1.jpg".into();
+    p.captured = Some("2026-10-23T12:00:00".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert_eq!(s.visible().len(), 2);
+}

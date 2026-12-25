@@ -466,6 +466,14 @@ impl Filter {
         self.and_its_albums(cat).into_iter().any(Filter::depends_on_now)
     }
 
+    /// Whether a search needs a library-wide refresh after an edit on an otherwise untouched photo.
+    /// Legacy view clients that do not use Listing's outside-fact tracking must ask the whole query.
+    pub fn search_reads_library(&self, cat: &Catalog) -> bool {
+        self.and_its_albums(cat).into_iter().any(|filter| {
+            filter.search().terms().iter().any(|term| matches!(term, Term::Number(Quantity::Burst, _) | Term::LastImport | Term::Album { .. }))
+        })
+    }
+
     /// The filter and those of the smart albums it leads to, each once.
     fn and_its_albums<'a>(&'a self, cat: &'a Catalog) -> Vec<&'a Filter> {
         let mut seen: HashSet<AlbumId> = HashSet::new();
