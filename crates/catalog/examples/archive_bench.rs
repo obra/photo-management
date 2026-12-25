@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! cargo run --release -p lightcraft-catalog --example archive_bench -- <dir> [photos=1000000] [own-wb]
+//! archive_bench <new scratch dir> legacy-create [photos=1000000]
+//! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
 //! `<dir>` is a scratch directory (wiped). Prints one `bench <name> <ms>` line per measurement and
@@ -10,6 +12,7 @@
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
 //! at most. `own-wb`: every raw press has the white balance the camera measured, not one for all.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -194,12 +197,54 @@ fn edit_every_photo(mut cat: Catalog, mut j: Journal, dir: &std::path::Path) -> 
     Ok(())
 }
 
+/// A synthetic v30 inline fixture using only the benchmark's upstream-era fields. This is not a
+/// library written by a LightCraft executable. Create it separately from the timed child so that
+/// peak memory in the upgrade measures opening, not fixture generation.
+fn legacy_create(dir: &std::path::Path, n: u64) -> Res<()> {
+    // Refuse to overwrite an existing directory, even if the caller supplied the wrong one.
+    std::fs::create_dir(dir)?;
+    let mut cat = Catalog::new();
+    for p in archive(n, true) {
+        cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+    }
+    let file = std::fs::File::create(dir.join("catalog.snap"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    write!(writer, "{{\"format\":\"lightcraft-catalog\",\"version\":{},\"seq\":0,\"catalog\":", lightcraft_catalog::journal::LIGHTCRAFT_VERSION)?;
+    serde_json::to_writer(&mut writer, &cat)?;
+    writeln!(writer, "}}")?;
+    writer.flush()?;
+    std::fs::write(dir.join("benchmark-synthetic-v30"), n.to_string())?;
+    println!("legacy fixture {n} photos (synthetic version 30 inline)");
+    Ok(())
+}
+
+/// Open the synthetic v30 fixture in a fresh process and time the actual upgrade. The old snapshot
+/// must have been retained and the upgraded manifest must have landed before claiming success.
+fn legacy_upgrade(dir: &std::path::Path) -> Res<()> {
+    let expected: usize = std::fs::read_to_string(dir.join("benchmark-synthetic-v30"))?.parse()?;
+    let store = FsStore::open(dir)?;
+    let (journal, cat, report) = once("legacy_upgrade", || Journal::open(Box::new(store)))?;
+    if report.upgraded_from != Some(lightcraft_catalog::journal::LIGHTCRAFT_VERSION) || report.kept.is_empty() || cat.len() != expected {
+        return Err("expected a synthetic legacy fixture that was actually upgraded".into());
+    }
+    println!("legacy upgraded photos {}", cat.len());
+    println!("size upgraded_snapshot_bytes_per_photo {:.0}", journal.snapshot_bytes() as f64 / cat.len().max(1) as f64);
+    mem("legacy_upgrade");
+    if let Some(mb) = memory_mb("VmHWM:") {
+        println!("mem legacy_upgrade_peak {mb:.0}");
+    }
+    Ok(())
+}
+
 fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
     let dir = std::path::PathBuf::from(args.next().ok_or("usage: archive_bench <scratch dir> [photos] [own-wb]")?);
     let photos = args.next();
-    if photos.as_deref() == Some("open") {
-        return open_alone(&dir);
+    match photos.as_deref() {
+        Some("open") => return open_alone(&dir),
+        Some("legacy-create") => return legacy_create(&dir, args.next().map_or(Ok(1_000_000), |a| a.parse())?),
+        Some("legacy-upgrade") => return legacy_upgrade(&dir),
+        _ => {}
     }
     let n: u64 = photos.map_or(Ok(1_000_000), |a| a.parse())?;
     let own_wb = args.next().is_some_and(|a| a == "own-wb");
