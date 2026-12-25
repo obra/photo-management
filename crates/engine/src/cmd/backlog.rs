@@ -58,7 +58,9 @@ fn sitting(s: &mut Session, p: &Value) -> Result<Value> {
     // A sitting's stops can be ranked by shoot; preserve that explicit order.
     let selected = stops.select(&sitting.stops);
     let name = format!("Cull for {minutes} minutes");
-    s.start_cull_stops(selected, name, format!("sitting:{minutes}"), true)?;
+    let observed =
+        p.get("observedOnly").map(|v| v.as_bool().ok_or_else(|| bad("backlog.sitting", "observedOnly must be true or false"))).transpose()?;
+    s.start_cull_stops_observed(selected, name, format!("sitting:{minutes}"), true, observed)?;
     Ok(json!({"sitting":sitting,"run":s.cull_run.as_ref().map(|run|run.serial)}))
 }
 pub fn specs() -> Vec<CommandSpec> {
@@ -66,6 +68,6 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "backlog.summary","Backlog summary",[],None,"{by?}",always,summary),
         cmd!(read "backlog.shoots","Backlog shoots",[],None,"{by?,order?}",always,shoots),
         cmd!(read "backlog.days","Backlog calendar",[],None,"{}",always,days),
-        cmd!(query "backlog.sitting","Start a sitting",[],None,"{minutes,order?}",always,sitting),
+        cmd!(query "backlog.sitting","Start a sitting",[],None,"{minutes,order?,observedOnly?:false}",always,sitting),
     ]
 }

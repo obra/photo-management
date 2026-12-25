@@ -493,3 +493,31 @@ fn return_keeps_every_exposure_of_a_bracket_but_not_one_that_was_turned_down() {
     run.committed();
     assert_eq!((run.mark(3), run.mark(5), run.staged()), (Some(Mark::Pick), Some(Mark::Reject), Some(7)));
 }
+
+#[test]
+fn renderer_driven_navigation_does_not_claim_unpresented_photos_were_seen() {
+    let mut run = Run::new_observed(stops_of(&[3, 1]), |_| Mark::None, true);
+    assert!(run.observed_only());
+    assert_eq!(run.counts().never_seen, 4);
+    assert_eq!(run.staged(), Some(10));
+    run.next_frame();
+    assert_eq!(run.staged(), Some(11));
+    assert_eq!(run.counts().never_seen, 4);
+    assert!(run.acknowledge(11));
+    assert_eq!(run.counts().never_seen, 3);
+    assert!(!run.is_seen(10));
+    run.next_frame();
+    assert_eq!(run.staged(), Some(12));
+    assert!(!run.is_seen(12));
+    run.skip();
+    assert!(run.is_skipped(12));
+    assert_eq!(run.counts().skipped, 1);
+    assert_eq!(run.staged(), Some(20));
+    assert!(!run.is_seen(20));
+    let saved = run.save();
+    let restored = Run::restore(stops_of(&[3, 1]), &saved, |_| Mark::None);
+    assert!(restored.observed_only());
+    assert_eq!(restored.staged(), Some(20));
+    assert!(!restored.is_seen(20));
+    assert_eq!(*restored.counts(), *run.counts());
+}

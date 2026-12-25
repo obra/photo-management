@@ -22,6 +22,8 @@ pub struct Saved {
     pub scope: Scope,
     pub auto_advance: bool,
     pub land_on_best: bool,
+    /// Whether staging is only navigation, with seen state acknowledged by the renderer.
+    pub observed_only: bool,
     /// The person has been told that everything is decided but this many photos, which they skipped.
     pub told: Option<usize>,
     pub seen: Keys,
@@ -43,6 +45,7 @@ impl Default for Saved {
             scope: Scope::All,
             auto_advance: true,
             land_on_best: true,
+            observed_only: false,
             told: None,
             seen: nothing(),
             skipped: nothing(),
@@ -76,6 +79,7 @@ impl Run {
             scope: self.scope,
             auto_advance: self.auto_advance,
             land_on_best: self.land_on_best,
+            observed_only: self.observed_only,
             told: self.told,
             ..Saved::default()
         }
@@ -128,6 +132,7 @@ impl Run {
         run.scope = saved.scope;
         run.auto_advance = saved.auto_advance;
         run.land_on_best = saved.land_on_best;
+        run.observed_only = saved.observed_only;
         run.told = saved.told.filter(|_| run.only_skipped_left().is_some());
         let known = saved.photo.iter().chain(&saved.near).find_map(|key| run.stops.position(*key));
         let place = known.or_else(|| run.nearest_in_time(saved.at_ms?)).unwrap_or(0);
@@ -182,6 +187,7 @@ impl Run {
         run.scope = self.scope;
         run.auto_advance = self.auto_advance;
         run.land_on_best = self.land_on_best;
+        run.observed_only = self.observed_only;
         run.told = self.told.filter(|_| run.only_skipped_left().is_some());
         run.come_back(self.staged(), place);
         run.changed.append(&mut self.changed);

@@ -30,7 +30,7 @@ fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
 
 fn quality_required(s: &Session, p: &Value, command: &str) -> Result<bool> {
     let required = match p.get("requireDecisionQuality") {
-        None => false,
+        None => s.cull_run.as_ref().is_some_and(|r| r.run().observed_only()),
         Some(v) => v.as_bool().ok_or_else(|| bad(command, "requireDecisionQuality must be true or false"))?,
     };
     if required
@@ -101,7 +101,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(
         json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
-      "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
+      "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
       "saveProblem":cull.save_problem(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
     )
@@ -120,7 +120,8 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
         json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow}).to_string()
     };
     let restart = p.get("restart").and_then(Value::as_bool).unwrap_or(false);
-    s.start_cull(&ids, name, source, restart)?;
+    let observed = p.get("observedOnly").map(|v| v.as_bool().ok_or_else(|| bad("cull.start", "observedOnly must be true or false"))).transpose()?;
+    s.start_cull_observed(&ids, name, source, restart, observed)?;
     state(s, p)
 }
 
@@ -252,8 +253,11 @@ fn scope(s: &mut Session, p: &Value) -> Result<Value> {
 fn option(s: &mut Session, p: &Value) -> Result<Value> {
     context(s, p, "cull.option")?;
     let parse = |key: &str| p.get(key).map(|v| v.as_bool().ok_or_else(|| bad("cull.option", format!("{key} must be true or false")))).transpose();
-    let (auto, best, plain) = (parse("autoAdvance")?, parse("landOnBest")?, parse("plain")?);
+    let (auto, best, plain, observed) = (parse("autoAdvance")?, parse("landOnBest")?, parse("plain")?, parse("observedOnly")?);
     if let Some(r) = &mut s.cull_run {
+        if let Some(v) = observed {
+            r.run.set_observed_only(v);
+        }
         if let Some(v) = auto {
             r.run.set_auto_advance(v);
         }
@@ -455,7 +459,7 @@ fn taste_reset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?}",always,start),
+        cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?,observedOnly?:false}",always,start),
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
@@ -488,7 +492,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, keep),
         cmd!("cull.commit", "Commit stack", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, commit),
         cmd!(query "cull.scope","What to show",[],None,"{scope?}",has_run,scope),
-        cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?}",has_run,option),
+        cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?,observedOnly?}",has_run,option),
         cmd!(query "cull.board","Review board",[],None,"{page?,rows?}",has_run,board),
         cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,board_seen),
         cmd!(

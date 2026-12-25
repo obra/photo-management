@@ -160,6 +160,8 @@ pub struct Run {
     scope: Scope,
     auto_advance: bool,
     land_on_best: bool,
+    /// Legacy headless runs observe a stage immediately. Renderer-driven runs acknowledge real presentation instead.
+    observed_only: bool,
     /// The recommended frame of the stops that have one.
     best: HashMap<u32, u32>,
     /// How many photos were left, all of them skipped, when the person was told that everything else is decided.
@@ -173,8 +175,13 @@ pub struct Run {
 impl Run {
     /// A run from its first stop, with auto-advance and landing on the recommended frame.
     pub fn new(stops: Stops, marks: impl Fn(Key) -> Mark) -> Run {
+        Self::new_observed(stops, marks, false)
+    }
+    /// A renderer-driven run leaves staged photos unseen until they are acknowledged.
+    pub fn new_observed(stops: Stops, marks: impl Fn(Key) -> Mark, observed_only: bool) -> Run {
         let states = stops.all().iter().map(|key| State::default().marked(marks(*key))).collect();
         let mut run = Run::with_states(stops, states);
+        run.observed_only = observed_only;
         if let Some(pos) = run.landing(0) {
             run.stage(pos);
         }
@@ -197,6 +204,7 @@ impl Run {
             scope: Scope::All,
             auto_advance: true,
             land_on_best: true,
+            observed_only: false,
             best: HashMap::new(),
             told: None,
             work,
@@ -212,6 +220,23 @@ impl Run {
 
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    /// True when only explicit renderer acknowledgments mark visited photos seen.
+    pub fn observed_only(&self) -> bool {
+        self.observed_only
+    }
+    /// Changes future navigation semantics; already observed photos retain their history.
+    pub fn set_observed_only(&mut self, on: bool) {
+        self.observed_only = on;
+    }
+    /// A frontend confirmed it actually showed this frame.
+    pub fn acknowledge(&mut self, key: Key) -> bool {
+        let Some(pos) = self.stops.position(key).filter(|pos| self.ledger.is(*pos, self.shown_classes())) else {
+            return false;
+        };
+        self.saw(pos);
+        true
     }
 
     /// The photo on the stage; `None` only when the run has no photos.
@@ -404,11 +429,13 @@ impl Run {
         self.landing(self.stops.stop_at(self.ledger.previous(to, self.shown_classes())?))
     }
 
-    /// Puts a photo on the stage, which is seeing it.
+    /// Puts a photo on the stage; a renderer-driven run observes it only after acknowledgment.
     fn stage(&mut self, pos: usize) -> Moved {
         let stop = self.stops.stop_at(pos);
         self.place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
-        self.saw(pos);
+        if !self.observed_only {
+            self.saw(pos);
+        }
         self.here()
     }
 
@@ -479,7 +506,11 @@ impl Run {
     /// Goes on without deciding: an undecided photo is noted as skipped, then the next frame of the stack, then the next
     /// stop. Skipping the last one that was open is an end like deciding it.
     pub fn skip(&mut self) -> Moved {
-        let Some(pos) = self.pos() else { return Moved::Edge };
+        let Some(pos) = self.pos() else {
+            return Moved::Edge;
+        };
+        // An intentional Skip is a deliberate visit, not a decision-quality acknowledgment.
+        self.saw(pos);
         let state = self.ledger.state(pos);
         if state.mark() == Mark::None {
             self.set_state(pos, state.with(State::SKIPPED, true));

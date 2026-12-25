@@ -244,7 +244,9 @@ fn ack(s: &mut Session, id: PhotoId, state: &Value) {
 #[test]
 fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     let (mut s, ids, dir) = survey_fixture("cull-survey-present");
-    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
+    assert_eq!(state["observedOnly"], true);
+    assert_eq!(state["counts"]["neverSeen"], 3);
     let first = PhotoId(state["photo"].as_u64().unwrap());
     let gate = json!({"photo":first.0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
     let before = s.commits();
@@ -252,6 +254,7 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     assert_eq!(s.commits(), before);
     await_pictures(&mut s, &ids);
     assert!(ids.iter().all(|&id| s.cull_traits(id).is_some()));
+    assert!(ids.iter().all(|&id| !s.cull_run.as_ref().unwrap().run().is_seen(id.0)), "prefetch and recommendations are not presentation");
     let survey = call(&mut s, "cull.survey", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"]}));
     let verdict: lightcraft_reads::Verdict = serde_json::from_value(survey["verdict"].clone()).unwrap();
     if let lightcraft_reads::Best::Clear(i) = verdict.best {
@@ -278,6 +281,7 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     );
     ack(&mut s, first, &state);
     assert!(s.cull_seen_decision(first));
+    assert!(s.cull_run.as_ref().unwrap().run().is_seen(first.0));
     let mut settings = s.catalog.photo(first).unwrap().develop.clone();
     std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
     s.commit("Edit before deciding", Op::SetDevelop { id: first, settings, label: "Rotate".into(), edited: Some("2026-05-01T10:01:00".into()) })
