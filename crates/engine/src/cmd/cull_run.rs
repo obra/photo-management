@@ -1,7 +1,8 @@
 //! Commands shared by the desktop, CLI and MCP for one cull run.
-use lightcraft_catalog::{ColorLabel, Op};
+use lightcraft_catalog::{ColorLabel, Op, PhotoId};
 use lightcraft_cull::board::Board;
 use lightcraft_cull::run::{Mark, Moved, Place, Run, Scope};
+use lightcraft_preview::Hash128;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
@@ -27,8 +28,64 @@ fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
     Ok(())
 }
 
+fn quality_required(s: &Session, p: &Value, command: &str) -> Result<bool> {
+    let required = match p.get("requireDecisionQuality") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(command, "requireDecisionQuality must be true or false"))?,
+    };
+    if required
+        && (p.get("run").and_then(Value::as_u64) != s.cull_run.as_ref().map(|r| r.serial)
+            || p.get("libraryGeneration").and_then(Value::as_u64) != Some(s.library_generation()))
+    {
+        return Err(bad(command, "decision-quality actions require the current run and libraryGeneration"));
+    }
+    Ok(required)
+}
+fn require_picture(s: &Session, p: &Value, id: u64, command: &str) -> Result<bool> {
+    let required = quality_required(s, p, command)?;
+    if required && !s.cull_seen_decision(PhotoId(id)) {
+        return Err(bad(command, "the frame has not been presented at decision quality"));
+    }
+    Ok(required)
+}
+fn presented(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.presented";
+    let run = p.get("run").and_then(Value::as_u64).ok_or_else(|| bad(C, "run is required"))?;
+    let generation = p.get("libraryGeneration").and_then(Value::as_u64).ok_or_else(|| bad(C, "libraryGeneration is required"))?;
+    let id = p.get("photo").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad(C, "photo is required"))?;
+    let stamp = p.get("stamp").and_then(Value::as_str).and_then(Hash128::parse).ok_or_else(|| bad(C, "the displayed image's stamp is required"))?;
+    s.cull_presented(run, generation, id, stamp)?;
+    Ok(json!({"photo":id.0,"decisionSeen":true}))
+}
+fn survey(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.survey";
+    context(s, p, C)?;
+    let visible = match p.get("visible") {
+        None => Vec::new(),
+        Some(v) => {
+            let ids = v.as_array().ok_or_else(|| bad(C, "visible must be an array of photo ids"))?;
+            if ids.len() > 128 {
+                return Err(bad(C, "at most 128 visible ids"));
+            }
+            ids.iter().map(|v| v.as_u64().map(PhotoId).ok_or_else(|| bad(C, "invalid visible photo id"))).collect::<Result<Vec<_>>>()?
+        }
+    };
+    let pause = p.get("pause").map(|v| v.as_bool().ok_or_else(|| bad(C, "pause must be true or false"))).transpose()?.unwrap_or(false);
+    let ahead = p.get("stopsAhead").map(|v| v.as_u64().filter(|n| *n <= 4).ok_or_else(|| bad(C, "stopsAhead must be 0..4"))).transpose()?.unwrap_or(3)
+        as usize;
+    let (active, verdict) = s.cull_survey_tick(&visible, pause, ahead);
+    let mut result = state(s, p)?;
+    result["surveyActive"] = json!(active);
+    result["comparing"] = json!(s.survey_comparing());
+    result["verdict"] = json!(verdict);
+    Ok(result)
+}
 fn state(s: &mut Session, _: &Value) -> Result<Value> {
     s.sync_cull();
+    // A state query must not advertise a recommendation made before an edit/reload.
+    if s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
+        s.cull_refresh_recommendations(2);
+    }
     let Some(cull) = &s.cull_run else { return Ok(json!({"active":false})) };
     let run = cull.run();
     let pos = run.place();
@@ -37,11 +94,11 @@ fn state(s: &mut Session, _: &Value) -> Result<Value> {
         .frames(pos.stop as usize)
         .iter()
         .filter(|key| run.shows(**key))
-        .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"skipped":run.is_skipped(*key)}))
+        .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"decisionSeen":s.cull_seen_decision(PhotoId(*key)),"skipped":run.is_skipped(*key)}))
         .collect();
     let plan = cull.plan().map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
     Ok(
-        json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"place":pos,"position":run.position(),
+        json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
@@ -77,6 +134,7 @@ fn moved(s: &mut Session, movement: Option<Moved>) -> Result<Value> {
 }
 fn navigation(s: &mut Session, p: &Value, f: impl FnOnce(&mut Run) -> Moved) -> Result<Value> {
     context(s, p, "cull navigation")?;
+    s.cull_refresh_recommendations(3);
     let movement = s.cull_moved(f);
     moved(s, movement)
 }
@@ -94,11 +152,14 @@ fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
 }
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.commit";
-    staged(s, p, C)?;
+    let chosen = staged(s, p, C)?;
+    let observed = require_picture(s, p, chosen, C)?;
     s.end_interaction()?;
+    require_picture(s, p, chosen, C)?;
+    s.cull_refresh_recommendations(3);
     let plan = s.cull_run.as_ref().and_then(|r| r.plan()).ok_or_else(|| bad(C, "nothing to commit"))?;
     let cursor = s.cull_cursor();
-    let lesson = s.cull_lesson(&plan);
+    let lesson = s.cull_lesson(&plan, observed);
     let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
     let changed = s.cull_flags(plan.marks(), "Commit stack")?;
     let movement = s.cull_run.as_mut().map(|r| r.run.committed());
@@ -136,10 +197,13 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid {
         return Err(bad(C, "chosen frame is not in the shown stack"));
     }
+    require_picture(s, p, key, C)?;
     if let Some(cull) = &mut s.cull_run {
         cull.run.go_to(key);
     }
-    commit(s, &json!({"photo":key}))
+    let mut params = p.clone();
+    params["photo"] = json!(key);
+    commit(s, &params)
 }
 fn skip(s: &mut Session, p: &Value) -> Result<Value> {
     staged(s, p, "cull.skip")?;
@@ -152,7 +216,10 @@ fn skip(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> {
     let key = staged(s, p, "cull decision")?;
+    require_picture(s, p, key, "cull decision")?;
     s.end_interaction()?;
+    require_picture(s, p, key, "cull decision")?;
+    s.cull_refresh_recommendations(3);
     let cursor = s.cull_cursor();
     let changed = s.cull_flags([(key, mark)], label)?;
     let movement = s.cull_run.as_mut().map(|r| r.run.decided(key, mark, true));
@@ -202,6 +269,7 @@ fn option(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn rate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = staged(s, p, "cull.rate")?;
+    require_picture(s, p, id, "cull.rate")?;
     let rating = p.get("rating").and_then(Value::as_u64).filter(|v| *v <= 5).ok_or_else(|| bad("cull.rate", "rating must be 0..5"))? as u8;
     let ops = cull_run::targets(&s.catalog, id)
         .into_iter()
@@ -217,6 +285,7 @@ fn rate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn label(s: &mut Session, p: &Value) -> Result<Value> {
     let id = staged(s, p, "cull.label")?;
+    require_picture(s, p, id, "cull.label")?;
     let label = match p.get("label") {
         Some(Value::Null) => None,
         Some(Value::String(v)) if v.eq_ignore_ascii_case("none") => None,
@@ -283,16 +352,20 @@ fn board_state(cull: &cull_run::CullRun) -> Result<Value> {
     Ok(json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows}))
 }
 fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
-    context(s, p, "cull.board_seen")?;
+    const C: &str = "cull.boardSeen";
+    context(s, p, C)?;
     s.sync_cull();
-    let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardSeen", "no cull run is open"))?;
-    let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardSeen", "board is not open"))?;
+    let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(C, "invalid stop"))?;
+    let frames: Vec<u64> =
+        serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the fully displayed frames"))?;
+    if quality_required(s, p, C)? && frames.iter().any(|id| !s.cull_seen_decision(PhotoId(*id))) {
+        return Err(bad(C, "a row frame has not been presented at decision quality"));
+    }
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad(C, "board is not open"))?;
     board.refresh(&cull.run);
-    let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("cull.boardSeen", "invalid stop"))?;
-    let frames: Vec<u64> = serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null))
-        .map_err(|_| bad("cull.boardSeen", "supply the fully displayed frames"))?;
     if !board.rows().iter().any(|r| r.stop == stop && r.frames == frames) {
-        return Err(bad("cull.boardSeen", "board row has changed"));
+        return Err(bad(C, "board row has changed"));
     }
     board.on_screen(&mut cull.run, stop);
     board_state(cull)
@@ -308,7 +381,20 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     let rows: Vec<RowChoice> = serde_json::from_value(p.get("rows").cloned().unwrap_or(Value::Null))
         .map_err(|_| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
     s.sync_cull();
+    let quality = quality_required(s, p, "cull.boardCommit")?;
     s.end_interaction()?;
+    let valid: std::collections::HashSet<_> = if quality {
+        s.cull_run
+            .as_ref()
+            .and_then(|r| r.board.as_ref())
+            .into_iter()
+            .flat_map(|b| b.rows())
+            .flat_map(|r| r.frames.iter().copied())
+            .filter(|id| s.cull_seen_decision(PhotoId(*id)))
+            .collect()
+    } else {
+        Default::default()
+    };
     let cursor = s.cull_cursor();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "no cull run is open"))?;
     let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?;
@@ -324,6 +410,9 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .find(|r| r.stop == row.stop && r.on_screen)
             .ok_or_else(|| bad("cull.boardCommit", "a row was not fully seen or has changed"))?;
+        if quality && seen.frames.iter().any(|id| !valid.contains(id)) {
+            return Err(bad("cull.boardCommit", "a row frame is stale or was not presented at decision quality"));
+        }
         if row.keep.iter().any(|key| !seen.frames.contains(key)) {
             return Err(bad("cull.boardCommit", "a keep is not in the displayed row"));
         }
@@ -366,24 +455,49 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?}",always,start),
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
+        cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
         cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_stop)),
         cmd!(query "cull.previousStop","Previous stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::prev_stop)),
         cmd!(query "cull.nextFrame","Next frame",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_frame)),
         cmd!(query "cull.previousFrame","Previous frame",[],None,"{}",has_run,|s,p|navigation(s,p,Run::prev_frame)),
         cmd!(query "cull.go","Go to photo",[],None,"{photo?|stop?,frame?}",has_run,go),
         cmd!(query "cull.skip","Skip photo",[],None,"{}",has_run,skip),
-        cmd!("cull.pick", "Pick photo", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::Pick, "Pick photo")),
-        cmd!("cull.reject", "Reject photo", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::Reject, "Reject photo")),
-        cmd!("cull.clear", "Clear flag", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::None, "Clear flag")),
-        cmd!("cull.rate", "Rate photo", [], None, "{photo?,rating}", has_run, rate),
-        cmd!("cull.label", "Label photo", [], None, "{photo?,label}", has_run, label),
-        cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?}", has_run, keep),
-        cmd!("cull.commit", "Commit stack", [], None, "{photo?}", has_run, commit),
+        cmd!("cull.pick", "Pick photo", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, |s, p| decide(
+            s,
+            p,
+            Mark::Pick,
+            "Pick photo"
+        )),
+        cmd!("cull.reject", "Reject photo", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, |s, p| decide(
+            s,
+            p,
+            Mark::Reject,
+            "Reject photo"
+        )),
+        cmd!("cull.clear", "Clear flag", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, |s, p| decide(
+            s,
+            p,
+            Mark::None,
+            "Clear flag"
+        )),
+        cmd!("cull.rate", "Rate photo", [], None, "{photo?,rating,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, rate),
+        cmd!("cull.label", "Label photo", [], None, "{photo?,label,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, label),
+        cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, keep),
+        cmd!("cull.commit", "Commit stack", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, commit),
         cmd!(query "cull.scope","What to show",[],None,"{scope?}",has_run,scope),
         cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?}",has_run,option),
         cmd!(query "cull.board","Review board",[],None,"{page?,rows?}",has_run,board),
-        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames}",has_run,board_seen),
-        cmd!("cull.boardCommit", "Commit review board", [], None, "{rows:[{stop,keep}]}", has_run, board_commit),
+        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,board_seen),
+        cmd!(
+            "cull.boardCommit",
+            "Commit review board",
+            [],
+            None,
+            "{rows:[{stop,keep}],run?,libraryGeneration?,requireDecisionQuality?:false}",
+            has_run,
+            board_commit
+        ),
         cmd!("cull.splitStack", "Split stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Break)),
         cmd!("cull.joinStack", "Join stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Join)),
         cmd!(read "cull.taste","Cull taste",[],None,"{}",always,taste),

@@ -210,7 +210,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             if let Some(thumb) = thumb {
                 let thumb = Arc::new(thumb);
                 return Ok(Product {
-                    picture: CullPicture { image: thumb.clone(), quality: Quality::StandIn, source: Source::Unknown },
+                    picture: CullPicture { image: thumb.clone(), quality: Quality::StandIn, source: Source::Unknown, stamp: job.key },
                     thumb,
                     frame: None,
                     error: None,
@@ -302,7 +302,13 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             None
         };
         let image = if image.width.max(image.height) <= CULL_EDGE && quality != Quality::StandIn { cull } else { image };
-        Ok(Product { picture: CullPicture { image: Arc::new(image), quality, source }, thumb: Arc::new(thumb), frame, error, decoded })
+        Ok(Product {
+            picture: CullPicture { image: Arc::new(image), quality, source, stamp: job.key },
+            thumb: Arc::new(thumb),
+            frame,
+            error,
+            decoded,
+        })
     })
 }
 

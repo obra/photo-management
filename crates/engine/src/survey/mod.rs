@@ -27,6 +27,8 @@ pub struct CullPicture {
     pub image: Arc<Rgba8>,
     pub quality: Quality,
     pub source: Source,
+    /// Exact derived-picture identity. Echo this only after displaying these pixels.
+    pub stamp: lightcraft_preview::Hash128,
 }
 
 // The quick identity does not change when deferred whole-file hashing lands. Settings and
@@ -78,6 +80,12 @@ impl crate::Session {
         false
     }
     pub fn cull_picture(&mut self, _id: PhotoId, _target: usize) -> Option<CullPicture> {
+        None
+    }
+    pub(crate) fn survey_stamp(&self, _id: PhotoId) -> Option<lightcraft_preview::Hash128> {
+        None
+    }
+    pub(crate) fn survey_decision_stamp(&self, _id: PhotoId) -> Option<lightcraft_preview::Hash128> {
         None
     }
     pub fn cull_traits(&self, _id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {

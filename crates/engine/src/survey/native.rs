@@ -161,7 +161,7 @@ pub struct Survey {
     decoded: u64,
     failed: u64,
     last_error: Option<String>,
-    last_verdict: Option<Judged>,
+    verdicts: Lru<PhotoId, Judged>,
     verdict_job: Option<Receiver<Judged>>,
     activity: Option<crate::activity::TaskGuard>,
 }
@@ -207,7 +207,7 @@ impl Default for Survey {
             decoded: 0,
             failed: 0,
             last_error: None,
-            last_verdict: None,
+            verdicts: Lru::new(64 << 20),
             verdict_job: None,
             activity: None,
         }
@@ -515,7 +515,10 @@ fn collect_verdict(s: &mut Session) {
     if let Some(rx) = &s.survey.verdict_job {
         match rx.try_recv() {
             Ok(v) => {
-                s.survey.last_verdict = Some(v);
+                if let Some(first) = v.0.first() {
+                    let cost = v.0.len().saturating_mul(1024).saturating_add(v.0.iter().filter(|i| i.full.is_some()).count().saturating_mul(2 << 20));
+                    s.survey.verdicts.insert(first.id, v, cost);
+                }
                 s.survey.verdict_job = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => s.survey.verdict_job = None,
@@ -544,7 +547,7 @@ fn collect(s: &mut Session) {
                 if !stand_in || s.survey.pictures.peek(&done.id).is_none_or(|(k, p)| *k != done.key || p.quality == Quality::StandIn) {
                     s.survey.pictures.insert(done.id, (done.key, product.picture), cost);
                 }
-                let thumb = super::CullPicture { image: product.thumb, quality: Quality::StandIn, source: Source::Unknown };
+                let thumb = super::CullPicture { image: product.thumb, quality: Quality::StandIn, source: Source::Unknown, stamp: done.key };
                 let cost = count(&thumb.image);
                 s.survey.thumbs.insert(done.id, (done.key, thumb), cost);
                 if let Some(frame) = product.frame
@@ -760,6 +763,14 @@ impl Session {
         picture.or_else(|| self.survey.thumbs.get(&id).filter(|(pk, _)| *pk == k).map(|(_, p)| p.clone()))
     }
 
+    pub(crate) fn survey_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        self.catalog.photo(id).filter(|p| p.in_library()).map(|p| key(p))
+    }
+    pub(crate) fn survey_decision_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        let stamp = self.survey_stamp(id)?;
+        self.survey.pictures.peek(&id).filter(|(k, pic)| *k == stamp && pic.quality != Quality::StandIn).map(|_| stamp)
+    }
+
     pub fn cull_traits(&self, id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {
         use lightcraft_cull::taste::{Trait, Traits};
         let p = self.catalog.photo(id)?;
@@ -810,7 +821,7 @@ impl Session {
         if signature.iter().all(|i| i.stored.is_none() && i.full.is_none()) {
             return lightcraft_reads::judge(&vec![Reading::Missing; frames.len()]);
         }
-        if let Some((have, v)) = &self.survey.last_verdict
+        if let Some((have, v)) = frames.first().and_then(|id| self.survey.verdicts.get(id))
             && *have == signature
         {
             return v.clone();
@@ -936,7 +947,7 @@ impl Session {
         self.catalog.remove_look_hash(id);
         self.survey.frames.remove(&id);
         self.survey.shared_faces.remove(&id);
-        self.survey.last_verdict = None;
+        self.survey.verdicts.clear();
         self.survey.verdict_job = None;
         Ok(())
     }

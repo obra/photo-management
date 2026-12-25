@@ -5,6 +5,9 @@ use lightcraft_catalog::{Aspects, Catalog, Flag, Op, PhotoId};
 use lightcraft_cull::run::{Commit, Mark, Moved, Run};
 use lightcraft_cull::stops::Stops;
 use lightcraft_cull::taste::{Lesson, Traits};
+use lightcraft_preview::Hash128;
+use lightcraft_reads::{Best, Reason, Verdict};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{Result, Session};
@@ -25,6 +28,8 @@ pub struct CullRun {
     pub(crate) board: Option<lightcraft_cull::board::Board>,
     entered: web_time::Instant,
     taste_input: Option<TasteInput>,
+    /// Explicit renderer acknowledgments, local to the open run and current derived picture.
+    presented: HashMap<PhotoId, Hash128>,
     #[cfg(not(target_arch = "wasm32"))]
     writer: Option<persistence::Writer>,
 }
@@ -98,6 +103,10 @@ impl CullRun {
         }
     }
 
+    pub fn plain(&self) -> bool {
+        self.plain
+    }
+
     pub fn staged(&self) -> Option<u64> {
         self.run.staged().filter(|key| self.run.shows(*key))
     }
@@ -113,6 +122,7 @@ impl CullRun {
         self.frozen = stops;
         self.board = None;
         self.taste_input = None;
+        self.presented.clear();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = &self.writer {
             writer.repartition(self.frozen.freeze());
@@ -148,6 +158,20 @@ impl CullRun {
         if let Some(board) = &mut self.board {
             board.refresh(&self.run);
         }
+    }
+}
+
+fn comparable(v: &Verdict, n: usize) -> Option<(Option<usize>, Vec<usize>)> {
+    match (&v.best, v.reason) {
+        (Best::Clear(i), Reason::Sharper { .. } | Reason::OthersHaveIssues { .. }) if *i < n => Some((Some(*i), vec![*i])),
+        (Best::Tied(tied), Reason::TooClose { .. })
+            if tied.len() > 1
+                && tied.iter().all(|i| *i < n)
+                && tied.iter().copied().collect::<std::collections::HashSet<_>>().len() == tied.len() =>
+        {
+            Some((None, tied.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -236,6 +260,7 @@ impl Session {
             board: None,
             entered: web_time::Instant::now(),
             taste_input: None,
+            presented: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             writer: None,
         };
@@ -307,6 +332,7 @@ impl Session {
             board: None,
             entered: web_time::Instant::now(),
             taste_input: None,
+            presented: HashMap::new(),
         });
     }
 
@@ -340,7 +366,7 @@ impl Session {
     }
 
     pub fn cull_warm(&self, stops_ahead: usize) -> Vec<PhotoId> {
-        self.cull_run.as_ref().map_or_else(Vec::new, |cull| cull.run.warm(stops_ahead).into_iter().map(PhotoId).collect())
+        self.cull_run.as_ref().map_or_else(Vec::new, |cull| cull.run.warm_bounded(stops_ahead, 512).into_iter().map(PhotoId).collect())
     }
 
     /// Recommendations are about a frozen stop, never a reason to write a decision.
@@ -350,7 +376,7 @@ impl Session {
             && let Some(stop) = cull.run.stops().stop_of(first.0)
             && cull.run.stops().first(stop) == Some(first.0)
         {
-            let best = best.filter(|id| cull.run.stops().frames(stop).contains(&id.0));
+            let best = best.filter(|id| cull.run.shows(id.0) && cull.run.stops().frames(stop).contains(&id.0));
             cull.run.set_best(stop as u32, best.map(|id| id.0));
         }
     }
@@ -370,14 +396,109 @@ impl Session {
             return None;
         }
         let named = if cull.plain || tied.len() < 2 { None } else { self.cull_taste.name(&traits, &tied) };
-        let best = named.as_ref().and_then(|n| frames.get(n.frame)).copied();
+        let best = named.as_ref().and_then(|n| frames.get(n.frame)).copied().filter(|id| cull.run.shows(id.0));
         if cull.run.place().stop as usize == stop {
             cull.taste_input = Some(TasteInput { frames: frames.to_vec(), traits, tied, led: best.is_some() });
         }
         best
     }
 
-    pub(crate) fn cull_lesson(&self, plan: &Commit) -> Option<Lesson> {
+    /// Acknowledge a decision-sized picture only after the frontend displayed its exact stamp.
+    /// An old run/library, hidden frame, or stale/stand-in image cannot create this acknowledgment.
+    pub fn cull_presented(&mut self, run: u64, library_generation: u64, id: PhotoId, stamp: Hash128) -> Result<()> {
+        if self.library_generation() != library_generation || self.cull_run.as_ref().is_none_or(|r| r.serial != run) {
+            return Err(crate::EngineError::Other("the cull run or library changed".into()));
+        }
+        self.sync_cull();
+        if self.survey_decision_stamp(id) != Some(stamp) {
+            return Err(crate::EngineError::Other("the displayed picture is stale or not at decision quality".into()));
+        }
+        let Some(cull) = &mut self.cull_run else {
+            return Err(crate::EngineError::Other("no cull run is open".into()));
+        };
+        let current = cull.run.stops().stop_of(id.0) == Some(cull.run.place().stop as usize);
+        let board = cull.board.as_ref().is_some_and(|b| b.rows().iter().any(|r| r.frames.contains(&id.0)));
+        if !cull.run.shows(id.0) || !(current || board) {
+            return Err(crate::EngineError::Other("the frame is not on the current stop or board".into()));
+        }
+        if cull.presented.len() >= 2048 && !cull.presented.contains_key(&id) {
+            cull.presented.clear();
+        }
+        cull.presented.insert(id, stamp);
+        Ok(())
+    }
+
+    /// A renderer acknowledgment is not a flag; edits/reloads invalidate it even after the picture leaves RAM.
+    pub fn cull_seen_decision(&self, id: PhotoId) -> bool {
+        self.cull_run.as_ref().and_then(|r| r.presented.get(&id)).copied().zip(self.survey_stamp(id)).is_some_and(|(seen, current)| seen == current)
+    }
+
+    /// Update the current and nearby frozen stops, using only current measurements.
+    /// Old machine recommendations are retired before navigation can land on one.
+    pub(crate) fn cull_refresh_recommendations(&mut self, stops_ahead: usize) -> Option<Verdict> {
+        self.sync_cull();
+        let Some(cull) = &mut self.cull_run else {
+            return None;
+        };
+        cull.run.clear_best();
+        cull.taste_input = None;
+        let current = cull.run.place().stop as usize;
+        let plain = cull.plain;
+        let mut stops = vec![current];
+        for id in cull.run.warm_bounded(stops_ahead.min(4), 24) {
+            if let Some(stop) = cull.run.stops().stop_of(id)
+                && !stops.contains(&stop)
+            {
+                stops.push(stop);
+            }
+        }
+        let inputs = stops
+            .into_iter()
+            .filter_map(|stop| {
+                let frames = cull.run.stops().frames(stop);
+                if frames.is_empty() || frames.len() > 512 {
+                    return None;
+                }
+                let bracket = cull.run.stops().why(stop) == lightcraft_cull::stops::Why::Bracket;
+                Some((stop, frames.iter().copied().map(PhotoId).collect::<Vec<_>>(), bracket))
+            })
+            .collect::<Vec<_>>();
+        let mut staged = None;
+        for (stop, frames, bracket) in inputs {
+            let v = self.survey_verdict(&frames);
+            if !plain
+                && !bracket
+                && let Some((clear, tied)) = comparable(&v, frames.len())
+            {
+                let first = frames[0];
+                // Keep all measured traits in frozen order; never teach from a missing frame.
+                let traits = frames.iter().map(|id| self.cull_traits(*id)).collect::<Option<Vec<_>>>();
+                let personalized = traits.and_then(|traits| self.cull_taste_inputs(first, &frames, traits, tied));
+                let best = clear.and_then(|i| frames.get(i).copied()).or(personalized);
+                self.cull_recommend(first, best);
+            }
+            if stop == current {
+                staged = Some(v);
+            }
+        }
+        staged
+    }
+
+    /// Frame tick for the culler. Warm requests precede ordinary archive scanning.
+    pub fn cull_survey_tick(&mut self, visible: &[PhotoId], pause: bool, stops_ahead: usize) -> (bool, Option<Verdict>) {
+        self.sync_cull();
+        let warm = self.cull_warm(stops_ahead.min(4));
+        self.survey_prioritize(&warm, visible);
+        let active = self.survey_pump(pause);
+        let verdict = if pause { None } else { self.cull_refresh_recommendations(stops_ahead) };
+        (active || self.survey_comparing(), verdict)
+    }
+
+    pub(crate) fn cull_lesson(&self, plan: &Commit, observed: bool) -> Option<Lesson> {
+        // Scripted decisions may be intentional, but do not imply which images a human saw.
+        if !observed {
+            return None;
+        }
         let cull = self.cull_run.as_ref()?;
         let input = cull.taste_input.as_ref()?;
         let run = cull.run();
@@ -386,7 +507,8 @@ impl Session {
         {
             return None;
         }
-        let shown: Vec<usize> = input.frames.iter().enumerate().filter(|(_, id)| run.shows(id.0)).map(|(i, _)| i).collect();
+        let shown: Vec<usize> =
+            input.frames.iter().enumerate().filter(|(_, id)| run.shows(id.0) && self.cull_seen_decision(**id)).map(|(i, _)| i).collect();
         let kept = shown
             .iter()
             .enumerate()
@@ -397,7 +519,7 @@ impl Session {
             .map(|(i, _)| i)
             .collect();
         let tied = shown.iter().enumerate().filter(|(_, i)| input.tied.contains(i)).map(|(i, _)| i).collect();
-        let only_one_seen = shown.iter().filter(|i| run.is_seen(input.frames[**i].0)).count() < 2;
+        let only_one_seen = shown.len() < 2;
         Some(Lesson { frames: shown.iter().map(|i| input.traits[*i]).collect(), kept, tied, led: input.led, only_one_seen })
     }
 
