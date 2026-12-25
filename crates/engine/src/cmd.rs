@@ -148,7 +148,19 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
 /// the commands add it.
 pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.selected_with_stacks().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
+    // Enabled is asked repeatedly by menus. Do not materialize a million selected
+    // photos (or their stacks) merely to discover that one is an album member.
+    let usable = |id: &lightcraft_catalog::PhotoId| {
+        s.catalog.photo(*id).is_some_and(|p| !p.local)
+            || s.catalog.stack_of(*id).is_some_and(|st| {
+                s.stack_collapsed(st.id).unwrap_or(st.collapsed) && st.photos.iter().any(|id| s.catalog.photo(*id).is_some_and(|p| !p.local))
+            })
+    };
+    if (if s.selection.ids.is_empty() { s.selection.active.iter().any(usable) } else { s.selection.ids.iter().any(usable) }) {
+        Ok(())
+    } else {
+        Err(LOCAL_ONLY.into())
+    }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";
