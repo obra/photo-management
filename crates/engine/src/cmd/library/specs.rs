@@ -768,6 +768,29 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("library.nextStack", "Next Stack", [], None, "{}", always, |s, _| step_stop(s, true)),
         cmd!("library.previousStack", "Previous Stack", [], None, "{}", always, |s, _| step_stop(s, false)),
         cmd!(
+            "library.jumpDate",
+            "Jump to Capture Date",
+            [],
+            None,
+            "{date: YYYY-MM-DD} — select the first visible photo captured on that day, or found:false",
+            always,
+            |s, p| {
+                let date = str_param(p, "date")
+                    .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+                    .ok_or_else(|| bad("library.jumpDate", "date must be YYYY-MM-DD"))?;
+                let ids = s.visible_shared().1;
+                let found =
+                    ids.iter().copied().find(|id| s.catalog.photo(*id).and_then(|p| p.captured.as_deref()).and_then(|t| t.get(..10)) == Some(date));
+                if let Some(id) = found {
+                    s.end_interaction()?;
+                    s.selection = Selection::single(id);
+                    s.active_mask = None;
+                    s.active_spot = None;
+                }
+                Ok(json!({"found": found.is_some(), "active": s.selection.active.map(|id| id.0)}))
+            }
+        ),
+        cmd!(
             "library.down",
             "Photo Below",
             [],
