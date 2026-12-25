@@ -259,7 +259,7 @@ impl PackStore {
             if over > 0 {
                 self.evict(&mut w, kind, over, Class::Run, None);
             }
-            self.let_go(&mut w, kind);
+            self.let_go(&mut w, kind)?;
         }
         if let Some(freed) = self.delete_dead(&mut w)? {
             if freed > 0 && full {
@@ -330,13 +330,8 @@ impl PackStore {
 
     /// Append records to one of the kind's open packs. When that fails, the pack is as it was.
     fn append(&self, w: &mut Writer, kind: Kind, role: Role, records: &[u8]) -> Result<Place, PackError> {
+        self.let_go(w, kind)?;
         let open = &mut w.open[kind.index()][role as usize];
-        // (one that nothing is left in may be one whose file somebody deleted)
-        let done = |o: &mut Open| o.pack.len() >= self.pack_limit(kind) || (o.pack.is_dead() && o.pack.len() > PACK_HEADER as u64);
-        if let Some(full) = open.take_if(done) {
-            // (a pack that is done is safe from a power cut; it may be all that is left of the ones it was made from)
-            self.files.sync(&full.file).map_err(|e| self.failed(&e))?;
-        }
         if open.is_none() {
             let made = self.new_pack(w.next.seq, kind);
             w.next.seq += 1;
@@ -507,18 +502,21 @@ impl PackStore {
         }
     }
 
-    /// Stop adding to packs that would be worth tidying themselves: ones that are mostly waste, or too large since the
-    /// budget became smaller.
-    fn let_go(&self, w: &mut Writer, kind: Kind) {
+    /// Stop adding to packs that are full, and to those that are worth tidying themselves: mostly waste, too large since the
+    /// budget became smaller, or with nothing left in them (somebody may have deleted the file). One that is done is safe
+    /// from a power cut: it may be all that is left of the ones it was made from.
+    fn let_go(&self, w: &mut Writer, kind: Kind) -> Result<(), PackError> {
         let limit = self.pack_limit(kind);
+        let done = |open: &mut Open| {
+            let (pack, len) = (&open.pack, open.pack.len());
+            len >= limit || (len >= limit / 4 && pack.waste() * 2 > len) || (len > PACK_HEADER as u64 && pack.is_dead())
+        };
         for open in &mut w.open[kind.index()] {
-            let done = open.take_if(|o| o.pack.len() >= limit || (o.pack.len() >= limit / 4 && o.pack.waste() * 2 > o.pack.len()));
-            if let Some(done) = done
-                && let Err(e) = self.files.sync(&done.file)
-            {
-                log::debug!("preview packs: {}: {e}", done.pack.path.display());
+            if let Some(done) = open.take_if(done) {
+                self.files.sync(&done.file).map_err(|e| self.failed(&e))?;
             }
         }
+        Ok(())
     }
 
     /// Delete a pack that nothing in is needed of, if there is one. Returns the bytes that gives back.

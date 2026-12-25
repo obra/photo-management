@@ -850,8 +850,8 @@ fn a_write_cut_short_at_any_byte_costs_that_picture_and_no_other() {
             }
             std::fs::write(&file, bytes).unwrap();
             let mut model = Model { held: before.held.clone(), editions: 10 };
-            // (the second session writes a whole index, which the third one goes by)
-            for session in 0..3 {
+            // (the later sessions go by the index file of the first)
+            for session in 0..4 {
                 let (outside, day) = world(Faulty::after(Trouble::Killed, i64::MAX));
                 let store = PackStore::open_in(outside, &dir.0, &options).unwrap();
                 day.fetch_add(session, Ordering::Relaxed);
@@ -918,6 +918,15 @@ fn pictures_whose_pack_was_deleted_are_not_said_to_be_there() {
     model.check(&store, KEYS);
     drop(store);
     model.check(&open(&dir, &options), KEYS);
+    // nothing is added to a deleted file, however little was in it
+    let (dir, mut model) = (Folder::new("deleted-small"), Model::default());
+    let store = open(&dir, &options);
+    model.put(&store, Kind::Cull, 1, 10, Class::Run).unwrap();
+    let store = drop_and_open(store, &dir, &options);
+    std::fs::remove_file(&dir.files("cull-")[0]).unwrap();
+    assert!(!model.has(&store, Kind::Cull, 1));
+    model.put(&store, Kind::Cull, 1, 10, Class::Run).unwrap();
+    model.check(&drop_and_open(store, &dir, &options), KEYS);
 }
 
 #[test]
@@ -955,7 +964,7 @@ fn a_folder_that_is_away_for_a_moment_costs_nothing() {
 #[test]
 fn a_put_that_fails_drops_nothing() {
     let dir = Folder::new("failed-put");
-    let options = options(100 << 10, 1 << 20);
+    let options = options(100 << 10, 8 << 10);
     let faulty = Faulty::after(Trouble::Full, i64::MAX);
     let store = PackStore::open_in(world(faulty.clone()).0, &dir.0, &options).unwrap();
     let mut model = Model::default();
@@ -966,6 +975,31 @@ fn a_put_that_fails_drops_nothing() {
     faulty.left.store(0, Ordering::Relaxed);
     assert_eq!(model.put(&store, Kind::Cull, 100, 5000, Class::Run), Err(PackError::ReadOnly(Why::DiskFull)));
     model.check(&store, 101);
+    // a smaller budget makes room on the full disk, and then it goes on
+    store.set_budget(Kind::Cull, 50 << 10);
+    assert!(store.tidy(1).unwrap().freed > 0);
+    assert_eq!(store.access(), Access::ReadWrite);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_that_cannot_be_read_is_left_alone() {
+    let dir = Folder::new("unreadable");
+    let options = options(NO_LIMIT, 2 << 10);
+    let mut model = Model::default();
+    let store = open(&dir, &options);
+    (0..30).for_each(|n| model.put(&store, Kind::Thumb, n, 300, Class::Rest).unwrap());
+    (0..30).filter(|n| n % 2 == 0).for_each(|n| model.remove(&store, Kind::Thumb, n).unwrap());
+    let store = drop_and_open(store, &dir, &options);
+    // (reading a folder like a file gives an error, as a bad disk does)
+    let (bad, aside) = (dir.files("thumb-").remove(1), dir.0.join("aside"));
+    std::fs::rename(&bad, &aside).unwrap();
+    std::fs::create_dir(&bad).unwrap();
+    assert!((0..30).any(|n| store.contains(Kind::Thumb, key(n)) && !model.has(&store, Kind::Thumb, n)));
+    assert!(tidy_all(&store).freed > 0, "the others are tidied");
+    std::fs::remove_dir(&bad).unwrap();
+    std::fs::rename(&aside, &bad).unwrap();
+    model.check(&drop_and_open(store, &dir, &options), KEYS);
 }
 
 #[test]

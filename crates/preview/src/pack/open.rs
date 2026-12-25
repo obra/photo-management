@@ -419,7 +419,7 @@ impl Contents {
             }
         }
         let shorter = packs.iter().zip(covered).any(|(p, covered)| !p.stale && p.len() < u64::from(*covered));
-        if !found.is_empty() || !self.torn.is_empty() || shorter {
+        if !found.is_empty() || shorter {
             // (the index file is wrong about these, and would be believed once more is added to it)
             self.log = None;
         }

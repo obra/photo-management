@@ -54,8 +54,8 @@ struct Wanted {
 }
 
 impl PackStore {
-    /// The picture kept under `key`. `None` when there is none, when its drive can't be read, and when it was damaged:
-    /// then it is dropped, so that [`Self::contains`] says so too and it can be made again.
+    /// The picture kept under `key`. `None` when there is none, when its drive can't be read, and when it was damaged or
+    /// its pack was deleted: then it is dropped, so that [`Self::contains`] says so too and it can be made again.
     pub fn get(&self, kind: Kind, key: Hash128) -> Option<Picture> {
         let found = self.read(kind, key);
         if found.is_some() { &self.hits } else { &self.misses }.fetch_add(1, Ordering::Relaxed);
