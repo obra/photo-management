@@ -67,7 +67,11 @@ none did so at 5 or 9px. Motion was explicitly named in 30.5%, 90.8% and 91.6%
 of called 3/5/9px pairs respectively. Do not advertise motion cause as certain
 or all small differences as detectable. Independent synthetic other-scene
 alignment succeeded incorrectly on 5/120 pairs (4.2%); this is an alignment
-failure rate, not a measured verdict false-win rate. The look-alike threshold
+failure rate. A follow-up regenerated all 120 exact pair draws using the final
+reviewed code on macOS and checked both verdict paths. Cases 10, 26, 58, 102
+and 114 (all Building) aligned; full verdicts were one Unread and four
+FocusMoved ties; stored verdicts were all Unread. Across all 120 unrelated
+pairs there were zero false clear winners on either path. The look-alike threshold
 recognized none of those 120 other scenes, but matched only 60.8% of 4% pans.
 The stored record remains deliberately weaker than pixels.
 
