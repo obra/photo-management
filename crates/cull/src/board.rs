@@ -240,7 +240,16 @@ impl Board {
     /// has seen it like this.
     pub fn refresh(&mut self, run: &Run) {
         for row in self.rows.iter_mut().filter(|row| !row.is_up_to_date(run)) {
-            *row = Row::new(run, row.stop);
+            let mut now = Row::new(run, row.stop);
+            if row.chosen {
+                now.chosen = true;
+                now.proposed = None;
+                now.keep = now.frames.iter().copied().filter(|key| row.keep.contains(key) || run.mark(*key) == Some(Mark::Pick)).collect();
+            }
+            *row = now;
+        }
+        if let Some(row) = self.rows.get(self.cursor.row) {
+            self.cursor.frame = self.cursor.frame.min(row.frames.len().saturating_sub(1));
         }
     }
 
@@ -342,7 +351,7 @@ impl Row {
     /// Whether the row says what is so now. What the person chose stays theirs whatever else happens.
     fn is_up_to_date(&self, run: &Run) -> bool {
         let now = Row::new(run, self.stop);
-        self.chosen || (&now.frames, now.proposed, &now.keep) == (&self.frames, self.proposed, &self.keep)
+        now.frames == self.frames && now.hidden == self.hidden && (self.chosen || (now.proposed, &now.keep) == (self.proposed, &self.keep))
     }
 
     /// The frame the cursor starts at: the first that is kept, else the first.

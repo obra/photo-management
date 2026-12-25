@@ -253,3 +253,23 @@ fn a_bracket_is_kept_whole_unless_an_exposure_is_dropped() {
     board.toggle(&run);
     assert_eq!(board.plan_commit(&run).marks().collect::<Vec<_>>(), [(1, Mark::Pick), (3, Mark::Pick), (2, Mark::Reject)]);
 }
+
+#[test]
+fn manual_choice_survives_only_in_a_freshly_displayed_membership() {
+    let mut run = run_of(&[3, 2]);
+    run.see(&[12]);
+    run.set_scope(Scope::NeverSeen);
+    let mut board = Board::open(&run, 5);
+    assert!(!board.rows()[0].frames.contains(&12));
+    board.point_at(11);
+    board.keep_only(&run);
+    board.on_screen(&mut run, 0);
+    run.sync(&[12], |_| Mark::Reject);
+    assert!(board.plan_commit(&run).is_empty());
+    board.refresh(&run);
+    assert_eq!(board.rows()[0].keep, [11]);
+    assert!(board.rows()[0].frames.contains(&12));
+    assert!(!board.rows()[0].on_screen);
+    board.on_screen(&mut run, 0);
+    assert!(board.plan_commit(&run).marks().all(|(id, _)| id != 12));
+}
