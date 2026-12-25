@@ -3310,7 +3310,7 @@ impl Session {
         let stop = stops.stop_of(self.catalog.shown_for(id).0).ok_or_else(|| EngineError::Other("photo is not in a library stop".into()))?;
         let frames = stops.frames(stop);
         let first = PhotoId(*frames.first().ok_or_else(|| EngineError::Other("empty stop".into()))?);
-        if let Some(id) = self.catalog.stack_id_of(self.catalog.shown_for(id)) {
+        if let Some(id) = self.catalog.stack_of(self.catalog.shown_for(id)).map(|st| st.id) {
             let changed = self.set_manual_collapsed(&[id], collapsed) != 0;
             if collapsed && self.selection.active.is_some_and(|a| frames.contains(&a.0)) {
                 self.keep_active_in_view();
@@ -3550,6 +3550,11 @@ impl Session {
                         }
                         let changed = refresh != Refreshed::Same
                             || old_found.is_some_and(|old| !Arc::ptr_eq(&old, listing.found()))
+                            || (!self.stop_folds.manual.is_empty()
+                                && self
+                                    .visible_key
+                                    .as_ref()
+                                    .is_some_and(|old| self.catalog.aspects_since(old.0).is_none_or(|aspects| aspects.any_of(Aspects::STACK))))
                             || self.visible_key.is_none();
                         (listing, changed)
                     }

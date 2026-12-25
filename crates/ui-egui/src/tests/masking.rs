@@ -3115,7 +3115,7 @@ fn soft_proofing_flags_out_of_gamut_colours_and_makes_proof_copies() {
     let stack = h.app.session.catalog.stack_of(copy.id).cloned().expect("stacked with its original");
     h.request("ui.key", json!({"key": "s"}), T);
     assert!(!h.app.ui.soft_proof);
-    assert_ne!(h.app.session.catalog.stack_of(copy.id).unwrap().collapsed, stack.collapsed, "S toggled the stack");
+    assert_ne!(h.app.session.stack_collapsed(stack.id), Some(stack.collapsed), "S toggled the stack in the view");
 }
 
 /// Object / Describe without the SAM 3 model: the download is offered (never started without a
