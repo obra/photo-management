@@ -868,6 +868,22 @@ impl Catalog {
                 }
             }
         }
+        self.order_rows(filter, sort, rows)
+    }
+
+    /// Cancellable query over a worker's immutable snapshot. Check between
+    /// filtering chunks and on each side of sorting; no partial answer is published.
+    pub(crate) fn query_while(&self, filter: &Filter, sort: &Sort, cancelled: &dyn Fn() -> bool) -> Option<Vec<PhotoId>> {
+        let rows = self.sift_while(filter, cancelled)?;
+        if cancelled() {
+            return None;
+        }
+        let ids = self.order_rows(filter, sort, rows);
+        (!cancelled()).then_some(ids)
+    }
+
+    fn order_rows(&self, filter: &Filter, sort: &Sort, mut rows: crate::columns::Rows) -> Vec<PhotoId> {
+        let columns = self.columns();
         if let Some(album) = self.custom_order(filter, sort) {
             let mut ids: Vec<PhotoId> = self.all_shown_for(self.album_photo_order(album));
             ids.retain(|id| columns.row_of(*id).is_some_and(|row| rows.take(row)));

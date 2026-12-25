@@ -854,15 +854,26 @@ fn join(mask: &mut Mask, more: &Mask) {
 impl Catalog {
     /// The rows of the photos `filter` lets through.
     pub(crate) fn sift(&self, filter: &Filter) -> Rows {
+        self.sift_while(filter, &|| false).unwrap_or_default()
+    }
+
+    /// Worker queries stop between column chunks when their request is superseded.
+    pub(crate) fn sift_while(&self, filter: &Filter, cancelled: &dyn Fn() -> bool) -> Option<Rows> {
+        if cancelled() {
+            return None;
+        }
         let sieve = Sieve::new(self);
         let step = sieve.filter(filter, false);
         let mut out = Vec::with_capacity(sieve.columns.chunks.len() * WORDS);
         for (at, chunk) in sieve.columns.chunks.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
             let mut mask = whole(chunk);
             sieve.narrow(&step, chunk, at, &mut mask);
             out.extend(mask);
         }
-        Rows(out)
+        (!cancelled()).then_some(Rows(out))
     }
 
     /// The rows of the photos in each of the smart albums `ids` ([`Catalog::album_photos`]), all of them in one pass: what two of

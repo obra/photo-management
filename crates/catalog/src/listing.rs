@@ -108,6 +108,17 @@ impl Listing {
         list
     }
 
+    /// Build a list on a worker; cancellation never returns a partial listing.
+    pub fn of_while(cat: &Catalog, filter: Filter, sort: Sort, stacked: bool, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
+        let found = Arc::new(cat.query_while(&filter, &sort, cancelled)?);
+        let shown = if stacked && cat.stacks().next().is_some() { Arc::new(cat.arrange_stacks(&found)) } else { found.clone() };
+        if cancelled() {
+            return None;
+        }
+        let outside = filter.outside(cat);
+        (!cancelled()).then_some(Listing { filter, sort, stacked, kept: false, revision: cat.revision, outside, found, shown })
+    }
+
     /// The photos as shown.
     pub fn photos(&self) -> &Arc<Vec<PhotoId>> {
         &self.shown
