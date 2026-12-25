@@ -241,6 +241,7 @@ fn noise(p: &Plane) -> f32 {
     const BLOCK: usize = 32;
     let across = p.w.saturating_sub(2) / BLOCK;
     let mut found: Vec<f32> = Vec::with_capacity(across * (p.h / BLOCK));
+    let mut dark: Vec<f32> = Vec::new();
     let mut sums = vec![0i32; across];
     let mut light = vec![0i32; across];
     let mut diff = vec![0i16; p.w];
@@ -262,9 +263,18 @@ fn noise(p: &Plane) -> f32 {
             }
         }
         let rows = (BLOCK / 2) as i32;
-        // A block that is clipped to white or black has no grain left to measure.
-        let usable = |l: i32| (4 * rows..500 * rows).contains(&l);
-        found.extend(sums.iter().zip(&light).filter(|(_, l)| usable(**l)).map(|(s, _)| *s as f32));
+        // A block that is clipped to white has no grain left to measure, and one in deep shadow has much more or much less of
+        // it than the rest of the picture.
+        for (s, l) in sums.iter().zip(&light) {
+            match l / rows {
+                32..500 => found.push(*s as f32),
+                4..32 => dark.push(*s as f32),
+                _ => {}
+            }
+        }
+    }
+    if found.len() < 10 {
+        found.append(&mut dark);
     }
     if found.is_empty() {
         return 0.0;

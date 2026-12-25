@@ -75,18 +75,6 @@ pub enum Source {
     Render,
 }
 
-/// What the camera wrote down about the exposure, as far as the caller trusts it. Used to hold a claim back, never to make one.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct About {
-    pub source: Source,
-    /// Exposure compensation or bracket step, in thirds of a stop. Frames whose steps differ are never called too dark or too bright.
-    pub bias_thirds: Option<i8>,
-    /// Shutter time in seconds.
-    pub shutter: Option<f32>,
-    /// Focal length in 35 mm terms.
-    pub focal: Option<f32>,
-}
-
 /// An upright sRGB picture, about 2048 px on its long edge, and what is known about it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Input<'a> {
@@ -97,5 +85,8 @@ pub struct Input<'a> {
     pub faces: &'a [FaceIn],
     /// Where the camera focused, when it says.
     pub focus_point: Option<Rect>,
-    pub about: About,
+    pub source: Source,
+    /// Exposure compensation or bracket step in thirds of a stop, when the camera wrote it down: light that differs on purpose is
+    /// no problem.
+    pub bias_thirds: Option<i8>,
 }

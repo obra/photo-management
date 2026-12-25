@@ -4,10 +4,9 @@ use crate::face::Face;
 use crate::hash::hash;
 use crate::input::{Input, Rect};
 use crate::kernels::{Plane, Row, Scales, WHITE, luma, shrink};
-use crate::smear::{Kept, Tensors};
 use crate::stats::rank;
 use crate::summary::{FaceSummary, GRID, MAX_FACES, Summary, VERSION, pack, pack_level, pack_share};
-use crate::tone::{Lost, Tone};
+use crate::tone::{Range, Tone};
 
 /// Pictures smaller than this on the long edge have been shrunk too far to say anything about focus.
 pub const SMALLEST: usize = 1000;
@@ -45,8 +44,8 @@ pub fn measure(input: &Input) -> Frame {
     let (w, h) = (input.width, input.height);
     let mut out = Frame { width: w, height: h, focus_point: input.focus_point.and_then(|r| r.clipped()), ..Frame::default() };
     out.summary.version = VERSION;
-    out.summary.source = input.about.source;
-    out.summary.set_bias(input.about.bias_thirds);
+    out.summary.source = input.source;
+    out.summary.set_bias(input.bias_thirds);
     out.summary.size = [w, h].map(|v| u16::try_from(v).unwrap_or(u16::MAX));
     let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(3));
     if w < 64 || h < 64 || bytes.is_none_or(|n| input.rgb.len() < n) {
@@ -68,16 +67,8 @@ pub fn measure(input: &Input) -> Frame {
     out.summary.faces = out.faces.iter().map(|f| FaceSummary::of(f, out.noise, long)).collect();
     exposure(&mut out, &tone, &small);
     detail(&mut out);
-    let held = input.about.shutter.zip(input.about.focal).is_some_and(|(s, f)| s > 0.0 && f > 0.0 && s * f < STEADY);
-    if held {
-        out.summary.set_smear(None);
-    }
     out
 }
-
-/// Shutter time times focal length (35 mm terms) under which a hand cannot have shaken the picture: a quarter of what the old
-/// one-over-focal-length rule allows.
-const STEADY: f32 = 0.25;
 
 fn exposure(out: &mut Frame, tone: &Tone, small: &Plane) {
     let level = |v: f32| pack_level(v / WHITE);
@@ -93,11 +84,12 @@ fn exposure(out: &mut Frame, tone: &Tone, small: &Plane) {
         None if on_subject.is_empty() => s.middle,
         None => level(rank(&mut on_subject, 0.5)),
     };
-    s.blown = pack_share(tone.share(&Rect::WHOLE, Lost::Blown));
-    s.black = pack_share(tone.share(&Rect::WHOLE, Lost::Black));
-    s.blown_area = pack_share(tone.largest(Lost::Blown));
-    let focused = |lost| pack_share(out.focus_point.map_or(0.0, |r| tone.share(&r, lost)));
-    (s.subject_blown, s.subject_black) = (focused(Lost::Blown), focused(Lost::Black));
+    let whole = |range| pack_share(tone.share(&Rect::WHOLE, range));
+    (s.blown, s.black, s.lit) = (whole(Range::Blown), whole(Range::Black), whole(Range::Lit));
+    s.blown_area = pack_share(tone.largest(Range::Blown));
+    s.nearly_blown_area = pack_share(tone.largest(Range::NearlyBlown));
+    let focused = |range| pack_share(out.focus_point.map_or(0.0, |r| tone.share(&r, range)));
+    (s.subject_blown, s.subject_black) = (focused(Range::Blown), focused(Range::Black));
 }
 
 fn inside(p: &Plane, r: &Rect) -> Vec<f32> {
@@ -112,11 +104,7 @@ fn detail(out: &mut Frame) {
     let mut found = Vec::with_capacity(tw * th);
     for i in 0..tw * th {
         let (x, y) = ((i % tw) as f32 * side, (i / tw) as f32 * side);
-        if let Some(sums) = out.cells.over(x, y, x + side, y + side)
-            && let Some(d) = sums.detail(out.noise, ENOUGH)
-        {
-            found.push((d, sums));
-        }
+        found.extend(out.cells.over(x, y, x + side, y + side).and_then(|s| s.detail(out.noise, ENOUGH)));
     }
     let (w, h) = out.span();
     if let Some(r) = out.focus_point {
@@ -129,15 +117,5 @@ fn detail(out: &mut Frame) {
         let (x, y) = ((i % GRID.0) as f32 * gw, (i / GRID.0) as f32 * gh);
         *cell = pack(out.cells.over(x, y, x + gw, y + gh).and_then(|s| s.detail(out.noise, ENOUGH)));
     }
-    if found.len() < FEW {
-        return;
-    }
-    let mut values: Vec<f32> = found.iter().map(|f| f.0).collect();
-    let best = rank(&mut values, 0.9);
-    out.summary.detail = pack(Some(best));
-    let mut sum = Tensors::default();
-    for (_, sums) in found.iter().filter(|f| f.0 > best - 0.7) {
-        sum.add(sums, out.noise);
-    }
-    out.summary.set_smear(Kept::of(&sum.fine, &sum.coarse).map(|k| (k.evenness(), k.angle)));
+    out.summary.detail = pack((found.len() >= FEW).then(|| rank(&mut found, 0.9)));
 }

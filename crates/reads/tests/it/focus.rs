@@ -1,6 +1,6 @@
-use crate::synth::{Kind, Rng, Scene, Shot};
+use crate::synth::{Kind, PLAIN, Pose, Rng, Scene, Shot, portraits};
 use crate::{FOLIAGE, LANDSCAPE, SIZE, each, painted, scene};
-use lightcraft_reads::{Best, Frame, Gap, Issue, Level, Reason, Rect, Region, Softness, Summary, compare, measure, verdict, verdict_stored};
+use lightcraft_reads::{Best, Frame, Gap, Issue, Level, Reason, Rect, Region, Softness, Summary, Verdict, compare, measure, verdict, verdict_stored};
 use std::cmp::Ordering;
 
 #[test]
@@ -150,7 +150,7 @@ fn what_cannot_be_compared_is_not() {
     let shot = |scene: &Scene| measure(&Shot::default().take(scene).input());
     let (a, b) = (shot(painted(LANDSCAPE)), shot(painted(FOLIAGE)));
     let v = verdict(&[&a, &b]);
-    assert_eq!((v.best, v.reason), (Best::Unread, Reason::NotAlike));
+    assert_eq!((v.best, v.reason), (Best::Unread, Reason::NotAlike { tied: 0 }));
 
     let small = shot(&Scene::new(Kind::Landscape, (512, 240), 1));
     let v = verdict(&[&a, &a.clone(), &small]);
@@ -191,4 +191,81 @@ fn stored_reads_find_plain_blur_and_say_that_they_are_early() {
         v.best == Best::Clear(sharp)
     });
     assert!(right.iter().filter(|r| **r).count() * 10 >= right.len() * 8, "{right:?}");
+}
+
+/// Which of two shots of a scene wins, with what the camera says it focused on.
+fn winner(shots: [&Scene; 2], seed: u64, focus_point: Option<Rect>) -> Verdict {
+    let mut rng = Rng::new(seed);
+    let base = Shot::any(&mut rng);
+    let frames = shots.map(|s| {
+        let mut p = base.again(&mut rng, 8.0).take(s);
+        p.focus_point = focus_point;
+        measure(&p.input())
+    });
+    verdict(&[&frames[0], &frames[1]])
+}
+
+#[test]
+fn a_sharp_background_is_no_reason_to_praise_a_soft_subject() {
+    let place = (0.5, 0.5);
+    let leaves = painted(FOLIAGE);
+    each(4, |i| {
+        // Large and blurred until no edge is left, where the camera says it focused.
+        let size = (0.12, 0.25);
+        let right = leaves.softened(3.0).with(painted(LANDSCAPE), place, size);
+        let missed = leaves.clone().with(&painted(LANDSCAPE).softened(14.0), place, size);
+        let at = Rect::new(0.44, 0.4, 0.56, 0.6);
+        let v = winner([&right, &missed], i, Some(at));
+        assert_ne!(v.best, Best::Clear(1), "scene {i}, known: {v:?}");
+        // Small, and nobody says that it is the subject.
+        let size = (0.1, 0.2);
+        let right = leaves.softened(2.0).with(painted(LANDSCAPE), place, size);
+        let missed = leaves.clone().with(&painted(LANDSCAPE).softened(3.0), place, size);
+        let v = winner([&right, &missed], i, None);
+        assert_eq!((&v.best, v.reason), (&Best::Tied(vec![0, 1]), Reason::FocusMoved { tied: 2 }), "scene {i}, not known: {v:?}");
+        assert!(v.frames.iter().all(|f| f.focus.gap == Some(Gap::FocusMoved)), "scene {i}: {v:?}");
+    });
+}
+
+#[test]
+fn a_frame_of_something_else_hides_nothing_about_the_others() {
+    let here = |seed: u64, soft: f32| measure(&Shot { seed, dx: seed as f32, ..Shot::default().softer(soft) }.take(painted(LANDSCAPE)).input());
+    let there = measure(&Shot::default().take(painted(FOLIAGE)).input());
+    let frames = [here(1, 0.0), here(2, 1.8), there, here(3, 0.0), here(4, 0.0)];
+    let v = verdict(&frames.iter().collect::<Vec<_>>());
+    assert_eq!((&v.best, v.reason), (&Best::Tied(vec![0, 2, 3, 4]), Reason::NotAlike { tied: 4 }), "{v:?}");
+    assert_eq!(v.frames[1].issues, [Issue::SoftFrame]);
+    assert_eq!(v.frames.iter().map(|f| f.focus.gap == Some(Gap::Different)).collect::<Vec<_>>(), [false, false, true, false, false]);
+}
+
+#[test]
+fn a_frame_blurred_beyond_recognition_still_loses() {
+    let v = winner([painted(LANDSCAPE), &painted(LANDSCAPE).softened(22.0)], 1, None);
+    assert_eq!(v.best, Best::Clear(0), "{v:?}");
+    assert_eq!(v.frames[1].issues, [Issue::SoftFrame], "{v:?}");
+}
+
+#[test]
+fn clouds_are_alike_and_leave_nothing_to_judge_by() {
+    let mut clouds = Scene::blank(SIZE, 0.4);
+    clouds.noise(&mut Rng::new(8), 1200.0, 500.0, 0.35);
+    let v = winner([&clouds, &clouds], 3, None);
+    assert_eq!((&v.best, v.reason), (&Best::Unread, Reason::NoDetail), "{v:?}");
+    assert!(v.frames.iter().all(|f| f.focus.gap == Some(Gap::NoDetail) && f.issues.is_empty()), "{v:?}");
+}
+
+#[test]
+fn missed_focus_is_never_called_movement() {
+    each(8, |i| {
+        let mut rng = Rng::new(i + 200);
+        let soft = Pose { blur: rng.range(1.5, 6.0), ..PLAIN };
+        let faces = portraits(&mut rng, SIZE, 40.0 + 12.0 * i as f32, 1, &[PLAIN, soft, PLAIN]);
+        let (scene, base) = (painted(i), Shot::any(&mut rng));
+        let whole = [0.0, 4.0, 0.0].map(|by| measure(&base.softer(by).again(&mut rng, 10.0).take(scene).input()));
+        for (what, frames) in [("face", &faces[..]), ("picture", &whole[..])] {
+            let v = verdict(&frames.iter().collect::<Vec<_>>());
+            let moved = |i: &Issue| matches!(i, Issue::CameraShake | Issue::SubjectMotion);
+            assert!(!v.frames[1].issues.is_empty() && !v.frames[1].issues.iter().any(moved), "{what} {i}: {v:?}");
+        }
+    });
 }

@@ -1,6 +1,6 @@
 use crate::synth::{Head, Look, PLAIN, Pose, Rng, Scene, Shot, portraits};
 use crate::{FOLIAGE, LANDSCAPE, SIZE, each, painted};
-use lightcraft_reads::{Best, FaceIn, Frame, Gap, Input, Issue, Level, Rect, Verdict, Version, measure, verdict};
+use lightcraft_reads::{Best, FaceIn, Frame, Gap, Input, Issue, Level, Reason, Rect, Verdict, Version, measure, verdict};
 
 fn read(frames: &[Frame]) -> Verdict {
     verdict(&frames.iter().collect::<Vec<_>>())
@@ -50,9 +50,69 @@ fn closed_eyes_are_a_guess_that_breaks_ties_only() {
     let same = read(&portraits(&mut Rng::new(70), SIZE, 90.0, 1, &[Pose { open: 0.0, ..PLAIN }; 3]));
     assert!(same.frames.iter().all(|f| f.issues.is_empty() && f.faces[0].eyes.gap == Some(Gap::SameInAll)), "{same:?}");
 
-    // Sharp with closed eyes against soft with open ones: the machine has no favourite.
-    let v = read(&portraits(&mut Rng::new(90), SIZE, 90.0, 1, &[1.0, 1.0, 0.0].map(|open| Pose { open, blur: open * 0.45, smile: 0.0 })));
-    assert!(!matches!(v.best, Best::Clear(2)), "{v:?}");
+    // One is left without closed eyes, and still it is not measurably better.
+    let v = read(&portraits(&mut Rng::new(51), SIZE, 90.0, 1, &[0.0, 1.0, 0.0].map(|open| Pose { open, ..PLAIN })));
+    let guessed = Reason::OthersHaveIssues { issue: Some(Issue::EyesClosed), over: 2 };
+    assert_eq!((&v.best, v.reason), (&Best::Tied(vec![1]), guessed), "{v:?}");
+
+    // Sharp with closed eyes against soft with open ones: the machine has no favourite, neither for the photo nor for the face.
+    each(4, |i| {
+        let v = read(&portraits(&mut Rng::new(90 + i), SIZE, 90.0, 1, &[1.0, 1.0, 0.0].map(|open| Pose { open, blur: open * 0.55, smile: 0.0 })));
+        assert!(!matches!(v.best, Best::Clear(2)), "stack {i}: {v:?}");
+        assert!(v.frames[2].faces[0].version != Version::Behind, "stack {i}: a guess outweighs the sharper version, {v:?}");
+        assert_eq!(v.people[0].best.filter(|b| *b == 2), None, "stack {i}: {v:?}");
+    });
+}
+
+#[test]
+fn a_face_too_soft_to_see_the_eyes_is_soft_and_not_asleep() {
+    each(6, |i| {
+        let v = read(&portraits(&mut Rng::new(i + 110), SIZE, 80.0, 1, &[PLAIN, PLAIN, Pose { blur: 5.0, ..PLAIN }, PLAIN]));
+        assert_eq!(v.frames[2].faces[0].eyes.gap, Some(Gap::TooSoft), "stack {i}: {v:?}");
+        assert!(!v.frames[2].issues.contains(&Issue::EyesClosed) && !v.frames[2].issues.is_empty(), "stack {i}: {v:?}");
+    });
+}
+
+#[test]
+fn landmarks_that_are_not_on_the_face_are_not_believed() {
+    let picture = Shot::default().take(painted(LANDSCAPE));
+    let real = turned(90.0, 0.0, false);
+    let odd: [(&str, [(f32, f32); 5]); 5] = [
+        ("elsewhere", real.landmarks.expect("landmarks").map(|(x, y)| (x - 0.35, y))),
+        ("outside", real.landmarks.expect("landmarks").map(|(x, y)| (x + 0.8, y))),
+        ("huge", real.landmarks.expect("landmarks").map(|(x, y)| (0.5 + (x - 0.5) * 6.0, 0.45 + (y - 0.45) * 6.0))),
+        ("upside down", real.landmarks.expect("landmarks").map(|(x, y)| (x, 0.9 - y))),
+        ("on one spot", [(0.5, 0.45); 5]),
+    ];
+    for (what, marks) in odd {
+        let shots = [Some(marks), real.landmarks, real.landmarks].map(|landmarks| {
+            let face = FaceIn { landmarks, ..real };
+            measure(&Input { faces: &[face], ..picture.input() })
+        });
+        let v = read(&shots);
+        assert_eq!(v.frames[0].faces[0].facing.gap, Some(Gap::NoLandmarks), "{what}: {v:?}");
+        assert!(!matches!(v.best, Best::Clear(_)) && v.frames.iter().all(|f| f.issues.is_empty()), "{what}: {v:?}");
+    }
+}
+
+#[test]
+fn a_face_the_detector_lost_is_no_reason_to_praise_the_background() {
+    each(4, |i| {
+        let mut rng = Rng::new(i + 130);
+        let leaves = painted(FOLIAGE);
+        let head = Head::new(70.0 * leaves.finer(), 0.3, i);
+        let (x, y) = leaves.place(0.5, 0.45);
+        let mut sharp = leaves.softened(3.0);
+        let marks = sharp.face(&head, &Look { x, y, open: 1.0, smile: 0.0 });
+        let mut missed = leaves.clone();
+        missed.face(&head, &Look { x, y, open: 1.0, smile: 0.0 });
+        let missed = leaves.clone().with(&missed.softened(9.0), (0.5, 0.5), (0.13, 0.36));
+        let shot = Shot::any(&mut rng);
+        let mut p = shot.take(&sharp);
+        p.faces = vec![shot.found(&sharp, &marks, &mut rng, 1.0)];
+        let v = read(&[measure(&p.input()), measure(&shot.again(&mut rng, 8.0).take(&missed).input())]);
+        assert_ne!(v.best, Best::Clear(1), "scene {i}: {v:?}");
+    });
 }
 
 #[test]

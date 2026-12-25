@@ -181,28 +181,57 @@ Behaviour, exactly:
 ## 6. `lightcraft-reads` (L1, pure)
 
 Input is an upright sRGB picture at 2048 px long edge (camera preview, JPEG or render) plus face boxes and a focus point when
-known. Everything is compared **within a stack**, between frames from the same camera and the same kind of source; absolute
+known. Everything is compared **within a stack**, between frames of the same size and the same kind of source; absolute
 words are used only at the extremes.
 
 ```rust
-pub const VERSION: u16;
-pub struct Input<'a> { pub rgb: &'a [u8], pub width: usize, pub height: usize, pub faces: &'a [FaceIn], pub focus_point: Option<Rect> }
-pub fn measure(input: &Input) -> Frame;                       // tiles, noise, clipping, tone, hash, faces; kept in memory for the stack only
-pub struct Summary { .. }                                     // what is stored: ~64 bytes and the faces, serialisable, versioned
+pub const VERSION: u16;                                       // numbers of another version are measured again, never compared
+pub struct Input<'a> { pub rgb: &'a [u8], pub width: usize, pub height: usize, pub faces: &'a [FaceIn],
+                       pub focus_point: Option<Rect>, pub source: Source, pub bias_thirds: Option<i8> }
+pub struct FaceIn { pub rect: Rect, pub landmarks: Option<[(f32, f32); 5]>, pub who: Option<u64> }
+pub fn measure(input: &Input) -> Frame;                       // tiles, noise, clipping, tone, hash, faces: ~0.6 MB, for the stack at hand
+impl Frame { pub fn summary(&self) -> &Summary; }
+pub struct Summary { .. }                                     // what is stored: 56 bytes, and 18 for each face
+impl Summary { pub fn write(&self, out: &mut Vec<u8>); pub fn read(bytes: &mut &[u8]) -> Result<Option<Self>, Damaged>;
+               pub fn is_current(&self) -> bool; pub fn look(&self) -> Option<u64>; pub fn faces(&self) -> &[FaceSummary]; .. }
+pub const LOOK_ALIKE: u32; pub fn apart(a: u64, b: u64) -> u32;   // fingerprints of `look`: this many bits apart look alike
+
+pub enum Reading<'a> { Missing, Stored(&'a Summary), Full(&'a Frame) }
+pub fn judge(readings: &[Reading]) -> Verdict;                // the one way to a verdict; the next two are short for it
+pub fn verdict(frames: &[&Frame]) -> Verdict;
+pub fn verdict_stored(frames: &[Option<&Summary>]) -> Verdict;    // weaker, and says so: `early`
+pub struct Verdict { pub best: Best, pub reason: Reason, pub frames: Vec<FrameVerdict>, pub people: Vec<Person>, pub early: bool }
+pub enum Best { Clear(usize), Tied(Vec<usize>), Unread }      // only Clear earns the ✦
+pub struct FrameVerdict { pub standing: Option<f32> /* 1 best .. 0 worst */, pub issues: Vec<Issue>, pub region: Option<Region>,
+                          pub focus: Cue, pub motion: Cue, pub light: Cue, pub faces: Vec<FaceCard> }
+pub enum Issue { SoftSubject, SoftFrame, CameraShake, SubjectMotion, BlownFace, BlownArea, TooDark, TooBright, EyesClosed /* tentative */ }
+pub struct Cue { pub level: Option<Level>, pub gap: Option<Gap> }     // Poor, Fair or Good, or why there is none
+pub struct FaceCard { pub person: Option<usize>, pub prominent: bool, pub version: Version, pub eyes: Cue, pub sharpness: Cue,
+                      pub facing: Cue, pub light: Cue, pub bigger_smile: bool }
+pub struct Person { pub faces: Vec<Option<usize>>, pub prominent: bool, pub best: Option<usize> }
+pub mod words;                                                // all of it in English templates: verdict, standing, issue, cue, gap, ..
+
 pub fn align(a: &Frame, b: &Frame) -> Option<Shift>;          // phase correlation on a small luma plane
 pub fn compare(a: &Frame, b: &Frame) -> Option<Delta>;        // paired tiles, noise floor
-pub fn verdict(frames: &[&Frame]) -> Verdict;
-pub struct Verdict { pub best: Best, pub frames: Vec<FrameVerdict>, pub reason: Reason }
-pub enum Best { Clear(usize), Tied(Vec<usize>), Unread }
-pub struct FrameVerdict { pub standing: Option<f32> /* 1 best .. 0 worst */, pub issues: Vec<Issue> }
-pub enum Issue { SoftSubject, SoftFrame, CameraShake, SubjectMotion, BlownFace, BlownArea, TooDark, EyesClosed /* tentative */ , .. }
 ```
 
 - Focus is pooled two-scale gradient energy per tile, noise-corrected, so contrast and exposure cancel out.
 - The region judged: eyes, face, focus point, sharpest connected area, whole frame, in that order. The one used is recorded and shown.
-- A frame beats another only if the median paired difference exceeds both a fixed floor and 2.5 standard errors.
+- A frame beats another only if the median paired difference exceeds a fixed floor, what grain and light can add to it, and 2.5
+  standard errors.
+- A lead does not count when something in one piece (three tiles, about 200 px) is clearly sharper in the other frame, or when the
+  subject is known and the other frame is the sharper one there: sharp in different places is a tie, whatever the background says.
 - Issues come first, then focus. No weighted sum: a sum hides which read decided.
-- The reason is data (`Sharper { percent: Option<u8>, over: usize }`, `OthersHaveIssues`, `TooClose { tied }`, `OnlyOneRead`), turned into words in one place.
+- Light is held against the other frames of the same scene, and only what is well clear of the threshold in the other frame
+  decides. Absolute words need a picture with next to nothing lit, or nearly all of it blown.
+- A bracket (three frames or more, each with another exposure step than the one before) has no winner and no issues of light.
+- A guess is `EyesClosed`: it narrows a tie down (`Tied` with the open-eyed ones) and never earns the ✦. A face too soft to read
+  has no guess about its eyes.
+- Movement is named only when one direction clearly lost more than the other in the whole area and in both halves of it. The
+  camera is blamed only when the whole picture shows it.
+- The reason is data (`Sharper { percent, over }`, `OthersHaveIssues { issue, over }`, `TooClose { tied }`, `FocusMoved { tied }`,
+  `NotAlike { tied }`, `NoDetail`, `Bracket`, `StillReading { read, of }`, `OnlyOneRead`), turned into words in one place.
+- `Missing` means not read yet, and there is no verdict while one is: a file that cannot be read has to be left out.
 
 ## 7. Engine
 

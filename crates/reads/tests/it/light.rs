@@ -1,6 +1,6 @@
 use crate::synth::{Head, Look, PLAIN, Picture, Rng, Scene, Shot, portraits};
 use crate::{LANDSCAPE, SIZE, each, painted};
-use lightcraft_reads::{Best, Frame, Issue, Level, Reason, Rect, Verdict, measure, verdict};
+use lightcraft_reads::{Best, Frame, Gap, Issue, Level, Reason, Rect, Verdict, measure, verdict, verdict_stored};
 
 /// A landscape with a sky, an evenly lit area over the top third of the picture.
 fn under_a_sky(sky: f32) -> Scene {
@@ -65,7 +65,7 @@ fn a_flash_that_did_not_fire_is_too_dark_but_a_bracket_is_not() {
         assert_eq!(v.frames[2].light.level, Some(Level::Poor));
         assert_eq!(v.best, Best::Tied(vec![0, 1, 3]), "scene {i}: {v:?}");
         for (shot, step) in shots.iter_mut().zip([0, 0, -6, 0]) {
-            shot.about.bias_thirds = Some(step);
+            shot.bias_thirds = Some(step);
         }
         assert!(read(&shots).frames.iter().all(|f| f.issues.is_empty()));
     });
@@ -142,4 +142,63 @@ fn light_is_judged_on_the_subject_first() {
     };
     let v = verdict(&[&read(scene), &read(&shaded)]);
     assert_eq!((v.best, &v.frames[1].issues[..]), (Best::Clear(0), &[Issue::TooDark][..]));
+}
+
+#[test]
+fn a_bracket_is_called_one_and_has_no_winner() {
+    each(4, |i| {
+        let mut rng = Rng::new(i + 60);
+        let base = Shot::any(&mut rng);
+        let frames: Vec<Frame> = [(0.0, 0), (-2.0, -6), (2.0, 6)]
+            .iter()
+            .map(|(stops, step)| {
+                let mut p = Shot { stops: *stops, ..base.again(&mut rng, 5.0) }.take(painted(i));
+                p.bias_thirds = Some(*step);
+                measure(&p.input())
+            })
+            .collect();
+        let v = verdict(&frames.iter().collect::<Vec<_>>());
+        assert!(matches!(v.best, Best::Tied(_)) && v.reason == Reason::Bracket, "scene {i}: {v:?}");
+        assert!(v.frames.iter().all(|f| f.light.gap == Some(Gap::Bracket)), "scene {i}: {v:?}");
+        assert!(v.frames.iter().flat_map(|f| &f.issues).all(|i| *i != Issue::TooDark && *i != Issue::BlownArea), "scene {i}: {v:?}");
+    });
+}
+
+#[test]
+fn white_that_comes_and_goes_with_the_light_decides_nothing() {
+    // A cloud on the edge of being blown out: a tenth of a stop between equal frames is enough to lose it or to keep it.
+    let scene = under_a_sky(0.93);
+    let frames = [0.0, 0.1, 0.0, 0.1].map(|stops| shoot(&scene, Shot { stops, grain: 0.002, ..Shot::default() }));
+    let lost = |f: &Frame| verdict(&[f, &shoot(&under_a_sky(0.3), Shot::default())]).frames[0].issues.contains(&Issue::BlownArea);
+    assert_eq!([lost(&frames[0]), lost(&frames[1])], [false, true], "the scene does not test what it should");
+    nothing_wrong(&frames, "flickering");
+}
+
+#[test]
+fn a_small_light_in_the_dark_and_a_thing_on_white_are_no_problem() {
+    let with = |ground: f32, thing: f32, (rx, ry): (f32, f32)| {
+        let mut back = Scene::blank(SIZE, ground);
+        let mut top = Scene::blank(SIZE, thing);
+        top.noise(&mut Rng::new(4), 60.0, 5.0, 0.5);
+        back = back.with(&top, (0.6, 0.4), (rx, ry));
+        [1, 2, 3].map(|seed| shoot(&back, Shot { seed, grain: 0.001, ..Shot::default() }))
+    };
+    for (what, frames) in [("the moon", with(0.00005, 0.5, (0.018, 0.038))), ("on white", with(3.0, 0.2, (0.3, 0.3)))] {
+        nothing_wrong(&frames, what);
+        assert!(verdict(&[&frames[0]]).frames[0].issues.is_empty(), "{what}, alone");
+    }
+}
+
+#[test]
+fn another_scene_is_not_held_against_the_light_of_this_one() {
+    let here = under_a_sky(0.5);
+    let mut there = Scene::blank(SIZE, 0.3);
+    there.noise(&mut Rng::new(12), 500.0, 5.0, 0.8);
+    let (x, y) = there.place(0.6, 0.5);
+    there.paint((x, y, there.w as f32, there.h as f32), |_, _| (3.0, 1.0));
+    let frames = [shoot(&here, Shot::default()), shoot(&here, Shot { seed: 2, ..Shot::default() }), shoot(&there, Shot::default())];
+    for v in [verdict(&frames.iter().collect::<Vec<_>>()), verdict_stored(&frames.iter().map(|f| Some(f.summary())).collect::<Vec<_>>())] {
+        assert!(!matches!(v.best, Best::Clear(_)) && v.frames[2].issues.is_empty(), "{v:?}");
+        assert!(matches!(v.reason, Reason::NotAlike { .. }), "{v:?}");
+    }
 }

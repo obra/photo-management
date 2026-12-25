@@ -57,14 +57,27 @@ pub(crate) struct Seat {
     pub sin: f32,
 }
 
+/// How far outside its box a face may have its landmarks, in sizes of the box, and how far below the eyes its mouth must be.
+const OUTSIDE: f32 = 0.3;
+const MOUTH_BELOW: f32 = 0.1;
+
 impl Seat {
-    pub fn of(marks: &[(f32, f32); 5], w: f32, h: f32) -> Option<Self> {
-        if !marks.iter().all(|(x, y)| x.is_finite() && y.is_finite() && x.abs() < 4.0 && y.abs() < 4.0) {
+    /// `None` when the landmarks cannot be this face's: far from its box, or with the mouth not below the eyes. Believing them
+    /// would mean judging whatever is in that place.
+    pub fn of(marks: &[(f32, f32); 5], rect: &Rect, w: f32, h: f32) -> Option<Self> {
+        let near = |v: f32, from: f32, to: f32| {
+            let slack = (to - from) * OUTSIDE;
+            v >= (from - slack).max(-1.0) && v <= (to + slack).min(2.0)
+        };
+        if !marks.iter().all(|(x, y)| near(*x, rect.x0, rect.x1) && near(*y, rect.y0, rect.y1)) {
             return None;
         }
         let ((ax, ay), (bx, by)) = ((marks[0].0 * w, marks[0].1 * h), (marks[1].0 * w, marks[1].1 * h));
         let apart = (bx - ax).hypot(by - ay);
-        (apart > 4.0).then(|| Self { x: (ax + bx) / 2.0, y: (ay + by) / 2.0, apart, cos: (bx - ax) / apart, sin: (by - ay) / apart })
+        let seat = Self { x: (ax + bx) / 2.0, y: (ay + by) / 2.0, apart, cos: (bx - ax) / apart, sin: (by - ay) / apart };
+        let (_, mouth) = seat.from((marks[3].0 + marks[4].0) / 2.0 * w, (marks[3].1 + marks[4].1) / 2.0 * h);
+        let inside = (0.0..w).contains(&seat.x) && (0.0..h).contains(&seat.y);
+        (apart > 4.0 && inside && mouth * apart > MOUTH_BELOW * rect.height() * h).then_some(seat)
     }
 
     /// Without landmarks: where the eyes usually are in a detector's box.
@@ -90,14 +103,14 @@ impl Face {
     pub fn read(face: &FaceIn, input: &Input, scales: &Scales, cells: &Cells, row: &mut Row) -> Self {
         let Some(rect) = face.rect.clipped() else { return Self::default() };
         let (w, h) = (input.width as f32, input.height as f32);
-        let marked = face.landmarks.as_ref().and_then(|m| Seat::of(m, w, h).map(|s| (m, s)));
+        let marked = face.landmarks.as_ref().and_then(|m| Seat::of(m, &face.rect, w, h).map(|s| (m, s)));
         let seat = marked.map_or_else(|| Seat::guess(&rect, w, h), |(_, s)| s);
         let mut out = Self { rect, who: face.who, tiles: tiles(&seat, scales, cells, row), look: look(&seat, scales), ..Self::default() };
         (out.level, out.blown) = light(&seat, input, scales);
         if let Some((marks, seat)) = marked {
             let local: [(f32, f32); 5] = marks.map(|(x, y)| seat.from(x * w, y * h));
             out.eyes_apart = Some(seat.apart);
-            out.pose = pose(&local);
+            out.pose = Some(pose(&local));
             out.mouth = Some((local[4].0 - local[3].0).hypot(local[4].1 - local[3].1)).filter(|m| (0.2..3.0).contains(m));
             if seat.apart >= EYES_TO_SEE_LIDS {
                 out.open = [-0.5, 0.5].map(|u| crate::eyes::open(&scales.fine, &seat, u));
@@ -187,18 +200,14 @@ fn light(seat: &Seat, input: &Input, scales: &Scales) -> (f32, f32) {
 }
 
 /// Turn and nod from where the nose sits between eyes and mouth, measured along the face.
-fn pose(marks: &[(f32, f32); 5]) -> Option<Pose> {
+fn pose(marks: &[(f32, f32); 5]) -> Pose {
     /// Height of the nose between eyes and mouth at nods of -30, -20 ... 30 degrees, for an average face.
     const NODS: [f32; 7] = [0.277, 0.359, 0.429, 0.495, 0.560, 0.629, 0.706];
     let nose = marks[2];
-    let mouth = (marks[3].1 + marks[4].1) / 2.0;
-    if mouth < 0.3 {
-        return None;
-    }
-    let at = nose.1 / mouth;
+    let at = nose.1 / ((marks[3].1 + marks[4].1) / 2.0);
     let i = NODS.iter().take(6).rposition(|v| at >= *v).unwrap_or(0).min(5);
     let pitch = (i as f32 + (at - NODS[i]) / (NODS[i + 1] - NODS[i])) * 10.0 - 30.0;
-    Some(Pose { yaw: (nose.0 / 0.444).atan().to_degrees(), pitch: pitch.clamp(-60.0, 60.0) })
+    Pose { yaw: (nose.0 / 0.444).atan().to_degrees(), pitch: pitch.clamp(-60.0, 60.0) }
 }
 
 fn look(seat: &Seat, scales: &Scales) -> Vec<f32> {

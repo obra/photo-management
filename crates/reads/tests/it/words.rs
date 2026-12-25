@@ -1,7 +1,7 @@
 use crate::synth::Shot;
 use crate::{LANDSCAPE, each, painted};
 use lightcraft_reads::words::{self, About};
-use lightcraft_reads::{Best, Cue, Gap, Issue, Level, Reason, measure, verdict};
+use lightcraft_reads::{Best, Cue, Gap, Issue, Level, Reason, Version, measure, verdict};
 
 #[test]
 fn a_verdict_reads_as_a_sentence_without_the_machines_numbers() {
@@ -18,7 +18,10 @@ fn a_verdict_reads_as_a_sentence_without_the_machines_numbers() {
         Reason::Sharper { percent: Some(40), over: 1 },
         Reason::TooClose { tied: 2 },
         Reason::FocusMoved { tied: 2 },
-        Reason::NotAlike,
+        Reason::NotAlike { tied: 0 },
+        Reason::NotAlike { tied: 2 },
+        Reason::NoDetail,
+        Reason::Bracket,
         Reason::StillReading { read: 0, of: 4 },
         Reason::StillReading { read: 2, of: 4 },
         Reason::OnlyOneRead,
@@ -40,4 +43,6 @@ fn guesses_are_worded_as_guesses() {
     assert!(words::issue(Issue::EyesClosed).contains("may"));
     assert!(words::cue(About::Eyes, Cue::is(Level::Poor)).contains("may"));
     assert_eq!(words::cue(About::Eyes, Cue::none(Gap::TurnedAway)), words::gap(Gap::TurnedAway));
+    assert!(words::BIGGER_SMILE.contains("May"));
+    assert!(words::version(Version::Behind).is_some_and(|text| text.contains("may")));
 }

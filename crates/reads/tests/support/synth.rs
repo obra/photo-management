@@ -1,7 +1,7 @@
 //! Made-up photographs with a known truth: a scene is painted once, three times finer than the picture, and every shot of it
 //! is then taken with its own shift, turn, blur, exposure, grain and compression.
 
-use lightcraft_reads::{About, FaceIn, Frame, Input, Rect, measure};
+use lightcraft_reads::{FaceIn, Frame, Input, Rect, measure};
 
 /// How much finer than the picture the scene is painted.
 const FINER: usize = 3;
@@ -472,12 +472,13 @@ pub struct Picture {
     pub h: usize,
     pub faces: Vec<FaceIn>,
     pub focus_point: Option<Rect>,
-    pub about: About,
+    pub bias_thirds: Option<i8>,
 }
 
 impl Picture {
     pub fn input(&self) -> Input<'_> {
-        Input { rgb: &self.rgb, width: self.w, height: self.h, faces: &self.faces, focus_point: self.focus_point, about: self.about }
+        let Self { rgb, w, h, faces, focus_point, bias_thirds } = self;
+        Input { rgb, width: *w, height: *h, faces, focus_point: *focus_point, bias_thirds: *bias_thirds, ..Input::default() }
     }
 }
 
@@ -514,7 +515,7 @@ impl Shot {
             light = smear(&light, w, h, self.motion);
         }
         let rgb = self.develop(s, &light);
-        Picture { rgb, w, h, faces: Vec::new(), focus_point: None, about: About::default() }
+        Picture { rgb, w, h, faces: Vec::new(), focus_point: None, bias_thirds: None }
     }
 
     fn expose(&self, s: &Scene) -> Vec<f32> {

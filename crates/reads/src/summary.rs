@@ -26,18 +26,18 @@ pub struct Summary {
     pub(crate) middle: u8,
     pub(crate) bright: u8,
     pub(crate) subject: u8,
-    /// Shares lost: all blown, the largest blown area and all black; then blown and black where the camera focused.
+    /// Shares lost: all blown, the largest area blown or nearly so, and all black; then blown and black where the camera focused.
     pub(crate) blown: u8,
     pub(crate) blown_area: u8,
+    pub(crate) nearly_blown_area: u8,
     pub(crate) black: u8,
     pub(crate) subject_blown: u8,
     pub(crate) subject_black: u8,
+    /// Share that is more than a dark grey.
+    pub(crate) lit: u8,
     /// Detail of the sharpest tenth of the picture, and at the camera's focus point.
     pub(crate) detail: u8,
     pub(crate) focus_detail: u8,
-    /// Detail along the direction that has least of it over detail across it, and that direction.
-    pub(crate) smear: u8,
-    pub(crate) angle: u8,
     pub(crate) grid: [u8; GRID.0 * GRID.1],
     pub(crate) faces: Vec<FaceSummary>,
 }
@@ -206,16 +206,6 @@ impl Summary {
         unpack(self.detail)
     }
 
-    /// How much weaker detail is along one direction than across it, and that direction in degrees.
-    pub(crate) fn smear(&self) -> Option<(f32, f32)> {
-        unpack_to(self.smear, 1.0).map(|s| (s, f32::from(self.angle)))
-    }
-
-    pub(crate) fn set_smear(&mut self, smear: Option<(f32, f32)>) {
-        self.smear = pack_to(smear.map(|s| s.0), 1.0);
-        self.angle = smear.map_or(0, |s| s.1.rem_euclid(180.0) as u8);
-    }
-
     /// Appends the record: version, length, fields; numbers are little-endian.
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend(self.version.to_le_bytes());
@@ -244,13 +234,13 @@ impl Summary {
             self.subject,
             self.blown,
             self.blown_area,
+            self.nearly_blown_area,
             self.black,
             self.subject_blown,
             self.subject_black,
+            self.lit,
             self.detail,
             self.focus_detail,
-            self.smear,
-            self.angle,
         ]
     }
 
@@ -279,7 +269,7 @@ impl Summary {
         let bias = r.u8()? as i8;
         let size = [r.u16()?, r.u16()?];
         let look = r.u64()?;
-        let [noise, middle, bright, subject, blown, blown_area, black, subject_blown, subject_black, detail, focus_detail, smear, angle] =
+        let [noise, middle, bright, subject, blown, blown_area, nearly_blown_area, black, subject_blown, subject_black, lit, detail, focus_detail] =
             r.take()?;
         let grid = r.take()?;
         let count = r.u8()?;
@@ -296,13 +286,13 @@ impl Summary {
             subject,
             blown,
             blown_area,
+            nearly_blown_area,
             black,
             subject_blown,
             subject_black,
+            lit,
             detail,
             focus_detail,
-            smear,
-            angle,
             grid,
             faces,
         })

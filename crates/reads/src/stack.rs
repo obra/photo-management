@@ -2,6 +2,7 @@
 
 use crate::align::Shift;
 use crate::compare::{self, Delta, Region};
+use crate::hash::apart;
 use crate::input::Rect;
 use crate::measure::Frame;
 use crate::smear::Softness;
@@ -9,7 +10,10 @@ use crate::stats::middle;
 use crate::summary::{Summary, unpack};
 use crate::track::{Album, Track, follow, prominent, rects, same_kind};
 use crate::verdict::Reading;
+use std::cmp::Reverse;
 
+/// Fingerprints further apart than this show different scenes. Related photos differ by more than the look-alikes do.
+const ANOTHER_SCENE: u32 = 20;
 /// Stored numbers are coarse and the frames are not lined up, so they must differ more to mean something.
 const STORED_FLOOR: f32 = 0.12;
 pub(crate) const STORED_FACE_FLOOR: f32 = 0.2;
@@ -19,9 +23,10 @@ pub(crate) struct Stack<'a> {
     pixels: Option<Vec<Option<&'a Frame>>>,
     /// Whether a frame has the size and source most others have.
     fits: Vec<bool>,
-    /// From the first comparable frame to each.
+    /// The frame that looks most like all others: they are lined up with it.
+    base: Option<usize>,
+    /// From the base to each.
     shifts: Vec<Option<Shift>>,
-    middle: Option<usize>,
     pub tracks: Vec<Track>,
     /// For each frame, whether each of its faces is prominent.
     pub main: Vec<Vec<bool>>,
@@ -44,7 +49,7 @@ impl<'a> Stack<'a> {
         let fits = fitting(&summaries);
         let main =
             summaries.iter().map(|s| s.map(|s| prominent(&s.faces.iter().map(|f| f.rect()).collect::<Vec<_>>())).unwrap_or_default()).collect();
-        let mut out = Self { shifts: vec![None; summaries.len()], summaries, pixels, fits, middle: None, tracks: Vec::new(), main };
+        let mut out = Self { shifts: vec![None; summaries.len()], summaries, pixels, fits, base: None, tracks: Vec::new(), main };
         out.line_up();
         out.tracks = follow(&out);
         out
@@ -67,28 +72,50 @@ impl<'a> Stack<'a> {
         self.summaries[i]
     }
 
-    /// A frame from the middle of the stack that others can be compared with.
-    pub fn middle(&self) -> Option<usize> {
-        self.middle
+    /// The frame to start comparing from.
+    pub fn base(&self) -> Option<usize> {
+        self.base
+    }
+
+    /// Whether a frame shows what the stack is of, so that its light can be held against the others'.
+    pub fn same_scene(&self, i: usize) -> bool {
+        let Some(base) = self.base.filter(|_| self.fits[i]) else { return false };
+        i == base || if self.has_pixels() { self.shifts[i].is_some() } else { self.look_related(base, i) }
+    }
+
+    fn look_related(&self, i: usize, j: usize) -> bool {
+        let look = |i: usize| self.summaries[i].and_then(Summary::look);
+        look(i).zip(look(j)).is_some_and(|(p, q)| apart(p, q) <= ANOTHER_SCENE)
+    }
+
+    /// The light was changed on purpose from each frame to the next.
+    pub fn is_bracket(&self) -> bool {
+        let steps: Vec<Option<i8>> = self.summaries.iter().map(|s| s.and_then(Summary::bias)).collect();
+        steps.len() >= 3 && steps.windows(2).all(|w| w[0].zip(w[1]).is_some_and(|(p, q)| p != q))
     }
 
     pub fn frame(&self, i: usize) -> Option<&'a Frame> {
         self.pixels.as_ref()?.get(i).copied().flatten()
     }
 
-    /// Finds how every frame lies against the middle one, going outwards so that a camera that follows its subject is followed too.
+    /// Finds how every frame lies against the base, going outwards so that a camera that follows its subject is followed too.
     fn line_up(&mut self) {
         let fitting: Vec<usize> = (0..self.len()).filter(|i| self.fits[*i]).collect();
-        let Some(&middle) = fitting.get(fitting.len() / 2) else { return };
-        self.middle = Some(middle);
-        let Some(base) = self.frame(middle) else { return };
-        self.shifts[middle] = Some(Shift::none(base.width as f32 / base.height.max(1) as f32));
-        let at = fitting.len() / 2;
+        let related = |i: usize| fitting.iter().filter(|j| self.look_related(i, **j)).count();
+        let off = |at: usize| (at * 2 + 1).abs_diff(fitting.len());
+        let Some(at) = (0..fitting.len()).max_by_key(|at| (related(fitting[*at]), Reverse(off(*at)))) else { return };
+        self.base = Some(fitting[at]);
+        let Some(base) = self.frame(fitting[at]) else { return };
         for side in [fitting[at..].to_vec(), fitting[..=at].iter().rev().copied().collect()] {
-            for step in side.windows(2) {
-                let Some((near, frame)) = self.frame(step[0]).zip(self.frame(step[1])) else { continue };
-                let direct = compare::align(base, frame);
-                self.shifts[step[1]] = direct.or_else(|| Some(self.shifts[step[0]]?.then(&compare::align(near, frame)?)));
+            let mut last = (base, Shift::none(base.width as f32 / base.height.max(1) as f32));
+            self.shifts[side[0]] = Some(last.1);
+            for i in &side[1..] {
+                let Some(frame) = self.frame(*i) else { continue };
+                let found = compare::align(base, frame).or_else(|| Some(last.1.then(&compare::align(last.0, frame)?)));
+                if let Some(shift) = found {
+                    last = (frame, shift);
+                }
+                self.shifts[*i] = found;
             }
         }
     }
@@ -111,7 +138,8 @@ impl<'a> Stack<'a> {
             self.tracks.iter().filter_map(|t| t.faces[i].zip(t.faces[j])).filter(|(a, b)| main(i, *a) || main(j, *b)).collect();
         match self.frame(i).zip(self.frame(j)) {
             Some((a, b)) => compare::between(a, b, self.shift(i, j), &same),
-            None => stored(self.summary(i)?, self.summary(j)?, &same),
+            None if self.look_related(i, j) => stored(self.summary(i)?, self.summary(j)?, &same),
+            None => None,
         }
     }
 }
@@ -182,7 +210,7 @@ impl Album for Stack<'_> {
     }
 
     fn aspect(&self) -> f32 {
-        let size = self.middle.and_then(|m| self.summaries[m]).map_or((1, 1), Summary::size);
+        let size = self.base.and_then(|m| self.summaries[m]).map_or((1, 1), Summary::size);
         f32::from(size.0) / f32::from(size.1.max(1))
     }
 

@@ -86,7 +86,7 @@ impl Softness {
         let same_way = |h: &Kept| ((h.angle - k.angle + 90.0).rem_euclid(180.0) - 90.0).abs() < 30.0;
         let agrees = |h: Option<Kept>| h.is_some_and(|h| h.evenness() < 0.92 && same_way(&h));
         let alike = k.across.min(0.999).ln() / k.along.min(0.998).ln();
-        if k.evenness() < 0.85 && alike < 0.62 && k.across > 0.45 {
+        if k.evenness() < 0.85 && alike < 0.45 && k.across > 0.45 {
             if halves.into_iter().all(agrees) { Self::Motion { angle: k.angle } } else { Self::Unclear }
         } else if k.evenness() > 0.88 && alike > 0.66 {
             Self::Focus

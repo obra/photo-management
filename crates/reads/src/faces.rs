@@ -1,7 +1,7 @@
 //! The card of each face: four levels, and whether this frame has the best version of it.
 
 use crate::compare::{self, Delta};
-use crate::exposure::{BLOWN_FACE, DARKER};
+use crate::exposure::{BLOWN_FACE, DARKER, FACE_DARK};
 use crate::face::EYES_TO_JUDGE;
 use crate::stack::Stack;
 use crate::stats::{median, rank};
@@ -19,6 +19,7 @@ pub enum Version {
     Best,
     /// Among the best; too close to call.
     Shared,
+    /// Another one is measurably better, or as good and without eyes that may be closed.
     Behind,
     /// The face was not found in another frame, or could not be read.
     Unknown,
@@ -100,10 +101,11 @@ fn one<'a>(stack: &Stack<'a>, track: &Track) -> Vec<(Seen<'a>, FaceCard)> {
             Some(Seen { frame, index, note: stack.summary(frame)?.faces.get(index)? })
         })
         .collect();
-    let eyes = eyes(&seen);
-    let light = light(&seen);
+    let light = light(stack, &seen);
     let smile = smiles(&seen);
     let sharp = Sharp::of(stack, &seen);
+    let sharpness: Vec<Cue> = seen.iter().enumerate().map(|(n, s)| sharp.cue(stack, s, n)).collect();
+    let eyes = eyes(&seen, &sharpness);
     let mut cards: Vec<FaceCard> = seen
         .iter()
         .enumerate()
@@ -112,7 +114,7 @@ fn one<'a>(stack: &Stack<'a>, track: &Track) -> Vec<(Seen<'a>, FaceCard)> {
             prominent: false,
             version: Version::Unknown,
             eyes: eyes[n],
-            sharpness: sharp.cue(stack, s, n),
+            sharpness: sharpness[n],
             facing: facing(s.note),
             light: light[n],
             bigger_smile: smile[n],
@@ -125,13 +127,13 @@ fn one<'a>(stack: &Stack<'a>, track: &Track) -> Vec<(Seen<'a>, FaceCard)> {
 /// The same face in two frames: positive when `a`'s is sharper.
 fn between(stack: &Stack, a: &Seen, b: &Seen) -> Option<(f32, f32)> {
     if let Some((p, q)) = stack.frame(a.frame).zip(stack.frame(b.frame)) {
-        let Delta { detail, floor, .. } = compare::face(p.faces.get(a.index)?, q.faces.get(b.index)?, p.noise, q.noise)?;
+        let Delta { detail, floor, .. } = compare::same_face(p.faces.get(a.index)?, q.faces.get(b.index)?, p.noise, q.noise)?;
         return Some((detail, floor));
     }
     Some((unpack(a.note.detail)? - unpack(b.note.detail)?, crate::stack::STORED_FACE_FLOOR))
 }
 
-/// Every version of a face against the sharpest one.
+/// How far every version of a face is behind the sharpest one; 0 when not measurably.
 struct Sharp {
     behind: Vec<Option<f32>>,
 }
@@ -210,17 +212,19 @@ fn facing(f: &FaceSummary) -> Cue {
 }
 
 /// The light on a face: burnt out by itself, or much darker or brighter than the same face mostly is.
-fn light(seen: &[Seen]) -> Vec<Cue> {
+fn light(stack: &Stack, seen: &[Seen]) -> Vec<Cue> {
+    if stack.is_bracket() {
+        return vec![Cue::none(Gap::Bracket); seen.len()];
+    }
     let own: Vec<f32> = seen.iter().map(|s| stops(unpack_level(s.note.level))).collect();
     let usual = (seen.len() >= ENOUGH_FRAMES).then(|| median(&mut own.clone()));
     seen.iter()
         .zip(own)
         .map(|(s, own)| {
             let off = usual.map_or(0.0, |u| (u - own).max((own - u) * 0.7)) / DARKER;
-            // Too dark to make anything out, whatever the skin.
-            let black = 0.10 / unpack_level(s.note.level).max(0.01);
-            let bad = (unpack_share(s.note.blown) / BLOWN_FACE).max(off).max(if black >= 1.0 { black } else { 0.0 });
-            Cue::is(if bad >= 1.0 {
+            let black = unpack_level(s.note.level) <= FACE_DARK;
+            let bad = (unpack_share(s.note.blown) / BLOWN_FACE).max(off);
+            Cue::is(if bad >= 1.0 || black {
                 Level::Poor
             } else if bad >= 0.55 {
                 Level::Fair
@@ -247,9 +251,10 @@ fn visible(f: &FaceSummary) -> Result<[Option<f32>; 2], Gap> {
 }
 
 /// Eyes are perhaps closed when each is far less open than the same eye usually is in this stack. When all frames look alike
-/// nothing is said: they may all be open, or all closed.
-fn eyes(seen: &[Seen]) -> Vec<Cue> {
-    let open: Vec<Result<[Option<f32>; 2], Gap>> = seen.iter().map(|s| visible(s.note)).collect();
+/// nothing is said: they may all be open, or all closed. Blur closes eyes too, so a soft face is not read.
+fn eyes(seen: &[Seen], sharpness: &[Cue]) -> Vec<Cue> {
+    let soft = |c: &Cue| if c.level == Some(Level::Poor) { Err(Gap::TooSoft) } else { Ok(()) };
+    let open: Vec<Result<[Option<f32>; 2], Gap>> = seen.iter().zip(sharpness).map(|(s, c)| soft(c).and(visible(s.note))).collect();
     let usual = [0, 1].map(|side| rank(&mut open.iter().filter_map(|o| o.ok()?[side]).collect::<Vec<_>>(), 0.65).max(1e-3));
     // How open each frame's eyes are against the usual: together, and the more open one.
     let share: Vec<Result<(f32, f32), Gap>> = open
@@ -308,24 +313,31 @@ fn smiles(seen: &[Seen]) -> Vec<bool> {
         .collect()
 }
 
-/// Which frame has the best version: the one with the fewest problems, then the sharpest, if it is measurably so.
+/// Which frame has the best version: turned to the camera and well lit, then the sharpest, if it is measurably so. Eyes that may
+/// be closed only decide between equals, and never make a version the best one.
 fn versions(stack: &Stack, seen: &[Seen], cards: &mut [FaceCard]) {
-    let trouble = |c: &FaceCard| [c.eyes, c.sharpness, c.facing, c.light].iter().filter(|q| q.level == Some(Level::Poor)).count();
-    let troubles: Vec<usize> = cards.iter().map(trouble).collect();
-    let Some(least) = troubles.iter().copied().min().filter(|_| seen.len() > 1) else { return };
-    let good: Vec<usize> = (0..seen.len()).filter(|i| troubles[*i] == least).collect();
+    let poor = |c: Cue| c.level == Some(Level::Poor);
+    let trouble: Vec<usize> = cards.iter().map(|c| usize::from(poor(c.facing)) + usize::from(poor(c.light))).collect();
+    let least = trouble.iter().copied().min().unwrap_or(0);
     let lead = |i: usize, j: usize| between(stack, &seen[i], &seen[j]).map(|(d, floor)| if d.abs() > floor { d } else { 0.0 });
-    let Some(first) = good.first() else { return };
-    let best = good.iter().copied().fold(*first, |b, i| if lead(i, b).unwrap_or(0.0) > 0.0 { i } else { b });
-    let behind: Vec<bool> = (0..seen.len()).map(|i| i != best && (troubles[i] > least || lead(best, i).unwrap_or(0.0) > 0.0)).collect();
-    let alone = behind.iter().filter(|b| !**b).count() == 1;
-    for (card, behind) in cards.iter_mut().zip(behind) {
-        card.version = if behind {
-            Version::Behind
-        } else if alone {
-            Version::Best
-        } else {
-            Version::Shared
-        };
-    }
+    let fine = (0..seen.len()).filter(|i| trouble[*i] == least);
+    let sharpest = fine.reduce(|best, i| if lead(i, best).is_some_and(|d| d > 0.0) { i } else { best });
+    let Some(best) = sharpest.filter(|_| seen.len() > 1) else { return };
+    // How far each is behind; troubled ones are, by any amount.
+    let behind = |i: usize| if i == best { Some(0.0) } else if trouble[i] > least { Some(f32::MAX) } else { lead(best, i) };
+    let behind: Vec<Option<f32>> = (0..seen.len()).map(behind).collect();
+    let shut = |i: usize| poor(cards[i].eyes);
+    let open_within = |far: f32| (0..seen.len()).any(|i| !shut(i) && behind[i].is_some_and(|d| d <= far));
+    let known = behind.iter().flatten().count();
+    let alone = known == seen.len() && behind.iter().filter(|d| **d == Some(0.0)).count() == 1;
+    let version = |i: usize| match behind[i] {
+        Some(_) if known < 2 => Version::Unknown,
+        None => Version::Unknown,
+        Some(d) if d > 0.0 || shut(i) && open_within(0.0) => Version::Behind,
+        // Sharpest with its eyes perhaps closed, while an open-eyed one is only a little softer: not for a machine to say.
+        Some(_) if alone && !(shut(i) && open_within(SOFT)) => Version::Best,
+        Some(_) => Version::Shared,
+    };
+    let versions: Vec<Version> = (0..seen.len()).map(version).collect();
+    cards.iter_mut().zip(versions).for_each(|(card, version)| card.version = version);
 }

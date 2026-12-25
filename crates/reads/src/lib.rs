@@ -28,10 +28,10 @@ mod verdict;
 pub mod words;
 
 pub use align::Shift;
-pub use compare::{Delta, Region, align, compare};
+pub use compare::{Around, Delta, Region, align, compare};
 pub use faces::{FaceCard, Version};
 pub use hash::{LOOK_ALIKE, apart};
-pub use input::{About, FaceIn, Input, Rect, Source};
+pub use input::{FaceIn, Input, Rect, Source};
 pub use measure::{Frame, SMALLEST, measure};
 pub use smear::Softness;
 pub use summary::{Damaged, FaceSummary, Summary, VERSION};

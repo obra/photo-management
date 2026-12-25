@@ -38,9 +38,15 @@ pub struct Delta {
     pub elsewhere: bool,
     /// Why the softer one is softer.
     pub softness: Softness,
-    /// The same difference over the whole picture, when `region` is a subject.
-    pub around: Option<f32>,
+    /// The same over the whole picture, when `region` is a subject.
+    pub around: Option<Around>,
     pub shift: Option<Shift>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Around {
+    pub detail: f32,
+    pub softness: Softness,
 }
 
 impl Delta {
@@ -50,13 +56,16 @@ impl Delta {
     }
 
     pub(crate) fn turned(self) -> Self {
-        Self { detail: -self.detail, around: self.around.map(|v| -v), shift: self.shift.map(|s| s.back()), ..self }
+        Self { detail: -self.detail, around: self.around.map(|w| Around { detail: -w.detail, ..w }), shift: self.shift.map(|s| s.back()), ..self }
     }
 }
 
-/// Differences under this are never called, however many tiles agree: moving the camera by half a pixel and saving the file
-/// again already shifts everything by a third of it.
-pub(crate) const FLOOR: f32 = 0.05;
+/// Differences under this are never called, however many tiles agree: moving the camera by a part of a pixel and saving the
+/// file again already shifts everything by that much.
+pub(crate) const FLOOR: f32 = 0.07;
+/// Light changes fine detail a little more than coarse, through grain and compression: this much for every e-fold of contrast,
+/// which is three stops.
+const PER_LIGHT: f32 = 0.2;
 /// Faces move, turn and blink between frames, and there are fewer tiles on them.
 const FACE_FLOOR: f32 = 0.08;
 const ERRORS: f32 = 2.5;
@@ -67,6 +76,12 @@ const INFORMATIVE: f32 = 0.7;
 /// What counts as clearly sharper in one tile, and the share of tiles on each side that means the focus moved.
 const MOVED: f32 = 0.18;
 const MOVED_SHARE: f32 = 0.15;
+/// So many of them next to each other mean it too: a subject can be small.
+const MOVED_TOGETHER: usize = 3;
+/// Edges that are too many to have come and gone by chance.
+const PLENTY: f32 = 2.0 * ENOUGH;
+/// Faces that look less alike than this are not lined up, or not the same.
+const FACES_ALIKE: f32 = 0.4;
 
 pub fn align(a: &Frame, b: &Frame) -> Option<Shift> {
     align::align(&a.outline, &b.outline)
@@ -87,12 +102,29 @@ pub(crate) fn between(a: &Frame, b: &Frame, shift: Option<Shift>, faces: &[(usiz
     let tiles = shift.map(|s| (pairs(a, b, &s), s));
     let whole = tiles.as_ref().and_then(|(t, _)| over_sharpest(t, (a.noise, b.noise)));
     let subject = by_faces(a, b, faces).or_else(|| by_focus_point(a, b, tiles.as_ref()));
-    let mut out = match subject {
-        Some(s) => Delta { around: whole.map(|w| w.detail), ..s },
-        None => whole?,
+    let mut out = match (subject, &tiles) {
+        (Some(s), _) => Delta { around: whole.map(|w| Around { detail: w.detail, softness: w.softness }), ..s },
+        // The subject is known and could not be compared there: the rest of the picture must not speak against it.
+        (None, Some((t, s))) => {
+            let whole = whole?;
+            let against = |r: Rect| t.count(&r, -whole.detail) > t.count(&r, whole.detail);
+            Delta { elsewhere: whole.elsewhere || subjects(a, b, s).into_iter().any(against), ..whole }
+        }
+        (None, None) => return None,
     };
     out.shift = shift;
     Some(out)
+}
+
+/// Where the subject is in either frame, in fractions of `a`: the prominent faces, or else where the camera focused.
+fn subjects(a: &Frame, b: &Frame, shift: &Shift) -> Vec<Rect> {
+    let faces = |f: &Frame| {
+        let rects: Vec<Rect> = f.faces.iter().map(|x| x.rect).collect();
+        track::prominent(&rects).into_iter().zip(rects).filter(|(main, _)| *main).map(|(_, r)| r).collect::<Vec<_>>()
+    };
+    let known = |f: &Frame| Some(faces(f)).filter(|r| !r.is_empty()).unwrap_or_else(|| f.focus_point.into_iter().collect());
+    let back = shift.back();
+    known(a).into_iter().chain(known(b).iter().map(|r| back.map_rect(r))).collect()
 }
 
 /// A tile that has detail in both frames.
@@ -109,6 +141,28 @@ struct Tiles {
     w: usize,
     h: usize,
     pairs: Vec<Pair>,
+    /// Tiles that have edges in `a` alone and in `b` alone.
+    only: [Vec<usize>; 2],
+}
+
+impl Tiles {
+    /// The tiles that are clearly sharper in one of the frames: in `a` for a positive `side`, else in `b`.
+    fn ahead(&self, side: f32) -> Vec<bool> {
+        let mut on = vec![false; self.w * self.h];
+        self.pairs.iter().filter(|p| (p.da - p.db) * side.signum() > MOVED).for_each(|p| on[p.y * self.w + p.x] = true);
+        self.only[usize::from(side < 0.0)].iter().for_each(|i| on[*i] = true);
+        on
+    }
+
+    /// How many of them have their middle in an area.
+    fn count(&self, r: &Rect, side: f32) -> usize {
+        self.ahead(side).iter().enumerate().filter(|(i, on)| **on && self.inside(i % self.w, i / self.w, r)).count()
+    }
+
+    fn inside(&self, x: usize, y: usize, r: &Rect) -> bool {
+        let (x, y) = ((x as f32 + 0.5) / self.w as f32, (y as f32 + 0.5) / self.h as f32);
+        x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1
+    }
 }
 
 fn pairs(a: &Frame, b: &Frame, shift: &Shift) -> Tiles {
@@ -117,19 +171,21 @@ fn pairs(a: &Frame, b: &Frame, shift: &Shift) -> Tiles {
     let (left, top) = ((a.cells.w % TILE) as f32 / 2.0, (a.cells.h % TILE) as f32 / 2.0);
     let (across, down) = a.span();
     let mut pairs = Vec::with_capacity(w * h);
+    let mut only = [Vec::new(), Vec::new()];
     for i in 0..w * h {
         let (x, y) = (left + (i % w) as f32 * side, top + (i / w) as f32 * side);
         let Some(p) = a.cells.over(x, y, x + side, y + side) else { continue };
-        let Some(da) = p.detail(a.noise, ENOUGH) else { continue };
         let (mx, my) = shift.map((x + side / 2.0) / across, (y + side / 2.0) / down);
         let (bx, by) = (mx * across - side / 2.0, my * down - side / 2.0);
-        if let Some(q) = b.cells.over(bx, by, bx + side, by + side)
-            && let Some(db) = q.detail(b.noise, ENOUGH)
-        {
-            pairs.push(Pair { x: i % w, y: i / w, a: p, b: q, da, db });
+        let Some(q) = b.cells.over(bx, by, bx + side, by + side) else { continue };
+        match (p.detail(a.noise, ENOUGH), q.detail(b.noise, ENOUGH)) {
+            (Some(da), Some(db)) => pairs.push(Pair { x: i % w, y: i / w, a: p, b: q, da, db }),
+            (Some(_), None) if p.n >= PLENTY => only[0].push(i),
+            (None, Some(_)) if q.n >= PLENTY => only[1].push(i),
+            _ => {}
         }
     }
-    Tiles { w, h, pairs }
+    Tiles { w, h, pairs, only }
 }
 
 /// Ratio of grain from which two frames are not equally grainy.
@@ -169,6 +225,12 @@ fn without_grain(pairs: &[&Pair], lead: f32, noise: (f32, f32)) -> (f32, f32) {
     (left, (lead - left).abs())
 }
 
+/// Strength of the coarse edges in a tile, as a logarithm.
+fn contrast(s: &Sums, noise: f32) -> f32 {
+    let (_, coarse) = s.clean(noise);
+    (coarse[0] + coarse[2]).max(1e-12).ln() / 2.0
+}
+
 fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: Region, floor: f32) -> Option<Delta> {
     let chosen: Vec<&Pair> = chosen.collect();
     if chosen.len() < FEWEST {
@@ -179,6 +241,7 @@ fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: 
     let elsewhere = share(1.0) >= MOVED_SHARE && share(-1.0) >= MOVED_SHARE;
     let m = middle(&mut lead);
     let (detail, doubt) = without_grain(&chosen, m.value, noise);
+    let light = median(&mut chosen.iter().map(|p| contrast(&p.a, noise.0) - contrast(&p.b, noise.1)).collect::<Vec<_>>());
     // What the softer frame kept of the other's detail, over the tiles from `from` on, every `step`th.
     let kept = |from: usize, step: usize| {
         let (mut ta, mut tb) = (Tensors::default(), Tensors::default());
@@ -191,7 +254,7 @@ fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: 
     Some(Delta {
         region,
         detail,
-        floor: (floor + doubt / 3.0).max(ERRORS * m.error),
+        floor: (floor + doubt / 3.0 + PER_LIGHT * light.abs()).max(ERRORS * m.error),
         tiles: m.count,
         elsewhere,
         softness: Softness::of(kept(0, 1), [kept(0, 2), kept(1, 2)]),
@@ -200,12 +263,14 @@ fn judge<'a>(chosen: impl Iterator<Item = &'a Pair>, noise: (f32, f32), region: 
     })
 }
 
-/// Where at least one of the frames is sharp. The choice treats both alike, so it cannot favour one.
+/// Where at least one of the frames is sharp. The choice treats both alike, so it cannot favour one. A lead means nothing when
+/// something in one piece is clearly sharper in the other frame: it may be what the photo is of.
 fn over_sharpest(t: &Tiles, noise: (f32, f32)) -> Option<Delta> {
     let mut best: Vec<f32> = t.pairs.iter().map(|p| p.da.max(p.db)).collect();
     let from = rank(&mut best, 0.9) - INFORMATIVE;
     let sharp = |p: &&Pair| p.da.max(p.db) >= from;
-    let all = judge(t.pairs.iter().filter(sharp), noise, Region::Whole, FLOOR)?;
+    let mut all = judge(t.pairs.iter().filter(sharp), noise, Region::Whole, FLOOR)?;
+    all.elsewhere |= largest(&t.ahead(-all.detail), t.w).len() >= MOVED_TOGETHER;
     if all.elsewhere {
         return Some(all);
     }
@@ -239,25 +304,29 @@ fn by_focus_point(a: &Frame, b: &Frame, scene: Option<&(Tiles, Shift)>) -> Optio
 }
 
 fn on_area(t: &Tiles, r: &Rect, a: &Frame, b: &Frame, floor: f32) -> Option<Delta> {
-    let inside = |p: &&Pair| {
-        let (x, y) = ((p.x as f32 + 0.5) / t.w as f32, (p.y as f32 + 0.5) / t.h as f32);
-        x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1
-    };
-    judge(t.pairs.iter().filter(inside), (a.noise, b.noise), Region::FocusPoint, floor)
+    judge(t.pairs.iter().filter(|p| t.inside(p.x, p.y, r)), (a.noise, b.noise), Region::FocusPoint, floor)
 }
 
 /// Every prominent face counts: a frame is ahead when some face is sharper in it and none is softer.
 fn by_faces(a: &Frame, b: &Frame, faces: &[(usize, usize)]) -> Option<Delta> {
-    let found: Vec<Delta> = faces.iter().filter_map(|(i, j)| face(a.faces.get(*i)?, b.faces.get(*j)?, a.noise, b.noise)).collect();
+    let both = || faces.iter().filter_map(|(i, j)| a.faces.get(*i).zip(b.faces.get(*j)));
+    let found: Vec<Delta> = both().filter_map(|(p, q)| same_face(p, q, a.noise, b.noise)).collect();
     let most = |side: f32| found.iter().copied().max_by(|p, q| (p.detail * side / p.floor).total_cmp(&(q.detail * side / q.floor)));
     let (up, down) = (most(1.0)?, most(-1.0)?);
     let (ahead, behind) = (up.detail > up.floor, down.detail < -down.floor);
     let out = if up.detail / up.floor >= -down.detail / down.floor { up } else { down };
-    Some(Delta { elsewhere: ahead && behind, ..out })
+    // A face that has lost its edges in one frame cannot be compared, and is the softer one all the same.
+    let edges = |f: &Face| f.tiles.iter().filter(|t| t.n >= ENOUGH_ON_FACE).count();
+    let lost = |p: &Face, q: &Face| edges(p) < FEWEST && edges(q) >= 2 * FEWEST;
+    let against = both().any(|(p, q)| if out.detail > 0.0 { lost(p, q) } else { lost(q, p) });
+    Some(Delta { elsewhere: ahead && behind || against, ..out })
 }
 
 /// The same face in two frames, tile by tile.
-pub(crate) fn face(a: &Face, b: &Face, na: f32, nb: f32) -> Option<Delta> {
+pub(crate) fn same_face(a: &Face, b: &Face, na: f32, nb: f32) -> Option<Delta> {
+    if a.alike(b) < FACES_ALIKE {
+        return None;
+    }
     let mut pairs = Vec::with_capacity(ACROSS * DOWN);
     for (i, (p, q)) in a.tiles.iter().zip(&b.tiles).enumerate() {
         if let (Some(da), Some(db)) = (p.detail(na, ENOUGH_ON_FACE), q.detail(nb, ENOUGH_ON_FACE)) {
@@ -268,5 +337,7 @@ pub(crate) fn face(a: &Face, b: &Face, na: f32, nb: f32) -> Option<Delta> {
     let grown = (size(a) / size(b)).ln().abs();
     let region = if a.eyes_apart.zip(b.eyes_apart).is_some_and(|(p, q)| p.min(q) >= EYES_TO_JUDGE) { Region::Eyes } else { Region::Face };
     let d = judge(pairs.iter(), (na, nb), region, FACE_FLOOR + 0.5 * grown)?;
-    Some(Delta { elsewhere: false, ..d })
+    // The few pixels of a small face often lie one way by themselves.
+    let softness = if region == Region::Face && matches!(d.softness, Softness::Motion { .. }) { Softness::Unclear } else { d.softness };
+    Some(Delta { elsewhere: false, softness, ..d })
 }

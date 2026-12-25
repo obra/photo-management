@@ -14,7 +14,8 @@ use std::cmp::Ordering;
 /// What is known about one frame of a stack.
 #[derive(Clone, Copy, Default)]
 pub enum Reading<'a> {
-    /// Not measured yet, or measured by another version.
+    /// Not measured yet, or measured by another version. There is no verdict while one is missing: a file that cannot be read
+    /// has to be left out.
     #[default]
     Missing,
     /// Only what was stored: good enough for a first word, too coarse for small differences.
@@ -25,12 +26,12 @@ pub enum Reading<'a> {
 /// What is wrong with a frame. Seen against the other frames of its stack, or bad enough to be sure of on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Issue {
-    /// The subject is out of focus while the rest of the picture is not.
+    /// The subject is soft, and the rest of the picture is not or cannot show it.
     SoftSubject,
     SoftFrame,
-    /// Everything is smeared in one direction.
+    /// The whole picture is smeared in one direction.
     CameraShake,
-    /// The subject is smeared and its surroundings are not.
+    /// What the photo was judged by is smeared in one direction, and it cannot be said that the camera did it.
     SubjectMotion,
     BlownFace,
     BlownArea,
@@ -78,16 +79,24 @@ pub enum Gap {
     SmallPicture,
     /// There is nothing sharp-edged enough to judge by.
     NoDetail,
+    /// The frames are sharp in different places.
+    FocusMoved,
+    /// The light was changed on purpose from frame to frame.
+    Bracket,
     /// Another size, another source or another scene than the rest of the stack.
     Different,
     /// Only what was stored is at hand, and the difference is too small for it.
     NeedsPixels,
     /// Softer, but it cannot be told whether from movement or from focus.
     Unclear,
+    /// Movement blurred it, so its focus cannot be seen.
+    Moved,
     /// The detector gave no eyes, nose and mouth.
     NoLandmarks,
     /// The face is too small.
     TooSmall,
+    /// The face is too soft.
+    TooSoft,
     /// The face is turned too far to see both eyes.
     TurnedAway,
     /// Too few frames of this person to tell.
@@ -97,16 +106,20 @@ pub enum Gap {
 }
 
 impl Gap {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::NoRead,
         Self::Alone,
         Self::SmallPicture,
         Self::NoDetail,
+        Self::FocusMoved,
+        Self::Bracket,
         Self::Different,
         Self::NeedsPixels,
         Self::Unclear,
+        Self::Moved,
         Self::NoLandmarks,
         Self::TooSmall,
+        Self::TooSoft,
         Self::TurnedAway,
         Self::TooFewFrames,
         Self::SameInAll,
@@ -134,7 +147,8 @@ impl Cue {
 pub enum Best {
     /// One frame measurably beats every other.
     Clear(usize),
-    /// Too close to call between these, in the order given. Land on the first.
+    /// No frame does. These are left, in the order given: land on the first. It can be a single one, when it is no better than
+    /// the others but their eyes may be closed.
     Tied(Vec<usize>),
     /// Nothing can be said: not read yet, or nothing to compare.
     Unread,
@@ -159,7 +173,7 @@ pub enum Reason {
         percent: Option<u8>,
         over: usize,
     },
-    /// The others have problems this one has not; `issue` when it is the same one in all of them.
+    /// The others have problems this one has not; `issue` when that is the same one in all of them and decided alone.
     OthersHaveIssues {
         issue: Option<Issue>,
         over: usize,
@@ -171,8 +185,14 @@ pub enum Reason {
     FocusMoved {
         tied: usize,
     },
-    /// The frames do not show the same scene closely enough to compare.
-    NotAlike,
+    /// Frames that do not show the same scene, or not at the same size: `tied` are left, 0 when nothing could be compared.
+    NotAlike {
+        tied: usize,
+    },
+    /// The same scene, with nothing in it sharp-edged enough to judge by.
+    NoDetail,
+    /// The light was changed on purpose from frame to frame: which one is right is not for a machine to say.
+    Bracket,
     /// `read` of `of` frames are read. There is no verdict before all are.
     StillReading {
         read: usize,
@@ -203,7 +223,7 @@ pub struct Person {
     pub faces: Vec<Option<usize>>,
     /// Not just somebody in the background.
     pub prominent: bool,
-    /// The one frame with the best version of this face, when one is measurably best.
+    /// The one frame with the best version of this face, when one is measurably best. Never because of a guess about eyes.
     pub best: Option<usize>,
 }
 
@@ -224,8 +244,6 @@ pub(crate) const SOFT: f32 = 0.30;
 /// Detail of the sharpest tenth of a picture under which nothing in it is in focus, whatever it shows. Sharp photographs have
 /// 1.2 to 2.9; blurred by 5 px in 2048 they have 0.2 to 0.35.
 const NOTHING_SHARP: f32 = 0.35;
-/// Evenness under which a picture is smeared, seen on its own. Rows of roof tiles alone bring a sharp one down to 0.54.
-const SMEARED: f32 = 0.42;
 
 pub fn verdict(frames: &[&Frame]) -> Verdict {
     judge(&frames.iter().map(|f| Reading::Full(f)).collect::<Vec<_>>())
@@ -250,7 +268,7 @@ pub fn judge(readings: &[Reading]) -> Verdict {
         }
         f.standing = sharpness.standing(i, &f.issues);
     }
-    let (best, reason) = decide(&stack, &lights, &sharpness, &frames);
+    let (best, reason) = Field { stack: &stack, lights: &lights, frames: &frames }.decide(&sharpness);
     if let Best::Clear(i) = best {
         frames[i].standing = Some(1.0);
     }
@@ -259,14 +277,14 @@ pub fn judge(readings: &[Reading]) -> Verdict {
 
 /// Every frame against the sharpest one.
 struct Sharpness {
-    /// The sharpest frame, in the stack's own numbering of comparable frames.
     leader: Option<usize>,
+    /// The leader's lead over each frame.
     against: Vec<Option<Delta>>,
 }
 
 impl Sharpness {
     fn of(stack: &Stack) -> Self {
-        let Some(start) = stack.middle() else { return Self { leader: None, against: vec![None; stack.len()] } };
+        let Some(start) = stack.base() else { return Self { leader: None, against: vec![None; stack.len()] } };
         let mut leader = start;
         let mut against = stack.against(leader);
         // Differences do not add up exactly, so climb until nobody is ahead of the leader.
@@ -285,14 +303,21 @@ impl Sharpness {
     /// How far a frame is behind the sharpest: 0 when it is not measurably behind.
     fn behind(&self, i: usize) -> Option<f32> {
         if self.leader == Some(i) {
-            return Some(0.0);
+            return self.against.iter().any(Option::is_some).then_some(0.0);
         }
         self.against[i].map(|d| if d.sharper() == Ordering::Greater { d.detail } else { 0.0 })
     }
 
+    /// Whether a frame is sharp somewhere else than those it was compared with.
+    fn elsewhere(&self, i: usize) -> bool {
+        match self.against[i] {
+            Some(d) => d.elsewhere,
+            None => self.leader == Some(i) && self.against.iter().flatten().all(|d| d.elsewhere),
+        }
+    }
+
     fn standing(&self, i: usize, issues: &[Issue]) -> Option<f32> {
-        let behind = self.behind(i)?;
-        let focus = 1.0 - (behind / 1.0).min(0.9);
+        let focus = 1.0 - self.behind(i)?.min(0.9);
         let trouble = issues.iter().any(|x| !x.is_tentative());
         let doubt = issues.iter().any(|x| x.is_tentative());
         Some(if trouble {
@@ -312,19 +337,23 @@ fn frame(stack: &Stack, i: usize, faces: Vec<FaceCard>, light: &Light, sharpness
     };
     let mut issues: Vec<Issue> = light.issues().collect();
     let delta = sharpness.against[i];
-    let (focus, motion) = if let Some(gap) = too_little(summary) {
+    let (mut focus, motion) = if let Some(gap) = too_little(summary) {
         (Cue::none(gap), Cue::none(gap))
-    } else if let Some(behind) = sharpness.behind(i).filter(|_| stack.read() > 1) {
-        let others = sharpness.against.iter().any(Option::is_some);
+    } else if let Some(behind) = sharpness.behind(i) {
         let kind = softness(delta, behind);
         issues.extend(kind);
-        compared(behind, delta, kind, others, stack.has_pixels())
+        compared(behind, delta, kind, sharpness.elsewhere(i), stack.has_pixels())
     } else {
-        let gap = if stack.read() > 1 { Gap::Different } else { Gap::Alone };
+        let gap = if stack.read() > 1 { incomparable(stack, i) } else { Gap::Alone };
         (Cue::none(gap), Cue::none(gap))
     };
-    let missed = all_missed(summary, &stack.main[i]);
-    let (focus, motion) = alone(summary, missed, (focus, motion), &mut issues);
+    // What a picture shows without any other outranks being the best of a bad lot.
+    if let Some(own) = alone(summary, &stack.main[i]) {
+        if !issues.iter().any(|i| matches!(i, Issue::CameraShake | Issue::SubjectMotion)) {
+            issues.push(own);
+        }
+        focus = Cue::is(Level::Poor);
+    }
     issues.sort_by_key(|i| *i as u8);
     issues.dedup();
     let region = delta.map(|d| d.region).or_else(|| sharpness.against.iter().flatten().map(|d| d.region).next());
@@ -336,159 +365,188 @@ fn too_little(s: &Summary) -> Option<Gap> {
     if usize::from(w.max(h)) < crate::measure::SMALLEST { Some(Gap::SmallPicture) } else { s.detail().is_none().then_some(Gap::NoDetail) }
 }
 
+/// Why a frame was not compared with any other.
+fn incomparable(stack: &Stack, i: usize) -> Gap {
+    let others = (0..stack.len()).any(|j| j != i && stack.same_scene(j));
+    if others && stack.same_scene(i) { Gap::NoDetail } else { Gap::Different }
+}
+
 /// The problem behind a large difference in sharpness.
 fn softness(delta: Option<Delta>, behind: f32) -> Option<Issue> {
     let d = delta.filter(|_| behind >= SOFT)?;
     let subject = matches!(d.region, Region::Eyes | Region::Face | Region::FocusPoint);
-    let only_subject = subject && d.around.is_some_and(|v| v < behind * 0.4);
-    Some(match (d.softness, only_subject) {
-        (Softness::Motion { .. }, true) => Issue::SubjectMotion,
-        (Softness::Motion { .. }, false) => Issue::CameraShake,
-        (_, true) => Issue::SoftSubject,
-        (_, false) => Issue::SoftFrame,
+    let only_subject = subject && d.around.is_none_or(|a| a.detail < behind * 0.4);
+    let moved = |s: Softness| matches!(s, Softness::Motion { .. });
+    let everywhere = if subject { d.around.is_some_and(|a| moved(a.softness)) } else { d.region == Region::Whole };
+    Some(match (moved(d.softness), only_subject) {
+        (true, false) if everywhere => Issue::CameraShake,
+        (true, _) => Issue::SubjectMotion,
+        (false, true) => Issue::SoftSubject,
+        (false, false) => Issue::SoftFrame,
     })
 }
 
-fn compared(behind: f32, delta: Option<Delta>, issue: Option<Issue>, others: bool, pixels: bool) -> (Cue, Cue) {
-    if !others {
-        return (Cue::none(Gap::Different), Cue::none(Gap::Different));
-    }
+/// Focus and motion of a frame that was compared.
+fn compared(behind: f32, delta: Option<Delta>, issue: Option<Issue>, elsewhere: bool, pixels: bool) -> (Cue, Cue) {
+    let softness = delta.filter(|_| behind > 0.0).map(|d| d.softness);
     let moved = matches!(issue, Some(Issue::CameraShake | Issue::SubjectMotion));
-    let unclear = behind > 0.0 && delta.is_some_and(|d| d.softness == Softness::Unclear);
     let focus = match behind {
-        _ if moved => Cue::none(Gap::Unclear),
+        _ if moved => Cue::none(Gap::Moved),
         b if b >= SOFT => Cue::is(Level::Poor),
         b if b > 0.0 => Cue::is(Level::Fair),
+        _ if elsewhere => Cue::none(Gap::FocusMoved),
         _ if !pixels => Cue::none(Gap::NeedsPixels),
         _ => Cue::is(Level::Good),
     };
-    let motion = if moved {
-        Cue::is(Level::Poor)
-    } else if behind > 0.0 && delta.is_some_and(|d| matches!(d.softness, Softness::Motion { .. })) {
-        Cue::is(Level::Fair)
-    } else if unclear {
-        Cue::none(Gap::Unclear)
-    } else if !pixels {
-        Cue::none(Gap::NeedsPixels)
-    } else {
-        Cue::is(Level::Good)
+    let motion = match softness {
+        _ if moved => Cue::is(Level::Poor),
+        Some(Softness::Motion { .. }) => Cue::is(Level::Fair),
+        Some(Softness::Unclear) => Cue::none(Gap::Unclear),
+        _ if elsewhere => Cue::none(Gap::FocusMoved),
+        _ if !pixels => Cue::none(Gap::NeedsPixels),
+        _ => Cue::is(Level::Good),
     };
     (focus, motion)
 }
 
-/// What can be said of a picture without any other: only the extremes, and they outrank being the best of a bad lot.
-fn alone(s: &Summary, missed: bool, (focus, motion): (Cue, Cue), issues: &mut Vec<Issue>) -> (Cue, Cue) {
-    let nothing_sharp = s.detail().is_some_and(|d| d < NOTHING_SHARP);
-    let smeared = s.smear().is_some_and(|(evenness, _)| evenness < SMEARED);
-    if smeared {
-        issues.push(Issue::CameraShake);
-        return (Cue::none(Gap::Unclear), Cue::is(Level::Poor));
-    }
-    if nothing_sharp {
-        if !issues.contains(&Issue::CameraShake) {
-            issues.push(Issue::SoftFrame);
-        }
-        return (Cue::is(Level::Poor), motion);
-    }
-    if missed {
-        if !issues.contains(&Issue::SubjectMotion) {
-            issues.push(Issue::SoftSubject);
-        }
-        return (Cue::is(Level::Poor), motion);
-    }
-    (focus, motion)
+/// What can be said of a picture's focus without any other: only the extremes.
+fn alone(s: &Summary, main: &[bool]) -> Option<Issue> {
+    if nothing_sharp(s) { Some(Issue::SoftFrame) } else { all_missed(s, main).then_some(Issue::SoftSubject) }
 }
 
-/// How two frames stand to each other, and what decided.
+fn nothing_sharp(s: &Summary) -> bool {
+    s.detail().is_some_and(|d| d < NOTHING_SHARP)
+}
+
+/// How one frame beats another.
 #[derive(Clone, Copy, PartialEq)]
 enum Won {
     ByIssue,
     BySharpness(f32),
 }
 
-/// Whether frame `i` measurably beats frame `j`; `d` is their difference in sharpness.
-fn beats(i: usize, j: usize, d: Option<&Delta>, lights: &[Light]) -> Option<Won> {
-    let lead = d.filter(|d| d.sharper() != Ordering::Equal).map(|d| d.detail);
-    match lights[i].against(&lights[j]) {
-        // Better lit, but clearly softer: that is for the person to weigh.
-        Ordering::Greater => lead.is_none_or(|l| l > -SOFT).then_some(Won::ByIssue),
-        Ordering::Less => None,
-        Ordering::Equal => lead.filter(|l| *l > 0.0).map(Won::BySharpness),
-    }
+/// All that a decision rests on.
+struct Field<'a> {
+    stack: &'a Stack<'a>,
+    lights: &'a [Light],
+    frames: &'a [FrameVerdict],
 }
 
-fn decide(stack: &Stack, lights: &[Light], sharpness: &Sharpness, frames: &[FrameVerdict]) -> (Best, Reason) {
-    let read = stack.read();
-    if read < stack.len() {
-        return (Best::Unread, Reason::StillReading { read, of: stack.len() });
+impl Field<'_> {
+    fn shut(&self, i: usize) -> bool {
+        self.frames[i].issues.contains(&Issue::EyesClosed)
     }
-    let Some(start) = sharpness.leader.filter(|_| read > 1) else { return (Best::Unread, Reason::OnlyOneRead) };
-    let (leader, against, won) = climb(stack, lights, start, &sharpness.against);
-    let mut tied: Vec<usize> = (0..stack.len()).filter(|i| *i == leader || won[*i].is_none()).collect();
-    // One can be too close to the leader and still have a problem that another of them is far from having.
-    let outdone = |i: usize| tied.iter().any(|j| lights[*j].against(&lights[i]) == Ordering::Greater);
-    let worse: Vec<usize> = tied.iter().copied().filter(|i| *i != leader && outdone(*i)).collect();
-    tied.retain(|i| !worse.contains(i));
-    if against.iter().all(Option::is_none) && won.iter().all(Option::is_none) {
-        return (Best::Unread, Reason::NotAlike);
-    }
-    let shut = |i: &usize| frames[*i].issues.contains(&Issue::EyesClosed);
-    if tied.len() > 1 {
-        let open: Vec<usize> = tied.iter().copied().filter(|i| !shut(i)).collect();
-        if let [only] = open[..] {
-            let same = tied.len() == stack.len();
-            return (Best::Clear(only), Reason::OthersHaveIssues { issue: same.then_some(Issue::EyesClosed), over: stack.len() - 1 });
-        }
-        let moved = tied.iter().any(|i| against[*i].is_some_and(|d| d.elsewhere));
-        let tied_count = tied.len();
-        let reason = if moved { Reason::FocusMoved { tied: tied_count } } else { Reason::TooClose { tied: tied_count } };
-        return (Best::Tied(tied), reason);
-    }
-    if shut(&leader) {
-        // The sharpest may have closed eyes. A frame that is only a little softer may be the better photo.
-        tied.extend((0..stack.len()).filter(|i| *i != leader && !shut(i) && matches!(won[*i], Some(Won::BySharpness(d)) if d < SOFT)));
-        if tied.len() > 1 {
-            tied.sort_unstable();
-            let count = tied.len();
-            return (Best::Tied(tied), Reason::TooClose { tied: count });
-        }
-    }
-    (Best::Clear(leader), why(leader, &won, frames))
-}
 
-/// Starts from the sharpest frame and moves to any that beats it, until none does.
-fn climb(stack: &Stack, lights: &[Light], start: usize, first: &[Option<Delta>]) -> (usize, Vec<Option<Delta>>, Vec<Option<Won>>) {
-    let mut leader = start;
-    let mut against = first.to_vec();
-    let mut been = vec![leader];
-    loop {
-        let better = (0..stack.len()).filter(|i| *i != leader).find(|&i| {
-            let d = against[i].map(Delta::turned);
-            beats(i, leader, d.as_ref(), lights).is_some()
-        });
-        match better {
-            Some(next) if !been.contains(&next) && been.len() < 12 => {
-                leader = next;
-                been.push(next);
-                against = stack.against(leader);
+    fn better_lit(&self, i: usize, j: usize) -> bool {
+        self.lights[i].against(&self.lights[j]) == Ordering::Greater
+    }
+
+    /// Whether frame `i` measurably beats frame `j`; `d` is its lead in sharpness.
+    fn beats(&self, i: usize, j: usize, d: Option<Delta>) -> Option<Won> {
+        let lead = d.filter(|d| d.sharper() != Ordering::Equal).map(|d| d.detail);
+        match self.lights[i].against(&self.lights[j]) {
+            // Better lit, but clearly softer: that is for the person to weigh.
+            Ordering::Greater => lead.is_none_or(|l| l > -SOFT).then_some(Won::ByIssue),
+            Ordering::Less => None,
+            Ordering::Equal if d.is_none() => self.only_one_sharp(i, j).then_some(Won::ByIssue),
+            Ordering::Equal => lead.filter(|l| *l > 0.0).map(Won::BySharpness),
+        }
+    }
+
+    /// Blurred beyond recognition, a frame cannot be lined up with the others and still loses to every sharp one.
+    fn only_one_sharp(&self, i: usize, j: usize) -> bool {
+        let (Some(a), Some(b)) = (self.stack.summary(i), self.stack.summary(j)) else { return false };
+        nothing_sharp(b) && a.detail().is_some_and(|d| d > NOTHING_SHARP + SOFT)
+    }
+
+    fn decide(&self, sharpness: &Sharpness) -> (Best, Reason) {
+        let (read, of) = (self.stack.read(), self.stack.len());
+        if read < of {
+            return (Best::Unread, Reason::StillReading { read, of });
+        }
+        let Some(start) = sharpness.leader.filter(|_| read > 1) else { return (Best::Unread, Reason::OnlyOneRead) };
+        if self.stack.is_bracket() {
+            let sound: Vec<usize> = (0..of).filter(|i| self.frames[*i].issues.is_empty()).collect();
+            return (Best::Tied(if sound.is_empty() { (0..of).collect() } else { sound }), Reason::Bracket);
+        }
+        let (leader, against, won) = self.climb(start, &sharpness.against);
+        if against.iter().all(Option::is_none) && won.iter().all(Option::is_none) {
+            let alike = incomparable(self.stack, leader) == Gap::NoDetail;
+            return (Best::Unread, if alike { Reason::NoDetail } else { Reason::NotAlike { tied: 0 } });
+        }
+        let level = self.level(leader, &won);
+        if level.len() == 1 {
+            return self.one_left(leader, &won);
+        }
+        // Eyes that may be closed only narrow a tie down: what is left is still not measurably better.
+        let open: Vec<usize> = level.iter().copied().filter(|i| !self.shut(*i)).collect();
+        if open.len() == 1 {
+            let issue = (level.len() == of).then_some(Issue::EyesClosed);
+            return (Best::Tied(open), Reason::OthersHaveIssues { issue, over: of - 1 });
+        }
+        let tied = if open.is_empty() { level } else { open };
+        let count = tied.len();
+        let reason = if tied.iter().any(|i| *i != leader && against[*i].is_none()) {
+            Reason::NotAlike { tied: count }
+        } else if tied.iter().any(|i| against[*i].is_some_and(|d| d.elsewhere)) {
+            Reason::FocusMoved { tied: count }
+        } else {
+            Reason::TooClose { tied: count }
+        };
+        (Best::Tied(tied), reason)
+    }
+
+    /// Starts from the sharpest frame and moves to any that beats it, until none does.
+    fn climb(&self, start: usize, first: &[Option<Delta>]) -> (usize, Vec<Option<Delta>>, Vec<Option<Won>>) {
+        let count = self.stack.len();
+        let mut leader = start;
+        let mut against = first.to_vec();
+        let mut been = vec![leader];
+        while let Some(next) = (0..count).filter(|i| *i != leader).find(|i| self.beats(*i, leader, against[*i].map(Delta::turned)).is_some()) {
+            if been.contains(&next) || been.len() > 12 {
+                // Going round in circles means that no frame is best.
+                return (leader, against, vec![None; count]);
             }
-            // Going round in circles means that no frame is best.
-            Some(_) => return (leader, against, vec![None; stack.len()]),
-            None => break,
+            leader = next;
+            been.push(next);
+            against = self.stack.against(leader);
         }
+        let won = (0..count).map(|i| if i == leader { None } else { self.beats(leader, i, against[i]) }).collect();
+        (leader, against, won)
     }
-    let won = (0..stack.len()).map(|i| if i == leader { None } else { beats(leader, i, against[i].as_ref(), lights) }).collect();
-    (leader, against, won)
-}
 
-fn why(leader: usize, won: &[Option<Won>], frames: &[FrameVerdict]) -> Reason {
-    let leads: Vec<f32> = won.iter().filter_map(|w| if let Some(Won::BySharpness(d)) = w { Some(*d) } else { None }).collect();
-    if let Some(least) = leads.iter().copied().reduce(f32::min) {
-        let percent = (least >= SOFT / 2.0).then(|| (((least / 2.0).exp() - 1.0) * 100.0).round().min(99.0) as u8);
-        return Reason::Sharper { percent, over: leads.len() };
+    /// The frames nobody beats: the leader and those it does not beat, without any that has a problem another of them is far
+    /// from having.
+    fn level(&self, leader: usize, won: &[Option<Won>]) -> Vec<usize> {
+        let level: Vec<usize> = (0..won.len()).filter(|i| *i == leader || won[*i].is_none()).collect();
+        let kept: Vec<usize> = level.iter().copied().filter(|i| *i == leader || !level.iter().any(|j| self.better_lit(*j, *i))).collect();
+        // Being the last one left is no proof of beating the others.
+        if kept.len() == 1 { level } else { kept }
     }
-    let mut theirs = frames.iter().enumerate().filter(|(i, _)| *i != leader).map(|(_, f)| f.issues.first().copied());
-    let first = theirs.next().flatten();
-    let issue = first.filter(|_| theirs.all(|i| i == first));
-    Reason::OthersHaveIssues { issue, over: won.iter().flatten().count() }
+
+    /// The leader beats every other frame.
+    fn one_left(&self, leader: usize, won: &[Option<Won>]) -> (Best, Reason) {
+        if self.shut(leader) {
+            // The sharpest may have closed eyes. A frame that is only a little softer may be the better photo.
+            let near = |i: usize| !self.shut(i) && matches!(won[i], Some(Won::BySharpness(d)) if d < SOFT);
+            let tied: Vec<usize> = (0..won.len()).filter(|i| *i == leader || near(*i)).collect();
+            if tied.len() > 1 {
+                let count = tied.len();
+                return (Best::Tied(tied), Reason::TooClose { tied: count });
+            }
+        }
+        (Best::Clear(leader), self.why(leader, won))
+    }
+
+    fn why(&self, leader: usize, won: &[Option<Won>]) -> Reason {
+        let leads: Vec<f32> = won.iter().filter_map(|w| if let Some(Won::BySharpness(d)) = w { Some(*d) } else { None }).collect();
+        if let Some(least) = leads.iter().copied().reduce(f32::min) {
+            let percent = (least >= SOFT / 2.0).then(|| (((least / 2.0).exp() - 1.0) * 100.0).round().min(99.0) as u8);
+            return Reason::Sharper { percent, over: leads.len() };
+        }
+        let mut theirs = (0..won.len()).filter(|i| *i != leader).map(|i| self.lights[i].issues().next().or(self.frames[i].issues.first().copied()));
+        let first = theirs.next().flatten();
+        let issue = first.filter(|_| theirs.all(|i| i == first));
+        Reason::OthersHaveIssues { issue, over: won.len() - 1 }
+    }
 }

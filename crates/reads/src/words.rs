@@ -48,15 +48,19 @@ fn reason(reason: Reason, others: usize) -> Phrase {
         Reason::Sharper { over, .. } => Phrase { text: "Sharper than {n} others, and the rest have problems", args: vec![("n", over)] },
         Reason::OthersHaveIssues { issue, .. } => Phrase::plain(match issue {
             Some(Issue::EyesClosed) => "Eyes may be closed in the others",
+            Some(Issue::SoftSubject | Issue::SoftFrame) => "The others are soft",
             Some(Issue::BlownFace) => "Faces are blown out in the others",
             Some(Issue::BlownArea) => "More is blown out in the others",
             Some(Issue::TooDark) => "The others are too dark",
             Some(Issue::TooBright) => "The others are too bright",
-            _ => "The others have problems",
+            _ => "The others are softer or may have problems",
         }),
         Reason::TooClose { .. } => Phrase::plain("Too close to call"),
         Reason::FocusMoved { .. } => Phrase::plain("Sharp in different places"),
-        Reason::NotAlike => Phrase::plain("Too different to compare"),
+        Reason::NotAlike { tied: 0 } => Phrase::plain("Too different to compare"),
+        Reason::NotAlike { .. } => Phrase::plain("Some are too different to compare"),
+        Reason::NoDetail => Phrase::plain(gap(Gap::NoDetail)),
+        Reason::Bracket => Phrase::plain("Exposure bracket"),
         Reason::StillReading { read: 0, .. } => Phrase::plain(gap(Gap::NoRead)),
         Reason::StillReading { read, of } => Phrase { text: "{n} of {total} read", args: vec![("n", read), ("total", of)] },
         Reason::OnlyOneRead => Phrase::plain(gap(Gap::Alone)),
@@ -65,6 +69,8 @@ fn reason(reason: Reason, others: usize) -> Phrase {
 
 const BEST: &str = "Best";
 const TIED: &str = "Tied";
+const BRACKET: &str = "Bracket";
+const DIFFERENT: &str = "Different";
 const SOFTER: &str = "Softer";
 const BEHIND: &str = "Behind";
 
@@ -73,7 +79,11 @@ pub fn standing(v: &Verdict, frame: usize) -> &'static str {
     let Some(f) = v.frames.get(frame) else { return gap(Gap::NoRead) };
     match &v.best {
         Best::Clear(best) if *best == frame => BEST,
-        Best::Tied(tied) if tied.contains(&frame) && f.issues.is_empty() => TIED,
+        Best::Tied(tied) if tied.contains(&frame) && f.issues.is_empty() => match (v.reason, f.focus.gap) {
+            (Reason::Bracket, _) => BRACKET,
+            (_, Some(Gap::Different)) => DIFFERENT,
+            _ => TIED,
+        },
         _ => match (f.issues.first(), f.standing, f.focus.gap) {
             (Some(issue), ..) => short(*issue),
             (None, Some(s), _) if s < 1.0 => SOFTER,
@@ -89,7 +99,7 @@ pub fn short(issue: Issue) -> &'static str {
     match issue {
         Issue::SoftSubject | Issue::SoftFrame => "Soft",
         Issue::CameraShake => "Shake",
-        Issue::SubjectMotion => "Moved",
+        Issue::SubjectMotion => "Motion",
         Issue::BlownFace | Issue::BlownArea => "Blown out",
         Issue::TooDark => "Dark",
         Issue::TooBright => "Bright",
@@ -100,12 +110,12 @@ pub fn short(issue: Issue) -> &'static str {
 /// The same problem in full.
 pub fn issue(issue: Issue) -> &'static str {
     match issue {
-        Issue::SoftSubject => "The subject is out of focus",
+        Issue::SoftSubject => "The subject is soft",
         Issue::SoftFrame => "The photo is soft",
         Issue::CameraShake => "The camera moved",
-        Issue::SubjectMotion => "The subject moved",
+        Issue::SubjectMotion => "Blurred by movement",
         Issue::BlownFace => "A face is blown out in the preview",
-        Issue::BlownArea => "A large area is blown out in the preview",
+        Issue::BlownArea => "An area is blown out in the preview",
         Issue::TooDark => "Too dark",
         Issue::TooBright => "Too bright",
         Issue::EyesClosed => "Eyes may be closed",
@@ -115,15 +125,19 @@ pub fn issue(issue: Issue) -> &'static str {
 /// Why something could not be said.
 pub fn gap(gap: Gap) -> &'static str {
     match gap {
-        Gap::NoRead => "No read yet",
+        Gap::NoRead => "Not analyzed yet",
         Gap::Alone => "Nothing to compare it with",
         Gap::SmallPicture => "The preview is too small to judge",
         Gap::NoDetail => "Nothing to judge focus by",
+        Gap::FocusMoved => "Sharp in a different place",
+        Gap::Bracket => "Exposed differently on purpose",
         Gap::Different => "Too different from the others to compare",
         Gap::NeedsPixels => "Close; open the stack for a full read",
         Gap::Unclear => "Softer, but the cause is not clear",
+        Gap::Moved => "Motion blur hides the focus",
         Gap::NoLandmarks => "Eyes not found",
         Gap::TooSmall => "Too small to read",
+        Gap::TooSoft => "Too soft to read the eyes",
         Gap::TurnedAway => "Turned away",
         Gap::TooFewFrames => "Too few photos of this person",
         Gap::SameInAll => "Eyes look the same in every photo",
@@ -176,7 +190,7 @@ pub fn cue(about: About, cue: Cue) -> &'static str {
         (About::Eyes, Level::Poor) => "Eyes may be closed",
         (About::Facing, Level::Good) => "Facing the camera",
         (About::Facing, Level::Fair) => "Turned a little",
-        (About::Facing, Level::Poor) => "Looking away",
+        (About::Facing, Level::Poor) => "Turned away",
         (About::FaceLight, Level::Good) => "Light is fine",
         (About::FaceLight, Level::Fair) => "Light is a little off",
         (About::FaceLight, Level::Poor) => "Too dark or blown out",
@@ -199,22 +213,23 @@ pub fn version(version: Version) -> Option<&'static str> {
     match version {
         Version::Best => Some("Best version of this face"),
         Version::Shared => Some("One of the best versions of this face"),
-        Version::Behind => Some("There is a better version of this face"),
+        Version::Behind => Some("There may be a better version of this face"),
         Version::Unknown => None,
     }
 }
 
-pub const BIGGER_SMILE: &str = "Bigger smile than in the others";
+pub const BIGGER_SMILE: &str = "May be smiling more than in most others";
 
 /// Every template there is, once each: what a translation has to cover.
 pub fn all() -> Vec<&'static str> {
     const LEVELS: [Level; 3] = [Level::Good, Level::Fair, Level::Poor];
     let sharper = |over| Reason::Sharper { percent: None, over };
     let still = |read| Reason::StillReading { read, of: 3 };
-    let plain = [sharper(1), sharper(2), sharper(3), still(1), Reason::TooClose { tied: 2 }, Reason::FocusMoved { tied: 2 }, Reason::NotAlike];
+    let ties = [Reason::TooClose { tied: 2 }, Reason::FocusMoved { tied: 2 }, Reason::NotAlike { tied: 0 }, Reason::NotAlike { tied: 2 }];
+    let plain = ties.into_iter().chain([sharper(1), sharper(2), sharper(3), still(1), Reason::NoDetail, Reason::Bracket]);
     let problems = Issue::ALL.iter().map(|i| Some(*i)).chain([None]).map(|issue| Reason::OthersHaveIssues { issue, over: 3 });
-    let mut out: Vec<&'static str> = plain.into_iter().chain(problems).map(|r| reason(r, 3).text).collect();
-    out.extend([reason(sharper(1), 1).text, NO_FACES, EARLY, BEST, TIED, SOFTER, BEHIND, BIGGER_SMILE]);
+    let mut out: Vec<&'static str> = plain.chain(problems).map(|r| reason(r, 3).text).collect();
+    out.extend([reason(sharper(1), 1).text, NO_FACES, EARLY, BEST, TIED, BRACKET, DIFFERENT, SOFTER, BEHIND, BIGGER_SMILE]);
     out.extend(Issue::ALL.iter().flat_map(|i| [short(*i), issue(*i)]));
     out.extend(Gap::ALL.iter().map(|g| gap(*g)));
     out.extend(About::ALL.iter().flat_map(|a| LEVELS.map(|l| cue(*a, Cue::is(l))).into_iter().chain([name(*a)])));
