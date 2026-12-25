@@ -91,7 +91,7 @@ struct Checkpoint {
     outcomes: BTreeMap<Outcome, u64>,
 }
 
-fn locked_store(s: &Session) -> Result<FsStore> {
+pub(super) fn locked_store(s: &Session) -> Result<FsStore> {
     let lib = s.library.as_ref().filter(|l| l.on_disk).ok_or_else(|| err("a native library must be open"))?;
     let folder =
         lib.lock.as_ref().filter(|l| l.held()).and_then(|l| l.folder()).ok_or_else(|| err("an exclusive native library lock is required"))?;
@@ -129,7 +129,7 @@ fn chunks(root: &mut FsStore, create: bool) -> Result<FsStore> {
     FsStore::open(at).map_err(err)
 }
 
-fn token() -> String {
+pub(super) fn token() -> String {
     lightcraft_catalog::lock::LockOwner::this_process(crate::product::PROGRAM).token
 }
 

@@ -35,6 +35,14 @@ fn bounded(params: &Value, key: &str, default: u64, max: u64, command: &str) -> 
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(query "archive.cleanupPlan", "Preview Archive Cleanup", [], None, "{ids?: [rejected photo ids]} → exact catalog preview; no execution", native, |s,p| {
+            let ids=match p.get("ids") {
+                None=>None,
+                Some(Value::Array(ids))=>Some(ids.iter().map(|v|v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(||bad("archive.cleanupPlan","ids must be photo numbers"))).collect::<Result<std::collections::BTreeSet<_>>>()?),
+                Some(_)=>return Err(bad("archive.cleanupPlan","ids must be a list of photo numbers")),
+            };
+            crate::archive::cleanup::preview(s,ids)
+        }),
         cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592}", native, |s,p| {
             let action=optional(p,"action","archive.verify")?.unwrap_or("state");
             match action {

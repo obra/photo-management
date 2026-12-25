@@ -79,6 +79,7 @@ pub const DATA_FOLDERS: &[&str] = &[
     crate::denoise::DIR,
     INGESTS,
     "archive-verify",
+    "archive-cleanup",
 ];
 
 /// The folder of the records of imports (`ingest.start`).
