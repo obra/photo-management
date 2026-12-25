@@ -2117,7 +2117,18 @@ fn imported_people_require_format_1002_before_appending() {
     let mut meta = catalog.photo(id).unwrap().meta.clone();
     meta.confirmed_people.push(crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() });
     let op = Op::SetMeta { id, meta: Box::new(meta) };
-    assert!(journal.append(&[op]).is_err());
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
     let rated = Op::SetRating { id, rating: 4 };
     assert!(journal.append(&[rated]).is_ok());
+    drop(journal);
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(1001), 1));
+    assert_eq!(snapshot_version(&files), 1002);
+    assert!(catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_,catalog,_) = Journal::open(Box::new(files)).unwrap();
+    let photo=catalog.photo(id).unwrap();
+    assert_eq!(photo.rating,4);
+    assert_eq!(photo.meta.confirmed_people,vec![crate::ConfirmedPerson{name:"Ada".into(),source_id:"old-ada".into()}]);
 }

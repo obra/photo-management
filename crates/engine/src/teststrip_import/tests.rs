@@ -89,15 +89,31 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
             },
         ],
     );
+    let source_bytes = std::fs::read(&source).unwrap();
+    let existing_bytes = std::fs::read(&existing).unwrap();
+    let new_bytes = std::fs::read(&new).unwrap();
+    let revision = s.catalog.revision;
+    let next = (s.catalog.next_photo_id(), s.catalog.next_album_id());
+    let undo_len = s.undo.len();
     let preview = s.execute(COMMAND, &json!({"path":source})).unwrap();
     assert_eq!(
         (preview["preview"].as_bool(), preview["added"].as_u64(), preview["changed"].as_u64(), preview["missing"].as_u64()),
         (Some(true), Some(1), Some(1), Some(1))
     );
     assert_eq!(s.catalog.len(), 1);
+    assert_eq!(s.catalog.revision, revision);
+    assert_eq!((s.catalog.next_photo_id(), s.catalog.next_album_id()), next);
+    assert_eq!(s.undo.len(), undo_len);
+    assert_eq!(s.catalog.albums().count(), 0);
     assert!(s.catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
+    assert!(s.execute(COMMAND, &json!({"path":source,"preview":false,"udpateExisting":true})).is_err());
+    assert_eq!(s.catalog.revision, revision);
     let applied = s.execute(COMMAND, &json!({"path":source,"preview":false})).unwrap();
     assert_eq!(applied["added"], 1);
+    let mut expected = preview.clone();
+    expected["preview"] = json!(false);
+    assert_eq!(applied, expected, "unchanged input must produce the same precise plan");
+    assert_eq!(s.undo.len(), undo_len + 1);
     assert_eq!(s.catalog.len(), 2);
     let first = s.catalog.photo(id).unwrap();
     assert_eq!((first.rating, first.flag), (4, Flag::Pick));
@@ -122,6 +138,9 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.catalog.len(), 2);
     assert_eq!(std::fs::read(existing_sidecar).unwrap(), sentinel);
+    assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+    assert_eq!(std::fs::read(existing).unwrap(), existing_bytes);
+    assert_eq!(std::fs::read(new).unwrap(), new_bytes);
     assert!(!dir.join("new.xmp").exists() && !dir.join("new.jpg.xmp").exists());
 }
 
@@ -389,4 +408,45 @@ fn missing_current_quick_identity_is_probed_or_refused_not_assumed() {
         assert_eq!(result["failed"], if matched { 0 } else { 1 });
         assert_eq!(s.catalog.photo(id).unwrap().rating, if matched { 4 } else { 0 });
     }
+}
+
+#[test]
+fn rerun_recovers_missing_photos_but_does_not_replace_user_album_membership() {
+    let dir=TestDir::new("oldlib-rerun");
+    let db=dir.join("old.sqlite");
+    let first=dir.join("one.jpg");
+    let missing=dir.join("two.jpg");
+    jpeg(&first);
+    fixture::write(&db,&[
+        Table{name:"assets",columns:ASSETS,rows:vec![
+            row("a",&first,json!({"rating":3}),0,None,None),
+            row("b",&missing,json!({"rating":5}),0,None,None),
+        ]},
+        Table{name:"asset_sets",columns:"id TEXT PRIMARY KEY, name TEXT, membership_json TEXT",rows:vec![
+            vec![text("set-a"),text("Keepers"),text(r#"{"manual":{"_0":[{"rawValue":"a"},{"rawValue":"b"}]}}"#)]
+        ]},
+    ]);
+    let mut s=Session::new();
+    let initial=s.execute(COMMAND,&json!({"path":db,"preview":false})).unwrap();
+    assert_eq!((initial["added"].as_u64(),initial["missing"].as_u64()),(Some(1),Some(1)));
+    let album=s.catalog.albums().next().unwrap().id;
+    let photo=s.catalog.photos().next().unwrap().id;
+    assert_eq!(s.catalog.album(album).unwrap().photos,vec![photo]);
+    // A newer user edit must win even after the missing original appears.
+    s.commit("User album edit",Op::SetAlbumPhotos{id:album,photos:vec![]}).unwrap();
+    jpeg(&missing);
+    let plan=s.execute(COMMAND,&json!({"path":db})).unwrap();
+    assert_eq!(plan["added"],1);
+    assert_eq!(plan["missing"],0);
+    assert_eq!(plan["albums"],0);
+    assert!(plan["warnings"].as_array().unwrap().iter().any(|warning|warning.as_str().unwrap().contains("earlier imported album")));
+    assert_eq!(s.catalog.len(),1);
+    let result=s.execute(COMMAND,&json!({"path":db,"preview":false})).unwrap();
+    assert_eq!(result["added"],1);
+    assert_eq!(s.catalog.len(),2);
+    assert!(s.catalog.album(album).unwrap().photos.is_empty());
+    assert_eq!(s.catalog.albums().count(),1);
+    s.execute("edit.undo",&json!({})).unwrap();
+    assert_eq!(s.catalog.len(),1);
+    assert!(s.catalog.album(album).unwrap().photos.is_empty());
 }

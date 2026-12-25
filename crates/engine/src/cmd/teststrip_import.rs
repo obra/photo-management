@@ -7,6 +7,10 @@ const C: &str = "library.importTeststrip";
 #[cfg(not(target_arch = "wasm32"))]
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     use std::path::PathBuf;
+    let fields = p.as_object().ok_or_else(|| super::bad(C, "parameters must be an object"))?;
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "preview" | "updateExisting" | "detailsOffset" | "detailsLimit")) {
+        return Err(super::bad(C, format!("unknown parameter {key}")));
+    }
     let read_bool = |name: &str, default: bool| -> Result<bool> {
         match p.get(name) {
             None => Ok(default),
