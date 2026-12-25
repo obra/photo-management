@@ -654,7 +654,7 @@ fn counts_agree(c: &Catalog) -> std::result::Result<(), TestCaseError> {
     let counted = c.library_counts();
     let flagged = |flag| library.iter().filter(|p| p.flag == flag).count();
     prop_assert_eq!((counted.total, counted.picks, counted.rejects), (library.len(), flagged(Flag::Pick), flagged(Flag::Reject)));
-    prop_assert_eq!(counted.deleted, c.photos().filter(|p| p.deleted).count());
+    prop_assert_eq!(counted.deleted, c.photos().filter(|p| p.deleted && c.companion_of(p.id).is_none()).count());
 
     let values = |of: fn(&Meta) -> &String| {
         let mut n: std::collections::BTreeMap<String, usize> = Default::default();
