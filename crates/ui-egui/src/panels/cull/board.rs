@@ -1,7 +1,7 @@
 //! Board and backlog. A page commits only fully presented and current rows.
 use super::{Mode, State, action, button, command, contextual};
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
-use egui::{RichText, Ui, vec2};
+use egui::{Ui, vec2};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -214,7 +214,8 @@ pub(super) fn backlog(app: &mut LightcraftApp) {
     let summary = app.run("backlog.summary", json!({})).unwrap_or_default();
     let days = app.run("backlog.days", json!({})).unwrap_or_default();
     let shoots = app.run("backlog.shoots", json!({})).unwrap_or_default();
-    app.cull_view.backlog = json!({"summary":summary,"days":days["days"],"shoots":shoots["shoots"]});
+    app.cull_view.calendar = super::calendar::Calendar::from_json(&days["days"]);
+    app.cull_view.backlog = json!({"summary":summary,"shoots":shoots["shoots"]});
 }
 pub(super) fn start_sitting(app: &mut LightcraftApp) {
     if let Some(r) = command(app, "backlog.sitting", json!({"minutes":10,"observedOnly":true})) {
@@ -231,14 +232,13 @@ fn adopt_run(app: &mut LightcraftApp, r: Value) {
         ..Default::default()
     };
 }
-fn day(app: &mut LightcraftApp, day: &str) {
+pub(super) fn day(app: &mut LightcraftApp, day: &str) {
     if let Some(r) = command(app, "backlog.day", json!({"day":day,"observedOnly":true})) {
         adopt_run(app, r);
     }
 }
 pub(super) fn show_backlog(app: &mut LightcraftApp, ui: &mut Ui) {
     let data = std::mem::take(&mut app.cull_view.backlog);
-    let t = Tokens::get(ui.ctx());
     let undone = data["summary"]["undecided"].as_u64().unwrap_or(0);
     let rejected = data["summary"]["total"]["rejectedBytes"].as_u64().unwrap_or(0);
     ui.heading(tr("Not culled yet"));
@@ -260,35 +260,7 @@ pub(super) fn show_backlog(app: &mut LightcraftApp, ui: &mut Ui) {
             app.cull_view.mode = Mode::Stage;
         }
     });
-    ui.label(tr("Days with photos · brighter means more undecided"));
-    let days = data["days"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let cols = ((ui.available_width() / 86.0).floor() as usize).clamp(3, 16);
-    egui::ScrollArea::vertical().id_salt("cull-calendar").show_rows(ui, 52.0, days.len().div_ceil(cols), |ui, range| {
-        for r in range {
-            ui.horizontal(|ui| {
-                for entry in days.iter().skip(r * cols).take(cols) {
-                    let Some(date) = entry["day"].as_str() else {
-                        continue;
-                    };
-                    let count = entry["photos"].as_u64().unwrap_or(0);
-                    let undecided = entry["undecided"].as_u64().unwrap_or(0);
-                    let fraction = if count > 0 { undecided as f32 / count as f32 } else { 0.0 };
-                    let fill = t.cell.lerp_to_gamma(t.accent, fraction * 0.35);
-                    let text = format!("{date}\n{undecided}/{count}");
-                    let resp = ui.add_sized([82.0, 44.0], egui::Button::new(RichText::new(text).monospace().small()).fill(fill));
-                    if super::release_pointer_focus(&resp.on_hover_text(format!(
-                        "{date}: {count} {} · {undecided} {}",
-                        tr("photos"),
-                        tr("undecided")
-                    )))
-                    .clicked()
-                    {
-                        day(app, date);
-                    }
-                }
-            });
-        }
-    });
+    super::calendar::show(app, ui);
     if app.cull_view.mode == Mode::Backlog && app.cull_view.backlog.is_null() {
         app.cull_view.backlog = data;
     }

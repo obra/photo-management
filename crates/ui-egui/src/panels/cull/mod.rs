@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::{LightcraftApp, i18n::tr, state::ViewMode, theme::Tokens};
 
 mod board;
+mod calendar;
 mod keys;
 mod pictures;
 mod reads;
@@ -133,6 +134,7 @@ pub(crate) struct State {
     board: Value,
     board_cursor: (usize, usize),
     backlog: Value,
+    calendar: calendar::Calendar,
     busy: bool,
 }
 impl Default for State {
@@ -160,6 +162,7 @@ impl Default for State {
             board: Value::Null,
             board_cursor: (0, 0),
             backlog: Value::Null,
+            calendar: calendar::Calendar::default(),
             busy: false,
         }
     }
@@ -415,7 +418,13 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
             app.cull_view.message = None;
         }
         Mode::Board => board::commit(app),
-        Mode::Backlog => board::start_sitting(app),
+        Mode::Backlog => {
+            if let Some(day) = app.cull_view.calendar.chosen_day() {
+                board::day(app, &day);
+            } else {
+                board::start_sitting(app);
+            }
+        }
         Mode::End => {
             app.cull_view.mode = Mode::Stage;
             action(app, "cull.scope", json!({"scope":"undecided","fromStart":true}));
@@ -460,11 +469,18 @@ fn strip_window(current: usize, len: usize, width: f32) -> std::ops::Range<usize
 
 pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     if app.session.cull_run.is_none() {
-        if let Err(e) = enter(app, &json!({})) {
-            app.cull_view.message = Some(e);
-            ui.label(tr("No photos to cull"));
-            return;
-        }
+        ui.vertical_centered(|ui| {
+            ui.heading(tr("Cull this source"));
+            if button(ui, "Start culling", "Make a run from the selected source") {
+                if let Err(e) = enter(app, &json!({"sourceOnly":true})) {
+                    app.cull_view.message = Some(e);
+                }
+            }
+            if let Some(e) = &app.cull_view.message {
+                ui.label(e);
+            }
+        });
+        return;
     }
     // A local view must not reuse textures or a pending gesture after changing libraries.
     let Some(initial) = snapshot(app) else { return };

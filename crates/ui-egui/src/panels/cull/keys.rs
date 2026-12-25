@@ -201,6 +201,10 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
                     app.cull_view.armed = None;
                     continue;
                 }
+                if modifiers.is_none() && app.cull_view.mode == Mode::Backlog && super::calendar::key(app, key) {
+                    app.cull_view.armed = None;
+                    continue;
+                }
                 if !modifiers.command && !modifiers.ctrl && !modifiers.alt && app.cull_view.mode == Mode::Board && super::board::key(app, key) {
                     app.cull_view.armed = None;
                     continue;
