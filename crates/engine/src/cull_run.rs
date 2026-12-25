@@ -182,6 +182,9 @@ impl Session {
         }
         let keys: Vec<u64> = ids.iter().map(|id| self.catalog.shown_for(*id).0).collect();
         let stops = self.catalog.stops().restrict_to(&keys);
+        if self.xmp.auto_write {
+            self.catalog.warm_sidecar_stems();
+        }
         self.start_cull_stops(stops, name, source, restart)
     }
 

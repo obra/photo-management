@@ -52,7 +52,7 @@ pub use columns::{GearCounts, LibraryCounts};
 pub use dates::{DateRun, GroupBy};
 pub use folders::{FolderNode, FolderRecord};
 use index::file_path;
-pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
+pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key, sidecar_stem_key};
 pub use journal::{Journal, LoadReport, PersistStats, SnapshotPolicy, SnapshotTiming};
 pub use keywords::KeywordNode;
 use lightcraft_develop::{DenoiseModelPin, DevelopSettings};

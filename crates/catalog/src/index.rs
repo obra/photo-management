@@ -38,6 +38,8 @@ pub(crate) struct Indexes {
     /// File name, lower-cased ([`file_name_index_key`]) → the photos whose file has it (same
     /// states as `folders`).
     names: OnceLock<HashMap<String, HashSet<PhotoId>>>,
+    /// Sidecar stem key, matching the engine's naming policy.
+    stems: OnceLock<HashMap<String, Vec<PhotoId>>>,
     /// The library's keywords, and the photos that have them.
     keywords: OnceLock<KeywordIndex>,
     /// Deepest listed keyword with synonyms. Zero avoids any work per photo
@@ -73,6 +75,7 @@ impl std::fmt::Debug for Indexes {
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
+            .field("stems", &self.stems.get().map(HashMap::len))
             .field("keywords", &keywords)
             .finish()
     }
@@ -149,6 +152,19 @@ impl Indexes {
         }
         if let Some(m) = self.names.get_mut() {
             rekey(m, id, old.and_then(file_name_index_key), new.and_then(file_name_index_key));
+        }
+        if let Some(index) = self.stems.get_mut() {
+            if let Some(key) = old.map(sidecar_stem_key)
+                && let Some(ids) = index.get_mut(&key)
+            {
+                ids.retain(|p| *p != id);
+                if ids.is_empty() {
+                    index.remove(&key);
+                }
+            }
+            if let Some(key) = new.map(sidecar_stem_key) {
+                index.entry(key).or_default().push(id);
+            }
         }
     }
 
@@ -323,6 +339,19 @@ pub fn folder_index_key(folder: &str) -> String {
 pub fn file_name_index_key(path: &str) -> Option<String> {
     // `/` and `\` both separate on every platform (a catalog can move between them), as for the folder key
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty() && *n != "." && *n != "..").map(str::to_lowercase)
+}
+
+/// The exact stem-sidecar key, case-insensitive to protect files on any volume.
+pub fn sidecar_stem_key(path: &str) -> String {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let windows =
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2])) || (b.len() >= 2 && sep(b[0]) && sep(b[1]) && path.contains('\\'));
+    if windows && path.contains('\\') {
+        std::path::Path::new(&path.replace('\\', "/")).with_extension("xmp").to_string_lossy().to_lowercase()
+    } else {
+        std::path::Path::new(path).with_extension("xmp").to_string_lossy().to_lowercase()
+    }
 }
 
 /// The path of a photo's file (`None` for a demo scene).
@@ -604,6 +633,29 @@ impl Catalog {
     /// about one set entry per photo.
     pub fn photos_named_any_case(&self, name_lower: &str) -> Vec<PhotoId> {
         sorted(self.index.names.get_or_init(|| self.file_index("name", file_name_index_key)).get(name_lower))
+    }
+
+    /// Build once, then keep the sidecar stem index up to date as files move.
+    /// Calling this when opening an auto-write cull run keeps the first key fast.
+    pub fn warm_sidecar_stems(&self) {
+        let _ = self.sidecar_stems();
+    }
+
+    fn sidecar_stems(&self) -> &HashMap<String, Vec<PhotoId>> {
+        self.index.stems.get_or_init(|| {
+            let mut index: HashMap<String, Vec<PhotoId>> = HashMap::new();
+            for photo in self.photos() {
+                if let Some(path) = file_path(&photo.source) {
+                    index.entry(sidecar_stem_key(path)).or_default().push(photo.id);
+                }
+            }
+            index
+        })
+    }
+
+    /// Find all files mapped to the same case-folded stem sidecar.
+    pub fn photos_with_sidecar_stem(&self, key: &str) -> &[PhotoId] {
+        self.sidecar_stems().get(key).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn synonym_depth(&self) -> usize {

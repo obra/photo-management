@@ -1319,7 +1319,7 @@ fn sidecar_contents(
 /// synchronization; issue #4466), and files that share a stem must share a key whatever their spelling. A POSIX
 /// path keeps a `\` as the character it is there: part of a name, not a separator (review of #4467).
 fn stem_key(original: &str) -> String {
-    sidecar_path(&separators_folded(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
+    lightcraft_catalog::sidecar_stem_key(original)
 }
 
 /// A path written the Windows way: a drive (`C:\`, `C:/`) or a UNC share (`\\server`, or `//server` spelled with a `\`
@@ -1581,8 +1581,8 @@ impl StemOwners {
     }
 
     /// The owners of the stems photos `ids` map to: all that naming those photos needs. The
-    /// library is passed over once, and only files of those stems are looked at closer, so a
-    /// sidecar written for one photo does not cost a table of the whole library.
+    /// Sidecar stems are indexed by the catalog and updated as paths move; a sidecar write
+    /// looks up only files whose stem could own the packet.
     pub(crate) fn among(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> StemOwners {
         let wanted: std::collections::HashSet<String> =
             ids.iter().filter_map(|id| cat.photo(*id)).filter_map(|p| file_path(p)).map(stem_key).collect();
@@ -1594,23 +1594,27 @@ impl StemOwners {
 
     /// The owners of the shared stems in `wanted`.
     fn where_wanted(cat: &lightcraft_catalog::Catalog, wanted: &std::collections::HashSet<String>) -> StemOwners {
-        // per stem: (raw first, then file name, then id) of the best candidate; and how many
-        let mut best: HashMap<String, (Rank, PhotoId, usize)> = HashMap::new();
-        let mut key = String::new();
-        for p in cat.photos().filter(|p| p.copy_of.is_none()) {
-            let Some(path) = file_path(p) else { continue };
-            stem_key_into(&mut key, path);
-            if !wanted.contains(key.as_str()) {
-                continue;
+        let mut owners = HashMap::new();
+        for key in wanted {
+            let mut candidates = cat
+                .photos_with_sidecar_stem(key)
+                .iter()
+                .filter_map(|id| cat.photo(*id))
+                .filter(|photo| photo.copy_of.is_none())
+                .filter_map(|photo| Some((rank_of(file_path(photo)?, photo.kind, photo.id.0), photo.id)));
+            let Some(mut best) = candidates.next() else { continue };
+            let Some(second) = candidates.next() else { continue };
+            if second.0 < best.0 {
+                best = second;
             }
-            let rank = rank_of(path, p.kind, p.id.0);
-            let e = best.entry(key.clone()).or_insert_with(|| (rank.clone(), p.id, 0));
-            e.2 += 1;
-            if rank < e.0 {
-                (e.0, e.1) = (rank, p.id);
+            for candidate in candidates {
+                if candidate.0 < best.0 {
+                    best = candidate;
+                }
             }
+            owners.insert(key.clone(), best.1);
         }
-        StemOwners(best.into_iter().filter(|(_, v)| v.2 > 1).map(|(k, v)| (k, v.1)).collect())
+        StemOwners(owners)
     }
 
     /// Whether photo `p` may read the shared stem sidecar of its stem: no other file owns it.
