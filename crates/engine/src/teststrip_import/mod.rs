@@ -273,6 +273,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     }
     let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| crate::walk::LibraryFolder::new(&l.dir));
     let disk = Files::default();
+    let mut default_denoiser = None;
     let mut next = s.catalog.next_photo_id().0;
     let mut ops = Vec::new();
     let mut by_old: HashMap<String, PhotoId> = HashMap::new();
@@ -414,6 +415,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         photo.quick_hash = Some(probe.quick_hash);
         photo.modified = stat.modified;
         project(s, &mut photo, asset, &people, update_existing, true);
+        s.pin_import_denoisers(&mut photo, &mut default_denoiser);
         by_old.insert(asset.id.clone(), id);
         by_path.entry(path_key).or_default().push(id);
         assigned.insert(id);
