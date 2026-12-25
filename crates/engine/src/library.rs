@@ -754,7 +754,7 @@ struct SettingsLoad {
 pub enum LibraryWarningKind {
     /// Opening (or a later snapshot) upgraded the library; the files it was are kept.
     Upgraded,
-    /// The `catalog.lock` couldn't be taken.
+    /// Compatibility warning kind from earlier builds; writable native opens now refuse an unheld lock.
     Unlocked,
     /// A settings file was damaged, unreadable, or partly unusable.
     Settings,
