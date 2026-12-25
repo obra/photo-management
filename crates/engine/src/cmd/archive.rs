@@ -45,9 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(read "archive.storage", "Archive Storage", [], None, "{by?: volume|folder|kind|flag, inspectPaths?: 1..1000} → {groups, total, physicalBytes, reclaimableBytes}", native, |s,p| {
             let by = optional(p,"by","archive.storage")?.unwrap_or("volume");
-            if !matches!(by, "volume" | "folder" | "kind" | "flag") {
-                return Err(bad("archive.storage", "by must be volume, folder, kind or flag"));
-            }
+            let by = crate::archive::inventory::GroupBy::parse(by).ok_or_else(|| bad("archive.storage", "by must be volume, folder, kind or flag"))?;
             let inspect = p.get("inspectPaths").map(|n| {
                 n.as_u64().filter(|n| (1..=1000).contains(n)).map(|n| n as usize).ok_or_else(|| bad("archive.storage", "inspectPaths must be 1..1000"))
             }).transpose()?;

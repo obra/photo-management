@@ -133,7 +133,7 @@ pub fn volumes(s: &mut Session, inspect: bool, candidates: &[PathBuf]) -> Value 
             json!({"root":root.path, "volumeId":root.mark, "status":state, "remountCandidates":remounts, "counts":group.finish()})
         })
         .collect();
-    json!({"volumes":rows,"inspected":inspect,"catalogOnly":true,"note":"Mount identity is not file identity; remount candidates do not change catalog paths."})
+    json!({"volumes":rows,"inspected":inspect,"catalogOnly":!inspect,"note":"Mount identity is not file identity; remount candidates do not change catalog paths."})
 }
 
 #[cfg(unix)]
@@ -208,8 +208,29 @@ fn observe(paths: BTreeMap<String, Root>, _limit: usize, _mark: &impl Fn(&Path) 
     json!({"supported":false,"totalPaths":paths.len(),"note":"Physical metadata accounting is not implemented on this platform."})
 }
 
-pub fn storage(s: &mut Session, by: &str, inspect: Option<usize>) -> Value {
-    let imports = if by == "volume" || inspect.is_some() { ingest::archive_marks(s) } else { BTreeMap::new() };
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GroupBy {
+    Volume,
+    Folder,
+    Kind,
+    Flag,
+}
+
+impl GroupBy {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "volume" => Some(Self::Volume),
+            "folder" => Some(Self::Folder),
+            "kind" => Some(Self::Kind),
+            "flag" => Some(Self::Flag),
+            _ => None,
+        }
+    }
+}
+
+pub fn storage(s: &mut Session, by: GroupBy, inspect: Option<usize>) -> Value {
+    let imports = if by == GroupBy::Volume || inspect.is_some() { ingest::archive_marks(s) } else { BTreeMap::new() };
     let mut total = Group::default();
     let mut groups = BTreeMap::<String, Group>::new();
     let mut paths = BTreeMap::new();
@@ -228,17 +249,16 @@ pub fn storage(s: &mut Session, by: &str, inspect: Option<usize>) -> Value {
                 .or_insert(root);
         }
         let key = match by {
-            "volume" => {
+            GroupBy::Volume => {
                 let r = root(p, &imports);
                 r.mark.unwrap_or_else(|| format!("unidentified:{}", r.path))
             }
-            "folder" => match &p.source {
+            GroupBy::Folder => match &p.source {
                 Source::File { path } => Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Unknown path".into()),
                 _ => "Non-file source".into(),
             },
-            "kind" => format!("{:?}", p.kind).to_lowercase(),
-            "flag" => format!("{:?}", p.flag).to_lowercase(),
-            _ => unreachable!("validated grouping"),
+            GroupBy::Kind => format!("{:?}", p.kind).to_lowercase(),
+            GroupBy::Flag => format!("{:?}", p.flag).to_lowercase(),
         };
         groups.entry(key).or_default().add(p);
         total.add(p);
