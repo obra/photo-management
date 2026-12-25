@@ -456,3 +456,26 @@ fn rerun_recovers_missing_photos_but_does_not_replace_user_album_membership() {
     assert_eq!(s.catalog.len(), 1);
     assert!(s.catalog.album(album).unwrap().photos.is_empty());
 }
+
+#[test]
+fn prepared_import_applies_only_to_the_same_catalog_revision() {
+    let dir=TestDir::new("oldlib-prepared");
+    let db=dir.join("old.sqlite");
+    let photo=dir.join("a.jpg");
+    jpeg(&photo);
+    fixture::write(&db,&[Table{name:"assets",columns:ASSETS,rows:vec![row("a",&photo,json!({"rating":4}),0,None,None)]}]);
+    let mut s=Session::new();
+    let cancel=std::sync::atomic::AtomicBool::new(false);
+    let prepared=prepare_job(&s,db.clone(),false,0,200)(&cancel).unwrap();
+    assert!(s.catalog.is_empty());
+    assert_eq!(prepared.report()["added"],1);
+    let id=s.catalog.alloc_photo_id();
+    s.commit("different photo",Op::AddPhoto{photo:Box::new(Photo::new(id,Source::File{path:"/synthetic-other.jpg".into()},"other","JPEG",1,1,"then"))}).unwrap();
+    assert!(apply_prepared(&mut s,prepared).is_err());
+    assert_eq!(s.catalog.len(),1);
+    let prepared=prepare_job(&s,db,false,0,200)(&cancel).unwrap();
+    assert_eq!(apply_prepared(&mut s,prepared).unwrap()["added"],1);
+    assert_eq!(s.catalog.len(),2);
+    s.execute("edit.undo",&json!({})).unwrap();
+    assert_eq!(s.catalog.len(),1);
+}
