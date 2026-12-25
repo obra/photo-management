@@ -15,6 +15,10 @@ pub enum LibrarySource {
     RecentlyDeleted,
     /// Photos with picks.
     Picks,
+    Rejects,
+    NotCulled,
+    /// Photos added by this archive import (not its duplicates/already-here).
+    Import(u32),
     /// A folder on disk ([`crate::Session::browse`]): its files, added to the library or not.
     Folder,
     /// Photos whose original file can't be found (`library.missing`).
@@ -61,6 +65,19 @@ impl LibrarySource {
             LibrarySource::Album(a) => f.album = Some(*a),
             LibrarySource::RecentlyDeleted => f.deleted = true,
             LibrarySource::Picks => f.flag = Some(lightcraft_catalog::Flag::Pick),
+            LibrarySource::Rejects | LibrarySource::NotCulled => {
+                let flag = if *self == LibrarySource::Rejects { lightcraft_catalog::Flag::Reject } else { lightcraft_catalog::Flag::None };
+                // An incompatible user filter is genuinely empty, not silently overridden.
+                if f.flag.is_some_and(|existing| existing != flag) || (!f.flags.is_empty() && !f.flags.contains(&flag)) {
+                    f.only_none = true;
+                } else {
+                    f.flag = Some(flag);
+                }
+            }
+            LibrarySource::Import(id) => {
+                let membership = format!("import:{id}");
+                f.text = if f.text.trim().is_empty() { membership } else { format!("({}) AND {membership}", f.text) };
+            }
             // the folder itself is filled in by the session (it holds the path)
             LibrarySource::Folder | LibrarySource::Missing | LibrarySource::LibraryFolder => {}
         }
@@ -74,6 +91,9 @@ impl LibrarySource {
             LibrarySource::Album(a) => cat.album(*a).map(|a| a.name.clone()).unwrap_or_else(|| "Album".into()),
             LibrarySource::RecentlyDeleted => "Recently Deleted".into(),
             LibrarySource::Picks => "Picks".into(),
+            LibrarySource::Rejects => "Rejects".into(),
+            LibrarySource::NotCulled => "Not culled yet".into(),
+            LibrarySource::Import(id) => format!("Import {id}"),
             LibrarySource::Folder => "Folder".into(),
             LibrarySource::LibraryFolder => "Folder".into(),
             LibrarySource::Missing => "Missing Photos".into(),
@@ -307,25 +327,26 @@ mod selection_state_tests {
 mod shell_source_tests {
     use super::*;
     use crate::Session;
-    use lightcraft_catalog::{Photo,Source,Op,Flag};
+    use lightcraft_catalog::{Flag, Op, Photo, Source};
     use serde_json::json;
     #[test]
     fn import_and_decision_sources_do_not_replace_the_users_filter() {
-        let mut s=Session::new();
-        for (i,name,flag,ingest) in [(1,"red.jpg",Flag::Reject,7),(2,"red-two.jpg",Flag::None,7),(3,"blue.jpg",Flag::Pick,8)] {
-            let mut p=Photo::new(PhotoId(i),Source::Demo{scene:0},name,"JPEG",48,32,"then");
-            p.flag=flag;p.ingest=Some(ingest);
-            s.catalog.apply(Op::AddPhoto{photo:Box::new(p)}).unwrap();
+        let mut s = Session::new();
+        for (i, name, flag, ingest) in [(1, "red.jpg", Flag::Reject, 7), (2, "red-two.jpg", Flag::None, 7), (3, "blue.jpg", Flag::Pick, 8)] {
+            let mut p = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, name, "JPEG", 48, 32, "then");
+            p.flag = flag;
+            p.ingest = Some(ingest);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         }
-        s.execute("library.filter",&json!({"text":"red"})).unwrap();
-        s.execute("library.source",&json!({"kind":"rejects"})).unwrap();
-        assert_eq!(s.filter.text,"red");
+        s.execute("library.filter", &json!({"text":"red"})).unwrap();
+        s.execute("library.source", &json!({"kind":"rejects"})).unwrap();
+        assert_eq!(s.filter.text, "red");
         assert_eq!(s.visible(), &[PhotoId(1)]);
-        s.execute("library.source",&json!({"kind":"notCulled"})).unwrap();
-        assert_eq!(s.filter.text,"red");
+        s.execute("library.source", &json!({"kind":"notCulled"})).unwrap();
+        assert_eq!(s.filter.text, "red");
         assert_eq!(s.visible(), &[PhotoId(2)]);
-        s.execute("library.source",&json!({"kind":"import","id":7})).unwrap();
-        assert_eq!(s.filter.text,"red");
-        assert_eq!(s.visible().len(),2);
+        s.execute("library.source", &json!({"kind":"import","id":7})).unwrap();
+        assert_eq!(s.filter.text, "red");
+        assert_eq!(s.visible().len(), 2);
     }
 }

@@ -189,7 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Source",
             [],
             None,
-            "{kind: all|recentlyAdded|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
+            "{kind: all|recentlyAdded|album|recentlyDeleted|picks|rejects|notCulled|import|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
             always,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("all");
@@ -198,6 +198,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     "recentlyAdded" => LibrarySource::RecentlyAdded,
                     "recentlyDeleted" => LibrarySource::RecentlyDeleted,
                     "picks" => LibrarySource::Picks,
+                    "rejects" => LibrarySource::Rejects,
+                    "notCulled" => LibrarySource::NotCulled,
+                    "import" => {
+                        let id = p
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .and_then(|id| u32::try_from(id).ok())
+                            .filter(|id| *id > 0)
+                            .ok_or_else(|| bad("library.source", "import requires a positive integer import id"))?;
+                        LibrarySource::Import(id)
+                    }
                     "missing" => LibrarySource::Missing,
                     "album" => {
                         let a = album_param(p, "id", "library.source")?;

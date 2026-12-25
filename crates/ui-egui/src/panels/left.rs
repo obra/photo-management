@@ -80,6 +80,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         sidebar_title(app, ui);
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
+        let rejects=counts.rejects;
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
@@ -99,8 +100,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
                 SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
-                SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
+                SideRow::new("notCulled", "image", crate::i18n::tr("Not culled yet")).count(Some(total.saturating_sub(picks+rejects))),
                 SideRow::new("picks", "flag", crate::i18n::tr("Picks")).count(Some(picks)),
+                SideRow::new("rejects", "flag", crate::i18n::tr("Rejects")).count(Some(rejects)),
+                SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
             ];
             if missing > 0 || src == LibrarySource::Missing {
                 sources.push(SideRow::new("missing", "folder", crate::i18n::tr("Missing Photos")).count(Some(missing)));
@@ -110,6 +113,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 LibrarySource::All => Some("all"),
                 LibrarySource::RecentlyAdded => Some("recentlyAdded"),
                 LibrarySource::Picks => Some("picks"),
+                LibrarySource::Rejects => Some("rejects"),
+                LibrarySource::NotCulled => Some("notCulled"),
                 LibrarySource::Missing => Some("missing"),
                 LibrarySource::RecentlyDeleted => Some("recentlyDeleted"),
                 _ => None,
@@ -124,6 +129,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
             }
+            crate::shell_nav::import_sources(app,ui);
             if src == LibrarySource::Missing && missing > 0 && kde_mount {
                 ui.scope(|ui| {
                     ui.set_max_width(viewport.width());
