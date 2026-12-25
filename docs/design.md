@@ -50,7 +50,7 @@ Interface words: photos (never "assets" or "images"), "Not analyzed yet", "too c
 L1  cull    stops, the run, prefetch order, board pages, backlog, taste          pure; ids are u64
 L1  reads   focus, motion, exposure, look-alike hash, alignment, stack verdicts  pure; pixels in, facts out
 L3  catalog columns, stop index, raw+JPEG pairs, segmented storage               1M photos
-L3  preview pack files for thumbnails and cull previews
+L3  preview pack files for thumbnails and cull previews (section 4.5)
 L4  engine  cull.* reads.* archive.* commands, reads worker, stores, ingest
 L5  ui-egui the Cull view, review board, backlog, sources and lenses, archive views
 ```
@@ -118,6 +118,37 @@ a stack are in capture order even when the library is shown newest first.
 came after. Teststrip numbers its formats from 1001, so neither app can misread the other's library. Everything that can be measured or made again
 (previews, reads, look-alike hashes, checksums, the record of imports) is kept beside the catalog in files of its own, keyed by what
 the photo was when first seen (`Photo::quick_hash`, else `content_hash`), and never on the photo record.
+
+### 4.5 Preview packs
+
+`lightcraft_preview::pack` keeps a million thumbnails and the cull previews in a few files of some 256 MB each, in a folder of their own.
+Finding one touches no disk; reading one is one positioned read, checked against its checksum and its key.
+
+```rust
+pub enum Kind { Thumb, Cull }                            // each with packs, a budget and a version of its own
+pub enum Class { Rest, Recent, Keep, Run }               // what goes first when room runs out: the lowest, then the longest unused
+impl PackStore {                                         // every method takes &self, from any thread
+    pub fn open(dir: &Path, options: &Options) -> Result<PackStore, OpenError>;
+    pub fn access(&self) -> Access;                      // ReadWrite, or ReadOnly(InUse | DiskFull | Closed | Retired | Failed)
+    pub fn contains(&self, kind: Kind, key: Hash128) -> bool;                    // no disk access
+    pub fn get(&self, kind: Kind, key: Hash128) -> Option<Picture>;
+    pub fn get_many(&self, kind: Kind, keys: &[Hash128], each: impl FnMut(usize, Option<Picture>));   // in disk order
+    pub fn put(&self, kind: Kind, key: Hash128, size: (u32, u32), bytes: &[u8], class: Class) -> Result<(), PackError>;
+    pub fn remove(&self, kind: Kind, keys: &[Hash128]) -> Result<usize, PackError>;
+    pub fn set_class(&self, kind: Kind, keys: &[Hash128], class: Class) -> usize;
+    pub fn room(&self, kind: Kind, class: Class) -> Room;                        // what fits, and what would make way
+    pub fn tidy(&self, bytes: usize) -> Result<Tidied, PackError>;               // one small step of upkeep, for a worker
+}
+```
+
+- A key names one content: another rendering of a photo has another key. Changing what makes a kind's pictures means a new `version`,
+  which drops that kind and leaves the other alone.
+- When a kind's budget is used up, a put drops what matters least, up to its own class and never above; when that is not enough it says
+  `NoRoom` and drops nothing. A worker that makes pictures ahead of need stops when `room().free` runs out.
+- The packs are the truth and the index file a shortcut: it can be lost, old, or damaged. A crash costs the picture being written.
+- Whatever is damaged or gone on disk is a miss, `contains` says so from then on, and the picture is made again. It is never another
+  photo's picture. A folder that is merely away (an unplugged drive, a closed gate) costs nothing.
+- One process writes. Another one that opens the folder reads what is there; what is moved or dropped later is a miss to it.
 
 ## 5. `lightcraft-cull` (L1, pure)
 
