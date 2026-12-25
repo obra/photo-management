@@ -988,7 +988,7 @@ fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() 
     s.catalog.apply(Op::SetRating { id: b, rating: 1 }).unwrap();
     s.execute("library.filter", &json!({"rating": 5})).unwrap();
     // A selection retained by a source change or restored by undo may name hidden photos.
-    s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
+    s.selection = crate::Selection { ids: vec![a, b].into(), active: Some(a) };
     s.execute("photo.rate", &json!({"rating": 4})).unwrap();
     assert_eq!(s.catalog.photo(a).unwrap().rating, 4);
     assert_eq!(s.catalog.photo(b).unwrap().rating, 1);
@@ -1109,7 +1109,7 @@ fn stop_fold_is_view_state_and_whole_reject_is_explicit() {
     let folded = s.visible_cloned();
     assert_eq!(folded.len(), before.len() - 1);
     let (lead, hidden) = if folded.contains(&a) { (a, b) } else { (b, a) };
-    s.selection = crate::Selection { ids: vec![lead, hidden], active: Some(lead) };
+    s.selection = crate::Selection { ids: vec![lead, hidden].into(), active: Some(lead) };
     s.execute("photo.reject", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(lead).unwrap().flag, Flag::Reject);
     assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::None);

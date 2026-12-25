@@ -60,7 +60,7 @@ fn explicit_ids_active_fallback_advance_and_errors() {
     let mut s = session().unwrap();
     s.execute("photo.cycleFlag", &json!({"ids": [4]})).unwrap();
     assert_eq!(flags(&s), [Flag::None, Flag::Pick, Flag::Reject, Flag::Pick]);
-    s.selection = Selection { ids: vec![], active: Some(PhotoId(2)) };
+    s.selection = Selection { ids: vec![].into(), active: Some(PhotoId(2)) };
     s.execute("photo.cycleFlag", &json!({})).unwrap();
     assert_eq!(flags(&s)[1], Flag::Reject);
     s.execute("photo.cycleFlag", &json!({"advance": true})).unwrap();

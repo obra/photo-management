@@ -1817,7 +1817,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
+                let ids: Vec<PhotoId> = s.selection.ids.to_vec().into_iter().filter(|x| *x != id).collect();
                 let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history

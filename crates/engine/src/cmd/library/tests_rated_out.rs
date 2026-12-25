@@ -89,7 +89,7 @@ fn several_photos_rated_out_go_on_after_the_active_one() {
     s.execute("library.filter", &json!({"rating": 1, "ratingOp": "atLeast"})).unwrap();
     s.execute("library.select", &json!({"ids": [29, 30], "active": 29})).unwrap();
     s.execute("photo.decreaseRating", &json!({})).unwrap();
-    assert_eq!(s.selection, Selection { ids: vec![PhotoId(30)], active: Some(PhotoId(30)) });
+    assert_eq!(s.selection, Selection { ids: vec![PhotoId(30)].into(), active: Some(PhotoId(30)) });
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn named_photos_and_a_held_view_keep_the_selection() {
     let mut s = one_star().unwrap();
     s.execute("library.select", &json!({"ids": [5, 6], "active": 6})).unwrap();
     s.execute("photo.rate", &json!({"ids": [6], "rating": 0})).unwrap();
-    assert_eq!(s.selection, Selection { ids: vec![PhotoId(5), PhotoId(6)], active: Some(PhotoId(6)) });
+    assert_eq!(s.selection, Selection { ids: vec![PhotoId(5), PhotoId(6)].into(), active: Some(PhotoId(6)) });
     // A held view keeps the photo, so the selection stays with it
     let mut s = one_star().unwrap();
     s.execute("library.holdView", &json!({"on": true})).unwrap();

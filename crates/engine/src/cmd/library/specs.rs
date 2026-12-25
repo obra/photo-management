@@ -650,19 +650,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         // a repeated id is one photo: keep the first of each, in the order given
                         let mut seen = std::collections::HashSet::with_capacity(ids.len());
                         let ids: Vec<PhotoId> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
-                        s.selection = Selection { active: active.or(ids.first().copied()), ids };
+                        s.selection = Selection { active: active.or(ids.first().copied()), ids: ids.into() };
                     }
                     "add" => {
-                        for id in ids {
-                            if !s.selection.contains(id) {
-                                s.selection.ids.push(id);
-                            }
-                            s.selection.active = Some(id);
+                        let active = ids.last().copied();
+                        s.selection.ids.extend(ids);
+                        if active.is_some() {
+                            s.selection.active = active;
                         }
                     }
                     "toggle" => ids.into_iter().for_each(|id| s.selection.toggle(id)),
                     "range" => {
-                        let vis = s.visible_cloned();
+                        let vis = s.visible_shared().1;
                         if let Some(id) = ids.first() {
                             s.selection.extend_to(*id, &vis);
                         }
@@ -676,14 +675,14 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("library.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, |s, _| {
             let vis = s.visible_cloned();
-            s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
+            s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis.into() };
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
         cmd!("library.invertSelection", "Invert Selection", ["Edit"], None, "{} — invert among visible photos", always, |s, _| {
             s.end_interaction()?;
             let selected: std::collections::HashSet<_> = s.visible_selected().into_iter().collect();
             let ids: Vec<_> = s.visible().iter().copied().filter(|id| !selected.contains(id)).collect();
-            s.selection = Selection { active: ids.first().copied(), ids };
+            s.selection = Selection { active: ids.first().copied(), ids: ids.into() };
             s.active_mask = None;
             s.active_spot = None;
             Ok(json!({"selected": s.selection.ids.len()}))

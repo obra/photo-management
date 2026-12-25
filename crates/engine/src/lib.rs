@@ -123,7 +123,7 @@ use lightcraft_catalog::{Aspects, Catalog, CatalogError, Filter, Flag, Listing, 
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionIds, SelectionState, filter_chips};
 pub use {lightcraft_catalog as catalog, lightcraft_develop as develop, lightcraft_gpu as gpu, lightcraft_pipeline as pipeline};
 
 #[derive(Debug, thiserror::Error)]
@@ -2279,7 +2279,7 @@ impl Session {
             return;
         }
         if !self.selection.contains(id) {
-            self.selection = Selection { ids: vec![id], active: Some(id) };
+            self.selection = Selection { ids: vec![id].into(), active: Some(id) };
         } else {
             self.selection.active = Some(id);
         }

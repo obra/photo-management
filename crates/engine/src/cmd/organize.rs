@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = str_param(p, "name").filter(|n| !n.trim().is_empty());
                 let made = virtual_copies(s, &targets, name)?;
                 if let Some(last) = made.last() {
-                    s.selection = Selection { ids: made.clone(), active: Some(*last) };
+                    s.selection = Selection { ids: made.clone().into(), active: Some(*last) };
                 }
                 Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
             }

@@ -598,7 +598,7 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     }
     not_made.extend(ids.map(|id| json!({"id": id.0})));
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
-    s.selection = crate::Selection { active: new.first().copied(), ids: new };
+    s.selection = crate::Selection { active: new.first().copied(), ids: new.into() };
     let first = copies.first().cloned().unwrap_or(Value::Null);
     let mut result = stacked_result(
         json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}),
@@ -1155,7 +1155,7 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.merge_undo(made.len(), "Duplicate");
     if let Some(last) = made.last() {
-        s.selection = crate::Selection { ids: made.clone(), active: Some(*last) };
+        s.selection = crate::Selection { ids: made.clone().into(), active: Some(*last) };
     }
     Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
@@ -1661,7 +1661,7 @@ mod tests {
         ph.as_shot_wb = Some((6500.0, 0.0));
         assert!(!ph.relative_wb());
         s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
-        s.selection.ids = vec![id];
+        s.selection.ids = vec![id].into();
         s.selection.active = Some(id);
         s.media.smart_dir = Some(smart_dir.to_path_buf());
         let online = Arc::new(AtomicBool::new(true));

@@ -376,7 +376,7 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
 
     app.ui.second_window = true;
     app.ui.second_view = crate::state::SecondView::Compare;
-    app.session.selection.ids = vec![active, cold];
+    app.session.selection.ids = vec![active, cold].into();
     app.ui.second_compare = Some((active, cold));
     minimized(&mut app);
     assert_eq!(held(&app, cold), (true, true), "the second window's compare pair is in use");
@@ -390,7 +390,7 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
     assert_eq!(app.ui.second_compare, Some((active, cold)));
     tick(&mut app, Some(false), Some(false));
     app.ui.second_compare = None;
-    app.session.selection.ids = vec![active];
+    app.session.selection.ids = vec![active].into();
 
     // A Loupe locked on, or pointing at, a photo other than the active one keeps that photo.
     app.ui.second_view = crate::state::SecondView::Loupe;
@@ -409,11 +409,11 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
 
     // The main Survey's tiles are in use, not only its active photo.
     app.ui.view = ViewMode::Survey;
-    app.session.selection.ids = vec![active, cold];
+    app.session.selection.ids = vec![active, cold].into();
     minimized(&mut app);
     assert_eq!(held(&app, cold), (true, true), "a Survey tile is in use");
     tick(&mut app, Some(false), Some(false));
-    app.session.selection.ids = vec![active];
+    app.session.selection.ids = vec![active].into();
 
     app.ui.view = ViewMode::Reference;
     app.ui.reference = Some(cold.0);

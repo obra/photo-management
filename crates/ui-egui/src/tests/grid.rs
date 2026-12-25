@@ -266,7 +266,7 @@ fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.session.catalog.stack_of(top).unwrap().collapsed, "a click on an unselected stack's badge toggles it");
-    assert_eq!((h.app.session.selection.ids.clone(), h.app.session.selection.active), (vec![loose], Some(loose)), "and leaves the selection alone");
+    assert_eq!((h.app.session.selection.ids.to_vec(), h.app.session.selection.active), (vec![loose], Some(loose)), "and leaves the selection alone");
 }
 
 /// What the grid shows (its date runs, and each cell's shape) is what a grid made afresh for the

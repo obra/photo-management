@@ -251,7 +251,7 @@ fn reload_of_a_selection_runs_in_the_background() {
     let dir = Dir(std::env::temp_dir().join(format!("lc-ui-reload-sel-{}", std::process::id())));
     let (mut app, id) = app_with_stale_photo(&dir.0);
     let ctx = egui::Context::default();
-    app.session.selection = lightcraft_engine::Selection { ids: vec![id], active: Some(id) };
+    app.session.selection = lightcraft_engine::Selection { ids: vec![id].into(), active: Some(id) };
     let r = app.run("photo.reload", json!({})).unwrap();
     assert_eq!(r, json!({"background": true, "count": 1}));
     assert!(app.tasks.is_running(crate::reload::LABEL));

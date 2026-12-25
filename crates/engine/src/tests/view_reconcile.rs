@@ -145,7 +145,7 @@ fn the_target_album_follows_the_album() {
     let id = run(&mut s, "album.create", json!({"name": "Target"}))["id"].as_u64().unwrap();
     run(&mut s, "album.setTarget", json!({"id": id}));
     run(&mut s, "album.delete", json!({"id": id}));
-    s.selection.ids = vec![PhotoId(1)];
+    s.selection.ids = vec![PhotoId(1)].into();
     let r = run(&mut s, "album.toggleTarget", json!({}));
     assert_ne!(r["album"].as_u64(), Some(id));
     assert_eq!(s.catalog.quick_collection().map(|a| a.0), r["album"].as_u64(), "the Quick Collection took it");
@@ -156,7 +156,7 @@ fn the_target_album_follows_the_album() {
         }
     }
     assert!(s.catalog.album(AlbumId(id)).is_some());
-    s.selection.ids = vec![PhotoId(2)];
+    s.selection.ids = vec![PhotoId(2)].into();
     assert_eq!(run(&mut s, "album.toggleTarget", json!({}))["album"].as_u64(), Some(id));
 }
 
@@ -250,7 +250,7 @@ fn a_selected_photo_that_is_gone_is_acted_on_nowhere() {
     let late = s.catalog.alloc_photo_id();
     let p = Photo::new(late, Source::Demo { scene: 1 }, "late.jpg", "JPEG", 60, 40, "2026-02-01T10:00:00");
     s.commit("Add Photo", Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    s.selection.ids = vec![PhotoId(1), late];
+    s.selection.ids = vec![PhotoId(1), late].into();
     s.selection.active = Some(late);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.catalog.photo(late).is_none());
@@ -269,12 +269,12 @@ fn a_selected_photo_that_is_gone_is_acted_on_nowhere() {
 fn photos_that_go_and_come_back_are_selected_as_before() {
     let mut s = Session::new();
     photos(&mut s, 3);
-    s.selection.ids = vec![PhotoId(1), PhotoId(3)];
+    s.selection.ids = vec![PhotoId(1), PhotoId(3)].into();
     s.selection.active = Some(PhotoId(3));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.catalog.photo(PhotoId(3)).is_none());
     run(&mut s, "edit.redo", json!({}));
-    assert_eq!((s.selection.ids.clone(), s.active()), (vec![PhotoId(1), PhotoId(3)], Some(PhotoId(3))));
+    assert_eq!((s.selection.ids.to_vec(), s.active()), (vec![PhotoId(1), PhotoId(3)], Some(PhotoId(3))));
 }
 
 /// Another library's albums have the same numbers: what named an album here names nothing there.
@@ -324,7 +324,7 @@ fn a_smart_album_says_when_the_album_it_shows_is_gone() {
     let mut s = Session::new();
     photos(&mut s, 3);
     let rome = run(&mut s, "album.create", json!({"name": "Rome"}))["id"].as_u64().unwrap();
-    s.selection.ids = vec![PhotoId(1), PhotoId(2)];
+    s.selection.ids = vec![PhotoId(1), PhotoId(2)].into();
     run(&mut s, "album.addPhotos", json!({"id": rome, "ids": [1, 2]}));
     show(&mut s, rome);
     let saved = run(&mut s, "album.createSmart", json!({"name": "Rome view"}));
@@ -407,7 +407,7 @@ fn a_selection_of_photos_that_are_gone_is_no_selection() {
     let late = s.catalog.alloc_photo_id();
     let p = Photo::new(late, Source::Demo { scene: 1 }, "late.jpg", "JPEG", 60, 40, "2026-02-01T10:00:00");
     s.commit("Add Photo", Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    s.selection.ids = vec![late];
+    s.selection.ids = vec![late].into();
     s.selection.active = Some(late);
     run(&mut s, "edit.undo", json!({}));
     let (steps, redo) = (s.undo.len(), s.redo.len());
@@ -431,7 +431,7 @@ fn a_selection_of_photos_that_are_gone_is_no_selection() {
     assert_eq!(s.active(), Some(late));
     // photos named outright (a drag of the selection onto an album) that aren't there are left out
     run(&mut s, "edit.undo", json!({}));
-    s.selection.ids = vec![PhotoId(1), late];
+    s.selection.ids = vec![PhotoId(1), late].into();
     let r = run(&mut s, "album.addPhotos", json!({"id": album, "ids": [1, late.0]}));
     assert_eq!(r["added"], 1);
     assert_eq!(s.catalog.album(AlbumId(album)).unwrap().photos, [PhotoId(1)]);
@@ -444,7 +444,7 @@ fn naming_only_photos_that_are_gone_adds_nothing_and_records_nothing() {
     let mut s = Session::new();
     photos(&mut s, 2);
     let album = run(&mut s, "album.create", json!({"name": "Kept"}))["id"].as_u64().unwrap();
-    s.selection.ids = vec![PhotoId(1)];
+    s.selection.ids = vec![PhotoId(1)].into();
     s.selection.active = Some(PhotoId(1));
     let (steps, redo) = (s.undo.len(), s.redo.len());
     let r = run(&mut s, "album.addPhotos", json!({"id": album, "ids": [9999]}));
@@ -462,7 +462,7 @@ fn a_live_active_photo_does_not_stand_in_for_a_selection_that_is_gone() {
     let late = s.catalog.alloc_photo_id();
     let p = Photo::new(late, Source::Demo { scene: 1 }, "late.jpg", "JPEG", 60, 40, "2026-02-01T10:00:00");
     s.commit("Add Photo", Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    s.selection.ids = vec![late];
+    s.selection.ids = vec![late].into();
     s.selection.active = Some(PhotoId(1));
     assert!(crate::cmd::has_selection(&s).is_ok());
     run(&mut s, "edit.undo", json!({}));
@@ -480,7 +480,7 @@ fn a_shown_album_that_only_changes_stays_shown() {
     let folder = run(&mut s, "album.create", json!({"name": "Trips", "folder": true}))["id"].as_u64().unwrap();
     let id = run(&mut s, "album.create", json!({"name": "Rome"}))["id"].as_u64().unwrap();
     show(&mut s, id);
-    s.selection.ids = vec![PhotoId(1)];
+    s.selection.ids = vec![PhotoId(1)].into();
     run(&mut s, "album.addPhotos", json!({"id": id, "ids": [1]}));
     run(&mut s, "album.rename", json!({"id": id, "name": "Roma"}));
     run(&mut s, "album.move", json!({"id": id, "parent": folder}));

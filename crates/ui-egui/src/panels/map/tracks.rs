@@ -287,8 +287,8 @@ pub fn draw(app: &mut LightcraftApp, painter: &egui::Painter, t: &Tokens, canvas
 /// track changed.
 fn refresh_ticks(app: &mut LightcraftApp) {
     let sel = &app.session.selection.ids;
-    let hash = sel.iter().fold(sel.len() as u64, |h, id| h.rotate_left(7) ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let key = (app.session.map.track_generation, app.session.catalog.revision, hash);
+    let generation = sel.generation();
+    let key = (app.session.map.track_generation, app.session.catalog.revision, generation);
     if app.map_tracks.ticks_for == Some(key) {
         return;
     }

@@ -2771,7 +2771,7 @@ fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_co
     exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
     exec(&mut h, "view.compare", json!({}));
     crate::panels::compare::select_with_modifier(&mut h.app, ids[2], false).unwrap();
-    let selected = h.app.session.selection.ids.clone();
+    let selected = h.app.session.selection.ids.to_vec();
     assert_eq!(selected.len(), 3);
     for (view, pick) in [("survey", ids[1]), ("survey", ids[2]), ("compare", ids[0])] {
         exec(&mut h, "view.secondWindow", json!({"view":view}));

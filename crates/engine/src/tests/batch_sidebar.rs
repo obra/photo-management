@@ -54,7 +54,7 @@ fn parent_of(s: &Session, id: u64) -> Option<u64> {
 
 fn tag(s: &mut Session, id: u64, keywords: &[&str]) {
     // the command wants a selection to be enabled, whatever `ids` says
-    s.selection.ids = vec![PhotoId(id)];
+    s.selection.ids = vec![PhotoId(id)].into();
     s.execute("photo.setMeta", &json!({"ids": [id], "addKeywords": keywords})).unwrap();
     s.selection.ids.clear();
 }

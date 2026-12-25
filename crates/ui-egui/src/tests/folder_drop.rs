@@ -370,7 +370,7 @@ fn photos_that_leave_the_view_leave_the_selection() {
     assert_eq!(r["ok"], true, "{r}");
     let (beach, dunes) = (id_of(&h, "beach.png"), id_of(&h, "dunes.png"));
     h.app.session.selection =
-        lightcraft_engine::Selection { ids: vec![lightcraft_catalog::PhotoId(beach)], active: Some(lightcraft_catalog::PhotoId(beach)) };
+        lightcraft_engine::Selection { ids: vec![lightcraft_catalog::PhotoId(beach)].into(), active: Some(lightcraft_catalog::PhotoId(beach)) };
     for _ in 0..4 {
         h.step();
     }

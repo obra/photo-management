@@ -184,7 +184,7 @@ pub(super) fn show_in_folders(app: &mut LightcraftApp, ctx: &egui::Context, id: 
     // the row's own spelling (forward slashes): what its click hands `library.source`, and its id
     let path = crate::panels::left::folder_row_of(&tree, &dir).map(|n| n.path.clone()).ok_or("this photo's folder is not in Folders")?;
     let photo = id.or(app.session.selection.active);
-    let selected = app.session.selection.ids.clone();
+    let selected = app.session.selection.ids.to_vec();
     app.run("library.source", json!({"kind": "libraryFolder", "path": path}))?;
     app.ui.left_panel = true;
     app.ui.reveal_folder = Some(path.clone());

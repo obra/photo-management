@@ -75,7 +75,7 @@ fn a_local_only_selection_is_refused_and_leaves_add_to_album_off() {
 #[test]
 fn a_mixed_selection_skips_the_local_photos_and_says_how_many() {
     let (mut s, local, library) = browsed("mixed");
-    s.selection = Selection { ids: vec![local, library], active: Some(library) };
+    s.selection = Selection { ids: vec![local, library].into(), active: Some(library) };
     assert!(enabled(&s, "album.addPhotos"), "one library photo is enough");
     let r = s.execute("album.create", &json!({"name": "Trip", "addSelected": true})).unwrap();
     let album = AlbumId(r["id"].as_u64().unwrap());

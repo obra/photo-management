@@ -377,7 +377,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             })
             && label.is_none_or(|l| ph.label == l)
     };
-    let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
+    let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.to_vec() } else { Vec::new() };
     let mut selected: HashSet<_> = ids.iter().copied().collect();
     for &id in s.visible_shared().1.iter() {
         if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
@@ -386,7 +386,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active = s.selection.active.filter(|a| selected.contains(a)).or(ids.first().copied());
     let n = ids.len();
-    s.selection = Selection { ids, active };
+    s.selection = Selection { ids: ids.into(), active };
     Ok(json!({"selected": n}))
 }
 

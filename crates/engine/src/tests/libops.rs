@@ -788,7 +788,7 @@ fn capture_time_invalid_calendar_anchor_keeps_other_targets_and_redo() {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.commit("Earlier rating", Op::SetRating { id: peer, rating: 4 }).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
-        s.selection.ids = vec![PhotoId(1), peer];
+        s.selection.ids = vec![PhotoId(1), peer].into();
         s.selection.active = Some(PhotoId(1));
         let before = s.catalog.clone();
         let selection = s.selection.clone();

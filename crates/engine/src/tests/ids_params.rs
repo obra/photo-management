@@ -57,7 +57,7 @@ fn develop_set_refuses_ids_that_are_not_photo_ids() {
 #[test]
 fn library_select_refuses_ids_that_are_not_photo_ids() {
     let (mut s, vis, _) = session();
-    let before = s.selection.ids.clone();
+    let before = s.selection.ids.to_vec();
     for bad in BAD_IDS.map(|f| f()) {
         assert!(s.execute("library.select", &json!({"ids": bad})).is_err(), "{bad}");
         assert_eq!(s.selection.ids, before, "{bad} changed the selection");

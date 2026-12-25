@@ -317,10 +317,10 @@ fn auto_sync_carries_the_crop_rectangle_with_its_angle() {
     let mut s = Session::with_demo();
     let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
     let (a, b) = (ids[0], ids[1]);
-    s.selection = crate::Selection { ids: vec![b], active: Some(b) };
+    s.selection = crate::Selection { ids: vec![b].into(), active: Some(b) };
     s.execute("crop.straighten", &json!({"angle": 7.0})).unwrap();
     let b_angle = s.develop_of(b).unwrap().crop.geometry.angle;
-    s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
+    s.selection = crate::Selection { ids: vec![a, b].into(), active: Some(a) };
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
     assert_ne!(s.develop_of(a).unwrap().crop.geometry.angle, b_angle, "the angles differ");
     s.execute("crop.set", &json!({"rect": [0.2, 0.2, 0.7, 0.8]})).unwrap();
