@@ -52,6 +52,19 @@ your own):
 }
 ```
 
+### Before restoring desktop and persistent automation
+
+The public CLI restriction is a temporary safety boundary, not a claim that feature parity is
+complete. Restoring persistent or live MCP requires a capability-aware engine I/O layer covering
+catalog journals/segments, imported source paths, implicit XMP reads/writes, model/profile and
+cache paths, export naming and same-as-original destinations, merges, ingest, archive cleanup,
+trash, and every newly registered filesystem command. Check permission again at actual I/O and
+at each async worker, not only when parsing arguments. A persisted catalog can contain paths
+outside the negotiated roots; refuse those on every use and before exposing any file bytes. A
+remote desktop must bind roots to the authenticated automation session and refuse commands
+without that context. Until then, do not remove the CLI refusal or expose the internal generic
+backend to an MCP process.
+
 The rest of this document describes the shared engine and internal protocol, including
 capabilities not currently available through the public MCP entry point. A listed internal
 command or desktop mode is not an authorization to call it; the actual MCP tool list and

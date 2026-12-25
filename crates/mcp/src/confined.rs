@@ -15,7 +15,7 @@ use lightcraft_engine::{
     files, import,
 };
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, Dir, Mode, OFlags};
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde_json::{Value, json};
 
 use crate::{Backend, Headless, ToolResult, base64_encode, encode_image};
@@ -89,6 +89,10 @@ impl Root {
     fn open_file(&self, components: &[OsString]) -> Result<std::fs::File, String> {
         let (name, parent) = components.split_last().ok_or("an individual file is required")?;
         let dir = self.directory(parent)?;
+        let info = fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
+        if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile {
+            return Err("not an ordinary automation file (links and special files are refused)".into());
+        }
         let fd = fs::openat(&dir, name.as_os_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
             .map_err(error)?;
         let file = std::fs::File::from(fd);
@@ -214,6 +218,7 @@ impl Confined {
         let r = Arc::clone(&read);
         session.media.file_bytes = Some(Arc::new(move |path| r.read(path)));
         session.media.online_only = |_| false;
+        session.xmp.auto_write = false;
         Ok(Self { read, write, inner: Headless::new(session) })
     }
 
@@ -256,6 +261,9 @@ impl Confined {
             let id = self.inner.session.catalog.alloc_photo_id();
             let photo = import::photo_in_place(&self.inner.session, id, path.clone(), info, None, &Default::default(), &now);
             photos.push((id, Op::AddPhoto { photo: Box::new(photo) }));
+        }
+        if photos.is_empty() && !rejected.is_empty() {
+            return Err(format!("no readable photos in confined import: {}", json!(rejected)));
         }
         let ids: Vec<_> = photos.iter().map(|(id, _)| id.0).collect();
         if !photos.is_empty() {
