@@ -71,23 +71,35 @@ fn a_flash_that_did_not_fire_is_too_dark_but_a_bracket_is_not() {
     });
 }
 
+/// Equal frames of a scene that is dark by itself: no problem, no winner.
+fn nothing_wrong(frames: &[Frame], what: &str) {
+    let v = verdict(&frames.iter().collect::<Vec<_>>());
+    assert!(matches!(v.best, Best::Tied(_)) && v.frames.iter().all(|f| f.issues.is_empty()), "{what}: {v:?}");
+}
+
 #[test]
-fn darkness_that_belongs_to_the_scene_is_no_problem() {
-    // Night around a lit subject, and half of the picture in the shade, so that the framing decides which half is larger.
-    let mut night = painted(LANDSCAPE).clone();
-    night.light.iter_mut().for_each(|v| *v *= 0.002);
-    let night = night.with(painted(LANDSCAPE), (0.5, 0.5), (0.2, 0.35));
-    let mut half = painted(LANDSCAPE).clone();
-    let w = half.w;
-    half.light.iter_mut().enumerate().filter(|(i, _)| i % w < w / 2).for_each(|(_, v)| *v *= 0.06);
-    let scenes = [night, half];
+fn night_around_a_lit_subject_is_no_problem() {
+    // The middle brightness is one of the last few levels before black, or black.
     each(8, |i| {
         let mut rng = Rng::new(i);
-        let base = Shot::any(&mut rng);
-        let frames: Vec<Frame> = (0..4).map(|_| shoot(&scenes[i as usize % 2], base.again(&mut rng, 40.0))).collect();
-        let v = verdict(&frames.iter().collect::<Vec<_>>());
-        assert!(matches!(v.best, Best::Tied(_)) && v.frames.iter().all(|f| f.issues.is_empty()), "stack {i}: {v:?}");
+        let mut night = painted(LANDSCAPE).clone();
+        night.light.iter_mut().for_each(|v| *v *= 0.0004 * (1.0 + i as f32));
+        let night = night.with(painted(LANDSCAPE), (0.5, 0.5), (0.2, 0.35));
+        let base = Shot { grain: 0.002, ..Shot::any(&mut rng) };
+        let frames: Vec<Frame> = (0..5).map(|_| shoot(&night, base.again(&mut rng, 10.0))).collect();
+        nothing_wrong(&frames, &format!("stack {i}"));
     });
+}
+
+#[test]
+fn a_shadow_over_half_of_the_scene_is_no_problem() {
+    // The framing decides on which side of the shadow's edge the middle brightness falls.
+    let mut scene = Scene::blank(SIZE, 0.3);
+    scene.noise(&mut Rng::new(1), 300.0, 5.0, 0.3);
+    let w = scene.w;
+    scene.light.iter_mut().enumerate().filter(|(i, _)| i % w < w / 2).for_each(|(_, v)| *v *= 0.06);
+    let frames = [-40.0, -40.0, 40.0, -40.0].map(|dx| shoot(&scene, Shot { dx, seed: dx as u64, ..Shot::default() }));
+    nothing_wrong(&frames, "framed differently");
 }
 
 #[test]
