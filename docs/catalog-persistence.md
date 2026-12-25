@@ -35,7 +35,9 @@ open, on a drive without locks, never remove each other's files; the last to sav
 A segment that is missing, short or damaged stops the open with an error that names it and the photos in it
 (`CatalogError::Damaged`). Nothing is written then. `Journal::open_mended` is the way in: in the place of each file that
 can't be read comes the last whole one an earlier state has, and where there is none its photos are left out. All the rest is
-there, with every change in the log, and `LoadReport::lost` says what is as it was when, or gone. The library as it was
+there, with changes in the log replayed wherever their targets survive; even a batch that names a lost photo
+still replays its remaining changes. `LoadReport::failed` counts batches with at least one rejected change,
+and `LoadReport::lost` says what is as it was when, or gone. The library as it was
 found stays as an earlier state for a month, so a segment that turns up in a backup of the drive can be put back in its
 folder and that state opened.
 
@@ -52,6 +54,8 @@ than twice the library's own size and 256 MB (the newest two stay whatever they 
   state undoes the restore.
 
 They are on the library's own drive: they help against a mistake or a damaged file, not against losing the drive.
+Earlier states share unchanged segment files; if every state references a damaged segment there may be no usable
+copy of its photos. A separate copy of the library is still necessary.
 
 ## When the log is compacted
 

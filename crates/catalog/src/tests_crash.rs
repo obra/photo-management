@@ -513,7 +513,7 @@ fn mending_a_damaged_library_can_stop_anywhere() {
             }
         };
         same(&open_files(&files, true).2, &expected);
-        let kept = Journal::points(&mut Drive::holding(&files)).unwrap().into_iter().filter(|p| p.kept);
-        assert!(kept.last().is_some_and(|p| p.missing == 1), "what it was is kept");
+        let mut kept = Journal::points(&mut Drive::holding(&files)).unwrap().into_iter().filter(|p| p.kept);
+        assert!(kept.next_back().is_some_and(|p| p.missing == 1), "what it was is kept");
     });
 }

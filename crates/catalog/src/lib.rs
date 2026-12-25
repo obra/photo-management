@@ -1820,11 +1820,17 @@ impl Catalog {
     }
 
     /// [`Self::replay_op`] for a library that has lost photos ([`Journal::open_mended`]): a batch that names one of them
-    /// is made as far as it can be. An error when there was nothing to do it to.
+    /// is made as far as it can be. Every op is attempted; the first error is reported even if later ops succeeded.
     pub(crate) fn replay_what_is_left(&mut self, op: Op) -> Result<()> {
         match op {
             Op::Batch { ops } => {
-                let done = ops.into_iter().map(|op| self.replay_what_is_left(op)).fold(Ok(()), |all, one| if all.is_err() { all } else { one });
+                let mut done = Ok(());
+                for op in ops {
+                    let one = self.replay_what_is_left(op);
+                    if done.is_ok() {
+                        done = one;
+                    }
+                }
                 done
             }
             op => self.replay_op(op),

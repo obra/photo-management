@@ -192,9 +192,12 @@ fn same(a: &Catalog, b: &Catalog, what: &str) {
     assert!(a == b, "{what}: {}\n is not\n{}", near(&a), near(&b));
 }
 
+fn new_photo(id: u64) -> Photo {
+    Photo::new(PhotoId(id), Source::File { path: format!("/p/{id}.NEF") }, &format!("{id}.NEF"), "NEF", 60, 40, "2026-01-01")
+}
+
 fn photo(id: u64) -> Op {
-    let p = Photo::new(PhotoId(id), Source::File { path: format!("/p/{id}.NEF") }, &format!("{id}.NEF"), "NEF", 60, 40, "2026-01-01");
-    Op::AddPhoto { photo: Box::new(p) }
+    Op::AddPhoto { photo: Box::new(new_photo(id)) }
 }
 
 fn rate(id: u64, rating: u8) -> Op {
@@ -296,6 +299,55 @@ fn a_session_outlives_a_drive_that_fails_while_the_library_is_saved() {
             drive.shelf.lock().unwrap().hit = hit;
         });
     }
+}
+
+/// Native permission failures are not a signal to return an empty library. All existing photos
+/// remain readable, but a snapshot cannot be committed until the folder is writable again.
+#[cfg(unix)]
+#[test]
+fn an_existing_segmented_library_opens_in_a_read_only_folder() {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(self.0.join(SEGMENTS_FOLDER), fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("teststrip-readonly-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let folder = Folder(dir);
+    let (files, expected) = library(true);
+    for (name, bytes) in &files {
+        let path = folder.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fs::set_permissions(folder.0.join(SEGMENTS_FOLDER), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = folder.0.join("write-probe");
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            lightcraft_testkit::skip!(System, "this process can write to a read-only folder");
+            return;
+        }
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+    }
+    let policy = SnapshotPolicy { inline_settings: 0, ..Default::default() };
+    let (mut j, mut c, report) = Journal::open_with(Box::new(FsStore::open(&folder.0).unwrap()), policy, &Arc::default(), || {
+        Err(CatalogError::Invalid("no old denoise settings here".into()))
+    })
+    .unwrap();
+    assert_eq!((report.damaged, report.failed), (None, 0));
+    same(&c, &expected, "read-only open");
+    c.apply(rate(1, 5)).unwrap();
+    assert!(matches!(j.snapshot_with_unlogged(&c, 1), Err(CatalogError::Io(_))));
+    drop(j);
+    let (_, c, _) = Journal::open(Box::new(FsStore::open(&folder.0).unwrap())).unwrap();
+    assert_eq!(c.photo(PhotoId(1)).unwrap().rating, 4, "failed snapshot did not publish an unsaved rating");
 }
 
 /// The same while the library is put back to an earlier state: it is the one or the other, in memory as on the drive.
@@ -440,7 +492,7 @@ fn a_photo_with_facts_of_ours_is_refused_by_lightcraft_while_its_library_waits_f
     assert!(lightcraft_opens(&drive.files()));
     drive.shelf.lock().unwrap().room = None;
     let with = |id, set: fn(&mut Photo)| {
-        let Op::AddPhoto { photo: mut p } = photo(id) else { unreachable!() };
+        let mut p = Box::new(new_photo(id));
         set(&mut p);
         Op::AddPhoto { photo: p }
     };
