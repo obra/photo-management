@@ -184,3 +184,14 @@ fn a_hand_split_is_part_of_the_undo_gesture() {
     call(&mut s, "edit.redo", json!({}));
     assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0]);
 }
+
+#[test]
+fn a_stale_run_token_cannot_decide_even_the_same_photo_id() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let old = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let new = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"restart":true}));
+    assert_ne!(old["run"], new["run"]);
+    let params = json!({"run":old["run"],"photo":a.0});
+    assert!(s.execute("cull.commit", &params).is_err());
+    assert_eq!(flag(&s, a), Flag::None);
+}

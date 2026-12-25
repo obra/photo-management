@@ -11,6 +11,22 @@ fn has_run(s: &Session) -> std::result::Result<(), String> {
     if s.cull_run.is_some() { Ok(()) } else { Err("no cull run is open".into()) }
 }
 
+/// UI callers echo both values returned by state. A reused photo id in
+/// another library/run is not the photo the user was looking at.
+fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
+    if let Some(run) = p.get("run")
+        && run.as_u64() != s.cull_run.as_ref().map(|cull| cull.serial)
+    {
+        return Err(bad(command, "the cull run changed"));
+    }
+    if let Some(generation) = p.get("libraryGeneration")
+        && generation.as_u64() != Some(s.library_generation())
+    {
+        return Err(bad(command, "the library changed"));
+    }
+    Ok(())
+}
+
 fn state(s: &mut Session, _: &Value) -> Result<Value> {
     s.sync_cull();
     let Some(cull) = &s.cull_run else { return Ok(json!({"active":false})) };
@@ -24,11 +40,13 @@ fn state(s: &mut Session, _: &Value) -> Result<Value> {
         .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"skipped":run.is_skipped(*key)}))
         .collect();
     let plan = cull.plan().map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
-    Ok(json!({"active":true,"run":cull.serial,"name":cull.name,"photo":cull.staged(),"place":pos,"position":run.position(),
+    Ok(
+        json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"recommended":if cull.plain {None}else{run.best(pos.stop)} }))
+      "saveProblem":cull.save_problem(),"recommended":if cull.plain {None}else{run.best(pos.stop)} }),
+    )
 }
 
 fn start(s: &mut Session, p: &Value) -> Result<Value> {
@@ -57,12 +75,14 @@ fn moved(s: &mut Session, movement: Option<Moved>) -> Result<Value> {
     });
     Ok(result)
 }
-fn navigation(s: &mut Session, f: impl FnOnce(&mut Run) -> Moved) -> Result<Value> {
+fn navigation(s: &mut Session, p: &Value, f: impl FnOnce(&mut Run) -> Moved) -> Result<Value> {
+    context(s, p, "cull navigation")?;
     let movement = s.cull_moved(f);
     moved(s, movement)
 }
 
 fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
+    context(s, p, cmd)?;
     s.sync_cull();
     let key = s.cull_run.as_ref().and_then(|r| r.staged()).ok_or_else(|| bad(cmd, "no shown frame is staged"))?;
     if let Some(photo) = p.get("photo")
@@ -98,6 +118,7 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.keep";
+    context(s, p, C)?;
     // The comparison names the chosen frame explicitly. A stale or hidden
     // frame must not turn the comparison into a decision about a different photo.
     let active = staged(s, &Value::Null, C)?;
@@ -120,8 +141,8 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     }
     commit(s, &json!({"photo":key}))
 }
-fn skip(s: &mut Session, _: &Value) -> Result<Value> {
-    staged(s, &Value::Null, "cull.skip")?;
+fn skip(s: &mut Session, p: &Value) -> Result<Value> {
+    staged(s, p, "cull.skip")?;
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.skip", "no run")) };
     let before = cull.run.place().stop;
     let frames = cull.run.stops().frames(before as usize).len();
@@ -139,14 +160,15 @@ fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> 
     moved(s, movement)
 }
 fn go(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.go")?;
     if let Some(id) = p.get("photo") {
         let id = id.as_u64().ok_or_else(|| bad("cull.go", "photo must be a whole number"))?;
-        navigation(s, |r| if r.shows(id) { r.go_to(id) } else { Moved::Edge })
+        navigation(s, p, |r| if r.shows(id) { r.go_to(id) } else { Moved::Edge })
     } else {
         let stop =
             p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("cull.go", "supply a photo or stop"))?;
         let frame = p.get("frame").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
-        navigation(s, |r| match frame {
+        navigation(s, p, |r| match frame {
             None if r.stops().frames(stop as usize).iter().any(|id| r.shows(*id)) => r.go_to_stop(stop),
             Some(frame) if r.stops().frames(stop as usize).get(frame as usize).is_some_and(|id| r.shows(*id)) => r.go(Place { stop, frame }),
             _ => Moved::Edge,
@@ -154,10 +176,12 @@ fn go(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 fn scope(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.scope")?;
     let scope = p.get("scope").map(|v| serde_json::from_value::<Scope>(v.clone()).map_err(|_| bad("cull.scope", "unknown scope"))).transpose()?;
-    navigation(s, |r| r.set_scope(scope.unwrap_or_else(|| r.scope().next())))
+    navigation(s, p, |r| r.set_scope(scope.unwrap_or_else(|| r.scope().next())))
 }
 fn option(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.option")?;
     let parse = |key: &str| p.get(key).map(|v| v.as_bool().ok_or_else(|| bad("cull.option", format!("{key} must be true or false")))).transpose();
     let (auto, best, plain) = (parse("autoAdvance")?, parse("landOnBest")?, parse("plain")?);
     if let Some(r) = &mut s.cull_run {
@@ -233,6 +257,7 @@ fn summary(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 fn board(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.board")?;
     s.sync_cull();
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.board", "no cull run is open")) };
     let rows =
@@ -258,6 +283,7 @@ fn board_state(cull: &cull_run::CullRun) -> Result<Value> {
     Ok(json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows}))
 }
 fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.board_seen")?;
     s.sync_cull();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardSeen", "no cull run is open"))?;
     let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardSeen", "board is not open"))?;
@@ -272,6 +298,7 @@ fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     board_state(cull)
 }
 fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.board_commit")?;
     use lightcraft_cull::board::{Choice, plan};
     #[derive(serde::Deserialize)]
     struct RowChoice {
@@ -339,10 +366,10 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?}",always,start),
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
-        cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,_|navigation(s,Run::next_stop)),
-        cmd!(query "cull.previousStop","Previous stop",[],None,"{}",has_run,|s,_|navigation(s,Run::prev_stop)),
-        cmd!(query "cull.nextFrame","Next frame",[],None,"{}",has_run,|s,_|navigation(s,Run::next_frame)),
-        cmd!(query "cull.previousFrame","Previous frame",[],None,"{}",has_run,|s,_|navigation(s,Run::prev_frame)),
+        cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_stop)),
+        cmd!(query "cull.previousStop","Previous stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::prev_stop)),
+        cmd!(query "cull.nextFrame","Next frame",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_frame)),
+        cmd!(query "cull.previousFrame","Previous frame",[],None,"{}",has_run,|s,p|navigation(s,p,Run::prev_frame)),
         cmd!(query "cull.go","Go to photo",[],None,"{photo?|stop?,frame?}",has_run,go),
         cmd!(query "cull.skip","Skip photo",[],None,"{}",has_run,skip),
         cmd!("cull.pick", "Pick photo", [], None, "{photo?}", has_run, |s, p| decide(s, p, Mark::Pick, "Pick photo")),
