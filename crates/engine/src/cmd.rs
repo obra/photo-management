@@ -156,11 +156,8 @@ pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
                 s.stack_collapsed(st.id).unwrap_or(st.collapsed) && st.photos.iter().any(|id| s.catalog.photo(*id).is_some_and(|p| !p.local))
             })
     };
-    if (if s.selection.ids.is_empty() { s.selection.active.iter().any(usable) } else { s.selection.ids.iter().any(usable) }) {
-        Ok(())
-    } else {
-        Err(LOCAL_ONLY.into())
-    }
+    let allowed = if s.selection.ids.is_empty() { s.selection.active.iter().any(usable) } else { s.selection.ids.iter().any(usable) };
+    if allowed { Ok(()) } else { Err(LOCAL_ONLY.into()) }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";

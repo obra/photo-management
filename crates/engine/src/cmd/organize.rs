@@ -24,11 +24,8 @@ fn stacks_of(s: &Session, targets: &[PhotoId]) -> Vec<StackId> {
 fn in_stack(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let stacked = |id: &PhotoId| s.catalog.stack_of(*id).is_some();
-    if (if s.selection.ids.is_empty() { s.selection.active.iter().any(stacked) } else { s.selection.ids.iter().any(stacked) }) {
-        Ok(())
-    } else {
-        Err("no stacked photo selected".into())
-    }
+    let any = if s.selection.ids.is_empty() { s.selection.active.iter().any(stacked) } else { s.selection.ids.iter().any(stacked) };
+    if any { Ok(()) } else { Err("no stacked photo selected".into()) }
 }
 
 fn has_stacks(s: &Session) -> std::result::Result<(), String> {
