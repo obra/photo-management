@@ -1,0 +1,15 @@
+[package]
+name = "lightcraft-reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What can be measured about a photo and how the frames of a stack compare: focus, motion, exposure, look-alikes, verdicts (L1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
