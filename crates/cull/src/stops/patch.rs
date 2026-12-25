@@ -86,8 +86,8 @@ impl Stops {
                 if asks_for_more && stops.start > 0 {
                     touched.push(Touched { from: stops.start - 1, to: stops.start, shot: None });
                 }
-                // A hand-made stack that lost its first photo can belong much later in the walk.
-                let last = part.moments.last().map_or(0, |last| self.moments.partition_point(|other| other <= last));
+                // A hand-made stack that lost its first photo can belong much later in the walk, near other stops.
+                let last = part.moments.last().map_or(0, |last| self.moments.partition_point(|other| other <= last || !self.far(*last, *other)));
                 if last > stops.end {
                     touched.push(Touched { from: stops.start, to: last, shot: None });
                 }

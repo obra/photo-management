@@ -45,6 +45,20 @@ fn groups(stops: &Stops) -> Vec<Vec<Key>> {
     (0..stops.len()).map(|stop| stops.frames(stop).to_vec()).collect()
 }
 
+/// The photo just before one from the same camera and folder, if the clock tells them apart and it, or the hand-made stack it
+/// is in, began within reach.
+fn before(library: &Library, shot: &Shot) -> Option<Key> {
+    let at = |other: &Shot| other.at_ms.filter(|_| (other.body, other.folder) == (shot.body, shot.folder));
+    let times: Vec<(i64, &Shot)> = library.shots.values().filter_map(|other| Some((at(other)?, other))).collect();
+    let (last, before) = times.iter().filter(|(at, _)| Some(*at) < shot.at_ms).max_by_key(|(at, _)| *at)?;
+    let alone = |at: i64| times.iter().filter(|(other, _)| *other == at).count() == 1;
+    let began = match before.hand {
+        Some(_) => library.shots.values().filter(|other| other.hand == before.hand).filter_map(|other| other.at_ms).min()?,
+        None => *last,
+    };
+    (alone(*last) && alone(shot.at_ms?) && shot.at_ms? - began <= small_rules().reshoot_ms).then_some(before.key)
+}
+
 proptest! {
     #[test]
     fn every_photo_is_in_exactly_one_stop_whatever_order_they_come_in(library in library(60), order in choice()) {
@@ -107,7 +121,11 @@ proptest! {
             let (stop, frame) = stops.locate(shot.key).unwrap();
             match shot.hint {
                 // Only the very first photo of the walk has nothing before it to join.
-                Hint::Join => prop_assert!(stops.frames(stop).len() > 1 || (stop, frame) == (0, 0)),
+                Hint::Join => {
+                    prop_assert!(stops.frames(stop).len() > 1 || (stop, frame) == (0, 0));
+                    let before = before(&library, shot);
+                    prop_assert!(before.is_none_or(|before| stops.stop_of(before) == Some(stop)), "{shot:?} is not with {before:?}");
+                }
                 Hint::Break if stops.why(stop) != Why::ByHand => prop_assert_eq!(frame, 0),
                 _ => {}
             }
@@ -285,6 +303,30 @@ fn what_the_person_says_wins_over_the_clock() {
 }
 
 #[test]
+fn a_photo_joined_to_a_stack_made_by_hand_goes_into_that_stack() {
+    let hand = |key, at| Shot { hand: Some(1), ..shot(key, at) };
+    let join = |key, at| Shot { hint: Hint::Join, ..shot(key, at) };
+    // A photo of the same camera stands alone just before the stack.
+    let stops = plain(&[shot(1, 0), hand(2, 60_000), hand(3, 61_000), join(4, 62_000), shot(5, 62_500)]);
+    assert_eq!(groups(&stops), [vec![1], vec![2, 3, 4, 5]]);
+    // Another camera, pressed between them, has no part in it.
+    let other = Shot { body: 7, ..shot(9, 61_500) };
+    let stops = plain(&[shot(1, 0), hand(2, 60_000), hand(3, 61_000), other, join(4, 62_000)]);
+    assert_eq!(groups(&stops), [vec![1], vec![2, 3, 4], vec![9]]);
+}
+
+#[test]
+fn a_date_somebody_typed_is_not_a_burst() {
+    // A drawer of slides, all dated the same day in the album they were scanned from.
+    let slides: Vec<Shot> = (1..=600).map(|key| shot(key, 0)).collect();
+    let stops = split(&slides, &Rules::default(), &|a, b| Some((a, b) == (7, 8)));
+    assert_eq!((stops.len(), stops.stacks()), (599, 1));
+    assert_eq!((stops.frames(6), stops.why(6)), (&[7, 8][..], Why::LookAlike));
+    // The fastest camera, on a clock that only knows seconds.
+    assert_eq!(plain(&slides[..120]).len(), 1);
+}
+
+#[test]
 fn joining_two_halves_of_a_cut_stack_undoes_that_cut_and_no_other() {
     let rules = Rules { max_frames: 4, ..Rules::default() };
     let shots: Vec<Shot> = (1..=16).map(|key| shot(key, key as i64 * 1_000)).collect();
@@ -317,6 +359,36 @@ fn replacing_ends_when_an_undated_photo_asks_for_a_stop_that_is_going() {
 }
 
 #[test]
+fn replacing_finds_the_photo_that_was_joined_to_a_stack_made_by_hand() {
+    // Two stacks made by hand begin at the start of the day and hold a photo of the evening. A photo was joined to that one.
+    const EVENING: i64 = 14_100_000;
+    let hand = |stack, shot: Shot| Shot { hand: Some(stack), ..shot };
+    let join = |shot: Shot| Shot { hint: Hint::Join, ..shot };
+    let folder = |folder, shot: Shot| Shot { folder, ..shot };
+    let morning = (0..40).map(|key| shot(key, 0));
+    // The photo before the joined one is in a stack from long ago. Then another stack comes, near enough to join.
+    let evening = [shot(50, EVENING + 3_000), hand(2, folder(1, shot(51, EVENING + 3_000))), join(folder(1, shot(52, EVENING + 3_000)))];
+    let comes = (evening.to_vec(), hand(2, shot(20, 0)), hand(1, folder(1, shot(6, EVENING))), vec![6, 52]);
+    // The stack loses its photo of the morning, and so begins near enough to join.
+    let body = |body, shot: Shot| Shot { body, ..shot };
+    let evening =
+        [hand(1, shot(50, EVENING)), hand(1, body(1, shot(51, EVENING))), shot(52, EVENING + 1_000), join(body(1, shot(53, EVENING + 6_000)))];
+    let moves = (evening.to_vec(), hand(1, shot(20, 0)), shot(20, 0), vec![50, 51, 53]);
+
+    for (evening, first, edit, together) in [comes, moves] {
+        let mut library = Library::default();
+        for shot in morning.clone().chain(evening).chain([first]) {
+            library.apply(&Edit::Put(shot, None));
+        }
+        let mut stops = library.split(&small_rules());
+        let changed = library.apply(&Edit::Put(edit, None));
+        stops.replace(&[changed], &|key| library.shots.get(&key).copied(), &|a, b| library.alike(a, b));
+        assert!(groups(&stops).contains(&together), "{together:?}: {:?}", groups(&stops));
+        assert_eq!(lists(&stops), lists(&library.split(&small_rules())));
+    }
+}
+
+#[test]
 fn a_photo_given_twice_counts_once() {
     let stops = plain(&[shot(1, 0), shot(2, 100), shot(1, 0), shot(1, 50_000)]);
     assert_eq!(groups(&stops), [[1, 2]]);
@@ -328,7 +400,7 @@ fn times_at_the_ends_of_the_range_do_no_harm() {
         [shot(1, i64::MIN), shot(2, i64::MAX), shot(3, 0), Shot { key: 4, folder: u32::MAX, ..Shot::default() }, Shot { key: 5, ..Shot::default() }];
     let stops = plain(&shots);
     assert_eq!(stops.all(), [1, 3, 2, 5, 4]);
-    let wild = Rules { gap_ms: i64::MAX, max_gap_ms: i64::MAX, max_frames: 0, max_span_ms: -5, reshoot_ms: i64::MIN };
+    let wild = Rules { gap_ms: i64::MAX, max_gap_ms: i64::MAX, max_frames: 0, max_span_ms: -5, reshoot_ms: i64::MIN, max_at_once: 0 };
     assert_eq!(split(&shots, &wild, &|_, _| Some(true)).photos(), 5);
 }
 

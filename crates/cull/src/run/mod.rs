@@ -93,7 +93,7 @@ pub enum Moved {
     To(Place),
     /// There is nothing further that way. The place is what it was.
     Edge,
-    /// Past the last stop, or nothing left to decide. The place is what it was.
+    /// Past the last stop, or everything is decided or skipped. The place is what it was.
     Finished,
 }
 
@@ -136,6 +136,15 @@ pub struct Position {
     pub frames: usize,
 }
 
+/// Where a mark was made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Stage,
+    Board,
+    /// In another view, or by undo and redo.
+    Elsewhere,
+}
+
 /// How far back and forward a saved run remembers photos to fall back on.
 const NEAR: usize = 48;
 
@@ -149,8 +158,8 @@ pub struct Run {
     land_on_best: bool,
     /// The recommended frame of the stops that have one.
     best: HashMap<u32, u32>,
-    /// The person has been told that nothing is left to decide.
-    told: bool,
+    /// How many photos were left, all of them skipped, when the person was told that everything else is decided.
+    told: Option<usize>,
     /// The stops with something undecided, by size.
     work: Work,
 }
@@ -175,8 +184,19 @@ impl Run {
             }
         }
         let ledger = Ledger::new(states, stops.len());
-        let told = ledger.how_many(Classes::OPEN) == 0;
-        Run { stops, ledger, place: Place::default(), scope: Scope::All, auto_advance: true, land_on_best: true, best: HashMap::new(), told, work }
+        let mut run = Run {
+            stops,
+            ledger,
+            place: Place::default(),
+            scope: Scope::All,
+            auto_advance: true,
+            land_on_best: true,
+            best: HashMap::new(),
+            told: None,
+            work,
+        };
+        run.told = run.only_skipped_left();
+        run
     }
 
     pub fn stops(&self) -> &Stops {
@@ -299,9 +319,13 @@ impl Run {
         if self.ledger.is(pos, self.shown_classes()) {
             return self.here();
         }
-        let range = self.stops.range(self.place.stop as usize);
-        let near = self.landing(self.place.stop as usize).or_else(|| self.landing_from(range.end)).or_else(|| self.landing_before(range.start));
-        near.map_or(Moved::Edge, |pos| self.stage(pos))
+        self.shown_near(self.place.stop as usize).map_or(Moved::Edge, |pos| self.stage(pos))
+    }
+
+    /// Where the walk lands in a stop, else in the next one after it that shows anything, else in the last one before it.
+    fn shown_near(&self, stop: usize) -> Option<usize> {
+        let range = self.stops.range(stop);
+        self.landing(stop).or_else(|| self.landing_from(range.end)).or_else(|| self.landing_before(range.start))
     }
 
     /// Chooses what the walk visits and begins it from the start, as the end card does ("look at the 12 you skipped").
@@ -372,11 +396,15 @@ impl Run {
     fn stage(&mut self, pos: usize) -> Moved {
         let stop = self.stops.stop_at(pos);
         self.place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
+        self.saw(pos);
+        self.here()
+    }
+
+    fn saw(&mut self, pos: usize) {
         let state = self.ledger.state(pos);
         if !state.has(State::SEEN) {
             self.ledger.set(pos, state.with(State::SEEN, true).with(State::FRESH, self.scope == Scope::NeverSeen));
         }
-        self.here()
     }
 
     fn here(&self) -> Moved {
@@ -386,7 +414,11 @@ impl Run {
     /// The next stop that shows anything. Past the last one the run is finished.
     pub fn next_stop(&mut self) -> Moved {
         let end = self.stops.range(self.place.stop as usize).end;
-        self.landing_from(end).map_or(Moved::Finished, |pos| self.stage(pos))
+        if let Some(pos) = self.landing_from(end) {
+            return self.stage(pos);
+        }
+        self.told = self.only_skipped_left();
+        Moved::Finished
     }
 
     pub fn prev_stop(&mut self) -> Moved {
@@ -426,12 +458,15 @@ impl Run {
     }
 
     /// Goes on without deciding: an undecided photo is noted as skipped, then the next frame of the stack, then the next
-    /// stop.
+    /// stop. Skipping the last one that was open is an end like deciding it.
     pub fn skip(&mut self) -> Moved {
         let Some(pos) = self.pos() else { return Moved::Edge };
         let state = self.ledger.state(pos);
         if state.mark() == Mark::None {
             self.ledger.set(pos, state.with(State::SKIPPED, true));
+            if self.has_run_out() {
+                return Moved::Finished;
+            }
         }
         let end = self.stops.range(self.place.stop as usize).end;
         match self.ledger.first_in(pos + 1..end, self.shown_classes()) {
@@ -473,7 +508,7 @@ impl Run {
     pub fn committed(&mut self) -> Moved {
         let Some(commit) = self.plan_commit() else { return Moved::Edge };
         for (key, mark) in commit.marks() {
-            self.set_mark(key, mark, false);
+            self.set_mark(key, mark, By::Stage);
         }
         if self.has_run_out() { Moved::Finished } else { self.next_stop() }
     }
@@ -484,7 +519,7 @@ impl Run {
     ///
     /// When a scope shows only decided photos there is nothing undecided to look for: it goes to the next frame it shows.
     pub fn decided(&mut self, key: Key, mark: Mark, advance: bool) -> Moved {
-        self.set_mark(key, mark, false);
+        self.set_mark(key, mark, By::Stage);
         if mark == Mark::None || self.stops.position(key).is_none() {
             return self.here();
         }
@@ -511,24 +546,43 @@ impl Run {
         }
     }
 
-    /// True once each time the last undecided photo has been decided.
-    fn has_run_out(&mut self) -> bool {
-        self.ledger.counts.to_go() == 0 && !std::mem::replace(&mut self.told, true)
+    /// How many photos were skipped, once nothing but those is left to decide.
+    fn only_skipped_left(&self) -> Option<usize> {
+        let counts = self.counts();
+        (counts.undecided + counts.never_seen == 0).then_some(counts.skipped)
     }
 
-    fn set_mark(&mut self, key: Key, mark: Mark, on_board: bool) {
+    /// True once when everything is decided or skipped, and once more when the skipped photos are decided too. Nothing cuts
+    /// short a second look at the picks, the rejects or the skipped photos: that ends with the last of them.
+    fn has_run_out(&mut self) -> bool {
+        let Some(left) = self.only_skipped_left() else { return false };
+        let is_news = match (self.scope, self.told) {
+            (Scope::Picks | Scope::Rejects, _) | (_, Some(0)) => false,
+            (Scope::Skipped, _) | (_, Some(_)) => left == 0,
+            _ => true,
+        };
+        if is_news {
+            self.told = Some(left);
+        }
+        is_news
+    }
+
+    fn set_mark(&mut self, key: Key, mark: Mark, by: By) {
         let Some(pos) = self.stops.position(key) else { return };
         let old = self.ledger.state(pos);
-        // Undo keeps the note about the board, so that redo finds it.
-        let board = if mark == Mark::None || mark == old.mark() { old.has(State::BOARD) || on_board } else { on_board };
-        self.ledger.set(pos, old.marked(mark).with(State::BOARD, board));
+        let new = match by {
+            By::Board => old.marked_on_board(mark),
+            By::Stage if mark != Mark::None => old.marked_on_board(Mark::None),
+            _ => old,
+        };
+        self.ledger.set(pos, new.marked(mark));
         let (was_open, is_open) = (old.mark() == Mark::None, mark == Mark::None);
         if is_open {
-            self.told = false;
+            self.told = None;
         }
         if was_open != is_open {
             let range = self.stops.range(self.stops.stop_at(pos));
-            let others = self.ledger.first_in(range.start..pos, Classes::OPEN).or_else(|| self.ledger.first_in(pos + 1..range.end, Classes::OPEN));
+            let others = self.ledger.first_in(pos + 1..range.end, Classes::OPEN).or_else(|| self.ledger.last_in(range.start..pos, Classes::OPEN));
             match (others, is_open) {
                 (Some(_), _) => {}
                 (None, true) => self.work.add(range.len()),
@@ -541,25 +595,26 @@ impl Run {
     /// back with [`Run::go`].
     pub fn sync(&mut self, changed: &[Key], marks: impl Fn(Key) -> Mark) {
         for key in changed {
-            self.set_mark(*key, marks(*key), false);
+            self.set_mark(*key, marks(*key), By::Elsewhere);
         }
     }
 
     /// Takes over marks made on the review board, all at once. Those photos have been seen there. The place stays. True when
-    /// that decided the last undecided photo of the run, which is said once.
+    /// that left nothing to decide but what was skipped, which is said once.
     pub fn marked_on_board(&mut self, marks: impl IntoIterator<Item = (Key, Mark)>) -> bool {
         for (key, mark) in marks {
             self.see(&[key]);
-            self.set_mark(key, mark, true);
+            self.set_mark(key, mark, By::Board);
         }
         self.has_run_out()
     }
 
     /// Photos the person has seen without the walk landing on them: a row of the review board, a stack shown as a grid.
     pub fn see(&mut self, photos: &[Key]) {
-        for pos in photos.iter().filter_map(|key| self.stops.position(*key)).collect::<Vec<_>>() {
-            let state = self.ledger.state(pos);
-            self.ledger.set(pos, state.with(State::SEEN, true));
+        for key in photos {
+            if let Some(pos) = self.stops.position(*key) {
+                self.saw(pos);
+            }
         }
     }
 
@@ -602,13 +657,13 @@ impl Run {
         self.ledger.is(pos, self.shown_classes())
     }
 
-    /// The staged photo, then what to fall back on should it be gone: the rest of its stack nearest first, then the walk
-    /// around it.
+    /// The staged photo, then what to fall back on should it be gone: its stack forward, then backward, then the walk after
+    /// it and before it, up to `reach` photos of each.
     fn nearby(&self, reach: usize) -> impl Iterator<Item = usize> + '_ {
         let pos = self.pos().unwrap_or(0);
         let Range { start, end } = self.stops.range(self.place.stop as usize);
         let photos = self.stops.photos();
-        let own = (pos..end).chain((start..pos).rev());
+        let own = (pos..end).take(reach.saturating_add(1)).chain((start..pos).rev().take(reach));
         own.chain((end..photos).take(reach)).chain((0..start).rev().take(reach))
     }
 }

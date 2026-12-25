@@ -19,10 +19,10 @@ proptest! {
     #[test]
     fn a_page_only_does_what_its_rows_say(
         library in library(60), marks in choice(), sieve in choice(), scope in prop::sample::select(vec![Scope::All, Scope::Undecided, Scope::NeverSeen]),
-        keeps in choice(), rows in 1..5usize, presses in prop::collection::vec(any::<(u8, u8)>(), 0..12),
+        keeps in choice(), elsewhere in choice(), rows in 1..5usize, presses in prop::collection::vec(any::<(u8, u8)>(), 0..12),
     ) {
         let stops = restrict(&library.split(&small_rules()), &|key| sieve.of(key, 5) > 0);
-        let marked: BTreeMap<Key, Mark> = stops.all().iter().map(|key| (*key, [Mark::None, Mark::None, Mark::None, Mark::Pick, Mark::Reject][marks.of(*key, 5) as usize])).collect();
+        let mut marked: BTreeMap<Key, Mark> = stops.all().iter().map(|key| (*key, [Mark::None, Mark::None, Mark::None, Mark::Pick, Mark::Reject][marks.of(*key, 5) as usize])).collect();
         let mut run = Run::new(stops, |key| marked[&key]);
         run.set_scope(scope);
         for stop in 0..run.stops().len() as u32 {
@@ -40,6 +40,12 @@ proptest! {
         for row in board.rows().iter().map(|row| row.stop).filter(|stop| keeps.of(u64::from(*stop), 4) > 0).collect::<Vec<_>>() {
             board.on_screen(&mut run, row);
         }
+        // Meanwhile, in another window.
+        let changed: Vec<Key> = marked.keys().copied().filter(|key| elsewhere.of(*key, 6) == 0).collect();
+        for key in &changed {
+            marked.insert(*key, [Mark::None, Mark::Pick, Mark::Reject][elsewhere.of(key + 1, 3) as usize]);
+        }
+        run.sync(&changed, |key| marked[&key]);
         let commit = board.plan_commit(&run);
         let listed: BTreeSet<u32> = board.rows().iter().map(|row| row.stop).collect();
         let changed: BTreeMap<Key, Mark> = commit.marks().collect();
@@ -133,6 +139,64 @@ fn only_rows_that_were_on_screen_as_they_are_now_are_committed() {
     run.set_best(1, Some(20));
     board.refresh(&run);
     assert_eq!((board.rows()[1].keep.clone(), board.rows()[1].on_screen), (vec![21], true));
+}
+
+#[test]
+fn a_photo_that_was_turned_down_elsewhere_is_not_picked_because_it_was_proposed() {
+    let mut run = run_of(&[3, 3, 3]);
+    (0..3).for_each(|stop| run.set_best(stop, run.stops().first(stop as usize)));
+    let mut board = Board::open(&run, 5);
+    board.point_at(32);
+    board.keep_only(&run);
+    show_all(&mut board, &mut run);
+    // In another window, after the page was drawn.
+    run.sync(&[10, 21, 31], |key| if key == 21 { Mark::Pick } else { Mark::Reject });
+    let commit = board.plan_commit(&run);
+    assert_eq!(commit.not_seen, [0, 1], "neither row is what was on screen");
+    let rows: Vec<_> = commit.rows.iter().map(|row| (row.stop, row.pick.clone(), row.reject.clone())).collect();
+    assert_eq!(rows, [(2, vec![32], vec![30])], "what the person chose stands");
+    board.refresh(&run);
+    assert_eq!(board.rows().iter().map(|row| (row.proposed, row.keep.clone())).collect::<Vec<_>>()[..2], [(None, vec![]), (None, vec![21])]);
+}
+
+#[test]
+fn a_page_of_what_was_never_seen_is_committed_whole() {
+    let mut run = run_of(&[1, 3, 3]);
+    run.set_scope(Scope::NeverSeen);
+    let mut board = Board::open(&run, 5);
+    show_all(&mut board, &mut run);
+    board.point_at(21);
+    board.toggle(&run);
+    let commit = board.plan_commit(&run);
+    assert_eq!((commit.rows.len(), commit.rows[0].reject.clone(), commit.rows[0].left_out.clone()), (1, vec![20, 22], vec![]));
+}
+
+#[test]
+fn what_was_decided_on_the_board_is_known_as_that_through_undo_and_redo() {
+    let mut run = run_of(&[3, 1]);
+    run.sync(&[11], |_| Mark::Reject);
+    let commit = plan(&run, &[Choice { stop: 0, keep: vec![11] }]);
+    let changed: Vec<Key> = commit.marks().map(|(key, _)| key).collect();
+    let (before, after): (BTreeMap<Key, Mark>, BTreeMap<Key, Mark>) = (commit.before.iter().copied().collect(), commit.marks().collect());
+    run.marked_on_board(commit.marks());
+    run.sync(&changed, |key| before[&key]);
+    assert_eq!(run.decided_on_board(), 0);
+    run.sync(&changed, |key| after[&key]);
+    assert_eq!(run.decided_on_board(), 3);
+    // Looked at again at full size and decided there.
+    run.decided(10, Mark::Pick, false);
+    assert_eq!(run.decided_on_board(), 2);
+}
+
+#[test]
+fn a_row_says_how_many_it_hides() {
+    let mut run = Run::new(restrict(&stops_of(&[5, 2]), &|key| key != 14), |_| Mark::None);
+    run.sync(&[12], |_| Mark::Reject);
+    run.see(&[11]);
+    run.set_scope(Scope::NeverSeen);
+    let board = Board::open(&run, 5);
+    let row = &board.rows()[0];
+    assert_eq!((row.frames.clone(), row.hidden), (vec![12, 13], 3));
 }
 
 #[test]

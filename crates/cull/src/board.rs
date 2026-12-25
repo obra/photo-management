@@ -12,6 +12,8 @@ pub struct Row {
     pub stop: u32,
     /// Its photos in capture order, without undecided ones that the run's scope hides.
     pub frames: Vec<Key>,
+    /// How many more are in the library's stack: hidden by the scope, or not in the run. They are never rejected from here.
+    pub hidden: usize,
     /// The recommended frame, when there is one and the person has not picked from this stack before. `None` is a stack that
     /// is too close to call, or that nothing is known about: it has to be chosen from.
     pub proposed: Option<Key>,
@@ -55,7 +57,7 @@ pub enum Turned {
     /// Nothing undecided is on a page after this one. There can be on one before it, and photos that stand alone are not on
     /// the board at all.
     Edge,
-    /// Nothing is left to decide in the whole run.
+    /// Everything in the run is decided or skipped.
     Finished,
 }
 
@@ -90,7 +92,7 @@ pub struct PageCommit {
     pub rows: Vec<RowCommit>,
     /// Stacks without a keep. Nothing happens to them, and they stay in the backlog.
     pub left_alone: Vec<u32>,
-    /// Stacks with a keep that were never fully on screen. Nothing happens to them either.
+    /// Stacks with a keep that were never fully on screen as they are now. Nothing happens to them either.
     pub not_seen: Vec<u32>,
     /// The marks of everything that changes, as they were.
     pub before: Vec<(Key, Mark)>,
@@ -231,14 +233,12 @@ impl Board {
         }
     }
 
-    /// Takes over recommendations that came in since ([`Run::set_best`]) on the rows where the person has not chosen. A row
-    /// that changes has to be on screen again before it can be committed: nobody has seen it like this.
+    /// Takes over recommendations ([`Run::set_best`]) and decisions made elsewhere ([`Run::sync`]) that came in since, on the
+    /// rows where the person has not chosen. A row that changes has to be on screen again before it can be committed: nobody
+    /// has seen it like this.
     pub fn refresh(&mut self, run: &Run) {
-        for row in self.rows.iter_mut().filter(|row| !row.chosen) {
-            let new = Row::new(run, row.stop);
-            if (&new.keep, new.proposed) != (&row.keep, row.proposed) {
-                *row = new;
-            }
+        for row in self.rows.iter_mut().filter(|row| !row.is_up_to_date(run)) {
+            *row = Row::new(run, row.stop);
         }
     }
 
@@ -291,13 +291,13 @@ impl Board {
         Some(key)
     }
 
-    /// What Return does now: only to rows that were on screen, and only to rows with a keep.
+    /// What Return does now: only to rows that were on screen as they are, and only to rows with a keep.
     pub fn plan_commit(&self, run: &Run) -> PageCommit {
-        let choice = |row: &Row| Choice { stop: row.stop, keep: row.keep.clone() };
-        let ready: Vec<Choice> = self.rows.iter().filter(|row| row.on_screen).map(choice).collect();
-        let mut commit = plan(run, &ready);
+        let (ready, others): (Vec<&Row>, Vec<&Row>) = self.rows.iter().partition(|row| row.on_screen && row.is_up_to_date(run));
+        let choices: Vec<Choice> = ready.iter().map(|row| Choice { stop: row.stop, keep: row.keep.clone() }).collect();
+        let mut commit = plan(run, &choices);
         commit.page = self.page;
-        for row in self.rows.iter().filter(|row| !row.on_screen) {
+        for row in others {
             if row.keep.is_empty() { &mut commit.left_alone } else { &mut commit.not_seen }.push(row.stop);
         }
         commit
@@ -326,7 +326,14 @@ impl Row {
         // Never proposes what the person has turned down, or anything where they have already picked.
         let proposed = run.best(stop).filter(|best| picked.is_empty() && frames.contains(best) && run.mark(*best) == Some(Mark::None));
         let keep = if picked.is_empty() { proposed.into_iter().collect() } else { picked };
-        Row { stop, frames, proposed, keep, chosen: false, on_screen: false }
+        let hidden = positions().len() - frames.len() + run.stops().left_out(stop as usize).count();
+        Row { stop, frames, hidden, proposed, keep, chosen: false, on_screen: false }
+    }
+
+    /// Whether the row says what is so now. What the person chose stays theirs whatever else happens.
+    fn is_up_to_date(&self, run: &Run) -> bool {
+        let now = Row::new(run, self.stop);
+        self.chosen || (&now.frames, now.proposed, &now.keep) == (&self.frames, self.proposed, &self.keep)
     }
 
     /// The frame the cursor starts at: the first that is kept, else the first.

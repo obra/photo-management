@@ -72,7 +72,7 @@ impl fmt::Debug for Edit {
 
 /// Rules small enough that every limit is met.
 pub fn small_rules() -> Rules {
-    Rules { max_frames: 6, max_span_ms: 60_000, ..Rules::default() }
+    Rules { max_frames: 6, max_span_ms: 60_000, max_at_once: 4, ..Rules::default() }
 }
 
 /// A time made of a stretch of the library and a small step in it, so that photos meet and stretches stay apart.

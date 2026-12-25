@@ -43,7 +43,7 @@ pub enum Hint {
     /// A stop starts here, whatever the clock says.
     Break,
     /// It belongs with the one before: the photo before it from the same camera and folder when that is within reach of a
-    /// stack at all, else the stop just before it in the walk.
+    /// stack at all, in a hand-made stack or not, else the stop just before it in the walk.
     Join,
 }
 
@@ -60,11 +60,14 @@ pub struct Rules {
     pub max_span_ms: i64,
     /// The same picture taken again sooner than this is another try at it.
     pub reshoot_ms: i64,
+    /// More photos than this from one camera at the very same time have a date that somebody typed, as scans do: no camera
+    /// takes so many in a second. Their time then says nothing about what belongs together.
+    pub max_at_once: usize,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { gap_ms: 2_000, max_gap_ms: 10_000, max_frames: 400, max_span_ms: 300_000, reshoot_ms: 300_000 }
+        Rules { gap_ms: 2_000, max_gap_ms: 10_000, max_frames: 400, max_span_ms: 300_000, reshoot_ms: 300_000, max_at_once: 120 }
     }
 }
 
@@ -308,7 +311,7 @@ impl Stops {
         let mut taken = vec![false; self.len()];
         for stop in stops.iter().map(|stop| *stop as usize).filter(|stop| *stop < self.len()) {
             if !std::mem::replace(&mut taken[stop], true) {
-                self.take(stop, &|_| true, &mut parts);
+                self.take(stop, &mut |_| true, &mut parts);
             }
         }
         Stops::assemble(parts, self.rules).0
@@ -321,16 +324,17 @@ impl Stops {
         kept.sort_unstable();
         kept.dedup();
         let mut parts = Parts::with_room(kept.len(), kept.len());
-        let mut next = 0;
-        while let Some(pos) = kept.get(next) {
-            let stop = self.stop_at(*pos);
-            let end = next + kept[next..].partition_point(|pos| *pos < self.range(stop).end);
-            let here: Vec<Key> = kept[next..end].iter().map(|pos| self.frames[*pos]).collect();
-            // `here` is in walk order, not sorted by id: a stop is short enough to look through.
-            self.take(stop, &|key| here.contains(&key), &mut parts);
-            next = end;
+        let mut kept = kept.into_iter().peekable();
+        while let Some(stop) = kept.peek().map(|pos| self.stop_at(*pos)) {
+            let mut here = self.range(stop);
+            self.take(stop, &mut |_| here.next().is_some_and(|pos| kept.next_if_eq(&pos).is_some()), &mut parts);
         }
         Stops::assemble(parts, self.rules).0
+    }
+
+    /// Whether any photo is so, those that were left out included.
+    pub(crate) fn any(&self, is: &dyn Fn(Key) -> bool) -> bool {
+        self.frames.iter().any(|key| is(*key)) || self.left_out.iter().any(|(_, key)| is(*key))
     }
 
     /// These stops without some photos, which are gone: unlike with [`restrict`], nothing is left out.
@@ -340,8 +344,8 @@ impl Stops {
         stops
     }
 
-    /// Adds what is kept of a stop, if anything is.
-    fn take(&self, stop: usize, keep: &dyn Fn(Key) -> bool, parts: &mut Parts) {
+    /// Adds what is kept of a stop, if anything is. `keep` is asked about each photo in order.
+    fn take(&self, stop: usize, keep: &mut dyn FnMut(Key) -> bool, parts: &mut Parts) {
         let (as_stop, from) = (parts.len() as u32, parts.frames.len());
         let hidden = parts.left_out.len();
         for key in self.frames(stop) {
@@ -367,7 +371,7 @@ impl Stops {
 pub fn restrict(stops: &Stops, keep: &dyn Fn(Key) -> bool) -> Stops {
     let mut parts = Parts::with_room(0, 0);
     for stop in 0..stops.len() {
-        stops.take(stop, keep, &mut parts);
+        stops.take(stop, &mut |key| keep(key), &mut parts);
     }
     Stops::assemble(parts, stops.rules).0
 }

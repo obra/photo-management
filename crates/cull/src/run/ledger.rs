@@ -15,8 +15,8 @@ impl State {
     pub(super) const SKIPPED: u8 = 1 << 3;
     /// First seen while the run was showing what was never seen, so that it does not vanish from under the person.
     pub(super) const FRESH: u8 = 1 << 4;
-    /// Its mark was made on the review board.
-    pub(super) const BOARD: u8 = 1 << 5;
+    /// Where the mark that was made on the review board is noted, beside the one that counts now.
+    const BOARD: u8 = 5;
 
     pub(crate) fn mark(self) -> Mark {
         match self.0 & State::MARK {
@@ -26,13 +26,22 @@ impl State {
         }
     }
 
-    pub(super) fn marked(self, mark: Mark) -> State {
-        let mark = match mark {
+    fn bits(mark: Mark) -> u8 {
+        match mark {
             Mark::None => 0,
             Mark::Pick => 1,
             Mark::Reject => 2,
-        };
-        State(self.0 & !State::MARK | mark)
+        }
+    }
+
+    pub(super) fn marked(self, mark: Mark) -> State {
+        State(self.0 & !State::MARK | State::bits(mark))
+    }
+
+    /// Notes that this mark was made on the review board. The note stays when the mark is taken back, so that it is right
+    /// again when that is undone.
+    pub(super) fn marked_on_board(self, mark: Mark) -> State {
+        State(self.0 & !(State::MARK << State::BOARD) | State::bits(mark) << State::BOARD)
     }
 
     pub(super) fn has(self, bit: u8) -> bool {
@@ -57,8 +66,8 @@ impl State {
         }
     }
 
-    fn decided_on_board(self) -> bool {
-        self.has(State::BOARD) && self.mark() != Mark::None
+    pub(super) fn decided_on_board(self) -> bool {
+        self.mark() != Mark::None && self.0 >> State::BOARD == State::bits(self.mark())
     }
 }
 
@@ -207,12 +216,19 @@ impl Ledger {
         })
     }
 
+    /// Quick for a range of any length: a stack made by hand can hold a whole folder.
     pub(super) fn first_in(&self, range: Range<usize>, classes: Classes) -> Option<usize> {
+        if range.len() > BLOCK {
+            return self.next(range.start, classes).filter(|pos| *pos < range.end);
+        }
         let from = range.start;
         self.states.get(range)?.iter().position(|state| classes.hold(state.class())).map(|i| from + i)
     }
 
     pub(super) fn last_in(&self, range: Range<usize>, classes: Classes) -> Option<usize> {
+        if range.len() > BLOCK {
+            return self.previous(range.end, classes).filter(|pos| *pos >= range.start);
+        }
         let from = range.start;
         self.states.get(range)?.iter().rposition(|state| classes.hold(state.class())).map(|i| from + i)
     }

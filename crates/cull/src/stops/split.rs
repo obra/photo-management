@@ -1,17 +1,18 @@
 //! Making the partition.
 //!
-//! 1. Photos in hand-made stacks are set aside: those stacks are stops as they are.
+//! 1. Photos in hand-made stacks are set aside: those stacks are stops as they are, with what the person joined to them.
 //! 2. The rest is sorted into lanes, one for each camera and folder, and walked in capture order. Each photo is tied to the
 //!    one before it or starts a new stop.
 //! 3. What came out too long is cut at its longest pause. Photos the person joined to the one before are put back.
 //! 4. The stops are put in the order of their first photos. Two last ties are made there: a burst that ran on into the
-//!    camera's next folder, and photos the person joined to a stop further back.
+//!    camera's next folder, and photos the person joined to a hand-made stack or to a stop further back.
 //!
 //! No tie of steps 2 and 4 except one made by hand reaches further than [`reach`], which is what lets
 //! [`Stops::replace`](super::Stops::replace) work on a small stretch and still get the same answer.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use super::{Hint, Parts, Rules, Shot, Stops, Why, dated, moment};
 use crate::Key;
@@ -55,7 +56,10 @@ pub(super) fn partition(shots: &[Shot], rules: &Rules, alike: &dyn Fn(Key, Key) 
     in_capture_order(walked);
     in_capture_order(by_hand);
 
-    let mut splitter = Splitter { items: &items[..loose], rules, alike, ties: vec![Tie::Burst; loose], bracket_until: 0, pieces: Vec::new() };
+    let known = Known { typed: typed_dates(walked, rules), into_made: joined_to_made(walked, by_hand, shots, rules) };
+
+    let mut splitter =
+        Splitter { items: &items[..loose], rules, alike, known: &known, ties: vec![Tie::Burst; loose], bracket_until: 0, pieces: Vec::new() };
     splitter.walk();
     let mut pieces = splitter.pieces;
     let mut from = loose;
@@ -63,13 +67,15 @@ pub(super) fn partition(shots: &[Shot], rules: &Rules, alike: &dyn Fn(Key, Key) 
         pieces.push(Piece { from: from as u32, to: (from + stack.len()) as u32, why: Why::ByHand, set: true });
         from += stack.len();
     }
-    let (groups, added) = group(&items, &pieces, rules);
+    let (groups, added) = group(&items, &pieces, &known, rules);
     write(&items, &pieces, &groups, &added, rules)
 }
 
 fn lane(shot: &Shot) -> u64 {
     u64::from(shot.body) << 32 | u64::from(shot.folder)
 }
+
+type Order = (i64, bool, u32, Key);
 
 /// A photo as the splitter sees it.
 #[derive(Clone, Copy)]
@@ -100,7 +106,7 @@ impl Item {
     }
 
     /// Capture order: the clock, then the file number, then the id.
-    fn order(&self) -> (i64, bool, u32, Key) {
+    fn order(&self) -> Order {
         (self.at, self.turned, self.number, self.key)
     }
 
@@ -110,6 +116,12 @@ impl Item {
 
     fn body(&self) -> u32 {
         (self.lane >> 32) as u32
+    }
+
+    /// Whether another photo comes soon enough after this one to be in a stack with it. Photos without a capture time have
+    /// only their folder in common.
+    fn reaches(&self, later: &Item, rules: &Rules) -> bool {
+        if dated(self.at) { dated(later.at) && later.at.saturating_sub(self.at) <= reach(rules) } else { self.at == later.at }
     }
 }
 
@@ -135,6 +147,57 @@ fn turn_counter(tied: &mut [Item]) {
         item.turned = true;
     }
     tied.rotate_left(seam + 1);
+}
+
+/// What has to be known about the loose photos before they are walked.
+struct Known {
+    /// Those with a date that somebody typed ([`Rules::max_at_once`]).
+    typed: Vec<Range<usize>>,
+    /// Those that the person joined to a photo in a hand-made stack, and the first photo of that stack.
+    into_made: HashMap<Key, Key>,
+}
+
+impl Known {
+    fn is_typed(&self, i: usize) -> bool {
+        self.typed.get(self.typed.partition_point(|typed| typed.end <= i)).is_some_and(|typed| typed.start <= i)
+    }
+}
+
+fn typed_dates(items: &[Item], rules: &Rules) -> Vec<Range<usize>> {
+    let mut typed = Vec::new();
+    let mut from = 0;
+    for tied in items.chunk_by(|a, b| a.lane == b.lane && a.at == b.at) {
+        if tied.len() > rules.max_at_once.max(1) && dated(tied[0].at) {
+            typed.push(from..from + tied.len());
+        }
+        from += tied.len();
+    }
+    typed
+}
+
+/// For each loose photo that is to be with the one before it: whether that one, from the same camera and folder, is in a
+/// hand-made stack, and which. Only stacks that begin within reach count, not one from long ago with a late addition.
+fn joined_to_made(loose: &[Item], by_hand: &[Item], shots: &[Shot], rules: &Rules) -> HashMap<Key, Key> {
+    let mut into = HashMap::new();
+    if by_hand.is_empty() || loose.iter().all(|item| item.hint != Hint::Join) {
+        return into;
+    }
+    let firsts: HashMap<u64, &Item> = by_hand.chunk_by(|a, b| a.lane == b.lane).map(|stack| (stack[0].lane, &stack[0])).collect();
+    let in_stack = |shot: &Shot| Some((lane(shot), Item::new(shot, 0).order(), *firsts.get(&u64::from(shot.hand?))?));
+    let mut made: Vec<(u64, Order, &Item)> = shots.iter().filter_map(in_stack).collect();
+    made.sort_unstable_by_key(|(lane, order, _)| (*lane, *order));
+    for (i, item) in loose.iter().enumerate().filter(|(_, item)| item.hint == Hint::Join) {
+        let place = made.partition_point(|(lane, order, _)| (*lane, *order) < (item.lane, item.order()));
+        let mut near =
+            made[..place].iter().rev().take_while(|(lane, order, _)| *lane == item.lane && item.at.saturating_sub(order.0) <= reach(rules));
+        let beside = i.checked_sub(1).map(|i| &loose[i]).filter(|beside| beside.lane == item.lane);
+        if let Some((_, order, first)) = near.find(|(.., first)| first.reaches(item, rules))
+            && beside.is_none_or(|beside| beside.order() < *order)
+        {
+            into.insert(item.key, first.key);
+        }
+    }
+    into
 }
 
 /// What ties a photo to the one before it.
@@ -175,6 +238,7 @@ struct Splitter<'a> {
     items: &'a [Item],
     rules: &'a Rules,
     alike: &'a dyn Fn(Key, Key) -> Option<bool>,
+    known: &'a Known,
     /// What ties item `i` to item `i - 1`, where they are in one piece.
     ties: Vec<Tie>,
     /// Items before this one and after its start are in a bracket that has been recognised.
@@ -201,11 +265,11 @@ impl Splitter<'_> {
     /// What ties item `i` to the one before it, in a stack that began at `start`.
     fn tie(&mut self, start: usize, i: usize) -> Option<Tie> {
         let (before, item) = (self.items[i - 1], self.items[i]);
-        if item.hint == Hint::Break || !self.in_reach(i) {
+        if self.begins(&item) || !self.in_reach(i) {
             return None;
         }
         let pause = item.at.saturating_sub(before.at);
-        if !dated(item.at) {
+        if !dated(item.at) || self.known.is_typed(i - 1) || self.known.is_typed(i) {
             return self.same_picture(before.key, item.key).then_some(Tie::LookAlike);
         }
         let stepped = before.bias.zip(item.bias).is_some_and(|(a, b)| a != b);
@@ -239,7 +303,16 @@ impl Splitter<'_> {
     /// Whether item `i` is close enough to the one before it to be tied to it at all.
     fn in_reach(&self, i: usize) -> bool {
         let (before, item) = (&self.items[i - 1], &self.items[i]);
-        before.lane == item.lane && dated(before.at) == dated(item.at) && item.at.saturating_sub(before.at) <= reach(self.rules)
+        before.lane == item.lane && before.reaches(item, self.rules)
+    }
+
+    /// Whether the person said that a photo is not in one stop with the loose one before it.
+    fn begins(&self, item: &Item) -> bool {
+        match item.hint {
+            Hint::None => false,
+            Hint::Break => true,
+            Hint::Join => self.known.into_made.contains_key(&item.key),
+        }
     }
 
     fn same_picture(&self, a: Key, b: Key) -> bool {
@@ -268,7 +341,7 @@ impl Splitter<'_> {
         [9usize, 7, 5, 3].into_iter().find(|frames| {
             let Some(shots) = self.items.get(from..from + frames) else { return false };
             let pauses = || shots.windows(2).map(|pair| pair[1].at.saturating_sub(pair[0].at));
-            let one_go = shots.windows(2).all(|pair| pair[0].lane == pair[1].lane && pair[1].hint != Hint::Break);
+            let one_go = shots.windows(2).all(|pair| pair[0].lane == pair[1].lane && !self.begins(&pair[1]));
             if !one_go || pauses().any(|pause| pause > slow_bracket(self.rules)) {
                 return false;
             }
@@ -298,6 +371,7 @@ impl Splitter<'_> {
                 continue;
             }
             if self.items[from].hint == Hint::Join
+                && !self.begins(&self.items[from])
                 && from > 0
                 && self.in_reach(from)
                 && let Some(before) = self.pieces.last_mut()
@@ -335,7 +409,7 @@ struct Group {
 
 /// Puts the pieces in the order of the walk and makes the last ties. The second list is of pieces that were added to a
 /// group, as (group, piece).
-fn group(items: &[Item], pieces: &[Piece], rules: &Rules) -> (Vec<Group>, Vec<(u32, u32)>) {
+fn group(items: &[Item], pieces: &[Piece], known: &Known, rules: &Rules) -> (Vec<Group>, Vec<(u32, u32)>) {
     let mut walk: Vec<_> = pieces.iter().enumerate().map(|(i, piece)| (items[piece.from as usize].order(), i as u32)).collect();
     walk.sort_unstable();
     let mut groups: Vec<Group> = Vec::with_capacity(pieces.len());
@@ -351,11 +425,15 @@ fn group(items: &[Item], pieces: &[Piece], rules: &Rules) -> (Vec<Group>, Vec<(u
             continue;
         }
         if first.hint == Hint::Join && !groups.is_empty() {
-            added.push((groups.len() as u32 - 1, at));
+            let made = known.into_made.get(&first.key);
+            let made = made.and_then(|made| groups.iter().rposition(|group| items[pieces[group.piece as usize].from as usize].key == *made));
+            added.push((made.unwrap_or(groups.len() - 1) as u32, at));
             continue;
         }
         let open = latest.get(&first.body()).and_then(|open| Some((*open, groups.get_mut(*open as usize)?)));
         if let Some((number, open)) = open
+            && !known.is_typed(open.last as usize)
+            && !known.is_typed(piece.from as usize)
             && runs_on(items, open, &group, rules)
         {
             added.push((number, at));

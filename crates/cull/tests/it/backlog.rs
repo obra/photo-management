@@ -168,6 +168,10 @@ fn a_sitting_fills_the_time_in_the_order_given_and_finishes_what_it_can() {
     // It is a run like any other.
     let run = Run::new(stops.select(&of(60.0, Order::Newest).stops), |_| Mark::None);
     assert_eq!(run.staged(), stops.first(20));
+    // The photos in their order are all that has to be kept of it.
+    let kept = run.stops().all().to_vec();
+    let numbers: Vec<u32> = kept.iter().filter_map(|key| stops.stop_of(*key)).map(|stop| stop as u32).collect();
+    assert_eq!(stops.select(&numbers).restrict_to(&kept).all(), kept);
 }
 
 #[test]

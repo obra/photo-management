@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::ledger::State;
-use super::{Classes, Mark, NEAR, Place, Run, Scope};
+use super::{Mark, NEAR, Run, Scope};
 use crate::stops::{Stops, When};
 use crate::{Key, Keys};
 
-/// Everything about a run except its photos and their marks: which photos are in it is for the caller to keep, and the
-/// marks are in the catalog. Small enough to write after every stop.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Everything about a run except its photos and their marks. The marks are in the catalog. The photos are for the caller to
+/// keep, in the order of the walk: [`Stops::select`] with the stops they are in now, then [`Stops::restrict_to`], makes the
+/// same stops of them. Small enough to write after every stop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Saved {
     /// The photo on the stage.
@@ -21,20 +22,41 @@ pub struct Saved {
     pub scope: Scope,
     pub auto_advance: bool,
     pub land_on_best: bool,
-    /// The person has been told that nothing was left to decide.
-    pub told: bool,
+    /// The person has been told that everything is decided but this many photos, which they skipped.
+    pub told: Option<usize>,
     pub seen: Keys,
     pub skipped: Keys,
     /// First seen in the scope of what was never seen.
     pub fresh: Keys,
+    /// Decided on the review board.
     pub on_board: Keys,
+}
+
+/// Nothing is known: a run from its first stop.
+impl Default for Saved {
+    fn default() -> Self {
+        let nothing = Keys::default;
+        Saved {
+            photo: None,
+            near: Vec::new(),
+            at_ms: None,
+            scope: Scope::All,
+            auto_advance: true,
+            land_on_best: true,
+            told: None,
+            seen: nothing(),
+            skipped: nothing(),
+            fresh: nothing(),
+            on_board: nothing(),
+        }
+    }
 }
 
 impl Run {
     pub fn save(&self) -> Saved {
-        let with = |bit: u8| {
+        let those = |is: &dyn Fn(&State) -> bool| {
             let states = self.stops.all().iter().zip(self.ledger.states());
-            states.filter(|(_, state)| state.has(bit)).map(|(key, _)| *key).collect()
+            states.filter(|(_, state)| is(state)).map(|(key, _)| *key).collect()
         };
         let at_ms = match self.stops.when(self.place.stop as usize) {
             Some(When::At(at)) => Some(at),
@@ -48,32 +70,41 @@ impl Run {
             auto_advance: self.auto_advance,
             land_on_best: self.land_on_best,
             told: self.told,
-            seen: with(State::SEEN),
-            skipped: with(State::SKIPPED),
-            fresh: with(State::FRESH),
-            on_board: with(State::BOARD),
+            seen: those(&|state| state.has(State::SEEN)),
+            skipped: those(&|state| state.has(State::SKIPPED)),
+            fresh: those(&|state| state.has(State::FRESH)),
+            on_board: those(&|state| state.decided_on_board()),
         }
     }
 
     /// The run as it was left, over the photos it has now. It is back on the same photo, or on the nearest that is still
-    /// there. Recommendations are not kept: they come from what is measured, not from the run.
+    /// there and in the scope. Recommendations are not kept: they come from what is measured, not from the run.
     pub fn restore(stops: Stops, saved: &Saved, marks: impl Fn(Key) -> Mark) -> Run {
         let state = |key: &Key| {
-            let bit = |state: State, bit: u8, keys: &Keys| state.with(bit, keys.contains(*key));
-            let state = bit(State::default().marked(marks(*key)), State::SEEN, &saved.seen);
-            let state = bit(state, State::SKIPPED, &saved.skipped);
-            bit(bit(state, State::FRESH, &saved.fresh), State::BOARD, &saved.on_board)
+            let mark = marks(*key);
+            let state = State::default().marked(mark).marked_on_board(if saved.on_board.contains(*key) { mark } else { Mark::None });
+            let state = state.with(State::SEEN, saved.seen.contains(*key)).with(State::SKIPPED, saved.skipped.contains(*key));
+            state.with(State::FRESH, saved.fresh.contains(*key))
         };
         let states = stops.all().iter().map(state).collect();
         let mut run = Run::with_states(stops, states);
         run.scope = saved.scope;
         run.auto_advance = saved.auto_advance;
         run.land_on_best = saved.land_on_best;
-        run.told = saved.told && run.ledger.how_many(Classes::OPEN) == 0;
+        run.told = saved.told.filter(|_| run.only_skipped_left().is_some());
         let known = saved.photo.iter().chain(&saved.near).find_map(|key| run.stops.position(*key));
         let place = known.or_else(|| run.nearest_in_time(saved.at_ms?)).unwrap_or(0);
-        run.stage(place);
+        run.come_back(saved.photo, place);
         run
+    }
+
+    /// Back to the photo that was on the stage, whether it is shown or not. What stands in for it has to be shown, if
+    /// anything is: nobody asked for a hidden one.
+    fn come_back(&mut self, was: Option<Key>, place: usize) {
+        let is_same = was.is_some() && self.stops.all().get(place).copied() == was;
+        let stays = is_same || self.ledger.is(place, self.shown_classes());
+        let place = if stays { place } else { self.shown_near(self.stops.stop_at(place)).unwrap_or(place) };
+        self.stage(place);
     }
 
     /// The first photo of the stop that began nearest to a time. Looks at them all, because the stops of a run can be in
@@ -87,12 +118,10 @@ impl Run {
     }
 
     /// Photos have gone from the library, or left the run: they are out of the stops, the counts and the scopes. If the one
-    /// on the stage went, the nearest that is left comes on.
+    /// on the stage went, the nearest that is left and in the scope comes on.
     pub fn drop_photos(&mut self, gone: &dyn Fn(Key) -> bool) {
-        let left: Vec<Key> = self.stops.all().iter().copied().filter(|key| !gone(*key)).collect();
-        if left.len() < self.stops.photos() {
-            let stops = self.stops.without(gone);
-            self.carry_over(stops);
+        if self.stops.any(gone) {
+            self.carry_over(self.stops.without(gone));
         }
     }
 
@@ -116,9 +145,8 @@ impl Run {
         run.scope = self.scope;
         run.auto_advance = self.auto_advance;
         run.land_on_best = self.land_on_best;
-        run.told = self.told && run.ledger.how_many(Classes::OPEN) == 0;
-        run.place = Place::default();
-        run.stage(place);
+        run.told = self.told.filter(|_| run.only_skipped_left().is_some());
+        run.come_back(self.staged(), place);
         *self = run;
     }
 }

@@ -3,6 +3,7 @@
 mod backlog;
 mod board;
 mod library;
+mod model;
 mod run;
 mod stops;
 mod taste;
