@@ -1129,6 +1129,43 @@ fn pinned_point(name: &str) -> Option<&str> {
     name.strip_prefix(BACKUP_PIN).and_then(|s| s.strip_suffix(PIN_SUFFIX)).filter(|s| is_point(s) && !s.contains(['/', '\\']))
 }
 
+/// A retained backup pin, including unresolved/corrupt pins. Such a pin can prevent
+/// normal segment collection; never guess that it is safe to remove automatically.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPin {
+    pub name: String,
+    pub point: Option<String>,
+    pub available: bool,
+}
+
+pub(crate) fn backup_pins(store: &mut dyn Store) -> io::Result<Vec<BackupPin>> {
+    if !store.supports_folders() {
+        return Ok(Vec::new());
+    }
+    let there = listed(store)?;
+    let found = find_points(store, &there)?;
+    Ok(there
+        .keys()
+        .filter(|name| name.starts_with(BACKUP_PIN))
+        .map(|name| {
+            let point = pinned_point(name).map(str::to_owned);
+            let available = point.as_ref().is_some_and(|point| found.iter().any(|f| f.point.name == *point && f.point.missing == 0));
+            BackupPin { name: name.clone(), point, available }
+        })
+        .collect())
+}
+
+/// Explicit recovery of one pin. Caller proves no source reader can still be active
+/// under the native source lock. This removes only the pin, not the point or a segment.
+pub(crate) fn release_backup_pin(store: &mut dyn Store, name: &str) -> io::Result<()> {
+    if !name.starts_with(BACKUP_PIN) || name.contains(['/', '\\']) || !listed(store)?.contains_key(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown backup pin"));
+    }
+    store.remove(&format!("{FOLDER}/{name}"))?;
+    store.sync_folder(FOLDER)
+}
+
 const DAY: i64 = 86_400;
 /// How many points stay whatever their age.
 const NEWEST: usize = 5;

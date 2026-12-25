@@ -2107,6 +2107,18 @@ impl Journal {
         Ok(PreparedBackup { source, snapshot: text, pin, seq: self.seq, photos })
     }
 
+    /// Retained source pins explain why normal segment reclamation may be blocked.
+    pub fn backup_pins(&mut self) -> Result<Vec<crate::BackupPin>> {
+        segments::backup_pins(self.store.as_mut()).map_err(io)
+    }
+
+    /// Explicit recovery only under exclusive native lock, with no live prepared
+    /// backup worker. Removing a pin never immediately removes the retained point.
+    pub fn release_backup_pin(&mut self, name: &str) -> Result<()> {
+        self.wait()?;
+        segments::release_backup_pin(self.store.as_mut(), name).map_err(io)
+    }
+
     /// Back up this catalog to an independent folder store. Both stores must be locked by the
     /// caller. Commit the source snapshot before copying, and validate it before publishing a point.
     pub fn backup_to(&mut self, current: &Catalog, target: &mut dyn Store, progress: &Arc<LoadProgress>) -> Result<crate::BackupReport> {

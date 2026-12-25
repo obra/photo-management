@@ -1282,6 +1282,30 @@ impl Session {
         Ok((prepared, lock))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn catalog_backup_pins(&mut self) -> Result<Vec<lightcraft_catalog::BackupPin>> {
+        let lib = self
+            .library
+            .as_mut()
+            .filter(|l| l.on_disk && l.lock.as_ref().is_some_and(|l| l.held()))
+            .ok_or_else(|| EngineError::Other("a locked native library must be open".into()))?;
+        Ok(lib.journal.backup_pins()?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_catalog_backup_pin(&mut self, name: &str) -> Result<()> {
+        if self.archive_backup.is_some() {
+            return Err(EngineError::Other("finish polling the live backup before releasing a source pin".into()));
+        }
+        let lib = self
+            .library
+            .as_mut()
+            .filter(|l| l.on_disk && l.lock.as_ref().is_some_and(|l| l.held()))
+            .ok_or_else(|| EngineError::Other("a locked native library must be open".into()))?;
+        lib.journal.release_backup_pin(name)?;
+        Ok(())
+    }
+
     /// Whether `dir` is the library this session has open.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_open(&self, dir: &Path) -> bool {

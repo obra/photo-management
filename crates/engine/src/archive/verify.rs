@@ -20,6 +20,8 @@ pub const DIRECTORY: &str = "archive-verify";
 const MANIFEST: &str = "archive.verify.json";
 const VERSION: u32 = 1;
 const PIECE: usize = 1 << 20;
+const MAX_CHECKPOINT: u64 = 64 << 20;
+const MAX_CHUNK: u64 = 16 << 20;
 
 fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
@@ -129,9 +131,19 @@ pub(super) fn locked_store(s: &Session) -> Result<FsStore> {
     Ok(FsStore::in_folder(folder.clone()))
 }
 
-fn load(store: &mut dyn Store) -> Result<Option<Checkpoint>> {
-    let Some(bytes) = store.read(MANIFEST).map_err(err)? else { return Ok(None) };
-    let checkpoint: Checkpoint = serde_json::from_slice(&bytes).map_err(err)?;
+fn read_capped(store: &mut dyn Store, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    if store.len(name).map_err(err)?.is_some_and(|len| len > max) {
+        return Err(err(format!("oversized verification record {name}")));
+    }
+    let bytes = store.read(name).map_err(err)?;
+    if bytes.as_ref().is_some_and(|b| b.len() as u64 > max) {
+        return Err(err(format!("oversized verification record {name}")));
+    }
+    Ok(bytes)
+}
+
+fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint> {
+    let checkpoint: Checkpoint = serde_json::from_slice(bytes).map_err(err)?;
     if checkpoint.version != VERSION
         || checkpoint.id.is_empty()
         || !checkpoint.id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -139,11 +151,22 @@ fn load(store: &mut dyn Store) -> Result<Option<Checkpoint>> {
     {
         return Err(err("unrecognized archive verification checkpoint"));
     }
-    Ok(Some(checkpoint))
+    let unique: BTreeSet<_> = checkpoint.chunks.iter().collect();
+    if unique.len() != checkpoint.chunks.len() || checkpoint.chunks.iter().any(|name| !chunk_name(&checkpoint.id, name)) {
+        return Err(err("invalid verification checkpoint chunk names"));
+    }
+    Ok(checkpoint)
+}
+
+fn load(store: &mut dyn Store) -> Result<Option<Checkpoint>> {
+    read_capped(store, MANIFEST, MAX_CHECKPOINT)?.as_deref().map(decode_checkpoint).transpose()
 }
 
 fn save(store: &mut dyn Store, checkpoint: &Checkpoint) -> Result<()> {
     let bytes = serde_json::to_vec(checkpoint).map_err(err)?;
+    if bytes.len() as u64 > MAX_CHECKPOINT {
+        return Err(err("verification checkpoint grew too large; start a smaller explicit scope"));
+    }
     store.write_atomic(MANIFEST, &bytes).map_err(err)
 }
 
@@ -328,6 +351,9 @@ fn publish(store: &mut dyn Store, rows_store: &mut dyn Store, checkpoint: &Check
     if !rows.is_empty() {
         let name = format!("{}-{}.json", checkpoint.id, token());
         let encoded = serde_json::to_vec(rows).map_err(err)?;
+        if encoded.len() as u64 > MAX_CHUNK {
+            return Err(err("verification chunk grew too large; reduce batch size"));
+        }
         rows_store.write_new_with(&name, &mut |w| w.write_all(&encoded)).map_err(err)?;
         rows_store.sync().map_err(err)?;
         next.chunks.push(name);
@@ -348,16 +374,14 @@ pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64, wait_ms: u64) -> 
     if checkpoint.complete {
         return Ok(json!({"checkpoint":checkpoint,"observations":[]}));
     }
-    let imports = ingest::archive_marks(s);
+    let scope: Vec<_> =
+        s.catalog.photos_after(Some(PhotoId(checkpoint.after))).take_while(|p| p.id.0 <= checkpoint.last).take(max_files).cloned().collect();
+    let imports = ingest::archive_marks_for(s, scope.iter().filter_map(|p| p.ingest).collect());
     let mut next = checkpoint.clone();
     let mut facts = Vec::new();
     let mut budget = max_bytes;
     // Limit visited catalog IDs too, even if they aren't eligible original files.
-    let mut examined = 0;
-    for p in s.catalog.photos_after(Some(PhotoId(checkpoint.after))).take_while(|p| p.id.0 <= checkpoint.last) {
-        if examined >= max_files {
-            break;
-        }
+    for p in &scope {
         if checkpoint.ids.as_ref().is_none_or(|ids| ids.contains(&p.id))
             && let Some(fact) = Fact::of(p, &imports)
         {
@@ -368,7 +392,6 @@ pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64, wait_ms: u64) -> 
             facts.push((fact, budget));
             budget = budget.saturating_sub(size);
         }
-        examined += 1;
         next.after = p.id.0;
     }
     next.complete = s.catalog.photos_after(Some(PhotoId(next.after))).next().is_none_or(|p| p.id.0 > checkpoint.last);
@@ -433,7 +456,8 @@ fn poll(s: &mut Session, wait_ms: u64) -> Result<Value> {
     if current.id != checkpoint.id || current.after != checkpoint.after {
         return Err(err("verification scope changed while reading; checkpoint not advanced"));
     }
-    let imports = ingest::archive_marks(s);
+    let import_ids = rows.iter().filter_map(|row| s.catalog.photo(row.fact.id).and_then(|p| p.ingest)).collect();
+    let imports = ingest::archive_marks_for(s, import_ids);
     for row in &mut rows {
         if s.catalog.photo(row.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() != Some(&row.fact) {
             row.outcome = Outcome::StaleCatalogFact;
@@ -445,16 +469,121 @@ fn poll(s: &mut Session, wait_ms: u64) -> Result<Value> {
     Ok(json!({"running":false,"checkpoint":next,"observations":rows,"algorithm":"catalog SipHash-1-3/128 (fixed key, noncryptographic)"}))
 }
 
-fn rows(store: &mut dyn Store, checkpoint: &Checkpoint) -> Result<Vec<Row>> {
-    let mut out = Vec::new();
+fn chunk_name(id: &str, name: &str) -> bool {
+    name.strip_prefix(id)
+        .and_then(|n| n.strip_prefix('-'))
+        .and_then(|n| n.strip_suffix(".json"))
+        .is_some_and(|token| token.len() == 16 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn visit_rows(store: &mut dyn Store, checkpoint: &Checkpoint, mut visit: impl FnMut(Row)) -> Result<()> {
+    let mut count = 0u64;
     for name in &checkpoint.chunks {
-        if !name.starts_with(&format!("{}-", checkpoint.id)) || !name.ends_with(".json") || name.contains(['/', '\\']) {
+        if !chunk_name(&checkpoint.id, name) {
             return Err(err("invalid verification chunk name"));
         }
-        let bytes = store.read(name).map_err(err)?.ok_or_else(|| err("verification checkpoint chunk missing"))?;
-        out.extend(serde_json::from_slice::<Vec<Row>>(&bytes).map_err(err)?);
+        let bytes = read_capped(store, name, MAX_CHUNK)?.ok_or_else(|| err("verification checkpoint chunk missing"))?;
+        let rows = serde_json::from_slice::<Vec<Row>>(&bytes).map_err(err)?;
+        if rows.len() > 256 {
+            return Err(err("oversized verification chunk row count"));
+        }
+        count = count.saturating_add(rows.len() as u64);
+        for row in rows {
+            visit(row);
+        }
+    }
+    if count != checkpoint.checked {
+        return Err(err("verification checkpoint row count mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn rows(store: &mut dyn Store, checkpoint: &Checkpoint) -> Result<Vec<Row>> {
+    let mut out = Vec::new();
+    visit_rows(store, checkpoint, |row| out.push(row))?;
+    Ok(out)
+}
+
+fn archives(root: &mut FsStore, store: &mut FsStore) -> Result<Vec<(String, Checkpoint)>> {
+    let mut out = Vec::new();
+    for (name, _) in root.list(DIRECTORY).map_err(err)? {
+        if !name.starts_with("checkpoint-") {
+            continue;
+        }
+        let bytes = read_capped(store, &name, MAX_CHECKPOINT)?.ok_or_else(|| err("archived checkpoint disappeared"))?;
+        let checkpoint = decode_checkpoint(&bytes)?;
+        let prefix = format!("checkpoint-{}-", checkpoint.id);
+        if !name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".json"))
+            .is_some_and(|t| t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(err("invalid archived checkpoint name; not pruning"));
+        }
+        out.push((name, checkpoint));
     }
     Ok(out)
+}
+
+pub fn history(s: &Session) -> Result<Value> {
+    let mut root = locked_store(s)?;
+    let Some(current) = load(&mut root)? else {
+        return Ok(json!({"current":null,"archived":[]}));
+    };
+    let mut store = chunks(&mut root, false)?;
+    let archived = archives(&mut root, &mut store)?;
+    let retained: BTreeSet<_> = std::iter::once(&current).chain(archived.iter().map(|(_, c)| c)).flat_map(|c| c.chunks.iter().cloned()).collect();
+    let orphan_count = root
+        .list(DIRECTORY)
+        .map_err(err)?
+        .iter()
+        .filter(|(name, _)| name.split_once('-').is_some_and(|(id, _)| chunk_name(id, name)) && !retained.contains(name))
+        .count();
+    let older: Vec<_> = archived.iter().map(|(_, c)| json!({"id":c.id,"complete":c.complete,"checked":c.checked,"outcomes":c.outcomes})).collect();
+    Ok(
+        json!({"current":current.id,"archived":older,"unreferencedChunkFiles":orphan_count,"note":"Unreferenced files are not automatically removed."}),
+    )
+}
+
+/// Pruning is restricted to explicitly selected archived runs. Validate every selected
+/// chunk first, retire all of their manifests durably, and only then remove chunks no
+/// remaining manifest refers to. An interruption leaves surplus chunks, never dangling
+/// references. Unknown or unreferenced filenames are never removed by guessing ownership.
+fn prune_archives(store: &mut dyn Store, current: &Checkpoint, archived: &[(String, Checkpoint)], ids: &BTreeSet<String>) -> Result<Value> {
+    if ids.is_empty() || ids.contains(&current.id) || ids.iter().any(|id| !archived.iter().any(|(_, c)| &c.id == id)) {
+        return Err(err("choose existing archived run ids, not the current verification"));
+    }
+    let kept: BTreeSet<_> = std::iter::once(current)
+        .chain(archived.iter().map(|(_, c)| c).filter(|c| !ids.contains(&c.id)))
+        .flat_map(|c| c.chunks.iter().cloned())
+        .collect();
+    let selected: Vec<_> = archived.iter().filter(|(_, c)| ids.contains(&c.id)).collect();
+    let mut remove = BTreeSet::new();
+    for (_, checkpoint) in &selected {
+        visit_rows(store, checkpoint, |_| {})?;
+        remove.extend(checkpoint.chunks.iter().filter(|name| !kept.contains(*name)).cloned());
+    }
+    for (name, _) in &selected {
+        store.remove(name).map_err(err)?;
+    }
+    store.sync().map_err(err)?;
+    for name in &remove {
+        store.remove(name).map_err(err)?;
+    }
+    store.sync().map_err(err)?;
+    Ok(json!({"retiredManifests":selected.len(),"retiredChunks":remove.len(),"originalFilesTouched":false}))
+}
+
+pub fn prune(s: &Session, ids: BTreeSet<String>) -> Result<Value> {
+    if s.archive_verify.is_some() {
+        return Err(err("finish or cancel and poll the verification worker before pruning"));
+    }
+    let mut root = locked_store(s)?;
+    let current = load(&mut root)?.ok_or_else(|| err("current verification checkpoint is missing; not pruning"))?;
+    let mut store = chunks(&mut root, false)?;
+    let archived = archives(&mut root, &mut store)?;
+    prune_archives(&mut store, &current, &archived, &ids)
 }
 
 /// These are historical checksum candidates, not byte equality judgments. Do not report rows
@@ -465,13 +594,13 @@ pub fn duplicates(s: &mut Session) -> Result<Value> {
     let mut rows_store = chunks(&mut store, false)?;
     let imports = ingest::archive_marks(s);
     let mut groups = BTreeMap::<String, BTreeMap<String, PhotoId>>::new();
-    for row in rows(&mut rows_store, &checkpoint)? {
+    visit_rows(&mut rows_store, &checkpoint, |row| {
         if row.outcome != Outcome::Matched || s.catalog.photo(row.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() != Some(&row.fact) {
-            continue;
+            return;
         }
-        let Some(digest) = row.observed else { continue };
+        let Some(digest) = row.observed else { return };
         groups.entry(digest).or_default().entry(row.fact.path).or_insert(row.fact.id);
-    }
+    })?;
     let candidates: Vec<_> =
         groups.into_iter().filter(|(_, g)| g.len() > 1).map(|(digest, g)| json!({"digest":digest,"paths":g,"confirmed":false})).collect();
     Ok(
@@ -533,13 +662,16 @@ pub fn confirm_pair(s: &mut Session, ids: [PhotoId; 2], max: u64) -> Result<Valu
     let checkpoint = load(&mut store)?.ok_or_else(|| err("run archive verification first"))?;
     let mut rows_store = chunks(&mut store, false)?;
     let imports = ingest::archive_marks(s);
-    let all = rows(&mut rows_store, &checkpoint)?;
-    let eligible = |id| {
-        all.iter().find(|r| {
-            r.fact.id == id && r.outcome == Outcome::Matched && s.catalog.photo(id).and_then(|p| Fact::of(p, &imports)).as_ref() == Some(&r.fact)
-        })
-    };
-    let (Some(a), Some(b)) = (eligible(ids[0]), eligible(ids[1])) else {
+    let mut found = BTreeMap::new();
+    visit_rows(&mut rows_store, &checkpoint, |r| {
+        if ids.contains(&r.fact.id)
+            && r.outcome == Outcome::Matched
+            && s.catalog.photo(r.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() == Some(&r.fact)
+        {
+            found.insert(r.fact.id, r);
+        }
+    })?;
+    let (Some(a), Some(b)) = (found.get(&ids[0]), found.get(&ids[1])) else {
         return Err(err("both photos need current matching verification observations"));
     };
     if a.observed != b.observed {
@@ -709,5 +841,56 @@ mod tests {
         assert_eq!(rows(&mut chunks, &saved).unwrap().len(), 1);
         chunks.remove(&saved.chunks[0]).unwrap();
         assert!(rows(&mut chunks, &saved).is_err(), "missing observation cannot be silently dropped");
+    }
+
+    #[test]
+    fn prune_only_retires_explicit_archived_manifest_and_its_known_chunks() {
+        let mut store = lightcraft_catalog::MemStore::new();
+        let checkpoint = |id: &str| Checkpoint {
+            version: VERSION,
+            id: id.into(),
+            last: 1,
+            ids: None,
+            after: 1,
+            complete: true,
+            chunks: Vec::new(),
+            checked: 0,
+            outcomes: BTreeMap::new(),
+        };
+        let current = checkpoint("bb");
+        let mut old = checkpoint("aa");
+        let name = "aa-0123456789abcdef.json".to_owned();
+        let row = Row {
+            fact: Fact {
+                id: PhotoId(1),
+                path: "/fixture/a.jpg".into(),
+                size: 5,
+                modified: None,
+                expected: None,
+                imported: "fixture".into(),
+                root: Root { path: "/fixture".into(), mark: None },
+            },
+            outcome: Outcome::UnverifiedRoot,
+            observed: None,
+        };
+        old.chunks.push(name.clone());
+        old.checked = 1;
+        store.set(&name, serde_json::to_vec(&vec![row]).unwrap());
+        let manifest = "checkpoint-aa-0123456789abcdef.json".to_string();
+        store.set(&manifest, serde_json::to_vec(&old).unwrap());
+        store.set("unrelated.txt", b"keep".to_vec());
+        let archived = vec![(manifest.clone(), old)];
+        assert!(prune_archives(&mut store, &current, &archived, &BTreeSet::from(["bb".into()])).is_err());
+        assert!(store.get(&manifest).is_some());
+        let original = store.get(&name).unwrap();
+        store.remove(&name).unwrap();
+        assert!(prune_archives(&mut store, &current, &archived, &BTreeSet::from(["aa".into()])).is_err());
+        assert!(store.get(&manifest).is_some(), "a missing chunk can't trigger manifest loss");
+        store.set(&name, original);
+        let result = prune_archives(&mut store, &current, &archived, &BTreeSet::from(["aa".into()])).unwrap();
+        assert_eq!(result["retiredChunks"], 1);
+        assert!(store.get(&manifest).is_none());
+        assert!(store.get(&name).is_none());
+        assert_eq!(store.get("unrelated.txt").unwrap(), b"keep");
     }
 }

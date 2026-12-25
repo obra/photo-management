@@ -788,4 +788,11 @@ fn abandoned_backup_source_pin_is_retained() {
     change(&mut j, &mut c, vec![photo(1)]);
     drop(j.prepare_backup(&c, &Arc::default()).unwrap());
     assert!(source.files().keys().any(|name| name.contains("backup-pin-")));
+    let pins = j.backup_pins().unwrap();
+    assert_eq!(pins.len(), 1);
+    assert!(pins[0].available);
+    let point = pins[0].point.clone().unwrap();
+    j.release_backup_pin(&pins[0].name).unwrap();
+    assert!(j.backup_pins().unwrap().is_empty());
+    assert!(j.preview_point(&point, &Arc::default()).unwrap().photo(PhotoId(1)).is_some());
 }

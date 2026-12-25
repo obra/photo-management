@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             crate::archive::cleanup::preview(s,ids)
         }),
-        cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump|cancel, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592, waitMs?: 0..2000}", native, |s,p| {
+        cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump|cancel|history|prune, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592, waitMs?: 0..2000, runs?: [archived run ids]}", native, |s,p| {
             let action=optional(p,"action","archive.verify")?.unwrap_or("state");
             match action {
                 "state"=>crate::archive::verify::state(s),
@@ -67,7 +67,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::archive::verify::pump(s,files,bytes,wait)
                 }
                 "cancel"=>Ok(crate::archive::verify::cancel(s)),
-                _=>Err(bad("archive.verify","action must be state, start, pump or cancel")),
+                "history"=>crate::archive::verify::history(s),
+                "prune"=>{
+                    confirm(p,"archive.verify")?;
+                    let ids=p.get("runs").and_then(Value::as_array).ok_or_else(||bad("archive.verify","runs must name archived run ids"))?.iter().map(|v|v.as_str().map(str::to_owned).ok_or_else(||bad("archive.verify","run ids must be strings"))).collect::<Result<std::collections::BTreeSet<_>>>()?;
+                    crate::archive::verify::prune(s,ids)
+                }
+                _=>Err(bad("archive.verify","action must be state, start, pump, cancel, history or prune")),
             }
         }),
         cmd!(query "archive.duplicates", "Archive Duplicate Candidates", [], None, "{kind?: bytes, ids?: [two photo ids], confirm?: true, maxBytes?: 1..8589934592}", native, |s,p| {
@@ -144,6 +150,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 "disable"=>crate::archive::schedule::disable(s),
                 _=>Err(bad("library.backupSchedule","action must be state, set or disable")),
             }
+        }),
+        cmd!(read "library.backupPins", "Retained Backup Source Pins", [], None, "{} → {pins}; retained pins can prevent segment reclamation", native, |s,_| {
+            Ok(json!({"pins":s.catalog_backup_pins()?,"note":"A retained pin may belong to an interrupted backup; release only after verifying no reader remains."}))
+        }),
+        cmd!(query "library.releaseBackupPin", "Release Abandoned Backup Source Pin", [], None, "{pin, confirm:true}; removes only the pin, allowing later retention cleanup", native, |s,p| {
+            confirm(p,"library.releaseBackupPin")?;
+            s.release_catalog_backup_pin(string(p,"pin","library.releaseBackupPin")?)?;
+            Ok(json!({"released":true,"pointRemoved":false}))
         }),
         cmd!(query "library.backups", "Catalog Backups", [], None, "{directory} → [points]", always, |_,p| {
             Ok(json!(crate::archive::backup::backups(Path::new(string(p,"directory","library.backups")?))?))
