@@ -30,6 +30,10 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
     jpeg(&existing);
     jpeg(&new);
     let mut s = Session::new().with_fs();
+    s.xmp.auto_write = true;
+    let existing_sidecar = dir.join("existing.xmp");
+    let sentinel = b"synthetic sidecar the migration must leave alone";
+    std::fs::write(&existing_sidecar, sentinel).unwrap();
     let id = s.catalog.alloc_photo_id();
     let mut p = Photo::new(id, Source::File { path: existing.to_str().unwrap().into() }, "existing.jpg", "JPEG", 48, 32, "then");
     p.rating = 4;
@@ -117,6 +121,8 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
     assert!(original.meta.confirmed_people.is_empty() && original.meta.keywords.is_empty());
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.catalog.len(), 2);
+    assert_eq!(std::fs::read(existing_sidecar).unwrap(), sentinel);
+    assert!(!dir.join("new.xmp").exists() && !dir.join("new.jpg.xmp").exists());
 }
 
 #[test]
