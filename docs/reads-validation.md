@@ -44,6 +44,33 @@ On the Linux one-core timing path at 2048x1365, median measure with five faces
 18 bytes per face (182 bytes with five faces), still compact for a million
 images. The earlier v1 56-byte record cannot carry the extra local evidence.
 
+### Full synthetic benchmark
+
+`cargo run --release --example reads_bench -- 120 sharpness looks faces` on the
+standalone Linux crate completed successfully. This run preceded the final
+reviewer-requested unrelated-light guard (which is covered separately by the
+native 49-test suite).
+
+| Check | Result |
+|---|---|
+| Equal pairs (grain, shift and encoding) | 0/480 false calls |
+| Equal five-frame stacks | 0/120 false winners; stored 119 ties, 1 unread, no false winner |
+| One sharp of five, other frames 0.4px blur | 35.8% correct, 64.2% ties; stored 17.5% correct |
+| One sharp of five, other frames 0.7/1.0/1.6px blur | 98.3% / 100% / 100% correct; stored 57.5% / 72.5% / 85% correct, remainder ties |
+| Distinct focus locations | 90/90 tied |
+| Synthetic eye reads | 100% correct at 60/110px faces; 30px eyes withheld |
+| Small face version | 1/1440 false version at 30px faces, 1px blur; 4/1440 ties; all others correct |
+| Motion at 3/5/9px | 98.3% / 99.2% / 99.2% correct winner; cause often withheld |
+
+On 3px motion pairs, 1.7% of 118 calls assigned focus rather than motion;
+none did so at 5 or 9px. Motion was explicitly named in 30.5%, 90.8% and 91.6%
+of called 3/5/9px pairs respectively. Do not advertise motion cause as certain
+or all small differences as detectable. Independent synthetic other-scene
+alignment succeeded incorrectly on 5/120 pairs (4.2%); this is an alignment
+failure rate, not a measured verdict false-win rate. The look-alike threshold
+recognized none of those 120 other scenes, but matched only 60.8% of 4% pans.
+The stored record remains deliberately weaker than pixels.
+
 ### Real data (private validation only)
 
 - Hasinoff et al., *Burst photography for high dynamic range and low-light
@@ -56,6 +83,9 @@ images. The earlier v1 56-byte record cannot carry the extra local evidence.
   development. The 19 actual frames yielded four ties from both full and stored
   reads. No human keeper labels were available; ties are not evidence of
   keeper accuracy.
+  As a separate negative control, all 12 ordered pairs between the four unrelated
+  capture sources, with the second source blurred by 4 pixels, returned Unread in
+  both full and stored reads. This is not a large corpus of unrelated pictures.
 - From each of the four first frames, independently imposed Gaussian blur of
   1.8, 3.5, or 8.0 pixels on two of three frames and repeated small integer
   shifts (seed 1, 2, or 3; ±8 pixels). The unblurred frame moved between
