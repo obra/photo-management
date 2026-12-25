@@ -3543,6 +3543,57 @@ impl Session {
         self.total.as_ref().map(|t| t.1)
     }
 
+    /// Explicit source accounting before view filters and stack folding. No photo IDs
+    /// are copied from the current on-screen order; filtered counts are real matches,
+    /// not the number of cells left by collapsing stacks.
+    pub(crate) fn library_account(&mut self) -> Value {
+        self.reconcile_view();
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let source = self.view_filter(self.source, &Filter::default());
+        let filter = self.view_filter(self.source, &self.filter);
+        let order = Sort::default();
+        let cat = &self.catalog;
+        let mut ids = cat.query(&source, &order);
+        if self.source == LibrarySource::Missing {
+            ids.retain(|id| cmd::missing::is_missing(cat, &self.media.availability, *id));
+        }
+        let stops = cat.stops();
+        let mut stack_members = HashMap::<usize, usize>::new();
+        let mut picked = 0usize;
+        let mut rejected = 0usize;
+        let mut companions = 0usize;
+        for id in &ids {
+            if let Some(p) = cat.photo(*id) {
+                picked += usize::from(p.flag == Flag::Pick);
+                rejected += usize::from(p.flag == Flag::Reject);
+            }
+            if let Some(stop) = stops.stop_of(id.0) {
+                *stack_members.entry(stop).or_default() += 1;
+            }
+            if cat.settings().pairs {
+                companions += cat.companions(*id).len();
+            }
+        }
+        let photos = ids.len();
+        let stacks = stack_members.values().filter(|n| **n > 1).count();
+        let hidden = if self.filter == Filter::default() && self.narrow.is_none() {
+            0
+        } else {
+            ids.iter()
+                .filter(|id| {
+                    cat.photo(**id).is_some_and(|p| !filter.matches(p, cat) || self.narrow.as_ref().is_some_and(|rules| !rules.matches(p, cat)))
+                })
+                .count()
+        };
+        json!({
+            "photos": photos, "stacks": stacks, "picked": picked, "rejected": rejected,
+            "undecided": photos.saturating_sub(picked + rejected), "hiddenByFilters": hidden,
+            "companionsFolded": companions,
+            // The run module supplies this on integration; null is not a count.
+            "skippedInRun": Value::Null
+        })
+    }
+
     /// A copy of the visible list. Costs what the view holds: a frame must take [`Self::visible_shared`]
     /// (or the slice [`Self::visible`] lends) instead.
     pub fn visible_cloned(&mut self) -> Vec<PhotoId> {

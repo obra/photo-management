@@ -234,6 +234,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"count": s.visible().len()}))
             }
         ),
+        cmd!(read "library.account", "Source Account", [], None,
+            "{} — source photos and decisions before view filters, multi-frame stacks, hiddenByFilters, companionsFolded, and skippedInRun (whole open run or null)",
+            always, |s, _| Ok(s.library_account())),
+        cmd!(read "library.pairDifferences", "RAW and Companion Decision Differences", [], None,
+            "{} → [{raw, companion}] — paired files with a different flag, rating or color label; no decisions changed",
+            always, |s, _| Ok(json!(s.catalog.pairs_that_differ().into_iter().map(|(raw, companion)| json!({"raw": raw.0, "companion": companion.0})).collect::<Vec<_>>()))),
         cmd!(
             "library.filter",
             "Filter",
