@@ -46,6 +46,7 @@ pub(super) struct Volumes {
 }
 
 /// File systems that are read over a network.
+#[cfg(any(target_os = "linux", test))]
 const NETWORK: &[&str] = &[
     "nfs",
     "nfs4",
