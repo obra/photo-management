@@ -173,18 +173,18 @@ footer{color:var(--soft);font-size:14px;border-top:1px solid var(--line);padding
   <div id="log" hidden><div class="log"><div><h4>Not culled yet</h4><p id="day" class="mono" style="color:var(--t2);margin-bottom:10px"></p><div class="cal" id="cal"></div></div>
    <div class="sit"><span>Next sitting, 10 minutes</span><b>38 stacks from March 2016</b><span>Your most crowded undecided month: long bursts with clear winners go fastest.</span><button class="go" id="sit">Cull these</button><span>At your pace, about 41 hours are left, in any order you like. Rejects hold 212 GB.</span></div></div></div>
  </div>
- <p class="under">The verdicts are real: today’s measuring code, still in testing, read these pictures. I spoiled some frames on purpose with missed focus, shake or wrong exposure. It found the good frame in both bursts, but it blames shake for the first eagle, which is only out of focus. I marked the face by hand, because the face finder isn’t connected yet. The screen is a sketch in HTML, and the backlog shows a made-up library.</p>
+ <p class="under">The verdicts are real: the first version of the measuring code read these pictures. I spoiled some frames on purpose with missed focus, shake or wrong exposure. It found the good frame in both bursts, but it blames shake for the first eagle, which is only out of focus. I marked the face by hand, because the face finder isn’t connected yet. The screen is a sketch in HTML, and the backlog shows a made-up library.</p>
 </div></div>
 
 <div class="band"><div class="in">
- <div class="hd"> <h2>The foundations are being built now, and no new screens exist yet</h2>
- <p class="lead">Seven builders are at work, each in its own copy of the code. Each stage starts when the one before it is merged and tested. As of <span id="asof">24 December 2026, 21:40 UTC</span>.</p></div>
+ <div class="hd"> <h2>Work is paused. Two of seven foundations are finished, five still need work, and no new screens exist yet</h2>
+ <p class="lead">All the code is in six draft pull requests. <a href="https://github.com/obra/photo-management/blob/main/STATUS.md">STATUS.md</a> says what is done, what is left, and how anyone can pick it up from zero. As of <span id="asof">24 December 2026, 21:40 UTC</span>.</p></div>
  <div class="print" id="print"></div>
 </div></div>
 
 <div class="band nums"><div class="in">
- <div class="hd"> <h2>Listing a million photos by date took LightCraft a second. The new code takes 6 milliseconds.</h2>
- <p class="lead">First results from the new search code, which isn’t merged yet. Both were measured on the same 4-core machine with 1,000,000 made-up catalog records, a third of the shutter presses in bursts. The first listing after opening still takes 76 ms, a little over target.</p></div>
+ <div class="hd"> <h2>Opening a million photos took LightCraft 20 seconds. The new storage takes under 4.</h2>
+ <p class="lead">Results from the new storage and search code, each on its own branch and not in the app yet. All were measured on the same kind of 4-core machine with 1,000,000 made-up catalog records, a third of the shutter presses in bursts. The first listing after opening is slower, about half a second, because it prepares the fast lists.</p></div>
  <div class="ms" id="ms"></div>
 </div></div>
 
@@ -208,7 +208,7 @@ footer{color:var(--soft);font-size:14px;border-top:1px solid var(--line);padding
   <div><h3>Your old Teststrip library comes with you</h3><p>Picks, rejects, stars, labels, keywords and people will be importable from its library file and sidecars.</p></div>
   <div><h3>LightCraft's editor stays</h3><p>Developing, export, maps, albums and Lightroom import are inherited, and fixes from upstream can still be merged.</p></div>
   <div><h3>It will need some of your bursts</h3><p>The sharpness limits are set from made-up pictures so far. A few hundred real bursts of yours, once it runs, would settle them.</p></div>
-  <div><h3>Where to follow along</h3><p>The code lands in <a href="https://github.com/obra/photo-management/pull/1">draft pull request 1</a>. The full design is in <code>docs/design.md</code> there.</p></div>
+  <div><h3>Where to follow along</h3><p>Start with <a href="https://github.com/obra/photo-management/blob/main/STATUS.md">STATUS.md</a>. The code begins at <a href="https://github.com/obra/photo-management/pull/1">pull request 1</a>, and the full design is in <code>docs/design.md</code> there.</p></div>
  </div>
  <footer><p>Pictures: golden eagle by Dayane Machado (CC0); portrait and The Blue Marble by NASA; Falcon 9 by SpaceX; The Tetons and the Snake River by Ansel Adams, U.S. National Archives. All public domain or CC0. The soft, shaken, dark and bright versions were made for this test.</p></footer>
 </div></div>

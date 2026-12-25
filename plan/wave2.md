@@ -2,7 +2,7 @@
 
 The task given to each builder, and what its reviewer was told to attack. Made from `scripts/wave2.js`. Section numbers are those of `docs/design.md`; `research/` is beside this folder.
 
-Order: `run` and `view` first. `survey` needs the reads crate (pull request 6) and `run`. `archive` needs the storage and ingest branches. `oldlib` needs ingest, and changes the same file as `run` (`engine/src/sidecar.rs`). For the APIs under `run`, read `reports/cull-reviewed.md` and the API section of `reports/query-stopped.md`. Where a task says "own-file list", it means the folders and files an import must stay out of (`DATA_FOLDERS` in `engine/src/library.rs`). In `cull.option`, `plain` hides everything the machine says: standings, recommendations and issues.
+Order: `run` and `view` first. `survey` needs the reads crate (pull request 6) and `run`. `archive` needs the storage, search and ingest branches, and `survey` for finding a picture that was saved twice. `oldlib` needs ingest, and changes the same file as `run` (`engine/src/sidecar.rs`). For the APIs under `run`, read `reports/cull-reviewed.md` and the API section of `reports/query-stopped.md`. Where a task says "own-file list", it means the folders and files an import must stay out of (`DATA_FOLDERS` in `engine/src/library.rs`). In `cull.option`, `plain` hides everything the machine says: standings, recommendations and issues.
 
 
 ## run
