@@ -3261,6 +3261,30 @@ impl Session {
         (self.visible_gen, self.visible.clone())
     }
 
+    /// The actual membership of this source at run start, before visual stack
+    /// folding, respecting both held views and view-specific narrowing.
+    /// This is a single owned list taken when the run is frozen, not per key.
+    pub fn cull_source_ids(&mut self) -> Vec<PhotoId> {
+        self.visible_unnarrowed();
+        let mut ids = if let Some((_, listing)) = &self.visible_listing {
+            listing.found().as_ref().clone()
+        } else if let Some((_, _, found)) = &self.base {
+            found.clone()
+        } else {
+            let filter = self.view_filter(self.source, &self.filter);
+            let mut found = self.catalog.query(&filter, &self.view_sort());
+            if self.source == LibrarySource::Missing {
+                found.retain(|id| cmd::missing::is_missing(&self.catalog, &self.media.availability, *id));
+            }
+            found
+        };
+        if let Some(rules) = &self.narrow {
+            lightcraft_catalog::rules::set_now(Some((self.clock)()));
+            ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| rules.matches(p, &self.catalog)));
+        }
+        ids
+    }
+
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
         self.reconcile_view();
