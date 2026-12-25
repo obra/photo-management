@@ -208,3 +208,16 @@ fn another_scene_is_not_held_against_the_light_of_this_one() {
         assert!(matches!(v.reason, Reason::NotAlike { .. }), "{v:?}");
     }
 }
+
+#[test]
+fn unrelated_extreme_exposure_is_an_issue_not_a_relative_win() {
+    let good = shoot(painted(LANDSCAPE), Shot::default());
+    for level in [0u8, 255] {
+        let rgb = vec![level; SIZE.0 * SIZE.1 * 3];
+        let other = measure(&lightcraft_reads::Input { rgb: &rgb, width: SIZE.0, height: SIZE.1, ..Default::default() });
+        for v in [verdict(&[&good, &other]), verdict_stored(&[Some(good.summary()), Some(other.summary())])] {
+            assert!(!matches!(v.best, Best::Clear(_)), "{v:?}");
+            assert!(!v.frames[1].issues.is_empty(), "the extreme exposure is still reported");
+        }
+    }
+}

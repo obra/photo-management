@@ -27,14 +27,16 @@ this repository.
   can be identified in a three-frame track with one genuinely open-eyed frame.
 - The bracket does not advertise a focus-moved cue arising from its changes in
   exposure. Summary VERSION is incremented, and old records are skipped.
-- Added tests for the stored small-subject case, unrelated blurred scene, and
-  source mismatch. Scratch attack example removed.
+- Added tests for the stored small-subject case, unrelated blurred scene,
+  source mismatch, and the reviewer’s unrelated extreme-exposure case. A light
+  issue remains visible even when it is not evidence that another scene wins. Scratch attack example removed.
 
 ## Measurements and caveats
 
 Release integration tests: 48 passed, 0 failed on Linux, in a standalone copy
 of the exact reads crate with the workspace's lint rules and dependencies
-(Serde, serde_json). The full workspace integration check is separate.
+(Serde, serde_json). Native workspace crate tests: 49 passed, 0 failed on macOS with Rust 1.98;
+strict all-targets clippy also passed. The full workspace integration check is separate.
 
 On the Linux one-core timing path at 2048x1365, median measure with five faces
 16.29 ms; no faces 13.96 ms; aligned comparison 2.10 ms; six-frame verdict

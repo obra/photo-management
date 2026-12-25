@@ -446,12 +446,12 @@ impl Field<'_> {
     }
 
     fn better_lit(&self, i: usize, j: usize) -> bool {
-        self.stack.compatible(i, j) && self.lights[i].against(&self.lights[j]) == Ordering::Greater
+        self.stack.related(i, j) && self.lights[i].against(&self.lights[j]) == Ordering::Greater
     }
 
     /// Whether frame `i` measurably beats frame `j`; `d` is its lead in sharpness.
     fn beats(&self, i: usize, j: usize, d: Option<Delta>) -> Option<Won> {
-        if !self.stack.compatible(i, j) {
+        if !self.stack.compatible(i, j) || (d.is_none() && !self.stack.related(i, j)) {
             return None;
         }
         let lead = d.filter(|d| d.sharper() != Ordering::Equal).map(|d| d.detail);
@@ -459,7 +459,7 @@ impl Field<'_> {
             // Better lit, but clearly softer: that is for the person to weigh.
             Ordering::Greater => lead.is_none_or(|l| l > -SOFT).then_some(Won::ByIssue),
             Ordering::Less => None,
-            Ordering::Equal if (d.is_some() || self.stack.related(i, j)) && self.only_one_sharp(i, j) => Some(Won::ByIssue),
+            Ordering::Equal if self.only_one_sharp(i, j) => Some(Won::ByIssue),
             Ordering::Equal => lead.filter(|l| *l > 0.0).map(Won::BySharpness),
         }
     }
