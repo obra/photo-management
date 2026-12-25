@@ -710,7 +710,22 @@ pub(crate) fn lock_in(dir: &Path, folder: &OpenedFolder) -> Result<LibraryLock> 
     if lock.folder().is_some_and(|f| !folder.same_folder(f)) {
         return Err(EngineError::Other(format!("{} changed while the library was being opened; open it again", dir.display())));
     }
-    Ok(lock)
+    require_held_lock(lock)
+}
+
+/// Segmented snapshots share immutable files with their earlier states. No list/read/delete
+/// sequence can safely collect those files while an uncoordinated writer may publish a new
+/// reference. A writable native library therefore needs the exclusive lock, not just a warning.
+fn require_held_lock(lock: LibraryLock) -> Result<LibraryLock> {
+    if lock.held() {
+        return Ok(lock);
+    }
+    let why = if lock.refused_entry() {
+        "its catalog.lock isn't a regular file. Remove or move that entry before reopening"
+    } else {
+        "its catalog.lock file cannot be locked. Use a drive or share with working exclusive file locks"
+    };
+    Err(EngineError::LibraryInUse(format!("This library cannot be opened for writing: {why}. This protects its catalog from concurrent writers.")))
 }
 
 /// This program, for the lock owner note ("LightCraft", "lightcraft-cli").
@@ -1049,7 +1064,7 @@ impl Session {
                 && l.lock.as_ref().is_some_and(|k| k.folder().is_none_or(|f| here.as_ref().is_none_or(|h| f.same_folder(h))))
         });
         if !current && is_library(&dir) {
-            drop(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?);
+            drop(require_held_lock(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?)?);
         }
         Ok(dir)
     }
@@ -1128,6 +1143,9 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        if stores.on_disk {
+            return Err(EngineError::Other("Native libraries must be opened with the directory lock through open_library".to_string()));
+        }
         self.open_stores(stores, seed_demo, &mut None, None)?;
         self.loaded_report()
     }
@@ -1453,10 +1471,9 @@ impl Session {
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_deref())
+            settings_warnings: kept
                 .into_iter()
-                .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
-                .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
+                .map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text })
                 .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
                 .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
                 .chain(sidecar_notice)
@@ -2253,26 +2270,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// The warning for a library opened without its one-program-at-a-time lock (issue #171): its
-/// file system can't lock `catalog.lock` (some network shares), or a link or a folder is at that
-/// name (issue #2552). It opens anyway, as documented — refusing would lock the user out — but the
-/// user must learn that a second program could open it, and in the second case what to remove.
-fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
-    lock.filter(|l| !l.held()).map(|l| {
-        if l.refused_entry() {
-            return "This library is open without protection against a second program: its catalog.lock is a link, a folder \
-                    or something else that isn't a regular file, so LightCraft won't lock it. Remove it and open the library \
-                    again. Until then, use it in one LightCraft app or command at a time, or changes made in one of them can \
-                    be lost."
-                .to_string();
-        }
-        "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
-         shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
-         a time, or changes made in one of them can be lost."
-            .to_string()
-    })
 }
 
 #[cfg(test)]

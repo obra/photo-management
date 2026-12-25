@@ -1,5 +1,10 @@
 //! Crash-safe catalog persistence: an append-only op log plus periodic snapshots.
 //!
+//! Writable access requires one writer per library, including all snapshot, restore and repair
+//! operations. The native engine holds an exclusive library lock; other hosts must provide
+//! equivalent exclusion. In particular, a concurrent writer can invalidate a segment collection
+//! decision just after the store is inspected.
+//!
 //! Files (in a [`Store`]):
 //! - `catalog.snap` — `{"format":"lightcraft-catalog","version":V,"seq":N,"catalog":{…}}`, the
 //!   state after op `N` in catalog format `V` ([`VERSION`]); replaced atomically (temp + fsync +

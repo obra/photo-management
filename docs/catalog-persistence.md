@@ -29,14 +29,17 @@ syncs them, replaces the manifest and then removes what nothing refers to any mo
 library as it was or as it was to become (`crates/catalog/src/tests_crash.rs` stops at every step), a snapshot after a cull of 300
 photos writes one or two segments, and opening reads the segments on every core.
 
-A snapshot that fails (a full drive) removes what it wrote, as the log needs that room. Two programs with the same library
-open, on a drive without locks, never remove each other's files; the last to save has its state in `catalog.snap`, as ever.
+A snapshot that fails (a full drive) removes what it wrote, as the log needs that room. If a write's outcome cannot be
+determined, it retains the possibly referenced files. A native writable library requires an exclusive file lock for its
+session: on a drive or share that cannot supply one, the app refuses to open the library for writing. The segmented
+catalog and garbage collection require a single writer; checking the current manifest alone cannot protect files another
+writer might start using just after the check. A direct caller of the catalog API must likewise provide exclusive access.
 
 A segment that is missing, short or damaged stops the open with an error that names it and the photos in it
 (`CatalogError::Damaged`). Nothing is written then. `Journal::open_mended` is the way in: in the place of each file that
 can't be read comes the last whole one an earlier state has, and where there is none its photos are left out. All the rest is
 there, with changes in the log replayed wherever their targets survive; even a batch that names a lost photo
-still replays its remaining changes. `LoadReport::failed` counts batches with at least one rejected change,
+still replays its remaining changes. `LoadReport::failed` counts log records with at least one rejected change,
 and `LoadReport::lost` says what is as it was when, or gone. The library as it was
 found stays as an earlier state for a month, so a segment that turns up in a backup of the drive can be put back in its
 folder and that state opened.
