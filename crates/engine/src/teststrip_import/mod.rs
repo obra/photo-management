@@ -38,6 +38,26 @@ fn path_key(path: &str) -> String {
     let normalized = path.nfc().collect::<String>();
     if cfg!(windows) { normalized.replace('\\', "/").to_lowercase() } else { normalized }
 }
+/// NFC is only an index, not a claim that two differently spelled paths
+/// resolve to the same entry. Some case-sensitive volumes retain both names.
+fn same_normalized_entry(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if crate::walk::same_link(Path::new(a), Path::new(b)) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if path_key(a) == path_key(b)
+            && let (Ok(x), Ok(y)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b))
+        {
+            return (x.dev(), x.ino()) == (y.dev(), y.ino());
+        }
+    }
+    false
+}
 fn name_key(path: &str) -> String {
     Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or_default().nfc().collect::<String>().to_lowercase()
 }
@@ -299,37 +319,54 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             .filter_map(|id| old.people.get(id).map(|name| ConfirmedPerson { name: name.clone(), source_id: id.clone() }))
             .collect();
         let path_key = path_key(&asset.path);
-        let exact = by_path.get(&path_key);
-        let folded = exact
-            .is_none()
-            .then(|| by_folded.get(&path_key.to_lowercase()))
-            .flatten()
-            .map(|ids| {
-                ids.iter()
-                    .copied()
-                    .filter(|id| {
-                        s.catalog.photo(*id).is_some_and(
-                            |p| matches!(&p.source, Source::File{ path } if crate::walk::same_link(Path::new(path),Path::new(&asset.path))),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|ids| !ids.is_empty());
-        let exact = exact.or(folded.as_ref());
+        let matching_entries = |ids: &Vec<PhotoId>| {
+            ids.iter()
+                .copied()
+                .filter(|id| {
+                    s.catalog.photo(*id).is_some_and(|p| matches!(&p.source, Source::File{ path } if same_normalized_entry(path,&asset.path)))
+                // A duplicate path newly planned above is not yet in the catalog.
+                || assigned.contains(id) && s.catalog.photo(*id).is_none()
+                })
+                .collect::<Vec<_>>()
+        };
+        let exact_matches = by_path.get(&path_key).map(matching_entries).filter(|ids| !ids.is_empty());
+        let folded =
+            exact_matches.is_none().then(|| by_folded.get(&path_key.to_lowercase())).flatten().map(matching_entries).filter(|ids| !ids.is_empty());
+        let exact = exact_matches.as_ref().or(folded.as_ref());
         let quick = asset.quick.as_ref().and_then(|hash| by_quick.get(&(hash.clone(), name_key(&asset.path))));
         let exact_conflict = exact.is_some_and(|ids| {
             ids.len() == 1
-                && asset
-                    .quick
-                    .as_ref()
-                    .is_some_and(|old| s.catalog.photo(ids[0]).and_then(|p| p.quick_hash.as_ref()).is_some_and(|current| current != old))
+                && asset.quick.as_ref().is_some_and(|old| {
+                    let Some(current) = s.catalog.photo(ids[0]) else {
+                        return false;
+                    };
+                    if let Some(stored) = &current.quick_hash {
+                        return !stored.eq_ignore_ascii_case(old);
+                    }
+                    // Older ordinary imports may have a full content hash but no
+                    // compatible quick identity. A reused pathname isn't enough.
+                    let Source::File { path } = &current.source else {
+                        return true;
+                    };
+                    let path = Path::new(path);
+                    if library.as_ref().is_some_and(|lib| lib.keeps_file_out(path)) {
+                        return true;
+                    }
+                    let Ok(before) = disk.stat(path) else {
+                        return true;
+                    };
+                    let Ok(probe) = disk.probe(path, &Reading::default()) else {
+                        return true;
+                    };
+                    !probe.quick_hash.eq_ignore_ascii_case(old) || disk.stat(path).ok() != Some(before)
+                })
         });
         let exact = exact.filter(|_| !exact_conflict);
         let matched = exact.or(quick);
         if exact_conflict && matched.is_none() {
             totals.failed += 1;
             detail!(
-                json!({"asset":asset.id, "path":asset.path, "action":"refused", "reason":"existing path has a different recorded partial identity"}),
+                json!({"asset":asset.id, "path":asset.path, "action":"refused", "reason":"existing path partial identity differs or could not be verified"}),
             );
             continue;
         }
@@ -432,6 +469,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     for set in &old.sets {
         let name = format!("{} (Teststrip {})", set.name, set.id);
         if album_names.contains(&name.to_lowercase()) {
+            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
             continue;
         }
         let mut album = Album::new(AlbumId(album_id), name.clone());
@@ -462,6 +500,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     for (id, title, set_ids) in &old.batches {
         let name = format!("{} (Teststrip import {})", title, id);
         if album_names.contains(&name.to_lowercase()) {
+            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
             continue;
         }
         let mut seen = HashSet::new();
