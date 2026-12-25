@@ -217,6 +217,7 @@ impl LightcraftApp {
             sync_owns_changes: false,
             sync_run: None,
             lightroom: None,
+            import_shell: crate::import_shell::State::default(),
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
             other_drives_waiting_in: 0,

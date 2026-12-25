@@ -27,6 +27,7 @@ mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+mod import_shell;
 mod ingest;
 pub mod lens_db;
 pub mod library_open;
@@ -448,6 +449,7 @@ pub struct LightcraftApp {
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
+    pub(crate) import_shell: import_shell::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
     /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
