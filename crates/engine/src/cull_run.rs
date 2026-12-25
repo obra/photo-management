@@ -4,7 +4,7 @@
 use lightcraft_catalog::{Aspects, Catalog, Flag, Op, PhotoId};
 use lightcraft_cull::run::{Commit, Mark, Moved, Run};
 use lightcraft_cull::stops::Stops;
-use lightcraft_cull::taste::{Lesson, Traits};
+use lightcraft_cull::taste::{Lesson, Trait, Traits};
 use lightcraft_preview::Hash128;
 use lightcraft_reads::{Best, Reason, Verdict};
 use std::collections::HashMap;
@@ -466,7 +466,9 @@ impl Session {
         cull.run.clear_best();
         cull.taste_input = None;
         let current = cull.run.place().stop as usize;
-        let plain = cull.plain;
+        if cull.plain {
+            return None;
+        }
         let mut stops = vec![current];
         for id in cull.run.warm_bounded(stops_ahead.min(4), 24) {
             if let Some(stop) = cull.run.stops().stop_of(id)
@@ -489,13 +491,18 @@ impl Session {
         let mut staged = None;
         for (stop, frames, bracket) in inputs {
             let v = self.survey_verdict(&frames);
-            if !plain
-                && !bracket
-                && let Some((clear, tied)) = comparable(&v, frames.len())
-            {
+            if !bracket && let Some((clear, tied)) = comparable(&v, frames.len()) {
                 let first = frames[0];
                 // Keep all measured traits in frozen order; never teach from a missing frame.
-                let traits = frames.iter().map(|id| self.cull_traits(*id)).collect::<Option<Vec<_>>>();
+                let traits =
+                    frames
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| {
+                            self.cull_traits(*id)
+                                .map(|t| if frames.len() > 1 { t.with(Trait::Lateness, i as f32 / (frames.len() - 1) as f32) } else { t })
+                        })
+                        .collect::<Option<Vec<_>>>();
                 let personalized = traits.and_then(|traits| self.cull_taste_inputs(first, &frames, traits, tied));
                 let best = clear.and_then(|i| frames.get(i).copied()).or(personalized);
                 self.cull_recommend(first, best);
@@ -508,7 +515,11 @@ impl Session {
     }
 
     pub(crate) fn cull_cached_verdict(&self) -> Option<Verdict> {
-        let run = self.cull_run.as_ref()?.run();
+        let cull = self.cull_run.as_ref()?;
+        if cull.plain {
+            return None;
+        }
+        let run = cull.run();
         let frames = run.stops().frames(run.place().stop as usize);
         if frames.len() > 512 {
             return None;
