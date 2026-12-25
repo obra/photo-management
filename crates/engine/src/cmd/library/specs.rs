@@ -282,7 +282,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if p.get("album").is_some_and(|a| !a.is_null()) && f.album.is_some_and(|a| s.catalog.album(a).is_none()) {
                     return Err(bad("library.filter", "no such album"));
                 }
-                let reading = p.get("text").is_some().then(|| s.catalog.read_search(&f.text));
+                let reading =
+                    (p.get("text").is_some() || !lightcraft_catalog::search::problems(&f.text).is_empty()).then(|| s.catalog.read_search(&f.text));
                 s.filter = f;
                 s.shelved_filter = None;
                 let count = s.visible().len();

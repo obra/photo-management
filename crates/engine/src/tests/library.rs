@@ -972,6 +972,8 @@ fn a_search_problem_is_reported_by_the_filter_command() {
     assert_eq!(invalid["count"], 0);
     assert_eq!(invalid["search"]["problems"][0]["problem"], "unknownField");
     assert_eq!(invalid["search"]["problems"][0]["name"], "camra");
+    let partial = s.execute("library.filter", &json!({"rating": 4})).unwrap();
+    assert_eq!(partial["search"]["problems"][0]["name"], "camra");
     let valid = s.execute("library.filter", &json!({"text": "camera:d850"})).unwrap();
     assert_eq!(valid["search"]["problems"], json!([]));
 }

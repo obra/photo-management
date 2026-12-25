@@ -75,7 +75,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // A typo must not be mistaken for an empty library. Parsing this short text alone
     // does not scan the catalog, so the diagnostic is safe to draw every frame.
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
-        let problem = problem.to_string();
+        let problem = search_problem_in_words(problem);
         let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
         egui::Panel::top("search-problem")
             .frame(
@@ -92,6 +92,30 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 register(ui, "label:searchProblem", r.rect);
                 crate::widgets::announce_live(&r);
             });
+    }
+}
+
+/// Translate the structured diagnostic at the UI boundary, rather than just its prefix.
+fn search_problem_in_words(problem: &lightcraft_catalog::search::Problem) -> String {
+    use lightcraft_catalog::search::What;
+    match &problem.what {
+        What::UnknownField { name, closest: Some(closest) } => crate::i18n::tr_format!(
+            "There is no search field called “{name}”. Did you mean “{closest}:”? To search for the text itself, put it in quotes.",
+            name = name,
+            closest = closest
+        ),
+        What::UnknownField { name, closest: None } => {
+            crate::i18n::tr_format!("There is no search field called “{name}”. To search for the text itself, put it in quotes.", name = name)
+        }
+        What::BadValue { field, value, expected } => crate::i18n::tr_format!(
+            "“{field}:” can't be “{value}”. Use {expected}.",
+            field = field,
+            value = value,
+            expected = crate::i18n::tr(expected)
+        ),
+        What::NoValue { field, expected } => {
+            crate::i18n::tr_format!("“{field}:” needs a value: {expected}.", field = field, expected = crate::i18n::tr(expected))
+        }
     }
 }
 
