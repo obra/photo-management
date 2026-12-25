@@ -965,8 +965,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let targets = s.targets(p)?;
+                let before = s.visible_shared().1;
+                let targets = s.gesture_files(p)?;
                 // an open drag ends first, as its own undo step (the selection moves on)
                 s.end_interaction()?;
                 let n = mark_deleted(s, &targets, "Delete")?;
@@ -1028,8 +1028,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let t = s.targets(p)?;
+                let before = s.visible_shared().1;
+                let t = s.gesture_files(p)?;
                 // before the inverse ops are taken, so undo brings the photo back with its edit
                 s.end_interaction()?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);

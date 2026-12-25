@@ -977,3 +977,73 @@ fn a_search_problem_is_reported_by_the_filter_command() {
     let valid = s.execute("library.filter", &json!({"text": "camera:d850"})).unwrap();
     assert_eq!(valid["search"]["problems"], json!([]));
 }
+
+#[test]
+fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() {
+    use lightcraft_catalog::Op;
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    s.catalog.apply(Op::SetRating { id: a, rating: 5 }).unwrap();
+    s.catalog.apply(Op::SetRating { id: b, rating: 1 }).unwrap();
+    s.execute("library.filter", &json!({"rating": 5})).unwrap();
+    // A selection retained by a source change or restored by undo may name hidden photos.
+    s.selection = crate::Selection { ids: vec![a, b], active: Some(a) };
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(b).unwrap().rating, 1);
+    s.execute("photo.rate", &json!({"id": b.0, "rating": 3})).unwrap();
+    assert_eq!(s.catalog.photo(b).unwrap().rating, 3);
+}
+
+#[test]
+fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
+    use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::with_demo();
+    let raw = PhotoId(9001);
+    let jpeg = PhotoId(9002);
+    let make = |id, name: &str, format, kind, rating| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.rating = rating;
+        p.captured = Some("2026-01-01T00:00:00".into());
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, 2)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, 4)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    s.execute("photo.rate", &json!({"ids": [raw.0, jpeg.0], "rating": 3})).unwrap();
+    for id in [raw, jpeg] {
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    s.execute("photo.pick", &json!({"id": jpeg.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert_eq!(s.catalog.photo(id).unwrap().flag, Flag::Pick);
+    }
+    s.execute("photo.delete", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).unwrap().deleted);
+    }
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    s.execute("photo.restore", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(!s.catalog.photo(id).unwrap().deleted);
+    }
+    s.execute("photo.deletePermanently", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).is_none());
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).is_some());
+    }
+}

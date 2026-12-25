@@ -637,6 +637,8 @@ pub struct Session {
     /// Any view/cell change, and separately a change that affects grid geometry.
     visible_content_gen: u64,
     visible_layout_gen: u64,
+    /// Lazy membership index of the order on screen, for implicit edit gestures.
+    gesture_members: Option<(u64, HashSet<PhotoId>)>,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
@@ -972,6 +974,7 @@ impl Session {
             visible_gen: 0,
             visible_content_gen: 0,
             visible_layout_gen: 0,
+            gesture_members: None,
             narrow: None,
             narrowed: Vec::new().into(),
             narrowed_gen: 0,
@@ -3590,6 +3593,41 @@ impl Session {
             None | Some(Value::Null) => Ok(self.selected()),
             Some(v) => v.as_u64().map(|id| vec![PhotoId(id)]).ok_or_else(|| invalid("id")),
         }
+    }
+
+    /// Explicit IDs are respected; an implicit gesture acts only on photos on screen.
+    pub(crate) fn gesture_targets(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let mut ids = self.targets(p)?;
+        let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
+        if !named && !ids.is_empty() {
+            let (generation, visible) = self.visible_shared();
+            if self.gesture_members.as_ref().is_none_or(|(g, _)| *g != generation) {
+                self.gesture_members = Some((generation, visible.iter().copied().collect()));
+            }
+            let members = &self.gesture_members.as_ref().unwrap().1;
+            ids.retain(|id| members.contains(id));
+        }
+        Ok(ids)
+    }
+
+    /// The single exposure represented by each gesture target, with duplicates removed.
+    pub(crate) fn gesture_leads(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let mut ids = self.gesture_targets(p)?;
+        if self.catalog.settings().pairs {
+            let mut seen = HashSet::with_capacity(ids.len());
+            ids = ids.into_iter().map(|id| self.catalog.shown_for(id)).filter(|id| seen.insert(*id)).collect();
+        }
+        Ok(ids)
+    }
+
+    /// Lead and its companion files, in effective target order. Pair-disabled paths
+    /// need not touch the catalog columns.
+    pub(crate) fn gesture_files(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let leads = self.gesture_leads(p)?;
+        if !self.catalog.settings().pairs {
+            return Ok(leads);
+        }
+        Ok(leads.into_iter().flat_map(|id| std::iter::once(id).chain(self.catalog.companions(id).iter().copied())).collect())
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.

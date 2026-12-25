@@ -48,8 +48,8 @@ fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
         let (stem, _) = p.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty())?;
         let dir = &path[..=path.rfind(['/', '\\'])?];
         // (a path or a name that isn't what it looks like is left alone)
-        (p.copy_of.is_none() && !p.deleted && tags(p) & (tag::ODD_PATH | tag::ODD_TEXT) == 0)
-            .then(|| (crate::query::folder_key(dir), stem.to_lowercase(), p.local))
+        (p.copy_of.is_none() && tags(p) & (tag::ODD_PATH | tag::ODD_TEXT) == 0)
+            .then(|| (crate::query::folder_key(dir), stem.to_lowercase(), p.local, p.deleted))
     };
     let mut names: BTreeMap<_, Vec<&Photo>> = BTreeMap::new();
     for p in c.photos() {

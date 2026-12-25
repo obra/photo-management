@@ -161,7 +161,7 @@ pub(super) fn mark_deleted(s: &mut Session, ids: &[PhotoId], label: &str) -> Res
 
 /// Apply one op per target as a single undo step.
 pub(super) fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> Option<Op>) -> Result<Value> {
-    let targets = s.targets(p)?;
+    let targets = s.gesture_files(p)?;
     let ops: Vec<Op> = targets.iter().filter_map(|id| f(*id)).collect();
     let n = ops.len();
     if n > 0 {
@@ -170,14 +170,17 @@ pub(super) fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(Ph
     Ok(json!({"changed": n}))
 }
 
-/// Adjust each target's own rating; unchanged bounds do not create an undo step.
+/// Adjust the exposure lead's rating and mirror it onto companions; unchanged bounds do not create an undo step.
 pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in s.targets(p)? {
-        let old = s.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?.rating;
+    for lead in s.gesture_leads(p)? {
+        let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.rating;
         let rating = (i16::from(old) + i16::from(delta)).clamp(0, 5) as u8;
-        if rating != old {
-            ops.push(Op::SetRating { id, rating });
+        let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
+        for id in std::iter::once(lead).chain(companions.iter().copied()) {
+            if s.catalog.photo(id).is_some_and(|p| p.rating != rating) {
+                ops.push(Op::SetRating { id, rating });
+            }
         }
     }
     let n = ops.len();
@@ -187,15 +190,18 @@ pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) 
     Ok(json!({"changed": n}))
 }
 
-/// Move each target's own flag by `step`: cycling wraps unflagged -> pick -> reject -> unflagged,
+/// Move each exposure lead's flag and mirror it onto companions by `step`: cycling wraps unflagged -> pick -> reject -> unflagged,
 /// raising/lowering clamps on reject < unflagged < pick. Unchanged photos make no history step.
 pub(super) fn change_flag(s: &mut Session, p: &Value, label: &str, step: impl Fn(Flag) -> Flag) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in s.targets(p)? {
-        let old = s.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?.flag;
+    for lead in s.gesture_leads(p)? {
+        let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.flag;
         let flag = step(old);
-        if flag != old {
-            ops.push(Op::SetFlag { id, flag });
+        let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
+        for id in std::iter::once(lead).chain(companions.iter().copied()) {
+            if s.catalog.photo(id).is_some_and(|p| p.flag != flag) {
+                ops.push(Op::SetFlag { id, flag });
+            }
         }
     }
     let n = ops.len();
@@ -263,7 +269,7 @@ pub(super) fn row_step(p: &Value) -> isize {
 }
 
 pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
-    let targets = s.targets(p)?;
+    let targets = s.gesture_files(p)?;
     let mut ops = Vec::new();
     for id in targets {
         if let Some(before) = s.develop_of(id) {
@@ -290,7 +296,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
 }
 
 pub(super) fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
-    let targets = s.targets(p)?;
+    let targets = s.gesture_files(p)?;
     let mut ops = Vec::new();
     for id in targets {
         if let Some(d) = s.develop_of(id) {
@@ -488,7 +494,7 @@ enum Unit {
 /// The photos a keyboard move takes: `ids`, else the selection; a photo outside the album shown is an error.
 fn move_targets(s: &Session, p: &Value, c: &str) -> Result<(AlbumId, Vec<PhotoId>)> {
     let a = custom_album(s).ok_or_else(|| bad(c, "open a regular album to change its Custom Order"))?;
-    let targets = s.targets(p)?;
+    let targets = s.gesture_files(p)?;
     let members: std::collections::HashSet<PhotoId> = s.catalog.album(a).map(|al| al.photos.iter().copied().collect()).unwrap_or_default();
     // as `album.orderPhotos`: a photo outside the album is an error, not a move of the others
     if let Some(outside) = targets.iter().find(|id| !members.contains(id)) {
