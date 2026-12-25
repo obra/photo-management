@@ -9,11 +9,13 @@ use craft::ui::contract::{Props as _, Show as _};
 use lightcraft_catalog::search::{Completion, Reading, TokenKind};
 use serde_json::json;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     library: u64,
     revision: u64,
     text: String,
+    focused: bool,
 }
 struct Answer {
     reading: Reading,
@@ -21,6 +23,7 @@ struct Answer {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(not(target_arch = "wasm32"))]
     key: Option<Key>,
     answer: Option<Answer>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -80,7 +83,7 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let catalog = app.session.catalog.clone();
     let text = key.text.clone();
-    let focused = crate::text_field::focused(ctx, "field:search");
+    let focused = key.focused;
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     if std::thread::Builder::new()
@@ -99,15 +102,11 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 #[cfg(target_arch = "wasm32")]
-fn poll(app: &mut LightcraftApp, _: &egui::Context) {
-    // Reading is parser-only; suggestions that scan the library aren't run in
-    // browser paint. The native worker supplies counted completions.
-    let key = Key { library: app.session.library_generation(), revision: app.session.catalog.revision, text: app.ui.search.clone() };
-    if app.search_assist.key.as_ref() != Some(&key) {
-        app.search_assist.answer = Some(Answer { reading: app.session.catalog.read_search(&key.text), completions: Vec::new() });
-        app.search_assist.key = Some(key);
-    }
+fn poll(_: &mut LightcraftApp, _: &egui::Context) {
+    // Search descriptions can consult catalog columns. Until browser workers
+    // are wired, don't build those columns in a paint callback.
 }
+
 fn chip(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
     let shown = Button::new(label).id_salt(id).tooltip(tip).variant(craft::theme::Variant::GHOST).show(ui);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
@@ -162,7 +161,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 });
             }
         } else if focused {
-            ui.label(tr("Looking up search suggestions…"));
+            ui.label(tr(if cfg!(target_arch = "wasm32") {
+                "Counted suggestions are available in the desktop app."
+            } else {
+                "Looking up search suggestions…"
+            }));
         }
         if focused && text.is_empty() && !app.search_assist.recent.is_empty() {
             ui.horizontal_wrapped(|ui| {
