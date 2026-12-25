@@ -1566,16 +1566,8 @@ fn stage_collections(
         }
         if s.catalog.album(id).is_some() {
             // Reimport preserves the user's album name/hierarchy, merges only new membership.
-            if let Some(old) = s.catalog.album(id).filter(|a| !a.folder && !a.is_smart()) {
-                let mut photos = old.photos.clone();
-                let mut seen: HashSet<_> = photos.iter().copied().collect();
-                for photo in album.photos {
-                    if seen.insert(photo) {
-                        photos.push(photo);
-                    }
-                }
-                ops.push(Op::SetAlbumPhotos { id, photos });
-            }
+            let old = s.catalog.album(id).filter(|a| !a.folder && !a.is_smart());
+            ops.extend(old.and_then(|old| old.add_op(&album.photos)));
         } else {
             let (set, moved) = collection_parent(collection, &collections, &sets);
             album.parent = set.and_then(|set| albums.get(&set).copied());

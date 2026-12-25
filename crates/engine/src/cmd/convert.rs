@@ -1148,11 +1148,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.history.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
-        for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {
-            let mut photos = a.photos.clone();
-            photos.push(new);
-            ops.push(Op::SetAlbumPhotos { id: a.id, photos });
-        }
+        let holding = s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id));
+        ops.extend(holding.filter_map(|a| a.add_op(&[new])));
         s.commit("Duplicate", Op::Batch { ops })?;
         made.push(new);
     }

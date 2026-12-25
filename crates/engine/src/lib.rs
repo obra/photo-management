@@ -73,6 +73,7 @@ pub mod memory;
 pub mod merge;
 mod model_download;
 pub mod open_path;
+pub mod opening;
 pub mod originals;
 mod pdf;
 #[cfg(not(target_arch = "wasm32"))]
@@ -396,6 +397,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumPhotos { .. }
+            | Op::ChangeAlbumPhotos { .. }
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }

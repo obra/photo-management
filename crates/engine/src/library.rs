@@ -4,6 +4,7 @@
 //! ```text
 //! LightCraft Library/
 //!   catalog.snap   catalog.log      (lightcraft-catalog journal)
+//!   catalog.segments/               (the photos of a large library, and earlier states of any)
 //!   presets.json   view.json        (user presets + favourites, made and starred preset groups;
 //!                                    last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
@@ -36,7 +37,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadProgress, LoadReport, Op, OpenedFolder, SnapshotPolicy, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
@@ -60,11 +61,12 @@ pub fn is_own_file(name: &str) -> bool {
     .any(|own| name.eq_ignore_ascii_case(own))
 }
 
-/// The folders LightCraft keeps its own files in, directly inside a library's folder: the
+/// The folders LightCraft keeps its own files in, directly inside a library's folder: the catalog's segments, the
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
 /// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
-pub const DATA_FOLDERS: &[&str] = &["thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+pub const DATA_FOLDERS: &[&str] =
+    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// ([`is_own_file`]) means the folder that holds it. Any other
@@ -355,6 +357,36 @@ pub struct LibraryStores {
     /// is bound to the folder `dir` named when the library opened, which only [`Session::open_library`]
     /// records: the stores of [`Session::open_library_in`] (browser storage, memory) have no folder.
     pub on_disk: bool,
+}
+
+impl LibraryStores {
+    /// Read the catalog. Nothing here is the session's, so this can run on another thread, with `progress` saying how far
+    /// it has come. `models`: where the denoise models are, for a library made before each photo named its own.
+    pub(crate) fn read(self, models: Option<&Path>, progress: &Arc<LoadProgress>) -> Result<ReadLibrary> {
+        let LibraryStores { dir, catalog, files, on_disk } = self;
+        let pin = || crate::denoise::capture_legacy_pin(models).map_err(lightcraft_catalog::CatalogError::Io);
+        let (journal, catalog, report) = Journal::open_with(catalog, SnapshotPolicy::default(), progress, pin)?;
+        Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report })
+    }
+}
+
+/// A library's folder, locked for this session.
+pub(crate) struct LibraryPlace {
+    pub(crate) stores: LibraryStores,
+    pub(crate) folder: OpenedFolder,
+    pub(crate) lock: Option<Arc<LibraryLock>>,
+    /// The lock is the open library's, handed over: back it goes when this one doesn't open.
+    reused: bool,
+}
+
+/// A library that was read and isn't the session's yet ([`Session::adopt`]).
+pub(crate) struct ReadLibrary {
+    dir: PathBuf,
+    files: Box<dyn Store>,
+    on_disk: bool,
+    journal: Journal,
+    catalog: Catalog,
+    report: LoadReport,
 }
 
 /// What the thumbnail cache asks before it changes its folder: `false` while the library's path leads
@@ -1034,7 +1066,25 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
-        let input = dir.as_ref().to_path_buf();
+        let LibraryPlace { stores, folder, mut lock, reused } = self.library_at(dir.as_ref())?;
+        if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
+            if reused && let Some(lib) = self.library.as_mut() {
+                lib.lock = lock.take();
+            }
+            return Err(e);
+        }
+        self.loaded_report()
+    }
+
+    /// Whether `dir` is the library this session has open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_open(&self, dir: &Path) -> bool {
+        self.library.as_ref().is_some_and(|l| l.on_disk && resolve_dir(dir).is_ok_and(|dir| same_dir(&l.dir, &dir)))
+    }
+
+    /// The library at `dir`, checked to be one (or a place for a new one) and locked, with nothing read yet.
+    pub(crate) fn library_at(&mut self, dir: &Path) -> Result<LibraryPlace> {
+        let input = dir.to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
         }
@@ -1062,23 +1112,16 @@ impl Session {
             .as_mut()
             .filter(|l| same_dir(&l.dir, &dir))
             .and_then(|l| l.lock.take_if(|k| k.folder().is_none_or(|f| f.same_folder(&folder))));
-        let reusing = reused.is_some();
-        let mut lock = match reused {
-            Some(l) => Some(l),
-            None => Some(Arc::new(lock_in(&dir, &folder)?)),
+        let (lock, reused) = match reused {
+            Some(l) => (Some(l), true),
+            None => (Some(Arc::new(lock_in(&dir, &folder)?)), false),
         };
         // what tells the folder when its numbers can't (a drive that numbers its folders anew each
         // time it is mounted): the note this session's lock wrote into it
         if let Some(note) = lock.as_deref().and_then(LibraryLock::note) {
             folder.vouch(note);
         }
-        if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
-            if reusing && let Some(lib) = self.library.as_mut() {
-                lib.lock = lock.take();
-            }
-            return Err(e);
-        }
-        self.loaded_report()
+        Ok(LibraryPlace { stores, folder, lock, reused })
     }
 
     /// Open (or create) a library whose files live in `stores` (e.g. browser storage), replacing
@@ -1089,14 +1132,14 @@ impl Session {
         self.loaded_report()
     }
 
-    fn loaded_report(&self) -> Result<&LoadReport> {
+    pub(crate) fn loaded_report(&self) -> Result<&LoadReport> {
         match &self.library {
             Some(lib) => Ok(&lib.report),
             None => Err(EngineError::Other("library closed while opening".into())),
         }
     }
 
-    fn save_before_switch(&mut self) -> Result<()> {
+    pub(crate) fn save_before_switch(&mut self) -> Result<()> {
         self.finish_preview_budget();
         let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
@@ -1152,11 +1195,21 @@ impl Session {
         lock: &mut Option<Arc<LibraryLock>>,
         folder: Option<OpenedFolder>,
     ) -> Result<()> {
-        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
         self.save_before_switch()?;
-        let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
-            crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
-        })?;
+        let read = stores.read(self.denoise.models_dir.as_deref(), &Arc::default())?;
+        self.adopt(read, seed_demo, lock, folder)
+    }
+
+    /// Make a library that was read this session's, in the place of the one it has (whose changes are saved:
+    /// [`Self::save_before_switch`]).
+    pub(crate) fn adopt(
+        &mut self,
+        read: ReadLibrary,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+    ) -> Result<()> {
+        let ReadLibrary { dir, mut files, on_disk, mut journal, mut catalog, report } = read;
         // Cancel before changing any session state. If an unlink is already
         // in progress, leave the current library intact and allow a retry.
         // The cancel flag is stored only once no later step can refuse the switch, with the
