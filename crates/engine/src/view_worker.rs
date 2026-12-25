@@ -14,6 +14,7 @@ pub(crate) struct RequestKey {
     pub view: String,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct Request {
     pub key: RequestKey,
     pub catalog: Catalog,
@@ -23,6 +24,7 @@ pub(crate) struct Request {
     pub now: String,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Job {
     request: Request,
     cancel: Arc<AtomicBool>,
@@ -32,7 +34,7 @@ struct Job {
 struct State {
     next: Option<Job>,
     running: Option<Arc<AtomicBool>>,
-    ready: Option<(RequestKey, Listing)>,
+    ready: Option<(RequestKey, Option<Listing>)>,
     closed: bool,
 }
 
@@ -64,7 +66,7 @@ impl Worker {
         wake.notify_one();
     }
 
-    pub fn ready(&self) -> Option<(RequestKey, Listing)> {
+    pub fn ready(&self) -> Option<(RequestKey, Option<Listing>)> {
         self.shared.0.lock().unwrap_or_else(PoisonError::into_inner).ready.take()
     }
 
@@ -97,15 +99,17 @@ impl Worker {
             drop(locked);
             let Request { key, catalog, filter, sort, stacked, now } = request;
             lightcraft_catalog::rules::set_now(Some(now));
-            let list = Listing::of_while(&catalog, filter, sort, stacked, &|| cancel.load(Ordering::Acquire));
+            let list =
+                crate::guard::catch("view query worker", || Listing::of_while(&catalog, filter, sort, stacked, &|| cancel.load(Ordering::Acquire)))
+                    .unwrap_or_else(|e| {
+                        log::warn!("view query worker: {e}");
+                        None
+                    });
             // Drop the COW snapshot before publishing to minimise the first edit's cost.
             drop(catalog);
             let mut locked = state.lock().unwrap_or_else(PoisonError::into_inner);
             locked.running = None;
-            if !locked.closed
-                && !cancel.load(Ordering::Acquire)
-                && let Some(list) = list
-            {
+            if !locked.closed && !cancel.load(Ordering::Acquire) {
                 locked.ready = Some((key, list));
             }
         }

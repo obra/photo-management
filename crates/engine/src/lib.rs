@@ -1156,9 +1156,7 @@ impl Session {
         {
             // Poll once; if still pending, a stale on-screen selection is not a target.
             self.visible();
-            if self.view_updating() {
-                return Err(EngineError::Disabled(id.into(), "The library view is updating; wait for it before acting on this selection.".into()));
-            }
+            return Err(EngineError::Disabled(id.into(), "The library view is updating; wait for it before acting on this selection.".into()));
         }
         // a command that validates the photos a call names isn't held back by the selection
         if !(spec.explicit_targets && cmd::names_photos(id, params)) {
@@ -3368,7 +3366,10 @@ impl Session {
         }
         let worker = self.view_worker.as_ref()?;
         if self.pending_view.as_ref() == Some(&request) {
-            return Some(worker.ready().and_then(|(key, list)| (key == request).then_some(list)));
+            return match worker.ready() {
+                Some((key, list)) if key == request => list.map(Some),
+                _ => Some(None),
+            };
         }
         worker.request(view_worker::Request {
             key: request.clone(),
@@ -3463,6 +3464,11 @@ impl Session {
                 match self.async_listing(request, f.clone(), sort, now.clone()) {
                     Some(Some(listing)) => {
                         self.pending_view = None;
+                        if listing.photos().is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+                            self.source = LibrarySource::All;
+                            self.library_folder = None;
+                            return self.visible_unnarrowed();
+                        }
                         self.base = None;
                         self.view_worked_out += 1;
                         self.publish_visible(Some(listing.photos().as_slice()), &key);
