@@ -71,6 +71,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(slot) = slot {
         ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, t.chrome));
     }
+
+    // A typo must not be mistaken for an empty library. Parsing this short text alone
+    // does not scan the catalog, so the diagnostic is safe to draw every frame.
+    if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
+        let problem = problem.to_string();
+        let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
+        egui::Panel::top("search-problem").frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| {
+            let r = ui.label(egui::RichText::new(message).font(t.font(13.0)).color(t.text));
+            register(ui, "label:searchProblem", r.rect);
+            crate::widgets::announce_live(&r);
+        });
+    }
 }
 
 /// Sidebar toggle, back/forward and, without a native menu bar, the in-window menus.

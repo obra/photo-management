@@ -38,6 +38,11 @@ pub use describe::Reading;
 pub(crate) use parse::{Node, Search, words};
 pub(crate) use terms::Term;
 
+/// The problems in search text alone, without consulting the library or scanning photos.
+pub fn problems(text: &str) -> Vec<Problem> {
+    parse::Search::parse(text).problems
+}
+
 /// A part of a search text the interface can point at: a word, a term, an operator or a parenthesis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

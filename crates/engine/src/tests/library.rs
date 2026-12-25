@@ -963,3 +963,15 @@ fn an_album_sorted_by_capture_date_follows_capture_dates_not_the_order_added() {
         assert_ne!(shown, added, "ascending={ascending}: not the order they were added");
     }
 }
+
+/// An unknown search field is distinguishable from a valid search finding no photos.
+#[test]
+fn a_search_problem_is_reported_by_the_filter_command() {
+    let mut s = Session::with_demo();
+    let invalid = s.execute("library.filter", &json!({"text": "camra:d850"})).unwrap();
+    assert_eq!(invalid["count"], 0);
+    assert_eq!(invalid["search"]["problems"][0]["problem"], "unknownField");
+    assert_eq!(invalid["search"]["problems"][0]["name"], "camra");
+    let valid = s.execute("library.filter", &json!({"text": "camera:d850"})).unwrap();
+    assert_eq!(valid["search"]["problems"], json!([]));
+}
