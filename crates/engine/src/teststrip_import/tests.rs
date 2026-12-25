@@ -270,10 +270,9 @@ fn preview_130000_already_cataloged_photos() {
 }
 
 #[test]
-fn older_minimal_schema_normalized_paths_and_ambiguous_duplicates() {
+fn older_minimal_schema_and_ambiguous_duplicates() {
     let dir = TestDir::new("oldlib-minimal");
     let db = dir.join("old.sqlite");
-    let decomposed = dir.join("Cafe\u{301}.jpg");
     let composed = dir.join("Café.jpg");
     let mut s = Session::new();
     let id = s.catalog.alloc_photo_id();
@@ -287,7 +286,7 @@ fn older_minimal_schema_normalized_paths_and_ambiguous_duplicates() {
             name: "assets",
             columns: "id TEXT PRIMARY KEY, original_path TEXT, metadata_json TEXT",
             rows: vec![
-                vec![text("one"), text(decomposed.to_str().unwrap()), text(r#"{"rating":2,"flag":"reject"}"#)],
+                vec![text("one"), text(composed.to_str().unwrap()), text(r#"{"rating":2,"flag":"reject"}"#)],
                 vec![text("two"), text(composed.to_str().unwrap()), text(r#"{"rating":1}"#)],
             ],
         }],
@@ -339,4 +338,55 @@ fn bonded_confirmed_decisions_and_conflicting_picks_remain_distinct() {
     assert_eq!((s.catalog.photo(PhotoId(1)).unwrap().rating, s.catalog.photo(PhotoId(1)).unwrap().flag), (3, Flag::Pick));
     assert_eq!((s.catalog.photo(PhotoId(2)).unwrap().rating, s.catalog.photo(PhotoId(2)).unwrap().flag), (3, Flag::Reject));
     assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("conflicting flag"))));
+}
+
+#[test]
+fn normalization_alias_only_matches_the_same_filesystem_entry() {
+    let dir = TestDir::new("oldlib-alias");
+    let db = dir.join("old.sqlite");
+    let composed = dir.join("Café.jpg");
+    let decomposed = dir.join("Cafe\u{301}.jpg");
+    jpeg(&composed);
+    let aliases = decomposed.exists();
+    if !aliases {
+        jpeg(&decomposed);
+    }
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    s.catalog
+        .apply(Op::AddPhoto {
+            photo: Box::new(Photo::new(id, Source::File { path: composed.to_str().unwrap().into() }, "Café.jpg", "JPEG", 48, 32, "then")),
+        })
+        .unwrap();
+    fixture::write(&db, &[Table { name: "assets", columns: ASSETS, rows: vec![row("alias", &decomposed, json!({"rating":4}), 0, None, None)] }]);
+    let report = s.execute(COMMAND, &json!({"path":db,"preview":false})).unwrap();
+    assert_eq!(report["matched"], if aliases { 1 } else { 0 });
+    assert_eq!(report["added"], if aliases { 0 } else { 1 });
+    assert_eq!(s.catalog.photo(id).unwrap().rating, if aliases { 4 } else { 0 });
+}
+
+#[test]
+fn missing_current_quick_identity_is_probed_or_refused_not_assumed() {
+    let dir = TestDir::new("oldlib-current-quick");
+    let db = dir.join("old.sqlite");
+    let photo = dir.join("photo.jpg");
+    jpeg(&photo);
+    let actual = Files::default().probe(&photo, &Reading::default()).unwrap().quick_hash;
+    let mut s = Session::new();
+    let id = s.catalog.alloc_photo_id();
+    s.catalog
+        .apply(Op::AddPhoto {
+            photo: Box::new(Photo::new(id, Source::File { path: photo.to_str().unwrap().into() }, "photo.jpg", "JPEG", 48, 32, "then")),
+        })
+        .unwrap();
+    for (expected, matched) in [("0".repeat(64), false), (actual, true)] {
+        fixture::write(
+            &db,
+            &[Table { name: "assets", columns: ASSETS, rows: vec![row("a", &photo, json!({"rating":4}), 0, Some(&expected), None)] }],
+        );
+        let result = s.execute(COMMAND, &json!({"path":db,"preview":false})).unwrap();
+        assert_eq!(result["matched"], if matched { 1 } else { 0 });
+        assert_eq!(result["failed"], if matched { 0 } else { 1 });
+        assert_eq!(s.catalog.photo(id).unwrap().rating, if matched { 4 } else { 0 });
+    }
 }

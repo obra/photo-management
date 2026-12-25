@@ -298,6 +298,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     let mut ops = Vec::new();
     let mut by_old: HashMap<String, PhotoId> = HashMap::new();
     let mut assigned = HashSet::new();
+    let mut planned_paths: HashMap<PhotoId, String> = HashMap::new();
     let mut details = Vec::new();
     let mut details_count = 0;
     let mut totals = Totals::default();
@@ -325,7 +326,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
                 .filter(|id| {
                     s.catalog.photo(*id).is_some_and(|p| matches!(&p.source, Source::File{ path } if same_normalized_entry(path,&asset.path)))
                 // A duplicate path newly planned above is not yet in the catalog.
-                || assigned.contains(id) && s.catalog.photo(*id).is_none()
+                || planned_paths.get(id).is_some_and(|path|same_normalized_entry(path,&asset.path))
                 })
                 .collect::<Vec<_>>()
         };
@@ -459,6 +460,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         s.pin_import_denoisers(&mut photo, &mut default_denoiser);
         by_old.insert(asset.id.clone(), id);
         by_path.entry(path_key).or_default().push(id);
+        planned_paths.insert(id, asset.path.clone());
         assigned.insert(id);
         totals.added += 1;
         detail!(json!({"asset":asset.id, "path":asset.path, "action":"add", "id":id.0,"after":decisions(&photo)}));
