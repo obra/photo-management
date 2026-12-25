@@ -1,0 +1,8 @@
+//! The laws of culling, checked on made-up libraries.
+
+mod backlog;
+mod board;
+mod library;
+mod run;
+mod stops;
+mod taste;
