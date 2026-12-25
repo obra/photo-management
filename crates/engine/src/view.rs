@@ -283,6 +283,16 @@ impl<const N: usize> PartialEq<[PhotoId; N]> for SelectionIds {
         self.as_slice() == other
     }
 }
+impl AsRef<[PhotoId]> for SelectionIds {
+    fn as_ref(&self) -> &[PhotoId] {
+        self.as_slice()
+    }
+}
+impl std::hash::Hash for SelectionIds {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_slice(), state);
+    }
+}
 impl Serialize for SelectionIds {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.as_slice().serialize(serializer)
@@ -513,5 +523,38 @@ mod selection_state_tests {
         assert_eq!(s.state_of(ids[0]), SelectionState::Active);
         assert_eq!(s.state_of(ids[1]), SelectionState::Selected);
         assert_eq!(s.state_of(PhotoId(9)), SelectionState::NotSelected);
+    }
+}
+
+#[cfg(test)]
+mod indexed_selection_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_membership_generation_and_wire_shape() {
+        let a = PhotoId(1);
+        let b = PhotoId(2);
+        let c = PhotoId(3);
+        let mut selected = Selection::new(vec![b, a, b], Some(a));
+        assert_eq!(selected.ids, vec![b, a]);
+        assert!(selected.contains(a));
+        assert!(!selected.contains(c));
+        let old = selected.clone();
+        let generation = selected.ids.generation();
+        selected.ids.push(a);
+        assert_eq!(selected.ids.generation(), generation, "duplicate does not alter a selection");
+        selected.toggle(c);
+        assert_ne!(selected.ids.generation(), generation);
+        assert_eq!(selected.ids, vec![b, a, c]);
+        assert_eq!(old.ids, vec![b, a], "an earlier selection snapshot keeps its membership");
+        assert!(!old.contains(c));
+        selected.toggle(a);
+        assert_eq!(selected.ids, vec![b, c]);
+        assert!(!selected.contains(a));
+        let wire = serde_json::to_value(&selected).unwrap();
+        assert_eq!(wire, serde_json::json!({"ids":[2,3],"active":3}), "no lookup or generation stored on wire");
+        let decoded: Selection = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, selected);
+        assert!(decoded.contains(b));
     }
 }
