@@ -157,8 +157,11 @@ pub fn start(s: &mut Session, request: Request) -> Result<u32> {
     };
     let ledger = s.ingest.shelf.create(asked, &now).map_err(|e| EngineError::Other(format!("the record of the import can't be written: {e}")))?;
     let id = ledger.account.asked.id;
-    if s.ingest.run.is_some() {
+    if s.ingest.run.is_some() || !s.ingest.next.is_empty() {
         s.ingest.next.push_back(id);
+        if s.ingest.run.is_none() {
+            start_next(s);
+        }
     } else {
         begin(s, ledger, false)?;
     }
@@ -181,7 +184,7 @@ pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
     if s.interaction.is_some() && budget.is_some() {
         return s.ingest.run.is_some();
     }
-    let Some(mut run) = s.ingest.run.take() else { return false };
+    let Some(mut run) = s.ingest.run.take() else { return start_next(s) };
     let Some(ended) = run.step(s, budget) else {
         s.ingest.run = Some(run);
         return true;
@@ -190,6 +193,10 @@ pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
     s.ingest.last = Some(run.account().summary());
     log::info!("import {}: {:?} {}, {:?}", run.id, ended.status, ended.why, run.tally());
     drop(run);
+    start_next(s)
+}
+
+fn start_next(s: &mut Session) -> bool {
     while let Some(id) = s.ingest.next.pop_front() {
         let begun = s.ingest.shelf.open(id).map_err(no_record).and_then(|ledger| begin(s, ledger, false));
         match begun {
@@ -202,9 +209,14 @@ pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
 
 /// Do all there is to do, for a caller that has nothing else to do meanwhile (a script).
 pub fn finish(s: &mut Session) {
-    while pump(s, None) {
+    while !is_paused(s) && pump(s, None) {
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// A synchronous wait would not make progress behind this import.
+pub(crate) fn is_paused(s: &Session) -> bool {
+    s.ingest.run.as_ref().is_some_and(Run::is_paused)
 }
 
 /// Stop reading for now. `false`: nothing is under way.
@@ -248,6 +260,9 @@ pub fn retry(s: &mut Session, id: u32) -> Result<u64> {
         return Err(EngineError::Other("that import is still under way".into()));
     }
     let ledger = s.ingest.shelf.open(id).map_err(no_record)?;
+    if ledger.account.status != Status::Finished {
+        return Err(EngineError::Other("resume an interrupted import before retrying its refused files".into()));
+    }
     let tally = ledger.account.tally();
     let again = tally.refused + tally.unreadable_folders;
     if again > 0 {
@@ -275,7 +290,10 @@ pub fn cancel(s: &mut Session) -> Option<u32> {
     let mut run = s.ingest.run.take()?;
     run.end(s, &run::Ended { status: Status::Cancelled, why: String::new() });
     s.ingest.last = Some(run.account().summary());
-    Some(run.id)
+    let id = run.id;
+    drop(run);
+    start_next(s);
+    Some(id)
 }
 
 /// End import `id` if it is under way or waits, whatever it had read and not added yet.
@@ -284,6 +302,20 @@ fn stop(s: &mut Session, id: u32) {
     if s.ingest.run.as_ref().is_some_and(|r| r.id == id) {
         s.ingest.run = None;
         s.ingest.arrivals.end();
+    }
+}
+
+/// The latest retry was undone, but older photos from that import are still present.
+fn invalidate_from(s: &mut Session, id: u32, first: u64) {
+    let at = (s.clock)();
+    let update = s.ingest.shelf.open(id).and_then(|mut ledger| {
+        ledger.invalidate_from(first)?;
+        ledger.status(Status::Interrupted, &at, "The latest retry was undone", false)?;
+        s.ingest.last = s.ingest.last.take().map(|last| if last["id"] == id { ledger.account.summary() } else { last });
+        Ok(())
+    });
+    if let Err(e) = update {
+        log::warn!("the record of import {id} can't be written: {e}");
     }
 }
 

@@ -268,14 +268,31 @@ fn camera_files_read_in_part_say_what_the_whole_file_says() {
         lightcraft_testkit::skip!(Corpus, "no corpus/raw folder");
         return;
     }
+    let mut partial = 0;
+    let mut whole_reads = 0;
+    let mut refused = 0;
     for path in files {
         let (name, bytes) = (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap());
         match (probe_header(&name, &mut counted(&bytes)), probe_bytes(&name, &bytes)) {
-            (Ok(part), Ok(whole)) => {
-                assert_eq!(format!("{:?}", part.info), format!("{:?}", ProbeInfo { content_hash: None, ..whole }), "{name}");
+            (Ok(part), Ok(mut whole)) => {
+                // A documented full-read fallback retains the full content checksum;
+                // a partial probe deliberately cannot supply it. Compare all other
+                // metadata and the quick checksum in either case.
+                if part.info.content_hash.is_none() {
+                    whole.content_hash = None;
+                    partial += 1;
+                } else {
+                    whole_reads += 1;
+                }
+                assert_eq!(format!("{:?}", part.info), format!("{:?}", whole), "{name}");
+                eprintln!("{name}: read {} of {} bytes", part.read, bytes.len());
             }
-            (Err(_), Err(_)) => {}
+            (Err(_), Err(_)) => {
+                refused += 1;
+            }
             (part, whole) => panic!("{name}: {:?} in part, {:?} whole", part.err(), whole.err()),
         }
     }
+    eprintln!("camera corpus: {partial} partial probes, {whole_reads} full reads, {refused} matched refusals");
+    assert!(partial > 0, "the real corpus exercised no successful partial header reads");
 }

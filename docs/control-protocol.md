@@ -262,7 +262,14 @@ background job (activity kind `ingest`) that the app drives with `ingest.pump {b
 returns when it is done. `ingest.state` says how it stands (`found` = `added` + `here` + `refused` + `waiting` at any
 moment), `ingest.pause`, `ingest.resume {id?}` and `ingest.cancel` steer it, `ingest.sessions` lists every import of the
 library, `ingest.report {id, format?}` names every file that was not added and why (`json`, `text` or `csv`), and
-`ingest.retry {id}` reads those again. One `edit.undo` takes out everything an import added.
+`ingest.retry {id}` reads refused files of a finished import again (resume an interrupted import first). A wait behind
+a paused import is refused rather than blocking the caller. Cancelling starts the next queued import. A disconnected or
+different root device keeps an import interrupted; the root and encountered mount identities are recorded in the ledger.
+APFS/macOS volume UUIDs, Linux block-volume UUIDs when available, and Windows volume serial numbers identify durable drives.
+If no durable identity is available, resume refuses to guess: explicitly choose the intended roots again. Candidate duplicates are
+compared byte-for-byte before they are skipped, not accepted solely on matching quick hashes or sampled ranges.
+Recently Deleted photos are reported as such, not restored without the person's action. One `edit.undo` takes out what
+the import added during that undo history step; after reopening a library a retry has a new step, and previous photos stay.
 
 With several photos selected, the Info panel's Show Metadata For is `view.infoSelectedPhotos {on?}` (no `on`, or
 `on: null`, toggles; any other value that is not true or false is refused; replies `{on}`;

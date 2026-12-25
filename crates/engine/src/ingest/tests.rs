@@ -33,6 +33,9 @@ struct Drives {
     released: Condvar,
     /// The drive below this was taken away.
     gone: Mutex<Option<PathBuf>>,
+    remounted: AtomicBool,
+    volatile: AtomicBool,
+    change_during_probe: AtomicBool,
     /// Each header takes this long to read.
     takes: Duration,
     asked: AtomicU64,
@@ -79,12 +82,23 @@ impl Disk for Drives {
         Volume { key: top.clone(), name: top, kind: Kind::Solid }
     }
 
-    fn mark(&self, root: &Path) -> Option<u64> {
-        (!self.away(root)).then_some(1)
+    fn mark(&self, root: &Path) -> Option<String> {
+        (!self.away(root)).then(|| {
+            if self.volatile.load(Ordering::Relaxed) {
+                "volatile:test".into()
+            } else if self.remounted.load(Ordering::Relaxed) {
+                "test:2".into()
+            } else {
+                "test:1".into()
+            }
+        })
     }
 
     fn walk(&self, root: &Path, _: Option<&Path>, leave_out: &LeaveOut, each: &mut dyn FnMut(Streamed) -> bool) {
         let _ = leave_out;
+        if self.remounted.load(Ordering::Relaxed) {
+            return;
+        }
         for (dir, names) in self.folders.iter().filter(|(d, _)| d.starts_with(root)) {
             let step = if self.away(dir) {
                 Streamed::Unreadable(dir.clone(), io::Error::other("no such device"))
@@ -114,6 +128,9 @@ impl Disk for Drives {
         }
         if let Some(why) = self.refused.lock().unwrap().get(path) {
             return Err(Refusal::new(*why, "made up"));
+        }
+        if self.change_during_probe.load(Ordering::Relaxed) {
+            self.touched.lock().unwrap().insert(path.to_path_buf());
         }
         let info = ProbeInfo { width: 60, height: 40, format: "JPEG".into(), kind: MediaKind::Image, file_size: 1000, ..Default::default() };
         Ok(Probed { info, quick_hash: self.content(path).to_string_lossy().into_owned(), read: 1000 })
@@ -602,7 +619,7 @@ fn files_that_differ_only_in_the_middle_are_told_apart() {
     let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
     let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
     let mut half = bytes.clone();
-    half[1_200_000..2_000_000].fill(0);
+    half[124_000] ^= 1;
     std::fs::write(&a, &bytes).unwrap();
     std::fs::write(&b, &bytes).unwrap();
     std::fs::write(&c, &half).unwrap();
@@ -611,4 +628,220 @@ fn files_that_differ_only_in_the_middle_are_told_apart() {
     assert!(files.alike(&a, &b, &reading).unwrap());
     assert!(!files.alike(&a, &c, &reading).unwrap());
     assert!(files.alike(&a, &dir.join("gone"), &reading).is_err());
+}
+
+#[test]
+fn undo_after_retry_in_a_new_history_keeps_earlier_photos() {
+    let drives = Arc::new(Drives::tree("/a", 1, 6));
+    let missing = PathBuf::from("/a/000/000/IMG_00005.JPG");
+    drives.refused.lock().unwrap().insert(missing.clone(), Why::Damaged);
+    let library = TestDir::new("ingest-retry-reopen");
+    let mut s = session(&drives);
+    s.open_library(&*library, false).unwrap();
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"], "wait": true}))["id"].clone();
+    assert_eq!(s.catalog.len(), 5);
+    let old = holdings(&s);
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    s.commit("Rate", Op::Batch { ops: ids.iter().map(|id| Op::SetRating { id: *id, rating: 5 }).collect() }).unwrap();
+    s.flush_log().unwrap();
+    // Reopening resets session history but retains the ledger and existing edits.
+    drop(s);
+    let mut s = session(&drives);
+    s.open_library(&*library, false).unwrap();
+    drives.refused.lock().unwrap().remove(&missing);
+    run(&mut s, "ingest.retry", json!({"id": id, "wait": true}));
+    assert_eq!(s.catalog.len(), 6);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(holdings(&s), old);
+    assert!(s.catalog.photos().all(|p| p.rating == 5));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.catalog.len(), 6);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(holdings(&s), old);
+    assert!(s.catalog.photos().all(|p| p.rating == 5));
+}
+
+#[test]
+fn cancelling_advances_queue_and_wait_cannot_block_behind_pause() {
+    let drives = Arc::new(Drives::tree("/a", 1, 40).and(Drives::tree("/b", 1, 10)));
+    let mut s = session(&drives);
+    run(&mut s, "ingest.start", json!({"paths": ["/a"]}));
+    run(&mut s, "ingest.pause", json!({}));
+    assert!(s.execute("ingest.start", &json!({"paths": ["/b"], "wait": true})).is_err());
+    run(&mut s, "ingest.start", json!({"paths": ["/b"]}));
+    run(&mut s, "ingest.cancel", json!({}));
+    drive(&mut s);
+    assert!(s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path.starts_with("/b/"))));
+}
+
+#[test]
+fn resume_of_missing_drive_stays_interrupted() {
+    let mut drives = Drives::tree("/a", 2, 10);
+    drives.takes = Duration::from_millis(10);
+    let drives = Arc::new(drives);
+    let mut s = session(&drives);
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"]}))["id"].clone();
+    // Let the root mark reach the ledger, then cancel.
+    while run(&mut s, "ingest.state", json!({}))["found"] == 0 {
+        run(&mut s, "ingest.pump", json!({"budgetMs": 1}));
+    }
+    run(&mut s, "ingest.cancel", json!({}));
+    *drives.gone.lock().unwrap() = Some("/a".into());
+    run(&mut s, "ingest.resume", json!({"id": id, "wait": true}));
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(report["status"], "interrupted", "{report}");
+    *drives.gone.lock().unwrap() = None;
+    // An empty mount point on the host is reachable but has a different device.
+    drives.remounted.store(true, Ordering::Relaxed);
+    run(&mut s, "ingest.resume", json!({"id": id, "wait": true}));
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(report["status"], "interrupted", "{report}");
+    drives.remounted.store(false, Ordering::Relaxed);
+    run(&mut s, "ingest.resume", json!({"id": id, "wait": true}));
+    assert_eq!(s.catalog.len(), 20);
+}
+
+#[test]
+fn a_single_chosen_photo_reads_its_sidecar_but_not_its_sibling() {
+    let dir = TestDir::new("ingest-one-sidecar");
+    let photos = dir.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    let selected = photos.join("a.jpg");
+    std::fs::write(&selected, jpeg(3)).unwrap();
+    std::fs::write(photos.join("b.jpg"), jpeg(5)).unwrap();
+    std::fs::write(photos.join("a.xmp"), br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    run(&mut s, "ingest.start", json!({"paths": [selected], "wait": true}));
+    assert_eq!(s.catalog.len(), 1);
+    assert_eq!(s.catalog.photos().next().unwrap().rating, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn ledger_names_preserve_two_distinct_non_utf8_paths() {
+    use std::os::unix::ffi::OsStringExt;
+    let a = std::ffi::OsString::from_vec(b"/photos/a\xfe".to_vec());
+    let b = std::ffi::OsString::from_vec(b"/photos/a\xff".to_vec());
+    let encoded_a = super::disk::record_name(&a);
+    let encoded_b = super::disk::record_name(&b);
+    assert_ne!(encoded_a, encoded_b);
+    assert_eq!(super::disk::native_name(&encoded_a), a);
+    assert_eq!(super::disk::native_name(&encoded_b), b);
+}
+
+#[test]
+fn deleted_photo_is_named_as_such_not_silently_counted_here() {
+    let drives = Arc::new(Drives::tree("/a", 1, 1));
+    let mut s = session(&drives);
+    run(&mut s, "ingest.start", json!({"paths": ["/a"], "wait": true}));
+    let id = s.catalog.photos().next().unwrap().id;
+    s.apply_system(Op::SetDeleted { id, deleted: true }).unwrap();
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"], "wait": true}))["id"].clone();
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(n(&report, "here"), 0);
+    assert_eq!(report["refusedFiles"][0]["why"], "deleted");
+}
+
+#[test]
+fn cancelling_partway_through_one_folder_records_committed_count() {
+    let mut drives = Drives::tree("/a", 1, 1000);
+    drives.takes = Duration::from_millis(5);
+    let mut s = session(&Arc::new(drives));
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"]}))["id"].clone();
+    while s.catalog.is_empty() {
+        run(&mut s, "ingest.pump", json!({}));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run(&mut s, "ingest.cancel", json!({}));
+    assert!(s.catalog.len() < 1000);
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(n(&report, "added") as usize, s.catalog.len(), "{report}");
+    assert_adds_up(&report);
+    run(&mut s, "ingest.resume", json!({"id": id, "wait": true}));
+    assert_eq!(s.catalog.len(), 1000);
+}
+
+#[test]
+fn file_replaced_during_probe_is_refused_and_can_be_retried() {
+    let drives = Arc::new(Drives::tree("/a", 1, 1));
+    drives.change_during_probe.store(true, Ordering::Relaxed);
+    let mut s = session(&drives);
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"], "wait": true}))["id"].clone();
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(report["refusedFiles"][0]["why"], "changedDuringRead");
+    assert!(s.catalog.is_empty());
+    drives.change_during_probe.store(false, Ordering::Relaxed);
+    run(&mut s, "ingest.retry", json!({"id": id, "wait": true}));
+    assert_eq!(s.catalog.len(), 1);
+}
+
+#[test]
+fn cancellation_of_partial_retry_accounts_for_the_files_added_this_time() {
+    let mut drives = Drives::tree("/a", 1, 1000);
+    drives.takes = Duration::from_millis(2);
+    for n in 1..1000 {
+        drives.refused.lock().unwrap().insert(format!("/a/000/000/IMG_{n:05}.JPG").into(), Why::Damaged);
+    }
+    let drives = Arc::new(drives);
+    let mut s = session(&drives);
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"], "wait": true}))["id"].clone();
+    assert_eq!(s.catalog.len(), 1);
+    drives.refused.lock().unwrap().clear();
+    run(&mut s, "ingest.retry", json!({"id": id}));
+    while s.catalog.len() == 1 {
+        run(&mut s, "ingest.pump", json!({}));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run(&mut s, "ingest.cancel", json!({}));
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(n(&report, "added") as usize, s.catalog.len(), "{report}");
+    assert_adds_up(&report);
+}
+
+#[test]
+fn explicitly_chosen_file_respects_exclusion_and_library_data_folders() {
+    let dir = TestDir::new("ingest-selected-exclusion");
+    let library = dir.join("library");
+    let photos = dir.join("photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    let denied = photos.join("skip.jpg");
+    std::fs::write(&denied, jpeg(3)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&library, false).unwrap();
+    let cache = library.join("thumbs").join("cache.jpg");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, jpeg(5)).unwrap();
+    let id = run(&mut s, "ingest.start", json!({"paths": [denied, cache], "exclude": ["skip.jpg"], "wait": true}))["id"].clone();
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(s.catalog.len(), 0, "{report}");
+    assert_eq!(n(&report, "leftOut"), 2, "{report}");
+    #[cfg(unix)]
+    {
+        let link = photos.join("linked.jpg");
+        std::os::unix::fs::symlink(cache, &link).unwrap();
+        run(&mut s, "ingest.start", json!({"paths": [link], "wait": true}));
+        assert!(s.catalog.is_empty(), "the symlink must not import the library's own files");
+        run(&mut s, "ingest.start", json!({"paths": [photos], "exclude": ["skip.jpg"], "wait": true}));
+        assert!(s.catalog.is_empty(), "the recursive walk must not follow a file symlink into the library");
+    }
+}
+
+#[test]
+fn volatile_volume_identity_does_not_authorize_resume() {
+    let mut drives = Drives::tree("/a", 1, 50);
+    drives.takes = Duration::from_millis(10);
+    drives.volatile.store(true, Ordering::Relaxed);
+    let drives = Arc::new(drives);
+    let mut s = session(&drives);
+    let id = run(&mut s, "ingest.start", json!({"paths": ["/a"]}))["id"].clone();
+    while run(&mut s, "ingest.state", json!({}))["found"] == 0 {
+        run(&mut s, "ingest.pump", json!({"budgetMs": 1}));
+    }
+    run(&mut s, "ingest.cancel", json!({}));
+    let count = s.catalog.len();
+    run(&mut s, "ingest.resume", json!({"id": id, "wait": true}));
+    let report = run(&mut s, "ingest.report", json!({"id": id}));
+    assert_eq!(report["status"], "interrupted", "{report}");
+    assert_eq!(s.catalog.len(), count, "an unverified drive must not add new photos");
 }

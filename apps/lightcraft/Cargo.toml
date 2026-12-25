@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 # rawnind-model offers the RawNIND download (CC BY 4.0, terms shown first); nothing is bundled
-default = ["denoise", "rawnind-model", "heif"]
+default = ["denoise", "rawnind-model"]
 denoise = ["lightcraft-engine/denoise"]
 rawnind-model = ["denoise", "lightcraft-engine/rawnind-model"]
 # Open HEIC/HEIF photos (the optional craft-heif crate, pure Rust): what an iPhone takes. A feature so distributors can

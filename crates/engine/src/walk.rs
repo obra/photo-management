@@ -342,7 +342,7 @@ impl LeaveOut {
         out
     }
 
-    fn holds(&self, path: &Path) -> bool {
+    pub(crate) fn holds(&self, path: &Path) -> bool {
         let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         self.names.iter().any(|p| matches_pattern(p, &name)) || self.paths.iter().any(|p| p == path)
     }
@@ -430,7 +430,7 @@ pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &
         let step = match std::fs::read_dir(&dir) {
             Ok(entries) => {
                 let mut listed = Listed { dir, modified, complete: true, ..Default::default() };
-                let Some(mut below) = list_folder(&mut listed, entries, leave_out, &mut links, each) else { return };
+                let Some(mut below) = list_folder(&mut listed, entries, leave_out, library.as_ref(), &mut links, each) else { return };
                 below.sort_unstable();
                 stack.extend(below.into_iter().rev().map(|d| (d, depth + 1)));
                 Streamed::Folder(listed)
@@ -470,6 +470,7 @@ fn list_folder(
     listed: &mut Listed,
     entries: std::fs::ReadDir,
     leave_out: &LeaveOut,
+    library: Option<&LibraryFolder<'_>>,
     links: &mut Links,
     each: &mut dyn FnMut(Streamed) -> bool,
 ) -> Option<Vec<PathBuf>> {
@@ -486,7 +487,7 @@ fn list_folder(
         let kind = entry.file_type();
         let is_link = kind.as_ref().map_or(true, |t| t.is_symlink());
         let is_folder = if is_link { path.is_dir() } else { kind.is_ok_and(|t| t.is_dir()) };
-        if leave_out.holds(&path) {
+        if leave_out.holds(&path) || (is_link && library.is_some_and(|library| library.keeps_file_out(&path))) {
             listed.left_out.push(path);
             continue;
         }

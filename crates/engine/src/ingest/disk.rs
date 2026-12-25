@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lanes::Reading;
 use super::volume::{Volume, Volumes};
-use crate::files::{HeaderError, QUICK_EDGE, ReadAt};
+use crate::files::{HeaderError, ReadAt};
 use crate::media::ProbeInfo;
 use crate::walk::{LeaveOut, Streamed};
 
@@ -28,6 +28,10 @@ pub enum Why {
     Empty,
     /// Its name is not text this computer can show.
     Name,
+    /// The photo exists in Recently Deleted, rather than being in the active library.
+    Deleted,
+    /// A file's size or modification time changed during its header read.
+    ChangedDuringRead,
     /// A kind of photo this build can't open.
     Unsupported,
     /// It is not the photo its name says, or part of it is missing.
@@ -44,10 +48,66 @@ impl Why {
             Why::NoAnswer => "The drive did not answer",
             Why::Empty => "The file is empty",
             Why::Name => "The file's name can't be read",
+            Why::Deleted => "The photo is in Recently Deleted; restore it before retrying",
+            Why::ChangedDuringRead => "The file changed while it was being read; try again",
             Why::Unsupported => "This kind of file can't be opened",
             Why::Damaged => "The file is damaged or not a photo",
         }
     }
+}
+
+/// A lossless native path/name representation in the JSON ledger. NUL cannot occur in a
+/// filesystem name, so the prefix cannot collide with an ordinary UTF-8 path.
+pub(super) fn record_name(name: &std::ffi::OsStr) -> String {
+    if let Some(text) = name.to_str() {
+        return text.to_owned();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::from("\0unix:");
+        use std::fmt::Write;
+        for byte in name.as_bytes() {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut out = String::from("\0wide:");
+        use std::fmt::Write;
+        for unit in name.encode_wide() {
+            let _ = write!(out, "{unit:04x}");
+        }
+        out
+    }
+    #[cfg(not(any(unix, windows)))]
+    name.to_string_lossy().into_owned()
+}
+
+pub(super) fn native_name(text: &str) -> std::ffi::OsString {
+    #[cfg(unix)]
+    if let Some(encoded) = text.strip_prefix("\0unix:") {
+        use std::os::unix::ffi::OsStringExt;
+        if encoded.len().is_multiple_of(2) && encoded.is_ascii() {
+            let bytes: Option<Vec<u8>> = (0..encoded.len()).step_by(2).map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).ok()).collect();
+            if let Some(bytes) = bytes {
+                return std::ffi::OsString::from_vec(bytes);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(encoded) = text.strip_prefix("\0wide:") {
+        use std::os::windows::ffi::OsStringExt;
+        if encoded.len().is_multiple_of(4) && encoded.is_ascii() {
+            let wide: Option<Vec<u16>> = (0..encoded.len()).step_by(4).map(|i| u16::from_str_radix(&encoded[i..i + 4], 16).ok()).collect();
+            if let Some(wide) = wide {
+                return std::ffi::OsString::from_wide(&wide);
+            }
+        }
+    }
+    std::ffi::OsString::from(text)
 }
 
 /// A file that was not added.
@@ -96,14 +156,18 @@ pub struct Probed {
 pub trait Disk: Send + Sync {
     /// The drive the folder `dir` is on.
     fn volume(&self, dir: &Path) -> Volume;
-    /// Something that is another value once the drive that held `root` is gone; `None` when `root` can't be reached.
-    fn mark(&self, root: &Path) -> Option<u64>;
+    /// A filesystem and root identity, or a volatile mark when a durable filesystem identifier
+    /// is unavailable. None means the root can't be reached.
+    fn mark(&self, root: &Path) -> Option<String>;
+    /// A cheap, process-local marker used during a walk to detect a disappearing mount.
+    fn live_mark(&self, root: &Path) -> Option<String> {
+        self.mark(root)
+    }
     /// As [`crate::walk::stream`].
     fn walk(&self, root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &mut dyn FnMut(Streamed) -> bool);
     fn stat(&self, path: &Path) -> io::Result<Stat>;
     fn probe(&self, path: &Path, reading: &Reading) -> Result<Probed, Refusal>;
-    /// Whether two files of one size hold the same bytes as far as their ends and samples between them tell. An error
-    /// is `b`'s: it can't be read to compare.
+    /// Full byte comparison of plausible duplicates. An error is `b`'s: it can't be read to compare.
     fn alike(&self, a: &Path, b: &Path, reading: &Reading) -> io::Result<bool>;
 }
 
@@ -117,10 +181,6 @@ pub struct Files {
 const PIECE: usize = 1 << 20;
 /// A file of which more than this has to be read is held in memory whole: only a few of them at once.
 const LARGE: u64 = 8 << 20;
-/// Places between a file's ends that [`Files::alike`] compares.
-const SAMPLES: u64 = 8;
-const SAMPLE: usize = 32 * 1024;
-
 /// An open file that says when it is being read.
 struct Watched<'a> {
     file: std::fs::File,
@@ -153,19 +213,96 @@ pub(super) fn milliseconds(meta: &std::fs::Metadata) -> Option<i64> {
     i64::try_from(since.as_millis()).ok()
 }
 
+/// A durable mark can be used after reopening; a volatile mark may only be
+/// compared during the current walk and cannot authorize a resume.
+pub(super) fn persistent(mark: &str) -> bool {
+    !mark.starts_with("volatile:")
+}
+
+#[cfg(unix)]
+fn root_mark(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(root).ok()?;
+    #[cfg(target_os = "macos")]
+    let volume = mac_volume_uuid(root);
+    #[cfg(target_os = "linux")]
+    let volume = linux_volume_uuid(meta.dev());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let volume: Option<String> = None;
+    let born = meta.created().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let node = format!("{}:{born:?}", meta.ino());
+    Some(match volume {
+        Some(volume) => format!("volume:{volume}"),
+        None => format!("volatile:{}:{node}", meta.dev()),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn mac_volume_uuid(root: &Path) -> Option<String> {
+    // Resolve the actual mounted device (including the APFS Data volume) via
+    // df; diskutil returns the actual volume UUID, not an unstable device number.
+    // This is called on the reader thread once per chosen root or nested mount.
+    let df = std::process::Command::new("/bin/df").arg("-P").arg(root).output().ok()?;
+    if !df.status.success() {
+        return None;
+    }
+    let table = std::str::from_utf8(&df.stdout).ok()?;
+    let device = table.lines().nth(1)?.split_whitespace().next()?;
+    if !device.starts_with("/dev/") {
+        return None;
+    }
+    let info = std::process::Command::new("/usr/sbin/diskutil").args(["info", "-plist", device]).output().ok()?;
+    if !info.status.success() {
+        return None;
+    }
+    let xml = std::str::from_utf8(&info.stdout).ok()?;
+    let uuid = xml.split_once("<key>VolumeUUID</key>")?.1.trim_start().strip_prefix("<string>")?.split_once("</string>")?.0;
+    (uuid.len() == 36 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') && uuid.bytes().any(|b| !matches!(b, b'0' | b'-')))
+        .then(|| uuid.to_ascii_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_volume_uuid(device: u64) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::read_dir("/dev/disk/by-uuid").ok()?.flatten().find_map(|entry| {
+        let meta = std::fs::metadata(entry.path()).ok()?;
+        (meta.rdev() == device && device != 0).then(|| entry.file_name().to_string_lossy().into_owned())
+    })
+}
+
+#[cfg(windows)]
+fn root_mark(root: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS allows opening directory handles for metadata.
+    let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(root).ok()?;
+    let info = winapi_util::file::information(&handle).ok()?;
+    let (volume, node) = (info.volume_serial_number(), info.file_index());
+    if volume == 0 || node == 0 {
+        return None;
+    }
+    Some(format!("volume:{volume}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn root_mark(root: &Path) -> Option<String> {
+    std::fs::metadata(root).ok().map(|_| format!("volatile:{}", root.display()))
+}
+
 impl Disk for Files {
     fn volume(&self, dir: &Path) -> Volume {
         self.volumes.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(Volumes::read).of(dir)
     }
 
-    #[cfg(unix)]
-    fn mark(&self, root: &Path) -> Option<u64> {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(root).ok().map(|m| m.dev())
+    fn mark(&self, root: &Path) -> Option<String> {
+        root_mark(root)
     }
-    #[cfg(not(unix))]
-    fn mark(&self, root: &Path) -> Option<u64> {
-        std::fs::metadata(root).ok().map(|_| 0)
+
+    #[cfg(unix)]
+    fn live_mark(&self, root: &Path) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(root).ok()?;
+        let born = meta.created().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(format!("{}:{}:{born:?}", meta.dev(), meta.ino()))
     }
 
     fn walk(&self, root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &mut dyn FnMut(Streamed) -> bool) {
@@ -217,27 +354,21 @@ impl Disk for Files {
         if a.size != b.size {
             return Ok(false);
         }
-        for (at, len) in samples(a.size) {
-            let (mut x, mut y) = (vec![0; len], vec![0; len]);
-            b.read_at(at, &mut y)?;
-            if a.read_at(at, &mut x).is_err() || x != y {
+        // Only candidates that matched the cheap lookup get a whole-file read.
+        // A hash of the ends or a handful of sampled ranges cannot prove equality.
+        let mut x = vec![0u8; PIECE];
+        let mut y = vec![0u8; PIECE];
+        let mut at = 0;
+        while at < a.size {
+            let len = (a.size - at).min(PIECE as u64) as usize;
+            b.read_at(at, &mut y[..len])?;
+            if a.read_at(at, &mut x[..len]).is_err() || x[..len] != y[..len] {
                 return Ok(false);
             }
+            at += len as u64;
         }
         Ok(true)
     }
-}
-
-/// The parts of a file of `size` bytes that are compared: its two ends, and places spread evenly between them.
-fn samples(size: u64) -> Vec<(u64, usize)> {
-    let short = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-    if size <= QUICK_EDGE * (SAMPLES + 2) {
-        return vec![(0, short(size))];
-    }
-    let mut out = vec![(0, short(QUICK_EDGE)), (size - QUICK_EDGE, short(QUICK_EDGE))];
-    let step = (size - QUICK_EDGE * 2) / (SAMPLES + 1);
-    out.extend((1..=SAMPLES).map(|n| (QUICK_EDGE + step * n, SAMPLE)));
-    out
 }
 
 /// The file at `path` as the catalog spells it; `None` for a name that is not text.

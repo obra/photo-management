@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
 use lightcraft_preview::hash_bytes;
 
-use super::disk::{Disk, folder_of, text_path};
+use super::disk::{Disk, folder_of, native_name, persistent, record_name, text_path};
 use super::lanes::{InHand, Lane, Patience, Reading, Shared, Stuck, lock};
 use super::ledger::FolderLine;
 use super::run::{Job, Message, Task};
@@ -29,6 +29,7 @@ pub(super) struct Known {
     pub ours: bool,
     /// Only looked at in Local so far.
     pub local: bool,
+    pub deleted: bool,
 }
 
 /// What every thread of an import works from.
@@ -45,7 +46,9 @@ pub(super) struct Context {
     /// The library's photos in the chosen folders by path. Set before the first file is looked at.
     pub known: OnceLock<HashMap<u128, Known>>,
     /// What tells that a chosen folder's drive is still the one it was.
-    marks: Mutex<Vec<(PathBuf, Option<u64>)>>,
+    marks: Mutex<Vec<(PathBuf, Option<String>)>>,
+    pub expected_roots: BTreeMap<String, String>,
+    unavailable: Mutex<Vec<PathBuf>>,
 }
 
 impl Context {
@@ -60,20 +63,58 @@ impl Context {
             done: HashMap::new(),
             known: OnceLock::new(),
             marks: Mutex::default(),
+            expected_roots: BTreeMap::new(),
+            unavailable: Mutex::default(),
         }
     }
 
-    fn enter(&self, root: &Path) {
+    fn enter(&self, root: &Path) -> Option<String> {
         let mark = self.disk.mark(root);
-        lock(&self.marks).push((root.to_path_buf(), mark));
+        let expected = self
+            .expected_roots
+            .iter()
+            .filter(|(path, _)| root.starts_with(PathBuf::from(native_name(path))))
+            .max_by_key(|(path, _)| path.len())
+            .map(|(_, mark)| mark);
+        if expected.is_some_and(|expected| !persistent(expected) || mark.as_ref() != Some(expected)) {
+            return None;
+        }
+        if mark.is_some() {
+            self.remember_live(root)?;
+        }
+        mark
+    }
+
+    /// Record an encountered mount point, without mistaking a newly encountered child mount
+    /// for its parent drive. Register it only once per import.
+    fn enter_volume(&self, root: &Path) -> Result<Option<String>, ()> {
+        if lock(&self.marks).iter().any(|(path, _)| path == root) {
+            return Ok(None);
+        }
+        let mark = self.disk.mark(root).ok_or(())?;
+        let expected = self.expected_roots.get(&record_name(root.as_os_str()));
+        if expected.is_some_and(|expected| !persistent(expected) || *expected != mark) {
+            return Err(());
+        }
+        self.remember_live(root).ok_or(())?;
+        Ok(Some(mark))
+    }
+
+    fn remember_live(&self, root: &Path) -> Option<()> {
+        let live = self.disk.live_mark(root)?;
+        lock(&self.marks).push((root.to_path_buf(), Some(live)));
+        Some(())
     }
 
     /// Whether the drive that `path` is on is still attached: asked when something on it can't be read, to tell a bad file
     /// from a drive that was taken away.
     pub fn attached(&self, path: &Path) -> bool {
+        if lock(&self.unavailable).iter().any(|root| path.starts_with(root)) {
+            return false;
+        }
         let root = lock(&self.marks).iter().filter(|(root, _)| path.starts_with(root)).max_by_key(|(root, _)| root.as_os_str().len()).cloned();
         match root {
-            Some((root, Some(mark))) => self.disk.mark(&root) == Some(mark),
+            Some((root, Some(mark))) => self.disk.live_mark(&root) == Some(mark),
             _ => true,
         }
     }
@@ -108,10 +149,11 @@ fn look_through(photos: &[Arc<Photo>], roots: &[Root], import: u32) -> (HashMap<
     for p in photos.iter().filter(|p| p.copy_of.is_none()) {
         let Source::File { path } = &p.source else { continue };
         if roots.iter().any(|r| r.may_hold(Path::new(path))) {
-            let entry = Known { id: p.id, size: p.file_size, modified: p.modified, ours: p.ingest == Some(import), local: p.local };
+            let entry =
+                Known { id: p.id, size: p.file_size, modified: p.modified, ours: p.ingest == Some(import), local: p.local, deleted: p.deleted };
             known.insert(path_key(path), entry);
         }
-        if p.local {
+        if p.local || p.deleted {
             continue;
         }
         match &p.quick_hash {
@@ -144,7 +186,7 @@ impl Root {
 
     /// The chosen paths, without those inside another.
     pub fn chosen(paths: &[String]) -> Vec<Root> {
-        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let paths: Vec<PathBuf> = paths.iter().map(|p| PathBuf::from(native_name(p))).collect();
         let mut out: Vec<PathBuf> = Vec::new();
         for (i, p) in paths.iter().enumerate() {
             let inside = paths.iter().enumerate().any(|(j, q)| p.starts_with(q) && (p != q || j < i));
@@ -280,7 +322,7 @@ impl Crew {
             });
             if let Err(e) = spawned {
                 for path in paths {
-                    let _ = self.tx.send(Message::Unreadable { folder: path.to_string_lossy().into_owned(), why: e.to_string() });
+                    let _ = self.tx.send(Message::Unreadable { folder: record_name(path.as_os_str()), why: e.to_string() });
                 }
                 ended.store(true, Ordering::Release);
             }
@@ -301,9 +343,34 @@ impl Walk<'_> {
         let mut files: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
         for root in roots {
             self.at(root.path());
+            // Keep the original root identity in the ledger. A missing drive or an empty mount
+            // point on another drive must not turn an interrupted import into a finished one.
+            let root_path = root.path().to_path_buf();
+            let Some(mark) = cx.enter(&root_path) else {
+                self.tell(Message::DriveMissing(record_name(root_path.as_os_str())));
+                continue;
+            };
+            if !self.tell(Message::RootMark { path: record_name(root_path.as_os_str()), mark }) {
+                return;
+            }
+            // A previously encountered nested mount may have vanished completely,
+            // so it might not appear in the new directory walk at all.
+            for (path, expected) in &cx.expected_roots {
+                let nested = PathBuf::from(native_name(path));
+                if nested != root_path && nested.starts_with(&root_path) {
+                    self.at(&nested);
+                    if persistent(expected) && cx.disk.mark(&nested).as_ref() == Some(expected) && cx.remember_live(&nested).is_some() {
+                        continue;
+                    }
+                    lock(&cx.unavailable).push(nested);
+                    if !self.tell(Message::DriveMissing(path.clone())) {
+                        return;
+                    }
+                }
+            }
+            self.at(&root_path);
             match root {
                 Root::Again { dir, names } => {
-                    cx.enter(&dir);
                     // (the folder's other files say whose a sidecar is; when it can't be listed, each file says why)
                     let mut listed = Listed { dir: dir.clone(), ..Default::default() };
                     cx.disk.walk(&dir, cx.library.as_deref(), &cx.leave_out, &mut |step| match step {
@@ -318,11 +385,18 @@ impl Walk<'_> {
                     }
                 }
                 Root::Chosen(path) if cx.disk.stat(&path).is_ok() => {
-                    cx.enter(&folder_of(&path));
                     files.entry(folder_of(&path)).or_default().extend(path.file_name().map(OsString::from));
                 }
                 Root::Chosen(path) => {
-                    cx.enter(&path);
+                    let library = cx.library.as_deref().map(crate::walk::LibraryFolder::new);
+                    if path.ancestors().any(|p| cx.leave_out.holds(p)) || library.as_ref().is_some_and(|library| library.keeps_file_out(&path)) {
+                        let dir = folder_of(&path);
+                        let found = Found::of(Listed { dir: dir.clone(), left_out: vec![path], complete: true, ..Default::default() });
+                        if !self.found(&dir, found, None) {
+                            return;
+                        }
+                        continue;
+                    }
                     if !self.tree(&path) {
                         return;
                     }
@@ -331,7 +405,44 @@ impl Walk<'_> {
         }
         for (dir, mut files) in files {
             files.sort_unstable();
-            if !self.folder(Listed { dir, files, complete: true, ..Default::default() }, None) {
+            // List siblings for shared XMP ownership, and use that actual listing
+            // as the allow-list for explicitly selected photos too.
+            let mut listed = None;
+            self.at(&dir);
+            cx.disk.walk(&dir, cx.library.as_deref(), &cx.leave_out, &mut |step| match step {
+                Streamed::Folder(found) => {
+                    listed = Some(found);
+                    false
+                }
+                step => matches!(step, Streamed::Listing(..)),
+            });
+            let library = cx.library.as_deref().map(crate::walk::LibraryFolder::new);
+            let allow = |name: &OsString| {
+                let path = dir.join(name);
+                !library.as_ref().is_some_and(|l| l.keeps_file_out(&path)) && !path.ancestors().any(|p| cx.leave_out.holds(p))
+            };
+            let (available, excluded): (Vec<_>, Vec<_>) = files.into_iter().partition(allow);
+            let (mut found, permitted): (Found, HashSet<OsString>) = match listed {
+                Some(listed) => {
+                    let permitted = listed.files.iter().cloned().collect();
+                    (Found::of(listed), permitted)
+                }
+                None if available.is_empty() => (Found::default(), HashSet::new()),
+                None => {
+                    if !self.tell(Message::DriveMissing(record_name(dir.as_os_str()))) {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            // Count only explicitly requested names; the surrounding listing
+            // is exclusively for checking exclusions and sidecar ownership.
+            let (chosen, not_listed): (Vec<_>, Vec<_>) = available.into_iter().partition(|name| permitted.contains(name));
+            let omitted = excluded.into_iter().chain(not_listed).map(|name| dir.join(name)).collect();
+            let selected = Found::of(Listed { dir: dir.clone(), files: chosen, left_out: omitted, complete: true, ..Default::default() });
+            found.line = selected.line;
+            found.wanted = Some(selected.photos);
+            if !self.found(&dir, found, None) {
                 return;
             }
         }
@@ -378,24 +489,57 @@ impl Walk<'_> {
     }
 
     fn unreadable(&self, dir: &Path, why: &str) -> bool {
-        self.tell(Message::Unreadable { folder: dir.to_string_lossy().into_owned(), why: why.to_owned() })
+        self.tell(Message::Unreadable { folder: record_name(dir.as_os_str()), why: why.to_owned() })
     }
 
     /// Hand the files of one folder to the readers. `again`: only these files of it, which were refused before.
     fn folder(&self, listed: Listed, again: Option<Vec<String>>) -> bool {
         let dir = listed.dir.clone();
-        let mut found = Found::of(listed);
         let cx = &*self.crew.context;
+        // Check the cheap live mount identity on every listed folder, including
+        // host directories that become visible when a nested drive is removed.
+        if !cx.attached(&dir) {
+            return self.tell(Message::DriveMissing(record_name(dir.as_os_str())));
+        }
+        let volume = cx.disk.volume(&dir);
+        let mount = Path::new(&volume.name);
+        if mount.is_absolute() && dir.starts_with(mount) {
+            match cx.enter_volume(mount) {
+                Ok(Some(mark)) => {
+                    if !self.tell(Message::RootMark { path: record_name(mount.as_os_str()), mark }) {
+                        return false;
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => return self.tell(Message::DriveMissing(record_name(mount.as_os_str()))),
+            }
+        }
+        let mut found = Found::of(listed);
         if let Some(names) = &again {
             found.line = FolderLine { folder: found.line.folder, files: names.len() as u64, names: String::new(), ..Default::default() };
-            found.wanted = Some(names.iter().map(OsString::from).collect());
+            let library = cx.library.as_deref().map(crate::walk::LibraryFolder::new);
+            let (wanted, excluded): (Vec<_>, Vec<_>) = names.iter().map(|name| native_name(name)).partition(|name| {
+                let path = dir.join(name);
+                !library.as_ref().is_some_and(|l| l.keeps_file_out(&path)) && !path.ancestors().any(|p| cx.leave_out.holds(p))
+            });
+            // Do not silently replace a refusal by a skipped entry. Leave the session
+            // interrupted for the user to review the newly excluded path.
+            if !excluded.is_empty() {
+                return self.tell(Message::DriveMissing(record_name(dir.as_os_str())));
+            }
+            found.wanted = Some(wanted);
         }
+        self.found(&dir, found, again)
+    }
+
+    fn found(&self, dir: &Path, found: Found, again: Option<Vec<String>>) -> bool {
+        let cx = &*self.crew.context;
         let as_before = again.is_none() && cx.done.get(&found.line.folder) == Some(&found.line.names);
         if as_before || found.line.is_empty() {
             return true;
         }
-        let jobs = found.with_sidecars(&dir, cx.naming);
-        let lane = self.crew.lane(cx.disk.volume(&dir));
+        let jobs = found.with_sidecars(dir, cx.naming);
+        let lane = self.crew.lane(cx.disk.volume(dir));
         let number = self.crew.folders.fetch_add(1, Ordering::Relaxed);
         if !self.tell(Message::Folder { number, line: Box::new(found.line), again }) {
             return false;
@@ -426,7 +570,7 @@ impl Found {
     fn of(listed: Listed) -> Found {
         let mut out = Found::default();
         let line = &mut out.line;
-        line.folder = listed.dir.to_string_lossy().into_owned();
+        line.folder = record_name(listed.dir.as_os_str());
         line.hidden = listed.hidden as u64;
         line.partial = !listed.complete;
         line.left_out = listed.left_out.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
@@ -436,11 +580,11 @@ impl Found {
             let path = Path::new(&name);
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if crate::import::is_supported(path) {
-                names.str(&name.to_string_lossy());
+                names.str(&record_name(&name));
                 out.photos.push(name);
             } else if SIDECARS.contains(&ext.as_str()) {
                 // (one that arrives or goes changes what its photo says, so the folder is another one)
-                names.str(&name.to_string_lossy());
+                names.str(&record_name(&name));
                 line.sidecars += 1;
                 out.sidecars.insert(spelled(&name));
             } else if VIDEOS.contains(&ext.as_str()) {

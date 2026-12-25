@@ -89,6 +89,9 @@ pub struct FolderLine {
     /// Some of the folder could not be listed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// The import stopped before all listed files were settled (not a listing failure).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// Tells this set of file names from another: a folder that has the same ones is not gone through again.
     pub names: String,
     /// The number of the last photo added (0: none).
@@ -104,7 +107,7 @@ impl FolderLine {
 
     /// Whether it says anything worth a line.
     pub fn is_empty(&self) -> bool {
-        self.files + self.videos + self.sidecars + self.hidden + self.other == 0 && self.left_out.is_empty() && !self.partial
+        self.files + self.videos + self.sidecars + self.hidden + self.other == 0 && self.left_out.is_empty() && !self.partial && !self.incomplete
     }
 }
 
@@ -136,6 +139,10 @@ impl Status {
 #[serde(rename_all = "camelCase")]
 enum Line {
     Asked(Asked),
+    RootMark {
+        path: String,
+        mark: String,
+    },
     Folder(Box<FolderLine>),
     /// Files tried again (`names`), and what became of them this time.
     Again {
@@ -223,6 +230,7 @@ impl Tally {
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub asked: Asked,
+    pub roots: BTreeMap<String, String>,
     pub folders: BTreeMap<String, FolderLine>,
     pub unreadable: BTreeMap<String, String>,
     pub status: Status,
@@ -245,6 +253,9 @@ impl Account {
     fn fold(&mut self, line: Line) {
         match line {
             Line::Asked(asked) => self.asked = asked,
+            Line::RootMark { path, mark } => {
+                self.roots.insert(path, mark);
+            }
             Line::Folder(line) => self.put(*line),
             Line::Again { names, line } => {
                 self.again(&names, *line);
@@ -357,6 +368,19 @@ impl Ledger {
         }
         lines.into_iter().for_each(|l| self.account.fold(l));
         Ok(())
+    }
+
+    pub fn root_mark(&mut self, path: String, mark: String) -> io::Result<()> {
+        self.write(vec![Line::RootMark { path, mark }])?;
+        // This identity must survive loss of power before any later catalog writes.
+        if let Place::File(path) = &self.place {
+            std::fs::OpenOptions::new().write(true).open(path)?.sync_data()?;
+        }
+        Ok(())
+    }
+
+    pub fn invalidate_from(&mut self, first: u64) -> io::Result<()> {
+        self.write(vec![Line::Opened { next: first }])
     }
 
     pub fn status(&mut self, status: Status, at: &str, why: &str, walk: bool) -> io::Result<()> {

@@ -27,7 +27,14 @@ impl Format {
 }
 
 fn joined(folder: &str, name: &str) -> String {
-    std::path::Path::new(folder).join(name).to_string_lossy().into_owned()
+    let path = std::path::PathBuf::from(super::disk::native_name(folder)).join(super::disk::native_name(name));
+    if let Some(text) = path.to_str() {
+        text.to_owned()
+    } else {
+        // Keep the human-readable portion, followed by the lossless path so two
+        // undecodable paths with the same replacement characters are still distinguishable.
+        format!("{} [{}]", path.to_string_lossy(), super::disk::record_name(path.as_os_str()).trim_start_matches('\0'))
+    }
 }
 
 /// The files a report names one by one: path, what became of it, and more about it.

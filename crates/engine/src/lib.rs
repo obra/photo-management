@@ -309,9 +309,8 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
-    /// The import (its number, [`lightcraft_catalog::Photo::ingest`]) whose photos the step added in place: undoing it
-    /// takes out every photo with that number, however many commits brought them in.
-    pub(crate) ingest: Option<u32>,
+    /// Import number and first photo ID of this history step. A retry after reopening must not remove older photos.
+    pub(crate) ingest: Option<(u32, PhotoId)>,
 }
 
 /// An undo or redo step's label, with what could not be done about its files.

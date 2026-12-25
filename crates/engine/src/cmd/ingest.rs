@@ -68,6 +68,9 @@ mod native {
                 Some(regular.ok_or_else(|| bad(C, "album must be a regular album"))?)
             }
         };
+        if p.get("wait").and_then(Value::as_bool) == Some(true) && ingest::is_paused(s) {
+            return Err(bad(C, "resume or cancel the paused import before waiting for another"));
+        }
         let request = Request { paths, exclude: strings(p, "exclude", C)?, keywords, album };
         let id = ingest::start(s, request)?;
         Ok(going(s, p, id))
@@ -87,7 +90,14 @@ mod native {
     }
 
     pub fn resume(s: &mut Session, p: &Value) -> Result<Value> {
-        let id = ingest::resume(s, number(p, "ingest.resume")?)?;
+        let requested = number(p, "ingest.resume")?;
+        if p.get("wait").and_then(Value::as_bool) == Some(true)
+            && ingest::is_paused(s)
+            && requested.is_some_and(|id| ingest::state(s)["id"].as_u64() != Some(u64::from(id)))
+        {
+            return Err(bad("ingest.resume", "resume or cancel the paused import before waiting for another"));
+        }
+        let id = ingest::resume(s, requested)?;
         Ok(going(s, p, id))
     }
 

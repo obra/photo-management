@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
-use super::disk::{Disk, Probed, Refusal, Why, text_path};
+use super::disk::{Disk, Probed, Refusal, Why, native_name, record_name, text_path};
 use super::lanes::{InHand, Patience, Reading, Shared};
 use super::ledger::{Account, CopyOf, FolderLine, Ledger, Refused, Status, Tally, merge};
 use super::plan::{Context, Crew, Root, Twins, name_key, path_key, quick_key};
@@ -50,7 +50,7 @@ pub(super) enum Task {
     /// See whether the library has it, and else what it is.
     Look { sidecar: Option<PathBuf> },
     /// Its ends are those of a photo the library has at `with`: compare more of them.
-    Compare { fresh: Box<Fresh>, with: String, sure: bool },
+    Compare { fresh: Box<Fresh>, with: String },
 }
 
 /// A photo the library does not have at its path.
@@ -80,6 +80,11 @@ pub(super) enum Outcome {
 pub(super) enum Message {
     /// What the library has, before anything else.
     Library(Twins),
+    RootMark {
+        path: String,
+        mark: String,
+    },
+    DriveMissing(String),
     /// A folder was listed: its photos follow, one by one. `again`: only these of it, refused before.
     Folder {
         number: u32,
@@ -116,10 +121,16 @@ pub(super) fn work(job: Job, cx: &Context, lane: &Shared, reading: &Reading) -> 
             }
             outcome => Message::Looked { job: hand, outcome },
         },
-        Task::Compare { fresh, with, sure } => {
-            // (a photo that can't be reached now is taken for the same when its size and both its ends are)
-            let alike = cx.disk.alike(&hand.path, Path::new(&with), reading).unwrap_or(sure);
-            Message::Compared { job: hand, fresh, alike: alike.then_some(with) }
+        Task::Compare { fresh, with } => {
+            // An unavailable earlier file is not evidence that the newly found file is a copy.
+            // Keep the new path rather than silently ignoring a potentially recoverable photo.
+            match cx.disk.alike(&hand.path, Path::new(&with), reading) {
+                Err(_) if !cx.attached(&hand.path) => {
+                    lane.gone.store(true, Ordering::Relaxed);
+                    Message::Left
+                }
+                result => Message::Compared { job: hand, fresh, alike: result.unwrap_or(false).then_some(with) },
+            }
         }
     }
 }
@@ -131,6 +142,9 @@ fn look(cx: &Context, path: &Path, sidecar: Option<PathBuf>, reading: &Reading) 
         Err(e) => return Outcome::Refused(e.into()),
     };
     if let Some(k) = cx.known.get().and_then(|known| known.get(&path_key(&text))) {
+        if k.deleted {
+            return Outcome::Refused(Refusal::new(Why::Deleted, ""));
+        }
         let aged = matches!((k.modified, stat.modified), (Some(then), Some(now)) if then != now);
         return Outcome::Here { id: k.id, ours: k.ours, local: k.local, changed: aged || k.size != stat.size };
     }
@@ -140,6 +154,15 @@ fn look(cx: &Context, path: &Path, sidecar: Option<PathBuf>, reading: &Reading) 
     };
     reading.alive();
     let (sidecar, _) = crate::import::import_sidecar(&text, &mut probed.info, sidecar, cx.frame, false);
+    // Header reads may race with a photographer moving or replacing files. A second
+    // metadata read for new files (not the fast known-file path) detects ordinary races.
+    match cx.disk.stat(path) {
+        Ok(after) if after != stat || probed.info.file_size != stat.size => {
+            return Outcome::Refused(Refusal::new(Why::ChangedDuringRead, ""));
+        }
+        Err(error) => return Outcome::Refused(error.into()),
+        Ok(_) => {}
+    }
     Outcome::Fresh(Box::new(Fresh { path: text, probed, sidecar, modified: stat.modified }))
 }
 
@@ -197,6 +220,8 @@ struct Open {
     line: FolderLine,
     waiting: u64,
     again: Option<Vec<String>>,
+    /// Names actually settled during a retry, for writing partial results safely.
+    settled: Vec<String>,
 }
 
 /// How fast it goes: files done at moments of the last ten seconds.
@@ -253,6 +278,8 @@ pub(super) struct Run {
     paused: bool,
     committed: Instant,
     quiet: Option<Instant>,
+    unavailable_roots: Vec<String>,
+    record_failure: Option<String>,
     denoiser: Option<lightcraft_develop::DenoiseModelPin>,
 }
 
@@ -285,9 +312,10 @@ impl Run {
         ledger.status(Status::Running, &(s.clock)(), "", !setup.again).map_err(record_error)?;
         let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         let mut context = Context::new(setup.disk, asked.id, library, s.xmp.naming, s.xmp.region_frame);
+        context.expected_roots = ledger.account.roots.clone();
         context.leave_out = crate::walk::LeaveOut::new(&asked.exclude);
         // (a folder that could be listed in part only is gone through again)
-        context.done = ledger.account.folders.values().filter(|l| !l.partial).map(|l| (l.folder.clone(), l.names.clone())).collect();
+        context.done = ledger.account.folders.values().filter(|l| !l.partial && !l.incomplete).map(|l| (l.folder.clone(), l.names.clone())).collect();
         let (tx, rx) = sync_channel(MOST_MESSAGES);
         let crew = Arc::new(Crew::new(context, tx, setup.patience));
         let photos: Vec<Arc<Photo>> = s.catalog.photos().cloned().collect();
@@ -326,6 +354,8 @@ impl Run {
             paused: false,
             committed: Instant::now(),
             quiet: None,
+            unavailable_roots: Vec::new(),
+            record_failure: None,
             denoiser: None,
         })
     }
@@ -339,6 +369,10 @@ impl Run {
         if let Err(e) = self.ledger.status(status, &(s.clock)(), "", false) {
             log::warn!("the record of import {} can't be written: {e}", self.id);
         }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn account(&self) -> &Account {
@@ -364,6 +398,11 @@ impl Run {
             if self.batch.len() >= COMMIT_EVERY {
                 break;
             }
+        }
+        if let Some(why) = self.record_failure.take() {
+            self.batch.clear();
+            self.promote.clear();
+            return Some(Ended { status: Status::Interrupted, why });
         }
         self.look_after(&mut turns);
         while let Some((job, outcome)) = turns.pop_front() {
@@ -405,6 +444,18 @@ impl Run {
         self.quiet = None;
         match message {
             Message::Library(twins) => self.twins = twins,
+            Message::RootMark { path, mark } => {
+                if !self.ledger.account.roots.contains_key(&path)
+                    && let Err(e) = self.ledger.root_mark(path, mark)
+                {
+                    self.record_failure = Some(e.to_string());
+                }
+            }
+            Message::DriveMissing(path) => {
+                if !self.unavailable_roots.contains(&path) {
+                    self.unavailable_roots.push(path);
+                }
+            }
             Message::Folder { number, line, again } => self.folder(number, *line, again),
             Message::Unreadable { folder, why } => {
                 if !self.ledger.account.unreadable.contains_key(&folder) {
@@ -445,15 +496,18 @@ impl Run {
         }
         self.tally.add(&line);
         let waiting = line.files;
-        self.open.insert(number, Open { line, waiting, again });
+        self.open.insert(number, Open { line, waiting, again, settled: Vec::new() });
         if waiting == 0 {
             self.done.push(number);
         }
     }
 
     /// Say what became of one file of folder `number`.
-    fn fate(&mut self, number: u32, fate: Fate) {
+    fn fate(&mut self, number: u32, name: &str, fate: Fate) {
         let Some(open) = self.open.get_mut(&number) else { return };
+        if open.again.is_some() {
+            open.settled.push(name.to_owned());
+        }
         let (line, tally) = (&mut open.line, &mut self.tally);
         match fate {
             Fate::Added(id) => {
@@ -485,13 +539,16 @@ impl Run {
     }
 
     fn settle(&mut self, s: &mut Session, job: InHand, outcome: Outcome) {
-        let name = job.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = job.path.file_name().map(record_name).unwrap_or_default();
         match outcome {
+            Outcome::Here { id, .. } if s.catalog.photo(id).is_some_and(|p| p.deleted) => {
+                self.fate(job.folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Deleted, detail: String::new() }));
+            }
             Outcome::Here { id, local: true, .. } if s.catalog.photo(id).is_some_and(|p| p.local) => self.promote.push((job.folder, id)),
-            Outcome::Here { id, ours: true, .. } => self.fate(job.folder, Fate::Added(id)),
-            Outcome::Here { changed, .. } => self.fate(job.folder, Fate::Here(changed.then_some(name))),
-            Outcome::Refused(r) => self.fate(job.folder, Fate::Refused(Refused { name, why: r.why, detail: r.detail })),
-            Outcome::Compared(_, Some(of)) => self.fate(job.folder, Fate::Copy(CopyOf { name, of })),
+            Outcome::Here { id, ours: true, .. } => self.fate(job.folder, &name, Fate::Added(id)),
+            Outcome::Here { changed, .. } => self.fate(job.folder, &name, Fate::Here(changed.then(|| name.clone()))),
+            Outcome::Refused(r) => self.fate(job.folder, &name, Fate::Refused(Refused { name: name.clone(), why: r.why, detail: r.detail })),
+            Outcome::Compared(_, Some(of)) => self.fate(job.folder, &name, Fate::Copy(CopyOf { name: name.clone(), of })),
             Outcome::Compared(fresh, None) => self.add(s, job.folder, *fresh),
             Outcome::Fresh(fresh) => self.meet(s, job, name, fresh),
         }
@@ -500,26 +557,30 @@ impl Run {
     /// A photo the library had nowhere when the import began: new, or a copy of another.
     fn meet(&mut self, s: &mut Session, job: InHand, name: String, fresh: Box<Fresh>) {
         if self.others.contains_key(&path_key(&fresh.path)) {
-            return self.fate(job.folder, Fate::Here(None));
+            return self.fate(job.folder, &name, Fate::Here(None));
         }
         let info = &fresh.probed.info;
-        let quick = self.twins.quick.get(&quick_key(&fresh.probed.quick_hash)).map(|id| (*id, true));
-        let twin = quick.or_else(|| self.twins.named.get(&name_key(&name, info.file_size)).map(|id| (*id, false)));
-        let Some((of, whole, sure)) = twin.and_then(|(id, sure)| {
+        let quick = self.twins.quick.get(&quick_key(&fresh.probed.quick_hash)).copied();
+        let twin = quick.or_else(|| self.twins.named.get(&name_key(&name, info.file_size)).copied());
+        let Some((of, whole)) = twin.and_then(|id| {
             let batched = || self.batch.iter().map(|(_, p)| &**p).find(|p| p.id == id);
             let p = s.catalog.photo(id).map(|p| &**p).or_else(batched)?;
             let Source::File { path } = &p.source else { return None };
-            (*path != fresh.path).then(|| (path.clone(), p.content_hash.clone(), sure))
+            (!p.deleted && *path != fresh.path).then(|| (path.clone(), p.content_hash.clone()))
         }) else {
             return self.add(s, job.folder, *fresh);
         };
         if let (Some(a), Some(b)) = (&info.content_hash, &whole) {
             // both were read whole: nothing to compare
-            return if a == b { self.fate(job.folder, Fate::Copy(CopyOf { name, of })) } else { self.add(s, job.folder, *fresh) };
+            return if a == b {
+                self.fate(job.folder, &name, Fate::Copy(CopyOf { name: name.clone(), of }))
+            } else {
+                self.add(s, job.folder, *fresh)
+            };
         }
         let Some(lane) = self.crew.shared(job.lane) else { return self.add(s, job.folder, *fresh) };
         self.comparing.insert((job.lane, job.seq));
-        lane.push_first(Job { seq: job.seq, folder: job.folder, path: job.path, task: Task::Compare { fresh, with: of, sure } });
+        lane.push_first(Job { seq: job.seq, folder: job.folder, path: job.path, task: Task::Compare { fresh, with: of } });
     }
 
     fn add(&mut self, s: &mut Session, folder: u32, fresh: Fresh) {
@@ -554,6 +615,13 @@ impl Run {
     fn over(&mut self, walked: bool) -> Option<Ended> {
         let in_hand = (self.batch.len() + self.promote.len()) as u64;
         if walked && self.tally.waiting() == in_hand {
+            let gone = self.crew.each_lane(|l| l.shared.gone.load(Ordering::Relaxed)).into_iter().any(|gone| gone);
+            if gone || !self.unavailable_roots.is_empty() {
+                return Some(Ended {
+                    status: Status::Interrupted,
+                    why: format!("A drive went away or stopped answering: {}", self.unavailable_roots.join(", ")),
+                });
+            }
             return Some(Ended { status: Status::Finished, why: String::new() });
         }
         let walks = self.crew.walks();
@@ -567,6 +635,7 @@ impl Run {
         (since.elapsed() >= QUIET).then(|| {
             let mut drives = self.crew.each_lane(|l| l.shared.gone.load(Ordering::Relaxed).then(|| l.shared.volume.name.clone()));
             drives.extend(walks.silent.into_iter().map(Some));
+            drives.extend(self.unavailable_roots.iter().cloned().map(Some));
             let mut drives: Vec<String> = drives.into_iter().flatten().collect();
             drives.sort();
             drives.dedup();
@@ -580,7 +649,12 @@ impl Run {
         let before = s.catalog.revision;
         let batch = std::mem::take(&mut self.batch);
         let promote = std::mem::take(&mut self.promote);
-        let added: Vec<(u32, PhotoId)> = promote.iter().copied().chain(batch.iter().map(|(folder, p)| (*folder, p.id))).collect();
+        let retrying = |folder: u32| self.open.get(&folder).is_some_and(|open| open.again.is_some());
+        let added: Vec<(u32, PhotoId, Option<String>)> = promote
+            .iter()
+            .map(|(folder, id)| (*folder, *id, if retrying(*folder) { s.catalog.photo(*id).map(|p| p.file_name.clone()) } else { None }))
+            .chain(batch.iter().map(|(folder, p)| (*folder, p.id, retrying(*folder).then(|| p.file_name.clone()))))
+            .collect();
         if !added.is_empty() {
             let taken = promote.iter().map(|(_, id)| Op::SetLocal { id: *id, local: false });
             let ops = taken.chain(batch.into_iter().map(|(_, photo)| Op::AddPhoto { photo })).collect();
@@ -588,7 +662,7 @@ impl Run {
             super::undo::note_promoted(s, self.id, promote.iter().map(|(_, id)| *id));
         }
         if self.ledger.account.asked.album.is_some() {
-            self.for_album.extend(added.iter().map(|(_, id)| *id));
+            self.for_album.extend(added.iter().map(|(_, id, _)| *id));
             self.fill_album(s, last);
         }
         if s.catalog.revision != before {
@@ -597,8 +671,8 @@ impl Run {
             s.ingest.arrivals.note(before, s.catalog.revision);
             s.persist_if_dirty();
         }
-        for (folder, id) in added {
-            self.fate(folder, Fate::Added(id));
+        for (folder, id, name) in added {
+            self.fate(folder, name.as_deref().unwrap_or_default(), Fate::Added(id));
         }
         self.write_down()
     }
@@ -632,6 +706,27 @@ impl Run {
         let mut why = ended.why.clone();
         if let Err(e) = self.commit(s, true) {
             (status, why) = (Status::Interrupted, e.to_string());
+        }
+        if status != Status::Finished {
+            let lines = self
+                .open
+                .drain()
+                .filter_map(|(_, mut open)| {
+                    open.line.files = open.line.added + open.line.here + open.line.refused.len() as u64;
+                    if open.again.is_some() {
+                        if open.settled.is_empty() {
+                            return None;
+                        }
+                        Some((open.line, Some(open.settled)))
+                    } else {
+                        open.line.incomplete = true;
+                        Some((open.line, None))
+                    }
+                })
+                .collect();
+            if let Err(e) = self.ledger.folders(lines, Vec::new()) {
+                (status, why) = (Status::Interrupted, e.to_string());
+            }
         }
         if status == Status::Finished
             && let Err(e) = s.flush_log()
@@ -693,9 +788,12 @@ fn again(account: &Account) -> Vec<Root> {
     for (folder, refused) in account.refused() {
         files.entry(folder).or_default().push(refused.name.clone());
     }
-    let partial = account.folders.values().filter(|l| l.partial).map(|l| &l.folder);
+    let partial = account.folders.values().filter(|l| l.partial || l.incomplete).map(|l| &l.folder);
     let folders: Vec<String> = account.unreadable.keys().chain(partial).cloned().collect();
     // (the files of a folder that is gone through again are looked at with it)
-    let files = files.into_iter().filter(|(f, _)| !folders.iter().any(|g| g == f)).map(|(f, names)| Root::Again { dir: PathBuf::from(f), names });
+    let files = files
+        .into_iter()
+        .filter(|(f, _)| !folders.iter().any(|g| g == f))
+        .map(|(f, names)| Root::Again { dir: PathBuf::from(native_name(f)), names });
     Root::chosen(&folders).into_iter().chain(files).collect()
 }
