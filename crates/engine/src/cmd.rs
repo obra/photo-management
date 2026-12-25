@@ -29,6 +29,7 @@ pub mod filters;
 mod focus;
 pub mod folder_metadata;
 pub mod geocode;
+mod ingest;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -230,6 +231,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(ingest::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v

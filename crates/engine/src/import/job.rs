@@ -887,7 +887,8 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     lightcraft_raw::decode(&reference).ok()
 }
 
-fn import_sidecar(
+/// What `path` says of itself in XMP, inside it and beside it (`found_sidecar`), and the capture time that gives it.
+pub(crate) fn import_sidecar(
     path: &str,
     info: &mut ProbeInfo,
     found_sidecar: Option<std::path::PathBuf>,

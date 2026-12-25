@@ -10,7 +10,7 @@
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
 //!   Originals/     (photos imported with "copy into library")
-//!   Smart Previews/  Profiles/  Interop/  denoise/   (see [`DATA_FOLDERS`])
+//!   Smart Previews/  Profiles/  Interop/  denoise/  ingests/   (see [`DATA_FOLDERS`])
 //! ```
 //!
 //! People may keep their own photo folders in the library's folder too (a library made inside a
@@ -66,10 +66,13 @@ pub fn is_own_file(name: &str) -> bool {
 
 /// The folders LightCraft keeps its own files in, directly inside a library's folder: the catalog's segments, the
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
-/// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
+/// Lightroom catalog archives, denoised results and the records of imports. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
 pub const DATA_FOLDERS: &[&str] =
-    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR, INGESTS];
+
+/// The folder of the records of imports (`ingest.start`).
+pub const INGESTS: &str = "ingests";
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// ([`is_own_file`]) means the folder that holds it. Any other
@@ -1697,6 +1700,8 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::ingest::library_opened(self);
         self.trash_retry_survey = None;
         self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now

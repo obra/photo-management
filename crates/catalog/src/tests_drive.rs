@@ -636,7 +636,7 @@ fn a_library_with_one_bit_changed_is_refused_or_the_same() {
             let opened = open(&Drive::holding(&files), true);
             match opened {
                 Err(CatalogError::Damaged(d)) => assert_eq!(d.file, name),
-                Err(CatalogError::Newer(_)) if name == SNAPSHOT => {}
+                Err(CatalogError::Newer(_) | CatalogError::NewerUpstream(_)) if name == SNAPSHOT => {}
                 Err(e) => panic!("{name}, bit {at}: {e}"),
                 Ok((_, back, r)) => {
                     assert_eq!((r.damaged, r.failed), (None, 0), "{name}, bit {at}");
