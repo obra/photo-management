@@ -364,6 +364,7 @@ impl Session {
             || frames.len() != traits.len()
             || cull.run.stops().frames(stop).iter().copied().ne(frames.iter().map(|id| id.0))
             || cull.run.stops().why(stop) == lightcraft_cull::stops::Why::Bracket
+            || tied.is_empty()
             || tied.iter().any(|i| *i >= frames.len())
         {
             return None;

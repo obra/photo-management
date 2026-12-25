@@ -40,7 +40,9 @@ fn shoots(s: &mut Session, p: &Value) -> Result<Value> {
 fn days(s: &mut Session, _: &Value) -> Result<Value> {
     // The same calendar tallies used by the source line; no second date algorithm.
     let days = s.catalog.calendar(&Default::default());
-    Ok(json!({"days":days.iter().map(|d|json!({"day":d.day,"photos":d.photos,"undecided":d.undecided})).collect::<Vec<_>>()}))
+    Ok(
+        json!({"days":days.iter().map(|d|json!({"day":d.day.map(|day|day.to_string()),"photos":d.photos,"undecided":d.undecided})).collect::<Vec<_>>()}),
+    )
 }
 fn sitting(s: &mut Session, p: &Value) -> Result<Value> {
     let minutes = p
