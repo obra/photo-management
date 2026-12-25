@@ -414,7 +414,7 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// The records of a library's imports.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Shelf {
     /// `None` for a library that is not on a disk.
     dir: Option<PathBuf>,
