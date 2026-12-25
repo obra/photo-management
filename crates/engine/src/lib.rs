@@ -3196,9 +3196,6 @@ impl Session {
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
         self.visible_before_stop_folding();
-        if self.stop_folds.library != self.library_generation {
-            self.stop_folds = view::StopFolds { library: self.library_generation, ..Default::default() };
-        }
         if self.stop_folds.collapsed.is_empty() || self.source == LibrarySource::RecentlyDeleted {
             self.stop_folds.active = false;
             return if self.narrow.is_some() { &self.narrowed } else { &self.visible };
@@ -3261,6 +3258,50 @@ impl Session {
         &self.narrowed
     }
 
+    /// The effective state of a manual stack: its saved default until the
+    /// person expands or collapses it in this view.
+    pub fn stack_collapsed(&self, id: lightcraft_catalog::StackId) -> Option<bool> {
+        let st = self.catalog.stack(id)?;
+        if self.stop_folds.manual.is_empty() || self.stop_folds.library != self.library_generation {
+            return Some(st.collapsed);
+        }
+        let stops = self.catalog.stops();
+        let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+        Some(self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed))
+    }
+
+    pub(crate) fn set_manual_collapsed(&mut self, ids: &[lightcraft_catalog::StackId], collapsed: bool) -> usize {
+        self.visible();
+        let stops = self.catalog.stops();
+        let mut changed = 0;
+        for id in ids {
+            let Some(st) = self.catalog.stack(*id) else { continue };
+            let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+            let was = self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed);
+            if was != collapsed {
+                self.stop_folds.manual.insert(key, collapsed);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.visible_key = None;
+            self.stop_folds.key = None;
+            self.visible();
+        }
+        changed
+    }
+
+    fn arrange_manual(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        if self.stop_folds.manual.is_empty() {
+            return self.catalog.arrange_stacks(ids);
+        }
+        let stops = self.catalog.stops();
+        self.catalog.arrange_stacks_if(ids, |st| {
+            let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+            self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed)
+        })
+    }
+
     /// Collapse/expand the stop of a photo without touching the catalog or undo history.
     /// Its first frame is the stable key even when a filter shows only later frames.
     pub(crate) fn set_stop_collapsed(&mut self, id: PhotoId, collapsed: bool) -> Result<Value> {
@@ -3269,6 +3310,13 @@ impl Session {
         let stop = stops.stop_of(self.catalog.shown_for(id).0).ok_or_else(|| EngineError::Other("photo is not in a library stop".into()))?;
         let frames = stops.frames(stop);
         let first = PhotoId(*frames.first().ok_or_else(|| EngineError::Other("empty stop".into()))?);
+        if let Some(id) = self.catalog.stack_id_of(self.catalog.shown_for(id)) {
+            let changed = self.set_manual_collapsed(&[id], collapsed) != 0;
+            if collapsed && self.selection.active.is_some_and(|a| frames.contains(&a.0)) {
+                self.keep_active_in_view();
+            }
+            return Ok(serde_json::json!({"first": first.0, "frames": frames, "collapsed": collapsed, "changed": changed}));
+        }
         let changed = if collapsed { self.stop_folds.collapsed.insert(first) } else { self.stop_folds.collapsed.remove(&first) };
         if changed {
             self.stop_folds.revision += 1;
@@ -3385,6 +3433,9 @@ impl Session {
 
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
+        if self.stop_folds.library != self.library_generation {
+            self.stop_folds = view::StopFolds { library: self.library_generation, ..Default::default() };
+        }
         self.reconcile_view();
         let mut key =
             (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
@@ -3457,6 +3508,7 @@ impl Session {
                 && !force_full
                 && self.narrow.is_none()
                 && self.stop_folds.collapsed.is_empty()
+                && self.stop_folds.manual.is_empty()
                 && self.visible_listing.as_ref().is_none_or(|(old, _)| old != &view);
             if can_async {
                 let stops = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
@@ -3490,12 +3542,16 @@ impl Session {
                 self.base = None;
                 let (listing, changed) = match self.visible_listing.take().filter(|(of, _)| *of == view) {
                     Some((_, mut listing)) => {
+                        let old_found = (!self.stop_folds.manual.is_empty()).then(|| listing.found().clone());
                         let refresh = listing.refresh(&self.catalog, None);
                         match refresh {
                             Refreshed::Anew => self.view_worked_out += 1,
                             _ => self.view_followed += 1,
                         }
-                        (listing, refresh != Refreshed::Same)
+                        let changed = refresh != Refreshed::Same
+                            || old_found.is_some_and(|old| !Arc::ptr_eq(&old, listing.found()))
+                            || self.visible_key.is_none();
+                        (listing, changed)
                     }
                     None => {
                         self.view_worked_out += 1;
@@ -3507,7 +3563,12 @@ impl Session {
                     self.library_folder = None;
                     return self.visible_unnarrowed();
                 }
-                self.publish_visible(changed.then(|| listing.photos().as_slice()), &key);
+                let arranged = (changed && !self.stop_folds.manual.is_empty() && self.source != LibrarySource::RecentlyDeleted)
+                    .then(|| self.arrange_manual(listing.found()));
+                self.publish_visible(
+                    if let Some(ids) = &arranged { Some(ids.as_slice()) } else { changed.then(|| listing.photos().as_slice()) },
+                    &key,
+                );
                 self.visible_listing = Some((view, listing));
                 self.visible_key = Some(key);
                 self.visible_clock_minute = None;
@@ -3577,7 +3638,7 @@ impl Session {
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
             if self.source != LibrarySource::RecentlyDeleted {
-                visible = self.catalog.arrange_stacks(&visible);
+                visible = self.arrange_manual(&visible);
             }
             self.publish_visible(Some(&visible), &key);
             self.visible_key = Some(key);
@@ -4037,7 +4098,7 @@ impl Session {
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
     /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
-        self.catalog.with_collapsed_stacks(&self.selected())
+        self.catalog.with_collapsed_stacks_if(&self.selected(), |st| self.stack_collapsed(st.id).unwrap_or(st.collapsed))
     }
 }
 

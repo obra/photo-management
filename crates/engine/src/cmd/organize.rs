@@ -50,9 +50,9 @@ fn fix_active(s: &mut Session) {
     }
 }
 
-fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool, label: &str) -> Result<Value> {
-    let ops = s.catalog.set_collapsed_ops(&stacks, collapsed);
-    let n = commit_ops(s, label, ops)?;
+fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool) -> Result<Value> {
+    s.end_interaction()?;
+    let n = s.set_manual_collapsed(&stacks, collapsed);
     if collapsed {
         fix_active(s);
     }
@@ -272,19 +272,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     if stacks.is_empty() {
                         return Err(bad("stack.toggle", "none of the photos is in a stack"));
                     }
-                    let first = stacks.first().and_then(|id| s.catalog.stack(*id)).map(|st| st.collapsed).unwrap_or(false);
+                    let first = stacks.first().and_then(|id| s.stack_collapsed(*id)).unwrap_or(false);
                     let collapsed = bool_or(p, "collapsed", !first);
-                    set_collapsed(s, stacks, collapsed, if collapsed { "Collapse Stack" } else { "Expand Stack" })
+                    set_collapsed(s, stacks, collapsed)
                 }
             )
         },
         cmd!("stack.expandAll", "Expand All Stacks", ["View", "Stacks"], None, "{}", has_stacks, |s, _| {
             let all: Vec<StackId> = s.catalog.stacks().map(|st| st.id).collect();
-            set_collapsed(s, all, false, "Expand All Stacks")
+            set_collapsed(s, all, false)
         }),
         cmd!("stack.collapseAll", "Collapse All Stacks", ["View", "Stacks"], None, "{}", has_stacks, |s, _| {
             let all: Vec<StackId> = s.catalog.stacks().map(|st| st.id).collect();
-            set_collapsed(s, all, true, "Collapse All Stacks")
+            set_collapsed(s, all, true)
         }),
         cmd!(
             "stack.auto",

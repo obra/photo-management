@@ -503,7 +503,7 @@ pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before
     // and `before` means before that photo, as the command says)
     let inside = before.is_some_and(|b| {
         custom_album(s) == Some(a)
-            && s.catalog.stack_of(b).is_some_and(|st| !st.collapsed)
+            && s.catalog.stack_of(b).is_some_and(|st| !s.stack_collapsed(st.id).unwrap_or(st.collapsed))
             && shown.iter().find(|x| unit(**x) == unit(b)).is_some_and(|first| *first != b)
     });
     let before = before.and_then(|b| {

@@ -122,6 +122,8 @@ impl Account {
 pub(crate) struct StopFolds {
     pub library: u64,
     pub collapsed: std::collections::HashSet<PhotoId>,
+    /// Explicit collapse overrides for manually made stacks, keyed by first stop frame.
+    pub manual: std::collections::HashMap<PhotoId, bool>,
     pub revision: u64,
     pub key: Option<(u64, u64, u64)>,
     pub ids: std::sync::Arc<[PhotoId]>,

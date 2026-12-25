@@ -505,7 +505,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "id": st.id.0,
                     "photos": st.photos.iter().map(|p| p.0).collect::<Vec<_>>(),
                     "position": st.position(id),
-                    "collapsed": st.collapsed,
+                    "collapsed": s.stack_collapsed(st.id).unwrap_or(st.collapsed),
                 });
             }
             Ok(super::masks::with_mask_limit(s, id, v))
