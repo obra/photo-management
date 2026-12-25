@@ -77,11 +77,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
         let problem = problem.to_string();
         let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
-        egui::Panel::top("search-problem").frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| {
-            let r = ui.label(egui::RichText::new(message).font(t.font(13.0)).color(t.text));
-            register(ui, "label:searchProblem", r.rect);
-            crate::widgets::announce_live(&r);
-        });
+        egui::Panel::top("search-problem")
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.chrome)
+                    .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::theme::Space::S4.px() as i8)),
+            )
+            .show(ui, |ui| {
+                let r = ui.add(
+                    egui::Label::new(egui::RichText::new(message).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text))
+                        .wrap()
+                        .selectable(false),
+                );
+                register(ui, "label:searchProblem", r.rect);
+                crate::widgets::announce_live(&r);
+            });
     }
 }
 
