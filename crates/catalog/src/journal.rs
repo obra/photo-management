@@ -2037,6 +2037,42 @@ impl Journal {
         read_point(store, name, progress).map(|(catalog, _)| catalog)
     }
 
+    /// List earlier states in this journal's own store.
+    pub fn earlier_points(&mut self) -> Result<Vec<Point>> {
+        Self::points(self.store.as_mut())
+    }
+
+    /// Preview a point without writing to the library.
+    pub fn preview_point(&mut self, name: &str, progress: &Arc<LoadProgress>) -> Result<Catalog> {
+        Self::open_point(self.store.as_mut(), name, progress)
+    }
+
+    /// Back up this catalog to an independent folder store. Both stores must be locked by the
+    /// caller. Commit the source snapshot before copying, and validate it before publishing a point.
+    pub fn backup_to(&mut self, current: &Catalog, target: &mut dyn Store, progress: &Arc<LoadProgress>) -> Result<crate::BackupReport> {
+        if !target.supports_folders() {
+            return Err(CatalogError::Invalid("the backup needs a folder store".into()));
+        }
+        self.snapshot(current)?;
+        self.flush()?;
+        let text = self.store.read(SNAPSHOT).map_err(io)?.ok_or_else(|| CatalogError::Io("snapshot missing".into()))?;
+        let loaded = read_snapshot(self.store.as_mut(), &text, progress)?;
+        if loaded.version != VERSION || loaded.file.seq != self.seq || loaded.file.catalog.len() != current.len() {
+            return Err(CatalogError::Corrupt("the source snapshot is not the current catalog".into()));
+        }
+        drop(loaded);
+        segments::copy_backup(self.store.as_mut(), target, &text, self.seq, current.len() as u64, now())
+    }
+
+    /// Put the library back to an already verified catalog from another store. The old local
+    /// state is kept first. No segment from the other store is referenced by the new snapshot.
+    pub fn restore_catalog(&mut self, current: &Catalog, catalog: Catalog) -> Result<Catalog> {
+        self.wait()?;
+        let now = self.set_aside(current)?;
+        self.put_back(&catalog, None, now)?;
+        Ok(catalog)
+    }
+
     /// Put the library back to a point: returns the catalog as it was then, which takes the place of `current` (the
     /// catalog as it is, with every appended op). It is another catalog: whatever was worked out from `current`, and the
     /// changes that could be undone in it, are of no use with it. The library as it is now becomes a point first, kept for
@@ -2057,10 +2093,8 @@ impl Journal {
     fn set_aside(&mut self, current: &Catalog) -> Result<Vec<u8>> {
         self.snapshot(current)?;
         let text = self.store.read(SNAPSHOT).map_err(io)?.unwrap_or_default();
-        if !current.is_empty() {
-            let whole = self.saved.is_none().then_some(current.photos.len() as u64);
-            segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
-        }
+        let whole = self.saved.is_none().then_some(current.photos.len() as u64);
+        segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
         Ok(text)
     }
 

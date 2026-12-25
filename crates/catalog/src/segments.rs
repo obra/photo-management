@@ -792,14 +792,41 @@ impl New {
     /// Make `snapshot` the library: its point first, then, when everything `m` names is there, `catalog.snap`. Returns
     /// the point's name.
     fn commit(&self, store: &mut dyn Store, snapshot: &[u8], point: &[u8], seq: u64, m: Option<&Manifest>) -> std::result::Result<String, Failed> {
+        self.commit_checked(store, snapshot, point, seq, m, false)
+    }
+
+    /// A backup, unlike a normal snapshot, must read back both its point and manifest before
+    /// it can be reported verified and before old backups are collected.
+    fn commit_checked(
+        &self,
+        store: &mut dyn Store,
+        snapshot: &[u8],
+        point: &[u8],
+        seq: u64,
+        m: Option<&Manifest>,
+        verify: bool,
+    ) -> std::result::Result<String, Failed> {
         let name = self.write(store, &format!("{POINT}{seq}"), point)?;
+        if verify && store.read(&format!("{FOLDER}/{name}"))?.as_deref() != Some(point) {
+            return Err(io::Error::other("backup point did not read back correctly").into());
+        }
         let there = listed(store)?;
         if let Some(gone) = m.and_then(|m| m.all_files().find(|f| there.get(&f.file) != Some(&f.bytes))) {
             let error = io::Error::other(format!("{FOLDER}/{} is gone or was changed", gone.file));
             return Err(Failed { lost: true, ..error.into() });
         }
         store.sync_folder(FOLDER)?;
-        let Err(e) = store.write_atomic(SNAPSHOT, snapshot) else { return Ok(name) };
+        let written = store.write_atomic(SNAPSHOT, snapshot);
+        if verify {
+            return match store.read(SNAPSHOT) {
+                Ok(Some(there)) if there == snapshot => Ok(name),
+                _ => Err(Failed {
+                    unsure: true,
+                    ..written.err().unwrap_or_else(|| io::Error::other("backup manifest did not read back correctly")).into()
+                }),
+            };
+        }
+        let Err(e) = written else { return Ok(name) };
         // (a share can lose the answer to a write that was done)
         match store.read(SNAPSHOT) {
             Ok(Some(there)) if there == snapshot => {
@@ -906,6 +933,61 @@ pub(crate) fn write_whole(
     let point = new.commit(store, snapshot, &point, seq, None).inspect_err(|e| new.take_back(store, e))?;
     collect(store, snapshot.len() as u64, now, &[&point, hold], &new);
     Ok(())
+}
+
+/// Result of a complete, verified backup point. Existing immutable segment files are reused only
+/// after reading and validating them against the manifest. The destination is an independent copy.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub point: String,
+    pub photos: u64,
+    pub seq: u64,
+    pub copied_segments: usize,
+    pub reused_segments: usize,
+}
+
+/// Publish a backup from a validated snapshot. Callers must hold exclusive access to both stores.
+/// Existing mismatching segment files cause an error, never an overwrite.
+pub(crate) fn copy_backup(source: &mut dyn Store, target: &mut dyn Store, snapshot: &[u8], seq: u64, photos: u64, at: i64) -> Result<BackupReport> {
+    let new = New::in_folder(target).map_err(io_error)?;
+    let mut copied = 0;
+    let mut reused = 0;
+    let done = (|| -> std::result::Result<String, Failed> {
+        if let Ok(mut m) = Manifest::read(snapshot) {
+            m.at = at;
+            for (file, kind) in std::iter::once((&m.tables, Kind::Tables)).chain(m.files.iter().map(|f| (f, Kind::Photos))) {
+                let name = format!("{FOLDER}/{}", file.file);
+                let range = (kind == Kind::Photos).then(|| (numbers(file.i).start().0, numbers(file.i).end().0));
+                let invalid = |e: CatalogError| io::Error::other(e.to_string());
+                if target.len(&name)?.is_some() {
+                    read_file(target, file, kind, range).map_err(invalid)?;
+                    reused += 1;
+                } else {
+                    let bytes = read_file(source, file, kind, range).map_err(invalid)?;
+                    // Atomically create a file under its final name; source and backup never
+                    // share an inode. An answer lost here can leave an unreferenced file.
+                    match target.write_new_with(&name, &mut |w| w.write_all(&bytes)) {
+                        Ok(_) => new.names().push(file.file.clone()),
+                        Err(e) => return Err(Failed { unsure: true, ..e.into() }),
+                    }
+                    read_file(target, file, kind, range).map_err(invalid)?;
+                    copied += 1;
+                }
+            }
+            let text = m.text()?;
+            let point = new.commit_checked(target, text.as_bytes(), &m.point(&text)?, m.seq, Some(&m), true)?;
+            collect(target, m.bytes(), at, &[&point], &new);
+            Ok(point)
+        } else {
+            let point = pack(Kind::WholePoint, (at as u64, seq, photos), |w| w.write_all(snapshot))?;
+            let point = new.commit_checked(target, snapshot, &point, seq, None, true)?;
+            collect(target, snapshot.len() as u64, at, &[&point], &new);
+            Ok(point)
+        }
+    })();
+    let point = done.inspect_err(|e| new.take_back(target, e)).map_err(|e| io_error(e.error))?;
+    Ok(BackupReport { point, photos, seq, copied_segments: copied, reused_segments: reused })
 }
 
 // ---- points

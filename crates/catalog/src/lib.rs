@@ -63,7 +63,7 @@ pub use model::*;
 pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
-pub use segments::{Damaged, FOLDER as SEGMENTS_FOLDER, LoadProgress, Lost, Point};
+pub use segments::{BackupReport, Damaged, FOLDER as SEGMENTS_FOLDER, LoadProgress, Lost, Point};
 use serde::{Deserialize, Serialize};
 pub use settings::LibrarySettings;
 pub use store::{FsStore, MemStore, Store};

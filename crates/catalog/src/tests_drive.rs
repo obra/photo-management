@@ -745,3 +745,21 @@ fn segments_without_a_library_are_never_a_new_library() {
     assert!(matches!(open(&drive, true), Err(CatalogError::Damaged(d)) if d.file == SNAPSHOT));
     assert_eq!(drive.files(), lost);
 }
+
+/// A full backup drive cannot publish a new point over the only complete earlier copy.
+#[test]
+fn a_full_backup_drive_retains_the_complete_earlier_point() {
+    let source = Drive::default();
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1), photo(SPAN + 1)]);
+    let first = j.backup_to(&c, &mut target, &Arc::default()).unwrap();
+    change(&mut j, &mut c, vec![rate(1, 5)]);
+    let used = target.used();
+    target.shelf.lock().unwrap().room = Some(used + 1);
+    assert!(j.backup_to(&c, &mut target, &Arc::default()).is_err());
+    target.shelf.lock().unwrap().room = None;
+    let old = Journal::open_point(&mut target, &first.point, &Arc::default()).unwrap();
+    assert_eq!(old.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(Journal::points(&mut target).unwrap().len(), 1);
+}
