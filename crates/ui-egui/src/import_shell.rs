@@ -80,10 +80,12 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(Err("Importing photos in place and older catalogs requires the desktop app".into()));
     }
     if id == "view.importActivity" {
+        sync_generation(app);
         app.import_shell.open = true;
         refresh_history(app, None);
         return Some(Ok(json!({"open":true})));
     }
+    sync_generation(app);
     let legacy = id == "file.importTeststrip";
     let folder = id == "file.addInPlaceFolder";
     let paths = match paths(p) {
@@ -194,14 +196,30 @@ fn refresh_history(app: &mut LightcraftApp, id: Option<u32>) {
 #[cfg(target_arch = "wasm32")]
 fn refresh_history(_: &mut LightcraftApp, _: Option<u32>) {}
 
-pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value) {
+fn sync_generation(app: &mut LightcraftApp) {
     let generation = app.session.library_generation();
-    if app.import_shell.generation != Some(generation) {
-        // A late worker is never allowed to apply to a different opening.
+    if app.import_shell.generation.is_some_and(|g| g != generation) {
+        app.import_shell = State { generation: Some(generation), ..Default::default() };
+    } else {
         app.import_shell.generation = Some(generation);
+    }
+}
+
+pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value) {
+    let old_generation = app.import_shell.generation;
+    sync_generation(app);
+    if old_generation != app.import_shell.generation {
         app.import_shell.last_notified = state["last"]["id"].as_u64().map(|id| (id, state["last"]["status"].as_str().unwrap_or("").to_owned()));
     }
-    if let Some(id) = state["last"]["id"].as_u64() {
+    // A retry may finish with the same receipt ID and status. Observe it
+    // running first so the completion is announced again, once.
+    if state["active"] == true && state["id"].as_u64().is_some_and(|id| app.import_shell.last_notified.as_ref().is_some_and(|(last, _)| *last == id))
+    {
+        app.import_shell.last_notified = None;
+    }
+    if state["active"] != true
+        && let Some(id) = state["last"]["id"].as_u64()
+    {
         let status = state["last"]["status"].as_str().unwrap_or("").to_owned();
         let key = (id, status.clone());
         if app.import_shell.last_notified.as_ref() != Some(&key) {
@@ -224,12 +242,7 @@ pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value
 fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     use std::sync::{atomic::Ordering, mpsc::TryRecvError};
     // Switching the library invalidates the displayed receipt and every pending job.
-    let generation = app.session.library_generation();
-    if app.import_shell.generation.is_some_and(|g| g != generation) {
-        app.import_shell = State { generation: Some(generation), ..Default::default() };
-        return;
-    }
-    app.import_shell.generation = Some(generation);
+    sync_generation(app);
     if let Some(job) = app.import_shell.legacy_job.take() {
         match job.rx.try_recv() {
             Ok(Ok(prepared)) if !job.cancel.load(Ordering::Relaxed) => {
@@ -474,6 +487,10 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
             ui.separator();
             ui.heading(tr("Import history"));
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.history_job.is_some() {
+                ui.label(tr("Reading import receipts…"));
+            }
             if button(ui, "history", "Refresh history", "Read saved import receipts") {
                 action = Some(Action::History(None));
             }
