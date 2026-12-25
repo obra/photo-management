@@ -181,6 +181,22 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
     for event in events {
         match event {
             egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                if modifiers.command && !modifiers.shift && !modifiers.alt {
+                    let lens = match key {
+                        Key::Num1 => Some("lens.cull"),
+                        Key::Num2 => Some("lens.grid"),
+                        Key::Num3 => Some("lens.loupe"),
+                        Key::Num4 => Some("lens.compare"),
+                        Key::Num5 => Some("lens.map"),
+                        Key::Num6 => Some("lens.people"),
+                        _ => None,
+                    };
+                    if let Some(lens) = lens {
+                        app.cull_view.armed = None;
+                        let _ = app.run(lens, json!({}));
+                        continue;
+                    }
+                }
                 if key == Key::Tab {
                     app.cull_view.armed = None;
                     continue;

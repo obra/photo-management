@@ -31,6 +31,7 @@ fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
     assert!(h.app.cull_view.armed.is_some());
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
     key(&mut h, "Right");
+    assert!(crate::menubar::run_item(&mut h.app, "photo.pick", json!({})).is_err());
     assert!(h.app.cull_view.armed.is_none());
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
@@ -76,4 +77,13 @@ fn a_real_rendered_photo_can_be_kept_and_the_decision_undone() {
     assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::Pick);
     key(&mut h, "Backspace");
     assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
+}
+
+#[test]
+fn cull_bindings_do_not_steal_library_shortcuts() {
+    let mut map = crate::shortcuts::Keymap::default();
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.pick"), Some("P"));
+    crate::shortcuts::assign(&mut map, "cullView.pick", Some("X")).unwrap();
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "photo.reject"), Some("X"));
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.reject"), None);
 }

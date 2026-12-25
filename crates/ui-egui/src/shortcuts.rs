@@ -391,6 +391,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                             "'" => Some(Key::Quote),
                             "," => Some(Key::Comma),
                             "." => Some(Key::Period),
+                            "?" => Some(Key::Questionmark),
                             _ => None,
                         })
                         .filter(|k| !is_modifier(*k))?,

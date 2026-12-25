@@ -179,7 +179,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize)
                 selected,
             );
             crate::widgets::register(ui, format!("cull:board:{stop}:{id}"), rect);
-            if response.clicked() {
+            if super::release_pointer_focus(&response).clicked() {
                 app.cull_view.board_cursor = (row_index, f);
                 toggle(app, row, id);
             }
@@ -202,7 +202,7 @@ pub(super) fn backlog(app: &mut LightcraftApp) {
     app.cull_view.backlog = json!({"summary":summary,"days":days["days"],"shoots":shoots["shoots"]});
 }
 pub(super) fn start_sitting(app: &mut LightcraftApp) {
-    if let Some(r) = command(app, "backlog.sitting", json!({"minutes":10})) {
+    if let Some(r) = command(app, "backlog.sitting", json!({"minutes":10,"observedOnly":true})) {
         adopt_run(app, r);
     }
 }
@@ -217,7 +217,7 @@ fn adopt_run(app: &mut LightcraftApp, r: Value) {
     };
 }
 fn day(app: &mut LightcraftApp, day: &str) {
-    if let Some(r) = command(app, "backlog.day", json!({"day":day})) {
+    if let Some(r) = command(app, "backlog.day", json!({"day":day,"observedOnly":true})) {
         adopt_run(app, r);
     }
 }
@@ -261,7 +261,13 @@ pub(super) fn show_backlog(app: &mut LightcraftApp, ui: &mut Ui) {
                     let fill = t.cell.lerp_to_gamma(t.accent, fraction * 0.35);
                     let text = format!("{date}\n{undecided}/{count}");
                     let resp = ui.add_sized([82.0, 44.0], egui::Button::new(RichText::new(text).monospace().small()).fill(fill));
-                    if resp.on_hover_text(format!("{date}: {count} {} · {undecided} {}", tr("photos"), tr("undecided"))).clicked() {
+                    if super::release_pointer_focus(&resp.on_hover_text(format!(
+                        "{date}: {count} {} · {undecided} {}",
+                        tr("photos"),
+                        tr("undecided")
+                    )))
+                    .clicked()
+                    {
                         day(app, date);
                     }
                 }

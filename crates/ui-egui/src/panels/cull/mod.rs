@@ -47,6 +47,8 @@ impl Target {
 pub(crate) struct State {
     pub(crate) mode: Mode,
     pub(crate) armed: Option<Target>,
+    displayed: Option<Target>,
+    displayed_ready: bool,
     generation: u64,
     serial: u64,
     resumed: bool,
@@ -72,6 +74,8 @@ impl Default for State {
         Self {
             mode: Mode::Start,
             armed: None,
+            displayed: None,
+            displayed_ready: false,
             generation: 0,
             serial: 0,
             resumed: false,
@@ -184,7 +188,9 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     // Starting from an existing open source may resume its place. A restart is
     // explicit, not implied by merely returning to the lens.
     let old = app.session.cull_run.as_ref().map(|r| r.serial);
-    let response = app.run("cull.start", p.clone())?;
+    let mut params = if p.is_object() { p.clone() } else { json!({}) };
+    params["observedOnly"] = json!(true);
+    let response = app.run("cull.start", params)?;
     let serial = response["run"].as_u64().unwrap_or_default();
     let hints = app.cull_view.hints;
     app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
@@ -203,8 +209,13 @@ fn contextual(app: &LightcraftApp, mut p: Value) -> Value {
 }
 fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
     app.cull_view.armed = None;
+    let before = target(app);
     match app.run(id, p) {
         Ok(r) => {
+            if target(app) != before {
+                app.cull_view.displayed_ready = false;
+                app.cull_view.displayed = None;
+            }
             if r["moved"] == "finished" {
                 app.cull_view.mode = Mode::End;
             }
@@ -241,7 +252,7 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
         if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") {
             p["photo"] = json!(t.photo);
             p["requireDecisionQuality"] = json!(true);
-            if !app.session.cull_seen_decision(PhotoId(t.photo)) {
+            if !app.cull_view.displayed_ready || app.cull_view.displayed != Some(t) || !app.session.cull_seen_decision(PhotoId(t.photo)) {
                 if id == "cull.commit" {
                     app.cull_view.armed = Some(t);
                     app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
@@ -256,6 +267,81 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     let p = contextual(app, p);
     command(app, id, p);
 }
+/// Menu flag/rating/label commands must target the displayed cull photo,
+/// not the library's intentionally unchanged selection.
+pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    use lightcraft_catalog::{ColorLabel, Flag};
+    if app.ui.view != ViewMode::Cull || p.get("ids").is_some() || p.get("id").is_some() {
+        return None;
+    }
+    if id == "edit.undo" {
+        return Some(run_view_key(app, "cullView.undo"));
+    }
+    if !matches!(
+        id,
+        "photo.pick"
+            | "photo.reject"
+            | "photo.unflag"
+            | "photo.flag"
+            | "photo.cycleFlag"
+            | "photo.increaseFlag"
+            | "photo.decreaseFlag"
+            | "photo.rate"
+            | "photo.label"
+            | "photo.clearLabel"
+    ) {
+        return None;
+    }
+    let Some(target) = target(app) else {
+        return Some(Err(tr("No shown photo is staged").into()));
+    };
+    if !matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB)
+        || app.cull_view.displayed != Some(target)
+        || !app.cull_view.displayed_ready
+        || !app.session.cull_seen_decision(PhotoId(target.photo))
+    {
+        return Some(Err(tr("Wait for the picture before deciding").into()));
+    }
+    let Some(photo) = app.session.catalog.photo(PhotoId(target.photo)) else {
+        return Some(Err(tr("No shown photo is staged").into()));
+    };
+    let current = photo.flag;
+    let label = photo.label;
+    let flag = match id {
+        "photo.pick" => Some(Flag::Pick),
+        "photo.reject" => Some(Flag::Reject),
+        "photo.unflag" => Some(Flag::None),
+        "photo.flag" => p.get("flag").and_then(Value::as_str).and_then(Flag::parse),
+        "photo.cycleFlag" => Some(match current {
+            Flag::None => Flag::Pick,
+            Flag::Pick => Flag::Reject,
+            Flag::Reject => Flag::None,
+        }),
+        "photo.increaseFlag" => Some(if current == Flag::Reject { Flag::None } else { Flag::Pick }),
+        "photo.decreaseFlag" => Some(if current == Flag::Pick { Flag::None } else { Flag::Reject }),
+        _ => None,
+    };
+    let mut params = target.params();
+    let cmd = if let Some(flag) = flag {
+        match flag {
+            Flag::Pick => "cull.pick",
+            Flag::Reject => "cull.reject",
+            Flag::None => "cull.clear",
+        }
+    } else if id == "photo.rate" {
+        params["rating"] = p.get("rating").cloned().unwrap_or(Value::Null);
+        "cull.rate"
+    } else if id == "photo.label" || id == "photo.clearLabel" {
+        let requested = p.get("label").cloned().unwrap_or(Value::Null);
+        let toggled = p.get("toggle").and_then(Value::as_bool) == Some(true) && requested.as_str().and_then(ColorLabel::parse) == label;
+        params["label"] = if toggled || id == "photo.clearLabel" { Value::Null } else { requested };
+        "cull.label"
+    } else {
+        return Some(Err(tr("Unknown flag").into()));
+    };
+    Some(command(app, cmd, params).ok_or_else(|| app.cull_view.message.clone().unwrap_or_else(|| tr("Decision not made").into())))
+}
+
 pub(crate) fn commit_return(app: &mut LightcraftApp) {
     match app.cull_view.mode {
         Mode::Start => {
@@ -283,6 +369,8 @@ pub(crate) fn back(app: &mut LightcraftApp) {
 pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
     app.cull_view.armed = None;
     app.cull_view.mode = if app.cull_view.mode == mode { Mode::Stage } else { mode };
+    app.cull_view.displayed_ready = false;
+    app.cull_view.displayed = None;
     if app.cull_view.mode == Mode::Board {
         board::open(app, None);
     }
@@ -353,12 +441,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     app.renderer.evict_thumbs(&Default::default());
 }
 
+fn release_pointer_focus(response: &egui::Response) -> &egui::Response {
+    if response.clicked() && !crate::panels::scroll_focus::focus_by_keys(&response.ctx) {
+        response.ctx.memory_mut(|m| m.surrender_focus(response.id));
+    }
+    response
+}
 fn button(ui: &mut Ui, text: &str, tip: &str) -> bool {
-    ui.add_sized([text.chars().count() as f32 * 7.5 + 20.0, 28.0], egui::Button::new(tr(text))).on_hover_text(tr(tip)).clicked()
+    let response = ui.add_sized([text.chars().count() as f32 * 7.5 + 20.0, 28.0], egui::Button::new(tr(text))).on_hover_text(tr(tip));
+    release_pointer_focus(&response).clicked()
 }
 fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     ui.horizontal_centered(|ui| {
         if button(ui, "Grid", "Back to grid (Esc)") {
+            app.cull_view.mode = Mode::Stage;
             back(app);
         }
         ui.label(RichText::new(tr("Cull")).color(Tokens::get(ui.ctx()).accent).strong());
@@ -399,12 +495,16 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         ui.add_space(18.0);
         scope_controls(app, ui, s);
         let mut auto = s.auto;
-        if ui.checkbox(&mut auto, tr("Auto-advance")).changed() {
+        if release_pointer_focus(&ui.checkbox(&mut auto, tr("Auto-advance"))).changed() {
             action(app, "cull.option", json!({"autoAdvance":auto}));
         }
         let mut land = s.land;
-        if ui.checkbox(&mut land, tr("Land on the recommended frame")).changed() {
+        if release_pointer_focus(&ui.checkbox(&mut land, tr("Land on the recommended frame"))).changed() {
             action(app, "cull.option", json!({"landOnBest":land}));
+        }
+        let mut plain = app.session.cull_run.as_ref().is_some_and(|r| r.plain());
+        if release_pointer_focus(&ui.checkbox(&mut plain, tr("Plain culling (no recommendations)"))).changed() {
+            action(app, "cull.option", json!({"plain":plain}));
         }
         ui.add_space(14.0);
         if button(ui, "Start culling", "Start culling (Return)") {
@@ -425,7 +525,7 @@ fn scope_name(scope: Scope) -> &'static str {
 fn scope_controls(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     ui.horizontal(|ui| {
         for scope in [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects] {
-            if ui.selectable_label(s.scope == scope, tr(scope_name(scope))).clicked() {
+            if release_pointer_focus(&ui.selectable_label(s.scope == scope, tr(scope_name(scope)))).clicked() {
                 action(app, "cull.scope", json!({"scope":scope}));
             }
         }
@@ -489,7 +589,7 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             pictures::thumbnail(app, ui, PhotoId(frame.id), rect, selected, frame.mark);
             crate::widgets::announce_cell(&resp, format!("{} {}", label, frame.name), selected);
             crate::widgets::register(ui, format!("cull:frame:{}", frame.id), rect);
-            if resp.on_hover_text(&frame.name).clicked() {
+            if release_pointer_focus(&resp.on_hover_text(&frame.name)).clicked() {
                 action(app, "cull.go", json!({"photo":frame.id}));
             }
             ui.monospace(label);
@@ -530,7 +630,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                     }
                 }
                 crate::widgets::announce_cell(&resp, format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")), stop == current);
-                if resp.clicked() {
+                if release_pointer_focus(&resp).clicked() {
                     action(app, "cull.go", json!({"stop":stop}));
                 }
             }

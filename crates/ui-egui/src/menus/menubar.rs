@@ -1236,6 +1236,9 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
+    if let Some(r) = crate::panels::cull::menu_decision(app, id, &params) {
+        return r;
+    }
     let culling_cmd = matches!(
         id,
         "photo.rate"

@@ -155,6 +155,7 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         active_ready = multi(app, ui, s, area, mode, zoom);
     } else {
         let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
+        super::release_pointer_focus(&response);
         app.canvas_rect = Some(area);
         crate::widgets::register(ui, "cull:stage", area);
         if response.double_clicked() {
@@ -190,6 +191,10 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         }
     }
     if let Some(now) = target(app) {
+        // The staged target may have moved during this same pass. Do not let
+        // a previously observed photo masquerade as the current painted one.
+        app.cull_view.displayed = (now == s.target).then_some(now);
+        app.cull_view.displayed_ready = active_ready && now == s.target;
         // The stage may have moved from a pointer action earlier in this pass.
         if app.cull_view.take_armed(now, active_ready && now == s.target) {
             command(app, "cull.commit", now.params());
@@ -224,6 +229,7 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
         let origin = area.left_top() + vec2((i % cols) as f32 * size.x, (i / cols) as f32 * size.y);
         let rect = Rect::from_min_size(origin, size).shrink(5.0);
         let resp = ui.allocate_rect(rect, egui::Sense::click());
+        super::release_pointer_focus(&resp);
         let observed = tile(app, ui, id, rect, zoom && mode != Mode::Grid);
         if id == s.target.photo {
             ready = observed;
@@ -241,7 +247,7 @@ pub(super) fn ab_keep(app: &mut LightcraftApp, left: bool) {
     let a = app.cull_view.champion.filter(|id| s.frames.iter().any(|f| f.id == *id)).unwrap_or(s.target.photo);
     let b = if s.target.photo != a { s.target.photo } else { s.frames.iter().find(|f| f.id != a).map_or(a, |f| f.id) };
     let id = if left { a } else { b };
-    if !app.session.cull_seen_decision(PhotoId(id)) {
+    if app.cull_view.displayed != Some(s.target) || !app.cull_view.displayed_ready || !app.session.cull_seen_decision(PhotoId(id)) {
         app.cull_view.message = Some(tr("Wait for the comparison picture").into());
         return;
     }

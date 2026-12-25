@@ -59,7 +59,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                         let (crop, response) = ui.allocate_exact_size(vec2(60.0, 60.0), egui::Sense::click());
                         let uv = Rect::from_min_max(pos2(rect.x0, rect.y0), pos2(rect.x1, rect.y1));
                         super::pictures::face(app, ui, id, crop, uv);
-                        if response.clicked() {
+                        if super::release_pointer_focus(&response).clicked() {
                             app.cull_view.center = uv.center();
                             app.cull_view.zoom = true;
                             app.cull_view.armed = None;
