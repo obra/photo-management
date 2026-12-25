@@ -412,41 +412,47 @@ fn missing_current_quick_identity_is_probed_or_refused_not_assumed() {
 
 #[test]
 fn rerun_recovers_missing_photos_but_does_not_replace_user_album_membership() {
-    let dir=TestDir::new("oldlib-rerun");
-    let db=dir.join("old.sqlite");
-    let first=dir.join("one.jpg");
-    let missing=dir.join("two.jpg");
+    let dir = TestDir::new("oldlib-rerun");
+    let db = dir.join("old.sqlite");
+    let first = dir.join("one.jpg");
+    let missing = dir.join("two.jpg");
     jpeg(&first);
-    fixture::write(&db,&[
-        Table{name:"assets",columns:ASSETS,rows:vec![
-            row("a",&first,json!({"rating":3}),0,None,None),
-            row("b",&missing,json!({"rating":5}),0,None,None),
-        ]},
-        Table{name:"asset_sets",columns:"id TEXT PRIMARY KEY, name TEXT, membership_json TEXT",rows:vec![
-            vec![text("set-a"),text("Keepers"),text(r#"{"manual":{"_0":[{"rawValue":"a"},{"rawValue":"b"}]}}"#)]
-        ]},
-    ]);
-    let mut s=Session::new();
-    let initial=s.execute(COMMAND,&json!({"path":db,"preview":false})).unwrap();
-    assert_eq!((initial["added"].as_u64(),initial["missing"].as_u64()),(Some(1),Some(1)));
-    let album=s.catalog.albums().next().unwrap().id;
-    let photo=s.catalog.photos().next().unwrap().id;
-    assert_eq!(s.catalog.album(album).unwrap().photos,vec![photo]);
+    fixture::write(
+        &db,
+        &[
+            Table {
+                name: "assets",
+                columns: ASSETS,
+                rows: vec![row("a", &first, json!({"rating":3}), 0, None, None), row("b", &missing, json!({"rating":5}), 0, None, None)],
+            },
+            Table {
+                name: "asset_sets",
+                columns: "id TEXT PRIMARY KEY, name TEXT, membership_json TEXT",
+                rows: vec![vec![text("set-a"), text("Keepers"), text(r#"{"manual":{"_0":[{"rawValue":"a"},{"rawValue":"b"}]}}"#)]],
+            },
+        ],
+    );
+    let mut s = Session::new();
+    let initial = s.execute(COMMAND, &json!({"path":db,"preview":false})).unwrap();
+    assert_eq!((initial["added"].as_u64(), initial["missing"].as_u64()), (Some(1), Some(1)));
+    let album = s.catalog.albums().next().unwrap().id;
+    let photo = s.catalog.photos().next().unwrap().id;
+    assert_eq!(s.catalog.album(album).unwrap().photos, vec![photo]);
     // A newer user edit must win even after the missing original appears.
-    s.commit("User album edit",Op::SetAlbumPhotos{id:album,photos:vec![]}).unwrap();
+    s.commit("User album edit", Op::SetAlbumPhotos { id: album, photos: vec![] }).unwrap();
     jpeg(&missing);
-    let plan=s.execute(COMMAND,&json!({"path":db})).unwrap();
-    assert_eq!(plan["added"],1);
-    assert_eq!(plan["missing"],0);
-    assert_eq!(plan["albums"],0);
-    assert!(plan["warnings"].as_array().unwrap().iter().any(|warning|warning.as_str().unwrap().contains("earlier imported album")));
-    assert_eq!(s.catalog.len(),1);
-    let result=s.execute(COMMAND,&json!({"path":db,"preview":false})).unwrap();
-    assert_eq!(result["added"],1);
-    assert_eq!(s.catalog.len(),2);
+    let plan = s.execute(COMMAND, &json!({"path":db})).unwrap();
+    assert_eq!(plan["added"], 1);
+    assert_eq!(plan["missing"], 0);
+    assert_eq!(plan["albums"], 0);
+    assert!(plan["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().contains("earlier imported album")));
+    assert_eq!(s.catalog.len(), 1);
+    let result = s.execute(COMMAND, &json!({"path":db,"preview":false})).unwrap();
+    assert_eq!(result["added"], 1);
+    assert_eq!(s.catalog.len(), 2);
     assert!(s.catalog.album(album).unwrap().photos.is_empty());
-    assert_eq!(s.catalog.albums().count(),1);
-    s.execute("edit.undo",&json!({})).unwrap();
-    assert_eq!(s.catalog.len(),1);
+    assert_eq!(s.catalog.albums().count(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.len(), 1);
     assert!(s.catalog.album(album).unwrap().photos.is_empty());
 }

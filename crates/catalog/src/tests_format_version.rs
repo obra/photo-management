@@ -2127,8 +2127,8 @@ fn imported_people_require_format_1002_before_appending() {
     assert!(catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
     journal.append(&[op]).unwrap();
     drop(journal);
-    let (_,catalog,_) = Journal::open(Box::new(files)).unwrap();
-    let photo=catalog.photo(id).unwrap();
-    assert_eq!(photo.rating,4);
-    assert_eq!(photo.meta.confirmed_people,vec![crate::ConfirmedPerson{name:"Ada".into(),source_id:"old-ada".into()}]);
+    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = catalog.photo(id).unwrap();
+    assert_eq!(photo.rating, 4);
+    assert_eq!(photo.meta.confirmed_people, vec![crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() }]);
 }
