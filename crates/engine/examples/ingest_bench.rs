@@ -1,6 +1,6 @@
 //! How fast folders are added in place: `cargo run --release -p lightcraft-engine --example ingest_bench [files] [raws]`.
 //! Writes small JPEGs and raws of 24 MB (sparse files: the samples take no room) to a temporary folder, adds each lot to a
-//! library on the disk, then adds it again.
+//! library on the disk, then adds it again, and one folder of it with `library.import` to compare.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use craft_tiff::tags::{self as t, photometric};
-use craft_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
+use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 use lightcraft_engine::Session;
 use lightcraft_engine::ingest::disk::{Disk, Files};
@@ -17,6 +17,11 @@ use serde_json::json;
 type Failure = Box<dyn std::error::Error>;
 
 const PER_FOLDER: usize = 500;
+/// The raws' size in pixels, compressed to a byte each as most cameras of this make do.
+const RAW: (u32, u32) = (6048, 4024);
+const COMPRESSED: u16 = 32767;
+const SAMPLES: u32 = RAW.0 * RAW.1;
+const SAMPLES_AT: u32 = 32 * 1024;
 
 fn exif() -> IfdBuilder {
     let mut exif = IfdBuilder::new();
@@ -31,27 +36,29 @@ fn exif() -> IfdBuilder {
 
 fn jpeg() -> Result<Vec<u8>, Failure> {
     let (w, h) = (640u32, 427u32);
-    let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 7) ^ (i >> 9)) as u8).collect();
+    let rgb: Vec<u8> = (0..h).flat_map(|y| (0..w * 3).map(move |x| (y / 3 + x / 9 + (x / 24 * y / 16) % 13) as u8)).collect();
     let block = TiffWriter::new(ByteOrder::Little, false).write(&[exif()])?;
     let img = EncodeImage { width: w, height: h, channels: 3, samples: Samples::U8(&rgb) };
     Ok(encode_jpeg(&img, 80, ChromaSubsampling::default(), &EncodeMeta { exif: Some(&block), ..Default::default() })?)
 }
 
-/// A raw as cameras lay it out: metadata in the first directory, the sensor's samples in one below it.
+/// A raw up to its sensor's samples, laid out as cameras do: the metadata in the first directory, the samples' place in one
+/// below it, and the samples themselves, [`SAMPLES`] bytes from [`SAMPLES_AT`], after everything else.
 fn raw() -> Result<Vec<u8>, Failure> {
-    let (w, h) = (4000u32, 3000u32);
+    let (w, h) = RAW;
     let mut cfa = IfdBuilder::new();
     cfa.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
     cfa.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
     cfa.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
-    cfa.set(t::BITS_PER_SAMPLE, Value::Short(vec![14]));
-    cfa.set(t::COMPRESSION, Value::Short(vec![1]));
+    cfa.set(t::BITS_PER_SAMPLE, Value::Short(vec![8]));
+    cfa.set(t::COMPRESSION, Value::Short(vec![COMPRESSED]));
     cfa.set(t::PHOTOMETRIC, Value::Short(vec![photometric::CFA]));
     cfa.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
     cfa.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
     cfa.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
-    let strip = (w * h * 2) as usize;
-    cfa.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![vec![0x11; strip]] });
+    cfa.set(t::ROWS_PER_STRIP, Value::Long(vec![h]));
+    cfa.set(t::STRIP_OFFSETS, Value::Long(vec![SAMPLES_AT]));
+    cfa.set(t::STRIP_BYTE_COUNTS, Value::Long(vec![SAMPLES]));
     let mut ifd0 = exif();
     ifd0.add_sub_ifd(cfa);
     Ok(TiffWriter::new(ByteOrder::Little, false).write(&[ifd0])?)
@@ -70,20 +77,17 @@ fn write_jpegs(dir: &Path, files: usize) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Each raw is written up to where its samples begin and at its very end; the file system makes up the rest.
+/// Each raw is written up to its samples, and its number among them; the file system makes up the rest.
 fn write_raws(dir: &Path, files: usize) -> Result<(), Failure> {
-    let whole = raw()?;
-    let run = whole.windows(4096).position(|w| w.iter().all(|b| *b == 0x11)).ok_or("no samples")?;
-    let samples_end = whole.len() - whole.iter().rev().position(|b| *b == 0x11).ok_or("no samples")?;
+    let tables = raw()?;
     for n in 0..files {
         let folder = dir.join(format!("{:04}", n / PER_FOLDER));
         std::fs::create_dir_all(&folder)?;
         let mut file = File::create(folder.join(format!("DSC{n:06}.ARW")))?;
-        file.write_all(&whole[..run])?;
+        file.write_all(&tables)?;
+        file.seek(SeekFrom::Start(SAMPLES_AT.into()))?;
         file.write_all(&(n as u64 + 1).to_le_bytes())?;
-        file.seek(SeekFrom::Start(samples_end as u64))?;
-        file.write_all(&whole[samples_end..])?;
-        file.set_len(whole.len() as u64)?;
+        file.set_len(u64::from(SAMPLES_AT) + u64::from(SAMPLES))?;
     }
     Ok(())
 }
@@ -113,12 +117,20 @@ fn measure(what: &str, photos: &Path, library: &Path, files: usize) -> Result<()
             last["refused"]
         );
     }
+    // one folder of them the other way, which reads every file whole
+    let folder = sample.parent().ok_or("no folder")?;
+    let mut s = Session::new().with_fs();
+    s.open_library(library.with_extension("whole"), false)?;
+    let begun = Instant::now();
+    let v = s.execute("library.import", &json!({"paths": [folder]}))?;
+    let imported = v["imported"].as_array().map_or(0, Vec::len);
+    println!("  library.import, one folder: {:.0} files/s ({imported} added)", imported as f64 / begun.elapsed().as_secs_f64());
     Ok(())
 }
 
 fn main() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>());
-    let jpegs = args.next().transpose()?.unwrap_or(20_000);
+    let jpegs = args.next().transpose()?.unwrap_or(10_000);
     let raws = args.next().transpose()?.unwrap_or(2_000);
     let dir = std::env::temp_dir().join(format!("ingest-bench-{}", std::process::id()));
     let result = (|| {

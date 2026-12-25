@@ -380,12 +380,12 @@ fn append(path: &Path, text: &str) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut file = std::fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
-    let mut last = [b'\n'];
+    let mut last = *b"\n";
     if file.metadata()?.len() > 0 {
         file.seek(SeekFrom::End(-1))?;
         file.read_exact(&mut last)?;
     }
-    let text = if last == [b'\n'] { text.to_owned() } else { format!("\n{text}") };
+    let text = if last == *b"\n" { text.to_owned() } else { format!("\n{text}") };
     file.write_all(text.as_bytes())
 }
 
