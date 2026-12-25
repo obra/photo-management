@@ -526,6 +526,18 @@ fn dispatch(s: &mut Session) {
     }
 }
 
+fn read_signature(s: &Session, frames: &[PhotoId]) -> Signature {
+    frames
+        .iter()
+        .map(|&id| {
+            let k = s.catalog.photo(id).map_or(Hash128(0), |p| key(p));
+            let stored = s.survey.resources.as_ref().and_then(|r| r.store.get(id, k));
+            let full = s.survey.frames.peek(&id).filter(|(pk, _)| *pk == k).map(|(_, f)| f.clone());
+            ReadIdentity { id, key: k, stored, full }
+        })
+        .collect::<Signature>()
+}
+
 fn collect_verdict(s: &mut Session) {
     if let Some(rx) = &s.survey.verdict_job {
         match rx.try_recv() {
@@ -562,7 +574,12 @@ fn collect(s: &mut Session) {
                 if !stand_in || s.survey.pictures.peek(&done.id).is_none_or(|(k, p)| *k != done.key || p.quality == Quality::StandIn) {
                     s.survey.pictures.insert(done.id, (done.key, product.picture), cost);
                 }
-                let thumb = super::CullPicture { image: product.thumb, quality: Quality::StandIn, source: Source::Unknown, stamp: done.key };
+                let thumb = super::CullPicture {
+                    image: product.thumb,
+                    quality: Quality::StandIn,
+                    source: Source::Unknown,
+                    stamp: super::presentation_stamp(done.key, Quality::StandIn),
+                };
                 let cost = count(&thumb.image);
                 s.survey.thumbs.insert(done.id, (done.key, thumb), cost);
                 if let Some(frame) = product.frame
@@ -779,11 +796,11 @@ impl Session {
     }
 
     pub(crate) fn survey_stamp(&self, id: PhotoId) -> Option<Hash128> {
-        self.catalog.photo(id).filter(|p| p.in_library()).map(|p| key(p))
+        self.catalog.photo(id).filter(|p| p.in_library()).map(|p| super::presentation_stamp(key(p), Quality::Decision))
     }
     pub(crate) fn survey_decision_stamp(&self, id: PhotoId) -> Option<Hash128> {
         let stamp = self.survey_stamp(id)?;
-        self.survey.pictures.peek(&id).filter(|(k, pic)| *k == stamp && pic.quality != Quality::StandIn).map(|_| stamp)
+        self.survey.pictures.peek(&id).filter(|(_, pic)| pic.stamp == stamp && pic.quality != Quality::StandIn).map(|_| stamp)
     }
 
     pub fn cull_traits(&self, id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {
@@ -824,15 +841,7 @@ impl Session {
         collect_verdict(self);
         // Retain the input Arcs in the verdict identity, so an allocator cannot reuse a
         // retired entry's address and make an old verdict appear current.
-        let signature = frames
-            .iter()
-            .map(|&id| {
-                let k = self.catalog.photo(id).map_or(Hash128(0), |p| key(p));
-                let stored = self.survey.resources.as_ref().and_then(|r| r.store.get(id, k));
-                let full = self.survey.frames.peek(&id).filter(|(pk, _)| *pk == k).map(|(_, f)| f.clone());
-                ReadIdentity { id, key: k, stored, full }
-            })
-            .collect::<Signature>();
+        let signature = read_signature(self, frames);
         if signature.iter().all(|i| i.stored.is_none() && i.full.is_none()) {
             return lightcraft_reads::judge(&vec![Reading::Missing; frames.len()]);
         }
@@ -870,6 +879,10 @@ impl Session {
         lightcraft_reads::judge(&vec![Reading::Missing; frames.len()])
     }
 
+    pub(crate) fn survey_cached_verdict(&self, frames: &[PhotoId]) -> Option<Verdict> {
+        let (have, v) = self.survey.verdicts.peek(frames.first()?)?;
+        (*have == read_signature(self, frames)).then(|| v.clone())
+    }
     pub fn survey_comparing(&self) -> bool {
         self.survey.verdict_job.is_some()
     }

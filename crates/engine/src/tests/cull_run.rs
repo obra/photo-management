@@ -269,6 +269,13 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     let invalid =
         json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":"00000000000000000000000000000000"});
     assert!(s.execute("cull.presented", &invalid).is_err());
+    let thumb = s.cull_picture(first, 256).unwrap();
+    assert_eq!(thumb.quality, crate::survey::Quality::StandIn);
+    let stand_in = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":thumb.stamp.to_string()});
+    assert!(
+        s.execute("cull.presented", &stand_in).is_err(),
+        "a stand-in cannot be confirmed merely because a decision image later entered the cache"
+    );
     ack(&mut s, first, &state);
     assert!(s.cull_seen_decision(first));
     let mut settings = s.catalog.photo(first).unwrap().develop.clone();

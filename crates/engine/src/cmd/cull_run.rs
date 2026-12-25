@@ -96,13 +96,14 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|key| run.shows(**key))
         .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"decisionSeen":s.cull_seen_decision(PhotoId(*key)),"skipped":run.is_skipped(*key)}))
         .collect();
+    let verdict = s.cull_cached_verdict();
     let plan = cull.plan().map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
     Ok(
         json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"recommended":if cull.plain {None}else{run.best(pos.stop)} }),
+      "saveProblem":cull.save_problem(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
     )
 }
 
@@ -207,6 +208,7 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn skip(s: &mut Session, p: &Value) -> Result<Value> {
     staged(s, p, "cull.skip")?;
+    s.cull_refresh_recommendations(3);
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.skip", "no run")) };
     let before = cull.run.place().stop;
     let frames = cull.run.stops().frames(before as usize).len();

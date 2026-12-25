@@ -484,6 +484,15 @@ impl Session {
         staged
     }
 
+    pub(crate) fn cull_cached_verdict(&self) -> Option<Verdict> {
+        let run = self.cull_run.as_ref()?.run();
+        let frames = run.stops().frames(run.place().stop as usize);
+        if frames.len() > 512 {
+            return None;
+        }
+        self.survey_cached_verdict(&frames.iter().copied().map(PhotoId).collect::<Vec<_>>())
+    }
+
     /// Frame tick for the culler. Warm requests precede ordinary archive scanning.
     pub fn cull_survey_tick(&mut self, visible: &[PhotoId], pause: bool, stops_ahead: usize) -> (bool, Option<Verdict>) {
         self.sync_cull();
