@@ -182,3 +182,16 @@ fn a_large_batch_refreshes_every_changed_photo() {
     got.sort_unstable();
     assert_eq!(got, (2..=8300).step_by(2).map(PhotoId).collect::<Vec<_>>());
 }
+
+#[test]
+fn worker_listing_cancellation_never_publishes_partial_rows() {
+    let c = roll(8_300);
+    let checked = std::cell::Cell::new(0);
+    let cancelled = || {
+        checked.set(checked.get() + 1);
+        checked.get() > 2
+    };
+    assert!(Listing::of_while(&c, Filter::default(), Sort::default(), true, &cancelled).is_none());
+    let list = Listing::of_while(&c, Filter::default(), Sort::default(), true, &|| false).unwrap();
+    assert_eq!(list.photos().as_slice(), c.arrange_stacks(&c.query(&Filter::default(), &Sort::default())));
+}

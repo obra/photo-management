@@ -1120,3 +1120,45 @@ fn stop_fold_is_view_state_and_whole_reject_is_explicit() {
     s.execute("library.stopCollapsed", &json!({"id": lead.0, "collapsed": false})).unwrap();
     assert_eq!(s.visible_cloned(), before);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn async_view_drops_obsolete_requests_and_never_edits_hidden_selection() {
+    use lightcraft_catalog::Op;
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let a = ids[0];
+    s.catalog.apply(Op::SetRating { id: a, rating: 1 }).unwrap();
+    s.visible();
+    s.async_view_min = 1; // exercise the worker deterministically on the small fixture
+    s.set_async_views(true);
+    let old = s.visible_shared();
+    let first = s.execute("library.filter", &json!({"text": "absent-superseded-query"})).unwrap();
+    assert_eq!(first["updating"], true);
+    assert_eq!(first["count"].as_u64(), Some(old.1.len() as u64));
+    // A newer request supersedes that empty search. An explicit named edit is
+    // permitted during the new query, but its result cannot publish an old revision.
+    s.execute("library.filter", &json!({"text": "", "rating": 5})).unwrap();
+    assert!(s.view_updating());
+    let edit = s.execute("photo.rate", &json!({"id": a.0, "rating": 5})).unwrap();
+    assert_eq!(edit["changed"], 1);
+    assert!(s.execute("photo.rate", &json!({"rating": 0})).is_err(), "an old on-screen selection must not be mutated");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        s.visible();
+        if !s.view_updating() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "view worker did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 5);
+    assert!(s.visible().contains(&a), "new revision's newly matching photo is shown");
+    assert_eq!(s.visible_cloned(), s.visible_in_full());
+    let pending = s.execute("library.filter", &json!({"text": "nothing-at-all-here"})).unwrap();
+    assert_eq!(pending["updating"], true);
+    let waited = s.execute("library.waitView", &json!({})).unwrap();
+    assert_eq!(waited["count"], 0);
+    assert_eq!(waited["updating"], false);
+    assert!(!s.view_updating());
+}
