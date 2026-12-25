@@ -1162,3 +1162,89 @@ fn async_view_drops_obsolete_requests_and_never_edits_hidden_selection() {
     assert_eq!(waited["updating"], false);
     assert!(!s.view_updating());
 }
+
+/// Reproducible engine-side timings, no photo files or library directory are opened.
+/// cargo test --release -p lightcraft-engine --lib million_photo_view_gestures -- --ignored --nocapture
+#[test]
+#[ignore = "synthetic million-photo benchmark"]
+fn million_photo_view_gestures() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source, Stack, StackId};
+    use std::time::Instant;
+    let n = std::env::var("BENCH_PHOTOS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1_000_000).max(10);
+    let measure = |name: &str, start: Instant| println!("bench {name} {:.3}ms", start.elapsed().as_secs_f64() * 1000.0);
+    println!("synthetic photos={n} debug_assertions={}", cfg!(debug_assertions));
+    let mut s = Session::new();
+    s.xmp.auto_write = false;
+    let start = Instant::now();
+    for from in (1..=n).step_by(8192) {
+        let ops = (from..=n.min(from + 8191))
+            .map(|id| {
+                let name = format!("P{id:07}.jpg");
+                let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &name, "JPEG", 6000, 4000, "2026-01-01T00:00:00");
+                let minute = id % 60;
+                p.captured = Some(format!("2026-01-01T10:{minute:02}:00"));
+                Op::AddPhoto { photo: Box::new(p) }
+            })
+            .collect();
+        s.catalog.apply(Op::Batch { ops }).unwrap();
+    }
+    s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2), PhotoId(3)], collapsed: false } }).unwrap();
+    measure("setup", start);
+    let start = Instant::now();
+    let visible = s.visible_shared().1;
+    measure("first_visible", start);
+    assert_eq!(visible.len() as u64, n);
+    let chosen = visible[visible.len() / 2];
+    s.selection = crate::Selection::single(chosen);
+    let start = Instant::now();
+    let _ = s.visible_positions();
+    measure("rank_index_build", start);
+    let start = Instant::now();
+    s.execute("library.account", &json!({})).unwrap();
+    measure("account_first", start);
+    let start = Instant::now();
+    s.execute("photo.pick", &json!({"advance": true})).unwrap();
+    s.visible_shared();
+    s.execute("library.account", &json!({})).unwrap();
+    measure("flag_advance_account", start);
+
+    let start = Instant::now();
+    s.execute("library.stopCollapsed", &json!({"id":1,"collapsed":true})).unwrap();
+    measure("collapse_stop", start);
+    assert_eq!(s.visible().len() as u64, n - 2);
+    s.execute("library.stopCollapsed", &json!({"id":1,"collapsed":false})).unwrap();
+
+    // Force the worst case: a snapshot exists across the next rating.
+    let start = Instant::now();
+    let snapshot = s.catalog.clone();
+    measure("snapshot_clone", start);
+    let start = Instant::now();
+    s.catalog.apply(Op::SetRating { id: chosen, rating: 5 }).unwrap();
+    measure("rating_with_snapshot_held", start);
+    assert_ne!(snapshot.photo(chosen).unwrap().rating, s.catalog.photo(chosen).unwrap().rating);
+    drop(snapshot);
+    s.visible_shared();
+
+    // Keep an unmodified cold query on a worker, including request and settle timings.
+    s.set_async_views(true);
+    let start = Instant::now();
+    let result = s.execute("library.filter", &json!({"text":"P000", "wait":false})).unwrap();
+    measure("query_submit", start);
+    println!("submitted={result}");
+    let start = Instant::now();
+    while s.view_updating() {
+        s.visible_shared();
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    measure("query_settle", start);
+    s.execute("library.filter", &json!({"text":"", "wait":true})).unwrap();
+
+    let start = Instant::now();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    measure("select_all", start);
+    let start = Instant::now();
+    s.execute("photo.reject", &json!({})).unwrap();
+    measure("select_all_flag", start);
+    assert_eq!(s.catalog.library_counts().rejects as u64, n);
+}
