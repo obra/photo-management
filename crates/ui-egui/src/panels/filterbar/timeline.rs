@@ -76,7 +76,7 @@ pub(in crate::panels) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, by: Gr
     if measuring(ui) {
         return;
     }
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_content_shared();
     let f = &app.session.filter;
     let level = resolution(by, f);
     let catalog = &app.session.catalog;

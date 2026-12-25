@@ -82,9 +82,9 @@ type RunsKey = (u64, Option<SortKey>, GroupBy);
 const MAX_FOLLOWED: usize = 4096;
 
 /// What the grid derives from the visible photos, kept across frames. Everything is keyed by the
-/// session's visible-list generation ([`lightcraft_engine::Session::visible_shared`]), which
-/// changes whenever the list is recomputed (any catalog change: crops, orientation, dates, stacks;
-/// or another source, filter or sort) — so an unchanged frame neither copies nor hashes the ids.
+/// session's layout generation ([`lightcraft_engine::Session::visible_layout_shared`]), which
+/// changes when order, crops, orientation, dates or stacks change, not when unrelated flags or
+/// ratings change. An unchanged frame neither copies nor hashes the ids.
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
@@ -311,7 +311,7 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
 }
 
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
@@ -680,7 +680,7 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
         return None;
     }
     let active = app.session.selection.active?;
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_layout_shared();
     let i = ids.iter().position(|x| *x == active)?;
     let (key, lay) = app.caches.grid.layout.as_ref()?;
     if key.0.0 != generation {

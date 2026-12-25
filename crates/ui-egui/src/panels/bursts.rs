@@ -34,7 +34,7 @@ pub type Shown = Arc<Vec<(u32, Vec<PhotoId>)>>;
 
 /// The bursts among the photos in view and the hidden members of their stacks, in view order.
 fn bursts(app: &mut LightcraftApp) -> Shown {
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_content_shared();
     if let Some((g, b)) = &app.caches.bursts
         && *g == generation
     {
@@ -61,7 +61,7 @@ pub type All = Arc<HashMap<u32, Vec<PhotoId>>>;
 
 /// Every burst of the library, built once per view generation (it follows every catalog change).
 fn all_bursts(app: &mut LightcraftApp) -> All {
-    let (generation, _) = app.session.visible_shared();
+    let (generation, _) = app.session.visible_content_shared();
     if let Some((g, b)) = &app.caches.burst_index
         && *g == generation
     {

@@ -118,7 +118,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Filter, Listing, Op, PhotoId, Refreshed, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
@@ -490,6 +490,10 @@ fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
 
 /// Source of [`Session::visible_shared`] generations (process-wide, so two sessions never share one).
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_view_generation() -> u64 {
+    VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
@@ -619,6 +623,8 @@ pub struct Session {
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
     /// Another source, filter or sort is another view, and so is a smart album whose rules were changed.
     base: Option<(String, u64, Vec<PhotoId>)>,
+    /// Fast catalog listing for ordinary non-held sources (before the special source paths).
+    visible_listing: Option<(String, Listing)>,
     /// How many times the view followed an edit from the list it had, and how many times it was worked out from
     /// every photo (`ui.inspect` → `perf`): what tells a slow library from a slow edit.
     pub view_followed: u64,
@@ -626,9 +632,11 @@ pub struct Session {
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
-    /// Identifies the current `visible` list: a new value (unique in the process) every time it
-    /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
+    /// Identifies the visible order, unique in this process. An unrelated edit keeps it unchanged.
     visible_gen: u64,
+    /// Any view/cell change, and separately a change that affects grid geometry.
+    visible_content_gen: u64,
+    visible_layout_gen: u64,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
@@ -637,7 +645,8 @@ pub struct Session {
     /// The narrowed list, its generation, and what it was narrowed from (base generation, rules).
     narrowed: Arc<[PhotoId]>,
     narrowed_gen: u64,
-    narrow_key: Option<(u64, String)>,
+    narrow_key: Option<(u64, u64, String)>,
+    narrow_content_gen: u64,
     visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
     total: Option<((u64, String), usize, Option<String>, Option<u64>)>,
@@ -955,15 +964,19 @@ impl Session {
             visible_stops_generation: None,
             hold_view: false,
             base: None,
+            visible_listing: None,
             view_followed: 0,
             view_worked_out: 0,
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
+            visible_content_gen: 0,
+            visible_layout_gen: 0,
             narrow: None,
             narrowed: Vec::new().into(),
             narrowed_gen: 0,
             narrow_key: None,
+            narrow_content_gen: 0,
             visible_copies: 0,
             total: None,
             undo: Vec::new(),
@@ -3142,13 +3155,17 @@ impl Session {
     pub fn visible(&mut self) -> &[PhotoId] {
         self.visible_unnarrowed();
         let Some(rules) = &self.narrow else { return &self.visible };
-        let key = (self.visible_gen, format!("{rules:?}"));
+        let key = (self.visible_gen, self.catalog.revision, format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some((self.clock)()));
             let cat = &self.catalog;
-            self.narrowed =
-                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
-            self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let narrowed: Vec<_> = self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect();
+            let base_changed = self.narrow_key.as_ref().is_none_or(|old| old.0 != self.visible_gen);
+            if self.narrowed_gen == 0 || base_changed || &*self.narrowed != narrowed.as_slice() {
+                self.narrowed = narrowed.into();
+                self.narrowed_gen = next_view_generation();
+            }
+            self.narrow_content_gen = next_view_generation();
             self.narrow_key = Some(key);
         }
         &self.narrowed
@@ -3212,17 +3229,51 @@ impl Session {
             });
             // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
             // back it reaches moves with every import) and Missing Photos.
-            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing) || f.search_reads_library(&self.catalog);
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
             let sort = self.view_sort();
+            #[cfg(test)]
+            let force_full = self.never_follow;
+            #[cfg(not(test))]
+            let force_full = false;
+            if !holds && !whole && !clocked && !force_full {
+                self.base = None;
+                let (listing, changed) = match self.visible_listing.take().filter(|(of, _)| *of == view) {
+                    Some((_, mut listing)) => {
+                        let refresh = listing.refresh(&self.catalog, None);
+                        match refresh {
+                            Refreshed::Anew => self.view_worked_out += 1,
+                            _ => self.view_followed += 1,
+                        }
+                        (listing, refresh != Refreshed::Same)
+                    }
+                    None => {
+                        self.view_worked_out += 1;
+                        (Listing::of(&self.catalog, f.clone(), sort, self.source != LibrarySource::RecentlyDeleted), true)
+                    }
+                };
+                if listing.photos().is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+                    self.source = LibrarySource::All;
+                    self.library_folder = None;
+                    return self.visible_unnarrowed();
+                }
+                self.publish_visible(changed.then(|| listing.photos().as_slice()), &key);
+                self.visible_listing = Some((view, listing));
+                self.visible_key = Some(key);
+                self.visible_clock_minute = None;
+                self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
+                return &self.visible;
+            }
+            self.visible_listing = None;
+            // The held, changing-clock and special-source paths retain their precise legacy semantics.
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
             #[cfg(test)]
             let clocked = clocked || self.never_follow;
-            let followed = base.as_ref().filter(|_| !whole && !clocked).and_then(|(_, revision, ids)| {
+            let followed = base.as_ref().filter(|_| !whole && !clocked && !f.search_reads_library(&self.catalog)).and_then(|(_, revision, ids)| {
                 let touched = self.catalog.touched_since(*revision).filter(|touched| touched.len() <= MAX_FOLLOWED)?;
                 Some(self.catalog.follow(ids, &touched, &f, &sort, within.as_ref()))
             });
@@ -3280,13 +3331,49 @@ impl Session {
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
-            self.visible = visible.into();
-            self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.publish_visible(Some(&visible), &key);
             self.visible_key = Some(key);
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());
             self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
         }
         &self.visible
+    }
+
+    /// Publish order and decoration generations independently. A Listing::Same requires no
+    /// allocation or walk of the list. Layout reads date, dimensions, orientation, crop and stacks.
+    fn publish_visible(&mut self, changed: Option<&[PhotoId]>, key: &(u64, String)) {
+        let new_order = changed.is_some_and(|ids| self.visible_key.is_none() || self.visible_gen == 0 || ids != &*self.visible);
+        if new_order {
+            self.visible = changed.unwrap_or_default().into();
+            self.visible_gen = next_view_generation();
+        }
+        self.visible_content_gen = next_view_generation();
+        let reads = Aspects::META.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::DEVELOP).with(Aspects::PRESENCE).with(Aspects::STACK);
+        let layout_changed = self
+            .visible_key
+            .as_ref()
+            .is_none_or(|old| old.1 != key.1 || self.catalog.aspects_since(old.0).is_none_or(|aspects| aspects.any_of(reads)));
+        if new_order || layout_changed {
+            self.visible_layout_gen = next_view_generation();
+        }
+    }
+
+    /// Base order and its decoration generation for callers that read photo data (e.g. Map GPS).
+    pub fn visible_base_content_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible_unnarrowed();
+        (self.visible_content_gen, self.visible.clone())
+    }
+
+    /// The current order with a generation that also changes when cells change.
+    pub fn visible_content_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible();
+        if self.narrow.is_some() { (self.narrow_content_gen, self.narrowed.clone()) } else { (self.visible_content_gen, self.visible.clone()) }
+    }
+
+    /// Grid geometry and order; a flag/rating edit that leaves both alone is not a layout edit.
+    pub fn visible_layout_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible();
+        if self.narrow.is_some() { (self.narrow_content_gen, self.narrowed.clone()) } else { (self.visible_layout_gen, self.visible.clone()) }
     }
 
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
@@ -3352,6 +3439,7 @@ impl Session {
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
         self.base = None;
+        self.visible_listing = None;
         self.visible_key = None;
     }
 
@@ -3363,11 +3451,14 @@ impl Session {
     pub(crate) fn visible_in_full(&mut self) -> Vec<PhotoId> {
         let kept = (
             self.base.clone(),
+            self.visible_listing.clone(),
             self.visible_key.clone(),
             self.visible_clock_minute.clone(),
             self.visible_stops_generation,
             self.visible.clone(),
             self.visible_gen,
+            self.visible_content_gen,
+            self.visible_layout_gen,
             self.view_followed,
             self.view_worked_out,
         );
@@ -3377,11 +3468,14 @@ impl Session {
         self.never_follow = false;
         (
             self.base,
+            self.visible_listing,
             self.visible_key,
             self.visible_clock_minute,
             self.visible_stops_generation,
             self.visible,
             self.visible_gen,
+            self.visible_content_gen,
+            self.visible_layout_gen,
             self.view_followed,
             self.view_worked_out,
         ) = kept;
@@ -3406,6 +3500,11 @@ impl Session {
             // nothing narrows the source: what the view lists is all of it, and is counted already (not a view
             // that holds photos that stopped matching: those are not of the source any more)
             let _ = self.visible();
+            if let Some((_, listing)) = &self.visible_listing
+                && listing.revision() == self.catalog.revision
+            {
+                return Some(listing.found().len());
+            }
             if let Some((_, revision, ids)) = &self.base
                 && *revision == self.catalog.revision
             {
