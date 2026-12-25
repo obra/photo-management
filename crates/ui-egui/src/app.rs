@@ -84,6 +84,7 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        session.set_async_views(true);
         Self {
             session,
             ui: UiState::default(),

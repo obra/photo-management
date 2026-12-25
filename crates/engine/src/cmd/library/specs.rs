@@ -181,6 +181,27 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
     (ids, paths)
 }
 
+fn view_wait(p: &Value, command: &str) -> Result<Option<bool>> {
+    match p.get("wait") {
+        None => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(command, "`wait` must be a boolean")),
+    }
+}
+
+fn view_result(s: &mut Session, wait: Option<bool>, keep: bool) -> Value {
+    if wait == Some(false) {
+        s.set_async_views(true);
+    }
+    if wait == Some(true) {
+        s.wait_for_view();
+    }
+    if keep {
+        s.keep_active_in_view();
+    }
+    let count = s.visible().len();
+    if s.view_updating() { json!({"count": count, "updating": true}) } else { json!({"count": count}) }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -192,6 +213,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{kind: all|recentlyAdded|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
             always,
             |s, p| {
+                let wait = view_wait(p, "library.source")?;
                 let kind = str_param(p, "kind").unwrap_or("all");
                 s.source = match kind {
                     "all" => LibrarySource::All,
@@ -230,10 +252,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     other => return Err(bad("library.source", format!("unknown source `{other}`"))),
                 };
-                s.keep_active_in_view();
-                Ok(json!({"count": s.visible().len()}))
+                Ok(view_result(s, wait, true))
             }
         ),
+        cmd!(read "library.viewState", "View Query State", [], None, "{} → {count, updating} (count is the old displayed list while updating)", always, |s, _| {
+            let count = s.visible().len();
+            Ok(json!({"count": count, "updating": s.view_updating()}))
+        }),
+        cmd!("library.waitView", "Wait for Current View", [], None, "{} → exact current count", always, |s, _| {
+            let count = s.wait_for_view();
+            Ok(json!({"count": count, "updating": false}))
+        }),
         cmd!(read "library.account", "Source Account", [], None,
             "{} — source photos and decisions before view filters, multi-frame stacks, hiddenByFilters, companionsFolded, and skippedInRun (whole open run or null)",
             always, |s, _| Ok(s.library_account())),
@@ -248,7 +277,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "partial Filter: {text?: search (AND, OR, NOT, parentheses, quoted words, fields such as camera:d850, rating:4+, keyword:Travel or -keyword:Travel; returns search problems alongside count), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
-                let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
+                let wait = view_wait(p, "library.filter")?;
+                let mut patch = p.clone();
+                if let Some(obj) = patch.as_object_mut() {
+                    obj.remove("wait");
+                }
+                let mut f = crate::cmd::filters::command_filter("library.filter", &patch, Some(&s.filter))?;
                 // The kind picker and automation share one choice. Leave both
                 // fields alone when updating unrelated filters such as rating.
                 // The same picker also owns the merged choice (HDR, Panoramas): JPEG and a merged
@@ -292,11 +326,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     (p.get("text").is_some() || !lightcraft_catalog::search::problems(&f.text).is_empty()).then(|| s.catalog.read_search(&f.text));
                 s.filter = f;
                 s.shelved_filter = None;
-                let count = s.visible().len();
-                Ok(match reading {
-                    Some(search) => json!({"count": count, "search": search}),
-                    None => json!({"count": count}),
-                })
+                let mut result = view_result(s, wait, false);
+                if let Some(search) = reading {
+                    result["search"] = json!(search);
+                }
+                Ok(result)
             }
         ),
         cmd!(
@@ -458,6 +492,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
+                let wait = view_wait(p, "library.sort")?;
                 let key: SortKey = match p.get("key") {
                     Some(k) => serde_json::from_value(k.clone()).map_err(|e| bad("library.sort", e.to_string()))?,
                     None => s.sort.key,
@@ -492,6 +527,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     seed = next_seed(seed, &(s.clock)());
                 }
                 s.sort = Sort { key, ascending, group, seed };
+                if wait.is_some() || s.async_views {
+                    let result = view_result(s, wait, false);
+                    if wait.is_some() || result["updating"] == true {
+                        return Ok(result);
+                    }
+                }
                 ok()
             }
         ),
