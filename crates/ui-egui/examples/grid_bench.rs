@@ -117,7 +117,7 @@ fn scenario(n: usize, view: ViewMode, local: bool, frames: usize) {
     // to the middle of the grid (and let the newly visible thumbnails fail / settle)
     if let Some(mid) = h.app.session.visible().get(n / 2).copied() {
         h.app.session.selection.active = Some(mid);
-        h.app.session.selection.ids = vec![mid];
+        h.app.session.selection.ids = vec![mid].into();
     }
     h.settle(Duration::from_secs(120));
     let setup = t0.elapsed();

@@ -29,11 +29,16 @@ impl Catalog {
     /// selecting it selects that photo alone, though the stack is what was picked. Each photo once.
     /// Each stack is walked once, however many of its photos `ids` holds.
     pub fn with_collapsed_stacks(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        self.with_collapsed_stacks_if(ids, |st| st.collapsed)
+    }
+
+    /// As above, with the frontend's effective view state instead of persisted defaults.
+    pub fn with_collapsed_stacks_if(&self, ids: &[PhotoId], collapsed: impl Fn(&Stack) -> bool) -> Vec<PhotoId> {
         let mut seen = HashSet::new();
         let mut walked = HashSet::new();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            match self.stack_of(*id).filter(|st| st.collapsed) {
+            match self.stack_of(*id).filter(|st| collapsed(st)) {
                 Some(st) if !walked.insert(st.id) => {}
                 Some(st) => out.extend(st.photos.iter().copied().filter(|p| seen.insert(*p))),
                 None if seen.insert(*id) => out.push(*id),
@@ -198,6 +203,11 @@ impl Catalog {
     /// its first member appears; a collapsed stack shows only its highest-ranked member in `ids` (the top,
     /// unless the filter hides it).
     pub fn arrange_stacks(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        self.arrange_stacks_if(ids, |st| st.collapsed)
+    }
+
+    /// Arrange manual stacks with a view's collapse overrides, without a catalog op.
+    pub fn arrange_stacks_if(&self, ids: &[PhotoId], collapsed: impl Fn(&Stack) -> bool) -> Vec<PhotoId> {
         if self.stacks.is_empty() {
             return ids.to_vec();
         }
@@ -222,7 +232,7 @@ impl Catalog {
                 continue;
             };
             let mut members = s.photos.iter().copied().filter(|p| columns.row_of(*p).is_some_and(|row| left.take(row)));
-            if s.collapsed {
+            if collapsed(s) {
                 out.extend(members.next());
                 members.for_each(drop);
             } else {

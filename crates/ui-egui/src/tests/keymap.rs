@@ -303,7 +303,7 @@ fn opening_numeric_release_keeps_keys_in_the_editor() {
         assert!(!h.view.ctx.egui_wants_keyboard_input());
         assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "photo.increaseRating"), Some("Enter"));
         let active = h.app.session.active().unwrap();
-        let selection = h.app.session.selection.ids.clone();
+        let selection = h.app.session.selection.ids.to_vec();
         let (view, right, tool) = (h.app.ui.view, h.app.ui.right, h.app.ui.tool.clone());
         assert!(h.app.ui.dialog.is_none());
         assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 0);
@@ -517,10 +517,10 @@ fn navigation_open_library_and_hdr_keys_wait_for_a_text_field() {
     h.step();
     h.step();
     assert!(h.view.ctx.egui_wants_keyboard_input(), "the search box has the keyboard");
-    let before = (h.app.session.active(), h.app.session.selection.ids.clone(), h.app.ui.hdr_visualize, h.app.ui.view, picks());
+    let before = (h.app.session.active(), h.app.session.selection.ids.to_vec(), h.app.ui.hdr_visualize, h.app.ui.view, picks());
     for (key, mods) in keys {
         press(&mut h, key, mods);
-        let after = (h.app.session.active(), h.app.session.selection.ids.clone(), h.app.ui.hdr_visualize, h.app.ui.view, picks());
+        let after = (h.app.session.active(), h.app.session.selection.ids.to_vec(), h.app.ui.hdr_visualize, h.app.ui.view, picks());
         assert_eq!(after, before, "{mods:?}+{key} reached the shortcuts while the search box had the focus");
     }
     assert!(h.app.ui.dialog.is_none());

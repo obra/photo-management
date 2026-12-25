@@ -14,7 +14,7 @@ fn info_reuses_data_until_the_catalog_selection_active_photo_or_mode_changes() {
         id
     });
     let missing = session.catalog.alloc_photo_id();
-    session.selection = Selection { ids: vec![a, missing, b], active: Some(a) };
+    session.selection = Selection { ids: vec![a, missing, b].into(), active: Some(a) };
     let mut app = LightcraftApp::new(session, crate::Services::default());
     app.ui.settings.info_selected_photos = true;
 
@@ -44,12 +44,12 @@ fn info_reuses_data_until_the_catalog_selection_active_photo_or_mode_changes() {
     assert_eq!(target.targets.as_ref(), &[b]);
     assert!(target.mixed.is_empty() && target.shown_gps.is_some());
 
-    app.session.selection.ids = vec![c, missing];
+    app.session.selection.ids = vec![c, missing].into();
     let reselection = info_data(&mut app, Some(b));
     assert_eq!(reselection.targets.as_ref(), &[c]);
     assert!(!reselection.any_gps);
 
-    app.session.selection = Selection { ids: Vec::new(), active: Some(b) };
+    app.session.selection = Selection { ids: Vec::new().into(), active: Some(b) };
     assert_eq!(info_data(&mut app, Some(b)).targets.as_ref(), &[b]);
     app.session.catalog.apply(Op::RemovePhoto { id: b }).unwrap();
     let removed = info_data(&mut app, None);

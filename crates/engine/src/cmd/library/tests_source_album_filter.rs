@@ -22,7 +22,7 @@ fn session_with_two_albums() -> Result<(Session, u64, u64)> {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) })?;
     }
     let mut make = |name: &str, id: u64| {
-        s.selection = Selection { ids: vec![PhotoId(id)], active: None };
+        s.selection = Selection { ids: vec![PhotoId(id)].into(), active: None };
         s.execute("album.create", &json!({"name": name, "addSelected": true})).unwrap()["id"].as_u64().unwrap()
     };
     let (x, a) = (make("X", 1), make("A", 3));

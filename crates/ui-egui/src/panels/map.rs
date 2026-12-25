@@ -103,7 +103,7 @@ pub struct Points {
 
 /// The current list's points (recomputed only when the list changed).
 fn refresh_points(app: &mut LightcraftApp) {
-    let (generation, list) = app.session.visible_base_shared();
+    let (generation, list) = app.session.visible_base_content_shared();
     if app.map_points.generation == Some(generation) {
         return;
     }

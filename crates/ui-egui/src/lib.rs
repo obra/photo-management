@@ -246,7 +246,7 @@ pub struct LightcraftApp {
     accesskit_language: Option<String>,
     /// The selection last seen ([`LightcraftApp::selection_changes`]) and how many times it was
     /// seen to differ from the one before.
-    selection_seen: (u64, u64),
+    selection_seen: (lightcraft_engine::SelectionIds, Option<lightcraft_catalog::PhotoId>, u64),
     /// When playback was auto-paused because the window became hidden (`None`: it is running, or
     /// the user paused it). On unhide the pause is lifted and the slide keeps its remaining time.
     slideshow_hidden_at: Option<f64>,

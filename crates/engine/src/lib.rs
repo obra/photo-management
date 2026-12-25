@@ -114,6 +114,7 @@ pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
 mod view;
+mod view_worker;
 pub mod walk;
 pub mod wb_sample;
 
@@ -124,11 +125,11 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Filter, Flag, Listing, Op, PhotoId, Refreshed, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, FilterChip, LibrarySource, Selection, SelectionIds, SelectionState, filter_chips};
 pub use {lightcraft_catalog as catalog, lightcraft_develop as develop, lightcraft_gpu as gpu, lightcraft_pipeline as pipeline};
 
 #[derive(Debug, thiserror::Error)]
@@ -499,6 +500,10 @@ fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
 
 /// Source of [`Session::visible_shared`] generations (process-wide, so two sessions never share one).
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_view_generation() -> u64 {
+    VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
@@ -632,6 +637,14 @@ pub struct Session {
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
     /// Another source, filter or sort is another view, and so is a smart album whose rules were changed.
     base: Option<(String, u64, Vec<PhotoId>)>,
+    /// Native interactive clients may keep the old list while a large new query runs.
+    async_views: bool,
+    async_view_min: usize,
+    view_worker: Option<view_worker::Worker>,
+    pending_view: Option<view_worker::RequestKey>,
+    pending_keep_active: bool,
+    /// Fast catalog listing for ordinary non-held sources (before the special source paths).
+    visible_listing: Option<(String, Listing)>,
     /// How many times the view followed an edit from the list it had, and how many times it was worked out from
     /// every photo (`ui.inspect` → `perf`): what tells a slow library from a slow edit.
     pub view_followed: u64,
@@ -639,9 +652,16 @@ pub struct Session {
     /// Tests: work the view out whole every time (what following has to equal).
     #[cfg(test)]
     never_follow: bool,
-    /// Identifies the current `visible` list: a new value (unique in the process) every time it
-    /// is recomputed, so frontends can key their per-view caches on it instead of hashing the ids.
+    /// Identifies the visible order, unique in this process. An unrelated edit keeps it unchanged.
     visible_gen: u64,
+    /// Any view/cell change, and separately a change that affects grid geometry.
+    visible_content_gen: u64,
+    visible_layout_gen: u64,
+    /// Lazy membership index of the order on screen, for implicit edit gestures.
+    gesture_members: Option<(u64, Arc<HashMap<PhotoId, usize>>)>,
+    /// Expanded/collapsed state for catalog stops, keyed by the first frame.
+    /// It belongs to this view and is never a catalog op or undo entry.
+    stop_folds: view::StopFolds,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
@@ -650,9 +670,12 @@ pub struct Session {
     /// The narrowed list, its generation, and what it was narrowed from (base generation, rules).
     narrowed: Arc<[PhotoId]>,
     narrowed_gen: u64,
-    narrow_key: Option<(u64, String)>,
+    narrow_key: Option<(u64, u64, String)>,
+    narrow_content_gen: u64,
     visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
+    /// Source account, cached between calls. Never used to drive each grid frame.
+    account: Option<view::Account>,
     total: Option<((u64, String), usize, Option<String>, Option<u64>)>,
     pub undo: Vec<UndoEntry>,
     /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
@@ -976,16 +999,28 @@ impl Session {
             visible_stops_generation: None,
             hold_view: false,
             base: None,
+            async_views: false,
+            async_view_min: 50_000,
+            view_worker: None,
+            pending_view: None,
+            pending_keep_active: false,
+            visible_listing: None,
             view_followed: 0,
             view_worked_out: 0,
             #[cfg(test)]
             never_follow: false,
             visible_gen: 0,
+            visible_content_gen: 0,
+            visible_layout_gen: 0,
+            gesture_members: None,
+            stop_folds: Default::default(),
             narrow: None,
             narrowed: Vec::new().into(),
             narrowed_gen: 0,
             narrow_key: None,
+            narrow_content_gen: 0,
             visible_copies: 0,
+            account: None,
             total: None,
             undo: Vec::new(),
             commits: 0,
@@ -1127,6 +1162,27 @@ impl Session {
     /// (not for a task that waited: the call that asked for it is recorded already).
     fn dispatch(&mut self, id: &str, params: &Value, journal: bool) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if self.depth == 0
+            && self.view_updating()
+            && !spec.read_only
+            && !(id.starts_with("cull.") && (id != "cull.start" || params.get("sourceOnly").and_then(Value::as_bool) == Some(true)))
+            && !(spec.explicit_targets && cmd::names_photos(id, params))
+            && !matches!(
+                id,
+                "library.source"
+                    | "library.filter"
+                    | "library.sort"
+                    | "library.waitView"
+                    | "edit.undo"
+                    | "edit.redo"
+                    | "library.save"
+                    | "library.close"
+            )
+        {
+            // Poll once; if still pending, a stale on-screen selection is not a target.
+            self.visible();
+            return Err(EngineError::Disabled(id.into(), "The library view is updating; wait for it before acting on this selection.".into()));
+        }
         // a command that validates the photos a call names isn't held back by the selection
         if !(spec.explicit_targets && cmd::names_photos(id, params)) {
             (spec.enabled)(self).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
@@ -2274,7 +2330,7 @@ impl Session {
             return;
         }
         if !self.selection.contains(id) {
-            self.selection = Selection { ids: vec![id], active: Some(id) };
+            self.selection = Selection { ids: vec![id].into(), active: Some(id) };
         } else {
             self.selection.active = Some(id);
         }
@@ -3190,18 +3246,143 @@ impl Session {
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
+        self.visible_before_stop_folding();
+        if self.stop_folds.collapsed.is_empty() || self.source == LibrarySource::RecentlyDeleted {
+            self.stop_folds.active = false;
+            return if self.narrow.is_some() { &self.narrowed } else { &self.visible };
+        }
+        let (generation, content, layout, ids) = if self.narrow.is_some() {
+            (self.narrowed_gen, self.narrow_content_gen, self.narrow_content_gen, &self.narrowed)
+        } else {
+            (self.visible_gen, self.visible_content_gen, self.visible_layout_gen, &self.visible)
+        };
+        let stops_generation = self.catalog.stops_generation();
+        let key = (generation, stops_generation, self.stop_folds.revision);
+        if self.stop_folds.key != Some(key) {
+            let stops = self.catalog.stops();
+            // Only the frames of collapsed stops need a lookup. One pass of the displayed
+            // list retains the first visible frame in each and leaves the rest in order.
+            let mut fold = HashMap::new();
+            for first in &self.stop_folds.collapsed {
+                if let Some(stop) = stops.stop_of(first.0)
+                    && stops.frames(stop).first() == Some(&first.0)
+                {
+                    fold.extend(stops.frames(stop).iter().map(|id| (PhotoId(*id), stop)));
+                }
+            }
+            let mut kept = HashSet::new();
+            let shown: Vec<_> = ids.iter().copied().filter(|id| fold.get(id).is_none_or(|stop| kept.insert(*stop))).collect();
+            if self.stop_folds.generation == 0 || &*self.stop_folds.ids != shown.as_slice() {
+                self.stop_folds.ids = shown.into();
+                self.stop_folds.generation = next_view_generation();
+            }
+            self.stop_folds.key = Some(key);
+        }
+        self.stop_folds.active = true;
+        if self.stop_folds.content_key != (self.stop_folds.generation, content) {
+            self.stop_folds.content_key = (self.stop_folds.generation, content);
+            self.stop_folds.content_generation = next_view_generation();
+        }
+        if self.stop_folds.layout_key != (self.stop_folds.generation, layout) {
+            self.stop_folds.layout_key = (self.stop_folds.generation, layout);
+            self.stop_folds.layout_generation = next_view_generation();
+        }
+        &self.stop_folds.ids
+    }
+
+    fn visible_before_stop_folding(&mut self) -> &[PhotoId] {
         self.visible_unnarrowed();
         let Some(rules) = &self.narrow else { return &self.visible };
-        let key = (self.visible_gen, format!("{rules:?}"));
+        let key = (self.visible_gen, self.catalog.revision, format!("{rules:?}"));
         if self.narrow_key.as_ref() != Some(&key) {
             lightcraft_catalog::rules::set_now(Some((self.clock)()));
             let cat = &self.catalog;
-            self.narrowed =
-                self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect::<Vec<_>>().into();
-            self.narrowed_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let narrowed: Vec<_> = self.visible.iter().copied().filter(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat))).collect();
+            let base_changed = self.narrow_key.as_ref().is_none_or(|old| old.0 != self.visible_gen);
+            if self.narrowed_gen == 0 || base_changed || &*self.narrowed != narrowed.as_slice() {
+                self.narrowed = narrowed.into();
+                self.narrowed_gen = next_view_generation();
+            }
+            self.narrow_content_gen = next_view_generation();
             self.narrow_key = Some(key);
         }
         &self.narrowed
+    }
+
+    /// The effective state of a manual stack: its saved default until the
+    /// person expands or collapses it in this view.
+    pub fn stack_collapsed(&self, id: lightcraft_catalog::StackId) -> Option<bool> {
+        let st = self.catalog.stack(id)?;
+        if self.stop_folds.manual.is_empty() || self.stop_folds.library != self.library_generation {
+            return Some(st.collapsed);
+        }
+        let stops = self.catalog.stops();
+        let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+        Some(self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed))
+    }
+
+    pub(crate) fn set_manual_collapsed(&mut self, ids: &[lightcraft_catalog::StackId], collapsed: bool) -> usize {
+        self.visible();
+        let stops = self.catalog.stops();
+        let mut changed = 0;
+        for id in ids {
+            let Some(st) = self.catalog.stack(*id) else { continue };
+            let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+            let was = self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed);
+            if was != collapsed {
+                self.stop_folds.manual.insert(key, collapsed);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.visible_key = None;
+            self.stop_folds.key = None;
+            self.visible();
+        }
+        changed
+    }
+
+    fn arrange_manual(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
+        if self.stop_folds.manual.is_empty() {
+            return self.catalog.arrange_stacks(ids);
+        }
+        let stops = self.catalog.stops();
+        self.catalog.arrange_stacks_if(ids, |st| {
+            let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
+            self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed)
+        })
+    }
+
+    /// Collapse/expand the stop of a photo without touching the catalog or undo history.
+    /// Its first frame is the stable key even when a filter shows only later frames.
+    pub(crate) fn set_stop_collapsed(&mut self, id: PhotoId, collapsed: bool) -> Result<Value> {
+        self.visible();
+        let stops = self.catalog.stops();
+        let stop = stops.stop_of(self.catalog.shown_for(id).0).ok_or_else(|| EngineError::Other("photo is not in a library stop".into()))?;
+        let frames = stops.frames(stop);
+        let first = PhotoId(*frames.first().ok_or_else(|| EngineError::Other("empty stop".into()))?);
+        if let Some(id) = self.catalog.stack_of(self.catalog.shown_for(id)).map(|st| st.id) {
+            let changed = self.set_manual_collapsed(&[id], collapsed) != 0;
+            if collapsed && self.selection.active.is_some_and(|a| frames.contains(&a.0)) {
+                self.keep_active_in_view();
+            }
+            return Ok(serde_json::json!({"first": first.0, "frames": frames, "collapsed": collapsed, "changed": changed}));
+        }
+        let changed = if collapsed { self.stop_folds.collapsed.insert(first) } else { self.stop_folds.collapsed.remove(&first) };
+        if changed {
+            self.stop_folds.revision += 1;
+            self.stop_folds.key = None;
+            let shown = self.visible_shared().1;
+            if collapsed
+                && self.selection.active.is_some_and(|a| frames.contains(&a.0) && !shown.contains(&a))
+                && let Some(lead) = shown.iter().find(|id| frames.contains(&id.0))
+            {
+                self.selection = Selection::single(*lead);
+                self.active_mask = None;
+                self.active_spot = None;
+            }
+        }
+        Ok(serde_json::json!({"first": first.0, "frames": frames, "collapsed": collapsed, "changed": changed}))
     }
 
     /// The photos for the current source, filter and sort before [`Session::narrow`], with their
@@ -3223,8 +3404,102 @@ impl Session {
         self.catalog.revision
     }
 
+    /// The actual membership of this source at run start, before visual stack
+    /// folding, respecting both held views and view-specific narrowing.
+    /// This is a single owned list taken when the run is frozen, not per key.
+    pub fn cull_source_ids(&mut self) -> Vec<PhotoId> {
+        self.wait_for_view();
+        let mut ids = if let Some((_, listing)) = &self.visible_listing {
+            listing.found().as_ref().clone()
+        } else if let Some((_, _, found)) = &self.base {
+            found.clone()
+        } else {
+            let filter = self.view_filter(self.source, &self.filter);
+            let mut found = self.catalog.query(&filter, &self.view_sort());
+            if self.source == LibrarySource::Missing {
+                found.retain(|id| cmd::missing::is_missing(&self.catalog, &self.media.availability, *id));
+            }
+            found
+        };
+        if let Some(rules) = &self.narrow {
+            lightcraft_catalog::rules::set_now(Some((self.clock)()));
+            ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| rules.matches(p, &self.catalog)));
+        }
+        ids
+    }
+
+    /// Interactive native frontends opt in; CLI sessions remain synchronous.
+    pub fn set_async_views(&mut self, enabled: bool) {
+        self.async_views = enabled && !cfg!(target_arch = "wasm32");
+        if !self.async_views {
+            self.cancel_pending_view();
+        }
+    }
+
+    pub fn view_updating(&self) -> bool {
+        self.pending_view.is_some()
+    }
+
+    fn cancel_pending_view(&mut self) {
+        if let Some(worker) = &self.view_worker {
+            worker.cancel();
+        }
+        self.pending_view = None;
+    }
+
+    /// Scripts can force the current view to settle even in an interactive session.
+    pub fn wait_for_view(&mut self) -> usize {
+        let enabled = self.async_views;
+        self.async_views = false;
+        self.cancel_pending_view();
+        if self.visible_key.as_ref().is_some_and(|(revision, _)| *revision != self.catalog.revision) {
+            // An exact view/run snapshot cannot use the coalesced arrivals revision.
+            self.visible_key = None;
+        }
+        self.visible();
+        self.async_views = enabled;
+        if std::mem::take(&mut self.pending_keep_active) {
+            self.keep_active_in_view();
+        }
+        self.visible().len()
+    }
+
+    /// Queue a fresh view or take its completed listing. A matching request is
+    /// unique to the exact catalog revision, stop generation and query definition.
+    fn async_listing(&mut self, request: view_worker::RequestKey, filter: Filter, sort: Sort, now: String) -> Option<Option<Listing>> {
+        if self.view_worker.is_none() {
+            match view_worker::Worker::start() {
+                Ok(worker) => self.view_worker = Some(worker),
+                Err(e) => {
+                    log::warn!("view query worker unavailable: {e}");
+                    return None;
+                }
+            }
+        }
+        let worker = self.view_worker.as_ref()?;
+        if self.pending_view.as_ref() == Some(&request) {
+            return match worker.ready() {
+                Some((key, list)) if key == request => list.map(Some),
+                _ => Some(None),
+            };
+        }
+        worker.request(view_worker::Request {
+            key: request.clone(),
+            catalog: self.catalog.clone(),
+            filter,
+            sort,
+            stacked: self.source != LibrarySource::RecentlyDeleted,
+            now,
+        });
+        self.pending_view = Some(request);
+        Some(None)
+    }
+
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
+        if self.stop_folds.library != self.library_generation {
+            self.stop_folds = view::StopFolds { library: self.library_generation, ..Default::default() };
+        }
         self.reconcile_view();
         let mut key =
             (self.revision_to_show(), format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
@@ -3250,7 +3525,16 @@ impl Session {
         let current_minute = current_now.as_deref().map(clock_minute);
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
         let stops_changed = self.visible_stops_generation.is_some_and(|generation| generation != self.catalog.stops_generation());
+        if !key_changed && !clock_changed && !stops_changed && self.view_updating() {
+            // The user returned to the already-published view while another was pending.
+            self.cancel_pending_view();
+            self.pending_keep_active = false;
+        }
         if key_changed || clock_changed || stops_changed {
+            // A newly worked out listing uses the latest catalog even when arrivals
+            // had been coalescing the previously published order. Never stamp a
+            // fresh snapshot with the old revision, or accept stale worker results.
+            key.0 = self.catalog.revision;
             // Use this same value to evaluate relative rules and stamp the result.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lightcraft_catalog::rules::set_now(Some(now.clone()));
@@ -3274,17 +3558,104 @@ impl Session {
             });
             // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
             // back it reaches moves with every import) and Missing Photos.
-            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing) || f.search_reads_library(&self.catalog);
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
             let sort = self.view_sort();
+            #[cfg(test)]
+            let force_full = self.never_follow;
+            #[cfg(not(test))]
+            let force_full = false;
+            let can_async = self.async_views
+                && self.catalog.len() >= self.async_view_min
+                && self.visible_key.is_some()
+                && !holds
+                && !whole
+                && !clocked
+                && !force_full
+                && self.narrow.is_none()
+                && self.stop_folds.collapsed.is_empty()
+                && self.stop_folds.manual.is_empty()
+                && self.visible_listing.as_ref().is_none_or(|(old, _)| old != &view);
+            if can_async {
+                let stops = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
+                let request = view_worker::RequestKey { revision: self.catalog.revision, stops, view: view.clone() };
+                match self.async_listing(request, f.clone(), sort, now.clone()) {
+                    Some(Some(listing)) => {
+                        self.pending_view = None;
+                        if listing.photos().is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+                            self.source = LibrarySource::All;
+                            self.library_folder = None;
+                            return self.visible_unnarrowed();
+                        }
+                        self.base = None;
+                        self.view_worked_out += 1;
+                        self.publish_visible(Some(listing.photos().as_slice()), &key);
+                        self.visible_listing = Some((view, listing));
+                        self.visible_key = Some(key);
+                        self.visible_clock_minute = None;
+                        self.visible_stops_generation = stops;
+                        if std::mem::take(&mut self.pending_keep_active) && self.selection.active.is_none_or(|a| !self.visible.contains(&a)) {
+                            self.selection = self.visible.first().copied().map(Selection::single).unwrap_or_default();
+                        }
+                        return &self.visible;
+                    }
+                    Some(None) => return &self.visible,
+                    None => {}
+                }
+            }
+            self.cancel_pending_view();
+            if !holds && !whole && !clocked && !force_full {
+                self.base = None;
+                let (listing, changed) = match self.visible_listing.take().filter(|(of, _)| *of == view) {
+                    Some((_, mut listing)) => {
+                        let old_found = (!self.stop_folds.manual.is_empty()).then(|| listing.found().clone());
+                        let refresh = listing.refresh(&self.catalog, None);
+                        match refresh {
+                            Refreshed::Anew => self.view_worked_out += 1,
+                            _ => self.view_followed += 1,
+                        }
+                        let changed = refresh != Refreshed::Same
+                            || old_found.is_some_and(|old| !Arc::ptr_eq(&old, listing.found()))
+                            || (!self.stop_folds.manual.is_empty()
+                                && self
+                                    .visible_key
+                                    .as_ref()
+                                    .is_some_and(|old| self.catalog.aspects_since(old.0).is_none_or(|aspects| aspects.any_of(Aspects::STACK))))
+                            || self.visible_key.is_none();
+                        (listing, changed)
+                    }
+                    None => {
+                        self.view_worked_out += 1;
+                        (Listing::of(&self.catalog, f.clone(), sort, self.source != LibrarySource::RecentlyDeleted), true)
+                    }
+                };
+                if listing.photos().is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+                    self.source = LibrarySource::All;
+                    self.library_folder = None;
+                    return self.visible_unnarrowed();
+                }
+                let arranged = (changed && !self.stop_folds.manual.is_empty() && self.source != LibrarySource::RecentlyDeleted)
+                    .then(|| self.arrange_manual(listing.found()));
+                self.publish_visible(
+                    if let Some(ids) = &arranged { Some(ids.as_slice()) } else { changed.then(|| listing.photos().as_slice()) },
+                    &key,
+                );
+                self.visible_listing = Some((view, listing));
+                self.visible_key = Some(key);
+                self.visible_clock_minute = None;
+                self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
+                return &self.visible;
+            }
+            self.visible_listing = None;
+            // The held, changing-clock and special-source paths retain their precise legacy semantics.
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
             #[cfg(test)]
             let clocked = clocked || self.never_follow;
-            let followed = base.as_ref().filter(|_| !whole && !clocked).and_then(|(_, revision, ids)| {
+            let followed = base.as_ref().filter(|_| !whole && !clocked && !f.search_reads_library(&self.catalog)).and_then(|(_, revision, ids)| {
                 let touched = self.catalog.touched_since(*revision).filter(|touched| touched.len() <= MAX_FOLLOWED)?;
                 Some(self.catalog.follow(ids, &touched, &f, &sort, within.as_ref()))
             });
@@ -3340,10 +3711,9 @@ impl Session {
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
             if self.source != LibrarySource::RecentlyDeleted {
-                visible = self.catalog.arrange_stacks(&visible);
+                visible = self.arrange_manual(&visible);
             }
-            self.visible = visible.into();
-            self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.publish_visible(Some(&visible), &key);
             self.visible_key = Some(key);
             #[cfg(not(target_arch = "wasm32"))]
             self.ingest.arrivals.show();
@@ -3351,6 +3721,55 @@ impl Session {
             self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
         }
         &self.visible
+    }
+
+    /// Publish order and decoration generations independently. A Listing::Same requires no
+    /// allocation or walk of the list. Layout reads date, dimensions, orientation, crop and stacks.
+    fn publish_visible(&mut self, changed: Option<&[PhotoId]>, key: &(u64, String)) {
+        let new_order = changed.is_some_and(|ids| self.visible_key.is_none() || self.visible_gen == 0 || ids != &*self.visible);
+        if new_order {
+            self.visible = changed.unwrap_or_default().into();
+            self.visible_gen = next_view_generation();
+        }
+        self.visible_content_gen = next_view_generation();
+        let reads = Aspects::META.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::DEVELOP).with(Aspects::PRESENCE).with(Aspects::STACK);
+        let layout_changed = self
+            .visible_key
+            .as_ref()
+            .is_none_or(|old| old.1 != key.1 || self.catalog.aspects_since(old.0).is_none_or(|aspects| aspects.any_of(reads)));
+        if new_order || layout_changed {
+            self.visible_layout_gen = next_view_generation();
+        }
+    }
+
+    /// Base order and its decoration generation for callers that read photo data (e.g. Map GPS).
+    pub fn visible_base_content_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible_unnarrowed();
+        (self.visible_content_gen, self.visible.clone())
+    }
+
+    /// The current order with a generation that also changes when cells change.
+    pub fn visible_content_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible();
+        if self.stop_folds.active {
+            (self.stop_folds.content_generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrow_content_gen, self.narrowed.clone())
+        } else {
+            (self.visible_content_gen, self.visible.clone())
+        }
+    }
+
+    /// Grid geometry and order; a flag/rating edit that leaves both alone is not a layout edit.
+    pub fn visible_layout_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
+        self.visible();
+        if self.stop_folds.active {
+            (self.stop_folds.layout_generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrow_content_gen, self.narrowed.clone())
+        } else {
+            (self.visible_layout_gen, self.visible.clone())
+        }
     }
 
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
@@ -3415,8 +3834,12 @@ impl Session {
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
+        self.cancel_pending_view();
+        self.pending_keep_active = false;
         self.base = None;
+        self.visible_listing = None;
         self.visible_key = None;
+        self.account = None;
     }
 
     /// [`Session::visible`] worked out from every photo, whatever was followed before: what following an edit
@@ -3427,11 +3850,15 @@ impl Session {
     pub(crate) fn visible_in_full(&mut self) -> Vec<PhotoId> {
         let kept = (
             self.base.clone(),
+            self.visible_listing.clone(),
             self.visible_key.clone(),
             self.visible_clock_minute.clone(),
             self.visible_stops_generation,
             self.visible.clone(),
             self.visible_gen,
+            self.visible_content_gen,
+            self.visible_layout_gen,
+            self.stop_folds.clone(),
             self.view_followed,
             self.view_worked_out,
         );
@@ -3441,11 +3868,15 @@ impl Session {
         self.never_follow = false;
         (
             self.base,
+            self.visible_listing,
             self.visible_key,
             self.visible_clock_minute,
             self.visible_stops_generation,
             self.visible,
             self.visible_gen,
+            self.visible_content_gen,
+            self.visible_layout_gen,
+            self.stop_folds,
             self.view_followed,
             self.view_worked_out,
         ) = kept;
@@ -3463,6 +3894,9 @@ impl Session {
     /// them; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
         self.reconcile_view();
+        if self.view_updating() {
+            return None;
+        }
         if self.source == LibrarySource::Missing {
             return None;
         }
@@ -3470,6 +3904,11 @@ impl Session {
             // nothing narrows the source: what the view lists is all of it, and is counted already (not a view
             // that holds photos that stopped matching: those are not of the source any more)
             let _ = self.visible();
+            if let Some((_, listing)) = &self.visible_listing
+                && listing.revision() == self.catalog.revision
+            {
+                return Some(listing.found().len());
+            }
             if let Some((_, revision, ids)) = &self.base
                 && *revision == self.catalog.revision
             {
@@ -3505,6 +3944,106 @@ impl Session {
         self.total.as_ref().map(|t| t.1)
     }
 
+    /// Explicit source accounting before view filters and stack folding. No photo IDs
+    /// are copied from the current on-screen order; filtered counts are real matches,
+    /// not the number of cells left by collapsing stacks.
+    pub(crate) fn library_account(&mut self) -> Value {
+        self.reconcile_view();
+        let now = (self.clock)();
+        lightcraft_catalog::rules::set_now(Some(now.clone()));
+        let key = format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.source, self.filter, self.browse, self.library_folder, self.narrow, clock_minute(&now));
+        let revision = self.catalog.revision;
+        let generation = self.catalog.stops_generation();
+        let cached = self.source != LibrarySource::Missing;
+        let source = self.view_filter(self.source, &Filter::default());
+        let filter = self.view_filter(self.source, &self.filter);
+        if cached
+            && let Some(account) = &mut self.account
+            && account.key == key
+            && account.stops_generation == generation
+        {
+            if account.revision == revision {
+                return account.value();
+            }
+            // The ordinary source and filter still select the same photos, pair membership
+            // and stop structure cannot have changed. Follow only flags changed by the op.
+            let cat = &self.catalog;
+            let structure = Aspects::PRESENCE
+                .with(Aspects::FILE)
+                .with(Aspects::META)
+                .with(Aspects::CAPTURED)
+                .with(Aspects::ANALYSIS)
+                .with(Aspects::STACK)
+                .with(Aspects::ALBUM)
+                .with(Aspects::KEYWORD_LIST)
+                .with(Aspects::LABEL_NAME);
+            let reads = structure.with(source.reads(cat)).with(filter.reads(cat));
+            if self.narrow.is_none()
+                && !source.search_reads_library(cat)
+                && !filter.search_reads_library(cat)
+                && cat.aspects_since(account.revision).is_some_and(|a| !a.any_of(reads))
+                && let Some(changed) = cat.photos_changed_since(account.revision, Aspects::FLAG)
+            {
+                for id in changed {
+                    if let Some(old) = account.flags.get(&id).copied()
+                        && let Some(photo) = cat.photo(id)
+                    {
+                        account.remove_flag(old);
+                        account.add_flag(photo.flag);
+                        account.flags.insert(id, photo.flag);
+                    }
+                }
+                account.revision = revision;
+                return account.value();
+            }
+        }
+        let order = Sort::default();
+        let cat = &self.catalog;
+        let mut ids = cat.query(&source, &order);
+        if self.source == LibrarySource::Missing {
+            ids.retain(|id| cmd::missing::is_missing(cat, &self.media.availability, *id));
+        }
+        let stops = cat.stops();
+        let mut stack_members = HashMap::<usize, usize>::new();
+        let mut flags = HashMap::with_capacity(ids.len());
+        let mut picked = 0usize;
+        let mut rejected = 0usize;
+        let mut companions = 0usize;
+        for id in &ids {
+            if let Some(p) = cat.photo(*id) {
+                flags.insert(*id, p.flag);
+                picked += usize::from(p.flag == Flag::Pick);
+                rejected += usize::from(p.flag == Flag::Reject);
+            }
+            if let Some(stop) = stops.stop_of(id.0) {
+                *stack_members.entry(stop).or_default() += 1;
+            }
+            if cat.settings().pairs {
+                companions += cat.companions(*id).len();
+            }
+        }
+        let photos = ids.len();
+        let stacks = stack_members.values().filter(|n| **n > 1).count();
+        let hidden = if self.filter == Filter::default() && self.narrow.is_none() {
+            0
+        } else {
+            let mut matched = cat.query(&filter, &order);
+            if self.source == LibrarySource::Missing {
+                matched.retain(|id| cmd::missing::is_missing(cat, &self.media.availability, *id));
+            }
+            if let Some(rules) = &self.narrow {
+                matched.retain(|id| cat.photo(*id).is_some_and(|p| rules.matches(p, cat)));
+            }
+            photos.saturating_sub(matched.len())
+        };
+        let account = view::Account { revision, stops_generation: generation, key, flags, photos, stacks, picked, rejected, hidden, companions };
+        let result = account.value();
+        if cached {
+            self.account = Some(account);
+        }
+        result
+    }
+
     /// A copy of the visible list. Costs what the view holds: a frame must take [`Self::visible_shared`]
     /// (or the slice [`Self::visible`] lends) instead.
     pub fn visible_cloned(&mut self) -> Vec<PhotoId> {
@@ -3525,7 +4064,11 @@ impl Session {
     /// photo the grid didn't).
     pub fn keep_active_in_view(&mut self) {
         let active = self.selection.active;
-        let vis = self.visible();
+        let vis = self.visible_shared().1;
+        if self.view_updating() {
+            self.pending_keep_active = true;
+            return;
+        }
         if active.is_some_and(|a| vis.contains(&a)) {
             return;
         }
@@ -3538,7 +4081,13 @@ impl Session {
     /// whatever it derives from the list under that number.
     pub fn visible_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
         self.visible();
-        if self.narrow.is_some() { (self.narrowed_gen, self.narrowed.clone()) } else { (self.visible_gen, self.visible.clone()) }
+        if self.stop_folds.active {
+            (self.stop_folds.generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrowed_gen, self.narrowed.clone())
+        } else {
+            (self.visible_gen, self.visible.clone())
+        }
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].
@@ -3552,9 +4101,61 @@ impl Session {
             Some(_) => return Err(invalid("ids")),
         }
         match p.get("id") {
+            None | Some(Value::Null) if self.view_updating() => {
+                Err(EngineError::Other("The library view is updating; wait for it before acting on this selection.".into()))
+            }
             None | Some(Value::Null) => Ok(self.selected()),
             Some(v) => v.as_u64().map(|id| vec![PhotoId(id)]).ok_or_else(|| invalid("id")),
         }
+    }
+
+    /// Explicit IDs are respected; an implicit gesture acts only on photos on screen.
+    pub(crate) fn gesture_targets(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
+        if named || self.view_updating() { self.targets(p) } else { Ok(self.visible_selected()) }
+    }
+
+    /// Selection for gestures and their previews, without hidden IDs.
+    pub fn visible_selected(&mut self) -> Vec<PhotoId> {
+        let mut ids = self.selected();
+        if !ids.is_empty() {
+            let members = self.visible_positions();
+            ids.retain(|id| members.contains_key(id));
+        }
+        ids
+    }
+
+    /// Rank of each visible photo, reused while membership and order are stable.
+    pub(crate) fn visible_positions(&mut self) -> Arc<HashMap<PhotoId, usize>> {
+        let (generation, visible) = self.visible_shared();
+        if let Some((g, positions)) = &self.gesture_members
+            && *g == generation
+        {
+            return positions.clone();
+        }
+        let positions = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
+        self.gesture_members = Some((generation, positions.clone()));
+        positions
+    }
+
+    /// The single exposure represented by each gesture target, with duplicates removed.
+    pub(crate) fn gesture_leads(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let mut ids = self.gesture_targets(p)?;
+        if self.catalog.settings().pairs {
+            let mut seen = HashSet::with_capacity(ids.len());
+            ids = ids.into_iter().map(|id| self.catalog.shown_for(id)).filter(|id| seen.insert(*id)).collect();
+        }
+        Ok(ids)
+    }
+
+    /// Lead and its companion files, in effective target order. Pair-disabled paths
+    /// need not touch the catalog columns.
+    pub(crate) fn gesture_files(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
+        let leads = self.gesture_leads(p)?;
+        if !self.catalog.settings().pairs {
+            return Ok(leads);
+        }
+        Ok(leads.into_iter().flat_map(|id| std::iter::once(id).chain(self.catalog.companions(id).iter().copied())).collect())
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.
@@ -3572,7 +4173,7 @@ impl Session {
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
     /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
-        self.catalog.with_collapsed_stacks(&self.selected())
+        self.catalog.with_collapsed_stacks_if(&self.selected(), |st| self.stack_collapsed(st.id).unwrap_or(st.collapsed))
     }
 }
 

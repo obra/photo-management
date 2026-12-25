@@ -1465,7 +1465,7 @@ fn build_previews_with_one_photo_open_builds_the_view() {
     let r = s.execute("library.buildPreviews", &json!({"edge": 256, "wait": true})).unwrap();
     assert_eq!(r["total"], n, "{r}");
     let two: Vec<PhotoId> = s.visible_cloned().into_iter().take(2).collect();
-    s.selection = crate::Selection { ids: two.clone(), active: two.first().copied() };
+    s.selection = crate::Selection { ids: two.clone().into(), active: two.first().copied() };
     let r = s.execute("library.buildPreviews", &json!({"edge": 256, "wait": true})).unwrap();
     assert_eq!(r["total"], 2, "a choice of photos is built alone {r}");
 }

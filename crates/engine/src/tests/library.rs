@@ -977,3 +977,274 @@ fn a_search_problem_is_reported_by_the_filter_command() {
     let valid = s.execute("library.filter", &json!({"text": "camera:d850"})).unwrap();
     assert_eq!(valid["search"]["problems"], json!([]));
 }
+
+#[test]
+fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() {
+    use lightcraft_catalog::Op;
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    s.catalog.apply(Op::SetRating { id: a, rating: 5 }).unwrap();
+    s.catalog.apply(Op::SetRating { id: b, rating: 1 }).unwrap();
+    s.execute("library.filter", &json!({"rating": 5})).unwrap();
+    // A selection retained by a source change or restored by undo may name hidden photos.
+    s.selection = crate::Selection { ids: vec![a, b].into(), active: Some(a) };
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(b).unwrap().rating, 1);
+    s.execute("photo.rate", &json!({"id": b.0, "rating": 3})).unwrap();
+    assert_eq!(s.catalog.photo(b).unwrap().rating, 3);
+}
+
+#[test]
+fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
+    use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::with_demo();
+    let raw = PhotoId(9001);
+    let jpeg = PhotoId(9002);
+    let make = |id, name: &str, format, kind, rating| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.rating = rating;
+        p.captured = Some("2026-01-01T00:00:00".into());
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, 2)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, 4)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    s.execute("photo.rate", &json!({"ids": [raw.0, jpeg.0], "rating": 3})).unwrap();
+    for id in [raw, jpeg] {
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    s.execute("photo.pick", &json!({"id": jpeg.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert_eq!(s.catalog.photo(id).unwrap().flag, Flag::Pick);
+    }
+    s.execute("photo.delete", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).unwrap().deleted);
+    }
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    s.execute("photo.restore", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(!s.catalog.photo(id).unwrap().deleted);
+    }
+    s.execute("photo.deletePermanently", &json!({"id": raw.0})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).is_none());
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for id in [raw, jpeg] {
+        assert!(s.catalog.photo(id).is_some());
+    }
+}
+
+#[test]
+fn source_account_separates_filtered_out_photos_and_decisions() {
+    use lightcraft_catalog::{Flag, Op};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    s.catalog.apply(Op::SetFlag { id: ids[0], flag: Flag::Pick }).unwrap();
+    s.catalog.apply(Op::SetFlag { id: ids[1], flag: Flag::Reject }).unwrap();
+    let all = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(all["photos"].as_u64(), Some(ids.len() as u64));
+    let (picked, rejected, undecided) = (all["picked"].as_u64().unwrap(), all["rejected"].as_u64().unwrap(), all["undecided"].as_u64().unwrap());
+    assert_eq!(picked + rejected + undecided, ids.len() as u64);
+    assert_eq!(all["hiddenByFilters"], 0);
+    s.execute("library.filter", &json!({"flag": "pick"})).unwrap();
+    let filtered = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(filtered["photos"], all["photos"]);
+    assert_eq!(filtered["picked"], all["picked"]);
+    assert_eq!(filtered["hiddenByFilters"].as_u64(), Some(ids.len() as u64 - picked));
+}
+
+#[test]
+fn navigation_invert_and_undecided_follow_visible_order() {
+    use lightcraft_catalog::{Flag, Op};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    for (id, flag) in [(ids[0], Flag::None), (ids[1], Flag::Pick), (ids[2], Flag::None)] {
+        s.catalog.apply(Op::SetFlag { id, flag }).unwrap();
+    }
+    s.execute("library.first", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[0]));
+    s.execute("library.nextUndecided", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[2]));
+    s.execute("library.previousUndecided", &json!({})).unwrap();
+    assert_eq!(s.selection.active, Some(ids[0]));
+    s.execute("library.invertSelection", &json!({})).unwrap();
+    assert_eq!(s.selection.ids, ids[1..]);
+    s.execute("library.last", &json!({})).unwrap();
+    assert_eq!(s.selection.active, ids.last().copied());
+}
+
+#[test]
+fn stop_fold_is_view_state_and_whole_reject_is_explicit() {
+    use lightcraft_catalog::{Flag, Op, Stack, StackId};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetFlag { id: a, flag: Flag::None },
+                Op::SetFlag { id: b, flag: Flag::None },
+                Op::AddStack { stack: Stack { id: StackId(9001), photos: vec![a, b], collapsed: false } },
+            ],
+        })
+        .unwrap();
+    let revision = s.catalog.revision;
+    let before = s.visible_cloned();
+    s.execute("library.stopCollapsed", &json!({"id": a.0, "collapsed": true})).unwrap();
+    assert_eq!(s.catalog.revision, revision, "folding is not a catalog edit");
+    let folded = s.visible_cloned();
+    assert_eq!(folded.len(), before.len() - 1);
+    let (lead, hidden) = if folded.contains(&a) { (a, b) } else { (b, a) };
+    s.selection = crate::Selection { ids: vec![lead, hidden].into(), active: Some(lead) };
+    s.execute("photo.reject", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lead).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::None);
+    s.execute("photo.rejectStack", &json!({"id": lead.0})).unwrap();
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::Reject);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(hidden).unwrap().flag, Flag::None);
+    s.execute("library.stopCollapsed", &json!({"id": lead.0, "collapsed": false})).unwrap();
+    assert_eq!(s.visible_cloned(), before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn async_view_drops_obsolete_requests_and_never_edits_hidden_selection() {
+    use lightcraft_catalog::Op;
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let a = ids[0];
+    s.catalog.apply(Op::SetRating { id: a, rating: 1 }).unwrap();
+    s.visible();
+    s.async_view_min = 1; // exercise the worker deterministically on the small fixture
+    s.set_async_views(true);
+    let old = s.visible_shared();
+    let first = s.execute("library.filter", &json!({"text": "absent-superseded-query"})).unwrap();
+    assert_eq!(first["updating"], true);
+    assert_eq!(first["count"].as_u64(), Some(old.1.len() as u64));
+    // A newer request supersedes that empty search. An explicit named edit is
+    // permitted during the new query, but its result cannot publish an old revision.
+    s.execute("library.filter", &json!({"text": "", "rating": 5})).unwrap();
+    assert!(s.view_updating());
+    let edit = s.execute("photo.rate", &json!({"id": a.0, "rating": 5})).unwrap();
+    assert_eq!(edit["changed"], 1);
+    assert!(s.execute("photo.rate", &json!({"rating": 0})).is_err(), "an old on-screen selection must not be mutated");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        s.visible();
+        if !s.view_updating() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "view worker did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(s.catalog.photo(a).unwrap().rating, 5);
+    assert!(s.visible().contains(&a), "new revision's newly matching photo is shown");
+    assert_eq!(s.visible_cloned(), s.visible_in_full());
+    let pending = s.execute("library.filter", &json!({"text": "nothing-at-all-here"})).unwrap();
+    assert_eq!(pending["updating"], true);
+    let waited = s.execute("library.waitView", &json!({})).unwrap();
+    assert_eq!(waited["count"], 0);
+    assert_eq!(waited["updating"], false);
+    assert!(!s.view_updating());
+}
+
+/// Reproducible engine-side timings, no photo files or library directory are opened.
+/// cargo test --release -p lightcraft-engine --lib million_photo_view_gestures -- --ignored --nocapture
+#[test]
+#[ignore = "synthetic million-photo benchmark"]
+fn million_photo_view_gestures() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source, Stack, StackId};
+    use std::time::Instant;
+    let n = std::env::var("BENCH_PHOTOS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1_000_000).max(10);
+    let measure = |name: &str, start: Instant| println!("bench {name} {:.3}ms", start.elapsed().as_secs_f64() * 1000.0);
+    println!("synthetic photos={n} debug_assertions={}", cfg!(debug_assertions));
+    let mut s = Session::new();
+    s.xmp.auto_write = false;
+    let start = Instant::now();
+    for from in (1..=n).step_by(8192) {
+        let ops = (from..=n.min(from + 8191))
+            .map(|id| {
+                let name = format!("P{id:07}.jpg");
+                let mut p = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, &name, "JPEG", 6000, 4000, "2026-01-01T00:00:00");
+                let minute = id % 60;
+                p.captured = Some(format!("2026-01-01T10:{minute:02}:00"));
+                Op::AddPhoto { photo: Box::new(p) }
+            })
+            .collect();
+        s.catalog.apply(Op::Batch { ops }).unwrap();
+    }
+    s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![PhotoId(1), PhotoId(2), PhotoId(3)], collapsed: false } }).unwrap();
+    measure("setup", start);
+    let start = Instant::now();
+    let visible = s.visible_shared().1;
+    measure("first_visible", start);
+    assert_eq!(visible.len() as u64, n);
+    let chosen = visible[visible.len() / 2];
+    s.selection = crate::Selection::single(chosen);
+    let start = Instant::now();
+    let _ = s.visible_positions();
+    measure("rank_index_build", start);
+    let start = Instant::now();
+    s.execute("library.account", &json!({})).unwrap();
+    measure("account_first", start);
+    let start = Instant::now();
+    s.execute("photo.pick", &json!({"advance": true})).unwrap();
+    s.visible_shared();
+    s.execute("library.account", &json!({})).unwrap();
+    measure("flag_advance_account", start);
+
+    let start = Instant::now();
+    s.execute("library.stopCollapsed", &json!({"id":1,"collapsed":true})).unwrap();
+    measure("collapse_stop", start);
+    assert_eq!(s.visible().len() as u64, n - 2);
+    s.execute("library.stopCollapsed", &json!({"id":1,"collapsed":false})).unwrap();
+
+    // Force the worst case: a snapshot exists across the next rating.
+    let start = Instant::now();
+    let snapshot = s.catalog.clone();
+    measure("snapshot_clone", start);
+    let start = Instant::now();
+    s.catalog.apply(Op::SetRating { id: chosen, rating: 5 }).unwrap();
+    measure("rating_with_snapshot_held", start);
+    assert_ne!(snapshot.photo(chosen).unwrap().rating, s.catalog.photo(chosen).unwrap().rating);
+    drop(snapshot);
+    s.visible_shared();
+
+    // Keep an unmodified cold query on a worker, including request and settle timings.
+    s.set_async_views(true);
+    let start = Instant::now();
+    let result = s.execute("library.filter", &json!({"text":"P000", "wait":false})).unwrap();
+    measure("query_submit", start);
+    println!("submitted={result}");
+    let start = Instant::now();
+    while s.view_updating() {
+        s.visible_shared();
+        assert!(start.elapsed() < std::time::Duration::from_secs(120));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    measure("query_settle", start);
+    s.execute("library.filter", &json!({"text":"", "wait":true})).unwrap();
+
+    let start = Instant::now();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    measure("select_all", start);
+    let start = Instant::now();
+    s.execute("photo.reject", &json!({})).unwrap();
+    measure("select_all_flag", start);
+    assert_eq!(s.catalog.library_counts().rejects as u64, n);
+}

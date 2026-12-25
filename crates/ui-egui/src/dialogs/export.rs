@@ -252,7 +252,7 @@ pub(super) fn size_limit_tight(
     let s = &app.session;
     let size = resize.map(|r| (r.mode as u8, r.value.to_bits(), r.height, r.dont_enlarge));
     // the live selection counts only while the dialog holds no photos of its own
-    let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
+    let live = photos.is_none().then_some((s.selection.ids.generation(), s.selection.active));
     let what = ("exportLargestOutput", photos, live, size);
     let pixels = app.caches.dialog_count(&s.catalog, what, || {
         let o = ExportOptions { resize, ..Default::default() };

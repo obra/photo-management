@@ -614,7 +614,7 @@ pub(crate) fn load(store: &mut dyn Store, m: &Manifest, progress: &LoadProgress)
         progress.add(photos.len() as u64);
         Ok::<_, CatalogError>(photos)
     })?;
-    catalog.photos = segments.into_iter().flatten().map(|p| (p.id, p)).collect();
+    catalog.photos = segments.into_iter().flatten().map(|p| (p.id, p)).collect::<std::collections::BTreeMap<_, _>>().into();
     let segments = m.files.iter().map(|f| (f.i, (catalog.stamps.of(f.i), f.clone()))).collect();
     Ok((catalog, Saved { snap: 0, tables: Some(m.tables.clone()), segments }))
 }

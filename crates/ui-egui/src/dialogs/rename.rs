@@ -113,7 +113,7 @@ pub(crate) fn rename_preview(
     type Rows = std::sync::Arc<std::sync::Mutex<Option<Vec<lightcraft_engine::rename::RenamePlan>>>>;
     // numbered in the grid's order, as `photo.rename` numbers the selection (put in that order only
     // when the template, start number, selection, view or catalog changed: not once per frame)
-    let selected = app.session.selected();
+    let selected = app.session.visible_selected();
     let (view, _) = app.session.visible_shared();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (template, start, app.session.catalog.revision, view, &selected).hash(&mut h);
@@ -128,14 +128,15 @@ pub(crate) fn rename_preview(
         return (read(&rows), total);
     }
     let ids = app.session.in_shown_order(selected);
-    let photos = lightcraft_engine::rename::rename_photos(&app.session.catalog, &ids);
-    let total = photos.len();
+    let groups = lightcraft_engine::rename::rename_groups(&app.session.catalog, &ids);
+    let total = groups.iter().map(Vec::len).sum();
     let rows: Rows = Default::default();
-    let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    let first: Vec<_> = groups.into_iter().take(RENAME_PREVIEW_ROWS).collect();
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
-        let plans = lightcraft_engine::rename::plan_rename_photos(&first, &template, start, &|f| exists(f));
+        let plans = lightcraft_engine::rename::plan_rename_groups(&first, &template, start, &|f| exists(f));
+        let plans = plans.into_iter().take(RENAME_PREVIEW_ROWS).collect();
         *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plans);
         repaint.request_repaint();
     };

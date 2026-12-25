@@ -380,7 +380,7 @@ pub enum Op {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
-    photos: BTreeMap<PhotoId, Arc<Photo>>,
+    photos: Arc<BTreeMap<PhotoId, Arc<Photo>>>,
     albums: BTreeMap<AlbumId, Album>,
     next_photo: u64,
     next_album: u64,
@@ -1066,7 +1066,7 @@ impl Catalog {
     /// Freeze a pre-v15 library's global denoiser before writing its upgraded snapshot.
     fn pin_legacy_denoise(&mut self, resolve: impl FnOnce() -> Result<DenoiseModelPin>) -> Result<()> {
         let needs_pin = |settings: &DevelopSettings| settings.enhance.needs_denoise_model();
-        let mut photos = self.photos.values_mut().filter(|photo| photo.settings_holders().any(|s| needs_pin(s)));
+        let mut photos = Arc::make_mut(&mut self.photos).values_mut().filter(|photo| photo.settings_holders().any(|s| needs_pin(s)));
         let Some(first) = photos.next() else { return Ok(()) };
         let pin = resolve()?;
         for p in std::iter::once(first).chain(photos) {
@@ -1087,7 +1087,7 @@ impl Catalog {
 
     fn photo_mut(&mut self, id: PhotoId) -> Result<&mut Photo> {
         self.touch(id);
-        let p = self.photos.get_mut(&id).map(Arc::make_mut).ok_or(CatalogError::NoPhoto(id))?;
+        let p = Arc::make_mut(&mut self.photos).get_mut(&id).map(Arc::make_mut).ok_or(CatalogError::NoPhoto(id))?;
         // (`Arc::make_mut` copies a photo others hold: the text kept for it goes with the copy)
         self.index.text_moved(id, p);
         Ok(p)
@@ -1426,12 +1426,12 @@ impl Catalog {
                 self.next_photo = self.next_photo.max(id.0.saturating_add(1));
                 shared::photo(&mut photo);
                 self.index.file_changed(id, None, file_path(&photo.source));
-                self.photos.insert(id, Arc::new(*photo));
+                Arc::make_mut(&mut self.photos).insert(id, Arc::new(*photo));
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::RemovePhoto { id }
             }
             Op::RemovePhoto { id } => {
-                let p = self.photos.remove(&id).ok_or(CatalogError::NoPhoto(id))?;
+                let p = Arc::make_mut(&mut self.photos).remove(&id).ok_or(CatalogError::NoPhoto(id))?;
                 self.index.file_changed(id, file_path(&p.source), None);
                 self.index.text_changed(id, None);
                 // album membership is restored by the batch the engine builds (see `delete_permanently`)
@@ -1949,7 +1949,7 @@ impl Catalog {
         let grids = std::mem::take(&mut self.grids);
         let mut dangling = 0usize;
         let mut done = ResolvedGrids::new();
-        for p in self.photos.values_mut() {
+        for p in Arc::make_mut(&mut self.photos).values_mut() {
             let photo = Arc::make_mut(p);
             for settings in photo.settings_holders_mut() {
                 dangling = resolve_grids(settings, &grids, dangling, &mut done);
@@ -1958,7 +1958,7 @@ impl Catalog {
         if dangling > 0 {
             changed.push(format!("{dangling} segmentation grid reference(s) pointed past the shared table: cleared"));
         }
-        for (id, p) in self.photos.iter_mut() {
+        for (id, p) in Arc::make_mut(&mut self.photos).iter_mut() {
             if p.id != *id {
                 changed.push(format!("photo {} was filed as {}", p.id.0, id.0));
                 Arc::make_mut(p).id = *id;

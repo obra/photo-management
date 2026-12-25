@@ -108,7 +108,7 @@ fn update_to_current_process_is_one_undo_step_and_only_when_needed() {
     assert!(!update_info(&s).enabled);
     // the active photo when nothing else is selected
     put(&mut s, ids[0], OLDER, 0.5);
-    s.selection = crate::Selection { ids: Vec::new(), active: Some(ids[0]) };
+    s.selection = crate::Selection { ids: Vec::new().into(), active: Some(ids[0]) };
     assert!(update_info(&s).enabled);
     assert_eq!(s.execute("develop.updateProcess", &json!({})).unwrap()["changed"], 1);
 }
@@ -140,7 +140,7 @@ fn copy_paste_sync_presets_and_auto_sync_keep_each_photos_process() {
     assert_eq!(s.develop_of(b).unwrap().light.exposure, 1.0, "the values are pasted");
     // sync from the active photo
     put(&mut s, src, NEWER, -1.0);
-    s.selection = crate::Selection { ids: vec![src, a, b], active: Some(src) };
+    s.selection = crate::Selection { ids: vec![src, a, b].into(), active: Some(src) };
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!([process(&s, a), process(&s, b)], [ProcessVersion::LATEST, OLDER]);
     assert_eq!(s.develop_of(a).unwrap().light.exposure, -1.0);
@@ -155,7 +155,7 @@ fn copy_paste_sync_presets_and_auto_sync_keep_each_photos_process() {
     assert_eq!(process(&s, b), OLDER);
     assert_eq!(s.develop_of(b).unwrap().light.exposure, -0.5, "the preset applied (at 50 %)");
     // Auto Sync carries an edit of the active photo, not its process
-    s.selection = crate::Selection { ids: vec![src, a], active: Some(src) };
+    s.selection = crate::Selection { ids: vec![src, a].into(), active: Some(src) };
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
     s.execute("develop.merge", &json!({"settings": {"process": OLDER.0, "light": {"contrast": 15}}})).unwrap();
     assert_eq!(process(&s, src), OLDER, "Apply Settings JSON sets what it names");
@@ -265,7 +265,7 @@ fn update_to_current_process_checks_named_photos_not_the_selection() {
     // with nothing selected at all, by `ids` or `id`
     put(&mut s, old, OLDER, 0.5);
     put(&mut s, other, OLDER, 0.0);
-    s.selection = crate::Selection { ids: Vec::new(), active: None };
+    s.selection = crate::Selection { ids: Vec::new().into(), active: None };
     assert!(!update_info(&s).enabled, "no selection");
     assert_eq!(s.execute("develop.updateProcess", &json!({"ids": [old.0, current.0]})).unwrap()["changed"], 1);
     assert_eq!(s.execute("develop.updateProcess", &json!({"id": other.0})).unwrap()["changed"], 1);

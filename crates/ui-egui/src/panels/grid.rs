@@ -82,9 +82,9 @@ type RunsKey = (u64, Option<SortKey>, GroupBy);
 const MAX_FOLLOWED: usize = 4096;
 
 /// What the grid derives from the visible photos, kept across frames. Everything is keyed by the
-/// session's visible-list generation ([`lightcraft_engine::Session::visible_shared`]), which
-/// changes whenever the list is recomputed (any catalog change: crops, orientation, dates, stacks;
-/// or another source, filter or sort) — so an unchanged frame neither copies nor hashes the ids.
+/// session's layout generation ([`lightcraft_engine::Session::visible_layout_shared`]), which
+/// changes when order, crops, orientation, dates or stacks change, not when unrelated flags or
+/// ratings change. An unchanged frame neither copies nor hashes the ids.
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
@@ -311,13 +311,20 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
 }
 
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     let total = app.session.source_total();
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
-    let cnt = if sel_n > 0 { crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n) } else { counted };
+    let cnt = if app.session.view_updating() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        crate::i18n::tr_format!("{counted} · Updating…", counted = counted)
+    } else if sel_n > 0 {
+        crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n)
+    } else {
+        counted
+    };
     match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
@@ -680,7 +687,7 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
         return None;
     }
     let active = app.session.selection.active?;
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_layout_shared();
     let i = ids.iter().position(|x| *x == active)?;
     let (key, lay) = app.caches.grid.layout.as_ref()?;
     if key.0.0 != generation {
@@ -940,7 +947,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let CellView { square, onscreen, ppp, stack } = view;
     let t = Tokens::get(ui.ctx());
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
-    let state = app.session.selection.state_of(id);
+    let state = app.selection_state(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
     let p = ui.painter();
     let img_rect = if square {

@@ -43,7 +43,7 @@ fn confirm_label(h: &Headless) -> String {
 
 fn select(h: &mut Headless, n: usize) {
     let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(n).collect();
-    h.app.session.selection.ids = ids;
+    h.app.session.selection.ids = ids.into();
 }
 
 fn text_with(h: &Headless, start: &str) -> String {

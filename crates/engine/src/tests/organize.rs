@@ -499,7 +499,7 @@ fn virtual_copy_exhausted_counter_returns_bad_params() {
 
     let before = s.catalog.to_snapshot();
     let revision = s.catalog.revision;
-    let selection = (s.selection.ids.clone(), s.selection.active);
+    let selection = (s.selection.ids.to_vec(), s.selection.active);
     let commits = s.commits();
     let undo = s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
     let redo = s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
@@ -509,7 +509,7 @@ fn virtual_copy_exhausted_counter_returns_bad_params() {
         matches!(&result, Err(EngineError::BadParams { cmd, msg }) if cmd == "photo.virtualCopy" && msg.contains("provide an explicit name"));
     assert_eq!(s.catalog.to_snapshot(), before, "exhaustion must not allocate IDs or mutate the catalog");
     assert_eq!(s.catalog.revision, revision);
-    assert_eq!((s.selection.ids.clone(), s.selection.active), selection);
+    assert_eq!((s.selection.ids.to_vec(), s.selection.active), selection);
     assert_eq!(s.commits(), commits);
     assert_eq!(s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), undo);
     assert_eq!(s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), redo);
@@ -527,7 +527,7 @@ fn virtual_copy_numbering_failure_does_not_partially_change_batch() {
 
     let before = s.catalog.to_snapshot();
     let revision = s.catalog.revision;
-    let selection = (s.selection.ids.clone(), s.selection.active);
+    let selection = (s.selection.ids.to_vec(), s.selection.active);
     let commits = s.commits();
     let undo = s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
     let redo = s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
@@ -536,7 +536,7 @@ fn virtual_copy_numbering_failure_does_not_partially_change_batch() {
     let bad_params = matches!(&result, Err(EngineError::BadParams { cmd, .. }) if cmd == "photo.virtualCopy");
     assert_eq!(s.catalog.to_snapshot(), before, "a later exhausted master must not leave earlier copies behind");
     assert_eq!(s.catalog.revision, revision);
-    assert_eq!((s.selection.ids.clone(), s.selection.active), selection);
+    assert_eq!((s.selection.ids.to_vec(), s.selection.active), selection);
     assert_eq!(s.commits(), commits);
     assert_eq!(s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), undo);
     assert_eq!(s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), redo);
@@ -556,7 +556,7 @@ fn virtual_copy_batch_reserves_numbers_for_the_same_master() {
 
     let before = s.catalog.to_snapshot();
     let revision = s.catalog.revision;
-    let selection = (s.selection.ids.clone(), s.selection.active);
+    let selection = (s.selection.ids.to_vec(), s.selection.active);
     let commits = s.commits();
     let undo = s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
     let redo = s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
@@ -565,7 +565,7 @@ fn virtual_copy_batch_reserves_numbers_for_the_same_master() {
     let bad_params = matches!(&result, Err(EngineError::BadParams { cmd, .. }) if cmd == "photo.virtualCopy");
     assert_eq!(s.catalog.to_snapshot(), before, "same-master reservations must be checked before either copy is added");
     assert_eq!(s.catalog.revision, revision);
-    assert_eq!((s.selection.ids.clone(), s.selection.active), selection);
+    assert_eq!((s.selection.ids.to_vec(), s.selection.active), selection);
     assert_eq!(s.commits(), commits);
     assert_eq!(s.undo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), undo);
     assert_eq!(s.redo.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>(), redo);
@@ -841,12 +841,19 @@ fn stack_toggle_by_ids_leaves_the_selection_alone() {
     s.execute("stack.group", &json!({})).unwrap();
     // a loose photo is selected: the stack is named by `ids` (a badge click), not selected
     s.execute("library.select", &json!({"ids": [loose.0]})).unwrap();
+    let commits = s.commits();
+    let revision = s.catalog.revision;
+    let stack_id = s.catalog.stack_of(top).unwrap().id;
     let r = s.execute("stack.toggle", &json!({"ids": [member.0]})).unwrap();
     assert_eq!(r["changed"], 1, "{r}");
-    assert!(!s.catalog.stack_of(top).unwrap().collapsed);
-    assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![loose], Some(loose)), "the selection is untouched");
+    assert_eq!(s.stack_collapsed(stack_id), Some(false));
+    assert!(s.catalog.stack_of(top).unwrap().collapsed, "saved default unchanged");
+    assert_eq!(s.commits(), commits);
+    assert_eq!(s.catalog.revision, revision);
+    assert_eq!((s.selection.ids.to_vec(), s.selection.active), (vec![loose], Some(loose)), "the selection is untouched");
     s.execute("stack.toggle", &json!({"ids": [top.0]})).unwrap();
-    assert!(s.catalog.stack_of(top).unwrap().collapsed);
+    assert_eq!(s.stack_collapsed(stack_id), Some(true));
+    assert_eq!(s.commits(), commits);
     // naming only loose photos is refused without a commit, as is an unknown id
     let commits = s.commits();
     assert!(s.execute("stack.toggle", &json!({"ids": [loose.0]})).is_err());

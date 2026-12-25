@@ -71,7 +71,7 @@ fn deleted_photos_leave_the_library_empty() {
     let mut s = lightcraft_engine::Session::with_demo();
     assert!(!empty_library::is_empty(&s));
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
-    s.selection.ids = ids.clone();
+    s.selection.ids = ids.clone().into();
     s.execute("photo.delete", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
     assert!(empty_library::is_empty(&s), "photos in Recently Deleted are not in the library");
 }
@@ -178,7 +178,7 @@ fn recently_deleted_is_not_the_empty_library() {
     // the deleted photos are on screen there: no import prompt beside them
     let mut s = lightcraft_engine::Session::with_demo();
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
-    s.selection.ids = ids.clone();
+    s.selection.ids = ids.clone().into();
     s.execute("photo.delete", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
     s.source = lightcraft_engine::LibrarySource::RecentlyDeleted;
     assert!(empty_library::is_empty(&s));

@@ -25,7 +25,7 @@ fn survey_photos_keep_visible_order_then_hidden_selection_order() {
     let name = &app.session.catalog.photo(ids[1]).unwrap().file_name;
     app.run("library.filter", json!({"text": name})).unwrap();
     assert_eq!(app.session.visible(), &ids[1..2]);
-    app.session.selection = lightcraft_engine::Selection { ids: vec![ids[3], ids[1], ids[0]], active: Some(ids[3]) };
+    app.session.selection = lightcraft_engine::Selection { ids: vec![ids[3], ids[1], ids[0]].into(), active: Some(ids[3]) };
     assert_eq!(crate::panels::compare::survey_photos(&mut app), [ids[1], ids[3], ids[0]]);
 }
 

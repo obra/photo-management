@@ -45,7 +45,7 @@ pub(crate) use moves::{StemShare, StemShares, chain_share, move_all_guarded, ove
 #[cfg(test)]
 pub(crate) use moves::{move_all, move_all_shared, move_file_shared, move_file_with, share_key};
 pub(crate) use plan::file_sources;
-pub use plan::{plan_rename_photos, rename_photos};
+pub use plan::{plan_rename_groups, plan_rename_photos, rename_groups, rename_photos};
 #[cfg(test)]
 pub(crate) use sidecar::PacketVersion;
 #[cfg(test)]

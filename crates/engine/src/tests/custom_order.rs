@@ -197,7 +197,7 @@ fn rename_numbers_the_selection_in_custom_order() {
     s.execute("album.setPhotoOrder", &json!({"album": a, "ids": [ids[4], ids[0]]})).unwrap();
     s.execute("library.sort", &json!({"key": "custom"})).unwrap();
     // selected out of grid order: numbered in grid order all the same
-    s.selection = Selection { ids: vec![PhotoId(ids[0]), PhotoId(ids[4])], active: Some(PhotoId(ids[0])) };
+    s.selection = Selection { ids: vec![PhotoId(ids[0]), PhotoId(ids[4])].into(), active: Some(PhotoId(ids[0])) };
     let plans = s.execute("photo.renamePreview", &json!({"template": "Story-{seq}"})).unwrap();
     let got: Vec<(u64, String)> =
         plans.as_array().unwrap().iter().map(|p| (p["id"].as_u64().unwrap(), p["to"].as_str().unwrap().to_string())).collect();

@@ -390,7 +390,7 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_eq!(d.wb.scale, WbScale::Legacy);
     p.develop = Arc::new(d.clone());
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    s.selection.ids = vec![id];
+    s.selection.ids = vec![id].into();
     s.selection.active = Some(id);
     // the catalog's view of the source before the file is read: Kelvin scale, as-shot white not yet known
     let header = s.source_info(id);

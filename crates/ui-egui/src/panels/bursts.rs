@@ -34,7 +34,7 @@ pub type Shown = Arc<Vec<(u32, Vec<PhotoId>)>>;
 
 /// The bursts among the photos in view and the hidden members of their stacks, in view order.
 fn bursts(app: &mut LightcraftApp) -> Shown {
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = app.session.visible_content_shared();
     if let Some((g, b)) = &app.caches.bursts
         && *g == generation
     {
@@ -61,7 +61,7 @@ pub type All = Arc<HashMap<u32, Vec<PhotoId>>>;
 
 /// Every burst of the library, built once per view generation (it follows every catalog change).
 fn all_bursts(app: &mut LightcraftApp) -> All {
-    let (generation, _) = app.session.visible_shared();
+    let (generation, _) = app.session.visible_content_shared();
     if let Some((g, b)) = &app.caches.burst_index
         && *g == generation
     {
@@ -264,7 +264,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
     if photo.flag == Flag::Reject {
         p.rect_filled(shown, 0.0, t.shade(110));
     }
-    let state = app.session.selection.state_of(id);
+    let state = app.selection_state(id);
     if state == lightcraft_engine::SelectionState::Active {
         p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_active), StrokeKind::Outside);
     } else if state != lightcraft_engine::SelectionState::NotSelected {

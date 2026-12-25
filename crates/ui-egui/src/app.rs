@@ -84,6 +84,7 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        session.set_async_views(true);
         Self {
             session,
             ui: UiState::default(),
@@ -129,7 +130,7 @@ impl LightcraftApp {
             max_texture_side: MAX_TEXTURE_SIDE,
             clock: AppClock::new(),
             accesskit_language: None,
-            selection_seen: (0, 0),
+            selection_seen: (Default::default(), None, 0),
             slideshow_hidden_at: None,
             slideshow_auto_paused: false,
             dropped_files: vec![],
@@ -427,11 +428,22 @@ impl LightcraftApp {
     /// back as two. Each command and each finished UI pass looks at the selection.
     pub(crate) fn selection_changes(&mut self) -> u64 {
         let s = &self.session.selection;
-        let key = if s.ids.is_empty() { crate::key_of(s.active.as_slice()) } else { crate::key_of(s.ids.as_slice()) };
-        if key != self.selection_seen.0 {
-            self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
+        let fallback = if s.ids.is_empty() { s.active } else { None };
+        if s.ids.generation() != self.selection_seen.0.generation() || fallback != self.selection_seen.1 {
+            let old = if self.selection_seen.0.is_empty() { self.selection_seen.1.as_slice() } else { self.selection_seen.0.as_slice() };
+            let current = if s.ids.is_empty() { fallback.as_slice() } else { s.ids.as_slice() };
+            if old != current {
+                self.selection_seen.2 = self.selection_seen.2.wrapping_add(1);
+            }
+            self.selection_seen.0 = s.ids.clone();
+            self.selection_seen.1 = fallback;
         }
-        self.selection_seen.1
+        self.selection_seen.2
+    }
+
+    /// A cell's selection state now uses the engine's ordered-set lookup.
+    pub(crate) fn selection_state(&self, id: lightcraft_catalog::PhotoId) -> lightcraft_engine::SelectionState {
+        self.session.selection.state_of(id)
     }
 
     // Two commands between frames can remove a face and put an identical

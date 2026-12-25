@@ -227,7 +227,7 @@ impl Columns {
         let alone = |row: u32| Found { row, tags: 0, partner: 0, several: Vec::new() };
         let mut found: Vec<Found> = rows.iter().map(|row| alone(*row)).collect();
         let members: Vec<(u32, Row)> = rows.iter().filter_map(|row| Some((*row, self.row(*row)?))).collect();
-        for state in [0, tag::LOCAL] {
+        for state in [0, tag::LOCAL, tag::DELETED, tag::LOCAL | tag::DELETED] {
             let here = || members.iter().filter(move |(_, r)| r.tags & (tag::DELETED | tag::LOCAL) == state);
             let mut raws = here().filter(|(_, r)| r.tags & tag::RAW != 0);
             let (Some((raw, lead)), None) = (raws.next(), raws.next()) else { continue };

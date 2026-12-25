@@ -18,7 +18,7 @@ fn crop_px(s: &Session) -> (f64, f64) {
 fn landscape_photo() -> Session {
     let mut s = Session::with_demo();
     let id = s.catalog.photos().find(|p| p.width > p.height && !p.develop.orientation.swaps_axes()).map(|p| p.id).unwrap();
-    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    s.selection = crate::Selection { ids: vec![id].into(), active: Some(id) };
     s
 }
 

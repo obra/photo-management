@@ -81,10 +81,233 @@ impl LibrarySource {
     }
 }
 
+/// Counts of an explicit source account. Its flags can follow small decision
+/// edits while the source membership, shown filters and stop partition stay put.
+pub(crate) struct Account {
+    pub revision: u64,
+    pub stops_generation: u64,
+    pub key: String,
+    pub flags: std::collections::HashMap<PhotoId, lightcraft_catalog::Flag>,
+    pub photos: usize,
+    pub stacks: usize,
+    pub picked: usize,
+    pub rejected: usize,
+    pub hidden: usize,
+    pub companions: usize,
+}
+
+impl Account {
+    pub fn add_flag(&mut self, flag: lightcraft_catalog::Flag) {
+        self.picked += usize::from(flag == lightcraft_catalog::Flag::Pick);
+        self.rejected += usize::from(flag == lightcraft_catalog::Flag::Reject);
+    }
+    pub fn remove_flag(&mut self, flag: lightcraft_catalog::Flag) {
+        self.picked = self.picked.saturating_sub(usize::from(flag == lightcraft_catalog::Flag::Pick));
+        self.rejected = self.rejected.saturating_sub(usize::from(flag == lightcraft_catalog::Flag::Reject));
+    }
+    pub fn value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "photos": self.photos, "stacks": self.stacks, "picked": self.picked, "rejected": self.rejected,
+            "undecided": self.photos.saturating_sub(self.picked + self.rejected), "hiddenByFilters": self.hidden,
+            "companionsFolded": self.companions,
+            // The run module supplies this on integration; null is not a count.
+            "skippedInRun": serde_json::Value::Null
+        })
+    }
+}
+
+/// View-only folding of catalog stops. The legacy manual Stack arrangement is
+/// still applied upstream; this state also supports automatic multi-frame stops.
+#[derive(Clone, Default)]
+pub(crate) struct StopFolds {
+    pub library: u64,
+    pub collapsed: std::collections::HashSet<PhotoId>,
+    /// Explicit collapse overrides for manually made stacks, keyed by first stop frame.
+    pub manual: std::collections::HashMap<PhotoId, bool>,
+    pub revision: u64,
+    pub key: Option<(u64, u64, u64)>,
+    pub ids: std::sync::Arc<[PhotoId]>,
+    pub generation: u64,
+    pub content_key: (u64, u64),
+    pub content_generation: u64,
+    pub layout_key: (u64, u64),
+    pub layout_generation: u64,
+    pub active: bool,
+}
+
+/// Ordered, unique photo IDs with constant-time membership. The representation is
+/// private: neither order nor lookup can be mutated without advancing its generation.
+#[derive(Clone, Default)]
+pub struct SelectionIds(std::sync::Arc<SelectionData>);
+
+#[derive(Clone, Default)]
+struct SelectionData {
+    ordered: Vec<PhotoId>,
+    members: std::collections::HashSet<PhotoId>,
+    generation: u64,
+}
+
+static NEXT_SELECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn new_selection_generation() -> u64 {
+    NEXT_SELECTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl SelectionIds {
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+    pub fn as_slice(&self) -> &[PhotoId] {
+        &self.0.ordered
+    }
+    pub fn contains(&self, id: &PhotoId) -> bool {
+        self.0.members.contains(id)
+    }
+    pub fn push(&mut self, id: PhotoId) {
+        if self.contains(&id) {
+            return;
+        }
+        let data = std::sync::Arc::make_mut(&mut self.0);
+        data.ordered.push(id);
+        data.members.insert(id);
+        data.generation = new_selection_generation();
+    }
+    pub fn remove(&mut self, at: usize) -> PhotoId {
+        let data = std::sync::Arc::make_mut(&mut self.0);
+        let id = data.ordered.remove(at);
+        data.members.remove(&id);
+        data.generation = new_selection_generation();
+        id
+    }
+    pub fn clear(&mut self) {
+        if !self.is_empty() {
+            *self = Self::default();
+        }
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&PhotoId) -> bool) {
+        let kept: Vec<_> = self.iter().copied().filter(|id| keep(id)).collect();
+        if kept.len() != self.len() {
+            *self = kept.into();
+        }
+    }
+}
+
+impl From<Vec<PhotoId>> for SelectionIds {
+    fn from(mut ordered: Vec<PhotoId>) -> Self {
+        if ordered.is_empty() {
+            return Self::default();
+        }
+        let mut members = std::collections::HashSet::with_capacity(ordered.len());
+        ordered.retain(|id| members.insert(*id));
+        Self(std::sync::Arc::new(SelectionData { ordered, members, generation: new_selection_generation() }))
+    }
+}
+
+impl FromIterator<PhotoId> for SelectionIds {
+    fn from_iter<T: IntoIterator<Item = PhotoId>>(iter: T) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl Extend<PhotoId> for SelectionIds {
+    fn extend<T: IntoIterator<Item = PhotoId>>(&mut self, iter: T) {
+        let incoming: Vec<_> = iter.into_iter().filter(|id| !self.contains(id)).collect();
+        if incoming.is_empty() {
+            return;
+        }
+        let data = std::sync::Arc::make_mut(&mut self.0);
+        for id in incoming {
+            if data.members.insert(id) {
+                data.ordered.push(id);
+            }
+        }
+        data.generation = new_selection_generation();
+    }
+}
+
+impl std::ops::Deref for SelectionIds {
+    type Target = [PhotoId];
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a SelectionIds {
+    type Item = &'a PhotoId;
+    type IntoIter = std::slice::Iter<'a, PhotoId>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for SelectionIds {
+    type Item = PhotoId;
+    type IntoIter = std::vec::IntoIter<PhotoId>;
+    fn into_iter(self) -> Self::IntoIter {
+        match std::sync::Arc::try_unwrap(self.0) {
+            Ok(data) => data.ordered.into_iter(),
+            Err(shared) => shared.ordered.clone().into_iter(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SelectionIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for SelectionIds {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for SelectionIds {}
+impl PartialEq<Vec<PhotoId>> for SelectionIds {
+    fn eq(&self, other: &Vec<PhotoId>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl PartialEq<SelectionIds> for Vec<PhotoId> {
+    fn eq(&self, other: &SelectionIds) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl PartialEq<[PhotoId]> for SelectionIds {
+    fn eq(&self, other: &[PhotoId]) -> bool {
+        self.as_slice() == other
+    }
+}
+impl<const N: usize> PartialEq<[PhotoId; N]> for SelectionIds {
+    fn eq(&self, other: &[PhotoId; N]) -> bool {
+        self.as_slice() == other
+    }
+}
+impl AsRef<[PhotoId]> for SelectionIds {
+    fn as_ref(&self) -> &[PhotoId] {
+        self.as_slice()
+    }
+}
+impl std::hash::Hash for SelectionIds {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_slice(), state);
+    }
+}
+impl Serialize for SelectionIds {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for SelectionIds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<PhotoId>::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Selected photos (ordered) and the active (most-selected) one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
-    pub ids: Vec<PhotoId>,
+    pub ids: SelectionIds,
     pub active: Option<PhotoId>,
 }
 
@@ -109,14 +332,19 @@ impl Selection {
             SelectionState::NotSelected
         }
     }
+    pub fn new(ids: Vec<PhotoId>, active: Option<PhotoId>) -> Self {
+        Self { ids: ids.into(), active }
+    }
     pub fn single(id: PhotoId) -> Selection {
-        Selection { ids: vec![id], active: Some(id) }
+        Selection::new(vec![id], Some(id))
     }
     pub fn contains(&self, id: PhotoId) -> bool {
         self.ids.contains(&id)
     }
     pub fn toggle(&mut self, id: PhotoId) {
-        if let Some(i) = self.ids.iter().position(|x| *x == id) {
+        if self.ids.contains(&id)
+            && let Some(i) = self.ids.iter().position(|x| *x == id)
+        {
             self.ids.remove(i);
             if self.active == Some(id) {
                 self.active = self.ids.last().copied();
@@ -134,12 +362,7 @@ impl Selection {
             return;
         };
         let (lo, hi) = (a.min(b), a.max(b));
-        let mut selected: std::collections::HashSet<_> = self.ids.iter().copied().collect();
-        for x in &order[lo..=hi] {
-            if selected.insert(*x) {
-                self.ids.push(*x);
-            }
-        }
+        self.ids.extend(order[lo..=hi].iter().copied());
         self.active = Some(id);
     }
 }
@@ -296,9 +519,42 @@ mod selection_state_tests {
     #[test]
     fn select_all_marks_the_others_selected_and_one_active() {
         let ids: Vec<PhotoId> = (1..=3).map(PhotoId).collect();
-        let s = Selection { ids: ids.clone(), active: Some(ids[0]) };
+        let s = Selection { ids: ids.clone().into(), active: Some(ids[0]) };
         assert_eq!(s.state_of(ids[0]), SelectionState::Active);
         assert_eq!(s.state_of(ids[1]), SelectionState::Selected);
         assert_eq!(s.state_of(PhotoId(9)), SelectionState::NotSelected);
+    }
+}
+
+#[cfg(test)]
+mod indexed_selection_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_membership_generation_and_wire_shape() {
+        let a = PhotoId(1);
+        let b = PhotoId(2);
+        let c = PhotoId(3);
+        let mut selected = Selection::new(vec![b, a, b], Some(a));
+        assert_eq!(selected.ids, vec![b, a]);
+        assert!(selected.contains(a));
+        assert!(!selected.contains(c));
+        let old = selected.clone();
+        let generation = selected.ids.generation();
+        selected.ids.push(a);
+        assert_eq!(selected.ids.generation(), generation, "duplicate does not alter a selection");
+        selected.toggle(c);
+        assert_ne!(selected.ids.generation(), generation);
+        assert_eq!(selected.ids, vec![b, a, c]);
+        assert_eq!(old.ids, vec![b, a], "an earlier selection snapshot keeps its membership");
+        assert!(!old.contains(c));
+        selected.toggle(a);
+        assert_eq!(selected.ids, vec![b, c]);
+        assert!(!selected.contains(a));
+        let wire = serde_json::to_value(&selected).unwrap();
+        assert_eq!(wire, serde_json::json!({"ids":[2,3],"active":3}), "no lookup or generation stored on wire");
+        let decoded: Selection = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, selected);
+        assert!(decoded.contains(b));
     }
 }

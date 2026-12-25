@@ -23,7 +23,9 @@ fn stacks_of(s: &Session, targets: &[PhotoId]) -> Vec<StackId> {
 
 fn in_stack(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if stacks_of(s, &s.selected()).is_empty() { Err("no stacked photo selected".into()) } else { Ok(()) }
+    let stacked = |id: &PhotoId| s.catalog.stack_of(*id).is_some();
+    let any = if s.selection.ids.is_empty() { s.selection.active.iter().any(stacked) } else { s.selection.ids.iter().any(stacked) };
+    if any { Ok(()) } else { Err("no stacked photo selected".into()) }
 }
 
 fn has_stacks(s: &Session) -> std::result::Result<(), String> {
@@ -50,9 +52,9 @@ fn fix_active(s: &mut Session) {
     }
 }
 
-fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool, label: &str) -> Result<Value> {
-    let ops = s.catalog.set_collapsed_ops(&stacks, collapsed);
-    let n = commit_ops(s, label, ops)?;
+fn set_collapsed(s: &mut Session, stacks: Vec<StackId>, collapsed: bool) -> Result<Value> {
+    s.end_interaction()?;
+    let n = s.set_manual_collapsed(&stacks, collapsed);
     if collapsed {
         fix_active(s);
     }
@@ -190,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = str_param(p, "name").filter(|n| !n.trim().is_empty());
                 let made = virtual_copies(s, &targets, name)?;
                 if let Some(last) = made.last() {
-                    s.selection = Selection { ids: made.clone(), active: Some(*last) };
+                    s.selection = Selection { ids: made.clone().into(), active: Some(*last) };
                 }
                 Ok(json!({"ids": made.iter().map(|i| i.0).collect::<Vec<_>>()}))
             }
@@ -272,19 +274,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     if stacks.is_empty() {
                         return Err(bad("stack.toggle", "none of the photos is in a stack"));
                     }
-                    let first = stacks.first().and_then(|id| s.catalog.stack(*id)).map(|st| st.collapsed).unwrap_or(false);
+                    let first = stacks.first().and_then(|id| s.stack_collapsed(*id)).unwrap_or(false);
                     let collapsed = bool_or(p, "collapsed", !first);
-                    set_collapsed(s, stacks, collapsed, if collapsed { "Collapse Stack" } else { "Expand Stack" })
+                    set_collapsed(s, stacks, collapsed)
                 }
             )
         },
         cmd!("stack.expandAll", "Expand All Stacks", ["View", "Stacks"], None, "{}", has_stacks, |s, _| {
             let all: Vec<StackId> = s.catalog.stacks().map(|st| st.id).collect();
-            set_collapsed(s, all, false, "Expand All Stacks")
+            set_collapsed(s, all, false)
         }),
         cmd!("stack.collapseAll", "Collapse All Stacks", ["View", "Stacks"], None, "{}", has_stacks, |s, _| {
             let all: Vec<StackId> = s.catalog.stacks().map(|st| st.id).collect();
-            set_collapsed(s, all, true, "Collapse All Stacks")
+            set_collapsed(s, all, true)
         }),
         cmd!(
             "stack.auto",

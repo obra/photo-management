@@ -4,7 +4,7 @@ use super::import::{import_batch_done, import_params, list_auto_import_folder, m
 use super::selection::{
     album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
     in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
-    set_custom_order, shown_order, step, strs,
+    select_end, set_custom_order, shown_order, step, step_matching, step_stop, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -181,6 +181,27 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
     (ids, paths)
 }
 
+fn view_wait(p: &Value, command: &str) -> Result<Option<bool>> {
+    match p.get("wait") {
+        None => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(command, "`wait` must be a boolean")),
+    }
+}
+
+fn view_result(s: &mut Session, wait: Option<bool>, keep: bool) -> Value {
+    if wait == Some(false) {
+        s.set_async_views(true);
+    }
+    if wait == Some(true) {
+        s.wait_for_view();
+    }
+    if keep {
+        s.keep_active_in_view();
+    }
+    let count = s.visible().len();
+    if s.view_updating() { json!({"count": count, "updating": true}) } else { json!({"count": count}) }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -192,6 +213,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{kind: all|recentlyAdded|album|recentlyDeleted|picks|missing|libraryFolder, id?: albumId, path?: a path from library.folders (for libraryFolder)}",
             always,
             |s, p| {
+                let wait = view_wait(p, "library.source")?;
                 let kind = str_param(p, "kind").unwrap_or("all");
                 s.source = match kind {
                     "all" => LibrarySource::All,
@@ -230,10 +252,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     other => return Err(bad("library.source", format!("unknown source `{other}`"))),
                 };
-                s.keep_active_in_view();
-                Ok(json!({"count": s.visible().len()}))
+                Ok(view_result(s, wait, true))
             }
         ),
+        cmd!(read "library.viewState", "View Query State", [], None, "{} → {count, updating} (count is the old displayed list while updating)", always, |s, _| {
+            let count = s.visible().len();
+            Ok(json!({"count": count, "updating": s.view_updating()}))
+        }),
+        cmd!("library.waitView", "Wait for Current View", [], None, "{} → exact current count", always, |s, _| {
+            let count = s.wait_for_view();
+            Ok(json!({"count": count, "updating": false}))
+        }),
+        cmd!(read "library.account", "Source Account", [], None,
+            "{} — source photos and decisions before view filters, multi-frame stacks, hiddenByFilters, companionsFolded, and skippedInRun (whole open run or null)",
+            always, |s, _| Ok(s.library_account())),
+        cmd!(read "library.pairDifferences", "RAW and Companion Decision Differences", [], None,
+            "{} → [{raw, companion}] — paired files with a different flag, rating or color label; no decisions changed",
+            always, |s, _| Ok(json!(s.catalog.pairs_that_differ().into_iter().map(|(raw, companion)| json!({"raw": raw.0, "companion": companion.0})).collect::<Vec<_>>()))),
         cmd!(
             "library.filter",
             "Filter",
@@ -242,7 +277,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "partial Filter: {text?: search (AND, OR, NOT, parentheses, quoted words, fields such as camera:d850, rating:4+, keyword:Travel or -keyword:Travel; returns search problems alongside count), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?: image|raw|video|null (replaces a previous JPEG choice), jpegOnly?: bool (true alone replaces the previous kind, incompatible with raw, video or merged; true alone also clears a previous merged choice), merged?: hdr|panorama|hdrPanorama|any (replaces a previous JPEG choice), edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
-                let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
+                let wait = view_wait(p, "library.filter")?;
+                let mut patch = p.clone();
+                if let Some(obj) = patch.as_object_mut() {
+                    obj.remove("wait");
+                }
+                let mut f = crate::cmd::filters::command_filter("library.filter", &patch, Some(&s.filter))?;
                 // The kind picker and automation share one choice. Leave both
                 // fields alone when updating unrelated filters such as rating.
                 // The same picker also owns the merged choice (HDR, Panoramas): JPEG and a merged
@@ -286,11 +326,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     (p.get("text").is_some() || !lightcraft_catalog::search::problems(&f.text).is_empty()).then(|| s.catalog.read_search(&f.text));
                 s.filter = f;
                 s.shelved_filter = None;
-                let count = s.visible().len();
-                Ok(match reading {
-                    Some(search) => json!({"count": count, "search": search}),
-                    None => json!({"count": count}),
-                })
+                let mut result = view_result(s, wait, false);
+                if let Some(search) = reading {
+                    result["search"] = json!(search);
+                }
+                Ok(result)
             }
         ),
         cmd!(
@@ -452,6 +492,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random|custom (Custom Order: a regular album's order set by hand), ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
+                let wait = view_wait(p, "library.sort")?;
                 let key: SortKey = match p.get("key") {
                     Some(k) => serde_json::from_value(k.clone()).map_err(|e| bad("library.sort", e.to_string()))?,
                     None => s.sort.key,
@@ -486,6 +527,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     seed = next_seed(seed, &(s.clock)());
                 }
                 s.sort = Sort { key, ascending, group, seed };
+                if wait.is_some() || s.async_views {
+                    let result = view_result(s, wait, false);
+                    if wait.is_some() || result["updating"] == true {
+                        return Ok(result);
+                    }
+                }
                 ok()
             }
         ),
@@ -603,19 +650,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         // a repeated id is one photo: keep the first of each, in the order given
                         let mut seen = std::collections::HashSet::with_capacity(ids.len());
                         let ids: Vec<PhotoId> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
-                        s.selection = Selection { active: active.or(ids.first().copied()), ids };
+                        s.selection = Selection { active: active.or(ids.first().copied()), ids: ids.into() };
                     }
                     "add" => {
-                        for id in ids {
-                            if !s.selection.contains(id) {
-                                s.selection.ids.push(id);
-                            }
-                            s.selection.active = Some(id);
+                        let active = ids.last().copied();
+                        s.selection.ids.extend(ids);
+                        if active.is_some() {
+                            s.selection.active = active;
                         }
                     }
                     "toggle" => ids.into_iter().for_each(|id| s.selection.toggle(id)),
                     "range" => {
-                        let vis = s.visible_cloned();
+                        let vis = s.visible_shared().1;
                         if let Some(id) = ids.first() {
                             s.selection.extend_to(*id, &vis);
                         }
@@ -629,7 +675,16 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("library.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, |s, _| {
             let vis = s.visible_cloned();
-            s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
+            s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis.into() };
+            Ok(json!({"selected": s.selection.ids.len()}))
+        }),
+        cmd!("library.invertSelection", "Invert Selection", ["Edit"], None, "{} — invert among visible photos", always, |s, _| {
+            s.end_interaction()?;
+            let selected: std::collections::HashSet<_> = s.visible_selected().into_iter().collect();
+            let ids: Vec<_> = s.visible().iter().copied().filter(|id| !selected.contains(id)).collect();
+            s.selection = Selection { active: ids.first().copied(), ids: ids.into() };
+            s.active_mask = None;
+            s.active_spot = None;
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
         cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
@@ -686,6 +741,54 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("library.next", "Next Photo", [], Some("Right"), "{}", always, |s, _| step(s, 1)),
         cmd!("library.previous", "Previous Photo", [], Some("Left"), "{}", always, |s, _| step(s, -1)),
+        cmd!(
+            "library.stopCollapsed",
+            "Fold Stop In View",
+            [],
+            None,
+            "{id: photoId, collapsed: bool} — fold or expand this stop in the view only (not undoable)",
+            always,
+            |s, p| {
+                let id = p.get("id").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad("library.stopCollapsed", "missing photo id"))?;
+                let collapsed =
+                    p.get("collapsed").and_then(Value::as_bool).ok_or_else(|| bad("library.stopCollapsed", "missing collapsed boolean"))?;
+                s.end_interaction()?;
+                s.set_stop_collapsed(id, collapsed)
+            }
+        ),
+        cmd!("library.first", "First Photo", [], None, "{}", always, |s, _| select_end(s, false)),
+        cmd!("library.last", "Last Photo", [], None, "{}", always, |s, _| select_end(s, true)),
+        cmd!("library.nextUndecided", "Next Undecided", [], None, "{}", always, |s, _| {
+            step_matching(s, true, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+        }),
+        cmd!("library.previousUndecided", "Previous Undecided", [], None, "{}", always, |s, _| {
+            step_matching(s, false, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+        }),
+        cmd!("library.nextStack", "Next Stack", [], None, "{}", always, |s, _| step_stop(s, true)),
+        cmd!("library.previousStack", "Previous Stack", [], None, "{}", always, |s, _| step_stop(s, false)),
+        cmd!(
+            "library.jumpDate",
+            "Jump to Capture Date",
+            [],
+            None,
+            "{date: YYYY-MM-DD} — select the first visible photo captured on that day, or found:false",
+            always,
+            |s, p| {
+                let date = str_param(p, "date")
+                    .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+                    .ok_or_else(|| bad("library.jumpDate", "date must be YYYY-MM-DD"))?;
+                let ids = s.visible_shared().1;
+                let found =
+                    ids.iter().copied().find(|id| s.catalog.photo(*id).and_then(|p| p.captured.as_deref()).and_then(|t| t.get(..10)) == Some(date));
+                if let Some(id) = found {
+                    s.end_interaction()?;
+                    s.selection = Selection::single(id);
+                    s.active_mask = None;
+                    s.active_spot = None;
+                }
+                Ok(json!({"found": found.is_some(), "active": s.selection.active.map(|id| id.0)}))
+            }
+        ),
         cmd!(
             "library.down",
             "Photo Below",
@@ -831,6 +934,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
             )
         },
+        cmd!(
+            "photo.rejectStack",
+            "Reject Whole Stack",
+            ["Photo", "Set Flag"],
+            None,
+            "{id: photoId} — explicitly rejects every frame of this photo's stop, including frames hidden by filters, and companions; one undo step",
+            always,
+            |s, p| {
+                let id = p.get("id").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad("photo.rejectStack", "missing photo id"))?;
+                let lead = s.catalog.shown_for(id);
+                let stops = s.catalog.stops();
+                let stop = stops.stop_of(lead.0).ok_or_else(|| bad("photo.rejectStack", "photo is not in a library stop"))?;
+                let frames = stops.frames(stop);
+                let mut result = for_targets(s, &json!({"ids": frames}), "Reject Whole Stack", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))?;
+                result["frames"] = json!(frames);
+                Ok(result)
+            }
+        ),
         CommandSpec {
             explicit_targets: true,
             ..cmd!(
@@ -965,8 +1086,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let targets = s.targets(p)?;
+                let before = s.visible_shared().1;
+                let targets = s.gesture_files(p)?;
                 // an open drag ends first, as its own undo step (the selection moves on)
                 s.end_interaction()?;
                 let n = mark_deleted(s, &targets, "Delete")?;
@@ -1028,8 +1149,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-                let before = s.visible_cloned();
-                let t = s.targets(p)?;
+                let before = s.visible_shared().1;
+                let t = s.gesture_files(p)?;
                 // before the inverse ops are taken, so undo brings the photo back with its edit
                 s.end_interaction()?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);

@@ -2427,18 +2427,18 @@ fn album_warning_tracks_each_photos_subfolder() {
     }
     let warn =
         |s: &Session, subfolder: &str| subfolder_album_warning(s, &ExportOptions { subfolder: subfolder.into(), ..Default::default() }, None, 0);
-    s.selection.ids = vec![ids[0]];
+    s.selection.ids = vec![ids[0]].into();
     for template in ["{ALBUM}", "{ Album }", "{ album }/{title}"] {
         assert_eq!(warn(&s, template).as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER), "{template}");
     }
     assert_eq!(warn(&s, "{album:unused}"), None);
-    s.selection.ids = vec![ids[1]];
+    s.selection.ids = vec![ids[1]].into();
     assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
     let o = ExportOptions { subfolder: "{album}/{title}".into(), ..Default::default() };
     let to = crate::export::Destination { dir: "out".into(), exact: None };
     let requested = crate::export::subfolder_album_warning_for(&s, &o, &to, &ids[..1]);
     assert_eq!(requested.as_deref(), Some(SUBFOLDER_NO_ALBUM_TO_FOLDER));
-    s.selection.ids = ids;
+    s.selection.ids = ids.into();
     assert_eq!(warn(&s, "{album}/{title}").as_deref(), Some(SUBFOLDER_NO_ALBUM_PART));
 }
 
