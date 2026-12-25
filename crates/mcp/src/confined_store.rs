@@ -44,6 +44,7 @@ struct LockedDirectory {
     lock: File,
     segments: Mutex<Option<Arc<OwnedFd>>>,
     writable: AtomicBool,
+    tainted: AtomicBool,
 }
 
 impl Drop for LockedDirectory {
@@ -233,9 +234,19 @@ impl ConfinedStore {
     pub(super) fn allow_writes(&self) {
         self.inner.writable.store(true, Ordering::SeqCst);
     }
+    fn taint(&self, e: io::Error) -> io::Error {
+        self.inner.tainted.store(true, Ordering::SeqCst);
+        e
+    }
+    fn checked_named(&self, dir: &OwnedFd, name: &str, held: &File) -> io::Result<()> {
+        named_file(dir, name, held).map_err(|e| self.taint(e))
+    }
     fn writable(&self) -> io::Result<()> {
+        if self.inner.tainted.load(Ordering::SeqCst) {
+            return Err(other("confined catalog ownership changed; close the session"));
+        }
         if self.inner.writable.load(Ordering::SeqCst) {
-            named_file(&self.inner.fd, LOCK, &self.inner.lock)
+            self.checked_named(&self.inner.fd, LOCK, &self.inner.lock)
         } else {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "catalog validation pending; migration and repair are not allowed"))
         }
@@ -252,12 +263,12 @@ impl ConfinedStore {
             if !info
                 .is_some_and(|i| FileType::from_raw_mode(i.st_mode) == FileType::Directory && (i.st_dev, i.st_ino) == (pinned.st_dev, pinned.st_ino))
             {
-                return Err(other("confined segment directory was replaced or moved"));
+                return Err(self.taint(other("confined segment directory was replaced or moved")));
             }
             return Ok(Some(Arc::clone(existing)));
         }
         if info.is_some() {
-            return Err(other("unexpected segment directory appeared"));
+            return Err(self.taint(other("unexpected segment directory appeared")));
         }
         if !create {
             return Ok(None);
@@ -301,13 +312,13 @@ impl ConfinedStore {
                 .write_all(bytes)
                 .and_then(|()| file.sync_all())
                 .and_then(|()| self.writable())
-                .and_then(|()| named_file(dir, &temp, &file))
+                .and_then(|()| self.checked_named(dir, &temp, &file))
                 .and_then(|()| regular(dir, name).map(drop))
                 .and_then(|()| fs::renameat(dir, &temp, dir, name).map_err(io::Error::from))
-                .and_then(|()| named_file(dir, name, &file))
+                .and_then(|()| self.checked_named(dir, name, &file))
                 .and_then(|()| fs::fsync(dir).map_err(io::Error::from))
                 .and_then(|()| self.writable());
-            if result.is_err() && named_file(dir, &temp, &file).is_ok() {
+            if result.is_err() && !self.inner.tainted.load(Ordering::SeqCst) && self.checked_named(dir, &temp, &file).is_ok() {
                 let _ = fs::unlinkat(dir, &temp, AtFlags::empty());
             }
             return result;
@@ -318,7 +329,7 @@ impl ConfinedStore {
 
 impl Store for ConfinedStore {
     fn read(&mut self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        named_file(&self.inner.fd, LOCK, &self.inner.lock)?;
+        self.checked_named(&self.inner.fd, LOCK, &self.inner.lock)?;
         match self.segment_path(name) {
             Ok(Some((file, dir))) => bounded_read(dir.as_ref(), file),
             Ok(None) => bounded_read(&self.inner.fd, name),
@@ -327,7 +338,7 @@ impl Store for ConfinedStore {
         }
     }
     fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
-        named_file(&self.inner.fd, LOCK, &self.inner.lock)?;
+        self.checked_named(&self.inner.fd, LOCK, &self.inner.lock)?;
         let segment = match self.segment_path(name) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -407,6 +418,9 @@ impl Store for ConfinedStore {
                 return Err(other("confined segment directory contains too many entries"));
             }
             let bytes = e.file_name().to_bytes();
+            if bytes.starts_with(b"backup-pin-") {
+                return Err(self.taint(other("a backup pin needs ordinary app/recovery handling before confined edits")));
+            }
             if !bytes.ends_with(b".seg") {
                 continue;
             }
@@ -431,12 +445,13 @@ impl Store for ConfinedStore {
         let mut f = open_regular(dir.as_ref(), name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
         // A crash may leave an unreferenced partial file, but the journal never publishes
         // its manifest before all referenced segment files are durable.
-        let result = named_file(dir.as_ref(), name, &f)
+        let result = self
+            .checked_named(dir.as_ref(), name, &f)
             .and_then(|()| f.write_all(data))
             .and_then(|()| f.sync_all())
-            .and_then(|()| named_file(dir.as_ref(), name, &f))
+            .and_then(|()| self.checked_named(dir.as_ref(), name, &f))
             .and_then(|()| self.writable());
-        if result.is_err() && named_file(dir.as_ref(), name, &f).is_ok() {
+        if result.is_err() && !self.inner.tainted.load(Ordering::SeqCst) && self.checked_named(dir.as_ref(), name, &f).is_ok() {
             let _ = fs::unlinkat(dir.as_ref(), name, AtFlags::empty());
         }
         result

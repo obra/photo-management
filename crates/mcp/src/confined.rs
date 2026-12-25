@@ -686,6 +686,10 @@ mod tests {
         std::fs::hard_link(&outside, folder.join("point-999999.seg")).unwrap();
         assert!(b.open_library(library, false).is_err());
         std::fs::remove_file(folder.join("point-999999.seg")).unwrap();
+        // Backup pins protect source segments following an interrupted archive operation.
+        std::fs::write(folder.join("backup-pin-point-1.seg.hold"), b"fixture").unwrap();
+        assert!(b.open_library(library, false).is_err());
+        std::fs::remove_file(folder.join("backup-pin-point-1.seg.hold")).unwrap();
         // Simulate a partial immutable file left before manifest publication. Reopen uses
         // the previous complete manifest, not the unreferenced file.
         std::fs::write(folder.join("point-999999.seg"), b"partial").unwrap();
