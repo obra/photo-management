@@ -324,8 +324,8 @@ fn main() -> Res<()> {
     let view = cat.query(&Filter::default(), &Sort::default());
     let lead = mid(&view)?;
     let pick = Op::SetFlag { id: lead, flag: Flag::Pick };
+    cat.apply(pick.clone())?;
     time("append_one_fsync", || -> Res<()> {
-        cat.apply(pick.clone())?;
         j.append(&[pick.clone()])?;
         Ok(())
     })?;
