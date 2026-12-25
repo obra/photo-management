@@ -21,3 +21,30 @@ pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::headless::Headless;
+    use crate::tests::fixtures::SyntheticLibrary;
+    use crate::{LightcraftApp, Services};
+
+    /// Given a folder of photos, when it is added and the window does nothing but draw its frames, then the photos arrive,
+    /// and the grid shows them.
+    #[test]
+    fn photos_arrive_while_the_window_draws() {
+        let files = SyntheticLibrary::with_photos("ingest-window", 5);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services::default());
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        let mut h = Headless::new(app, [1000.0, 700.0], 1.0);
+        h.step();
+        let folder = files.paths()[0].parent().unwrap();
+        h.app.session.execute("ingest.start", &json!({"paths": [folder]})).unwrap();
+        assert!(h.app.session.catalog.is_empty(), "nothing is added before a frame asks for it");
+        assert!(h.step_until(Duration::from_secs(30), |h| h.app.session.catalog.len() == 5 && h.app.session.activity.list().is_empty()));
+        assert!(h.step_until(Duration::from_secs(30), |h| h.app.widgets.iter().filter(|(id, _)| id.starts_with("thumb:")).count() == 5));
+    }
+}

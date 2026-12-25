@@ -1,6 +1,7 @@
 //! How fast folders are added in place: `cargo run --release -p lightcraft-engine --example ingest_bench [files] [raws]`.
 //! Writes small JPEGs and raws of 24 MB (sparse files: the samples take no room) to a temporary folder, adds each lot to a
-//! library on the disk, then adds it again, and one folder of it with `library.import` to compare.
+//! library on the disk, then adds it again, and one folder of it with `library.import` to compare. With a folder in place
+//! of the numbers, adds that one (to a library that is thrown away) and says how fast each tenth of it went.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -128,17 +129,43 @@ fn measure(what: &str, photos: &Path, library: &Path, files: usize) -> Result<()
     Ok(())
 }
 
+/// Add the photos in `folder`, and say how fast it went from start to end.
+fn measure_folder(folder: &Path, library: &Path) -> Result<(), Failure> {
+    let mut s = Session::new();
+    s.open_library(library, false)?;
+    s.execute("ingest.start", &json!({"paths": [folder]}))?;
+    let begun = Instant::now();
+    let mut reached = vec![(0.0, 0)];
+    while s.execute("ingest.pump", &json!({"budgetMs": 100}))?["active"] == true {
+        reached.push((begun.elapsed().as_secs_f64(), s.catalog.len()));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    reached.push((begun.elapsed().as_secs_f64(), s.catalog.len()));
+    println!("{}", s.execute("ingest.state", &json!({}))?["last"]);
+    let all = s.catalog.len();
+    let at = |part: usize| reached.iter().find(|(_, n)| *n >= all * part / 10).copied().unwrap_or_default();
+    for part in 1..=10 {
+        let ((from, a), (to, b)) = (at(part - 1), at(part));
+        println!("  {:>3} %: {:.0} photos/s", part * 10, (b - a) as f64 / (to - from).max(1e-9));
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Failure> {
-    let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>());
-    let jpegs = args.next().transpose()?.unwrap_or(10_000);
-    let raws = args.next().transpose()?.unwrap_or(2_000);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let number = |at: usize, usual: usize| args.get(at).map_or(Ok(usual), |a| a.parse::<usize>());
     let dir = std::env::temp_dir().join(format!("ingest-bench-{}", std::process::id()));
-    let result = (|| {
-        write_jpegs(&dir.join("jpeg"), jpegs)?;
-        measure("JPEG", &dir.join("jpeg"), &dir.join("library-jpeg"), jpegs)?;
-        write_raws(&dir.join("raw"), raws)?;
-        measure("raw", &dir.join("raw"), &dir.join("library-raw"), raws)
-    })();
+    let folder = args.first().map(Path::new).filter(|p| p.is_dir());
+    let result = match folder {
+        Some(folder) => measure_folder(&folder.canonicalize()?, &dir.join("library")),
+        None => (|| {
+            let (jpegs, raws) = (number(0, 10_000)?, number(1, 2_000)?);
+            write_jpegs(&dir.join("jpeg"), jpegs)?;
+            measure("JPEG", &dir.join("jpeg"), &dir.join("library-jpeg"), jpegs)?;
+            write_raws(&dir.join("raw"), raws)?;
+            measure("raw", &dir.join("raw"), &dir.join("library-raw"), raws)
+        })(),
+    };
     std::fs::remove_dir_all(&dir)?;
     result
 }

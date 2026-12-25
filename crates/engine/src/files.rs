@@ -24,6 +24,7 @@ mod probe;
 
 pub use colour::bin_factor;
 pub(crate) use colour::clipped_white;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use fs::modified_iso;
 #[cfg(test)]
 use fs::quick_image_srgb;
