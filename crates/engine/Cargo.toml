@@ -37,6 +37,8 @@ web-time = { workspace = true }
 lightcraft-preview = { workspace = true }
 lightcraft-codecs = { workspace = true }
 lightcraft-raw = { workspace = true }
+# where the pictures in a TIFF are, so describing a file can leave them unread (files/header.rs)
+craft-tiff = { workspace = true }
 lightcraft-denoise-core = { workspace = true }
 lightcraft-denoise = { workspace = true, optional = true }
 lightcraft-meta = { workspace = true }
@@ -95,7 +97,6 @@ craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
-craft-tiff = { workspace = true }
 
 # the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
 [target.'cfg(unix)'.dependencies]

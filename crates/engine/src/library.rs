@@ -10,7 +10,7 @@
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
 //!   Originals/     (photos imported with "copy into library")
-//!   Smart Previews/  Profiles/  Interop/  denoise/   (see [`DATA_FOLDERS`])
+//!   Smart Previews/  Profiles/  Interop/  denoise/  ingests/   (see [`DATA_FOLDERS`])
 //! ```
 //!
 //! People may keep their own photo folders in the library's folder too (a library made inside a
@@ -64,10 +64,24 @@ pub fn is_own_file(name: &str) -> bool {
 
 /// The folders LightCraft keeps its own files in, directly inside a library's folder: the catalog's segments, the
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
-/// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
+/// Lightroom catalog archives, denoised results and the records of imports. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
-pub const DATA_FOLDERS: &[&str] =
-    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR, crate::cull_run::DIR];
+pub const DATA_FOLDERS: &[&str] = &[
+    lightcraft_catalog::SEGMENTS_FOLDER,
+    "thumbs",
+    "survey-packs",
+    "survey-reads",
+    "Originals",
+    "Smart Previews",
+    "Profiles",
+    "Interop",
+    crate::denoise::DIR,
+    INGESTS,
+    crate::cull_run::DIR,
+];
+
+/// The folder of the records of imports (`ingest.start`).
+pub const INGESTS: &str = "ingests";
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// ([`is_own_file`]) means the folder that holds it. Any other
@@ -415,6 +429,14 @@ pub(crate) struct ReadLibrary {
     journal: Journal,
     catalog: Catalog,
     report: LoadReport,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Library {
+    /// The derived survey uses the same volume identity gate as the legacy thumbnail cache.
+    pub(crate) fn survey_gate(&self) -> Option<lightcraft_preview::WriteGate> {
+        disk_gate(self.folder.as_ref())
+    }
 }
 
 /// What the thumbnail cache asks before it changes its folder: `false` while the library's path leads
@@ -1323,6 +1345,7 @@ impl Session {
         }
         self.undo.clear();
         self.cull_run = None;
+        self.survey = Default::default();
         self.cull_pace = Default::default();
         self.cull_taste = Default::default();
         self.redo.clear();
@@ -1544,6 +1567,8 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::ingest::library_opened(self);
         self.trash_retry_survey = None;
         self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now
@@ -1820,6 +1845,7 @@ impl Session {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
+            self.survey = Default::default();
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
         }

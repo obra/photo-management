@@ -175,6 +175,14 @@ impl Catalog {
         state.hashed.extend(hashes.iter().filter(|(id, hash)| known.insert(*id, *hash) != Some(*hash) && made).map(|(id, _)| *id));
     }
 
+    /// Drop a derived fingerprint without changing the catalog or history.
+    pub fn remove_look_hash(&self, id: PhotoId) {
+        let mut state = self.kept.stops.lock();
+        if Arc::make_mut(&mut state.hashes).remove(&id).is_some() {
+            state.hashed.push(id);
+        }
+    }
+
     pub(crate) fn stops_now(&self) -> (Arc<Stops>, u64) {
         let columns = self.columns();
         let mut state = self.kept.stops.lock();

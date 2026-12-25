@@ -753,6 +753,10 @@ impl Catalog {
         self.next_photo = id.0.saturating_add(1);
         id
     }
+    /// The number the next photo gets ([`Catalog::alloc_photo_id`]): no photo ever had it or one above it.
+    pub fn next_photo_id(&self) -> PhotoId {
+        PhotoId(self.next_photo.max(1))
+    }
     pub fn alloc_album_id(&mut self) -> AlbumId {
         let id = AlbumId(self.next_album.max(1));
         self.next_album = id.0.saturating_add(1);
@@ -778,6 +782,12 @@ impl Catalog {
         use std::ops::Bound::{Excluded, Unbounded};
         let start = after.map_or(Unbounded, Excluded);
         self.photos.range((start, Unbounded)).map(|(_, p)| p)
+    }
+    /// Newest ids first, bounded caller-side walks that never enumerate deleted ids.
+    pub fn photos_before(&self, before: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let end = before.map_or(Unbounded, Excluded);
+        self.photos.range((Unbounded, end)).rev().map(|(_, p)| p)
     }
     pub fn len(&self) -> usize {
         self.photos.len()

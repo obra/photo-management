@@ -56,6 +56,8 @@ pub mod fonts;
 pub mod guard;
 pub mod import;
 mod import_move;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ingest;
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;
@@ -90,6 +92,8 @@ pub mod product;
 pub mod profile_refs;
 pub mod proof;
 pub(crate) mod read_file;
+#[cfg(not(target_arch = "wasm32"))]
+mod reads;
 pub mod relocate;
 pub mod rename;
 pub mod scope;
@@ -102,6 +106,7 @@ pub mod slide_title;
 pub mod slideshow;
 pub mod slideshow_export;
 pub mod smart;
+pub mod survey;
 pub mod sync;
 mod sync_same;
 pub mod text;
@@ -311,6 +316,8 @@ pub struct UndoEntry {
     /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
     /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
     pub(crate) leave_sidecars: bool,
+    /// Import number and first photo ID of this history step. A retry after reopening must not remove older photos.
+    pub(crate) ingest: Option<(u32, PhotoId)>,
 }
 
 /// An undo or redo step's label, with what could not be done about its files.
@@ -716,6 +723,10 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    pub(crate) survey: survey::Survey,
+    /// Adding an archive in place (`ingest.start`), and the record of every import before.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) ingest: ingest::Ingest,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -1007,6 +1018,9 @@ impl Session {
             faces: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            survey: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ingest: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,
@@ -1430,6 +1444,7 @@ impl Session {
             cull_cursor: None,
             preserve_faces,
             leave_sidecars: false,
+            ingest: None,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1777,6 +1792,7 @@ impl Session {
                 || e.trash.is_some()
                 || e.preserve_faces.is_some()
                 || e.sort.is_some()
+                || e.ingest.is_some()
         }) {
             return;
         }
@@ -1816,6 +1832,7 @@ impl Session {
             cull_cursor: None,
             preserve_faces: None,
             leave_sidecars,
+            ingest: None,
         };
         if below {
             self.undo.extend(kept);
@@ -2052,6 +2069,8 @@ impl Session {
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        ingest::undo::prepare(self, &mut e);
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -2088,7 +2107,10 @@ impl Session {
             cull_cursor,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            ingest: e.ingest,
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        ingest::undo::undone(self, e.ingest);
         Ok(noted(e.label, note))
     }
 
@@ -2124,6 +2146,7 @@ impl Session {
             cull_cursor: None,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            ingest: None,
         })
     }
 
@@ -2212,6 +2235,8 @@ impl Session {
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
+        #[cfg(not(target_arch = "wasm32"))]
+        let undo = ingest::undo::redone(self, e.ingest, undo);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
             op: undo,
@@ -2225,6 +2250,7 @@ impl Session {
             cull_cursor,
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
+            ingest: e.ingest,
         });
         Ok(noted(e.label, note))
     }
@@ -3185,11 +3211,23 @@ impl Session {
         (self.visible_gen, self.visible.clone())
     }
 
+    /// The revision of the library a view is of: the latest, except that while photos are being added in place the one
+    /// shown stays for a moment ([`ingest::Arrivals`]), so that a library is not sorted anew for every few of them.
+    fn revision_to_show(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((shown, _)) = &self.visible_key
+            && self.ingest.arrivals.can_wait(*shown, self.catalog.revision)
+        {
+            return *shown;
+        }
+        self.catalog.revision
+    }
+
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
         self.reconcile_view();
         let mut key =
-            (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
+            (self.revision_to_show(), format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
@@ -3307,6 +3345,8 @@ impl Session {
             self.visible = visible.into();
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.visible_key = Some(key);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.ingest.arrivals.show();
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());
             self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
         }

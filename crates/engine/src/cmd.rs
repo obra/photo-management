@@ -29,6 +29,7 @@ pub mod filters;
 mod focus;
 pub mod folder_metadata;
 pub mod geocode;
+mod ingest;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -43,6 +44,7 @@ mod merge;
 pub mod metadata;
 pub mod missing;
 pub mod negative;
+mod reads;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
 mod prefs;
@@ -230,6 +232,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(reads::specs());
+        v.extend(ingest::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v

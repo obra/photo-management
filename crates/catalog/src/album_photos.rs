@@ -73,16 +73,24 @@ impl Catalog {
         }
         put.sort_by_key(|run| run.at);
         let taken = runs_of(&a.photos, &gone);
+        // These photos may match an album filter differently even though their own records did
+        // not change. Remember only the actual inserted/removed (including moved) photos.
+        let mut moved: Vec<_> = taken.iter().chain(&put).flat_map(|run| run.photos.iter().copied()).collect();
+        moved.sort_unstable();
+        moved.dedup();
         a.photos = put_in(a.photos.iter().copied().filter(|p| !gone.contains(p)), &put);
         self.index.album_changed(id, Some(&a.photos));
         // photos taken out leave the custom order: added again, they go at the end
         let order: Vec<PhotoId> = a.photo_order.iter().copied().filter(|p| there.contains(p)).collect();
         let back = Op::ChangeAlbumPhotos { id, out: put.into_iter().flat_map(|run| run.photos).collect(), put: taken };
-        if order.len() == a.photo_order.len() {
-            return Ok(back);
-        }
-        let order = std::mem::replace(&mut a.photo_order, order);
-        Ok(Op::Batch { ops: vec![back, Op::SetAlbumPhotoOrder { id, order }] })
+        let inverse = if order.len() == a.photo_order.len() {
+            back
+        } else {
+            let order = std::mem::replace(&mut a.photo_order, order);
+            Op::Batch { ops: vec![back, Op::SetAlbumPhotoOrder { id, order }] }
+        };
+        self.touch_album_members(&moved);
+        Ok(inverse)
     }
 }
 
