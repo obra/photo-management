@@ -299,7 +299,7 @@ impl Columns {
     }
 
     /// Whether a row has one of `tags`.
-    fn any(&self, tags: u32) -> bool {
+    pub(crate) fn any(&self, tags: u32) -> bool {
         self.chunks.iter().any(|c| c.tags.iter().fold(0, |all, t| all | t) & tags != 0)
     }
 

@@ -239,7 +239,7 @@ impl Catalog {
         let mut timed: Vec<(i64, &str, PhotoId)> = ids
             .iter()
             .filter_map(|id| self.photos.get(id))
-            .filter(|p| !p.deleted && self.stack_id_of(p.id).is_none())
+            .filter(|p| !p.deleted && self.stack_id_of(p.id).is_none() && self.companion_of(p.id).is_none())
             .filter_map(|p| Some((iso_seconds(p.captured.as_deref()?)?, p.file_name.as_str(), p.id)))
             .collect();
         // a burst within one second stays in file name order (the first file is the stack's cover)
@@ -286,7 +286,7 @@ impl Catalog {
         let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = loose
             .iter()
             .filter_map(|id| self.photos.get(id))
-            .filter(|p| !p.deleted && !merged(p))
+            .filter(|p| !p.deleted && !merged(p) && self.companion_of(p.id).is_none())
             .filter_map(|p| {
                 let t = iso_seconds(p.captured.as_deref()?)?;
                 let s = p.meta.shutter_seconds()?;

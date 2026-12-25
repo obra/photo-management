@@ -1,12 +1,14 @@
 //! What the library holds, counted from the columns: a pass over a few arrays, short enough to be made again after an edit.
 
-use super::{Chunk, Columns, Pool, ROWS, parts, tag};
+use std::sync::{Mutex, PoisonError};
+
+use super::{Chunk, Columns, Pool, ROWS, facts, parts, tag};
 use crate::{Catalog, Photo};
 
 /// How many photos the sidebar's fixed sources show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LibraryCounts {
-    /// Photos of the library: not deleted, and not only browsed in Local.
+    /// Photos of the library: not deleted, and not only browsed in Local. A raw and its JPEG count once ([`crate::pairs`]).
     pub total: usize,
     /// …with this flag.
     pub picks: usize,
@@ -26,13 +28,17 @@ pub struct GearCounts {
     pub film_lenses: Vec<(String, usize)>,
 }
 
-/// Whether a row with these tags is a photo of the library ([`Photo::in_library`]).
+/// The tags that say whether a photo is one the library shows: there, not deleted, not only browsed in Local
+/// ([`Photo::in_library`]), and no companion of another ([`crate::pairs`]).
+const SHOWN: u32 = tag::LIVE | tag::DELETED | tag::LOCAL | tag::COMPANION;
+
+/// Whether a row with these tags is a photo the library shows and counts.
 pub(crate) fn in_library(tags: u32) -> bool {
-    tags & (tag::LIVE | tag::DELETED | tag::LOCAL) == tag::LIVE
+    tags & SHOWN == tag::LIVE
 }
 
 impl Columns {
-    /// The rows of the library's photos, chunk by chunk, with their tags.
+    /// The rows of the photos the library shows, chunk by chunk, with their tags.
     pub(crate) fn library(&self) -> impl Iterator<Item = (&Chunk, usize, u32)> {
         self.chunks.iter().flat_map(|c| c.tags.iter().enumerate().filter(|(_, t)| in_library(**t)).map(move |(i, t)| (&**c, i, *t)))
     }
@@ -57,7 +63,26 @@ impl Columns {
     }
 }
 
+/// The number of the last import, and the columns and the revision of the catalog it is of: a list that asks for it asks
+/// again for every photo it follows.
+#[derive(Default)]
+pub(crate) struct LastImport(Mutex<Option<(u64, u64, Option<u32>)>>);
+
 impl Catalog {
+    /// The number of the last import that brought in a photo that is still there.
+    pub(crate) fn last_import(&self) -> Option<u32> {
+        let columns = self.columns();
+        let mut kept = self.kept.last_import.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match *kept {
+            Some((generation, revision, last)) if (generation, revision) == (columns.generation, self.revision) => last,
+            _ => {
+                let last = columns.chunks.iter().flat_map(|c| &c.facts.ingest).copied().filter(|n| *n != facts::NONE).max();
+                *kept = Some((columns.generation, self.revision, last));
+                last
+            }
+        }
+    }
+
     /// The photo in `row`.
     pub(crate) fn photo_in(&self, row: usize) -> Option<&Photo> {
         self.columns().id_at(row).and_then(|id| self.photo(id)).map(|p| &**p)
@@ -65,8 +90,7 @@ impl Catalog {
 
     pub fn library_counts(&self) -> LibraryCounts {
         let deleted = (tag::LIVE | tag::DELETED, tag::LIVE | tag::DELETED);
-        let library = tag::LIVE | tag::DELETED | tag::LOCAL;
-        let kinds = [(library, tag::LIVE), (library | tag::PICK, tag::LIVE | tag::PICK), (library | tag::REJECT, tag::LIVE | tag::REJECT), deleted];
+        let kinds = [(SHOWN, tag::LIVE), (SHOWN | tag::PICK, tag::LIVE | tag::PICK), (SHOWN | tag::REJECT, tag::LIVE | tag::REJECT), deleted];
         // (one sum at a time over a short column: that many rows are counted at once)
         let count = |(mask, want): (u32, u32)| {
             let chunks = self.columns().chunks.iter();

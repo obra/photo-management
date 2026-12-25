@@ -30,12 +30,17 @@ pub mod lock;
 mod log_writer;
 pub mod model;
 pub mod opened_folder;
+pub mod pairs;
 pub mod query;
 pub mod rules;
+pub mod search;
 pub mod safe_file;
+pub mod settings;
 pub mod shared;
 pub mod stacks;
+pub mod stops;
 pub mod store;
+pub mod tallies;
 pub mod tally;
 
 use std::collections::BTreeMap;
@@ -57,6 +62,7 @@ pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
+pub use settings::LibrarySettings;
 pub use store::{FsStore, MemStore, Store};
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -343,6 +349,10 @@ pub enum Op {
         folder: String,
         record: Option<FolderRecord>,
     },
+    /// What the library decides for everyone who opens it. Format version 1001.
+    SetLibrarySettings {
+        settings: LibrarySettings,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
@@ -371,6 +381,9 @@ pub struct Catalog {
     /// What the library keeps about its folders (folder identity → record), see [`folders`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folder_records: BTreeMap<String, FolderRecord>,
+    /// Which files are one photo and which photos are one stack, see [`settings`].
+    #[serde(default, skip_serializing_if = "LibrarySettings::is_default")]
+    settings: LibrarySettings,
     /// Segmentation grids shared by this snapshot's masks: each distinct grid's data once, in
     /// first-appearance order, referenced by index from the masks ([`lightcraft_develop::\
     /// SegMask::grid`] is a position here). A serialization detail of snapshots
@@ -654,6 +667,12 @@ impl Changes {
         let notes = Notes { floor: revision, ..Default::default() };
         Changes { photos: notes.clone(), groups: notes, marks: Marks::all(revision), seen: revision, ..Default::default() }
     }
+
+    /// The op that makes revision `made` may change what is known of any photo, and doesn't say of which.
+    fn forget(&mut self, made: u64) {
+        let notes = Notes { floor: made, ..Default::default() };
+        (self.photos, self.groups, self.marks) = (notes.clone(), notes, Marks::all(made));
+    }
 }
 
 impl PartialEq for Changes {
@@ -789,17 +808,23 @@ impl Catalog {
         match self.albums.get(&id) {
             Some(Album { smart: Some(rules), .. }) => match self.plans().get(&id) {
                 Some(plan) => self.smart_album_has(id, rules, plan, p),
-                None => self.smart_album_has(id, rules, &rules.prepare_one(self), p),
+                None => self.smart_album_has(id, rules, &rules.prepare_one(self).of_an_album(), p),
             },
-            Some(a) => self.album_lists(a.id, p.id),
+            // (a photo is in the albums its companion is in: the album may be older than the pair)
+            Some(a) => self.album_lists(a.id, p.id) || self.companions(p.id).iter().any(|c| self.album_lists(a.id, *c)),
             None => false,
         }
+    }
+
+    /// What the search texts of the smart albums ask for.
+    pub(crate) fn smart_searches(&self) -> impl Iterator<Item = search::Node> {
+        self.albums.values().filter_map(|a| a.smart.as_ref()).filter(|f| !f.text.is_empty()).map(|f| f.search())
     }
 
     /// Every smart album's [`Filter::prepare_one`], worked out once for the albums as they are
     /// (so a photo asked about does not prepare the album's rules again).
     fn plans(&self) -> &std::collections::HashMap<AlbumId, query::Prepared> {
-        self.plans.plans.get_or_init(|| self.albums.values().filter_map(|a| a.smart.as_ref().map(|rules| (a.id, rules.prepare_one(self)))).collect())
+        self.plans.plans.get_or_init(|| self.albums.values().filter_map(|a| a.smart.as_ref().map(|rules| (a.id, rules.prepare_one(self).of_an_album()))).collect())
     }
 
     /// Whether rules must be tested as written, not cheapest first ([`Filter::prepare`]): some smart
@@ -925,7 +950,7 @@ impl Catalog {
             Some(Album { smart: Some(rules), .. }) => match self.sift_albums(&[id]) {
                 Some(rows) => rows.iter().flat_map(columns::Rows::iter).filter_map(|row| self.columns().id_at(row)).collect(),
                 None => {
-                    let prepared = rules.prepare(self);
+                    let prepared = rules.prepare(self).of_an_album();
                     self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).map(|p| p.id).collect()
                 }
             },
@@ -943,8 +968,13 @@ impl Catalog {
             },
             Some(a) => {
                 let columns = self.columns();
-                let shown = |p: &&PhotoId| columns.row_of(**p).is_some_and(|row| columns.shows(row));
-                a.photos.iter().filter(shown).count()
+                let mut rows: Vec<usize> = a.photos.iter().filter_map(|p| columns.row_of(*p)).filter(|row| columns.shows(*row)).collect();
+                if rows.iter().any(|row| columns.lead_of(*row) != *row) {
+                    rows.iter_mut().for_each(|row| *row = columns.lead_of(*row));
+                    rows.sort_unstable();
+                    rows.dedup();
+                }
+                rows.len()
             }
             None => 0,
         }
@@ -1143,6 +1173,9 @@ impl Catalog {
             .filter(|(_, _, a)| reads == Aspects::ALL || a.any_of(reads))
             .map(|(_, id, _)| *id)
             .collect();
+        // (what a companion is says something of the photo that is shown for it)
+        let raws: Vec<PhotoId> = ids.iter().filter_map(|id| self.kept.raw_of(*id)).collect();
+        ids.extend(raws);
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -1248,7 +1281,14 @@ impl Catalog {
         let before = photo.and_then(|id| self.content_of(id));
         let done = self.apply_op(op);
         // (also when the op failed: one that is refused half way has changed what it says it touched, or nothing)
-        self.kept.settle(&self.photos);
+        match self.kept.settle(&self.photos) {
+            Some(paired) => {
+                // (another photo's file can be what makes a photo come into view or leave it)
+                self.changes.now = Aspects::PRESENCE.with(Aspects::FILE);
+                paired.into_iter().for_each(|id| self.note_touched(id));
+            }
+            None => self.changes.forget(self.revision.saturating_add(1)),
+        }
         let inv = done?;
         if let Some(id) = photo {
             let after = self.content_of(id);
@@ -1329,6 +1369,8 @@ impl Catalog {
             // (when a folder was last looked at: no list and no count reads it)
             Op::SetBrowsed { .. } => {}
             Op::SetFolderRecord { .. } => self.changes.marks.folder_records = made,
+            // (photos come into view and leave it, and nobody says which)
+            Op::SetLibrarySettings { .. } => self.changes.forget(made),
             // A change to synonyms also affects searches, checked below.
             Op::SetKeyword { .. } => self.changes.marks.keyword_list = made,
         }
@@ -1738,6 +1780,16 @@ impl Catalog {
                 };
                 Op::SetFolderRecord { folder: key, record: old }
             }
+            Op::SetLibrarySettings { settings } => {
+                if settings.stack_gap_ms > settings::MAX_STACK_GAP_MS {
+                    return Err(CatalogError::Invalid("a stack can pause for a minute at most".into()));
+                }
+                let old = std::mem::replace(&mut self.settings, settings);
+                if old.pairs != settings.pairs {
+                    self.kept.pair_again(settings.pairs);
+                }
+                Op::SetLibrarySettings { settings: old }
+            }
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
@@ -2045,7 +2097,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLabelName { .. }
         | Op::SetBrowsed { .. }
         | Op::SetKeyword { .. }
-        | Op::SetFolderRecord { .. } => false,
+        | Op::SetFolderRecord { .. }
+        | Op::SetLibrarySettings { .. } => false,
     }
 }
 
@@ -2200,6 +2253,8 @@ mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
 #[cfg(test)]
+mod tests_pairs;
+#[cfg(test)]
 mod tests_policy;
 #[cfg(test)]
 mod tests_repair;
@@ -2211,6 +2266,8 @@ mod tests_scale;
 mod tests_search_text;
 #[cfg(test)]
 mod tests_shared;
+#[cfg(test)]
+mod tests_stops;
 #[cfg(test)]
 mod tests_tally;
 #[cfg(test)]

@@ -65,13 +65,14 @@ fn before_text_matches(p: &Photo, t: &str) -> bool {
 fn before_matches(p: &Photo, text: &str) -> bool {
     text.split_whitespace().all(|tok| {
         let t = tok.to_lowercase();
+        let t = t.trim_matches('"');
         match t.split_once(':') {
             Some(("camera", val)) => p.meta.camera.to_lowercase().contains(val),
             Some(("lens", val)) => p.meta.lens.to_lowercase().contains(val),
             Some(("name" | "file", val)) => p.file_name.to_lowercase().contains(val),
             Some(("rating", val)) => p.rating.to_string() == val,
             Some(("kw" | "keyword", val)) => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
-            _ => before_text_matches(p, &t),
+            _ => before_text_matches(p, t),
         }
     })
 }
@@ -110,7 +111,7 @@ const QUERIES: &[&str] = &[
     "camera:r5",
     "lens:rf24",
     "lens:",
-    "title:trip",
+    "\"title:trip\"",
     "abcdef",
     "abc def",
     "ǆ",

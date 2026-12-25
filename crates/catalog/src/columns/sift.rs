@@ -10,9 +10,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::{Chunk, Columns, NO_STACK, ROWS, Rows, TimeKey, WORDS, bits, day_of, label_tag, parts, tag, time_range};
-use crate::query::{Hay, contains_lowered, has_person, in_folder, is_jpeg, merged_kind, photo_in_root, search_tokens, token_matches, unquote};
+use super::{Chunk, Columns, NO_STACK, ROWS, Rows, TimeKey, WORDS, bits, day_of, facts, label_tag, parts, tag, time_range};
+use crate::query::{Hay, contains_lowered, has_jpeg_format, has_person, in_folder, is_jpeg, merged_kind, photo_in_root};
 use crate::rules::{Match, Rule, album_rule_id, missing_value};
+use crate::search::terms::{Clock, Has, Kind, Quantity, Span, TextOf, When, albums, can_be_of_a_companion, has_extension, has_heif_format};
+use crate::search::{Node, Term};
 use crate::{AlbumId, Catalog, Filter, Flag, MediaKind, Photo, RuleSet, Source};
 
 /// A question to a photo.
@@ -35,6 +37,10 @@ enum By {
     Keywords,
     /// The folder a file is in (rows with a file).
     Folder,
+    /// The names of the place.
+    Place,
+    /// The gear and the companions' gear, for what is asked of a file's format.
+    Files,
     /// The day of a time.
     Day(Time),
     /// Whether the photo is in a stack.
@@ -46,19 +52,29 @@ impl By {
     fn odd(self) -> u32 {
         match self {
             By::Tags(_) | By::Stacked => 0,
-            By::Gear | By::Keywords => tag::ODD_TEXT,
+            By::Gear | By::Keywords | By::Place | By::Files => tag::ODD_TEXT,
             By::Folder => tag::ODD_PATH,
             By::Day(time) => time.odd(),
         }
     }
 
-    fn value(self, chunk: &Chunk, i: usize) -> u64 {
+    fn value(self, columns: &Columns, chunk: &Chunk, i: usize) -> u64 {
         let get = |column: &[u32]| column.get(i).copied().unwrap_or(0).into();
         match self {
             By::Tags(mask) => get(&chunk.tags) & u64::from(mask),
             By::Gear => get(&chunk.gear),
+            By::Files => {
+                let row = chunk.ids.get(i).filter(|_| get(&chunk.tags) & u64::from(tag::PAIRED) != 0).and_then(|id| columns.row_of(*id));
+                let mut others = row.into_iter().flat_map(|row| columns.companion_rows(row));
+                match (others.next().and_then(|(chunk, i)| chunk.gear.get(i)), others.next(), row) {
+                    (Some(_), Some(_), Some(row)) => 1 << 63 | row as u64,
+                    (Some(other), ..) => (u64::from(*other) + 1) << 32 | get(&chunk.gear),
+                    _ => get(&chunk.gear),
+                }
+            }
             By::Keywords => get(&chunk.keywords),
             By::Folder => get(&chunk.folder),
+            By::Place => get(&chunk.place),
             By::Day(time) => day_of(time.column(chunk).get(i).copied().unwrap_or(0)),
             By::Stacked => u64::from(chunk.stack.get(i).is_some_and(|s| *s != NO_STACK)),
         }
@@ -95,8 +111,14 @@ enum Step<'a> {
     Same(By, RefCell<Known>, Ask<'a>),
     /// The word is in one of the texts of the photo, all in lower case.
     Word(Word<'a>),
-    /// Something of the file name in lower case.
-    Name(Box<dyn Fn(&str) -> bool + 'a>, Ask<'a>),
+    /// Something of the photo's own text ([`own`]).
+    Own(Box<dyn Fn(&str) -> bool + 'a>, Ask<'a>),
+    /// A number in a column that the photo has ([`facts::NONE`]) passes.
+    Number(fn(&Chunk) -> &[u32], Box<dyn Fn(u32) -> bool + 'a>),
+    /// These rows, a bit each.
+    Marked(Rows),
+    /// Something of a companion, given by its chunk and which row of that it is.
+    Companion(Box<dyn Fn(&Chunk, usize) -> bool + 'a>),
     /// Every photo is asked.
     Every(Ask<'a>),
     All(Vec<Step<'a>>),
@@ -166,13 +188,13 @@ impl Step<'_> {
     /// What a step costs beside others: the ones that ask photos last.
     fn cost(&self) -> u8 {
         match self {
-            Step::Nothing | Step::Tagged(..) => 0,
-            Step::Of(_) | Step::Within(..) => 1,
+            Step::Nothing | Step::Tagged(..) | Step::Marked(_) => 0,
+            Step::Of(_) | Step::Within(..) | Step::Number(..) => 1,
             // (a smart album asks for a whole filter: after everything that costs less)
             Step::Album(held) => held.cost,
             Step::Same(..) => 2,
-            Step::Name(..) => 3,
-            Step::Word(_) => 4,
+            Step::Own(..) => 3,
+            Step::Companion(_) | Step::Word(_) => 4,
             Step::Every(_) => 6,
             Step::All(steps) | Step::Any(steps) => steps.iter().map(Step::cost).max().unwrap_or(0).max(1),
             Step::Not(step) => step.cost().max(1),
@@ -208,7 +230,8 @@ impl<'a> Sieve<'a> {
         Sieve { cat, columns: cat.columns(), albums: RefCell::default() }
     }
 
-    fn filter(&self, f: &'a Filter) -> Step<'a> {
+    /// `inside`: the rules of a smart album ([`Node::in_an_album`]).
+    fn filter(&self, f: &'a Filter, inside: bool) -> Step<'a> {
         if f.only_none {
             return Step::Nothing;
         }
@@ -220,20 +243,24 @@ impl<'a> Sieve<'a> {
         if (f.rule_set.is_some() || smart) && self.cat.keeps_written_order() {
             // smart albums that test themselves: what a photo answers can depend on what it was asked before, so it is
             // asked everything at once, in the order it always was
+            // (never `inside` one: those are not asked chunk by chunk then)
             let (cat, prepared) = (self.cat, f.prepare(self.cat));
             steps.push(every(move |p| f.matches_in(p, cat, &prepared)));
             return Step::All(cheapest_first(steps));
         }
         steps.extend(f.album.map(|a| self.album(a)));
         steps.extend(f.rule_set.as_ref().map(|rules| self.rules(rules)));
-        steps.extend(search_tokens(&f.text).map(|t| self.token(t.to_lowercase())));
+        if !f.text.is_empty() {
+            let search = f.search();
+            steps.push(self.search(if inside { search.in_an_album() } else { search }));
+        }
         Step::All(cheapest_first(steps))
     }
 
     /// Where the filter looks: in the library or among the deleted, in a folder, among some photos.
     fn place(&self, f: &'a Filter) -> Vec<Step<'a>> {
         let deleted = if f.deleted { tag::DELETED } else { 0 };
-        let mut steps = vec![Step::Tagged(tag::LIVE | tag::DELETED, tag::LIVE | deleted)];
+        let mut steps = vec![Step::Tagged(tag::LIVE | tag::DELETED | tag::COMPANION, tag::LIVE | deleted)];
         match &f.folder {
             None if f.deleted => {}
             None => steps.push(Step::Tagged(tag::LOCAL, 0)),
@@ -252,8 +279,10 @@ impl<'a> Sieve<'a> {
         steps
     }
 
+    /// The rows of the photos that are shown for `ids`.
     fn rows(&self, ids: &[crate::PhotoId]) -> Vec<u32> {
-        let mut rows: Vec<u32> = ids.iter().filter_map(|id| self.columns.row_of(*id)).filter_map(|row| u32::try_from(row).ok()).collect();
+        let shown = |id: &crate::PhotoId| self.columns.row_of(*id).map(|row| self.columns.lead_of(row));
+        let mut rows: Vec<u32> = ids.iter().filter_map(shown).filter_map(|row| u32::try_from(row).ok()).collect();
         rows.sort_unstable();
         rows
     }
@@ -266,10 +295,9 @@ impl<'a> Sieve<'a> {
         }
         steps.extend(f.flag.map(|flag| Step::Tagged(tag::FLAG, flag_tag(flag))));
         steps.extend(f.label.map(|l| Step::Tagged(tag::LABEL, label_tag(Some(l)))));
-        steps.extend(f.kind.map(|k| Step::Tagged(tag::KIND, kind_tag(k))));
+        steps.extend(f.kind.map(kind));
         if f.jpeg_only {
-            steps.push(Step::Tagged(tag::KIND, kind_tag(MediaKind::Image)));
-            steps.push(same(By::Gear, is_jpeg));
+            steps.push(self.jpeg());
         }
         steps.extend(f.edited.map(|edited| every(move |p| p.is_edited() == edited)));
         steps.extend(f.virtual_copy.map(|copy| Step::Tagged(tag::COPY, if copy { tag::COPY } else { 0 })));
@@ -280,6 +308,25 @@ impl<'a> Sieve<'a> {
             steps.push(same(By::Tags(tag::FLAG), |p| f.flags.contains(&p.flag)));
         }
         steps
+    }
+
+    fn jpeg(&self) -> Step<'a> {
+        let own = Step::All(vec![kind_alone(MediaKind::Image), same(By::Gear, is_jpeg)]);
+        self.or_companion(own, self.has_format(&has_jpeg_format))
+    }
+
+    /// Whether the format of a companion passes.
+    fn has_format(&self, pass: &dyn Fn(&str) -> bool) -> impl Fn(&Chunk, usize) -> bool + 'a + use<'a> {
+        let formats: Vec<bool> = self.columns.pools.gear.iter().map(|text| pass(format_of(text))).collect();
+        move |chunk, i| chunk.gear.get(i).and_then(|n| formats.get(*n as usize)).is_some_and(|pass| *pass)
+    }
+
+    /// `own`, or the same of a companion.
+    fn or_companion(&self, own: Step<'a>, companion: impl Fn(&Chunk, usize) -> bool + 'a) -> Step<'a> {
+        if !self.columns.any(tag::PAIRED) {
+            return own;
+        }
+        Step::Any(cheapest_first(vec![own, Step::Companion(Box::new(companion))]))
     }
 
     fn dates(&self, f: &'a Filter) -> Vec<Step<'a>> {
@@ -335,7 +382,7 @@ impl<'a> Sieve<'a> {
         }
         if let Some(want) = &f.merged {
             let is = move |name: &str| merged_kind(name).is_some_and(|k| want == "any" || want == k);
-            steps.push(Step::Name(Box::new(is), Box::new(move |p| is(&p.file_name))));
+            steps.push(Step::Own(Box::new(move |text| is(own(text, 0))), Box::new(move |p| is(&p.file_name))));
         }
         steps
     }
@@ -348,7 +395,7 @@ impl<'a> Sieve<'a> {
         }
         let step = match self.cat.album(id) {
             None => return Step::Nothing,
-            Some(crate::Album { smart: Some(f), .. }) => Step::All(vec![Step::Tagged(tag::DELETED, 0), self.filter(f)]),
+            Some(crate::Album { smart: Some(f), .. }) => Step::All(vec![Step::Tagged(tag::DELETED, 0), self.filter(f, true)]),
             Some(a) => Step::Of(self.rows(&a.photos)),
         };
         let cost = step.cost().max(1);
@@ -380,10 +427,12 @@ impl<'a> Sieve<'a> {
             "rating" => same(By::Tags(tag::RATING), ask),
             "flag" => same(By::Tags(tag::FLAG), ask),
             "label" => same(By::Tags(tag::LABEL), ask),
-            "kind" => same(By::Tags(tag::KIND), ask),
+            // (a companion is always an image)
+            "kind" => same(By::Tags(tag::KIND | tag::PAIRED), ask),
             "virtualCopy" => same(By::Tags(tag::COPY), ask),
             "stacked" => same(By::Stacked, ask),
-            "camera" | "lens" | "filmStock" | "filmCamera" | "filmLens" | "format" => same(By::Gear, ask),
+            "camera" | "lens" | "filmStock" | "filmCamera" | "filmLens" => same(By::Gear, ask),
+            "format" => same(By::Files, ask),
             "keywords" | "keywordCount" => same(By::Keywords, ask),
             "missing" => missing(value.as_str().unwrap_or_default().trim().to_lowercase().as_str(), ask),
             "captureDate" => date_rule(Time::Captured, op, value, ask),
@@ -397,32 +446,127 @@ impl<'a> Sieve<'a> {
         }
     }
 
-    /// One word of the search text, in lower case ([`token_matches`]).
-    fn token(&self, t: String) -> Step<'a> {
-        let cat = self.cat;
-        let known = t.split_once(':').filter(|_| !t.starts_with('"')).map(|(field, value)| (field.to_string(), value.to_string()));
-        let ask = {
-            let t = t.clone();
-            move |p: &Photo| token_matches(p, &t, &Hay::of(p, cat))
-        };
-        let Some((field, value)) = known else { return self.word(unquote(&t).to_string(), Box::new(ask)) };
-        match field.as_str() {
-            "rating" | "stars" => same(By::Tags(tag::RATING), ask),
-            "flag" => same(By::Tags(tag::FLAG), ask),
-            "label" | "color" => same(By::Tags(tag::LABEL), ask),
-            "type" | "kind" => same(By::Tags(tag::KIND), ask),
-            "copy" | "virtual" => same(By::Tags(tag::COPY), ask),
-            "camera" | "lens" | "film" | "filmstock" | "filmcamera" | "filmlens" => same(By::Gear, ask),
-            "keyword" | "kw" | "-keyword" | "-kw" => same(By::Keywords, ask),
-            "person" | "who" => Step::All(vec![Step::Tagged(tag::PEOPLE, tag::PEOPLE), every(ask)]),
-            "iso" | "f" | "aperture" | "focal" | "edited" | "date" => every(ask),
-            "name" | "file" => {
-                let want = unquote(&value).to_string();
-                Step::Name(Box::new(move |name| name.contains(&want)), Box::new(ask))
-            }
-            // no known field: the colon is part of the word, its value unquoted
-            _ => self.word(format!("{field}:{}", unquote(&value)), Box::new(ask)),
+    /// What a search asks for ([`Node::matches`]).
+    fn search(&self, node: Node) -> Step<'a> {
+        let each = |nodes: Vec<Node>| cheapest_first(nodes.into_iter().map(|node| self.search(node)).collect());
+        match node {
+            Node::All(nodes) => Step::All(each(nodes)),
+            Node::Any(nodes) => Step::Any(each(nodes)),
+            Node::Not(node) => Step::Not(Box::new(self.search(*node))),
+            Node::Term(term) => self.term(term),
         }
+    }
+
+    fn term(&self, term: Term) -> Step<'a> {
+        let cat = self.cat;
+        let ask = {
+            let term = term.clone();
+            move |p: &Photo| term.matches(p, cat, &Hay::of(p, cat))
+        };
+        match term {
+            Term::Word(word) => self.word_of_a_file(word, Box::new(ask)),
+            Term::Flag(_) => same(By::Tags(tag::FLAG), ask),
+            Term::Label(_) => same(By::Tags(tag::LABEL), ask),
+            Term::Copy(copy) => Step::Tagged(tag::COPY, if copy { tag::COPY } else { 0 }),
+            Term::Kind(kinds) => Step::Any(cheapest_first(kinds.into_iter().map(|kind| self.kind(kind)).collect())),
+            Term::Edited(_) => every(ask),
+            Term::Number(quantity, spans) => self.number(quantity, spans),
+            Term::Time(clock, whens) => Step::Any(whens.into_iter().map(|when| time(clock, when)).collect()),
+            Term::Text(of, parts) => self.text(of, parts, Box::new(ask)),
+            Term::Extension(extensions) => {
+                let is = Rc::new(move |name: &str| has_extension(name, &extensions));
+                self.name(is, Box::new(ask))
+            }
+            Term::Keyword(_) => same(By::Keywords, ask),
+            Term::Person(_) => Step::All(vec![Step::Tagged(tag::PEOPLE, tag::PEOPLE), every(ask)]),
+            Term::Album { names, smart } => Step::Any(cheapest_first(albums(&names, smart, cat).map(|a| self.album(a.id)).collect())),
+            Term::LastImport => match cat.last_import() {
+                Some(last) => Step::Number(|c| &c.facts.ingest, Box::new(move |v| v == last)),
+                None => Step::Nothing,
+            },
+            Term::Has(has) => self.has(has, Box::new(ask)),
+        }
+    }
+
+    fn kind(&self, which: Kind) -> Step<'a> {
+        match which {
+            Kind::Raw => kind(MediaKind::Raw),
+            Kind::Image => kind(MediaKind::Image),
+            Kind::Jpeg => self.jpeg(),
+            Kind::Video => kind(MediaKind::Video),
+        }
+    }
+
+    fn number(&self, quantity: Quantity, spans: Vec<Span>) -> Step<'a> {
+        let whole = |of: fn(&Chunk) -> &[u32], spans: Vec<Span>| Step::Number(of, Box::new(move |v| quantity.passes(v.into(), &spans)));
+        let fraction = |of: fn(&Chunk) -> &[u32], spans: Vec<Span>| {
+            Step::Number(of, Box::new(move |v| quantity.passes(f64::from(f32::from_bits(v)), &spans)))
+        };
+        match quantity {
+            Quantity::Rating => same(By::Tags(tag::RATING), move |p| quantity.passes(p.rating.into(), &spans)),
+            Quantity::Iso => whole(|c| &c.facts.iso, spans),
+            Quantity::Import => whole(|c| &c.facts.ingest, spans),
+            Quantity::Aperture => fraction(|c| &c.facts.aperture, spans),
+            Quantity::Focal => fraction(|c| &c.facts.focal, spans),
+            Quantity::Shutter => fraction(|c| &c.facts.shutter, spans),
+            Quantity::Burst => {
+                let stops = self.cat.stops();
+                let mut rows = Rows::none(self.columns);
+                let large = (0..stops.len()).map(|i| stops.frames(i)).filter(|frames| quantity.passes(frames.len() as f64, &spans));
+                large.flatten().filter_map(|key| self.columns.row_of(crate::PhotoId(*key))).for_each(|row| rows.add(row));
+                Step::Marked(rows)
+            }
+        }
+    }
+
+    fn text(&self, of: TextOf, parts: Vec<String>, ask: Ask<'a>) -> Step<'a> {
+        match of {
+            TextOf::Camera | TextOf::Lens | TextOf::Film | TextOf::FilmCamera | TextOf::FilmLens => same(By::Gear, ask),
+            TextOf::Place | TextOf::City | TextOf::State | TextOf::Country => same(By::Place, ask),
+            TextOf::Folder => Step::All(vec![Step::Tagged(tag::FILE, tag::FILE), same(By::Folder, ask)]),
+            TextOf::FileName => {
+                let is = Rc::new(move |name: &str| parts.iter().any(|part| name.contains(part)));
+                self.name(is, ask)
+            }
+            TextOf::Title | TextOf::Caption => {
+                let nth = if of == TextOf::Title { 1 } else { 2 };
+                Step::Own(Box::new(move |text| parts.iter().any(|part| own(text, nth).contains(part))), ask)
+            }
+        }
+    }
+
+    /// The photos with a file, their own or a companion, whose name (in lower case) passes.
+    fn name(&self, is: Rc<dyn Fn(&str) -> bool + 'a>, ask: Ask<'a>) -> Step<'a> {
+        let of_a_companion = is.clone();
+        let own_name = Step::Own(Box::new(move |text| is(own(text, 0))), ask);
+        self.or_companion(own_name, move |chunk, i| of_a_companion(own(chunk.text_of(i), 0)))
+    }
+
+    fn has(&self, has: Has, ask: Ask<'a>) -> Step<'a> {
+        let fact = |bit: u32| Step::Number(|c| &c.facts.bits, Box::new(move |v| v & bit != 0));
+        match has {
+            Has::Gps => fact(facts::bit::GPS),
+            Has::Faces => fact(facts::bit::FACES),
+            Has::People => Step::Tagged(tag::PEOPLE, tag::PEOPLE),
+            Has::Heif => {
+                let own = Step::All(vec![kind_alone(MediaKind::Image), same(By::Gear, |p| has_heif_format(&p.format))]);
+                self.or_companion(own, self.has_format(&has_heif_format))
+            }
+            Has::Keywords => same(By::Keywords, ask),
+            Has::Place => same(By::Place, ask),
+            Has::Title => Step::Own(Box::new(|text| !own(text, 1).is_empty()), ask),
+            Has::Caption => Step::Own(Box::new(|text| !own(text, 2).is_empty()), ask),
+        }
+    }
+
+    /// A word in one of the photo's texts, or in what its companion is called.
+    fn word_of_a_file(&self, word: String, ask: Ask<'a>) -> Step<'a> {
+        if !can_be_of_a_companion(&word) {
+            return self.word(word, ask);
+        }
+        let format = self.has_format(&|format| contains_lowered(format, &word));
+        let named = word.clone();
+        self.or_companion(self.word(word, ask), move |chunk, i| own(chunk.text_of(i), 0).contains(&named) || format(chunk, i))
     }
 
     fn word(&self, word: String, ask: Ask<'a>) -> Step<'a> {
@@ -478,12 +622,20 @@ impl<'a> Sieve<'a> {
                 join(mask, &odd);
             }
             Step::Word(word) => self.narrow_to_word(word, chunk, mask),
-            Step::Name(is, ask) => {
+            Step::Number(column, passes) => keep(mask, column(chunk), |v| *v != facts::NONE && passes(*v)),
+            Step::Marked(rows) => {
+                let of = rows.0.get(at * WORDS..).unwrap_or_default().iter().chain(std::iter::repeat(&0));
+                mask.iter_mut().zip(of).for_each(|(w, of)| *w &= of);
+            }
+            Step::Own(is, ask) => {
                 let mut odd = self.odd(chunk, mask, tag::ODD_TEXT);
-                retain(mask, |i| is(parts(chunk.text_of(i)).next().unwrap_or_default()));
+                retain(mask, |i| is(chunk.text_of(i)));
                 self.ask(chunk, &mut odd, ask);
                 join(mask, &odd);
             }
+            Step::Companion(is) => retain(mask, |i| {
+                chunk.tags.get(i).is_some_and(|t| t & tag::PAIRED != 0) && self.columns.companion_rows(at * ROWS + i).any(|(chunk, i)| is(chunk, i))
+            }),
             Step::Every(ask) => self.ask(chunk, mask, ask),
             Step::All(steps) => steps.iter().for_each(|s| self.narrow(s, chunk, at, mask)),
             Step::Any(steps) => {
@@ -538,7 +690,7 @@ impl<'a> Sieve<'a> {
         // (photos beside each other mostly have the same)
         let mut last = None;
         retain(mask, |i| {
-            let value = by.value(chunk, i);
+            let value = by.value(self.columns, chunk, i);
             if let Some((_, answer)) = last.filter(|(v, _)| *v == value) {
                 return answer;
             }
@@ -627,6 +779,43 @@ fn flag_tag(flag: Flag) -> u32 {
     }
 }
 
+/// The times of `clock` that are in `when`.
+fn time<'a>(clock: Clock, when: When) -> Step<'a> {
+    let time = match clock {
+        Clock::Captured => Time::Captured,
+        Clock::Imported => Time::Imported,
+    };
+    let range = when.range();
+    let starts = matches!(when, When::Starts(_));
+    let ask = Box::new(move |p: &Photo| when.holds(clock.of(p)));
+    match range {
+        Some((first, last)) => Step::Within(time, first, last, ask),
+        // (what starts with a text that is no date, such as half of one)
+        None if starts => Step::Every(ask),
+        None => Step::Nothing,
+    }
+}
+
+/// One of the texts of a photo's own ([`Chunk::text_of`]), in lower case: 0 is the file name, 1 the title, 2 the caption.
+fn own(text: &str, nth: usize) -> &str {
+    parts(text).nth(nth).unwrap_or_default()
+}
+
+fn kind_alone<'a>(kind: MediaKind) -> Step<'a> {
+    Step::Tagged(tag::KIND, kind_tag(kind))
+}
+
+/// The photos of this kind, and of an image the raws that have one with them.
+fn kind<'a>(kind: MediaKind) -> Step<'a> {
+    let own = kind_alone(kind);
+    if kind == MediaKind::Image { Step::Any(vec![own, Step::Tagged(tag::PAIR, tag::PAIRED)]) } else { own }
+}
+
+/// The format in a [`super::Pools::gear`] text.
+fn format_of(gear: &str) -> &str {
+    parts(gear).nth(5).unwrap_or_default()
+}
+
 fn kind_tag(kind: MediaKind) -> u32 {
     match kind {
         MediaKind::Image => 0,
@@ -667,7 +856,7 @@ impl Catalog {
     /// The rows of the photos `filter` lets through.
     pub(crate) fn sift(&self, filter: &Filter) -> Rows {
         let sieve = Sieve::new(self);
-        let step = sieve.filter(filter);
+        let step = sieve.filter(filter, false);
         let mut out = Vec::with_capacity(sieve.columns.chunks.len() * WORDS);
         for (at, chunk) in sieve.columns.chunks.iter().enumerate() {
             let mut mask = whole(chunk);

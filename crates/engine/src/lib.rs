@@ -405,7 +405,8 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetKeyword { .. }
-            | Op::SetFolderRecord { .. } => {}
+            | Op::SetFolderRecord { .. }
+            | Op::SetLibrarySettings { .. } => {}
         }
     }
     ids

@@ -1,0 +1,167 @@
+//! Which files are one photo, told from the photos one by one as docs/design.md says it, beside what the columns keep.
+
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+
+use super::*;
+use crate::columns::tag;
+
+/// What `t` says of a time, part by part from the year to the second.
+pub(crate) fn time_parts(t: Option<&str>) -> Vec<u32> {
+    let t = t.unwrap_or_default().trim();
+    let places = [(0, 4, 0..=9999), (5, 7, 1..=12), (8, 10, 1..=31), (11, 13, 0..=23), (14, 16, 0..=59), (17, 19, 0..=59)];
+    let digits = |(from, to, range): (usize, usize, std::ops::RangeInclusive<u32>)| {
+        t.get(from..to).filter(|s| s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse().ok()).filter(|v| range.contains(v))
+    };
+    places.into_iter().map_while(digits).collect()
+}
+
+fn agree(raw: &Photo, other: &Photo) -> bool {
+    let (a, b) = (time_parts(raw.captured.as_deref()), time_parts(other.captured.as_deref()));
+    let times = a.iter().zip(&b).all(|(a, b)| a == b);
+    let serial = |p: &Photo| Some(p.meta.serial_number.trim().to_lowercase()).filter(|s| s.chars().any(|c| c != '0'));
+    let camera = |p: &Photo| p.meta.camera.trim().to_lowercase();
+    let cameras = match (serial(raw), serial(other)) {
+        (Some(a), Some(b)) => a == b,
+        _ => camera(raw).is_empty() || camera(other).is_empty() || camera(raw) == camera(other),
+    };
+    let shape = |p: &Photo| f64::from(p.width.max(p.height)) / f64::from(p.width.min(p.height));
+    let shapes = [raw, other].iter().any(|p| p.width.min(p.height) == 0) || (shape(raw) - shape(other)).abs() < 0.035;
+    times && cameras && shapes
+}
+
+/// Each companion with its raw, found by comparing every photo with every other.
+fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
+    if !c.settings().pairs {
+        return BTreeMap::new();
+    }
+    let tags = |p: &Photo| c.columns().tags_at(c.columns().row_of(p.id).unwrap());
+    let key = |p: &Photo| {
+        let Source::File { path } = &p.source else { return None };
+        let (stem, _) = p.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty())?;
+        let dir = &path[..=path.rfind(['/', '\\'])?];
+        // (a path or a name that isn't what it looks like is left alone)
+        (p.copy_of.is_none() && !p.deleted && tags(p) & (tag::ODD_PATH | tag::ODD_TEXT) == 0)
+            .then(|| (crate::query::folder_key(dir), stem.to_lowercase(), p.local))
+    };
+    let mut names: BTreeMap<_, Vec<&Photo>> = BTreeMap::new();
+    for p in c.photos() {
+        if let Some(key) = key(p) {
+            names.entry(key).or_default().push(p);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for files in names.values() {
+        let raws: Vec<_> = files.iter().filter(|p| p.kind == MediaKind::Raw).collect();
+        let [raw] = raws[..] else { continue };
+        let picture = |p: &Photo| p.kind == MediaKind::Image && ["JPEG", "JPG", "HEIC", "HEIF", "HIF"].contains(&&*p.format.to_uppercase());
+        found.extend(files.iter().filter(|p| picture(p) && agree(raw, p)).map(|p| (p.id, raw.id)));
+    }
+    found
+}
+
+/// The pairs kept are the ones found slowly, asked from either side.
+pub(crate) fn pairs_agree(c: &Catalog) -> std::result::Result<(), TestCaseError> {
+    let pairs = slowly(c);
+    for p in c.photos() {
+        prop_assert_eq!(c.companion_of(p.id), pairs.get(&p.id).copied(), "the raw of photo {}", p.id.0);
+        let with: Vec<PhotoId> = pairs.iter().filter(|(_, raw)| **raw == p.id).map(|(id, _)| *id).collect();
+        let mut companions = c.companions(p.id).to_vec();
+        companions.sort_unstable();
+        prop_assert_eq!(companions, with, "what goes with photo {}", p.id.0);
+    }
+    let differ = |(jpeg, raw): (&PhotoId, &PhotoId)| {
+        let decided = |id: &PhotoId| c.photo(*id).map(|p| (p.flag, p.rating, p.label));
+        (decided(jpeg) != decided(raw)).then_some((*raw, *jpeg))
+    };
+    let mut asked: Vec<_> = pairs.iter().filter_map(differ).collect();
+    asked.sort_unstable();
+    prop_assert_eq!(c.pairs_that_differ(), asked);
+    Ok(())
+}
+
+fn file(id: u64, name: &str) -> Photo {
+    let raw = name.to_lowercase().ends_with(".nef");
+    let mut p = Photo::new(
+        PhotoId(id),
+        Source::File { path: format!("/pics/{name}") },
+        name.rsplit('/').next().unwrap(),
+        if raw { "NEF" } else { "JPEG" },
+        6000,
+        4000,
+        "2026-01-01T00:00:00",
+    );
+    p.kind = if raw { MediaKind::Raw } else { MediaKind::Image };
+    p.captured = Some("2016-05-14T10:00:00".into());
+    p
+}
+
+fn library(photos: Vec<Photo>) -> Catalog {
+    let mut c = Catalog::new();
+    c.apply(Op::Batch { ops: photos.into_iter().map(|p| Op::AddPhoto { photo: Box::new(p) }).collect() }).unwrap();
+    c
+}
+
+fn shown(c: &Catalog, text: &str) -> Vec<u64> {
+    let mut ids: Vec<u64> = c.query(&Filter { text: text.into(), ..Default::default() }, &Sort::default()).iter().map(|id| id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The JPEG beside a raw is not another photo, and what a search asks of a file it finds on either.
+#[test]
+fn a_raw_and_its_jpeg_are_one_photo() {
+    let mut c = library(vec![file(1, "DSC_1.NEF"), file(2, "dsc_1.jpg"), file(3, "DSC_2.NEF"), file(4, "DSC_3.JPG")]);
+    assert_eq!((c.companion_of(PhotoId(2)), c.companions(PhotoId(1))), (Some(PhotoId(1)), &[PhotoId(2)][..]));
+    assert_eq!((shown(&c, ""), c.library_counts().total), (vec![1, 3, 4], 3));
+    assert_eq!(shown(&c, "has:jpeg"), [1, 4]);
+    assert_eq!(shown(&c, "has:raw has:jpeg"), [1]);
+    assert_eq!(shown(&c, "dsc_1.jpg"), [1]);
+    assert_eq!(shown(&c, "ext:jpg"), [1, 4]);
+
+    // an album that has only the JPEG shows the raw, in the place the JPEG had
+    let ids = |ids: &[u64]| ids.iter().copied().map(PhotoId).collect::<Vec<_>>();
+    c.apply(Op::AddAlbum { album: Album { photos: ids(&[3, 4, 2]), ..Album::new(AlbumId(1), "A") } }).unwrap();
+    c.apply(Op::SetAlbumPhotoOrder { id: AlbumId(1), order: ids(&[4, 2, 3]) }).unwrap();
+    let by_hand = Sort { key: SortKey::Custom, ascending: true, ..Default::default() };
+    let album = Filter { album: Some(AlbumId(1)), ..Default::default() };
+    assert_eq!((c.query(&album, &by_hand), c.album_count(AlbumId(1))), (ids(&[4, 1, 3]), 3));
+
+    // turned off they are two
+    c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: false, ..Default::default() } }).unwrap();
+    assert_eq!((shown(&c, ""), c.companion_of(PhotoId(2))), (vec![1, 2, 3, 4], None));
+}
+
+/// A file is never hidden that could be a photo of its own.
+#[test]
+fn what_is_not_of_one_press_is_not_a_pair() {
+    let with = |change: &dyn Fn(&mut Photo)| {
+        let mut other = file(2, "DSC_1.JPG");
+        change(&mut other);
+        shown(&library(vec![file(1, "DSC_1.NEF"), other]), "").len()
+    };
+    assert_eq!(with(&|_| {}), 1);
+    assert_eq!(with(&|p| p.captured = None), 1, "nothing says otherwise");
+    assert_eq!(with(&|p| (p.width, p.height) = (1620, 1080)), 1, "a smaller one");
+    assert_eq!(with(&|p| p.captured = Some("2016-05-14T10:00:07".into())), 2, "of another time");
+    assert_eq!(with(&|p| (p.width, p.height) = (4000, 4000)), 2, "cropped");
+    assert_eq!(with(&|p| p.format = "TIFF".into()), 2, "an export");
+    assert_eq!(with(&|p| p.source = Source::File { path: "/other/DSC_1.JPG".into() }), 2, "in another folder");
+    assert_eq!(shown(&library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG"), file(3, "dsc_1.nef")]), "").len(), 3, "two raws of one name");
+}
+
+/// A list on the screen follows a photo that becomes a companion of another, and one that is none any more.
+#[test]
+fn a_list_follows_the_pairs() {
+    let mut c = library((1..40).map(|n| file(n, &format!("DSC_{n}.NEF"))).collect());
+    let mut list = Listing::of(&c, Filter::default(), Sort::default(), false);
+    c.apply(Op::AddPhoto { photo: Box::new(file(40, "DSC_7.JPG")) }).unwrap();
+    list.refresh(&c, None);
+    assert_eq!(list.photos().len(), 39);
+    c.apply(Op::SetFile { id: PhotoId(7), source: Source::File { path: "/pics/new.NEF".into() }, file_name: "new.NEF".into() }).unwrap();
+    assert!(matches!(list.refresh(&c, None), Refreshed::Patched(_)));
+    assert_eq!(**list.photos(), c.query(&Filter::default(), &Sort::default()));
+    assert_eq!(list.photos().len(), 40);
+}

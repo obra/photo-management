@@ -193,8 +193,8 @@ pub(crate) fn shuffle_rank(seed: u64, id: PhotoId) -> u64 {
 pub(crate) struct Prepared {
     root: Option<String>,
     only: Option<std::collections::HashSet<PhotoId>>,
-    /// The search words ([`Filter::tokens`]).
-    tokens: Vec<String>,
+    /// [`Filter::text`], read once per pass.
+    search: crate::search::Node,
     /// [`Filter::lens`] lower-cased, once per pass rather than once per photo.
     lens: Option<String>,
     /// [`Filter::film_stock`], [`Filter::film_camera`] and [`Filter::film_lens`] lower-cased, once per pass.
@@ -204,9 +204,8 @@ pub(crate) struct Prepared {
     rules: Option<crate::RuleSet>,
 }
 
-/// The tokens of a search text: split at whitespace, except inside double quotes, so
-/// `person:"Jane Doe"` is one token (issue #1449). An unclosed quote runs to the end of the text; a
-/// backslash is an ordinary character. One pass over the text, nothing allocated.
+/// The tokens of a search text ([`crate::search::words`]).
+#[cfg(test)]
 pub(crate) fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
@@ -229,11 +228,11 @@ pub(crate) fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Whether a search text has a film token (`film:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this build reads as a
-/// film constraint. A quoted phrase is literal text, as in [`token_matches`].
+/// film constraint. A quoted phrase is literal text.
 pub(crate) fn has_film_token(text: &str) -> bool {
-    search_tokens(text)
-        .filter(|t| !t.starts_with('"'))
-        .filter_map(|t| t.split_once(':'))
+    crate::search::words(text)
+        .map(|(_, word)| word.trim_start_matches(['(', '-']))
+        .filter_map(|word| word.split_once(':'))
         .any(|(field, _)| ["film", "filmstock", "filmcamera", "filmlens"].contains(&field.to_lowercase().as_str()))
 }
 
@@ -254,7 +253,9 @@ pub(crate) fn contains_lowered(hay: &str, needle: &str) -> bool {
     hay.to_lowercase().contains(needle)
 }
 
-/// Whether the word `t` (lower-cased) is in `p`, as a field of it or as plain text.
+/// Whether the word `t` (lower-cased) is in `p`, as a field of it or as plain text: what a search was before it could be more
+/// ([`crate::search`]), kept to tell that such a search finds the same photos.
+#[cfg(test)]
 pub(crate) fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
     // a token that starts with a quote is a phrase, even with a colon in it
     if let Some((field, quoted)) = t.split_once(':').filter(|_| !t.starts_with('"')) {
@@ -319,6 +320,14 @@ pub(crate) struct Hay<'a> {
     text: std::cell::OnceCell<crate::index::PhotoText>,
 }
 
+impl Prepared {
+    /// As the rules of a smart album ([`crate::search::Node::in_an_album`]).
+    pub(crate) fn of_an_album(mut self) -> Prepared {
+        self.search = self.search.in_an_album();
+        self
+    }
+}
+
 impl<'a> Hay<'a> {
     pub(crate) fn of(p: &'a Photo, cat: &'a Catalog) -> Self {
         Hay { p, cat, text: std::cell::OnceCell::new() }
@@ -328,7 +337,7 @@ impl<'a> Hay<'a> {
         self.text.get_or_init(|| crate::index::PhotoText::of(self.p))
     }
 
-    fn keyword(&self, value: &str, quoted: bool) -> bool {
+    pub(crate) fn keyword(&self, value: &str, quoted: bool) -> bool {
         self.p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, value))
             || (!value.is_empty()
                 && self.cat.matches_synonym(&self.p.meta.keywords, |s| {
@@ -340,7 +349,7 @@ impl<'a> Hay<'a> {
 
     /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
     /// is read from the fields themselves, for the joined text separates them with NUL.
-    fn contains(&self, t: &str) -> bool {
+    pub(crate) fn contains(&self, t: &str) -> bool {
         let direct = if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) };
         direct || self.cat.matches_synonym(&self.p.meta.keywords, |s| contains_lowered(s, t))
     }
@@ -513,9 +522,14 @@ impl Filter {
         self.missing.is_some() || self.rule_set.as_ref().is_some_and(|r| r.reads("missing"))
     }
 
-    /// Whether matches depend on the clock (only "in the last…" rules do).
+    /// Whether matches depend on the clock ("in the last…" rules do, and `last:30d` in the text).
     pub fn depends_on_now(&self) -> bool {
-        self.rule_set.as_ref().is_some_and(crate::RuleSet::depends_on_now)
+        self.rule_set.as_ref().is_some_and(crate::RuleSet::depends_on_now) || self.search().terms().iter().any(|term| term.depends_on_now())
+    }
+
+    /// What [`Filter::text`] asks for.
+    pub(crate) fn search(&self) -> crate::search::Node {
+        crate::search::Search::parse(&self.text).asked()
     }
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
@@ -526,7 +540,7 @@ impl Filter {
             &Prepared {
                 root: self.library_root(),
                 only: None,
-                tokens: self.tokens(),
+                search: self.search(),
                 lens: self.lens_lowered(),
                 film: self.film_lowered(),
                 rules: None,
@@ -540,7 +554,7 @@ impl Filter {
         Prepared {
             root: self.library_root(),
             only: None,
-            tokens: self.tokens(),
+            search: self.search(),
             lens: self.lens_lowered(),
             film: self.film_lowered(),
             rules: self.ordered_rules(cat),
@@ -564,7 +578,7 @@ impl Filter {
         Prepared {
             root: self.library_root(),
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
-            tokens: self.tokens(),
+            search: self.search(),
             lens: self.lens_lowered(),
             film: self.film_lowered(),
             rules: self.ordered_rules(cat),
@@ -581,11 +595,6 @@ impl Filter {
         [&self.film_stock, &self.film_camera, &self.film_lens].map(|w| w.as_deref().map(str::to_lowercase))
     }
 
-    /// The search words ([`search_tokens`]), lower-cased (as `str::to_lowercase` does, once per query, not once per photo).
-    fn tokens(&self) -> Vec<String> {
-        search_tokens(&self.text).map(str::to_lowercase).collect()
-    }
-
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
     pub(crate) fn library_root(&self) -> Option<String> {
         // as given: a folder may be named with spaces at its edge, and trimming would make it
@@ -596,7 +605,7 @@ impl Filter {
     /// [`Filter::matches`] with what [`Filter::prepare`] works out done already, so a query over a
     /// big library does that once, not once per photo.
     pub(crate) fn matches_in(&self, p: &Photo, cat: &Catalog, prepared: &Prepared) -> bool {
-        if p.deleted != self.deleted {
+        if p.deleted != self.deleted || cat.companion_of(p.id).is_some() {
             return false;
         }
         match &self.folder {
@@ -613,10 +622,10 @@ impl Filter {
         if self.rating_filters() && !self.rating_passes(p.rating) {
             return false;
         }
-        if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) || self.kind.is_some_and(|k| k != p.kind) {
+        if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) {
             return false;
         }
-        if self.jpeg_only && (p.kind != MediaKind::Image || !is_jpeg(p)) {
+        if self.kind.is_some_and(|k| !cat.any_file(p, |f| f.kind == k)) || (self.jpeg_only && !cat.any_file(p, is_jpeg)) {
             return false;
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
@@ -639,7 +648,8 @@ impl Filter {
         if self.only_none {
             return false;
         }
-        if !self.only.is_empty() && !prepared.only.as_ref().map_or_else(|| self.only.contains(&p.id), |only| only.contains(&p.id)) {
+        let named = |id: &PhotoId| prepared.only.as_ref().map_or_else(|| self.only.contains(id), |only| only.contains(id));
+        if !self.only.is_empty() && !named(&p.id) && !cat.companions(p.id).iter().any(named) {
             return false;
         }
         if let Some(want) = &self.merged {
@@ -703,11 +713,10 @@ impl Filter {
         {
             return false;
         }
-        if prepared.tokens.is_empty() {
+        if matches!(&prepared.search, crate::search::Node::All(terms) if terms.is_empty()) {
             return true;
         }
-        let hay = Hay::of(p, cat);
-        prepared.tokens.iter().all(|t| token_matches(p, t, &hay))
+        prepared.search.matches(p, cat, &Hay::of(p, cat))
     }
 
     /// Whether [`Filter::rating`] lets a photo with this rating through (when [`Filter::rating_filters`]).
@@ -735,8 +744,13 @@ impl Filter {
     }
 }
 
+/// A JPEG image.
 pub(crate) fn is_jpeg(p: &Photo) -> bool {
-    p.format.eq_ignore_ascii_case("jpeg") || p.format.eq_ignore_ascii_case("jpg")
+    p.kind == MediaKind::Image && has_jpeg_format(&p.format)
+}
+
+pub(crate) fn has_jpeg_format(format: &str) -> bool {
+    format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg")
 }
 
 #[cfg(test)]
@@ -855,7 +869,7 @@ impl Catalog {
             }
         }
         if let Some(album) = self.custom_order(filter, sort) {
-            let mut ids: Vec<PhotoId> = self.album_photo_order(album);
+            let mut ids: Vec<PhotoId> = self.all_shown_for(self.album_photo_order(album));
             ids.retain(|id| columns.row_of(*id).is_some_and(|row| rows.take(row)));
             // (photos kept from elsewhere have no place in the album's order: after it)
             ids.extend(rows.iter().filter_map(|row| columns.id_at(row)));
@@ -886,7 +900,7 @@ impl Catalog {
     /// Where each photo of the album sits in its Custom Order, when that decides ([`Catalog::custom_order`]).
     pub(crate) fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
         let album = self.custom_order(filter, sort)?;
-        Some(self.album_photo_order(album).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
+        Some(self.all_shown_for(self.album_photo_order(album)).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.

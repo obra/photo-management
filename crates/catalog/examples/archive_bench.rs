@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use lightcraft_catalog::tally::AlbumTally;
 use lightcraft_catalog::{
-    Album, AlbumId, Catalog, Filter, Flag, FsStore, GroupBy, Journal, Listing, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source,
+    Album, AlbumId, Catalog, Filter, Flag, FsStore, GroupBy, Journal, LibrarySettings, Listing, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source,
+    StopHint,
 };
 
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -56,6 +57,22 @@ const BODIES: &[(&str, &str, &str, u32, u32, u64)] = &[
     ("SONY ILCE-1", "FE 200-600mm F5.6-6.3 G OSS", "ARW", 8640, 5760, 30),
     ("Apple iPhone 14 Pro", "iPhone 14 Pro back triple camera 6.86mm f/1.78", "JPEG", 4032, 3024, 1),
 ];
+
+/// The JPEG that came with `raw`.
+fn beside(raw: &Photo, id: u64) -> Photo {
+    let as_jpeg = |name: &str| name.replace(".NEF", ".JPG");
+    let mut p = raw.clone();
+    p.id = PhotoId(id);
+    p.file_name = as_jpeg(&p.file_name);
+    if let Source::File { path } = &mut p.source {
+        *path = as_jpeg(path);
+    }
+    p.kind = MediaKind::Image;
+    p.format = "JPEG".into();
+    p.file_size /= 5;
+    p.content_hash = Some(format!("{:032x}", lightcraft_catalog::mix64(id)));
+    p
+}
 
 /// The archive's photos: shoots on some days of twenty years, in capture order.
 fn archive(n: u64) -> Vec<Photo> {
@@ -115,7 +132,10 @@ fn archive(n: u64) -> Vec<Photo> {
                     1..=5 => Flag::Reject,
                     _ => Flag::None,
                 };
+                // (one of the bodies was set to write a JPEG beside each raw)
+                let jpeg = (body.0.ends_with("D750") && (out.len() as u64) + 1 < n).then(|| beside(&p, i + 2));
                 out.push(p);
+                out.extend(jpeg);
                 s += 1;
             }
         }
@@ -241,6 +261,7 @@ fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
     let smart = serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": 3}, {"field": "camera", "op": "contains", "value": "sony"},
         {"field": "captureDate", "op": "after", "value": "2015"}]});
     first_and_again(cat, "query_rules", &rules(smart)?, &sort);
+    searches(cat, mid(&view)?, &sort)?;
     time("count_rejects", || cat.count(&Filter { flag: Some(Flag::Reject), ..Default::default() }));
     time("date_groups", || cat.date_groups());
     time("date_runs", || cat.date_runs(&view, SortKey::CaptureDate, GroupBy::Day));
@@ -253,7 +274,7 @@ fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
     mem("queried");
 
     // culling: one flag change and what the view has to do to follow it
-    let mid = view.get(view.len() / 2).copied().ok_or("empty archive")?;
+    let mid = mid(&view)?;
     let mut k = 0u32;
     time("flag_one_apply", || {
         k += 1;
@@ -288,6 +309,62 @@ fn queries(cat: &mut Catalog, n: u64) -> Res<()> {
     })?;
     followed(cat, mid, burst.first().copied().ok_or("empty archive")?)?;
     mem("culled");
+    Ok(())
+}
+
+fn mid(view: &[PhotoId]) -> Res<PhotoId> {
+    Ok(view.get(view.len() / 2).copied().ok_or("empty archive")?)
+}
+
+/// Stops, pairs, the search language and what is counted for a list.
+fn searches(cat: &mut Catalog, mid: PhotoId, sort: &Sort) -> Res<()> {
+    let all = Filter::default();
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    let stops = once("stops_first", || cat.stops());
+    println!("size stops {} of {} photos, {} stacks", stops.len(), stops.photos(), stops.stacks());
+    drop(stops);
+    mem("stops");
+    let mut k = 0u8;
+    let mut edit = |what: &str, op: &dyn Fn(u8) -> Op| -> Res<()> {
+        time(what, || {
+            k += 1;
+            cat.apply(op(k % 2)).map(|_| cat.stops().len())
+        })?;
+        Ok(())
+    };
+    edit("stops_after_a_flag", &|k| Op::SetFlag { id: mid, flag: if k == 0 { Flag::Pick } else { Flag::None } })?;
+    edit("stops_after_a_rename", &|k| Op::SetFile {
+        id: mid,
+        file_name: format!("moved_{k}.CR2"),
+        source: Source::File { path: format!("/Volumes/Archive/moved_{k}.CR2") },
+    })?;
+    let hint = |k: u8| if k == 0 { StopHint::Break } else { StopHint::Join };
+    edit("stops_after_a_split", &|k| Op::SetStopHint { id: mid, hint: hint(k) })?;
+    edit("stops_after_a_capture_time", &|k| Op::SetCaptured { id: mid, captured: Some(format!("20{}6-05-14T10:00:00", k)) })?;
+
+    let pairs = |pairs| Op::SetLibrarySettings { settings: LibrarySettings { pairs, ..Default::default() } };
+    let shown = cat.count(&all);
+    cat.apply(pairs(false))?;
+    println!("size companions {}", cat.count(&all) - shown);
+    once("pair_all", || cat.apply(pairs(true)))?;
+    time("companion_of_1000", || (1..=1000).filter(|id| cat.companion_of(PhotoId(id * 900)).is_some()).count());
+
+    for (name, words) in [
+        ("query_compound", "(picks OR rating:4+) date:2009..2016 camera:nikon,canon iso:400..1600 -keyword:places"),
+        ("query_or_of_words", "\"subject 42\" OR img_4242 OR lens:85mm"),
+        ("query_burst", "burst:10+ undecided"),
+        ("query_folder", "folder:2016 -has:gps"),
+        ("query_has_jpeg", "has:raw has:jpeg"),
+    ] {
+        let found = first_and_again(cat, name, &text(words), sort);
+        println!("size {name} {}", found.len());
+    }
+    time("read_search", || cat.read_search("picks date:2016 camera:d750 -keyword:travel (rating:3+ OR burst:10+)"));
+    time("complete_search_word", || cat.complete_search("subj", 4, 10));
+    time("complete_search_date", || cat.complete_search("date:2016", 9, 10));
+    let shown = text("undecided");
+    time("tallies", || cat.tallies(&all, &shown));
+    time("calendar", || cat.calendar(&all));
     Ok(())
 }
 

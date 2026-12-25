@@ -812,10 +812,10 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
-            Op::SetStopHint { .. } | Op::SetFileFacts { .. } => 1001,
+            Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::SetLibrarySettings { .. } => 1001,
         }
     }
-    /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`; v30: `DevelopSettings.infrared`.
+    /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`, and `Catalog.settings`; v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
     /// v27: `Photo.dng_origin`.

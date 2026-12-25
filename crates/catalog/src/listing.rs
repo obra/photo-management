@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use crate::columns::order::{reads, rearrange};
 use crate::rules::{Rule, album_rule_id, missing_key};
+use crate::search::terms::{Quantity, albums};
+use crate::search::{Node, Term};
 use crate::{Album, AlbumId, Aspects, Catalog, Filter, Photo, PhotoId, RuleSet, Sort, StackId};
 
 /// The most photos an edit may touch for a list to follow it photo by photo; past that a query is as quick.
@@ -82,6 +84,7 @@ pub struct Listing {
     kept: bool,
     /// The catalog's when the list was right.
     revision: u64,
+    outside: Outside,
     /// The query's photos.
     found: Arc<Vec<PhotoId>>,
     /// …as shown, with the stacks arranged.
@@ -91,7 +94,7 @@ pub struct Listing {
 impl Listing {
     /// The photos of `cat` that match `filter`, in `sort` order; with `stacked`, as [`Catalog::arrange_stacks`] shows them.
     pub fn of(cat: &Catalog, filter: Filter, sort: Sort, stacked: bool) -> Listing {
-        let mut list = Listing { filter, sort, stacked, kept: false, revision: cat.revision, found: Arc::default(), shown: Arc::default() };
+        let mut list = Listing { filter, sort, stacked, kept: false, revision: cat.revision, outside: Outside::default(), found: Arc::default(), shown: Arc::default() };
         list.work_out(cat, None);
         list
     }
@@ -121,11 +124,12 @@ impl Listing {
     /// passes without one, ask for a new list.
     pub fn refresh(&mut self, cat: &Catalog, within: Option<&Filter>) -> Refreshed {
         let let_go = self.kept && within.is_none();
-        if self.revision == cat.revision && !let_go {
+        let same = self.filter.outside(cat) == self.outside;
+        if self.revision == cat.revision && same && !let_go {
             return Refreshed::Same;
         }
         self.kept = within.is_some();
-        let followed = if let_go { None } else { self.patch(cat, within) };
+        let followed = if let_go || !same { None } else { self.patch(cat, within) };
         match followed {
             Some(patch) => {
                 self.revision = cat.revision;
@@ -146,6 +150,7 @@ impl Listing {
         self.found = Arc::new(found);
         self.shown = if self.stacked && cat.stacks().next().is_some() { Arc::new(cat.arrange_stacks(&self.found)) } else { self.found.clone() };
         self.revision = cat.revision;
+        self.outside = self.filter.outside(cat);
     }
 
     /// Follow the ops since; what changed in the photos shown. `None`: they can't be followed, and nothing was changed.
@@ -404,14 +409,15 @@ impl Sort {
 impl Filter {
     /// What of a photo decides whether it matches: one of which nothing of this changed matches as before
     /// ([`Catalog::photos_to_ask_since`]). An album's or a rule's own reads are among them; what changes with the clock
-    /// is not ([`Filter::depends_on_clock`]).
+    /// is not ([`Filter::depends_on_clock`]), nor what a search can ask that is no photo's own: how large its stack is, which
+    /// import was the last, what the albums are called. A [`Listing`] sees to those.
     pub fn reads(&self, cat: &Catalog) -> Aspects {
         let mut seen = HashSet::new();
-        self.reads_past(cat, &mut seen)
+        self.reads_past(cat, &mut seen, false)
     }
 
-    /// [`Filter::reads`], without the smart albums `seen`, which are counted in already.
-    fn reads_past(&self, cat: &Catalog, seen: &mut HashSet<AlbumId>) -> Aspects {
+    /// [`Filter::reads`], without the smart albums `seen`, which are counted in already. `inside`: as the rules of an album.
+    fn reads_past(&self, cat: &Catalog, seen: &mut HashSet<AlbumId>, inside: bool) -> Aspects {
         let film = self.film_stock.is_some() || self.film_camera.is_some() || self.film_lens.is_some();
         let dated = self.date.is_some() || self.date_from.is_some() || self.date_to.is_some();
         let asked = [
@@ -430,8 +436,12 @@ impl Filter {
         if let Some(field) = &self.missing {
             all = all.with(missing_reads(field));
         }
-        for token in crate::query::search_tokens(&self.text) {
-            all = all.with(token_reads(token));
+        let search = if inside { self.search().in_an_album() } else { self.search() };
+        for term in search.terms() {
+            all = all.with(term.reads());
+        }
+        for album in search.smart_albums(cat) {
+            all = all.with(album_reads(album, cat, seen));
         }
         if let Some(album) = self.album {
             all = all.with(album_reads(album, cat, seen));
@@ -444,38 +454,60 @@ impl Filter {
 
     /// Whether what matches changes with the clock, in the filter's own rules or those of a smart album it leads to.
     pub fn depends_on_clock(&self, cat: &Catalog) -> bool {
-        let mut seen = HashSet::new();
-        let mut next: Vec<&Filter> = vec![self];
+        self.and_its_albums(cat).into_iter().any(Filter::depends_on_now)
+    }
+
+    /// The filter and those of the smart albums it leads to, each once.
+    fn and_its_albums<'a>(&'a self, cat: &'a Catalog) -> Vec<&'a Filter> {
+        let mut seen: HashSet<AlbumId> = HashSet::new();
+        let (mut found, mut next) = (Vec::new(), vec![self]);
+        // (inside an album a name finds no smart one)
+        let mut named = self.search().smart_albums(cat);
         while let Some(f) = next.pop() {
-            if f.depends_on_now() {
-                return true;
-            }
-            next.extend(f.albums_tested().into_iter().filter(|a| seen.insert(*a)).filter_map(|a| cat.album(a)?.smart.as_deref()));
+            let tested = f.albums_tested().into_iter().chain(std::mem::take(&mut named));
+            next.extend(tested.filter(|a| seen.insert(*a)).filter_map(|a| cat.album(a)?.smart.as_deref()));
+            found.push(f);
         }
-        false
+        found
+    }
+
+    /// What it depends on that is no photo's own.
+    pub(crate) fn outside(&self, cat: &Catalog) -> Outside {
+        Outside::of(self.and_its_albums(cat).into_iter().map(Filter::search), cat)
+    }
+}
+
+/// What a filter can ask about that changes for a photo without the photo changing. A list or a count made when it was
+/// otherwise has to be made anew.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Outside {
+    /// [`Catalog::stops_generation`], for a filter that asks how large a stack is.
+    stops: Option<u64>,
+    /// The number of the last import, for one that asks for that.
+    import: Option<u32>,
+    /// The albums it finds by their names.
+    albums: Vec<AlbumId>,
+}
+
+impl Outside {
+    pub(crate) fn of(searches: impl Iterator<Item = Node>, cat: &Catalog) -> Outside {
+        let mut out = Outside::default();
+        for node in searches {
+            for term in node.terms() {
+                match term {
+                    Term::Number(Quantity::Burst, _) => out.stops = out.stops.or_else(|| Some(cat.stops_generation())),
+                    Term::LastImport => out.import = out.import.or_else(|| cat.last_import()),
+                    Term::Album { names, smart } => out.albums.extend(albums(names, *smart, cat).map(|a| a.id)),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 }
 
 /// What says whether a photo is edited: its settings, beside those its file gives it.
-const EDITS: Aspects = Aspects::DEVELOP.with(Aspects::META).with(Aspects::FILE);
-/// The texts a word is looked for in, and the keyword list's synonyms.
-const WORDS: Aspects = Aspects::META.with(Aspects::FILE).with(Aspects::KEYWORDS).with(Aspects::KEYWORD_LIST);
-
-fn token_reads(token: &str) -> Aspects {
-    let token = token.to_lowercase();
-    let Some((field, _)) = token.split_once(':').filter(|_| !token.starts_with('"')) else { return WORDS };
-    match field {
-        "rating" | "stars" => Aspects::RATING,
-        "flag" => Aspects::FLAG,
-        "label" | "color" => Aspects::LABEL,
-        "type" | "kind" | "name" | "file" => Aspects::FILE,
-        "edited" => EDITS,
-        "date" => Aspects::CAPTURED,
-        "copy" | "virtual" => Aspects::NONE,
-        // (the other fields are of the metadata; no field is a word)
-        _ => WORDS,
-    }
-}
+pub(crate) const EDITS: Aspects = Aspects::DEVELOP.with(Aspects::META).with(Aspects::FILE);
 
 fn missing_reads(field: &str) -> Aspects {
     match missing_key(field) {
@@ -488,7 +520,7 @@ fn missing_reads(field: &str) -> Aspects {
 
 fn album_reads(album: AlbumId, cat: &Catalog, seen: &mut HashSet<AlbumId>) -> Aspects {
     let smart = cat.album(album).filter(|_| seen.insert(album)).and_then(|a: &Album| a.smart.as_deref());
-    smart.map_or(Aspects::ALBUM, |f| f.reads_past(cat, seen).with(Aspects::ALBUM))
+    smart.map_or(Aspects::ALBUM, |f| f.reads_past(cat, seen, true).with(Aspects::ALBUM))
 }
 
 fn rules_read(rules: &RuleSet, cat: &Catalog, seen: &mut HashSet<AlbumId>) -> Aspects {

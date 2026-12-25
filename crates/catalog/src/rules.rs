@@ -1305,8 +1305,26 @@ fn file_path_matches_slow(op: &str, path: &str, value: &Value) -> bool {
     }
 }
 
+/// What a rule can ask of a photo's file: of a raw with its JPEG, either file may be the one that is so.
+const FILE_FIELDS: [&str; 5] = ["kind", "format", "extension", "fileName", "filePath"];
+
 impl Rule {
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
+        let own = self.matches_file(p, cat);
+        let Rule::Field { field, op, .. } = self else { return own };
+        if !FILE_FIELDS.contains(&field.as_str()) {
+            return own;
+        }
+        // (one that says what a file is not has to be so of both)
+        let of_both = matches!(op.as_str(), "isNot" | "notContains" | "isEmpty");
+        if own != of_both {
+            return own;
+        }
+        let others = cat.companions(p.id).iter().filter_map(|id| cat.photo(*id)).any(|p| self.matches_file(p, cat) != of_both);
+        others != of_both
+    }
+
+    fn matches_file(&self, p: &Photo, cat: &Catalog) -> bool {
         let (field, op, value) = match self {
             Rule::Group { group } => return group.matches(p, cat),
             Rule::Field { field, op, value } => (field.as_str(), op.as_str(), value),

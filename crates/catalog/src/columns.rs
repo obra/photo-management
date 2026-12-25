@@ -15,6 +15,7 @@
 //! itself is asked.
 
 mod count;
+pub(crate) mod facts;
 pub(crate) mod order;
 pub(crate) mod sift;
 #[cfg(test)]
@@ -25,7 +26,9 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) use count::in_library;
 pub use count::{GearCounts, LibraryCounts};
+use facts::Facts;
 
+use crate::pairs::{Folders, Pairs};
 use crate::{Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId, Source, StackId};
 
 /// Rows in a chunk. A multiple of 64: a chunk's rows are whole words of a [`Rows`].
@@ -71,6 +74,13 @@ pub(crate) mod tag {
     pub(crate) const FILE: u32 = 1 << 25;
     /// The file's path doesn't end in a plain name, so its folder doesn't say what it is in.
     pub(crate) const ODD_PATH: u32 = 1 << 26;
+    /// The file is a JPEG or a HEIF, as cameras write them beside a raw.
+    pub(crate) const PICTURE: u32 = 1 << 27;
+    /// The photo is one of a pair ([`crate::pairs`]): the raw, or, with [`COMPANION`], what goes with it.
+    pub(crate) const PAIRED: u32 = 1 << 28;
+    /// The photo goes with a raw and isn't shown or counted.
+    pub(crate) const COMPANION: u32 = 1 << 29;
+    pub(crate) const PAIR: u32 = PAIRED | COMPANION;
 }
 
 /// A capture or import time as a number that sorts as the time does: year, month, day, hour, minute, second and the
@@ -81,9 +91,9 @@ pub(crate) type TimeKey = u64;
 pub(crate) const YEAR_AT: u32 = 50;
 pub(crate) const MONTH_AT: u32 = 46;
 pub(crate) const DAY_AT: u32 = 41;
-const HOUR_AT: u32 = 36;
-const MINUTE_AT: u32 = 30;
-const SECOND_AT: u32 = 24;
+pub(crate) const HOUR_AT: u32 = 36;
+pub(crate) const MINUTE_AT: u32 = 30;
+pub(crate) const SECOND_AT: u32 = 24;
 /// The day of a [`TimeKey`] and what is above it.
 pub(crate) const fn day_of(key: TimeKey) -> u64 {
     key >> DAY_AT
@@ -289,7 +299,6 @@ impl Pool {
         self.texts.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn get(&self, number: u32) -> &str {
         self.texts.get(number as usize).map_or("", |t| t)
     }
@@ -324,6 +333,10 @@ pub(crate) struct Pools {
     pub(crate) folder: Arc<Pool>,
     /// All keywords of a photo, each followed by [`SEP`].
     pub(crate) keywords: Arc<Pool>,
+    /// Which camera took it ([`facts::body`]).
+    pub(crate) body: Arc<Pool>,
+    /// City, state, country and location, each followed by [`SEP`].
+    pub(crate) place: Arc<Pool>,
 }
 
 /// The parts of a [`Pools::gear`] or [`Pools::keywords`] text.
@@ -331,22 +344,53 @@ pub(crate) fn parts(text: &str) -> impl Iterator<Item = &str> {
     text.split_terminator(SEP)
 }
 
-/// What the columns have of one photo, but its stack and its own text.
+/// What the columns have of one photo, but its stack, its pair and its own text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Row {
-    id: PhotoId,
-    tags: u32,
-    captured: TimeKey,
+pub(crate) struct Row {
+    pub(crate) id: PhotoId,
+    pub(crate) tags: u32,
+    pub(crate) captured: TimeKey,
     imported: TimeKey,
     name: u128,
-    folder: u32,
-    gear: u32,
+    pub(crate) folder: u32,
+    pub(crate) gear: u32,
     keywords: u32,
+    pub(crate) body: u32,
+    place: u32,
+    pub(crate) facts: Facts,
 }
 
 impl Row {
     fn empty(id: PhotoId) -> Row {
-        Row { id, tags: 0, captured: 0, imported: 0, name: 0, folder: 0, gear: 0, keywords: 0 }
+        Row {
+            id,
+            tags: 0,
+            captured: 0,
+            imported: 0,
+            name: 0,
+            folder: 0,
+            gear: 0,
+            keywords: 0,
+            body: 0,
+            place: 0,
+            facts: Facts::NONE,
+        }
+    }
+}
+
+/// The numbers of the repeated texts the last photo had, which the next one mostly has too.
+#[derive(Clone, Copy, Default)]
+struct Near {
+    gear: u32,
+    keywords: u32,
+    folder: u32,
+    body: u32,
+    place: u32,
+}
+
+impl From<Row> for Near {
+    fn from(r: Row) -> Near {
+        Near { gear: r.gear, keywords: r.keywords, folder: r.folder, body: r.body, place: r.place }
     }
 }
 
@@ -361,7 +405,13 @@ pub(crate) struct Chunk {
     pub(crate) folder: Vec<u32>,
     pub(crate) gear: Vec<u32>,
     pub(crate) keywords: Vec<u32>,
+    pub(crate) body: Vec<u32>,
+    pub(crate) place: Vec<u32>,
+    /// What says how a photo was taken, in columns of numbers.
+    pub(crate) facts: facts::Columns,
     pub(crate) stack: Vec<StackId>,
+    /// The row of the photo it is paired with ([`tag::PAIRED`]): of a raw, the first of its companions.
+    pub(crate) partner: Vec<u32>,
     /// The texts a search looks through that are a photo's own, in lower case, one photo after the other: file name,
     /// title, caption, location and the people's names, with a [`SEP`] between them and one after the last.
     pub(crate) text: String,
@@ -374,7 +424,7 @@ impl Chunk {
         self.ids.len()
     }
 
-    fn row(&self, i: usize) -> Option<Row> {
+    pub(crate) fn row(&self, i: usize) -> Option<Row> {
         Some(Row {
             id: *self.ids.get(i)?,
             tags: *self.tags.get(i)?,
@@ -384,15 +434,13 @@ impl Chunk {
             folder: *self.folder.get(i)?,
             gear: *self.gear.get(i)?,
             keywords: *self.keywords.get(i)?,
+            body: *self.body.get(i)?,
+            place: *self.place.get(i)?,
+            facts: self.facts.at(i)?,
         })
     }
 
     fn set(&mut self, i: usize, row: Row) {
-        fn put<T>(column: &mut [T], i: usize, v: T) {
-            if let Some(at) = column.get_mut(i) {
-                *at = v;
-            }
-        }
         put(&mut self.ids, i, row.id);
         put(&mut self.tags, i, row.tags);
         put(&mut self.captured, i, row.captured);
@@ -401,6 +449,17 @@ impl Chunk {
         put(&mut self.folder, i, row.folder);
         put(&mut self.gear, i, row.gear);
         put(&mut self.keywords, i, row.keywords);
+        put(&mut self.body, i, row.body);
+        put(&mut self.place, i, row.place);
+        self.facts.set(i, row.facts);
+    }
+
+    /// Row `i` has these [`tag::PAIR`] tags, and the photo in row `partner` with it.
+    pub(crate) fn set_pair(&mut self, i: usize, tags: u32, partner: u32) {
+        put(&mut self.partner, i, partner);
+        if let Some(t) = self.tags.get_mut(i) {
+            *t = *t & !tag::PAIR | tags;
+        }
     }
 
     /// Add a row whose text is what was pushed to `text` since the last one.
@@ -413,7 +472,11 @@ impl Chunk {
         self.folder.push(row.folder);
         self.gear.push(row.gear);
         self.keywords.push(row.keywords);
+        self.body.push(row.body);
+        self.place.push(row.place);
+        self.facts.push(row.facts);
         self.stack.push(NO_STACK);
+        self.partner.push(0);
         self.ends.push(u32::try_from(self.text.len()).unwrap_or(u32::MAX));
     }
 
@@ -439,11 +502,20 @@ impl Chunk {
     }
 }
 
+fn put<T>(column: &mut [T], i: usize, v: T) {
+    if let Some(at) = column.get_mut(i) {
+        *at = v;
+    }
+}
+
 /// See the [module](self) docs.
 #[derive(Clone, Default)]
 pub(crate) struct Columns {
     pub(crate) chunks: Vec<Arc<Chunk>>,
     pub(crate) pools: Pools,
+    pub(crate) folders: Arc<Folders>,
+    /// Which photos are one with another, unless the library keeps them apart.
+    pub(crate) pairs: Option<Pairs>,
     len: usize,
     /// Told apart from the columns made before or after a rebuild, which number the rows anew.
     pub(crate) generation: u64,
@@ -458,8 +530,7 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 #[derive(Default)]
 struct Reader {
     joined: String,
-    /// The numbers the last photo had.
-    near: (u32, u32, u32),
+    near: Near,
 }
 
 /// See [`Columns::finder`]. Photos beside each other in a list mostly have their rows in one chunk.
@@ -544,15 +615,20 @@ impl Reader {
         let own = [&p.file_name, &m.title, &m.caption, &m.location].into_iter().map(String::as_str);
         let mut odd_text = own.chain(people.iter().copied()).any(|t| t.contains(SEP));
         odd_text |= self.join([&m.camera, &m.lens, &m.film_stock, &m.film_camera, &m.film_lens, &p.format].into_iter().map(String::as_str));
-        let gear = number(&mut pools.gear, &self.joined, self.near.0);
+        let gear = number(&mut pools.gear, &self.joined, self.near.gear);
         odd_text |= self.join(m.keywords.iter().map(String::as_str));
-        let keywords = number(&mut pools.keywords, &self.joined, self.near.1);
+        let keywords = number(&mut pools.keywords, &self.joined, self.near.keywords);
+        odd_text |= self.join([&m.city, &m.state, &m.country, &m.location].into_iter().map(String::as_str));
+        let place = number(&mut pools.place, &self.joined, self.near.place);
+        self.joined.clear();
+        facts::body(p, &mut self.joined);
+        let body = number(&mut pools.body, &self.joined, self.near.body);
         let (folder, plain) = match &p.source {
             Source::File { path } => folder_part(path),
             Source::Demo { .. } => ("", true),
         };
-        let folder = number(&mut pools.folder, folder, self.near.2);
-        self.near = (gear, keywords, folder);
+        let folder = number(&mut pools.folder, folder, self.near.folder);
+        self.near = Near { gear, keywords, folder, body, place };
 
         let name = NameKey::of(&p.file_name);
         let captured = p.captured.as_deref();
@@ -568,9 +644,22 @@ impl Reader {
             (odd_text, tag::ODD_TEXT),
             (matches!(p.source, Source::File { .. }), tag::FILE),
             (!plain, tag::ODD_PATH),
+            (p.kind == MediaKind::Image && facts::is_picture(&p.format), tag::PICTURE),
         ];
         let tags = marks.into_iter().filter(|(on, _)| *on).fold(tag::LIVE | own_tags(p), |all, (_, t)| all | t);
-        Row { id: p.id, tags, captured: time_key(captured), imported: time_key(Some(&p.imported)), name: name.key, folder, gear, keywords }
+        Row {
+            id: p.id,
+            tags,
+            captured: time_key(captured),
+            imported: time_key(Some(&p.imported)),
+            name: name.key,
+            folder,
+            gear,
+            keywords,
+            body,
+            place,
+            facts: Facts::of(p),
+        }
     }
 }
 
@@ -648,6 +737,10 @@ impl Columns {
             out.take_in(chunks, &pools);
         }
         out.restack(cat);
+        Folders::follow(&mut out.folders, &out.pools.folder);
+        if cat.settings.pairs {
+            out.pair();
+        }
         log::info!("catalog: columns of {} photos made in {:.1} ms", cat.photos.len(), t.elapsed().as_secs_f64() * 1e3);
         out
     }
@@ -658,6 +751,8 @@ impl Columns {
         let gear = renumber(&pools.gear, &mut self.pools.gear);
         let folder = renumber(&pools.folder, &mut self.pools.folder);
         let keywords = renumber(&pools.keywords, &mut self.pools.keywords);
+        let body = renumber(&pools.body, &mut self.pools.body);
+        let place = renumber(&pools.place, &mut self.pools.place);
         let apply = |column: &mut [u32], numbers: &[u32]| {
             for n in column {
                 *n = numbers.get(*n as usize).copied().unwrap_or(*n);
@@ -667,6 +762,8 @@ impl Columns {
             apply(&mut c.gear, &gear);
             apply(&mut c.folder, &folder);
             apply(&mut c.keywords, &keywords);
+            apply(&mut c.body, &body);
+            apply(&mut c.place, &place);
             self.chunks.push(Arc::new(c));
         }
     }
@@ -753,12 +850,25 @@ impl Columns {
         }
     }
 
-    /// Photo `id` is `p` now (`None`: it is gone). `false`: there is no place for it, and the columns have to be made anew.
-    fn refresh(&mut self, id: PhotoId, p: Option<&Photo>) -> bool {
+    /// Photo `id` is `p` now (`None`: it is gone). The photos (`id` may be one) that are paired otherwise for it go to
+    /// `paired`. `false`: there is no place for it, and the columns have to be made anew.
+    fn refresh(&mut self, id: PhotoId, p: Option<&Photo>, paired: &mut Vec<PhotoId>) -> bool {
+        let was = self.member(id);
+        if !self.put(id, p) {
+            return false;
+        }
+        Folders::follow(&mut self.folders, &self.pools.folder);
+        self.pair_anew(id, was, paired);
+        true
+    }
+
+    fn put(&mut self, id: PhotoId, p: Option<&Photo>) -> bool {
         let Some(row) = self.row_of(id) else { return p.is_none_or(|p| self.append(p)) };
-        let near = self.chunks.get(row / ROWS).and_then(|c| c.row(row % ROWS)).map_or((0, 0, 0), |r| (r.gear, r.keywords, r.folder));
+        let was = self.chunks.get(row / ROWS).and_then(|c| c.row(row % ROWS));
         let mut text = String::new();
-        let now = p.map_or(Row::empty(id), |p| Reader { near, ..Default::default() }.read(p, &mut self.pools, &mut text));
+        let mut now = p.map_or(Row::empty(id), |p| Reader { near: was.map_or(Near::default(), Near::from), ..Default::default() }.read(p, &mut self.pools, &mut text));
+        // (which pair it is in is found out next)
+        now.tags |= was.map_or(0, |was| was.tags & tag::PAIR);
         if let Some(chunk) = self.chunks.get_mut(row / ROWS) {
             // (an edit that changes nothing here, such as a slider's, copies no chunk a worker holds)
             if chunk.row(row % ROWS) != Some(now) || chunk.text_of(row % ROWS) != text {
@@ -784,7 +894,7 @@ impl Columns {
                 (last.0 + 1..p.id.0).for_each(|id| self.push(Row::empty(PhotoId(id)), ""));
             }
         }
-        let near = self.chunks.last().and_then(|c| c.row(c.len().checked_sub(1)?)).map_or((0, 0, 0), |r| (r.gear, r.keywords, r.folder));
+        let near = self.chunks.last().and_then(|c| c.row(c.len().checked_sub(1)?)).map_or(Near::default(), Near::from);
         let mut text = String::new();
         let row = Reader { near, ..Default::default() }.read(p, &mut self.pools, &mut text);
         self.push(row, &text);
@@ -815,7 +925,11 @@ fn read_chunk(slots: &[(PhotoId, Option<&Photo>)], pools: &mut Pools, reader: &m
         folder: Vec::with_capacity(n),
         gear: Vec::with_capacity(n),
         keywords: Vec::with_capacity(n),
+        body: Vec::with_capacity(n),
+        place: Vec::with_capacity(n),
+        facts: facts::Columns::with_capacity(n),
         stack: Vec::with_capacity(n),
+        partner: Vec::with_capacity(n),
         text: String::with_capacity(n * 16),
         ends: Vec::with_capacity(n),
     };
@@ -876,11 +990,14 @@ pub(crate) fn bits(mut word: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// The catalog's [`Columns`], made when first asked for, and the orders last worked out from them ([`order`]).
+/// The catalog's [`Columns`], made when first asked for, and what was last worked out from them: the orders ([`order`]) and
+/// the stops ([`crate::stops`]).
 #[derive(Default)]
 pub(crate) struct Kept {
     columns: OnceLock<Columns>,
     pub(crate) orders: order::Orders,
+    pub(crate) stops: crate::stops::Kept,
+    last_import: count::LastImport,
     /// The photos the op being applied touched, whose rows are out of date until it is done.
     stale: Vec<PhotoId>,
 }
@@ -888,7 +1005,7 @@ pub(crate) struct Kept {
 /// A copy shares the chunks.
 impl Clone for Kept {
     fn clone(&self) -> Self {
-        Kept { columns: self.columns.clone(), orders: self.orders.clone(), stale: self.stale.clone() }
+        Kept { columns: self.columns.clone(), orders: self.orders.clone(), stops: self.stops.clone(), last_import: Default::default(), stale: self.stale.clone() }
     }
 }
 
@@ -906,6 +1023,13 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Kept {
+    /// The raw photo `id` is the companion of, as far as that is worked out.
+    pub(crate) fn raw_of(&self, id: PhotoId) -> Option<PhotoId> {
+        let columns = self.columns.get()?;
+        let row = columns.row_of(id).filter(|row| columns.tags_at(*row) & tag::COMPANION != 0)?;
+        columns.id_at(columns.partner_at(row))
+    }
+
     /// The op being applied changes, adds or removes photo `id`.
     pub(crate) fn touched(&mut self, id: PhotoId) {
         if self.columns.get().is_some() {
@@ -936,12 +1060,28 @@ impl Kept {
         }
     }
 
-    /// Bring the rows of the photos an op touched up to date with `photos`.
-    pub(crate) fn settle(&mut self, photos: &std::collections::BTreeMap<PhotoId, Arc<Photo>>) {
+    /// Bring the rows of the photos an op touched up to date with `photos`. Gives the photos that are paired otherwise now;
+    /// `None` when that is not known, as the columns have to be made anew.
+    pub(crate) fn settle(&mut self, photos: &std::collections::BTreeMap<PhotoId, Arc<Photo>>) -> Option<Vec<PhotoId>> {
+        let mut paired = Vec::new();
         for id in std::mem::take(&mut self.stale) {
-            let Some(columns) = self.columns.get_mut() else { return };
-            if !columns.refresh(id, photos.get(&id).map(|p| &**p)) {
+            let Some(columns) = self.columns.get_mut() else { return None };
+            if !columns.refresh(id, photos.get(&id).map(|p| &**p), &mut paired) {
                 self.columns.take();
+                return None;
+            }
+        }
+        paired.sort_unstable();
+        paired.dedup();
+        Some(paired)
+    }
+
+    /// The library keeps the files of a press together from now on, or apart.
+    pub(crate) fn pair_again(&mut self, together: bool) {
+        if let Some(columns) = self.columns.get_mut() {
+            columns.unpair();
+            if together {
+                columns.pair();
             }
         }
     }

@@ -1,7 +1,7 @@
 //! The columns say what the photos say. What a query was before them, every photo asked by [`Filter::matches_in`] and the
 //! ones that match put in order by [`Sort::order`], is kept here to compare with, over libraries, filters, rules and
 //! edits made at random from values that are hard on a shortcut: times that are none, names that differ in case or in
-//! zeros, paths written in odd ways, text in other scripts, a NUL.
+//! zeros, paths written in odd ways, text in other scripts, a NUL, files beside each other that are a pair, or nearly.
 
 use lightcraft_meta::{Rect, Region, RegionKind};
 use proptest::prelude::*;
@@ -28,7 +28,7 @@ impl Dice {
         self.roll(n) == 0
     }
 
-    fn text(&mut self, from: &[&str]) -> String {
+    pub(crate) fn text(&mut self, from: &[&str]) -> String {
         self.of(from).to_string()
     }
 
@@ -124,6 +124,13 @@ fn meta(d: &mut Dice) -> Meta {
         film_lens: d.text(&["", "", "Summicron"]),
         iso: d.of(&[None, Some(100), Some(3200)]),
         aperture: d.of(&[None, Some(2.8), Some(8.0)]),
+        focal_mm: d.of(&[None, Some(50.0), Some(85.5)]),
+        shutter: d.text(&["", "1/250", "2"]),
+        exposure_bias: d.of(&[None, Some(0.0), Some(0.7), Some(-1.0)]),
+        serial_number: d.text(&["", "", "1234", "5678", "000"]),
+        make: d.text(&["", "NIKON"]),
+        city: d.text(&["", "", "Rome", "Ōsaka"]),
+        country: d.text(&["", "", "Italy"]),
         gps: d.of(&[None, Some((35.0, 135.0))]),
         ..Default::default()
     };
@@ -167,6 +174,43 @@ fn time(d: &mut Dice) -> String {
     if d.one_in(5) { d.text(ODD_TIMES) } else { d.text(TIMES) }
 }
 
+/// A photo that can be the raw or the JPEG of `other`: beside it, under its name, of the same press or nearly.
+fn beside(d: &mut Dice, other: &Photo, id: u64) -> Photo {
+    let mut p = Photo { id: PhotoId(id), ..other.clone() };
+    let raw = d.one_in(2);
+    let extension = if raw { d.text(&["NEF", "dng"]) } else { d.text(&["JPG", "jpg", "jpeg", "HEIC", "tif"]) };
+    let stem = other.file_name.rsplit_once('.').map_or(&*other.file_name, |(stem, _)| stem);
+    p.file_name = format!("{}.{extension}", if d.one_in(3) { stem.to_uppercase() } else { stem.to_string() });
+    p.format = if raw { "NEF".into() } else { extension.to_uppercase() };
+    p.kind = if raw { MediaKind::Raw } else { MediaKind::Image };
+    if let Source::File { path } = &mut p.source {
+        let dir = path.rfind(['/', '\\']).map_or("", |at| &path[..=at]);
+        *path = format!("{dir}{}", p.file_name);
+    }
+    match d.roll(12) {
+        0 => p.captured = d.maybe(TIMES),
+        1 => p.meta.camera = d.text(CAMERAS),
+        2 => (p.width, p.height) = d.of(&[(40, 60), (6000, 4000), (40, 40), (0, 0)]),
+        3 => p.meta.serial_number = d.text(&["", "0000", "1234", " 1234 "]),
+        4 => p.deleted = !p.deleted,
+        5 => p.local = !p.local,
+        6 => p.copy_of = d.of(&[None, Some(PhotoId(1))]),
+        7 => p.meta = meta(d),
+        8 => p.flag = d.of(&[Flag::None, Flag::Pick, Flag::Reject]),
+        _ => {}
+    }
+    p
+}
+
+/// A photo to put into `c`, one time in three beside one that is there.
+fn another(d: &mut Dice, c: &Catalog, id: u64) -> Photo {
+    let near = PhotoId(d.roll(c.next_photo as usize) as u64);
+    match c.photo(near).filter(|_| d.one_in(3)) {
+        Some(other) => beside(d, &other.clone(), id),
+        None => photo(d, id),
+    }
+}
+
 fn photo(d: &mut Dice, id: u64) -> Photo {
     let name = name(d);
     let format = d.text(FORMATS);
@@ -181,6 +225,8 @@ fn photo(d: &mut Dice, id: u64) -> Photo {
     p.local = d.one_in(8);
     p.copy_of = d.one_in(8).then_some(PhotoId(1));
     p.file_size = d.roll(3) as u64;
+    p.ingest = d.of(&[None, Some(1), Some(2)]);
+    p.stop_hint = d.of(&[crate::StopHint::None, crate::StopHint::None, crate::StopHint::Break, crate::StopHint::Join]);
     p.edited = d.of(&[None, None, Some("2016-05-10T10:00:00".to_string()), Some("2016-05-11T10:00:00".to_string())]);
     p.content_hash = d.of(&[None, Some("a".to_string()), Some("b".to_string()), Some("a:dup2".to_string())]);
     p.analysis = d.of(&[None, Some(Analysis { sharpness: 0.5, ..Default::default() })]);
@@ -198,11 +244,24 @@ pub(crate) fn op(d: &mut Dice, c: &Catalog) -> Op {
         ids.dedup();
         ids
     };
-    match d.roll(24) {
-        0 => {
+    match d.roll(28) {
+        0 | 23 => {
             let id = c.next_photo + d.of(&[0, 0, 0, 3]);
-            Op::AddPhoto { photo: Box::new(photo(d, id)) }
+            Op::AddPhoto { photo: Box::new(another(d, c, id)) }
         }
+        24 => match c.photo(id) {
+            // (a file is renamed or moved to where another is, or its settings are read again)
+            Some(p) => {
+                let other = another(d, c, 0);
+                Op::Relink { id, source: other.source, file_name: other.file_name, format: Some(p.format.clone()), kind: Some(p.kind) }
+            }
+            None => Op::SetStopHint { id, hint: crate::StopHint::Join },
+        },
+        25 => Op::SetStopHint { id, hint: d.of(&[crate::StopHint::None, crate::StopHint::Break, crate::StopHint::Join]) },
+        26 => Op::SetLibrarySettings {
+            settings: crate::LibrarySettings { pairs: d.one_in(2), stack_gap_ms: d.of(&[2000, 2000, 500, 30_000]) },
+        },
+        27 => Op::RenameAlbum { id: AlbumId(d.roll(6) as u64 + 1), name: d.text(&["Best of", "Rest", "best"]) },
         1 => c.delete_permanently_ops(id),
         2 => Op::SetRating { id, rating: d.roll(6) as u8 },
         3 => Op::SetFlag { id, flag: d.of(&[Flag::None, Flag::Pick, Flag::Reject]) },
@@ -321,7 +380,7 @@ fn rules(d: &mut Dice, depth: usize) -> RuleSet {
     RuleSet { mode: d.of(&[Match::All, Match::Any, Match::None]), rules }
 }
 
-const TOKENS: &[&str] = &[
+pub(crate) const TOKENS: &[&str] = &[
     "img",
     "2",
     "ōsaka",
@@ -367,6 +426,12 @@ const TOKENS: &[&str] = &[
     "kind:video",
     "edited:no",
     "date:2016-05",
+    "date:201",
+    "date:2016-05-0",
+    "date:2016-05-01t1",
+    "file:nef",
+    "who:\"ana lima\"",
+    "virtual:true",
     "copy:yes",
     "name:img",
     "file:",
@@ -380,6 +445,93 @@ const TOKENS: &[&str] = &[
     "k-1",
     "nef dng",
 ];
+
+/// What a search can say since it can be more than words, and what it only looks like.
+const MORE_TOKENS: &[&str] = &[
+    "picks",
+    "rejects",
+    "undecided",
+    "edited",
+    "unedited",
+    "unrated",
+    "-img",
+    "-\"trip to\"",
+    "-picks",
+    "rating:3+",
+    "rating:1,5",
+    "rating:4..2",
+    "flag:undecided,pick",
+    "label:none,red",
+    "label:rot",
+    "kind:jpeg",
+    "kind:image,raw",
+    "ext:jpg,nef",
+    "-ext:.heic",
+    "date:2016-05-01..2016-05-02",
+    "date:2016-05-02..",
+    "date:2015,2016-05-02",
+    "date:last-18d",
+    "last:19d",
+    "from:2016-05",
+    "to:2016-05-01",
+    "import:2016-05-03",
+    "import:#1",
+    "import:last",
+    "import:last-3d",
+    "camera:nikon,canon",
+    "iso:100..400",
+    "iso:<200",
+    "f:<=2.8",
+    "f:f/8",
+    "focal:50..85.5",
+    "focal:85.5mm",
+    "shutter:1/250",
+    "shutter:1/500..1/60",
+    "shutter:>1",
+    "keyword:travel,cat",
+    "person:zoë,\"ana lima\"",
+    "name:img,nef",
+    "title:trip",
+    "caption:osaka,ōsaka",
+    "place:rome",
+    "city:ōsaka",
+    "country:ita",
+    "folder:2016",
+    "folder:pics/2016",
+    "album:best",
+    "album:rest,a",
+    "burst:2+",
+    "burst:1",
+    "has:gps",
+    "has:faces",
+    "has:people",
+    "has:jpeg",
+    "has:raw,heif",
+    "has:title,place",
+    "has:caption",
+    "has:keywords",
+    "camra:x",
+    "rating:",
+    "flag:maybe",
+    ".jpg",
+    "2.nef",
+    "heic",
+];
+
+fn search_text(d: &mut Dice) -> String {
+    let mut text = Vec::new();
+    for _ in 0..d.roll(5) {
+        text.push(match d.roll(10) {
+            0 => d.text(&["OR", "|", "AND", "NOT", "or"]),
+            1 => d.text(&["(", ")", "-(", "(2)"]),
+            2 => format!("({}", d.text(MORE_TOKENS)),
+            3 => format!("{})", d.text(TOKENS)),
+            4..7 => d.text(MORE_TOKENS),
+            _ => d.text(TOKENS),
+        });
+    }
+    text.join(" ")
+}
 
 /// A filter that asks for `n` things.
 pub(crate) fn filter(d: &mut Dice, n: usize) -> Filter {
@@ -416,7 +568,7 @@ pub(crate) fn filter(d: &mut Dice, n: usize) -> Filter {
             27 => f.only = (0..d.roll(9)).map(|_| PhotoId(d.roll(40) as u64 + 1)).collect(),
             28 => f.only_none = d.one_in(3),
             29 => f.rule_set = Some(rules(d, 2)),
-            _ => f.text = (0..d.roll(3)).map(|_| d.text(TOKENS)).collect::<Vec<_>>().join(" "),
+            _ => f.text = search_text(d),
         }
     }
     f
@@ -442,7 +594,7 @@ fn asked(c: &Catalog, f: &Filter, sort: &Sort) -> Vec<PhotoId> {
     let prepared = f.prepare(c);
     let mut found: Vec<&Photo> = c.photos().map(|p| &**p).filter(|p| f.matches_in(p, c, &prepared)).collect();
     let album = f.album.filter(|a| sort.key == SortKey::Custom && c.has_custom_order(*a));
-    let order = album.map(|a| c.album_photo_order(a));
+    let order = album.map(|a| c.all_shown_for(c.album_photo_order(a)));
     found.sort_by(|a, b| match &order {
         Some(order) => {
             let at = |p: &Photo| order.iter().position(|id| *id == p.id);
@@ -459,7 +611,8 @@ pub(crate) fn library(d: &mut Dice) -> Catalog {
     let mut c = Catalog::new();
     for id in 1..=20 {
         if !d.one_in(6) {
-            c.apply(Op::AddPhoto { photo: Box::new(photo(d, id)) }).unwrap();
+            let photo = another(d, &c, id);
+            c.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         }
     }
     let ids = |d: &mut Dice| (1..=20).map(PhotoId).filter(|id| c.photo(*id).is_some() && d.one_in(2)).collect::<Vec<_>>();
@@ -483,8 +636,11 @@ pub(crate) fn assert_current(c: &Catalog) {
         let row = of.row_of(id)?;
         let chunk = &of.chunks[row / ROWS];
         let r = chunk.row(row % ROWS)?;
-        let texts = [of.pools.gear.get(r.gear), of.pools.folder.get(r.folder), of.pools.keywords.get(r.keywords)].map(str::to_string);
-        Some((r.tags, r.captured, r.imported, r.name, texts, chunk.text_of(row % ROWS).to_string(), of.stack_at(row)))
+        let pools = &of.pools;
+        let texts = [pools.gear.get(r.gear), pools.folder.get(r.folder), pools.keywords.get(r.keywords), pools.body.get(r.body), pools.place.get(r.place)];
+        let own = (texts.map(str::to_string), chunk.text_of(row % ROWS).to_string());
+        let pair = (of.id_at(of.lead_of(row)), of.companions_at(row).to_vec());
+        Some((r.tags, r.captured, r.imported, r.name, r.facts, own, of.stack_at(row), pair))
     };
     for p in c.photos() {
         assert_eq!(row(kept, p.id), row(&now, p.id), "photo {}", p.id.0);
@@ -495,7 +651,7 @@ pub(crate) fn assert_current(c: &Catalog) {
 
 /// What is counted and arranged from the columns is what every photo gives, as it was counted before them.
 fn counts_agree(c: &Catalog) -> std::result::Result<(), TestCaseError> {
-    let library: Vec<&Photo> = c.photos().map(|p| &**p).filter(|p| p.in_library()).collect();
+    let library: Vec<&Photo> = c.photos().map(|p| &**p).filter(|p| p.in_library() && c.companion_of(p.id).is_none()).collect();
     let counted = c.library_counts();
     let flagged = |flag| library.iter().filter(|p| p.flag == flag).count();
     prop_assert_eq!((counted.total, counted.picks, counted.rejects), (library.len(), flagged(Flag::Pick), flagged(Flag::Reject)));
@@ -570,7 +726,8 @@ proptest! {
             }
             let smart: Vec<AlbumId> = c.albums().filter(|a| a.is_smart()).map(|a| a.id).collect();
             for (album, count) in crate::tally::AlbumTally::of(&c).counts() {
-                let asked: Vec<PhotoId> = c.photos().filter(|p| c.album_contains(*album, p) && !p.deleted).map(|p| p.id).collect();
+                let shown = |p: &&Arc<Photo>| c.album_contains(*album, p) && !p.deleted && c.companion_of(p.id).is_none();
+                let asked: Vec<PhotoId> = c.photos().filter(shown).map(|p| p.id).collect();
                 prop_assert_eq!(*count, asked.len(), "step {}: {:?}", step, c.album(*album));
                 if smart.contains(album) {
                     prop_assert_eq!(c.album_photos(*album), asked, "step {}: {:?}", step, c.album(*album));
@@ -578,6 +735,9 @@ proptest! {
             }
             assert_current(&c);
             counts_agree(&c)?;
+            crate::tests_pairs::pairs_agree(&c)?;
+            crate::tests_stops::stops_agree(&c)?;
+            crate::tests_stops::tallies_agree(&c, &views)?;
             let next = if d.one_in(4) { undo.pop() } else { None }.unwrap_or_else(|| op(d, &c));
             if d.one_in(6) {
                 let copy = c.clone();

@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::columns::Rows;
+use crate::listing::Outside;
 use crate::query::Filter;
 use crate::rules::{AlbumPass, MAX_ALBUM_DEPTH};
 use crate::{Album, AlbumId, Aspects, Catalog, PhotoId};
@@ -117,6 +118,7 @@ impl Members {
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
+    outside: Outside,
     counts: HashMap<AlbumId, usize>,
     /// The smart albums' photos.
     members: HashMap<AlbumId, Members>,
@@ -130,7 +132,7 @@ impl AlbumTally {
         let members: HashMap<AlbumId, Members> = smart.into_iter().zip(held.into_iter().map(|rows| Members::of(cat, &rows))).collect();
         let mut counts: HashMap<AlbumId, usize> = members.iter().map(|(id, held)| (*id, held.len())).collect();
         counts.extend(cat.albums().filter(|a| !a.is_smart()).map(|a| (a.id, cat.album_count(a.id))));
-        AlbumTally { revision: cat.revision, counts, members }
+        AlbumTally { revision: cat.revision, outside: Outside::of(cat.smart_searches(), cat), counts, members }
     }
 
     /// [`AlbumTally::of`] in a library where a smart album tests itself, asked photo by photo.
@@ -174,7 +176,7 @@ impl AlbumTally {
         for album in cat.albums().filter(|a| !a.is_smart()) {
             counts.insert(album.id, cat.album_count(album.id));
         }
-        AlbumTally { revision: cat.revision, counts, members }
+        AlbumTally { revision: cat.revision, outside: Outside::of(cat.smart_searches(), cat), counts, members }
     }
 
     /// The count of each album.
@@ -195,6 +197,9 @@ impl AlbumTally {
     /// its revisions: a library that is loaded takes a range of its own (and then nothing is followed), but two
     /// catalogs both counting from 0 look like one.
     pub fn update(&mut self, cat: &Catalog) -> bool {
+        if Outside::of(cat.smart_searches(), cat) != self.outside {
+            return false;
+        }
         if self.revision == cat.revision {
             return true;
         }

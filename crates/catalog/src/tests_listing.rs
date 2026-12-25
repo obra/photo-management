@@ -68,8 +68,8 @@ proptest! {
         }
     }
 
-    /// What a filter says it reads is all it reads: a photo that matches after an op and didn't before, or the other way
-    /// round, is among those to ask again.
+    /// What a filter says it reads of a photo is all it reads: while nothing outside the photos changed that it asks about, a
+    /// photo that matches after an op and didn't before, or the other way round, is among those to ask again.
     #[test]
     fn a_photo_that_matches_differently_is_one_to_ask(seed in any::<u64>()) {
         set_now(Some("2016-05-20T10:00:00".into()));
@@ -78,10 +78,11 @@ proptest! {
         let filters: Vec<Filter> = (0..16).map(|i| filter(d, 1 + i % 3)).collect();
         for _ in 0..12 {
             let was: Vec<HashSet<PhotoId>> = filters.iter().map(|f| c.query(f, &Sort::default()).into_iter().collect()).collect();
+            let outside: Vec<_> = filters.iter().map(|f| f.outside(&c)).collect();
             let revision = c.revision;
             let next = op(d, &c);
             c.apply(next.clone()).ok();
-            for (f, was) in filters.iter().zip(was) {
+            for ((f, was), _) in filters.iter().zip(was).zip(outside).filter(|((f, _), outside)| f.outside(&c) == *outside) {
                 let Some(asked) = c.photos_to_ask_since(revision, f.reads(&c)) else { continue };
                 let now: HashSet<PhotoId> = c.query(f, &Sort::default()).into_iter().collect();
                 for id in was.symmetric_difference(&now) {
