@@ -3270,6 +3270,20 @@ impl Session {
         Some(self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed))
     }
 
+    /// Effective view-only collapsed state of any stop, including automatic stacks.
+    pub fn stop_collapsed(&self, id: PhotoId) -> bool {
+        let id = self.catalog.shown_for(id);
+        if let Some(st) = self.catalog.stack_of(id) {
+            return self.stack_collapsed(st.id).unwrap_or(st.collapsed);
+        }
+        self.stop_folds.library == self.library_generation
+            && self
+                .catalog
+                .stop_of(id)
+                .and_then(|n| self.catalog.stops().frames(n).first().copied())
+                .is_some_and(|first| self.stop_folds.collapsed.contains(&PhotoId(first)))
+    }
+
     pub(crate) fn set_manual_collapsed(&mut self, ids: &[lightcraft_catalog::StackId], collapsed: bool) -> usize {
         self.visible();
         let stops = self.catalog.stops();
@@ -4056,7 +4070,7 @@ impl Session {
     }
 
     /// Rank of each visible photo, reused while membership and order are stable.
-    pub(crate) fn visible_positions(&mut self) -> Arc<HashMap<PhotoId, usize>> {
+    pub fn visible_positions(&mut self) -> Arc<HashMap<PhotoId, usize>> {
         let (generation, visible) = self.visible_shared();
         if let Some((g, positions)) = &self.gesture_members
             && *g == generation

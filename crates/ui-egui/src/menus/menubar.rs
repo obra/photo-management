@@ -479,7 +479,22 @@ const HIDDEN: &[&str] = &[
 /// The selection includes a photo in Recently Deleted.
 pub(crate) fn selection_deleted(app: &LightcraftApp) -> bool {
     let s = &app.session;
-    s.selection.ids.iter().copied().chain(s.selection.active).any(|id| s.catalog.photo(id).is_some_and(|p| p.deleted))
+    let lib = s.library_generation();
+    let rev = s.catalog.revision;
+    let sel = s.selection.ids.generation();
+    let active = s.selection.active;
+    if let Some((l, r, g, a, answer)) = app.caches.menu_deleted.get()
+        && l == lib
+        && g == sel
+        && a == active
+        && (r == rev || s.catalog.aspects_since(r).is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::PRESENCE)))
+    {
+        app.caches.menu_deleted.set(Some((lib, rev, sel, active, answer)));
+        return answer;
+    }
+    let answer = s.selection.ids.iter().copied().chain(active).any(|id| s.catalog.photo(id).is_some_and(|p| p.deleted));
+    app.caches.menu_deleted.set(Some((lib, rev, sel, active, answer)));
+    answer
 }
 
 /// Items only some hosts have are left out of the others' menus (the web build's library backup);

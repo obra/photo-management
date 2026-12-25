@@ -138,46 +138,25 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     // a wheel notch scrolls a third of its width; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
-    let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
-    // a new height resizes every cell, so the same offset would show other photos: keep the active photo where it
-    // was (or, with it out of view, the photo in the middle)
-    let last_cells = egui::Id::unique("film-cell-w");
-    if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
-        && was_w != cell_w
-    {
-        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
-        let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
-        area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
-    }
-    area.show_viewport(&mut child, |ui, vp| {
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), vp.width())));
-        if wheel != egui::Vec2::ZERO {
-            ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
-        }
-        let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
-        app.film_scroll = Some(vp.left());
+    // One painter shared by both paths. Translate the large absolute strip offset to
+    // viewport-relative coordinates in f64 before converting to egui points.
+    let paint_cells = |app: &mut LightcraftApp, ui: &mut egui::Ui, screen: Rect, offset: f64| {
+        app.film_scroll = Some(offset as f32); // inspection only
         app.film_hover = None;
-        // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
         let mut pointer = false;
-        let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
-        if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
-            let left = i as f32 * cell_w;
-            if left < vp.left() || left + cell_w > vp.right() {
-                ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
-            }
-        }
-        let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
-        let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());
-        let end = ((padded.right() / cell_w) as usize).saturating_add(1).min(ids.len());
-        for (i, id) in ids.iter().enumerate().take(end).skip(start) {
-            let cr = cell(i);
+        let w = f64::from(cell_w);
+        let cell = |i: usize| Rect::from_min_size(pos2(screen.left() + (i as f64 * w - offset) as f32, screen.top()), vec2(cell_w, screen.height()));
+        let start = (((offset - w * 4.0) / w).floor().max(0.0) as usize).min(ids.len());
+        let end = (((offset + f64::from(screen.width()) + w * 4.0) / w).ceil() as usize).min(ids.len());
+        for (j, id) in ids[start..end].iter().enumerate() {
+            let cr = cell(start + j);
             // the cells begin under the grip's lowest points, which stay the grip's
             let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
             let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
-            crate::panels::grid::request_thumb(app, *id, px, 8);
+            crate::panels::grid::request_thumb(app, *id, px, if cr.intersects(screen) { 8 } else { 4 });
             let failure = app.renderer.thumb(*id).is_none().then(|| app.renderer.thumb_failure(*id)).flatten();
             let state = app.selection_state(*id);
             let selected = state != lightcraft_engine::SelectionState::NotSelected;
@@ -292,6 +271,96 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                 crate::panels::grid::context_menu(app, ui, *id);
             });
         }
+    };
+    if ids.len() > 4096 {
+        let viewport = child.max_rect();
+        let rail = Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - 9.0), viewport.max);
+        let screen = Rect::from_min_max(viewport.min, pos2(viewport.right(), rail.top()));
+        let width = f64::from(screen.width().max(1.0));
+        let w = f64::from(cell_w);
+        let key = egui::Id::unique("film-f64-window");
+        let old = child.ctx().data(|d| d.get_temp::<(f64, f64, u64, PhotoId, usize, f64)>(key));
+        let mut offset = old.map_or(0.0, |x| x.0);
+        if let Some((_, previous_w, previous_gen, anchor, at, delta)) = old
+            && (previous_w != w || previous_gen != visible_gen)
+        {
+            let i = if ids.get(at) == Some(&anchor) { Some(at) } else { app.session.visible_positions().get(&anchor).copied() };
+            if let Some(i) = i {
+                offset = (i as f64 + 0.5) * w - delta;
+            }
+        }
+        if follow && let Some(i) = active.and_then(|id| app.session.visible_positions().get(&id).copied()) {
+            let x = i as f64 * w;
+            if x < offset || x + w > offset + width {
+                offset = x + (w - width) / 2.0;
+            }
+        }
+        let limit = (ids.len() as f64 * w - width).max(0.0);
+        offset = (offset - f64::from(wheel.x)).clamp(0.0, limit);
+        let resp = child.interact(rail, egui::Id::unique("film-f64-scrollbar"), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Filmstrip position"));
+        register(&child, "slider:film-position", rail);
+        if (resp.clicked() || resp.dragged())
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            offset = limit * f64::from(((q.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0));
+        }
+        if resp.has_focus() {
+            let step = child.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                    Some(-limit)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                    Some(limit)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    Some(-w)
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    Some(w)
+                } else {
+                    None
+                }
+            });
+            if let Some(d) = step {
+                offset = (offset + d).clamp(0.0, limit);
+            }
+        }
+        child.painter().rect_filled(rail, 0.0, t.canvas);
+        let position = if limit > 0.0 { (offset / limit) as f32 } else { 0.0 };
+        let grip = Rect::from_center_size(pos2(rail.left() + 8.0 + (rail.width() - 16.0).max(0.0) * position, rail.center().y), vec2(16.0, 6.0));
+        child.painter().rect_filled(grip, 2.0, t.accent);
+        let anchor = ((offset + width / 2.0) / w).floor() as usize;
+        if let Some(id) = ids.get(anchor.min(ids.len() - 1)).copied() {
+            let at = anchor.min(ids.len() - 1);
+            child.ctx().data_mut(|d| d.insert_temp(key, (offset, w, visible_gen, id, at, (at as f64 + 0.5) * w - offset)));
+        }
+        child.set_clip_rect(child.clip_rect().intersect(screen));
+        paint_cells(app, &mut child, screen, offset);
+        return;
+    }
+    let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
+    // Small collections retain the original scroll area's touch and accessibility behaviour.
+    let last_cells = egui::Id::unique("film-cell-w");
+    if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
+        && was_w != cell_w
+    {
+        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
+        let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
+        area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
+    }
+    area.show_viewport(&mut child, |ui, vp| {
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), vp.width())));
+        if wheel != egui::Vec2::ZERO {
+            ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
+        }
+        let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
+        if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
+            let left = i as f32 * cell_w;
+            if left < vp.left() || left + cell_w > vp.right() {
+                let cell = Rect::from_min_size(pos2(area.left() + left, area.top()), vec2(cell_w, area.height()));
+                ui.scroll_to_rect(cell, Some(egui::Align::Center));
+            }
+        }
+        let screen = Rect::from_min_size(pos2(area.left() + vp.left(), area.top()), vec2(vp.width(), area.height()));
+        paint_cells(app, ui, screen, f64::from(vp.left()));
     });
 }
 
