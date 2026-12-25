@@ -97,8 +97,11 @@ impl Writer {
     pub fn start(dir: &Path, membership: Membership, checkpoint: Checkpoint, create: bool) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let problem: Arc<Mutex<Option<String>>> = Default::default();
-        let worker = Worker::new(dir.join(super::DIR), membership, checkpoint, create, Arc::clone(&problem));
-        std::thread::Builder::new().name("cull-run-writer".into()).spawn(move || worker.serve(rx))?;
+        let dir = dir.join(super::DIR);
+        let worker_problem = Arc::clone(&problem);
+        std::thread::Builder::new()
+            .name("cull-run-writer".into())
+            .spawn(move || Worker::new(dir, membership, checkpoint, create, worker_problem).serve(rx))?;
         Ok(Self { tx, problem })
     }
     pub fn update(

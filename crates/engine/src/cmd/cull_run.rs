@@ -27,7 +27,7 @@ fn state(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"active":true,"run":cull.serial,"name":cull.name,"photo":cull.staged(),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,
-      "frames":frames,"why":format!("{:?}",run.stops().why(pos.stop as usize)),"plan":plan,
+      "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
       "saveProblem":cull.save_problem(),"recommended":if cull.plain {None}else{run.best(pos.stop)} }))
 }
 
@@ -82,7 +82,9 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
     let changed = s.cull_flags(plan.marks(), "Commit stack")?;
     let movement = s.cull_run.as_mut().map(|r| r.run.committed());
-    s.cull_paced(plan.stop, movement == Some(Moved::Finished), frames);
+    if changed {
+        s.cull_paced(plan.stop, movement == Some(Moved::Finished), frames);
+    }
     s.remember_cull_cursor(cursor, changed);
     s.cull_learn(lesson, changed);
     let mut r = moved(s, movement)?;
@@ -119,6 +121,7 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, &json!({"photo":key}))
 }
 fn skip(s: &mut Session, _: &Value) -> Result<Value> {
+    staged(s, &Value::Null, "cull.skip")?;
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.skip", "no run")) };
     let before = cull.run.place().stop;
     let frames = cull.run.stops().frames(before as usize).len();
@@ -166,6 +169,9 @@ fn option(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(v) = plain {
             r.plain = v;
+            if v {
+                r.run.clear_best();
+            }
         }
     }
     state(s, p)
@@ -175,7 +181,10 @@ fn rate(s: &mut Session, p: &Value) -> Result<Value> {
     let rating = p.get("rating").and_then(Value::as_u64).filter(|v| *v <= 5).ok_or_else(|| bad("cull.rate", "rating must be 0..5"))? as u8;
     let ops = cull_run::targets(&s.catalog, id)
         .into_iter()
-        .filter_map(|id| (s.catalog.photo(id)?.rating != rating).then_some(Op::SetRating { id, rating }))
+        .filter_map(|id| {
+            let photo = s.catalog.photo(id)?;
+            (photo.in_library() && photo.rating != rating).then_some(Op::SetRating { id, rating })
+        })
         .collect::<Vec<_>>();
     if !ops.is_empty() {
         s.commit("Rate photo", Op::Batch { ops })?;
@@ -192,7 +201,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ops = cull_run::targets(&s.catalog, id)
         .into_iter()
-        .filter_map(|id| (s.catalog.photo(id)?.label != label).then_some(Op::SetLabel { id, label }))
+        .filter_map(|id| {
+            let photo = s.catalog.photo(id)?;
+            (photo.in_library() && photo.label != label).then_some(Op::SetLabel { id, label })
+        })
         .collect::<Vec<_>>();
     if !ops.is_empty() {
         s.commit("Label photo", Op::Batch { ops })?;

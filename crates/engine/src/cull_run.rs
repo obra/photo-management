@@ -247,13 +247,10 @@ impl Session {
                 source: run.source.clone(),
                 partition: run.run.stops().freeze(),
             };
-            let checkpoint = persistence::Checkpoint {
-                serial: run.serial,
-                position: run.run.save(),
-                plain: false,
-                pace: self.cull_pace.clone(),
-                taste: self.cull_taste.clone(),
-            };
+            let mut position = run.run.save_position();
+            position.seen = run.run.staged().into_iter().collect();
+            let checkpoint =
+                persistence::Checkpoint { serial: run.serial, position, plain: false, pace: self.cull_pace.clone(), taste: self.cull_taste.clone() };
             run.writer = Some(
                 persistence::Writer::start(&lib.dir, membership, checkpoint, true)
                     .map_err(|e| crate::EngineError::Other(format!("cannot start saving cull run: {e}")))?,
@@ -349,6 +346,7 @@ impl Session {
     /// Recommendations are about a frozen stop, never a reason to write a decision.
     pub fn cull_recommend(&mut self, first: PhotoId, best: Option<PhotoId>) {
         if let Some(cull) = &mut self.cull_run
+            && !cull.plain
             && let Some(stop) = cull.run.stops().stop_of(first.0)
             && cull.run.stops().first(stop) == Some(first.0)
         {

@@ -379,6 +379,11 @@ impl Run {
         };
     }
 
+    /// Plain culling uses no machine guidance, including where a stop is entered.
+    pub fn clear_best(&mut self) {
+        self.best.clear();
+    }
+
     pub fn best(&self, stop: u32) -> Option<Key> {
         self.stops.frames(stop as usize).get(*self.best.get(&stop)? as usize).copied()
     }
