@@ -160,3 +160,27 @@ fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
     assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
 }
+
+#[test]
+fn undoing_a_deleted_member_restores_it_but_never_admits_a_new_photo() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    s.commit("remove elsewhere", Op::RemovePhoto { id: b }).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 4);
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0, b.0, c.0]);
+}
+
+#[test]
+fn a_hand_split_is_part_of_the_undo_gesture() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    call(&mut s, "cull.splitStack", json!({"photo":b.0}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0, b.0, c.0]);
+    call(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0]);
+}

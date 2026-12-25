@@ -3,7 +3,9 @@
 
 use lightcraft_catalog::{Aspects, Catalog, Flag, Op, PhotoId};
 use lightcraft_cull::run::{Commit, Mark, Moved, Run};
+use lightcraft_cull::stops::Stops;
 use lightcraft_cull::taste::{Lesson, Traits};
+use std::sync::Arc;
 
 use crate::{Result, Session};
 
@@ -16,6 +18,7 @@ pub struct CullRun {
     pub serial: u64,
     pub name: String,
     pub(crate) run: Run,
+    frozen: Arc<Stops>,
     pub(crate) revision: u64,
     pub(crate) plain: bool,
     pub(crate) source: String,
@@ -33,6 +36,7 @@ pub(crate) struct CursorSwap {
     pub after: Option<u64>,
     lesson: Option<(u64, Lesson)>,
     learn_again: bool,
+    partition: Option<(Arc<Stops>, Arc<Stops>)>,
 }
 
 #[derive(Debug)]
@@ -103,18 +107,39 @@ impl CullRun {
         self.run.plan_commit()
     }
 
+    fn set_partition(&mut self, stops: Arc<Stops>, catalog: &Catalog) {
+        self.run.restack((*stops).clone());
+        self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
+        self.frozen = stops;
+        self.board = None;
+        self.taste_input = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &self.writer {
+            writer.repartition(self.frozen.freeze());
+        }
+    }
+
     pub(crate) fn sync(&mut self, catalog: &Catalog) {
         if self.revision == catalog.revision {
             return;
         }
         let changed = catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE));
-        let keys: Vec<u64> = changed.map_or_else(|| self.run.stops().all().to_vec(), |ids| ids.into_iter().map(|id| id.0).collect());
+        let keys: Vec<u64> = changed.map_or_else(|| self.frozen.all().to_vec(), |ids| ids.into_iter().map(|id| id.0).collect());
         let gone: std::collections::HashSet<u64> = keys
             .iter()
             .copied()
             .filter(|key| self.run.stops().position(*key).is_some() && !catalog.photo(PhotoId(*key)).is_some_and(|p| p.in_library()))
             .collect();
-        if !gone.is_empty() {
+        let came_back = keys.iter().any(|key| {
+            self.frozen.position(*key).is_some()
+                && self.run.stops().position(*key).is_none()
+                && catalog.photo(PhotoId(*key)).is_some_and(|photo| photo.in_library())
+        });
+        if came_back {
+            self.run.restack((*self.frozen).clone());
+            self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|photo| photo.in_library()));
+            self.board = None;
+        } else if !gone.is_empty() {
             self.run.drop_photos(&|key| gone.contains(&key));
             self.board = None;
         }
@@ -146,7 +171,7 @@ impl Session {
         if serial == now
             && let Some(entry) = self.undo.last_mut()
         {
-            entry.cull_cursor = Some(CursorSwap { serial, before, after, lesson: None, learn_again: false });
+            entry.cull_cursor = Some(CursorSwap { serial, before, after, lesson: None, learn_again: false, partition: None });
         }
     }
 
@@ -155,9 +180,13 @@ impl Session {
         let cursor = cursor?;
         if let Some(r) = &mut self.cull_run
             && r.serial == cursor.serial
-            && let Some(key) = cursor.before
         {
-            r.run.go_to(key);
+            if let Some((before, _)) = &cursor.partition {
+                r.set_partition(Arc::clone(before), &self.catalog);
+            }
+            if let Some(key) = cursor.before {
+                r.run.go_to(key);
+            }
         }
         if let Some((id, lesson)) = &cursor.lesson {
             if cursor.learn_again {
@@ -172,6 +201,7 @@ impl Session {
             after: cursor.before,
             lesson: cursor.lesson,
             learn_again: !cursor.learn_again,
+            partition: cursor.partition.map(|(before, after)| (after, before)),
         })
     }
 
@@ -199,6 +229,7 @@ impl Session {
             serial: self.cull_serial,
             name,
             source,
+            frozen: Arc::new(stops.clone()),
             run: Run::new(stops, |key| mark(&self.catalog, key)),
             revision: self.catalog.revision,
             plain: false,
@@ -251,6 +282,7 @@ impl Session {
             log::warn!("cull run is damaged; refusing its partition");
             return;
         };
+        let frozen = Arc::new(stops.clone());
         let mut run = Run::restore(stops, &checkpoint.position, |key| mark(&self.catalog, key));
         run.drop_photos(&|key| !self.catalog.photo(PhotoId(key)).is_some_and(|photo| photo.in_library()));
         let serial = membership.serial;
@@ -271,6 +303,7 @@ impl Session {
             name,
             source,
             run,
+            frozen,
             revision: self.catalog.revision,
             plain,
             writer,
@@ -375,6 +408,16 @@ impl Session {
         self.cull_taste.committed(id, lesson.clone());
         if let Some(cursor) = self.undo.last_mut().and_then(|entry| entry.cull_cursor.as_mut()) {
             cursor.lesson = Some((id, lesson));
+        }
+    }
+
+    pub(crate) fn cull_restack(&mut self) {
+        let Some(cull) = &mut self.cull_run else { return };
+        let before = Arc::clone(&cull.frozen);
+        let after = Arc::new(self.catalog.stops().restrict_to(before.all()));
+        cull.set_partition(Arc::clone(&after), &self.catalog);
+        if let Some(cursor) = self.undo.last_mut().and_then(|entry| entry.cull_cursor.as_mut()) {
+            cursor.partition = Some((before, after));
         }
     }
 

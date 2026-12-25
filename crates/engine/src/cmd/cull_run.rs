@@ -310,12 +310,8 @@ fn hint(s: &mut Session, p: &Value, hint: lightcraft_catalog::StopHint) -> Resul
     let changed = s.catalog.photo(id).is_some_and(|photo| photo.stop_hint != hint);
     if changed {
         s.commit("Change stack", Op::SetStopHint { id, hint })?;
-        if let Some(cull) = &mut s.cull_run {
-            let stops = s.catalog.stops().restrict_to(cull.run.stops().all());
-            cull.run.restack(stops);
-            cull.board = None;
-        }
         s.remember_cull_cursor(cursor, true);
+        s.cull_restack();
     }
     state(s, p)
 }

@@ -61,6 +61,12 @@ fn require_dir(dir: &Path) -> io::Result<()> {
 
 pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
     let dir = dir.join(super::DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(info) if !info.is_dir() || info.file_type().is_symlink() => return Err(io::Error::other("cull-runs is not a regular directory")),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
     let serial: u64 = match read(&dir.join(ACTIVE)) {
         Ok(serial) => serial,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -78,6 +84,7 @@ pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
 enum Message {
     Update { position: Saved, plain: bool, states: Vec<StateChange>, pace: lightcraft_cull::backlog::Pace, taste: lightcraft_cull::taste::Taste },
     Flush(mpsc::Sender<io::Result<()>>),
+    Repartition(lightcraft_cull::stops::FrozenStops),
 }
 
 #[derive(Debug)]
@@ -106,6 +113,12 @@ impl Writer {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
+    pub fn repartition(&self, partition: lightcraft_cull::stops::FrozenStops) {
+        if self.tx.send(Message::Repartition(partition)).is_err() {
+            *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
+        }
+    }
+
     pub fn problem(&self) -> Option<String> {
         self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
@@ -124,6 +137,7 @@ struct Worker {
     fresh: BTreeSet<u64>,
     board: BTreeSet<u64>,
     create: bool,
+    repartitioned: bool,
     dirty: bool,
     problem: Arc<Mutex<Option<String>>>,
 }
@@ -141,7 +155,7 @@ impl Worker {
         checkpoint.position.skipped = Default::default();
         checkpoint.position.fresh = Default::default();
         checkpoint.position.on_board = Default::default();
-        Self { dir, membership, checkpoint, seen, skipped, fresh, board, create, dirty: create, problem }
+        Self { dir, membership, checkpoint, seen, skipped, fresh, board, create, repartitioned: false, dirty: create, problem }
     }
     fn save(&mut self) -> io::Result<()> {
         if !self.dirty {
@@ -149,8 +163,9 @@ impl Worker {
         }
         require_dir(&self.dir)?;
         let serial = self.membership.serial;
-        if self.create {
+        if self.create || self.repartitioned {
             write(&self.dir.join(members_file(serial)), &self.membership)?;
+            self.repartitioned = false;
         }
         self.checkpoint.position.seen = self.seen.iter().copied().collect();
         self.checkpoint.position.skipped = self.skipped.iter().copied().collect();
@@ -210,6 +225,14 @@ impl Worker {
                         due = Instant::now() + DEBOUNCE;
                     }
                     self.update(position, plain, states, pace, taste);
+                }
+                Ok(Message::Repartition(partition)) => {
+                    self.membership.partition = partition;
+                    self.repartitioned = true;
+                    if !self.dirty {
+                        due = Instant::now() + DEBOUNCE;
+                    }
+                    self.dirty = true;
                 }
                 Ok(Message::Flush(reply)) => {
                     let _ = reply.send(self.attempt());
