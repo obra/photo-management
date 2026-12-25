@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Drive a running LightCraft over its control channel and time the cull-before-import flow.
+"""Drive a running Teststrip over its control channel and time the cull-before-import flow.
 
 usage: tools/cull-bench.py PORT FOLDER [--steps N] [--hold-ms 33] [--label NAME] [--size WxH] [--skip-browse] [--overwrite]
 
 Start the app with its own library and settings first, e.g.
-  TESTSTRIP_CONFIG_DIR=/tmp/lc-cfg lightcraft --control 18520 --library /tmp/lc-lib --no-demo
+  TESTSTRIP_CONFIG_DIR=/tmp/teststrip-cfg teststrip --control 18520 --library /tmp/teststrip-lib --no-demo
 It browses FOLDER into the Local view (with XMP auto-write off, the default, nothing is written
 next to the photos), opens the first photo, steps, holds the arrow key, zooms to 100 % and rates,
 and writes LABEL.json (an existing LABEL.json is kept unless --overwrite is given). The headless counterpart is `teststrip-cli bench-cull FOLDER`.
