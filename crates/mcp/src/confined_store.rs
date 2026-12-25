@@ -217,7 +217,14 @@ impl ConfinedStore {
             }
         }
         let mut store = Self {
-            inner: Arc::new(LockedDirectory { fd: w, path: display, lock, segments: Mutex::new(segments), writable: AtomicBool::new(!existing) }),
+            inner: Arc::new(LockedDirectory {
+                fd: w,
+                path: display,
+                lock,
+                segments: Mutex::new(segments),
+                writable: AtomicBool::new(!existing),
+                tainted: AtomicBool::new(false),
+            }),
             existing,
         };
         // Reject linked segment entries even if not named by the current manifest.
