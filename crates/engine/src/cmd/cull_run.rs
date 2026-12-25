@@ -108,9 +108,15 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn start(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = if p.get("ids").is_some() || p.get("id").is_some() || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
+    let source_only =
+        p.get("sourceOnly").map(|v| v.as_bool().ok_or_else(|| bad("cull.start", "sourceOnly must be true or false"))).transpose()?.unwrap_or(false);
+    let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
+    if source_only && named {
+        return Err(bad("cull.start", "sourceOnly cannot be combined with ids or id"));
+    }
+    let explicit = named || (!source_only && s.selection.ids.len() > 1);
+    let ids = if explicit { s.gesture_targets(p)? } else { s.cull_source_ids() };
     let name = p.get("name").and_then(Value::as_str).unwrap_or("Cull run").to_owned();
-    let explicit = p.get("ids").is_some() || p.get("id").is_some() || s.selection.ids.len() > 1;
     let source = if explicit {
         let mut keys: Vec<_> = ids.iter().map(|id| s.catalog.shown_for(*id).0).collect();
         keys.sort_unstable();
@@ -459,7 +465,7 @@ fn taste_reset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "cull.start","Start cull run",[],None,"{ids?,name?,restart?,observedOnly?:false}",always,start),
+        cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start),
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
