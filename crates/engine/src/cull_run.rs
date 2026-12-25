@@ -439,15 +439,23 @@ impl Session {
             return Err(crate::EngineError::Other("no cull run is open".into()));
         };
         let current = cull.run.stops().stop_of(id.0) == Some(cull.run.place().stop as usize);
-        let board = cull.board.as_ref().is_some_and(|b| b.rows().iter().any(|r| r.frames.contains(&id.0)));
-        if !cull.run.shows(id.0) || !(current || board) {
+        let board = cull.board.as_mut().is_some_and(|b| {
+            b.refresh(&cull.run);
+            b.rows().iter().any(|r| r.frames.contains(&id.0))
+        });
+        if !(current && cull.run.shows(id.0) || board) {
             return Err(crate::EngineError::Other("the frame is not on the current stop or board".into()));
         }
         if cull.presented.len() >= 2048 && !cull.presented.contains_key(&id) {
             cull.presented.clear();
         }
         cull.presented.insert(id, stamp);
-        cull.run.acknowledge(id.0);
+        if board {
+            // A board includes previously decided context even when the walk hides it.
+            cull.run.see(&[id.0]);
+        } else {
+            cull.run.acknowledge(id.0);
+        }
         Ok(())
     }
 

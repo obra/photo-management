@@ -306,7 +306,7 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
 #[test]
 fn board_quality_requires_every_frame_and_rechecks_an_edited_frame() {
     let (mut s, ids, dir) = survey_fixture("cull-survey-board");
-    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
     await_pictures(&mut s, &ids);
     call(&mut s, "cull.board", json!({"rows":1}));
     let row =
@@ -324,5 +324,21 @@ fn board_quality_requires_every_frame_and_rechecks_an_edited_frame() {
     assert!(s.execute("cull.boardCommit", &choice).is_err());
     assert_eq!(s.commits(), count);
     assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_can_present_decided_context_in_undecided_scope() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-board-context");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
+    call(&mut s, "cull.go", json!({"photo":ids[0].0}));
+    await_pictures(&mut s, &ids);
+    ack(&mut s, ids[0], &state);
+    call(&mut s, "cull.pick", json!({"photo":ids[0].0}));
+    call(&mut s, "cull.scope", json!({"scope":"undecided"}));
+    call(&mut s, "cull.board", json!({"rows":1}));
+    for id in ids { ack(&mut s, id, &state); }
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
     std::fs::remove_dir_all(dir).unwrap();
 }
