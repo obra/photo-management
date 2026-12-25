@@ -33,7 +33,9 @@ A snapshot that fails (a full drive) removes what it wrote, as the log needs tha
 determined, it retains the possibly referenced files. A native writable library requires an exclusive file lock for its
 session: on a drive or share that cannot supply one, the app refuses to open the library for writing. The segmented
 catalog and garbage collection require a single writer; checking the current manifest alone cannot protect files another
-writer might start using just after the check. A direct caller of the catalog API must likewise provide exclusive access.
+writer might start using just after the check. An existing healthy catalog can be read at the low-level Journal API
+from a read-only folder (saving cannot commit there), but the native Session is not a read-only viewer and refuses
+the open if its writable lock cannot be taken. A direct caller of the catalog API must likewise provide exclusive access.
 
 A segment that is missing, short or damaged stops the open with an error that names it and the photos in it
 (`CatalogError::Damaged`). Nothing is written then. `Journal::open_mended` is the way in: in the place of each file that

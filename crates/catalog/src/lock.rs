@@ -119,7 +119,7 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct LibraryLock {
     dir: PathBuf,
-    /// `None` when the file system can't lock (the library is open unlocked).
+    /// `None` when the file system cannot supply an exclusive lock.
     file: Option<File>,
     held: bool,
     /// The folder `dir` named when the lock was taken: the lock file and the owner note are in it
@@ -132,11 +132,12 @@ pub struct LibraryLock {
 }
 
 impl LibraryLock {
-    /// Lock `dir` (which must exist) for this process. Fails only when another process holds it.
+    /// Try to lock `dir` (which must exist). Fails with InUse when another process holds it;
+    /// other failures return an unheld lock that a writable caller must refuse.
     pub fn acquire(dir: &Path, program: &str) -> Result<LibraryLock, LockError> {
         let folder = OpenedFolder::at(dir).ok();
         let unlocked = |why: io::Error| {
-            log::warn!("library {}: can't lock {LOCK} ({why}); opening it without protection against a second program", dir.display());
+            log::warn!("library {}: can't lock {LOCK} ({why}); no exclusive lock acquired", dir.display());
             // what is at the name now, not the error's kind, which a file system can give for other reasons too
             let refused_entry = std::fs::symlink_metadata(dir.join(LOCK)).is_ok_and(|m| !m.file_type().is_file());
             LibraryLock { dir: dir.to_path_buf(), file: None, held: false, folder: folder.clone(), note: None, refused_entry }
@@ -170,8 +171,8 @@ impl LibraryLock {
         Ok(LibraryLock { dir: dir.to_path_buf(), file: Some(file), held: true, folder, note, refused_entry: false })
     }
 
-    /// The OS lock is held (`false`: opened unprotected, because the file system can't lock or
-    /// `catalog.lock` isn't a regular file, see [`Self::refused_entry`]).
+    /// The OS lock is held (`false`: acquisition could not hold it, because the file system can't
+    /// lock or `catalog.lock` isn't a regular file, see [`Self::refused_entry`]).
     pub fn held(&self) -> bool {
         self.held
     }

@@ -1031,7 +1031,8 @@ impl Session {
     /// Check, without closing the library open now, that [`Session::open_library`] can be expected
     /// to open `dir`: not a Lightroom catalog, not some other file, a readable folder (or one not
     /// made yet), not locked by another program. Returns the library folder ([`resolve_dir`]).
-    /// Nothing is created; a library folder that exists gets its lock taken and released again.
+    /// An existing library folder gets its exclusive lock taken and released again; if it cannot
+    /// be acquired, opening for writing is refused.
     /// Opening can still fail afterwards (a damaged catalog, a disk going away).
     pub fn check_library(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
         let input = dir.as_ref().to_path_buf();
@@ -1073,7 +1074,8 @@ impl Session {
     /// `seed_demo`, a newly created library starts with the procedural demo photos.
     ///
     /// The library is locked for this session ([`lightcraft_catalog::lock`]): if another process
-    /// has it open, this fails with [`EngineError::LibraryInUse`] and nothing is read or changed.
+    /// has it open or the filesystem cannot lock it, this fails with [`EngineError::LibraryInUse`]
+    /// before reading or writing the catalog.
     /// Reopening the library this session already has open keeps its lock.
     ///
     /// A Lightroom Classic catalog folder, one of its `.lrdata` / `.lrcat-data` folders or an
