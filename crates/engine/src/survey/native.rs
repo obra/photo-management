@@ -920,6 +920,121 @@ mod tests {
         }
     }
     #[test]
+    fn cc0_proof_shoot_survey_timing() {
+        let Some(root) = std::env::var_os("LC_SURVEY_PROOF_SHOOT") else {
+            eprintln!("skipped optional CC0 proof shoot: LC_SURVEY_PROOF_SHOOT unset");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let dir = crate::tests_xmp::temp_dir("survey-proof-shoot");
+        let photos = dir.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        let mut paths = Vec::new();
+        for file in std::fs::read_dir(root.join("DCIM/100TEST")).unwrap() {
+            let file = file.unwrap();
+            let to = photos.join(file.file_name());
+            std::fs::copy(file.path(), &to).unwrap();
+            paths.push(to);
+        }
+        paths.sort();
+        let source_count = paths.len();
+        let lib = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.import", &json!({"paths":paths})).unwrap();
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        let revision = s.catalog.revision;
+        let start = Instant::now();
+        s.survey_scan(Some(ids.clone()), true).unwrap();
+        let elapsed = start.elapsed().as_secs_f64();
+        let known = s.survey.resources.as_ref().unwrap().store.len();
+        eprintln!(
+            "proof shoot: {source_count} input / {} imported / {known} read in {elapsed:.3}s = {:.2} read/s, {} source decodes",
+            ids.len(),
+            known as f64 / elapsed,
+            s.survey.decoded
+        );
+        assert_eq!(known, ids.len(), "all imported fixture photos measured");
+        assert_eq!(s.catalog.revision, revision);
+        let by_name = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect::<HashMap<_, _>>();
+        let truth = std::fs::read_to_string(root.join("truth.csv")).unwrap();
+        let mut groups: std::collections::BTreeMap<u32, Vec<(usize, PhotoId, bool, String)>> = std::collections::BTreeMap::new();
+        for line in truth.lines().skip(1) {
+            let fields = line.split(',').collect::<Vec<_>>();
+            if fields.len() < 10 {
+                continue;
+            }
+            let Some(&id) = by_name.get(fields[0]) else { continue };
+            groups.entry(fields[1].parse().unwrap()).or_default().push((fields[2].parse().unwrap(), id, fields[5] == "best", fields[4].into()));
+        }
+        let actual = s.catalog.stops();
+        let mut matching = 0;
+        let (mut correct, mut wrong, mut abstain, mut labeled) = (0, 0, 0, 0);
+        let start_judge = Instant::now();
+        for g in groups.values_mut() {
+            g.sort_by_key(|r| r.0);
+            let ids = g.iter().map(|r| r.1).collect::<Vec<_>>();
+            if let Some(i) = actual.stop_of(ids[0].0)
+                && actual.frames(i) == ids.iter().map(|id| id.0).collect::<Vec<_>>().as_slice()
+            {
+                matching += 1;
+            }
+            if let Some(winner) = g.iter().position(|r| r.2) {
+                labeled += 1;
+                let mut v = s.survey_verdict(&ids);
+                let start = Instant::now();
+                while s.survey_comparing() {
+                    assert!(start.elapsed().as_secs() < 30);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    v = s.survey_verdict(&ids);
+                }
+                match v.best {
+                    lightcraft_reads::Best::Clear(i) if i == winner => correct += 1,
+                    lightcraft_reads::Best::Clear(_) => wrong += 1,
+                    _ => abstain += 1,
+                }
+            }
+        }
+        eprintln!(
+            "proof shoot synthetic groups: exact stop partition {matching}/{}, labeled sharp winner {correct} correct / {wrong} wrong / {abstain} abstain of {labeled}, verdicts {:.3}s",
+            groups.len(),
+            start_judge.elapsed().as_secs_f64()
+        );
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::rename(&photos, dir.join("offline")).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let warm = ids.into_iter().take(16).collect::<Vec<_>>();
+        let start = Instant::now();
+        let mut first = None;
+        loop {
+            s.survey_prioritize(&warm, &[]);
+            s.survey_pump(false);
+            let count = warm.iter().filter(|id| s.cull_picture(**id, CULL_EDGE).is_some_and(|p| p.quality != Quality::StandIn)).count();
+            if count > 0 && first.is_none() {
+                first = Some(start.elapsed().as_secs_f64());
+            }
+            if count == warm.len() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 60, "warm pack did not fill");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!(
+            "proof shoot offline reopen: first decision {:.3}s, {} warm frames {:.3}s, source decodes {}",
+            first.unwrap_or_default(),
+            warm.len(),
+            start.elapsed().as_secs_f64(),
+            s.survey.decoded
+        );
+        assert_eq!(s.survey.decoded, 0);
+        finish(&mut s);
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn cc0_real_dng_survives_reopen_without_original() {
         let Some(path) = std::env::var_os("LC_SURVEY_REAL_DNG") else {
             eprintln!("skipped optional CC0 RAW fixture: LC_SURVEY_REAL_DNG unset");
