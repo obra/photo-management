@@ -249,6 +249,21 @@ fn a_bracket_holds_together_at_the_pace_of_long_exposures() {
 }
 
 #[test]
+fn a_burst_with_a_turn_of_the_exposure_dial_in_it_is_not_a_bracket() {
+    let why = |biases: &[i8]| {
+        let shots: Vec<Shot> = biases.iter().zip(1..).map(|(bias, key)| Shot { bias_thirds: Some(*bias), ..shot(key, key as i64 * 200) }).collect();
+        let stops = plain(&shots);
+        assert_eq!(stops.len(), 1);
+        stops.why(0)
+    };
+    assert_eq!(why(&[0, 0, 0, 1, 1, 1]), Why::Burst);
+    assert_eq!(why(&[0, 6]), Why::Burst);
+    // A bracket, and then on with the burst.
+    assert_eq!(why(&[0, -6, 6, 0, 0, 0]), Why::Burst);
+    assert_eq!(why(&[0, -6, 6, 0, -6, 6]), Why::Bracket);
+}
+
+#[test]
 fn the_same_picture_taken_again_joins_until_it_is_too_late() {
     let alike = |a: Key, b: Key| Some(a != 9 && b != 9);
     let again = |at| split(&[shot(1, 0), shot(2, 500), shot(3, at)], &Rules::default(), &alike);

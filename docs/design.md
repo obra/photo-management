@@ -93,7 +93,8 @@ from plain facts; hand edits win. Order: capture time with fractions, then file 
   4x the stack's own running median interval, up to 10 s; never across bodies or folders-with-different-days. A pace takes three
   photos to have, and one slower than `gap` is not a burst's. A burst goes on in another folder of the same day only when the file
   numbers run on, as when the camera fills a folder: a copy of the photos in another folder is a stack of its own.
-- **Brackets** (exposure steps with different bias) are one stack even at a slower pace.
+- **Brackets** (three or more exposures in even steps) are one stack even at a slower pace. A stack is a bracket only when it is one
+  bracket after another and nothing else: a burst in which the exposure dial was turned is still a burst.
 - **Look-alike re-shoots** are joined when the look-alike hash says "same picture" and the gap is short of 5 minutes, or
   when there is no capture time at all and the files are neighbours in one folder. Marked as such.
 - **A date somebody typed**, as on scans, is no capture time: more than 120 photos from one camera at the very same time are
@@ -195,7 +196,7 @@ pub mod run {
         pub fn set_scope(&mut self, scope: Scope) -> Moved;     // stays near;  review(scope) begins it from the start
         pub fn skip(&mut self) -> Moved;                        // never decides
         /// What Return means here. Does not change the run: the caller applies it to the catalog, then calls `committed`.
-        pub fn plan_commit(&self) -> Option<Commit>;            // Commit { stop, keep, was_rejected, also_kept, reject, left_out, single }
+        pub fn plan_commit(&self) -> Option<Commit>;            // Commit { stop, keep, was_rejected, also_kept, exposures, reject, left_out, single }
         pub fn committed(&mut self) -> Moved;
         pub fn decided(&mut self, key: Key, mark: Mark, advance: bool) -> Moved;
         pub fn sync(&mut self, changed: &[Key], marks: impl Fn(Key) -> Mark);   // decisions made elsewhere, undo, redo
@@ -221,6 +222,8 @@ Behaviour, exactly:
   undecided ones, then to the next stop. Clearing (U) never advances. Without auto-advance nothing moves.
 - **Commit** (Return): the staged frame becomes a pick even if it was rejected; frames already picked stay picked; undecided
   siblings become rejects; then the next stop. On a photo standing alone it is pick and advance.
+- **A bracket is one picture**: Return keeps all its exposures that were not turned down (`Commit::exposures`), and the key hint says so
+  ("keep all 5 exposures"). A row of the review board starts with all of them kept. Nothing is recommended in a bracket or learned from it.
 - **Return never rejects what is hidden**: a sibling outside the scope, or left out of the run, keeps the state it has; `Commit::left_out` lists them.
 - **Skip** (Space) marks an undecided frame skipped and goes to the next frame in scope, then the next stop.
 - **Finishing** is walking past the last stop in scope, or having decided or skipped every photo of the run. The second is said once,

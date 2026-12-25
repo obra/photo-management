@@ -24,6 +24,14 @@ pub fn run_of(sizes: &[usize]) -> Run {
     Run::new(stops_of(sizes), |_| Mark::None)
 }
 
+/// A stop of so many photos at the exposures of `biases`, over and over, then a photo that stands alone. The ids go from 1.
+pub fn at_exposures(biases: &[i8], count: usize) -> Stops {
+    let of = |key: u64, at_ms, bias| Shot { key, at_ms: Some(at_ms), bias_thirds: Some(bias), ..Shot::default() };
+    let mut shots: Vec<Shot> = (0..count).map(|i| of(i as u64 + 1, i as i64 * 200, biases[i % biases.len()])).collect();
+    shots.push(of(count as u64 + 1, 3_600_000, 0));
+    split(&shots, &Rules::default(), &|_, _| None)
+}
+
 proptest! {
     #[test]
     fn whatever_happens_the_run_is_as_the_design_says(
@@ -470,4 +478,14 @@ fn return_waits_for_the_photo_it_was_pressed_on_and_for_no_other() {
     assert!(arm.disarm() && !arm.landed(7));
     arm.press(7, false);
     assert!(!arm.staged(Some(7)) && arm.staged(Some(8)) && !arm.landed(7));
+}
+
+#[test]
+fn return_keeps_every_exposure_of_a_bracket_but_not_one_that_was_turned_down() {
+    let mut run = Run::new(at_exposures(&[0, -6, 6], 6), |key| if key == 5 { Mark::Reject } else { Mark::None });
+    run.go_to(2);
+    let commit = run.plan_commit().unwrap();
+    assert_eq!((commit.keep, &commit.exposures, &commit.reject), (2, &vec![1, 3, 4, 6], &vec![]));
+    run.committed();
+    assert_eq!((run.mark(3), run.mark(5), run.staged()), (Some(Mark::Pick), Some(Mark::Reject), Some(7)));
 }

@@ -7,7 +7,7 @@ use lightcraft_cull::stops::restrict;
 use proptest::prelude::{any, prop, prop_assert, prop_assert_eq, proptest};
 
 use crate::library::{choice, library, small_rules};
-use crate::run::{run_of, stops_of};
+use crate::run::{at_exposures, run_of, stops_of};
 
 fn show_all(board: &mut Board, run: &mut Run) {
     for stop in board.rows().iter().map(|row| row.stop).collect::<Vec<_>>() {
@@ -239,4 +239,17 @@ fn a_plan_from_outside_is_held_to_the_same_rules() {
     assert_eq!(commit.before, [(10, Mark::None), (11, Mark::Reject), (12, Mark::None)]);
     run.marked_on_board(commit.marks());
     assert_eq!((run.mark(11), run.counts().rejected), (Some(Mark::Pick), 2));
+}
+
+#[test]
+fn a_bracket_is_kept_whole_unless_an_exposure_is_dropped() {
+    let mut run = Run::new(at_exposures(&[0, -6, 6], 3), |_| Mark::None);
+    run.set_best(0, Some(2));
+    let mut board = Board::open(&run, 4);
+    show_all(&mut board, &mut run);
+    assert_eq!((board.rows()[0].proposed, board.rows()[0].keep.as_slice()), (None, [1, 2, 3].as_slice()));
+    assert_eq!(board.plan_commit(&run).marks().collect::<Vec<_>>(), [(1, Mark::Pick), (2, Mark::Pick), (3, Mark::Pick)]);
+    board.point_at(2);
+    board.toggle(&run);
+    assert_eq!(board.plan_commit(&run).marks().collect::<Vec<_>>(), [(1, Mark::Pick), (3, Mark::Pick), (2, Mark::Reject)]);
 }

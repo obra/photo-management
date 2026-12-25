@@ -59,7 +59,7 @@ pub(super) fn partition(shots: &[Shot], rules: &Rules, alike: &dyn Fn(Key, Key) 
     let known = Known { typed: typed_dates(walked, rules), into_made: joined_to_made(walked, by_hand, shots, rules) };
 
     let mut splitter =
-        Splitter { items: &items[..loose], rules, alike, known: &known, ties: vec![Tie::Burst; loose], bracket_until: 0, pieces: Vec::new() };
+        Splitter { items: &items[..loose], rules, alike, known: &known, ties: vec![Tie::Pace; loose], bracket_until: 0, pieces: Vec::new() };
     splitter.walk();
     let mut pieces = splitter.pieces;
     let mut from = loose;
@@ -201,21 +201,11 @@ fn joined_to_made(loose: &[Item], by_hand: &[Item], shots: &[Shot], rules: &Rule
 }
 
 /// What ties a photo to the one before it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Tie {
-    Burst,
-    Bracket,
+    /// Pressed again soon enough, at whatever exposure.
+    Pace,
     LookAlike,
-}
-
-impl Tie {
-    fn why(self) -> Why {
-        match self {
-            Tie::Burst => Why::Burst,
-            Tie::Bracket => Why::Bracket,
-            Tie::LookAlike => Why::LookAlike,
-        }
-    }
 }
 
 /// Items `from..to`, which belong together.
@@ -282,18 +272,13 @@ impl Splitter<'_> {
             self.bracket_until = i - 1 + frames;
         }
         if i < self.bracket_until {
-            return Some(Tie::Bracket);
+            return Some(Tie::Pace);
         }
-        if pause <= self.rules.gap_ms {
-            return Some(if stepped { Tie::Bracket } else { Tie::Burst });
+        if pause <= self.rules.gap_ms || (pause <= self.rules.max_gap_ms && stepped && free) {
+            return Some(Tie::Pace);
         }
-        if pause <= self.rules.max_gap_ms {
-            if stepped && free {
-                return Some(Tie::Bracket);
-            }
-            if self.pace(start, i).is_some_and(|pace| pace <= self.rules.gap_ms && pause <= pace.saturating_mul(4)) {
-                return Some(Tie::Burst);
-            }
+        if pause <= self.rules.max_gap_ms && self.pace(start, i).is_some_and(|pace| pace <= self.rules.gap_ms && pause <= pace.saturating_mul(4)) {
+            return Some(Tie::Pace);
         }
         // The first try is asked too: a person who strayed often comes back to it.
         let again = pause < self.rules.reshoot_ms && (self.same_picture(before.key, item.key) || self.same_picture(self.items[start].key, item.key));
@@ -360,6 +345,19 @@ impl Splitter<'_> {
         })
     }
 
+    /// Whether a piece is one bracket after another and nothing else. A burst in which the person turned the exposure dial
+    /// is no bracket: its frames are tries at one picture.
+    fn is_all_brackets(&self, from: usize, to: usize) -> bool {
+        let mut at = from;
+        while at < to {
+            match self.bracket(at) {
+                Some(frames) if at + frames <= to => at += frames,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Adds the stack `start..end`, cut until every piece is within the limits. A piece the person joined goes to the one
     /// before it: that undoes a cut, or bridges a pause, and leaves every other cut where it was.
     fn close(&mut self, start: usize, end: usize) {
@@ -379,7 +377,12 @@ impl Splitter<'_> {
                 (before.to, before.why) = (to as u32, Why::ByHand);
                 continue;
             }
-            let why = self.ties[from + 1..to].iter().max().map_or(Why::Single, |tie| tie.why());
+            let why = match &self.ties[from + 1..to] {
+                [] => Why::Single,
+                _ if self.is_all_brackets(from, to) => Why::Bracket,
+                ties if ties.contains(&Tie::LookAlike) => Why::LookAlike,
+                _ => Why::Burst,
+            };
             self.pieces.push(Piece { from: from as u32, to: to as u32, why, set: false });
         }
     }

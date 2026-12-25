@@ -5,6 +5,7 @@
 
 use crate::Key;
 use crate::run::{Mark, Run};
+use crate::stops::Why;
 
 /// One stack on the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,9 +16,10 @@ pub struct Row {
     /// How many more are in the library's stack: hidden by the scope, or not in the run. They are never rejected from here.
     pub hidden: usize,
     /// The recommended frame, when there is one and the person has not picked from this stack before. `None` is a stack that
-    /// is too close to call, or that nothing is known about: it has to be chosen from.
+    /// is too close to call, or that nothing is known about: it has to be chosen from. A bracket has none either.
     pub proposed: Option<Key>,
-    /// What committing the page keeps: the photos that were picked before, and the proposal or what the person chose.
+    /// What committing the page keeps: the photos that were picked before, and the proposal or what the person chose. Of a
+    /// bracket that is every exposure not turned down, until the person drops one.
     pub keep: Vec<Key>,
     /// The person has chosen here. The row no longer follows the recommendation.
     pub chosen: bool,
@@ -324,8 +326,15 @@ impl Row {
         let picked: Vec<Key> = positions().filter(|pos| mark(*pos) == Mark::Pick).map(key).collect();
         let frames: Vec<Key> = positions().filter(|pos| mark(*pos) != Mark::None || run.is_shown(*pos)).map(key).collect();
         // Never proposes what the person has turned down, or anything where they have already picked.
-        let proposed = run.best(stop).filter(|best| picked.is_empty() && frames.contains(best) && run.mark(*best) == Some(Mark::None));
-        let keep = if picked.is_empty() { proposed.into_iter().collect() } else { picked };
+        let is_bracket = run.stops().why(stop as usize) == Why::Bracket;
+        let proposed = run.best(stop).filter(|best| !is_bracket && picked.is_empty() && frames.contains(best) && run.mark(*best) == Some(Mark::None));
+        let keep = if is_bracket {
+            frames.iter().copied().filter(|key| run.mark(*key) != Some(Mark::Reject)).collect()
+        } else if picked.is_empty() {
+            proposed.into_iter().collect()
+        } else {
+            picked
+        };
         let hidden = positions().len() - frames.len() + run.stops().left_out(stop as usize).count();
         Row { stop, frames, hidden, proposed, keep, chosen: false, on_screen: false }
     }

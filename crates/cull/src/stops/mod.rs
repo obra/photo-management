@@ -78,7 +78,8 @@ pub enum Why {
     #[default]
     Single,
     Burst,
-    /// The same picture at different exposures.
+    /// The same picture at different exposures, in even steps: one bracket, or one after another. A stack in which the
+    /// exposure was changed in any other way is a burst.
     Bracket,
     /// Taken again within minutes, and it looks the same.
     LookAlike,

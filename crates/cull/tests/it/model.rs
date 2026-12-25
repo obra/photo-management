@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lightcraft_cull::Key;
 use lightcraft_cull::board::{Choice as Keep, plan};
 use lightcraft_cull::run::{Commit, Counts, Mark, Moved, Place, Run, Saved, Scope};
-use lightcraft_cull::stops::Stops;
+use lightcraft_cull::stops::{Stops, Why};
 use proptest::prelude::{Just, Strategy, any, prop, prop_oneof};
 
 use crate::library::Choice;
@@ -79,6 +79,7 @@ pub fn inputs(count: usize) -> impl Strategy<Value = Vec<Input>> {
 
 pub struct Model {
     stops: Vec<Vec<Key>>,
+    is_bracket: Vec<bool>,
     left_out: Vec<Vec<Key>>,
     pub marks: BTreeMap<Key, Mark>,
     seen: BTreeSet<Key>,
@@ -100,6 +101,7 @@ impl Model {
     fn new(stops: &Stops, marks: BTreeMap<Key, Mark>) -> Model {
         let mut model = Model {
             stops: (0..stops.len()).map(|stop| stops.frames(stop).to_vec()).collect(),
+            is_bracket: (0..stops.len()).map(|stop| stops.why(stop) == Why::Bracket).collect(),
             left_out: (0..stops.len()).map(|stop| stops.left_out(stop).collect()).collect(),
             marks,
             seen: BTreeSet::new(),
@@ -225,13 +227,16 @@ impl Model {
         let (stop, frame) = self.at?;
         let keep = self.stops[stop][frame];
         let beside = || self.stops[stop].iter().copied().filter(|key| *key != keep);
+        let open: Vec<Key> = beside().filter(|key| self.is_open(*key) && self.shows(*key)).collect();
+        let (exposures, reject) = if self.is_bracket[stop] { (open, Vec::new()) } else { (Vec::new(), open) };
         let hidden = beside().filter(|key| self.is_open(*key) && !self.shows(*key));
         Some(Commit {
             stop: stop as u32,
             keep,
             was_rejected: self.marks[&keep] == Mark::Reject,
             also_kept: beside().filter(|key| self.marks[key] == Mark::Pick).collect(),
-            reject: beside().filter(|key| self.is_open(*key) && self.shows(*key)).collect(),
+            exposures,
+            reject,
             left_out: hidden.chain(self.left_out[stop].iter().copied()).collect(),
             single: self.stops[stop].len() == 1,
         })
@@ -343,6 +348,7 @@ impl Model {
         let old = std::mem::take(&mut self.stops);
         let best = std::mem::take(&mut self.best);
         let left_out = std::mem::take(&mut self.left_out);
+        let is_bracket = std::mem::take(&mut self.is_bracket);
         for (number, frames) in old.into_iter().enumerate() {
             let left: Vec<Key> = frames.iter().copied().filter(|key| !gone(*key)).collect();
             if left.is_empty() {
@@ -354,6 +360,7 @@ impl Model {
             }
             self.left_out.push(left_out[number].iter().copied().filter(|key| !gone(*key)).collect());
             self.stops.push(left);
+            self.is_bracket.push(is_bracket[number]);
         }
         self.told = self.told.filter(|_| self.nothing_is_left());
         self.come_back(staged, fallbacks.first().copied());

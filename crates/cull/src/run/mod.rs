@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Key;
 use crate::backlog::Work;
-use crate::stops::Stops;
+use crate::stops::{Stops, Why};
 pub use arm::{Arm, Press};
 use ledger::{Classes, Ledger, State};
 pub use saved::Saved;
@@ -97,7 +97,8 @@ pub enum Moved {
     Finished,
 }
 
-/// What Return does to the stop: keep the photo on the stage, reject what is undecided beside it.
+/// What Return does to the stop: keep the photo on the stage, reject what is undecided beside it. The exposures of a bracket
+/// are one picture, not tries at one: they are kept together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub stop: u32,
@@ -106,6 +107,8 @@ pub struct Commit {
     pub was_rejected: bool,
     /// Picked before, and still.
     pub also_kept: Vec<Key>,
+    /// The other exposures of its bracket, undecided until now: picked with it.
+    pub exposures: Vec<Key>,
     pub reject: Vec<Key>,
     /// Beside it in the library but not shown: outside the scope and undecided, or not in the run at all. They stay as
     /// they are.
@@ -117,7 +120,8 @@ pub struct Commit {
 impl Commit {
     /// Every photo that changes, with its new mark.
     pub fn marks(&self) -> impl Iterator<Item = (Key, Mark)> + '_ {
-        std::iter::once((self.keep, Mark::Pick)).chain(self.reject.iter().map(|key| (*key, Mark::Reject)))
+        let picks = std::iter::once(&self.keep).chain(&self.exposures).map(|key| (*key, Mark::Pick));
+        picks.chain(self.reject.iter().map(|key| (*key, Mark::Reject)))
     }
 }
 
@@ -486,17 +490,18 @@ impl Run {
             keep,
             was_rejected: self.ledger.state(pos).mark() == Mark::Reject,
             also_kept: Vec::new(),
+            exposures: Vec::new(),
             reject: Vec::new(),
             left_out: Vec::new(),
             single: range.len() == 1,
         };
-        let shown = self.shown_classes();
+        let (shown, is_bracket) = (self.shown_classes(), self.stops.why(stop) == Why::Bracket);
         for sibling in range.filter(|sibling| *sibling != pos) {
             let key = self.stops.all()[sibling];
             match self.ledger.state(sibling).mark() {
                 Mark::Pick => commit.also_kept.push(key),
                 Mark::Reject => {}
-                Mark::None if self.ledger.is(sibling, shown) => commit.reject.push(key),
+                Mark::None if self.ledger.is(sibling, shown) => if is_bracket { &mut commit.exposures } else { &mut commit.reject }.push(key),
                 Mark::None => commit.left_out.push(key),
             }
         }
