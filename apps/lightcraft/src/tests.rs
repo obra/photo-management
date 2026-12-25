@@ -1095,7 +1095,7 @@ fn file_uris_escape_reserved_bytes_for_native_paths() {
 }
 
 /// Review on #4653: a relative path resolves against the working directory before encoding,
-/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// so Help ▸ Open Log Folder with `TESTSTRIP_CONFIG_DIR=settings` never mints
 /// `file://settings/...` (`settings` as the URI authority). A missing file still resolves (no
 /// `canonicalize`, no existence check).
 #[test]

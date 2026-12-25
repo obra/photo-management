@@ -83,7 +83,7 @@ agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags
 
 ## Isolated automation profiles
 
-Set `TESTSTRIP_CONFIG_DIR` (or `LIGHTCRAFT_CONFIG_DIR`, which it replaces) to a fresh directory to isolate UI preferences, app logs, the emergency
+Set `TESTSTRIP_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
 panic log, the GPU initialization marker, camera profiles and default model folders. The nonempty
 value is used as the complete settings directory. Unset retains the normal platform paths; an explicit
 empty value disables the settings directory, and with it the emergency panic log (panics then go to

@@ -1813,7 +1813,7 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
             .args(["--exact", "tests::lens_refresh::the_downloaded_database_is_selected_and_read_only_when_whole", "--nocapture"])
             .env(CHILD, "1")
             .env_remove(lens_profiles::ENV)
-            .env("LIGHTCRAFT_CONFIG_DIR", &config)
+            .env("TESTSTRIP_CONFIG_DIR", &config)
             .output()
             .unwrap();
         let _ = std::fs::remove_dir_all(&config);

@@ -2,7 +2,7 @@
 //! profiles, face and denoise models) and the cache folder (map tiles, [`cache_dir`]).
 //!
 //! [`config_dir`] picks it, in order:
-//! 1. `$TESTSTRIP_CONFIG_DIR`, else `$LIGHTCRAFT_CONFIG_DIR`, when set (tests, agents, custom setups).
+//! 1. `$TESTSTRIP_CONFIG_DIR`, when set (tests, agents, custom setups). The upstream variable is ignored.
 //! 2. **Portable mode** (issue #1200, as in PhotoCraft): a marker file ([`PORTABLE_MARKERS`]) beside the
 //!    executable puts everything in `<exe dir>/TeststripData`, so a copy on a USB stick leaves nothing in
 //!    `%APPDATA%`. If that folder can't be written (read-only medium, Program Files), a warning is logged
@@ -28,8 +28,8 @@ use crate::{Session, product};
 pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", concat!(product::name!(), ".portable")];
 /// The data folder created beside the executable in portable mode.
 pub const PORTABLE_DATA_DIR: &str = concat!(product::name!(), "Data");
-/// What names the settings folder in the environment, first found first: LightCraft's own variable still does.
-const CONFIG_DIR_VARS: [&str; 2] = ["TESTSTRIP_CONFIG_DIR", "LIGHTCRAFT_CONFIG_DIR"];
+/// The Teststrip-only settings folder override. An inherited upstream variable must never select its settings.
+const CONFIG_DIR_VAR: &str = "TESTSTRIP_CONFIG_DIR";
 
 #[derive(Clone, Copy)]
 enum Platform {
@@ -38,10 +38,16 @@ enum Platform {
     Other,
 }
 
-/// The app's settings folder. A nonempty `$TESTSTRIP_CONFIG_DIR` (or `$LIGHTCRAFT_CONFIG_DIR`) overrides portable mode and the
+/// The app's settings folder. A nonempty `$TESTSTRIP_CONFIG_DIR` overrides portable mode and the
 /// platform default. The override is the complete directory; no application-name suffix is appended. An
 /// explicitly empty value disables the settings directory instead of falling back to a personal profile.
 pub fn config_dir() -> Option<PathBuf> {
+    static WARN_LEGACY: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os(CONFIG_DIR_VAR).is_none() && std::env::var_os("LIGHTCRAFT_CONFIG_DIR").is_some() {
+        WARN_LEGACY.call_once(|| {
+            eprintln!("Teststrip ignores LIGHTCRAFT_CONFIG_DIR to protect LightCraft settings; use TESTSTRIP_CONFIG_DIR for an isolated folder.");
+        });
+    }
     let platform = if cfg!(target_os = "macos") {
         Platform::Mac
     } else if cfg!(windows) {
@@ -88,7 +94,7 @@ fn config_dir_from(
 /// gives way to `HOME`): it would put the settings folder, and the logs and crash log in it, under
 /// whatever directory the app was started in (issue #2572).
 fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, portable: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(dir) = CONFIG_DIR_VARS.iter().find_map(|name| env(name)) {
+    if let Some(dir) = env(CONFIG_DIR_VAR) {
         return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
     if let Some(dir) = portable() {
@@ -182,7 +188,7 @@ pub fn settings_are_portable() -> bool {
 
 /// By the order of [`config_dir_from`]: a Nightly profile and a folder named in the environment come before portable mode.
 fn settings_are_portable_from(profile: Option<&Path>, env: impl Fn(&str) -> Option<OsString>, portable: impl FnOnce() -> Option<PathBuf>) -> bool {
-    profile.is_none() && CONFIG_DIR_VARS.iter().all(|name| env(name).is_none()) && portable().is_some()
+    profile.is_none() && env(CONFIG_DIR_VAR).is_none() && portable().is_some()
 }
 
 /// `<exe_dir>/TeststripData` when `exe_dir` holds a portable marker; `Err` says why a marked folder
@@ -339,11 +345,11 @@ mod config_tests {
     }
 
     /// The settings count as portable only when they are kept beside the executable, not in a folder
-    /// `$LIGHTCRAFT_CONFIG_DIR` or a Nightly profile names, whatever marker is there.
+    /// `$TESTSTRIP_CONFIG_DIR` or a Nightly profile names, whatever marker is there.
     #[test]
     fn settings_are_portable_only_beside_the_executable() {
         let beside = || Some(Path::new("/media/stick").join(PORTABLE_DATA_DIR));
-        let set = |name: &str| (name == "LIGHTCRAFT_CONFIG_DIR").then(|| OsString::from("/home/me/settings"));
+        let set = |name: &str| (name == CONFIG_DIR_VAR).then(|| OsString::from("/home/me/settings"));
         assert!(settings_are_portable_from(None, |_| None, beside));
         assert!(!settings_are_portable_from(None, |_| None, || None), "no marker");
         assert!(!settings_are_portable_from(None, set, no_portable_probe));
@@ -391,7 +397,7 @@ mod config_tests {
             let actual = config_dir_with(
                 platform,
                 |name| {
-                    assert!(CONFIG_DIR_VARS.contains(&name), "{name}");
+                    assert_eq!(name, CONFIG_DIR_VAR);
                     Some(OsString::from("isolated/settings"))
                 },
                 no_portable_probe,
@@ -407,7 +413,7 @@ mod config_tests {
                 config_dir_with(
                     platform,
                     |name| {
-                        assert!(CONFIG_DIR_VARS.contains(&name), "{name}");
+                        assert_eq!(name, CONFIG_DIR_VAR);
                         Some(OsString::new())
                     },
                     no_portable_probe
@@ -433,11 +439,11 @@ mod config_tests {
         );
     }
 
-    /// Scripts written for LightCraft keep working, and the app's own variable wins where both are set.
+    /// An inherited upstream settings folder might remember the upstream library; never use it.
     #[test]
-    fn either_name_of_the_override_works_and_ours_comes_first() {
+    fn inherited_lightcraft_config_is_not_read() {
         let (ours, theirs) = (("TESTSTRIP_CONFIG_DIR", "/ours"), ("LIGHTCRAFT_CONFIG_DIR", "/theirs"));
-        assert_eq!(resolve(Platform::Other, &[theirs, ("HOME", "/user")]), Some(PathBuf::from("/theirs")));
+        assert_eq!(resolve(Platform::Other, &[theirs, ("HOME", "/user")]), Some(PathBuf::from("/user/.config").join(product::FOLDER_UNIX)));
         assert_eq!(resolve(Platform::Other, &[theirs, ours, ("HOME", "/user")]), Some(PathBuf::from("/ours")));
         assert_eq!(resolve(Platform::Other, &[theirs, ("TESTSTRIP_CONFIG_DIR", "")]), None, "an empty one turns the folder off");
     }
@@ -505,11 +511,11 @@ mod config_tests {
         }
     }
 
-    /// The explicit profile keeps its own policy: a relative `LIGHTCRAFT_CONFIG_DIR` is the user's choice.
+    /// The explicit profile keeps its own policy: a relative `TESTSTRIP_CONFIG_DIR` is the user's choice.
     #[test]
     fn config_override_may_still_be_relative() {
         for platform in [Platform::Mac, Platform::Windows, Platform::Other] {
-            assert_eq!(resolve(platform, &[("LIGHTCRAFT_CONFIG_DIR", "isolated"), ("HOME", "")]), Some(PathBuf::from("isolated")));
+            assert_eq!(resolve(platform, &[("TESTSTRIP_CONFIG_DIR", "isolated"), ("HOME", "")]), Some(PathBuf::from("isolated")));
         }
     }
 

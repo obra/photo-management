@@ -24,7 +24,7 @@ OPTIONS:
 ENVIRONMENT:
   TESTSTRIP_CONFIG_DIR=DIR   use this settings folder instead of the platform default (empty = no settings folder).
                    Without it, a portable.txt file next to the program puts the folder beside it (TeststripData).
-                   LIGHTCRAFT_CONFIG_DIR works too when the new name is not set; LIGHTCRAFT_LIBRARY is ignored
+                   LIGHTCRAFT_CONFIG_DIR and LIGHTCRAFT_LIBRARY are ignored to protect LightCraft's settings and library
   LIGHTCRAFT_GPU_BACKEND=dx12|vulkan|metal|auto|off   graphics backend (default: DX12 on Windows, Metal on macOS,
                    Vulkan on Linux; off = render on the CPU); else WGPU_BACKEND. LIGHTCRAFT_GPU=0: CPU rendering;
                    LIGHTCRAFT_GPU=1: GPU rendering even on older AMD cards on macOS, which start on the CPU.
@@ -128,7 +128,7 @@ pub(crate) fn control_port_from(what: &str, value: Option<String>) -> Option<u16
 const PANIC_LOG: &str = concat!(product::program!(), "-panics.log");
 
 /// The emergency crash log: `teststrip-panics.log` in the settings folder, next to `ui.json` (an
-/// isolated profile's with `LIGHTCRAFT_CONFIG_DIR`). Never the system temp folder: on Linux and
+/// isolated profile's with `TESTSTRIP_CONFIG_DIR`). Never the system temp folder: on Linux and
 /// FreeBSD every user shares it, so another could create the file first or put a link there (issue
 /// #2572). None (panics then go to standard error, and to the log file when there is one) for a
 /// `--memory` session, which writes nothing (issue #164), with `LIGHTCRAFT_NO_PREFS` or with no
@@ -224,7 +224,7 @@ mod config_path_tests {
     use super::*;
 
     /// #2572: the crash log is in the settings folder (an isolated profile's too: `config_dir` honours
-    /// `LIGHTCRAFT_CONFIG_DIR`); without one (an empty override, no home folder), with
+    /// `TESTSTRIP_CONFIG_DIR`); without one (an empty override, no home folder), with
     /// `LIGHTCRAFT_NO_PREFS` or in a `--memory` session there is none, and the last two never look the
     /// folder up.
     #[test]
@@ -311,7 +311,7 @@ mod config_path_tests {
                 .args(["--exact", "launch::config_path_tests::a_panic_is_kept_in_the_settings_folder_not_the_temp_folder", "--nocapture"])
                 .env("LIGHTCRAFT_TEST_PANIC_LOG", mode)
                 .env("LIGHTCRAFT_TEST_PANIC_ROOT", &root)
-                .env("LIGHTCRAFT_CONFIG_DIR", root.join("settings"))
+                .env("TESTSTRIP_CONFIG_DIR", root.join("settings"))
                 .env_remove("LIGHTCRAFT_NO_PREFS")
                 .env("TMPDIR", &temp)
                 .env("TMP", &temp)

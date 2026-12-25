@@ -1543,7 +1543,7 @@ fn configured_lens_geometry_reaches_pool_add_after_raw_decode() {
             .args(["--exact", "camera_preview::tests::configured_lens_geometry_reaches_pool_add_after_raw_decode", "--nocapture"])
             .env(CHILD, "1")
             .env(crate::lens_profiles::ENV, &dir)
-            .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+            .env("TESTSTRIP_CONFIG_DIR", &dir)
             .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
             .output()
             .unwrap();
@@ -1703,7 +1703,7 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
             .args(["--exact", "camera_preview::tests::external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop", "--nocapture"])
             .env(CHILD, "1")
             .env(crate::lens_profiles::ENV, &dir)
-            .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+            .env("TESTSTRIP_CONFIG_DIR", &dir)
             .env("LIGHTCRAFT_CAMERA_PROFILES", &dir)
             .output()
             .unwrap();

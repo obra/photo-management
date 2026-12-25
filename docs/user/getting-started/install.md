@@ -13,7 +13,7 @@ On Linux, Teststrip runs through XWayland on a Wayland desktop when it is availa
 
 ## Next to LightCraft
 
-Teststrip is based on LightCraft and can be installed beside it. By default, it has its own settings folder, cache and library. If you override the settings folder with `TESTSTRIP_CONFIG_DIR` (or the compatible `LIGHTCRAFT_CONFIG_DIR`), point it at a Teststrip-only directory; the override is used as given.
+Teststrip is based on LightCraft and can be installed beside it. By default, it has its own settings folder, cache and library. If you override the settings folder with `TESTSTRIP_CONFIG_DIR`, point it at a Teststrip-only directory; the override is used as given. The inherited `LIGHTCRAFT_CONFIG_DIR` is ignored because the old settings may reopen a LightCraft library.
 
 |                 | Settings folder                                      | Default library                 |
 |-----------------|------------------------------------------------------|---------------------------------|

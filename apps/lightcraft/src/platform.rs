@@ -101,7 +101,7 @@ pub(crate) fn explorer_select_command(path: &str) -> std::process::Command {
 /// every byte outside the unreserved set, so spaces and non-ASCII names survive the D-Bus call.
 /// Absolute paths (`/photos/a b.jpg`) become `file:///photos/a%20b.jpg`; a relative path is
 /// resolved against the working directory first, so Help ▸ Open Log Folder with a relative
-/// `LIGHTCRAFT_CONFIG_DIR` (`settings/logs/teststrip.log`) never mints `file://settings/...`
+/// `TESTSTRIP_CONFIG_DIR` (`settings/logs/teststrip.log`) never mints `file://settings/...`
 /// with `settings` as the URI authority. A non-absolute path is never passed in by the reveal
 /// helpers: when the working directory can't be read they open a folder instead.
 pub(crate) fn file_uri(path: impl AsRef<std::path::Path>) -> String {
