@@ -272,6 +272,32 @@ mod tests {
         assert_eq!(status(&Root { mark: None, ..r }, true, &yes, &empty).0, State::Unknown);
     }
 
+    #[test]
+    fn only_the_same_import_stamp_and_deepest_root_provide_identity() {
+        let mut p = Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            Source::File { path: "/archive/nested/one.jpg".into() },
+            "one.jpg",
+            "JPEG",
+            20,
+            20,
+            "2026-01-01",
+        );
+        p.ingest = Some(7);
+        let imports = BTreeMap::from([(
+            7,
+            ingest::ArchiveMarks {
+                stamp: p.imported.clone(),
+                roots: BTreeMap::from([("/archive".into(), "volume:outer".into()), ("/archive/nested".into(), "volume:inner".into())]),
+            },
+        )]);
+        assert_eq!(root(&p, &imports), Root { path: "/archive/nested".into(), mark: Some("volume:inner".into()) });
+        p.source = Source::File { path: "/archive/other.jpg".into() };
+        assert_eq!(root(&p, &imports).mark.as_deref(), Some("volume:outer"));
+        p.imported = "different import".into();
+        assert_eq!(root(&p, &imports).mark, None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn metadata_counts_hard_links_once_and_distinguishes_unverified_from_missing() {
