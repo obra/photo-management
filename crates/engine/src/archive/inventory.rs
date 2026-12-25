@@ -1,0 +1,315 @@
+//! A catalog inventory is not a disk-space estimate. In particular, virtual copies,
+//! hard links, sparse files and copy-on-write clones must not be reported as spare space.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use lightcraft_catalog::{Photo, Source};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{Session, ingest};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Root {
+    path: String,
+    mark: Option<String>,
+}
+
+fn root(p: &Photo, imports: &BTreeMap<u32, ingest::ArchiveMarks>) -> Root {
+    let Source::File { path } = &p.source else { return Root { path: "Non-file source".into(), mark: None } };
+    let known = p.ingest.and_then(|id| imports.get(&id)).filter(|a| a.stamp == p.imported);
+    if let Some((at, mark)) = known.and_then(|a| {
+        a.roots.iter().filter(|(at, _)| Path::new(path).starts_with(at.as_str())).max_by_key(|(at, _)| Path::new(at).components().count())
+    }) {
+        return Root { path: at.clone(), mark: mark.starts_with("volume:").then(|| mark.clone()) };
+    }
+    Root { path: lightcraft_catalog::folders::volume_of(p).unwrap_or_else(|| "Unknown path".into()), mark: None }
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counts {
+    photos: u64,
+    virtual_copies: u64,
+    recently_deleted: u64,
+    non_file: u64,
+    /// One size per catalog entry, including virtual copies.
+    logical_bytes: u64,
+    distinct_paths: u64,
+    /// One recorded size per path; aliases and hard links have not been deduplicated.
+    recorded_path_bytes: u64,
+    unknown_size_paths: u64,
+}
+
+#[derive(Default)]
+struct Group {
+    count: Counts,
+    paths: BTreeMap<String, u64>,
+}
+
+impl Group {
+    fn add(&mut self, p: &Photo) {
+        let c = &mut self.count;
+        c.photos += 1;
+        c.virtual_copies += u64::from(p.copy_of.is_some());
+        c.recently_deleted += u64::from(p.deleted);
+        let Source::File { path } = &p.source else {
+            c.non_file += 1;
+            return;
+        };
+        c.logical_bytes = c.logical_bytes.saturating_add(p.file_size);
+        // Exact spelling, never collapse case on a potentially case-sensitive disk.
+        self.paths.entry(path.clone()).and_modify(|size| *size = (*size).max(p.file_size)).or_insert(p.file_size);
+    }
+
+    fn finish(mut self) -> Counts {
+        self.count.distinct_paths = self.paths.len() as u64;
+        self.count.unknown_size_paths = self.paths.values().filter(|&&size| size == 0).count() as u64;
+        self.count.recorded_path_bytes = self.paths.values().fold(0u64, |sum, size| sum.saturating_add(*size));
+        self.count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum State {
+    /// No durable identity was recorded; a mount spelling is not evidence.
+    Unknown,
+    /// No inspection was requested.
+    NotChecked,
+    /// The expected filesystem is present at the recorded root.
+    Online,
+    /// The same filesystem is mounted at an explicitly supplied candidate root.
+    Remounted,
+    /// A different filesystem occupies that root; never inspect photos there.
+    Offline,
+    /// No durable identification of the current root is possible. Could be
+    /// an unplugged volume, a missing folder or a permission failure.
+    Unavailable,
+}
+
+fn status(
+    root: &Root,
+    inspect: bool,
+    mark: &impl Fn(&Path) -> Option<String>,
+    candidates: &BTreeMap<String, BTreeSet<PathBuf>>,
+) -> (State, Vec<PathBuf>) {
+    let Some(expected) = &root.mark else { return (State::Unknown, Vec::new()) };
+    if !inspect {
+        return (State::NotChecked, Vec::new());
+    }
+    let current = mark(Path::new(&root.path));
+    if current.as_ref() == Some(expected) {
+        return (State::Online, Vec::new());
+    }
+    if let Some(found) = candidates.get(expected) {
+        return (State::Remounted, found.iter().cloned().collect());
+    }
+    let state = if current.is_some_and(|m| m.starts_with("volume:")) { State::Offline } else { State::Unavailable };
+    (state, Vec::new())
+}
+
+pub fn volumes(s: &mut Session, inspect: bool, candidates: &[PathBuf]) -> Value {
+    let imports = ingest::archive_marks(s);
+    let disk = ingest::archive_disk(s);
+    let mark = |p: &Path| disk.mark(p);
+    let mut connected = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+    if inspect {
+        for path in candidates {
+            if let Some(id) = mark(path).filter(|id| id.starts_with("volume:")) {
+                connected.entry(id).or_default().insert(path.clone());
+            }
+        }
+    }
+    let mut groups = BTreeMap::<Root, Group>::new();
+    for p in s.catalog.photos().filter(|p| !p.local) {
+        groups.entry(root(p, &imports)).or_default().add(p);
+    }
+    let rows: Vec<_> = groups
+        .into_iter()
+        .map(|(root, group)| {
+            let (state, remounts) = status(&root, inspect, &mark, &connected);
+            json!({"root":root.path, "volumeId":root.mark, "status":state, "remountCandidates":remounts, "counts":group.finish()})
+        })
+        .collect();
+    json!({"volumes":rows,"inspected":inspect,"catalogOnly":true,"note":"Mount identity is not file identity; remount candidates do not change catalog paths."})
+}
+
+#[cfg(unix)]
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Observed {
+    paths: u64,
+    found_paths: u64,
+    missing_at_recorded_path: u64,
+    unverified_root: u64,
+    unreadable: u64,
+    unique_inodes: u64,
+    observed_file_bytes: u64,
+    /// Allocated blocks reported by the filesystem, not exclusive physical
+    /// storage (copy-on-write clones can still share those blocks).
+    reported_allocated_bytes: u64,
+}
+
+#[cfg(unix)]
+fn observe(paths: BTreeMap<String, Root>, limit: usize, mark: &impl Fn(&Path) -> Option<String>) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    let mut report = Observed::default();
+    let mut roots = BTreeMap::new();
+    let mut inodes = BTreeSet::new();
+    let total = paths.len();
+    for (path, root) in paths.into_iter().take(limit) {
+        report.paths += 1;
+        let path = Path::new(&path);
+        let verified = roots.entry(root.clone()).or_insert_with(|| {
+            let expected = root.mark.as_ref()?;
+            let at = Path::new(&root.path);
+            if mark(at).as_ref() != Some(expected) {
+                return None;
+            }
+            let metadata = std::fs::metadata(at).ok()?;
+            metadata.is_dir().then_some((metadata.dev(), metadata.ino()))
+        });
+        let Some((device, inode)) = *verified else {
+            report.unverified_root += 1;
+            continue;
+        };
+        // Do not mistake a replaced root or a different nested filesystem for
+        // a file of the recorded archive. Metadata only, never open file bytes.
+        let same_root = || std::fs::metadata(&root.path).is_ok_and(|m| m.dev() == device && m.ino() == inode);
+        if !same_root() || !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            report.unverified_root += 1;
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(path);
+        if !same_root() {
+            report.unverified_root += 1;
+            continue;
+        }
+        match metadata {
+            Ok(m) if m.is_file() && m.dev() == device => {
+                report.found_paths += 1;
+                if inodes.insert((m.dev(), m.ino())) {
+                    report.unique_inodes += 1;
+                    report.observed_file_bytes = report.observed_file_bytes.saturating_add(m.len());
+                    report.reported_allocated_bytes = report.reported_allocated_bytes.saturating_add(m.blocks().saturating_mul(512));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => report.missing_at_recorded_path += 1,
+            _ => report.unreadable += 1,
+        }
+    }
+    json!({"supported":true,"totalPaths":total,"truncated":total > limit,"observed":report})
+}
+
+#[cfg(not(unix))]
+fn observe(paths: BTreeMap<String, Root>, _limit: usize, _mark: &impl Fn(&Path) -> Option<String>) -> Value {
+    json!({"supported":false,"totalPaths":paths.len(),"note":"Physical metadata accounting is not implemented on this platform."})
+}
+
+pub fn storage(s: &mut Session, by: &str, inspect: Option<usize>) -> Value {
+    let imports = if by == "volume" || inspect.is_some() { ingest::archive_marks(s) } else { BTreeMap::new() };
+    let mut total = Group::default();
+    let mut groups = BTreeMap::<String, Group>::new();
+    let mut paths = BTreeMap::new();
+    for p in s.catalog.photos().filter(|p| !p.local) {
+        if inspect.is_some()
+            && let Source::File { path } = &p.source
+        {
+            let root = root(p, &imports);
+            paths
+                .entry(path.clone())
+                .and_modify(|was: &mut Root| {
+                    if *was != root {
+                        was.mark = None;
+                    }
+                })
+                .or_insert(root);
+        }
+        let key = match by {
+            "volume" => {
+                let r = root(p, &imports);
+                r.mark.unwrap_or_else(|| format!("unidentified:{}", r.path))
+            }
+            "folder" => match &p.source {
+                Source::File { path } => Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "Unknown path".into()),
+                _ => "Non-file source".into(),
+            },
+            "kind" => format!("{:?}", p.kind).to_lowercase(),
+            "flag" => format!("{:?}", p.flag).to_lowercase(),
+            _ => unreachable!("validated grouping"),
+        };
+        groups.entry(key).or_default().add(p);
+        total.add(p);
+    }
+    let rows: Vec<_> = groups.into_iter().map(|(key, group)| json!({"key":key,"counts":group.finish()})).collect();
+    let observations = inspect.map(|limit| {
+        let disk = ingest::archive_disk(s);
+        observe(paths, limit, &|path| disk.mark(path))
+    });
+    json!({"by":by,"groups":rows,"total":total.finish(),"physicalBytes":null,"reclaimableBytes":null,"metadataInspection":observations,
+        "note":"Recorded file lengths; group path totals can overlap. Optional metadata inspection deduplicates Unix hard links, not shared clone blocks. Exclusive physical and reclaimable space are unknown."})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_identity_is_not_a_mount_name() {
+        let r = Root { path: "/Volumes/Photos".into(), mark: Some("volume:one".into()) };
+        let empty = BTreeMap::new();
+        let yes = |_: &Path| Some("volume:one".into());
+        let other = |_: &Path| Some("volume:two".into());
+        let not = |_: &Path| None;
+        assert_eq!(status(&r, false, &yes, &empty).0, State::NotChecked);
+        assert_eq!(status(&r, true, &yes, &empty).0, State::Online);
+        assert_eq!(status(&r, true, &other, &empty).0, State::Offline);
+        assert_eq!(status(&r, true, &not, &empty).0, State::Unavailable);
+        let remounts = BTreeMap::from([("volume:one".into(), BTreeSet::from([PathBuf::from("/Volumes/Photos 1")]))]);
+        assert_eq!(status(&r, true, &other, &remounts), (State::Remounted, vec![PathBuf::from("/Volumes/Photos 1")]));
+        assert_eq!(status(&Root { mark: None, ..r }, true, &yes, &empty).0, State::Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_counts_hard_links_once_and_distinguishes_unverified_from_missing() {
+        let dir = crate::trash::Scratch::claim("archive-inventory");
+        let a = dir.0.as_path().join("a.jpg");
+        let b = dir.0.as_path().join("b.jpg");
+        let c = dir.0.as_path().join("absent.jpg");
+        std::fs::write(&a, [1u8; 64]).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let root = Root { path: dir.0.as_path().to_string_lossy().into_owned(), mark: Some("volume:test".into()) };
+        let paths = [a, b, c].into_iter().map(|p| (p.to_string_lossy().into_owned(), root.clone())).collect::<BTreeMap<_, _>>();
+        let seen = observe(paths.clone(), 10, &|_| Some("volume:test".into()));
+        assert_eq!(seen["observed"]["foundPaths"], 2);
+        assert_eq!(seen["observed"]["missingAtRecordedPath"], 1);
+        assert_eq!(seen["observed"]["uniqueInodes"], 1);
+        assert_eq!(seen["observed"]["observedFileBytes"], 64);
+        let offline = observe(paths, 10, &|_| Some("volume:other".into()));
+        assert_eq!(offline["observed"]["unverifiedRoot"], 3);
+        assert_eq!(offline["observed"]["missingAtRecordedPath"], 0);
+    }
+
+    #[test]
+    fn repeated_catalog_paths_do_not_count_as_repeated_files() {
+        let mut group = Group::default();
+        let mut p = Photo::new(lightcraft_catalog::PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 20, 20, "2026-01-01");
+        p.source = Source::File { path: "/archive/a.jpg".into() };
+        p.file_size = 10;
+        group.add(&p);
+        p.copy_of = Some(p.id);
+        group.add(&p);
+        p.copy_of = None;
+        p.source = Source::File { path: "/archive/b.jpg".into() };
+        p.file_size = 0;
+        group.add(&p);
+        let c = group.finish();
+        assert_eq!(
+            (c.photos, c.virtual_copies, c.logical_bytes, c.distinct_paths, c.recorded_path_bytes, c.unknown_size_paths),
+            (3, 1, 20, 2, 10, 1)
+        );
+    }
+}

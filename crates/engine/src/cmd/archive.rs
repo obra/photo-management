@@ -28,6 +28,31 @@ fn confirm(params: &Value, command: &str) -> Result<()> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(read "archive.volumes", "Archive Volumes", [], None, "{inspect?: false, candidateRoots?: [absolute folder paths]} → {volumes}", native, |s,p| {
+            let inspect = p.get("inspect").and_then(Value::as_bool).unwrap_or(false);
+            let mut candidates = Vec::new();
+            if let Some(roots) = p.get("candidateRoots") {
+                let roots = roots.as_array().ok_or_else(|| bad("archive.volumes", "candidateRoots must be a list of absolute folders"))?;
+                if roots.len() > 32 {
+                    return Err(bad("archive.volumes", "at most 32 candidate roots at a time"));
+                }
+                for root in roots {
+                    let root = root.as_str().map(Path::new).filter(|p| p.is_absolute()).ok_or_else(|| bad("archive.volumes", "candidateRoots must be absolute paths"))?;
+                    candidates.push(root.to_path_buf());
+                }
+            }
+            Ok(crate::archive::inventory::volumes(s, inspect, &candidates))
+        }),
+        cmd!(read "archive.storage", "Archive Storage", [], None, "{by?: volume|folder|kind|flag, inspectPaths?: 1..1000} → {groups, total, physicalBytes, reclaimableBytes}", native, |s,p| {
+            let by = optional(p,"by","archive.storage")?.unwrap_or("volume");
+            if !matches!(by, "volume" | "folder" | "kind" | "flag") {
+                return Err(bad("archive.storage", "by must be volume, folder, kind or flag"));
+            }
+            let inspect = p.get("inspectPaths").map(|n| {
+                n.as_u64().filter(|n| (1..=1000).contains(n)).map(|n| n as usize).ok_or_else(|| bad("archive.storage", "inspectPaths must be 1..1000"))
+            }).transpose()?;
+            Ok(crate::archive::inventory::storage(s, by, inspect))
+        }),
         cmd!(read "library.backupPoints", "Library Earlier States", [], None, "{path?: library folder} → [points]", always, |s, p| {
             Ok(json!(s.backup_points(optional(p, "path", "library.backupPoints")?.map(Path::new))?))
         }),

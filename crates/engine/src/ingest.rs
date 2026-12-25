@@ -347,6 +347,30 @@ pub fn state(s: &mut Session) -> Value {
     out
 }
 
+/// Read-only archive identity hints, scoped to the import that produced a photo.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ArchiveMarks {
+    pub stamp: String,
+    pub roots: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks(s: &mut Session) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    follow_library(s);
+    let ids: std::collections::BTreeSet<_> = s.catalog.photos().filter_map(|p| p.ingest).collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let a = account(s, id).ok()?;
+            Some((id, ArchiveMarks { stamp: a.asked.stamp, roots: a.roots }))
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_disk(s: &Session) -> Arc<dyn disk::Disk> {
+    Arc::clone(&s.ingest.disk)
+}
+
 /// Every import of the library, the latest first.
 pub fn sessions(s: &mut Session) -> Vec<Value> {
     follow_library(s);
