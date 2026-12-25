@@ -574,7 +574,11 @@ fn import_source_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
         }
         if ids.is_empty() {
-            ui.label(crate::i18n::tr("No import receipts found yet."));
+            ui.label(crate::i18n::tr(if crate::import_shell::source_history_loaded(app) {
+                "No import receipts found."
+            } else {
+                "Reading import receipts…"
+            }));
         }
     });
 }

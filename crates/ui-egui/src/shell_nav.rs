@@ -22,23 +22,41 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     account_job: Option<(String, std::sync::mpsc::Receiver<Result<Value, String>>)>,
     account: Option<(String, Value)>,
+    #[cfg(not(target_arch = "wasm32"))]
     next_check: f64,
+    #[cfg(not(target_arch = "wasm32"))]
     account_key: String,
     error: Option<String>,
 }
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "lens.cullImport" {
+        let id = p.get("id").and_then(Value::as_u64);
+        return Some(match id {
+            Some(id) => app.run("library.source", json!({"kind":"import","id":id})).and_then(|_| app.run("lens.cull", json!({"sourceOnly":true}))),
+            None => Err("An import number is required".into()),
+        });
+    }
+
     let fallback = |app: &mut LightcraftApp, why: &str| {
         app.ui.view = app.ui.grid();
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
         app.toast(&ctx, tr(why));
         Ok(json!({"view":"grid","reason":why}))
     };
+    if !LENSES.iter().any(|(command, _, _)| *command == id) {
+        return None;
+    }
+    app.ui.fullscreen = false;
     Some(match id {
         "lens.cull" => {
-            if !app.session.commands().iter().any(|c| c.id == "cull.start") {
+            if lightcraft_engine::find_command("cull.start").is_none() {
                 return Some(fallback(app, "Cull is not available in this build"));
             }
-            match app.run("view.cull", p.clone()) {
+            let mut params = p.clone();
+            if params.get("ids").is_none() && params.get("id").is_none() {
+                params["sourceOnly"] = json!(true);
+            }
+            match app.run("view.cull", params) {
                 Ok(v) => Ok(v),
                 Err(e) => fallback(app, &e),
             }
@@ -132,15 +150,18 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     app.shell_nav.next_check = now + 0.25;
     let s = &app.session;
+    let captured_now = (s.clock)();
+    let minute = captured_now.get(..16).unwrap_or(&captured_now);
     let key = format!(
-        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
         s.library_generation(),
         s.catalog.revision,
         s.source,
         s.filter,
         s.narrow,
         s.browse,
-        s.library_folder
+        s.library_folder,
+        minute
     );
     if app.shell_nav.account_key != key {
         app.shell_nav.account_key = key.clone();
@@ -165,7 +186,7 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let cat = s.catalog.clone(); // COW photo map in the integrated query branch
     let (source, filter, narrow, browse, folder) = (s.source, s.filter.clone(), s.narrow.clone(), s.browse.clone(), s.library_folder.clone());
-    let now = (s.clock)();
+    let now = captured_now;
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     match std::thread::Builder::new().name("source-account".into()).spawn(move || {
@@ -194,7 +215,10 @@ fn account(app: &mut LightcraftApp, _: &egui::Context) {
 }
 
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    account(app, ui.ctx());
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        account(app, ui.ctx());
+    }
+    let displayed = app.shell_nav.account.as_ref().map(|(_, value)| value.clone());
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut action = None;
     egui::Panel::top("shell-lenses").frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
@@ -211,7 +235,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         });
         ui.horizontal_wrapped(|ui| {
             ui.strong(crate::i18n::source_title(&app.session));
-            if let Some((_, v)) = &app.shell_nav.account {
+            if let Some(v) = &displayed {
                 let n = |key: &str| v[key].as_u64().unwrap_or(0);
                 ui.label(tr_format!(
                     "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
@@ -265,3 +289,13 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 #[path = "shell_nav_tests.rs"]
 mod tests;
+
+/// The installed lens remains in place when the source changes. Its cached
+/// comparison pair must not continue displaying the previous source.
+pub(crate) fn source_changed(app: &mut LightcraftApp) {
+    app.ui.compare = None;
+    if app.ui.view == ViewMode::People {
+        app.ui.person_page = None;
+        app.ui.person_from = None;
+    }
+}

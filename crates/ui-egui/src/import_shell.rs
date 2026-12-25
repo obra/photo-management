@@ -225,6 +225,9 @@ pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value
         let key = (id, status.clone());
         if app.import_shell.last_notified.as_ref() != Some(&key) {
             app.import_shell.last_notified = Some(key);
+            if app.import_shell.history_loaded {
+                refresh_history(app, None);
+            }
             app.toast(
                 ctx,
                 tr_format!(
@@ -293,12 +296,18 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                     app.import_shell.receipt = Some(v["receipt"].clone());
                 }
             }
-            Ok(Err(e)) => error(app, e),
+            Ok(Err(e)) => {
+                app.import_shell.history_loaded = true;
+                error(app, e);
+            }
             Err(TryRecvError::Empty) => {
                 app.import_shell.history_job = Some(rx);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
-            Err(TryRecvError::Disconnected) => error(app, "Import history could not be read".into()),
+            Err(TryRecvError::Disconnected) => {
+                app.import_shell.history_loaded = true;
+                error(app, "Import history could not be read".into());
+            }
         }
     }
 }
@@ -414,6 +423,12 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 summary(ui, last);
                 ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
                 let id = count(last, "id");
+                if last["status"] == "finished"
+                    && count(last, "added") > 0
+                    && button(ui, "cullLast", "Cull this import", "Open the photos added by this import in the Cull lens")
+                {
+                    action = Some(Action::Command("lens.cullImport", json!({"id":id})));
+                }
                 if button(ui, "lastReceipt", "View receipt", "See paths and reasons for refused files") {
                     action = Some(Action::History(u32::try_from(id).ok()));
                 }
@@ -583,4 +598,8 @@ pub(crate) fn request_source_history(app: &mut LightcraftApp) {
     if !app.import_shell.history_loaded {
         refresh_history(app, None);
     }
+}
+
+pub(crate) fn source_history_loaded(app: &LightcraftApp) -> bool {
+    app.import_shell.history_loaded
 }
