@@ -231,7 +231,16 @@ impl Session {
 
     /// Create a new run, or resume its frozen membership when called for the same source.
     pub fn start_cull(&mut self, ids: &[PhotoId], name: String, source: String, restart: bool) -> Result<()> {
-        if !restart && self.cull_run.as_ref().is_some_and(|run| run.source == source) {
+        self.start_cull_observed(ids, name, source, restart, None)
+    }
+    pub fn start_cull_observed(&mut self, ids: &[PhotoId], name: String, source: String, restart: bool, observed_only: Option<bool>) -> Result<()> {
+        if !restart
+            && let Some(cull) = &mut self.cull_run
+            && cull.source == source
+        {
+            if let Some(on) = observed_only {
+                cull.run.set_observed_only(on);
+            }
             return Ok(());
         }
         let keys: Vec<u64> = ids.iter().map(|id| self.catalog.shown_for(*id).0).collect();
@@ -239,11 +248,24 @@ impl Session {
         if self.xmp.auto_write {
             self.catalog.warm_sidecar_stems();
         }
-        self.start_cull_stops(stops, name, source, restart)
+        self.start_cull_stops_observed(stops, name, source, restart, observed_only)
     }
 
-    pub(crate) fn start_cull_stops(&mut self, stops: lightcraft_cull::stops::Stops, name: String, source: String, restart: bool) -> Result<()> {
-        if !restart && self.cull_run.as_ref().is_some_and(|run| run.source == source) {
+    pub(crate) fn start_cull_stops_observed(
+        &mut self,
+        stops: lightcraft_cull::stops::Stops,
+        name: String,
+        source: String,
+        restart: bool,
+        observed_only: Option<bool>,
+    ) -> Result<()> {
+        if !restart
+            && let Some(cull) = &mut self.cull_run
+            && cull.source == source
+        {
+            if let Some(on) = observed_only {
+                cull.run.set_observed_only(on);
+            }
             return Ok(());
         }
         self.flush_cull()?;
@@ -254,7 +276,7 @@ impl Session {
             name,
             source,
             frozen: Arc::new(stops.clone()),
-            run: Run::new(stops, |key| mark(&self.catalog, key)),
+            run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
             revision: self.catalog.revision,
             plain: false,
             board: None,
@@ -273,7 +295,7 @@ impl Session {
                 partition: run.run.stops().freeze(),
             };
             let mut position = run.run.save_position();
-            position.seen = run.run.staged().into_iter().collect();
+            position.seen = run.run.staged().filter(|id| run.run.is_seen(*id)).into_iter().collect();
             let checkpoint =
                 persistence::Checkpoint { serial: run.serial, position, plain: false, pace: self.cull_pace.clone(), taste: self.cull_taste.clone() };
             run.writer = Some(
@@ -425,6 +447,7 @@ impl Session {
             cull.presented.clear();
         }
         cull.presented.insert(id, stamp);
+        cull.run.acknowledge(id.0);
         Ok(())
     }
 

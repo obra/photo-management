@@ -58,21 +58,24 @@ fn sitting(s: &mut Session, p: &Value) -> Result<Value> {
     // A sitting's stops can be ranked by shoot; preserve that explicit order.
     let selected = stops.select(&sitting.stops);
     let name = format!("Cull for {minutes} minutes");
-    s.start_cull_stops(selected, name, format!("sitting:{minutes}"), true)?;
+    let observed =
+        p.get("observedOnly").map(|v| v.as_bool().ok_or_else(|| bad("backlog.sitting", "observedOnly must be true or false"))).transpose()?;
+    s.start_cull_stops_observed(selected, name, format!("sitting:{minutes}"), true, observed)?;
     Ok(json!({"sitting":sitting,"run":s.cull_run.as_ref().map(|run|run.serial)}))
 }
 fn day(s: &mut Session, p: &Value) -> Result<Value> {
     let day = p
         .get("day")
         .and_then(Value::as_str)
-        .filter(|day| day.len() == 10)
+        .filter(|day| day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok())
         .ok_or_else(|| bad("backlog.day", "supply a calendar day in YYYY-MM-DD form"))?;
     let filter = lightcraft_catalog::Filter { date: Some(day.to_owned()), ..Default::default() };
     let ids = s.catalog.query(&filter, &Default::default());
     if ids.is_empty() {
         return Err(bad("backlog.day", "no photos on that day"));
     }
-    s.start_cull(&ids, day.to_owned(), format!("backlog:day:{day}"), false)?;
+    let observed = p.get("observedOnly").map(|v| v.as_bool().ok_or_else(|| bad("backlog.day", "observedOnly must be true or false"))).transpose()?;
+    s.start_cull_observed(&ids, day.to_owned(), format!("backlog:day:{day}"), false, observed)?;
     Ok(json!({"run":s.cull_run.as_ref().map(|run|run.serial),"photos":ids.len()}))
 }
 pub fn specs() -> Vec<CommandSpec> {
@@ -80,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "backlog.summary","Backlog summary",[],None,"{by?}",always,summary),
         cmd!(read "backlog.shoots","Backlog shoots",[],None,"{by?,order?}",always,shoots),
         cmd!(read "backlog.days","Backlog calendar",[],None,"{}",always,days),
-        cmd!(query "backlog.day","Cull photos of a day",[],None,"{day}",always,day),
-        cmd!(query "backlog.sitting","Start a sitting",[],None,"{minutes,order?}",always,sitting),
+        cmd!(query "backlog.day","Cull photos of a day",[],None,"{day,observedOnly?:false}",always,day),
+        cmd!(query "backlog.sitting","Start a sitting",[],None,"{minutes,order?,observedOnly?:false}",always,sitting),
     ]
 }
