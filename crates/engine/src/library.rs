@@ -66,8 +66,17 @@ pub fn is_own_file(name: &str) -> bool {
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
 /// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
-pub const DATA_FOLDERS: &[&str] =
-    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+pub const DATA_FOLDERS: &[&str] = &[
+    lightcraft_catalog::SEGMENTS_FOLDER,
+    "thumbs",
+    "survey-packs",
+    "survey-reads",
+    "Originals",
+    "Smart Previews",
+    "Profiles",
+    "Interop",
+    crate::denoise::DIR,
+];
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
 /// ([`is_own_file`]) means the folder that holds it. Any other
@@ -415,6 +424,14 @@ pub(crate) struct ReadLibrary {
     journal: Journal,
     catalog: Catalog,
     report: LoadReport,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Library {
+    /// The derived survey uses the same volume identity gate as the legacy thumbnail cache.
+    pub(crate) fn survey_gate(&self) -> Option<lightcraft_preview::WriteGate> {
+        disk_gate(self.folder.as_ref())
+    }
 }
 
 /// What the thumbnail cache asks before it changes its folder: `false` while the library's path leads

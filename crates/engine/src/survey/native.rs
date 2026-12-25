@@ -1,0 +1,830 @@
+use super::{
+    CULL_EDGE, CullPicture, Quality, THUMB_EDGE, key,
+    worker::{Job, Product},
+};
+use crate::{
+    Session,
+    reads::{Faces, Store},
+};
+use lightcraft_catalog::{Flag, MediaKind, PhotoId, Source as Origin};
+use lightcraft_preview::{
+    Hash128, Hasher128, Lru,
+    pack::{Access, Class, Kind, Options, PackStore},
+};
+use lightcraft_reads::{Frame, Reading, Rect, Source, Verdict};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender},
+};
+use web_time::Instant;
+
+const MAX_QUEUED: usize = 512;
+const MAX_IN_FLIGHT: usize = 4;
+const MAX_PER_VOLUME: usize = 2;
+const CACHE_BYTES: usize = 256 << 20;
+const FRAME_BYTES: usize = 24 << 20;
+const THUMB_BYTES: usize = 32 << 20;
+const CULL_BUDGET: u64 = 20 << 30;
+
+pub(super) fn cache_key(key: Hash128, kind: Kind) -> Hash128 {
+    Hasher128::new().u64(key.0 as u64).u64((key.0 >> 64) as u64).u64(kind as u64).finish()
+}
+
+struct Resources {
+    pack: Option<Arc<PackStore>>,
+    store: Arc<Store>,
+    error: Option<String>,
+}
+impl Resources {
+    fn open(dir: Option<PathBuf>, gate: Option<lightcraft_preview::WriteGate>) -> Self {
+        let Some(dir) = dir else { return Self { pack: None, store: Arc::new(Store::default()), error: None } };
+        if gate.as_ref().is_some_and(|g| !g()) {
+            return Self {
+                pack: None,
+                store: Arc::new(Store::unavailable("library folder is unavailable".into())),
+                error: Some("library folder is unavailable".into()),
+            };
+        }
+        let budget = fs4::available_space(&dir).ok().map(|n| n / 10).unwrap_or(CULL_BUDGET).min(CULL_BUDGET);
+        let mut options = Options::default();
+        options.culls.budget = budget;
+        let mut error = None;
+        let pack = match PackStore::open(&dir.join("survey-packs"), &options) {
+            Ok(p) => {
+                if let Some(g) = gate.clone() {
+                    p.set_gate(g);
+                }
+                Some(Arc::new(p))
+            }
+            Err(e) => {
+                error = Some(e.to_string());
+                None
+            }
+        };
+        let write = pack.as_ref().is_some_and(|p| matches!(p.access(), Access::ReadWrite));
+        let store = match Store::open(&dir.join("survey-reads"), write) {
+            Ok(s) => {
+                if let Some(g) = gate {
+                    s.set_gate(g);
+                }
+                Arc::new(s)
+            }
+            Err(e) => {
+                error = Some(e.to_string());
+                Arc::new(Store::unavailable(e.to_string()))
+            }
+        };
+        Self { pack, store, error }
+    }
+}
+#[derive(Clone, Copy)]
+struct Want {
+    id: PhotoId,
+    edge: usize,
+    class: Class,
+    priority: u8,
+}
+struct Finished {
+    id: PhotoId,
+    key: Hash128,
+    class: Class,
+    result: Result<Product, String>,
+}
+struct Flight {
+    volume: String,
+    since: Instant,
+}
+type Cached = (Hash128, CullPicture);
+type CachedFrame = (Hash128, Arc<Frame>);
+type Signature = Vec<(PhotoId, Hash128, usize, usize)>;
+type Judged = (Signature, Verdict);
+
+pub struct Survey {
+    library: Option<Arc<()>>,
+    opening: Option<Receiver<Resources>>,
+    resources: Option<Resources>,
+    pending: VecDeque<Want>,
+    queued: HashSet<PhotoId>,
+    flight: HashMap<PhotoId, Flight>,
+    tx: Sender<Finished>,
+    rx: Receiver<Finished>,
+    pictures: Lru<PhotoId, Cached>,
+    thumbs: Lru<PhotoId, Cached>,
+    frames: Lru<PhotoId, CachedFrame>,
+    errors: HashMap<PhotoId, (Hash128, String, Instant)>,
+    warm: Vec<PhotoId>,
+    /// Snapshot of run keys pinned in the pack. Bounded to what callers request.
+    pinned: HashSet<Hash128>,
+    detector: Option<Arc<lightcraft_faces::yunet::Detector>>,
+    detector_checked: bool,
+    paused: bool,
+    scan: Option<Scan>,
+    auto_count: Option<usize>,
+    import_watermark: Option<PhotoId>,
+    completed: u64,
+    decoded: u64,
+    failed: u64,
+    last_error: Option<String>,
+    last_verdict: Option<Judged>,
+    verdict_job: Option<Receiver<Judged>>,
+    activity: Option<crate::activity::TaskGuard>,
+}
+struct Scan {
+    ids: VecDeque<PhotoId>,
+    cursor: Option<PhotoId>,
+    all: bool,
+    undecided: bool,
+    total: u64,
+    started: Instant,
+}
+
+impl Default for Survey {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            library: None,
+            opening: None,
+            resources: None,
+            pending: VecDeque::new(),
+            queued: HashSet::new(),
+            flight: HashMap::new(),
+            tx,
+            rx,
+            pictures: Lru::new(CACHE_BYTES),
+            thumbs: Lru::new(THUMB_BYTES),
+            frames: Lru::new(FRAME_BYTES),
+            errors: HashMap::new(),
+            warm: Vec::new(),
+            pinned: HashSet::new(),
+            detector: None,
+            detector_checked: false,
+            paused: false,
+            scan: None,
+            auto_count: None,
+            import_watermark: None,
+            completed: 0,
+            decoded: 0,
+            failed: 0,
+            last_error: None,
+            last_verdict: None,
+            verdict_job: None,
+            activity: None,
+        }
+    }
+}
+
+fn follow(s: &mut Session) {
+    if !s.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
+        s.survey = Survey::default();
+        s.survey.library = Some(s.library_identity.clone());
+        let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+        let gate = s.library.as_ref().and_then(|l| l.survey_gate());
+        if dir.is_none() {
+            s.survey.resources = Some(Resources::open(None, None));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        s.survey.opening = Some(rx);
+        let activity = s.activity.clone();
+        if let Err(e) = std::thread::Builder::new().name("survey-open".into()).spawn(move || {
+            let _ = tx.send(Resources::open(dir, gate));
+            activity.wake();
+        }) {
+            s.survey.last_error = Some(e.to_string());
+            s.survey.opening = None;
+        }
+    }
+    if let Some(rx) = &s.survey.opening {
+        match rx.try_recv() {
+            Ok(res) => {
+                s.survey.last_error = res.error.clone();
+                s.survey.resources = Some(res);
+                s.survey.opening = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                s.survey.opening = None;
+                s.survey.last_error = Some("could not open the survey store".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+fn detector(s: &mut Session) {
+    if !s.survey.detector_checked {
+        s.survey.detector = crate::cmd::face_detect::detector(s).ok();
+        s.survey.detector_checked = true;
+    }
+}
+
+fn volume(p: &Origin) -> String {
+    let Origin::File { path } = p else { return "demo".into() };
+    let p = Path::new(path);
+    #[cfg(target_os = "linux")]
+    if let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") {
+        let best = table.lines().filter_map(|line| line.split_whitespace().nth(4)).filter(|at| p.starts_with(at)).max_by_key(|at| at.len());
+        if let Some(at) = best {
+            return at.to_owned();
+        }
+    }
+    if let Ok(path) = p.strip_prefix("/Volumes")
+        && let Some(part) = path.components().next()
+    {
+        return format!("/Volumes/{}", part.as_os_str().to_string_lossy());
+    }
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = p.components().next() {
+        return prefix.as_os_str().to_string_lossy().into_owned();
+    }
+    "/".into()
+}
+
+fn eligible(s: &Session, id: PhotoId) -> bool {
+    s.catalog.photo(id).is_some_and(|p| p.in_library() && !p.is_video())
+}
+fn queue(s: &mut Session, w: Want, first: bool) {
+    if !eligible(s, w.id) || s.survey.flight.contains_key(&w.id) {
+        return;
+    }
+    let Some(p) = s.catalog.photo(w.id) else { return };
+    let k = key(p);
+    if let Some((pk, pic)) = s.survey.pictures.peek(&w.id)
+        && *pk == k
+        && (pic.quality != Quality::StandIn
+            && (pic.image.width.max(pic.image.height)
+                >= w.edge.min(if p.width.max(p.height) == 0 { w.edge } else { p.width.max(p.height) as usize })
+                || (w.edge <= CULL_EDGE && pic.source == Source::Preview)))
+        && (w.class != Class::Run
+            || s.survey.frames.peek(&w.id).is_some_and(|(k2, _)| *k2 == k)
+            || s.survey.resources.as_ref().is_some_and(|r| r.store.forgotten(w.id)))
+    {
+        return;
+    }
+    if s.survey.errors.get(&w.id).is_some_and(|(old, _, at)| *old == k && at.elapsed().as_secs() < 30) {
+        return;
+    }
+    if s.survey.queued.contains(&w.id) {
+        if !first {
+            return;
+        }
+        if let Some(q) = s.survey.pending.iter().find(|q| q.id == w.id) {
+            if q.priority > w.priority || q.edge > w.edge {
+                return;
+            }
+        }
+        s.survey.queued.remove(&w.id);
+        s.survey.pending.retain(|q| q.id != w.id);
+    }
+    if s.survey.pending.len() >= MAX_QUEUED {
+        if !first || s.survey.pending.back().is_some_and(|q| q.priority > w.priority) {
+            return;
+        }
+        if let Some(old) = s.survey.pending.pop_back() {
+            s.survey.queued.remove(&old.id);
+        }
+    }
+    s.survey.queued.insert(w.id);
+    let at = s
+        .survey
+        .pending
+        .iter()
+        .position(|q| if first { q.priority <= w.priority } else { q.priority < w.priority })
+        .unwrap_or(s.survey.pending.len());
+    s.survey.pending.insert(at, w);
+}
+fn already(s: &Session, id: PhotoId) -> bool {
+    let Some(p) = s.catalog.photo(id) else { return true };
+    let Some(res) = &s.survey.resources else { return false };
+    let k = key(p);
+    let Some(e) = res.store.get(id, k) else {
+        return res.store.forgotten(id) && res.pack.as_ref().is_some_and(|pack| pack.contains(Kind::Thumb, cache_key(k, Kind::Thumb)));
+    };
+    if let Some(look) = e.summary.look() {
+        s.catalog.add_look_hashes(&[(id, look)]);
+    }
+    if e.faces != Faces::Analyzed && s.survey.detector.is_some() {
+        return false;
+    }
+    res.pack.as_ref().is_none_or(|pack| pack.contains(Kind::Thumb, cache_key(k, Kind::Thumb)))
+}
+
+fn fill(s: &mut Session) {
+    for _ in 0..128 {
+        if s.survey.pending.len() >= MAX_QUEUED {
+            break;
+        }
+        let Some(scan) = s.survey.scan.as_mut() else { break };
+        let id = if let Some(id) = scan.ids.pop_front() {
+            id
+        } else if !scan.all {
+            s.survey.scan = None;
+            break;
+        } else if let Some(p) = s.catalog.photos_before(scan.cursor).next() {
+            scan.cursor = Some(p.id);
+            p.id
+        } else if scan.undecided {
+            scan.cursor = None;
+            scan.undecided = false;
+            continue;
+        } else {
+            s.survey.scan = None;
+            break;
+        };
+        if !eligible(s, id) || already(s, id) {
+            continue;
+        }
+        let keep = s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None);
+        if s.survey.scan.as_ref().is_some_and(|scan| scan.undecided) && !keep {
+            continue;
+        }
+        queue(s, Want { id, edge: CULL_EDGE, class: if keep { Class::Keep } else { Class::Rest }, priority: u8::from(keep) }, false);
+    }
+}
+
+fn make_job(s: &mut Session, w: Want) -> Option<Job> {
+    let p = s.catalog.photo(w.id)?.clone();
+    let k = key(&p);
+    let res = s.survey.resources.as_ref()?;
+    let pack = res.pack.clone();
+    let store = res.store.clone();
+    let edited = !crate::import::has_import_look(&p);
+    let jpeg = !edited && p.kind == MediaKind::Image && matches!(p.format.to_ascii_lowercase().as_str(), "jpg" | "jpeg");
+    let embedded = if !edited && !crate::media::uses_infrared(&p, &p.develop) { s.scan_preview_of(&p) } else { None };
+    let target = w.edge.max(CULL_EDGE).min(8192);
+    let mut render = s.render_job(w.id, target, target, false, true);
+    if let Some(j) = render.as_mut() {
+        j.cache = None;
+        j.view_cache = None;
+        j.stages = None;
+    }
+    let old = s.quick_view_job(w.id, THUMB_EDGE, true).map(|mut j| {
+        j.embedded = None;
+        j.embedded_cache = None;
+        j.small = None;
+        j
+    });
+    let focus =
+        if edited { None } else { p.meta.focus.as_ref().map(|f| Rect::new(f.rect.x0 as f32, f.rect.y0 as f32, f.rect.x1 as f32, f.rect.y1 as f32)) };
+    Some(Job {
+        id: w.id,
+        key: k,
+        target,
+        original_edge: p.width.max(p.height) as usize,
+        class: w.class,
+        origin: p.source.clone(),
+        expected_size: p.file_size,
+        modified: p.modified,
+        jpeg,
+        embedded,
+        render,
+        old,
+        detector: s.survey.detector.clone(),
+        focus,
+        bias: p.meta.exposure_bias.filter(|b| b.is_finite()).map(|b| (b * 3.0).round() as i8),
+        store,
+        pack,
+        keep_cull: w.class != Class::Rest,
+    })
+}
+
+fn dispatch(s: &mut Session) {
+    let mut inspected = 0;
+    while s.survey.flight.len() < MAX_IN_FLIGHT && inspected < s.survey.pending.len() {
+        let Some(w) = s.survey.pending.pop_front() else { break };
+        s.survey.queued.remove(&w.id);
+        let Some(p) = s.catalog.photo(w.id) else { continue };
+        let vol = volume(&p.source);
+        if s.survey.flight.values().filter(|f| f.volume == vol).count() >= MAX_PER_VOLUME {
+            s.survey.pending.push_back(w);
+            s.survey.queued.insert(w.id);
+            inspected += 1;
+            continue;
+        }
+        let Some(job) = make_job(s, w) else { continue };
+        let k = job.key;
+        let tx = s.survey.tx.clone();
+        let activity = s.activity.clone();
+        s.survey.flight.insert(w.id, Flight { volume: vol, since: Instant::now() });
+        if let Err(e) = std::thread::Builder::new().name("survey-photo".into()).spawn(move || {
+            let result = crate::guard::catch("surveying a photo", || super::worker::run(job)).and_then(|x| x);
+            let _ = tx.send(Finished { id: w.id, key: k, class: w.class, result });
+            activity.wake();
+        }) {
+            s.survey.flight.remove(&w.id);
+            s.survey.errors.insert(w.id, (k, e.to_string(), Instant::now()));
+            s.survey.failed += 1;
+        }
+        inspected = 0;
+    }
+}
+
+fn collect(s: &mut Session) {
+    let mut looks = Vec::new();
+    while let Ok(done) = s.survey.rx.try_recv() {
+        s.survey.flight.remove(&done.id);
+        if s.catalog.photo(done.id).is_none_or(|p| key(p) != done.key) {
+            continue;
+        }
+        match done.result {
+            Ok(product) => {
+                let count = |img: &lightcraft_raster::Rgba8| img.data.len() * 4;
+                let cost = count(&product.picture.image);
+                let stand_in = product.picture.quality == Quality::StandIn;
+                if !stand_in || s.survey.pictures.peek(&done.id).is_none_or(|(k, p)| *k != done.key || p.quality == Quality::StandIn) {
+                    s.survey.pictures.insert(done.id, (done.key, product.picture), cost);
+                }
+                let thumb = super::CullPicture { image: product.thumb, quality: Quality::StandIn, source: Source::Unknown };
+                let cost = count(&thumb.image);
+                s.survey.thumbs.insert(done.id, (done.key, thumb), cost);
+                if let Some(frame) = product.frame
+                    && !s.survey.resources.as_ref().is_some_and(|r| r.store.forgotten(done.id))
+                {
+                    if let Some(look) = frame.summary().look() {
+                        looks.push((done.id, look));
+                    }
+                    if done.class == Class::Run {
+                        s.survey.frames.insert(done.id, (done.key, frame), 1 << 20);
+                    }
+                }
+                if let Some(error) = product.error {
+                    if stand_in {
+                        s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
+                        s.survey.failed += 1;
+                    }
+                    s.survey.last_error = Some(error);
+                }
+                s.survey.completed += 1;
+                s.survey.decoded += u64::from(product.decoded);
+                if !stand_in {
+                    s.survey.errors.remove(&done.id);
+                }
+            }
+            Err(e) => {
+                s.survey.errors.insert(done.id, (done.key, e, Instant::now()));
+                s.survey.failed += 1;
+            }
+        }
+    }
+    if s.survey.errors.len() > 2048 {
+        s.survey.errors.clear();
+    }
+    if !looks.is_empty() {
+        s.catalog.add_look_hashes(&looks);
+    }
+}
+
+impl Session {
+    pub fn survey_prioritize(&mut self, warm: &[PhotoId], visible: &[PhotoId]) {
+        follow(self);
+        if self.survey.resources.is_none() {
+            return;
+        }
+        self.survey.warm = warm.iter().copied().take(MAX_QUEUED).collect();
+        let new: HashSet<Hash128> = self.survey.warm.iter().filter_map(|id| self.catalog.photo(*id)).map(|p| cache_key(key(p), Kind::Cull)).collect();
+        if let Some(pack) = self.survey.resources.as_ref().and_then(|r| r.pack.as_ref()) {
+            let old: Vec<_> = self.survey.pinned.difference(&new).copied().collect();
+            let add: Vec<_> = new.difference(&self.survey.pinned).copied().collect();
+            if !old.is_empty() {
+                pack.set_class(Kind::Cull, &old, Class::Keep);
+            }
+            if !add.is_empty() {
+                pack.set_class(Kind::Cull, &add, Class::Run);
+            }
+        }
+        self.survey.pinned = new;
+        for &id in visible.iter().take(128).rev() {
+            queue(self, Want { id, edge: CULL_EDGE, class: Class::Keep, priority: 3 }, true);
+        }
+        for &id in warm.iter().take(24).rev() {
+            queue(self, Want { id, edge: CULL_EDGE, class: Class::Run, priority: 4 }, true);
+        }
+    }
+
+    pub fn survey_pump(&mut self, pause: bool) -> bool {
+        follow(self);
+        collect(self);
+        if self.survey.resources.is_none() {
+            return self.survey.opening.is_some();
+        }
+        if self.survey.activity.as_ref().is_some_and(|a| a.is_cancelled()) {
+            self.survey.scan = None;
+            self.survey.pending.clear();
+            self.survey.queued.clear();
+        }
+        if !pause && !self.survey.paused {
+            if self.survey.scan.is_none() && self.survey.auto_count != Some(self.catalog.len()) && self.library.as_ref().is_some_and(|l| l.on_disk) {
+                self.survey.auto_count = Some(self.catalog.len());
+                self.survey.scan = Some(Scan {
+                    ids: VecDeque::new(),
+                    cursor: None,
+                    all: true,
+                    undecided: true,
+                    total: self.catalog.len() as u64,
+                    started: Instant::now(),
+                });
+            }
+            if !self.survey.pending.is_empty() || self.survey.scan.is_some() {
+                detector(self);
+            }
+            // New imports cut ahead of the archive scan, but not ahead of a staged or visible photo.
+            if let Some(watermark) = self.survey.import_watermark {
+                let ids = self.catalog.photos_after(Some(watermark)).take(128).map(|p| p.id).collect::<Vec<_>>();
+                for id in ids.iter().copied().rev() {
+                    if !already(self, id) {
+                        queue(self, Want { id, edge: CULL_EDGE, class: Class::Recent, priority: 2 }, true);
+                    }
+                }
+                if let Some(last) = ids.last() {
+                    self.survey.import_watermark = Some(*last);
+                }
+            } else {
+                self.survey.import_watermark = self.catalog.photos_before(None).next().map(|p| p.id).or(Some(PhotoId(0)));
+            }
+            fill(self);
+            dispatch(self);
+        }
+        let active = self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty();
+        if let Some(a) = &self.survey.activity {
+            a.progress(self.survey.completed + self.survey.failed, self.survey.scan.as_ref().map_or(0, |s| s.total));
+        }
+        if !active {
+            self.survey.activity = None;
+        }
+        active
+    }
+
+    pub fn cull_picture(&mut self, id: PhotoId, target: usize) -> Option<CullPicture> {
+        follow(self);
+        let p = self.catalog.photo(id)?;
+        let k = key(p);
+        let target = target.min(8192);
+        let edge = target.min(if p.width.max(p.height) == 0 { target } else { p.width.max(p.height) as usize }).max(1);
+        if target <= THUMB_EDGE
+            && let Some((pk, picture)) = self.survey.thumbs.get(&id)
+            && *pk == k
+        {
+            return Some(picture.clone());
+        }
+        let picture = self.survey.pictures.get(&id).filter(|(pk, _)| *pk == k).map(|(_, pic)| pic.clone());
+        if picture.as_ref().is_none_or(|p| p.image.width.max(p.image.height) < edge && (target > CULL_EDGE || p.source != Source::Preview)) {
+            queue(self, Want { id, edge: target, class: Class::Run, priority: 5 }, true);
+        }
+        picture.or_else(|| self.survey.thumbs.get(&id).filter(|(pk, _)| *pk == k).map(|(_, p)| p.clone()))
+    }
+
+    pub fn cull_traits(&self, id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {
+        use lightcraft_cull::taste::{Trait, Traits};
+        let p = self.catalog.photo(id)?;
+        let e = self.survey.resources.as_ref()?.store.get(id, key(p))?;
+        if !e.summary.is_current() {
+            return None;
+        }
+        let mut t = Traits::default();
+        for (kind, v) in [
+            (Trait::FrameFocus, e.summary.detail()),
+            (Trait::SubjectFocus, e.summary.subject_detail()),
+            (Trait::Brightness, e.summary.brightness()),
+            (Trait::Highlights, e.summary.retained_highlights()),
+        ] {
+            if let Some(v) = v {
+                t = t.with(kind, v);
+            }
+        }
+        if let Some(f) = e
+            .summary
+            .faces()
+            .iter()
+            .map(|f| {
+                let r = f.rect();
+                r.width() * r.height()
+            })
+            .reduce(f32::max)
+        {
+            t = t.with(Trait::FaceSize, f);
+        }
+        Some(t)
+    }
+
+    pub fn survey_verdict(&mut self, frames: &[PhotoId]) -> Verdict {
+        follow(self);
+        if let Some(rx) = &self.survey.verdict_job {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.survey.last_verdict = Some(v);
+                    self.survey.verdict_job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.survey.verdict_job = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let stored =
+            frames.iter().map(|id| self.catalog.photo(*id).and_then(|p| self.survey.resources.as_ref()?.store.get(*id, key(p)))).collect::<Vec<_>>();
+        let full = frames
+            .iter()
+            .map(|id| self.catalog.photo(*id).and_then(|p| self.survey.frames.peek(id).filter(|(k, _)| *k == key(p)).map(|(_, f)| f.clone())))
+            .collect::<Vec<_>>();
+        // A result belongs to the exact derived entries and full frames, not to another stop
+        // with the same ids and changed edit settings. One comparison task at a time.
+        let signature = frames
+            .iter()
+            .zip(stored.iter().zip(&full))
+            .map(|(id, (e, f))| {
+                (
+                    *id,
+                    self.catalog.photo(*id).map_or(Hash128(0), |p| key(p)),
+                    e.as_ref().map_or(0, |e| Arc::as_ptr(e) as usize),
+                    f.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Some((have, v)) = &self.survey.last_verdict
+            && *have == signature
+        {
+            return v.clone();
+        }
+        if self.survey.verdict_job.is_none() {
+            let (sig_tx, sig_rx) = mpsc::channel();
+            let work = signature.clone();
+            let activity = self.activity.clone();
+            let spawn = std::thread::Builder::new().name("survey-verdict".into()).spawn(move || {
+                let reading = stored
+                    .iter()
+                    .zip(&full)
+                    .map(|(e, f)| {
+                        if let Some(f) = f {
+                            Reading::Full(f)
+                        } else if let Some(e) = e {
+                            Reading::Stored(&e.summary)
+                        } else {
+                            Reading::Missing
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if let Ok(verdict) = crate::guard::catch("comparing a stack", || lightcraft_reads::judge(&reading)) {
+                    let _ = sig_tx.send((work, verdict));
+                }
+                activity.wake();
+            });
+            if spawn.is_ok() {
+                self.survey.verdict_job = Some(sig_rx);
+            }
+        }
+        lightcraft_reads::judge(&vec![Reading::Missing; frames.len()])
+    }
+
+    pub fn survey_comparing(&self) -> bool {
+        self.survey.verdict_job.is_some()
+    }
+
+    pub(crate) fn survey_of(&mut self, id: PhotoId) -> Value {
+        follow(self);
+        let Some(p) = self.catalog.photo(id) else { return Value::Null };
+        let k = key(p);
+        if let Some(res) = &self.survey.resources {
+            if res.store.forgotten(id) {
+                return json!({"id":id,"status":"forgotten"});
+            }
+            if let Some(e) = res.store.get(id, k) {
+                return json!({"id":id,"status":"measured","faces":e.faces,"boxes":e.boxes,"source":e.source,"look":e.summary.look(),"summary":e.summary});
+            }
+        }
+        if let Some((old, why, _)) = self.survey.errors.get(&id).filter(|(old, _, at)| *old == k && at.elapsed().as_secs() < 30) {
+            let _ = old;
+            return json!({"id":id,"status":"unavailable","why":why});
+        }
+        json!({"id":id,"status":"notAnalyzed"})
+    }
+
+    pub(crate) fn survey_state(&mut self) -> Value {
+        follow(self);
+        let comparing = self.survey_comparing();
+        let face_model = if self.survey.detector.is_some() {
+            "available"
+        } else if self.survey.detector_checked {
+            "unavailable"
+        } else {
+            "notChecked"
+        };
+        let known = self.survey.resources.as_ref().map_or(0, |r| r.store.len());
+        let active = self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty() || self.survey.opening.is_some();
+        let elapsed = self.survey.scan.as_ref().map(|s| s.started.elapsed().as_secs_f64());
+        json!({"active":active,"comparing":comparing,"faceModel":face_model,"paused":self.survey.paused,"known":known,"queued":self.survey.pending.len(),"running":self.survey.flight.len(),
+        "done":self.survey.completed,"decoded":self.survey.decoded,"unavailable":self.survey.failed,"elapsed":elapsed,"cacheBytes":self.survey.pictures.cost(),
+        "lastError":self.survey.last_error,"storeError":self.survey.resources.as_ref().and_then(|r|r.store.error()),
+        "stuck":self.survey.flight.iter().filter(|(_,f)|f.since.elapsed().as_secs()>30).map(|(id,f)|json!({"id":id,"seconds":f.since.elapsed().as_secs()})).collect::<Vec<_>>()})
+    }
+
+    pub(crate) fn survey_scan(&mut self, ids: Option<Vec<PhotoId>>, wait: bool) -> crate::Result<Value> {
+        follow(self);
+        self.survey.paused = false;
+        self.survey.detector_checked = false;
+        self.survey.errors.clear();
+        self.survey.failed = 0;
+        self.survey.completed = 0;
+        self.survey.decoded = 0;
+        let total = ids.as_ref().map_or_else(|| self.catalog.photos().count() as u64, |v| v.len() as u64);
+        let all = ids.is_none();
+        self.survey.auto_count = Some(self.catalog.len());
+        self.survey.scan = Some(Scan { ids: ids.unwrap_or_default().into(), cursor: None, all, undecided: all, total, started: Instant::now() });
+        self.survey.activity = Some(self.activity.start("survey", "Reading Photos", crate::activity::Cancel::Yes));
+        if wait {
+            let started = Instant::now();
+            while self.survey_pump(false) {
+                if started.elapsed().as_secs() > 120 || self.survey.flight.values().any(|f| f.since.elapsed().as_secs() > 30) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        Ok(self.survey_state())
+    }
+
+    pub(crate) fn survey_pause(&mut self, on: bool) {
+        follow(self);
+        self.survey.paused = on;
+    }
+    pub(crate) fn survey_forget(&mut self, id: PhotoId) -> crate::Result<()> {
+        follow(self);
+        let Some(res) = &self.survey.resources else {
+            return Err(crate::EngineError::Other("survey store is not ready".into()));
+        };
+        res.store.forget(id).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+        self.catalog.remove_look_hash(id);
+        self.survey.frames.remove(&id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(path: &Path, shift: usize) {
+        let (width, height) = (1728, 1152);
+        let data = (0..width * height)
+            .map(|i| {
+                let x = (i % width + shift) % width;
+                let y = i / width;
+                let v = ((x * 19 + y * 17 + (x * y) % 97) % 223) as u8;
+                [v, (v as u16 * 3 / 4) as u8, v, 255]
+            })
+            .collect();
+        let image = lightcraft_raster::Rgba8 { width, height, data };
+        std::fs::write(path, lightcraft_preview::encode_jpeg(&image).unwrap()).unwrap();
+    }
+    fn finish(s: &mut Session) {
+        let start = Instant::now();
+        while s.survey_pump(false) {
+            assert!(start.elapsed().as_secs() < 60, "survey did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn survey_does_not_change_flags_ratings_or_history_and_pumps_after_resume() {
+        let dir = crate::tests_xmp::temp_dir("survey-session");
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let p = dir.join(format!("{i}.jpg"));
+                fixture(&p, i * 3);
+                p
+            })
+            .collect();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths":paths})).unwrap();
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        let revision = s.catalog.revision;
+        let before = s.catalog.photos().map(|p| (p.flag, p.rating, p.history.len())).collect::<Vec<_>>();
+        s.survey_scan(Some(ids.clone()), false).unwrap();
+        s.survey_pause(true);
+        assert!(s.survey_pump(false));
+        assert_eq!(s.survey.flight.len(), 0);
+        s.survey_pause(false);
+        finish(&mut s);
+        for &id in &ids {
+            assert_eq!(s.survey_of(id)["status"], "measured");
+            assert!(s.cull_traits(id).is_some());
+        }
+        s.survey_prioritize(&ids, &[]);
+        finish(&mut s);
+        for &id in &ids {
+            assert_eq!(s.cull_picture(id, CULL_EDGE).unwrap().quality, Quality::Full);
+        }
+        let start = Instant::now();
+        let mut v = s.survey_verdict(&ids);
+        while s.survey_comparing() {
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            v = s.survey_verdict(&ids);
+        }
+        assert_ne!(v.best, lightcraft_reads::Best::Unread);
+        s.survey_forget(ids[0]).unwrap();
+        assert_eq!(s.survey_of(ids[0])["status"], "forgotten");
+        assert!(s.cull_traits(ids[0]).is_none());
+        assert_eq!(s.catalog.revision, revision);
+        assert_eq!(s.catalog.photos().map(|p| (p.flag, p.rating, p.history.len())).collect::<Vec<_>>(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

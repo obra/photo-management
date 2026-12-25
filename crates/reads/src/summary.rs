@@ -206,8 +206,21 @@ impl Summary {
         self.bias = bias.map_or(NO_BIAS, |b| b.max(NO_BIAS + 1));
     }
 
-    pub(crate) fn detail(&self) -> Option<f32> {
+    pub fn detail(&self) -> Option<f32> {
         unpack(self.detail)
+    }
+
+    /// Focus detail at the recorded focus point, if measured.
+    pub fn subject_detail(&self) -> Option<f32> {
+        unpack(self.focus_detail)
+    }
+    /// Median brightness of the measured frame.
+    pub fn brightness(&self) -> Option<f32> {
+        (!self.is_empty()).then(|| unpack_level(self.middle))
+    }
+    /// Share of unblown pixels; not a prediction of artistic quality.
+    pub fn retained_highlights(&self) -> Option<f32> {
+        (!self.is_empty()).then(|| 1.0 - unpack_share(self.blown))
     }
 
     /// Appends the record: version, length, fields; numbers are little-endian.

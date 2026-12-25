@@ -25,6 +25,7 @@ mod face_recognize;
 pub mod film_defects;
 pub mod filters;
 mod focus;
+mod reads;
 pub mod folder_metadata;
 pub mod geocode;
 pub mod keywords;
@@ -226,6 +227,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(reads::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v

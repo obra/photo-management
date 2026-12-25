@@ -779,6 +779,12 @@ impl Catalog {
         let start = after.map_or(Unbounded, Excluded);
         self.photos.range((start, Unbounded)).map(|(_, p)| p)
     }
+    /// Newest ids first, bounded caller-side walks that never enumerate deleted ids.
+    pub fn photos_before(&self, before: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let end = before.map_or(Unbounded, Excluded);
+        self.photos.range((Unbounded, end)).rev().map(|(_, p)| p)
+    }
     pub fn len(&self) -> usize {
         self.photos.len()
     }

@@ -51,6 +51,9 @@ mod faces_worker;
 pub mod files;
 #[cfg(not(target_arch = "wasm32"))]
 mod focus_scan;
+#[cfg(not(target_arch = "wasm32"))]
+mod reads;
+pub mod survey;
 pub mod fonts;
 pub mod guard;
 pub mod import;
@@ -710,6 +713,7 @@ pub struct Session {
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
+    pub(crate) survey: survey::Survey,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -997,6 +1001,7 @@ impl Session {
             faces: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
+            survey: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,
