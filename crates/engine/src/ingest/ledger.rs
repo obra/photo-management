@@ -346,7 +346,7 @@ impl Ledger {
     fn create(place: Place, asked: Asked, at: &str) -> io::Result<Ledger> {
         let mut out = Ledger { place, account: Account::default() };
         out.write(vec![
-            Line::Asked(Asked { version: 1, ..asked }),
+            Line::Asked(Asked { version: 2, ..asked }),
             Line::Status { status: Status::Waiting, at: at.into(), why: String::new(), walk: false },
         ])?;
         Ok(out)

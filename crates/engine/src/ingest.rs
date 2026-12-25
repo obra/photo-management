@@ -169,6 +169,9 @@ pub fn start(s: &mut Session, request: Request) -> Result<u32> {
 }
 
 fn begin(s: &mut Session, ledger: Ledger, again: bool) -> Result<()> {
+    if ledger.account.asked.version < 2 && ledger.account.status != Status::Waiting {
+        return Err(EngineError::Other("this import record predates durable drive identities; choose its folders again instead of resuming".into()));
+    }
     let id = ledger.account.asked.id;
     let setup = Setup { disk: Arc::clone(&s.ingest.disk), patience: s.ingest.patience, again };
     undo::begin(s, id)?;
