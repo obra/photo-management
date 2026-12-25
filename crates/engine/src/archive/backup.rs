@@ -1,0 +1,257 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lightcraft_catalog::{FsStore, Journal, LibraryLock, Point, Store};
+use serde_json::{Value, json};
+
+use crate::{EngineError, Result, Session};
+
+const SOURCE: &str = "catalog.backup-id";
+const OWNER: &str = "catalog.backup-owner";
+
+fn io(e: std::io::Error) -> EngineError {
+    EngineError::Other(e.to_string())
+}
+
+fn invalid(message: impl Into<String>) -> EngineError {
+    EngineError::Other(message.into())
+}
+
+fn identity(store: &FsStore, name: &str) -> Result<Option<String>> {
+    store.folder().check().map_err(io)?;
+    match lightcraft_catalog::safe_file::open_regular(&store.dir().join(name), std::fs::OpenOptions::new().read(true)) {
+        Ok(Some(file)) => {
+            let bytes = lightcraft_catalog::safe_file::read_capped(file, 256).map_err(io)?;
+            let id = String::from_utf8(bytes).map_err(|_| invalid("invalid backup identity"))?;
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid("invalid backup identity"));
+            }
+            Ok(Some(id))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
+fn put_identity(store: &mut FsStore, name: &str, id: &str) -> Result<()> {
+    store.write_new_with(name, &mut |w| w.write_all(id.as_bytes())).map_err(io)?;
+    store.sync().map_err(io)
+}
+
+fn source_identity(s: &Session) -> Result<(PathBuf, String)> {
+    let lib = s.library.as_ref().filter(|l| l.on_disk).ok_or_else(|| invalid("a native library must be open"))?;
+    let lock = lib.lock.as_ref().filter(|l| l.held()).ok_or_else(|| invalid("the library needs an exclusive lock"))?;
+    let folder = lock.folder().ok_or_else(|| invalid("can't identify the current library folder"))?;
+    let mut store = FsStore::in_folder(folder.clone());
+    let id = match identity(&store, SOURCE)? {
+        Some(id) => id,
+        None => {
+            let id = lightcraft_catalog::lock::LockOwner::this_process(crate::product::PROGRAM).token;
+            put_identity(&mut store, SOURCE, &id)?;
+            id
+        }
+    };
+    Ok((std::fs::canonicalize(store.dir()).map_err(io)?, id))
+}
+
+/// Open a dedicated backup directory, without ever creating directories within or above an
+/// active library. A new backup root starts empty, and existing roots require our marker.
+fn target_dir(path: &Path, source: Option<&Path>, create: bool) -> Result<PathBuf> {
+    let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().map_err(io)?.join(path) };
+    let actual = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::canonicalize(&path).map_err(io)?,
+        Ok(_) => return Err(invalid("backup destination must be a real folder")),
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or_else(|| invalid("backup destination needs a parent"))?;
+            let name = path.file_name().ok_or_else(|| invalid("backup destination needs a name"))?;
+            std::fs::canonicalize(parent).map_err(io)?.join(name)
+        }
+        Err(e) => return Err(io(e)),
+    };
+    if source.is_some_and(|source| actual.starts_with(source) || source.starts_with(&actual)) {
+        return Err(invalid("backup and library folders must not overlap"));
+    }
+    if create && !actual.exists() {
+        std::fs::create_dir(&actual).map_err(io)?;
+    }
+    let meta = std::fs::symlink_metadata(&actual).map_err(io)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(invalid("backup folder was replaced"));
+    }
+    let actual = std::fs::canonicalize(actual).map_err(io)?;
+    if source.is_some_and(|source| actual.starts_with(source) || source.starts_with(&actual)) {
+        return Err(invalid("backup and library folders must not overlap"));
+    }
+    Ok(actual)
+}
+
+fn open_target(path: &Path, source: Option<&Path>, id: Option<&str>, create: bool) -> Result<(FsStore, LibraryLock)> {
+    let dir = target_dir(path, source, create)?;
+    let mut store = FsStore::open(&dir).map_err(io)?;
+    // Reject unrelated folders without leaving our lock/owner files in them.
+    match identity(&store, OWNER)? {
+        Some(owner) if id.is_none_or(|id| id == owner) => {}
+        Some(_) => return Err(invalid("this backup belongs to another library")),
+        None if create => empty_destination(&dir)?,
+        None => return Err(invalid("this is not a Teststrip catalog backup folder")),
+    }
+    let lock = crate::library::lock_in(&dir, store.folder())?;
+    // Use the folder as vouched for by the lock, not a fresh path after acquisition.
+    if let Some(folder) = lock.folder() {
+        store = FsStore::in_folder(folder.clone());
+    }
+    match identity(&store, OWNER)? {
+        Some(owner) if id.is_none_or(|id| id == owner) => {}
+        Some(_) => return Err(invalid("this backup belongs to another library")),
+        None if create => {
+            empty_destination(&dir)?;
+            put_identity(&mut store, OWNER, id.ok_or_else(|| invalid("missing library identity"))?)?;
+        }
+        None => return Err(invalid("this is not a Teststrip catalog backup folder")),
+    }
+    Ok((store, lock))
+}
+
+fn empty_destination(dir: &Path) -> Result<()> {
+    for item in std::fs::read_dir(dir).map_err(io)? {
+        let name = item.map_err(io)?.file_name();
+        if name != lightcraft_catalog::lock::LOCK && name != lightcraft_catalog::lock::OWNER {
+            return Err(invalid("choose a new or empty backup folder; existing files will not be overwritten"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn backup_now(s: &mut Session, directory: &Path) -> Result<Value> {
+    if s.interaction.is_some() {
+        return Err(invalid("Finish the current edit before backing up a catalog"));
+    }
+    let (source, id) = source_identity(s)?;
+    let (mut target, _lock) = open_target(directory, Some(&source), Some(&id), true)?;
+    let _task = s.activity.start("catalogBackup", "Backing up catalog", crate::activity::Cancel::No);
+    let report = s.backup_catalog_to(&mut target)?;
+    Ok(json!({"directory":target.dir(), "backup":report, "catalogOnly":true}))
+}
+
+pub(crate) fn backups(directory: &Path) -> Result<Vec<Point>> {
+    let (mut target, _lock) = open_target(directory, None, None, false)?;
+    Ok(Journal::points(&mut target)?)
+}
+
+fn select_point(target: &mut FsStore, point: Option<&str>) -> Result<String> {
+    if let Some(point) = point {
+        return Ok(point.to_owned());
+    }
+    Journal::points(target)?.into_iter().next().map(|p| p.name).ok_or_else(|| invalid("no backup points"))
+}
+
+pub(crate) fn verify(directory: &Path, point: Option<&str>) -> Result<Value> {
+    let (mut target, _lock) = open_target(directory, None, None, false)?;
+    let point = select_point(&mut target, point)?;
+    let catalog = Journal::open_point(&mut target, &point, &Arc::default())?;
+    Ok(json!({"point":point, "photos":catalog.len(), "verified":true, "catalogOnly":true}))
+}
+
+pub(crate) fn restore(s: &mut Session, directory: &Path, point: Option<&str>) -> Result<Value> {
+    let lib = s.library.as_ref().filter(|l| l.on_disk).ok_or_else(|| invalid("a native library must be open"))?;
+    let source = std::fs::canonicalize(&lib.dir).map_err(io)?;
+    let (mut target, _lock) = open_target(directory, Some(&source), None, false)?;
+    let point = select_point(&mut target, point)?;
+    let catalog = Journal::open_point(&mut target, &point, &Arc::default())?;
+    let photos = s.restore_backup_point(None, Some(catalog))?;
+    Ok(json!({"point":point, "photos":photos, "catalogOnly":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("teststrip-backup-{tag}-{}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn backup_commands_restore_decisions_and_keep_the_current_catalog() {
+        let tmp = Scratch::new("restore");
+        let dir = tmp.path().join("library");
+        let backup = tmp.path().join("backup");
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let photo = Photo::new(PhotoId(1), Source::File { path: "/fixture/fake.jpg".into() }, "fake.jpg", "JPEG", 100, 100, "2026-01-01");
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let result = s.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+        let point = result["backup"]["point"].as_str().unwrap().to_string();
+        s.execute("photo.flag", &json!({"ids":[1],"flag":"pick"})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::Pick);
+        assert!(s.execute("library.restoreBackup", &json!({"directory":backup,"point":point})).is_err());
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::Pick);
+        let verified = s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap();
+        assert_eq!(verified["verified"], true);
+        s.execute("library.restoreBackup", &json!({"directory":backup,"point":point,"confirm":true})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::None);
+        let points = s.execute("library.backupPoints", &json!({})).unwrap();
+        let kept = points.as_array().unwrap().iter().find(|p| p["kept"] == true).unwrap()["name"].as_str().unwrap();
+        s.execute("library.restorePoint", &json!({"point":kept,"confirm":true})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::Pick);
+        assert!(s.open_library(&backup, false).is_err(), "backup is not a writable working library");
+    }
+
+    #[test]
+    fn backup_refuses_overlap_and_unrelated_nonempty_folder() {
+        let tmp = Scratch::new("overlap");
+        let dir = tmp.path().join("library");
+        let other = tmp.path().join("unrelated");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("notes.txt"), "keep").unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let nested = dir.join("backup");
+        assert!(s.execute("library.backupNow", &json!({"directory":nested})).is_err());
+        assert!(!nested.exists());
+        assert!(s.execute("library.backupNow", &json!({"directory":other})).is_err());
+        assert!(!other.join(lightcraft_catalog::lock::LOCK).exists());
+        assert_eq!(std::fs::read_to_string(other.join("notes.txt")).unwrap(), "keep");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_backup_segment_folder_cannot_destroy_an_earlier_point() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Permission(std::path::PathBuf);
+        impl Drop for Permission {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = Scratch::new("read-only");
+        let dir = tmp.path().join("library");
+        let backup = tmp.path().join("backup");
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, true).unwrap();
+        let first = s.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+        let point = first["backup"]["point"].as_str().unwrap();
+        let segments = backup.join(lightcraft_catalog::SEGMENTS_FOLDER);
+        let _permission = Permission(segments.clone());
+        std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::File::create(segments.join("probe")).is_ok() {
+            lightcraft_testkit::skip!(System, "this process can write to a read-only folder");
+            return;
+        }
+        assert!(s.execute("library.backupNow", &json!({"directory":backup})).is_err());
+        assert_eq!(s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap()["verified"], true);
+    }
+}

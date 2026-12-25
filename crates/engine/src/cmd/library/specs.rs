@@ -2016,6 +2016,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "replayed": lib.report.replayed,
                     "tornBytes": lib.report.torn_bytes,
                     "damaged": lib.report.damaged,
+                    "lost": lib.report.lost,
+                    "failed": lib.report.failed,
                 },
             }))
         }),

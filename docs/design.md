@@ -312,7 +312,18 @@ photo and content and versioned; never to the catalog, its log or the undo histo
 - **Library backups**: rolling, verified, incremental copies of the catalog.
 
 `archive.volumes`, `archive.storage {by}`, `archive.verify {scope?}`, `archive.duplicates {kind}`, `archive.cleanupPlan {ids?}`,
-`archive.cleanup {plan, to}`, `archive.putBack {receipt}`, `archive.receipts`, `library.backupNow`.
+`archive.cleanup {plan, to}`, `archive.putBack {receipt}`, `archive.receipts`, `library.backupNow {directory}`.
+
+Catalog-only backup and recovery commands (native): `library.backupPoints {path?}` lists on-drive earlier states
+without opening a damaged library; `library.previewPoint {point}` reports its photo count; `library.restorePoint {point, confirm:true}`
+retains the current catalog first and reloads the session. `library.openMended {path, confirm:true}` opens a damaged
+library from surviving files and reports loss. `library.backupNow {directory}` copies the catalog to a dedicated
+non-overlapping backup folder, keeping rolling points and independently copied immutable segments; `library.backups {directory}`
+lists points, `library.verifyBackup {directory, point?}` reads a chosen backup (newest if omitted), and
+`library.restoreBackup {directory, point?, confirm:true}` restores it while preserving the current catalog. These are catalog-only,
+not backups of originals, sidecars, preferences, culling run state or previews, and require exclusive native locks.
+Backups are currently run by an explicit command; scheduled automatic backup and a nonblocking progress UI are separate work.
+Restoring from a backup with a different destination library is an explicit replacement of that library's catalog only.
 
 ## 8. Interface
 

@@ -57,6 +57,8 @@ pub fn is_own_file(name: &str) -> bool {
         "presets.json",
         "view.json",
         "prefs.json",
+        "catalog.backup-id",
+        "catalog.backup-owner",
     ]
     .iter()
     .any(|own| name.eq_ignore_ascii_case(own))
@@ -391,9 +393,17 @@ impl LibraryStores {
     /// Read the catalog. Nothing here is the session's, so this can run on another thread, with `progress` saying how far
     /// it has come. `models`: where the denoise models are, for a library made before each photo named its own.
     pub(crate) fn read(self, models: Option<&Path>, progress: &Arc<LoadProgress>) -> Result<ReadLibrary> {
+        self.read_as(models, progress, false)
+    }
+
+    fn read_as(self, models: Option<&Path>, progress: &Arc<LoadProgress>, mend: bool) -> Result<ReadLibrary> {
         let LibraryStores { dir, catalog, files, on_disk } = self;
         let pin = || crate::denoise::capture_legacy_pin(models).map_err(lightcraft_catalog::CatalogError::Io);
-        let (journal, catalog, report) = Journal::open_with(catalog, SnapshotPolicy::default(), progress, pin)?;
+        let (journal, catalog, report) = if mend {
+            Journal::open_mended(catalog, SnapshotPolicy::default(), progress, pin)?
+        } else {
+            Journal::open_with(catalog, SnapshotPolicy::default(), progress, pin)?
+        };
         Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report })
     }
 }
@@ -1121,6 +1131,109 @@ impl Session {
         self.loaded_report()
     }
 
+    /// Open a damaged native library only by an explicit repair request. Keep the lock through
+    /// the operation; refuse to mend the currently open library rather than race its own writer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn open_mended_library(&mut self, path: &Path) -> Result<&LoadReport> {
+        let dir = resolve_dir(path)?;
+        if self.library.as_ref().is_some_and(|l| same_dir(&l.dir, &dir)) {
+            return Err(EngineError::Other("Open a different library before mending this one".into()));
+        }
+        if !dir.is_dir() || !(is_library(&dir) || dir.join(lightcraft_catalog::SEGMENTS_FOLDER).is_dir()) {
+            return Err(EngineError::Other("an existing library is required for mending".into()));
+        }
+        let LibraryPlace { stores, folder, mut lock, .. } = self.library_at(&dir)?;
+        self.save_before_switch()?;
+        let models = self.denoise.models_dir.clone();
+        self.adopt_prepared(false, &mut lock, Some(folder), |_| stores.read_as(models.as_deref(), &Arc::default(), true))?;
+        self.loaded_report()
+    }
+
+    /// Read a native library's earlier points without opening it for writing. The current
+    /// open library already holds a lock; otherwise use an independent read-only store.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn backup_points(&mut self, path: Option<&Path>) -> Result<Vec<lightcraft_catalog::Point>> {
+        if let Some(path) = path {
+            if self.library.as_ref().is_none_or(|l| !same_dir(&l.dir, path)) {
+                let metadata = std::fs::symlink_metadata(path).map_err(|e| EngineError::Other(e.to_string()))?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(EngineError::Other("a library folder is required".into()));
+                }
+                let mut store = FsStore::open(path).map_err(|e| EngineError::Other(e.to_string()))?;
+                return Ok(Journal::points(&mut store)?);
+            }
+        }
+        let lib = self.library.as_mut().ok_or_else(|| EngineError::Other("no library open".into()))?;
+        Ok(lib.journal.earlier_points()?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn preview_backup_point(&mut self, point: &str) -> Result<usize> {
+        let lib = self.library.as_mut().ok_or_else(|| EngineError::Other("no library open".into()))?;
+        Ok(lib.journal.preview_point(point, &Arc::default())?.len())
+    }
+
+    /// Restore only after finishing pending saves, and commit after adoption's fallible
+    /// preflight steps. The new catalog is then installed through the normal library-switch
+    /// path, clearing undo, view caches and photo-id workers from the previous state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn restore_backup_point(&mut self, point: Option<&str>, external: Option<Catalog>) -> Result<usize> {
+        let dir = self
+            .library
+            .as_ref()
+            .filter(|l| l.on_disk)
+            .map(|l| l.dir.clone())
+            .ok_or_else(|| EngineError::Other("a native library must be open".into()))?;
+        if self.interaction.is_some() {
+            return Err(EngineError::Other("Finish the current edit before restoring a catalog".into()));
+        }
+        let LibraryPlace { stores, folder, mut lock, reused } = self.library_at(&dir)?;
+        if !reused {
+            return Err(EngineError::Other("the current library folder changed; open it again before restoring".into()));
+        }
+        let result = (|| {
+            self.save_before_switch()?;
+            self.flush_log()?;
+            // A failed restore may leave an uncertain manifest on disk. The live Journal must
+            // retain that recovery state; using a second temporary Journal loses its protection.
+            // Only exchange it with a dummy once the restore has committed.
+            let (dummy, _, _) = Journal::open(Box::new(lightcraft_catalog::MemStore::new()))?;
+            self.adopt_prepared(false, &mut lock, Some(folder), |s| {
+                let lib = s.library.as_mut().ok_or_else(|| EngineError::Other("library closed while restoring".into()))?;
+                let catalog = match (point, external) {
+                    (Some(point), None) => lib.journal.restore(&s.catalog, point, &Arc::default())?,
+                    (None, Some(catalog)) => lib.journal.restore_catalog(&s.catalog, catalog)?,
+                    _ => return Err(EngineError::Other("choose one earlier state".into())),
+                };
+                let journal = std::mem::replace(&mut lib.journal, dummy);
+                let LibraryStores { dir, files, on_disk, .. } = stores;
+                Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report: LoadReport::default() })
+            })
+        })();
+        if result.is_err()
+            && reused
+            && let Some(lib) = self.library.as_mut()
+        {
+            lib.lock = lock.take();
+        }
+        result?;
+        Ok(self.catalog.len())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn backup_catalog_to(&mut self, target: &mut dyn Store) -> Result<lightcraft_catalog::BackupReport> {
+        if self.interaction.is_some() {
+            return Err(EngineError::Other("Finish the current edit before backing up a catalog".into()));
+        }
+        self.save_before_switch()?;
+        let lib = self
+            .library
+            .as_mut()
+            .filter(|l| l.on_disk && l.lock.as_ref().is_some_and(|l| l.held()))
+            .ok_or_else(|| EngineError::Other("a locked native library must be open".into()))?;
+        Ok(lib.journal.backup_to(&self.catalog, target, &Arc::default())?)
+    }
+
     /// Whether `dir` is the library this session has open.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_open(&self, dir: &Path) -> bool {
@@ -1144,6 +1257,11 @@ impl Session {
             return Err(EngineError::Other(format!("{} is not a {NAME} library", dir.display())));
         }
         let dir = resolve_dir(&dir)?;
+        match std::fs::symlink_metadata(dir.join("catalog.backup-owner")) {
+            Ok(_) => return Err(EngineError::Other("This folder holds catalog backups; use library.restoreBackup instead".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(EngineError::Other(format!("can't inspect the folder: {e}"))),
+        }
         let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
         // the folder `dir` names now: both stores write only while it still does (issue #3240)
         let folder = catalog.folder().clone();
@@ -1257,7 +1375,30 @@ impl Session {
         lock: &mut Option<Arc<LibraryLock>>,
         folder: Option<OpenedFolder>,
     ) -> Result<()> {
-        let ReadLibrary { dir, mut files, on_disk, mut journal, mut catalog, report } = read;
+        self.adopt_after(read, seed_demo, lock, folder, |_| Ok(()))
+    }
+
+    fn adopt_after(
+        &mut self,
+        mut read: ReadLibrary,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+        commit: impl FnOnce(&mut ReadLibrary) -> Result<()>,
+    ) -> Result<()> {
+        self.adopt_prepared(seed_demo, lock, folder, |_| {
+            commit(&mut read)?;
+            Ok(read)
+        })
+    }
+
+    fn adopt_prepared(
+        &mut self,
+        seed_demo: bool,
+        lock: &mut Option<Arc<LibraryLock>>,
+        folder: Option<OpenedFolder>,
+        prepare: impl FnOnce(&mut Self) -> Result<ReadLibrary>,
+    ) -> Result<()> {
         // Cancel before changing any session state. If an unlink is already
         // in progress, leave the current library intact and allow a retry.
         // The cancel flag is stored only once no later step can refuse the switch, with the
@@ -1270,6 +1411,7 @@ impl Session {
             None => None,
         };
         let sidecar_notice = self.finish_sidecar_retries()?;
+        let ReadLibrary { dir, mut files, on_disk, mut journal, mut catalog, report } = prepare(self)?;
         // Only now is the switch certain. Stop old view writes before saving
         // the size hint, while it still belongs to the old library.
         self.trash_library = Arc::default();

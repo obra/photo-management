@@ -21,6 +21,8 @@ pub mod agent_settings;
 pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
 pub mod availability;
 pub mod camera_detail;
 pub(crate) mod camera_preview;
@@ -1209,6 +1211,7 @@ impl Session {
         let before = sequence(self);
         let log_start = self.pending_log.len();
         let was_active = self.active();
+        let command_library = self.library_generation;
         if self.depth == 0 {
             self.auto_wb_kept.clear();
         }
@@ -1260,7 +1263,7 @@ impl Session {
                 other => other,
             });
         }
-        if self.depth == 0 && was_active.is_some() && self.active() != was_active {
+        if self.depth == 0 && self.library_generation == command_library && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
             if let Some(left) = was_active {
                 self.auto_version(left);
