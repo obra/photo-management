@@ -3559,8 +3559,8 @@ impl Session {
         let generation = self.catalog.stops_generation();
         let cached = self.source != LibrarySource::Missing;
         if cached
-            && let Some((rev, gen, old, value)) = &self.account
-            && (*rev, *gen, old) == (revision, generation, &key)
+            && let Some((rev, stops_gen, old, value)) = &self.account
+            && (*rev, *stops_gen, old) == (revision, generation, &key)
         {
             return value.clone();
         }
@@ -3610,7 +3610,9 @@ impl Session {
             // The run module supplies this on integration; null is not a count.
             "skippedInRun": Value::Null
         });
-        if cached { self.account = Some((revision, generation, key, result.clone())); }
+        if cached {
+            self.account = Some((revision, generation, key, result.clone()));
+        }
         result
     }
 
