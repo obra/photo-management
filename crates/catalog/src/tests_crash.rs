@@ -483,41 +483,37 @@ fn a_restore_can_stop_anywhere() {
     }
 }
 
-/// A library that has lost a segment is opened at an earlier point: until that is done it is refused as before, and the
-/// point can be asked for again.
+/// A library that has lost a segment is mended: until that is done it is refused as before, and can be mended again.
 #[test]
-fn opening_a_damaged_library_at_a_point_can_stop_anywhere() {
+fn mending_a_damaged_library_can_stop_anywhere() {
     let (mut files, _) = library(true);
     let of_4097 = crate::segments::names_in(&files[SNAPSHOT]).into_iter().find(|name| name.starts_with("000001-"));
     let gone = format!("{SEGMENTS_FOLDER}/{}", of_4097.unwrap());
     files.remove(&gone).unwrap();
-    let log = files[LOG].clone();
-    let points = Journal::points(&mut Drive::holding(&files)).unwrap();
-    let whole = points.iter().find(|p| p.missing == 0).unwrap();
-    let then = Journal::open_point(&mut Drive::holding(&files), &whole.name, &Arc::default()).unwrap();
+    let mended = |store: Box<dyn Store>| {
+        Journal::open_mended(store, policy(true), &Arc::default(), || Err(CatalogError::Invalid("no old denoise settings here".into())))
+    };
+    let expected = mended(Box::new(Drive::holding(&files))).unwrap().1;
+    assert_eq!(expected.len(), 7);
     let act = |store: Box<dyn Store>, arm: &dyn Fn()| {
         arm();
-        Journal::open_at_point(store, &whole.name, &Arc::default()).is_ok_and(|(j, c, r)| {
-            same(&c, &then);
-            assert_eq!(j.log_records(), 0);
-            r.kept.len() == 1
+        mended(store).is_ok_and(|(_, c, r)| {
+            same(&c, &expected);
+            r.lost.len() == 1
         })
     };
     stop_everywhere(&files, act, |files, done| {
         let files = match open(Box::new(Drive::holding(files)), true) {
-            Ok((_, c, _)) => {
-                same(&c, &then);
-                assert!(files.iter().any(|(name, data)| name.starts_with("catalog.log.before-restore-") && *data == log), "its log is kept");
-                files.clone()
-            }
+            Ok(_) => files.clone(),
             Err(e) => {
                 assert!(!done && matches!(&e, CatalogError::Damaged(d) if d.file == gone), "{e}");
                 let drive = Drive::holding(files);
-                Journal::open_at_point(Box::new(drive.clone()), &whole.name, &Arc::default()).unwrap();
+                mended(Box::new(drive.clone())).unwrap();
                 drive.files()
             }
         };
-        same(&open_files(&files, true).2, &then);
-        works_on(&files, true);
+        same(&open_files(&files, true).2, &expected);
+        let kept = Journal::points(&mut Drive::holding(&files)).unwrap().into_iter().filter(|p| p.kept);
+        assert!(kept.last().is_some_and(|p| p.missing == 1), "what it was is kept");
     });
 }

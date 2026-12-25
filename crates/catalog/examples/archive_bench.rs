@@ -10,9 +10,11 @@
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
 //! at most. `own-wb`: every raw press has the white balance the camera measured, not one for all.
 
+use std::sync::Arc;
 use std::time::Instant;
 
-use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_catalog::{Catalog, Filter, Flag, FsStore, GroupBy, HistoryStep, Journal, MediaKind, Op, Photo, PhotoId, Sort, SortKey, Source};
+use lightcraft_develop::DevelopSettings;
 
 type Res<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -100,7 +102,7 @@ fn archive(n: u64, own_wb: bool) -> Vec<Photo> {
                 p.meta.serial_number = format!("0{}", era * 1_234_567);
                 if raw {
                     p.as_shot_wb = Some(wb);
-                    p.develop = std::sync::Arc::new(p.import_defaults());
+                    p.develop = Arc::new(p.import_defaults());
                 }
                 if r.below(4) == 0 {
                     p.meta.keywords = vec![format!("subject {}", r.below(800)), "places|italy|rome".into()];
@@ -120,6 +122,15 @@ fn archive(n: u64, own_wb: bool) -> Vec<Photo> {
         }
     }
     out
+}
+
+/// A preset for one photo: its settings, a little brighter, and the History step.
+fn brighter(p: &Photo) -> [Op; 2] {
+    let mut settings = DevelopSettings::clone(&p.develop);
+    settings.light.exposure = 0.35;
+    let (settings, label) = (Arc::new(settings), "Brighter".to_string());
+    let step = HistoryStep { label: label.clone(), settings: settings.clone(), start: false };
+    [Op::SetDevelop { id: p.id, settings, label, edited: None }, Op::PushHistory { id: p.id, step }]
 }
 
 /// Best of three.
@@ -163,6 +174,23 @@ fn open_alone(dir: &std::path::Path) -> Res<()> {
     }
     // (as a program that ends: taking a million photos apart is no part of this)
     std::mem::forget(cat);
+    Ok(())
+}
+
+/// A preset is given to every photo of the library, saved, and the library opened again.
+fn edit_every_photo(mut cat: Catalog, mut j: Journal, dir: &std::path::Path) -> Res<()> {
+    let edit = Op::Batch { ops: cat.photos().flat_map(|p| brighter(p)).collect() };
+    let logged = edit.clone();
+    once("edit_all_apply", || cat.apply_new(edit))?;
+    once("edit_all_append", || j.append(&[logged]))?;
+    mem("edited_all");
+    once("edit_all_snapshot_blocking", || j.snapshot_in_background(&cat))?;
+    once("edit_all_snapshot_total", || j.wait())?;
+    println!("size edit_all_on_disk_bytes_per_photo {:.0}", on_disk(dir)? as f64 / cat.len() as f64);
+    drop(j);
+    let store = FsStore::open(dir)?;
+    let (_, back, _) = once("edit_all_open", || Journal::open(Box::new(store)))?;
+    assert!(back.photos().eq(cat.photos()), "every edit is there");
     Ok(())
 }
 
@@ -279,8 +307,9 @@ fn main() -> Res<()> {
     let then = once("open_point", || Journal::open_point(&mut store, &oldest.name, &Default::default()))?;
     println!("size points {} photos {}", points.len(), then.len());
     drop(then);
+
+    edit_every_photo(cat, j, &dir)?;
     mem("end");
-    drop(j);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

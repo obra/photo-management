@@ -29,21 +29,27 @@ syncs them, replaces the manifest and then removes what nothing refers to any mo
 library as it was or as it was to become (`crates/catalog/src/tests_crash.rs` stops at every step), a snapshot after a cull of 300
 photos writes one or two segments, and opening reads the segments on every core.
 
-A segment that is missing, short or damaged stops the open with an error that names it and the photos in it. Nothing is
-written then.
+A snapshot that fails (a full drive) removes what it wrote, as the log needs that room. Two programs with the same library
+open, on a drive without locks, never remove each other's files; the last to save has its state in `catalog.snap`, as ever.
+
+A segment that is missing, short or damaged stops the open with an error that names it and the photos in it
+(`CatalogError::Damaged`). Nothing is written then. `Journal::open_mended` is the way in: in the place of each file that
+can't be read comes the last whole one an earlier state has, and where there is none its photos are left out. All the rest is
+there, with every change in the log, and `LoadReport::lost` says what is as it was when, or gone. The library as it was
+found stays as an earlier state for a month, so a segment that turns up in a backup of the drive can be put back in its
+folder and that state opened.
 
 ## Earlier states of the library
 
 Because files are never changed, an earlier state costs only what changed since. Each snapshot leaves one: the newest
 five stay, then the last of each day for a week, then the last of each week for a month, as long as what only they need takes no more
-than twice the library's own size and 256 MB. A small library has them too, as compressed copies of its snapshot.
+than twice the library's own size and 256 MB (the newest two stay whatever they take). A small library has them too, as compressed copies of its snapshot.
 
 - `Journal::points` lists them, newest first: when, how many photos, and the last change each holds. It also works for a
   library that can't be opened.
 - `Journal::open_point` reads one to look at and writes nothing.
-- `Journal::restore` puts the open library back to one. What it was is set aside first and stays for a month.
-- `Journal::open_at_point` does that for a library that can't be opened. Its log is kept beside it as
-  `catalog.log.before-restore-<seq>`, and its `catalog.snap` too if that can't be read.
+- `Journal::restore` puts the open library back to one. What it was is set aside first and stays for a month: restoring that
+  state undoes the restore.
 
 They are on the library's own drive: they help against a mistake or a damaged file, not against losing the drive.
 

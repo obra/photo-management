@@ -26,6 +26,12 @@ fn open(files: &MemStore) -> (Journal, Catalog, LoadReport) {
     open_with(files, ALWAYS_SEGMENTS, &Arc::default()).unwrap()
 }
 
+fn open_mended(files: &MemStore) -> (Journal, Catalog, LoadReport) {
+    let policy = SnapshotPolicy { inline_settings: ALWAYS_SEGMENTS, ..Default::default() };
+    let no_old_settings = || Err(CatalogError::Invalid("no old denoise settings here".into()));
+    Journal::open_mended(Box::new(files.clone()), policy, &Arc::default(), no_old_settings).unwrap()
+}
+
 fn all_files(m: &MemStore) -> BTreeMap<String, Vec<u8>> {
     m.files.lock().unwrap().clone()
 }
@@ -199,7 +205,6 @@ fn a_file_that_is_missing_short_or_damaged_is_named_and_nothing_is_written() {
     let (mut j, mut c, _) = open(&m);
     change(&mut j, &mut c, spread(3));
     j.snapshot(&c).unwrap();
-    let then = c.to_snapshot();
     change(
         &mut j,
         &mut c,
@@ -209,6 +214,7 @@ fn a_file_that_is_missing_short_or_damaged_is_named_and_nothing_is_written() {
             .collect(),
     );
     j.snapshot(&c).unwrap();
+    let saved = c.to_snapshot();
     change(&mut j, &mut c, vec![Op::SetRating { id: PhotoId(1), rating: 4 }]);
     drop(j);
     let whole = all_files(&m);
@@ -235,16 +241,88 @@ fn a_file_that_is_missing_short_or_damaged_is_named_and_nothing_is_written() {
         assert_eq!(d.photos, photos, "{file}");
         assert_eq!(all_files(&m), files, "{file} {why}");
 
-        // the way out: the last state that doesn't need that file
-        assert!(d.points >= 1, "{file} {why}: {d}");
-        let points = Journal::points(&mut m.clone()).unwrap();
-        let point = points.iter().rfind(|p| p.missing == 0).unwrap();
-        let (mut j, mut back, r) = Journal::open_at_point(Box::new(m.clone()), &point.name, &Arc::default()).unwrap();
-        assert_eq!(back.to_snapshot(), then);
-        assert!(r.kept.iter().any(|name| m.get(name).as_deref() == Some(&whole[LOG])), "its log is kept: {:?}", r.kept);
+        // the way out: that file alone is as it was at the save before, and nothing else is lost
+        let (mut j, mut back, r) = open_mended(&m);
+        assert_eq!(r.lost.iter().map(|l| (&l.file, l.photos, l.gone)).collect::<Vec<_>>(), [(&file, photos, 0)], "{why}");
+        assert_eq!((r.damaged, r.failed, r.replayed), (None, 0, 1));
+        let inside = |id: PhotoId| photos.is_some_and(|(first, last)| (first..=last).contains(&id.0));
+        let expected = |p: &Photo| if inside(p.id) && p.id != PhotoId(1) { 0 } else { c.photo(p.id).unwrap().rating };
+        assert!(back.photos.len() == 3 && back.photos().all(|p| p.rating == expected(p)), "{file} {why}");
+        assert_eq!(back.label_names == c.label_names, !file.contains("tables"), "{file} {why}");
         change(&mut j, &mut back, vec![Op::SetRating { id: PhotoId(1), rating: 5 }]);
+        j.snapshot(&back).unwrap();
         drop(j);
         assert_eq!(open(&m).1.to_snapshot(), back.to_snapshot());
+
+        // the damaged library is still there: with the file from a backup, so is all that was in it
+        if file != SNAPSHOT {
+            let points = Journal::points(&mut m.clone()).unwrap();
+            let was = points.iter().find(|p| p.kept).expect("it is kept");
+            assert_eq!(was.missing, usize::from(*why != "damaged"), "{file} {why}");
+            m.set(&file, whole[&file].clone());
+            let was = Journal::open_point(&mut m.clone(), &was.name, &Arc::default()).unwrap();
+            assert_eq!(was.to_snapshot(), saved);
+        } else if *why != "missing" {
+            assert!(all_files(&m).iter().any(|(name, data)| name.starts_with("catalog.snap.damaged-") && *data == files[&file]));
+        }
+    }
+}
+
+/// What no save has whole is gone, and only that: the other photos are there, with the changes since that were made to
+/// them together with one that is gone.
+#[test]
+fn a_library_that_lost_a_file_all_its_states_share_opens_without_it() {
+    for (lost, photos) in [("000001-", Some((SPAN, 2 * SPAN - 1))), ("tables-", None)] {
+        let m = drive();
+        let (mut j, mut c, _) = open(&m);
+        let mut album = Album::new(AlbumId(1), "Best");
+        album.photos = vec![PhotoId(1), PhotoId(SPAN + 1)];
+        change(&mut j, &mut c, spread(3).into_iter().chain([Op::AddAlbum { album }]).collect());
+        j.snapshot(&c).unwrap();
+        change(&mut j, &mut c, vec![Op::SetRating { id: PhotoId(1), rating: 2 }]);
+        j.snapshot(&c).unwrap();
+        let rate = |k: u64| Op::SetRating { id: PhotoId(k * SPAN + 1), rating: 4 };
+        change(&mut j, &mut c, vec![Op::Batch { ops: vec![rate(1), rate(2)] }]);
+        drop(j);
+        let file = segment_files(&m).into_iter().find(|name| name.contains(lost)).unwrap();
+        let bytes = m.files.lock().unwrap().remove(&file).unwrap();
+
+        let (mut j, mut back, r) = open_mended(&m);
+        let gone = u64::from(photos.is_some());
+        assert_eq!(r.lost, [Lost { file: file.clone(), photos, as_of: None, gone }]);
+        let ratings: Vec<u8> = back.photos().map(|p| p.rating).collect();
+        assert_eq!(ratings, if gone == 1 { vec![2, 4] } else { vec![2, 4, 4] });
+        assert_eq!(back.album(AlbumId(1)).is_some(), gone == 1);
+        for rating in 0..4 {
+            change(&mut j, &mut back, vec![Op::SetRating { id: PhotoId(1), rating }]);
+            j.snapshot(&back).unwrap();
+        }
+        drop(j);
+        assert_eq!(open(&m).1.to_snapshot(), back.to_snapshot());
+
+        // found again, it completes the library that was set aside
+        let kept = Journal::points(&mut m.clone()).unwrap().into_iter().find(|p| p.kept).unwrap();
+        assert_eq!(kept.missing, 1);
+        m.set(&file, bytes);
+        let was = Journal::open_point(&mut m.clone(), &kept.name, &Arc::default()).unwrap();
+        assert_eq!((was.len(), was.album(AlbumId(1)).map(|a| a.photos.len())), (3, Some(2)));
+    }
+}
+
+/// A library with nothing wrong is opened as it is.
+#[test]
+fn a_whole_library_needs_no_mending() {
+    for inline_settings in [ALWAYS_SEGMENTS, 1000] {
+        let m = drive();
+        let (mut j, mut c, _) = open_with(&m, inline_settings, &Arc::default()).unwrap();
+        change(&mut j, &mut c, spread(3));
+        j.snapshot(&c).unwrap();
+        change(&mut j, &mut c, spread(5).split_off(3));
+        drop(j);
+        let files = all_files(&m);
+        let (_, back, r) = open_mended(&m);
+        assert_eq!((back.to_snapshot(), r.lost, r.replayed), (c.to_snapshot(), vec![], 2));
+        assert_eq!(all_files(&m), files);
     }
 }
 
@@ -276,8 +354,7 @@ fn a_manifest_names_files_of_its_folder_and_nothing_else() {
     }
 }
 
-/// A file goes missing while the library is open: the next snapshot says so and the one after it writes everything, as
-/// the photos are all in memory.
+/// A file goes missing while the library is open: the next snapshot writes everything, as the photos are all in memory.
 #[test]
 fn a_segment_lost_while_the_library_is_open_is_written_again() {
     let m = drive();
@@ -287,8 +364,6 @@ fn a_segment_lost_while_the_library_is_open_is_written_again() {
     let lost = segment_files(&m).remove(1);
     m.files.lock().unwrap().remove(&lost).unwrap();
     change(&mut j, &mut c, vec![Op::SetRating { id: PhotoId(1), rating: 1 }]);
-    assert!(j.snapshot(&c).is_err());
-    assert!(j.wants_snapshot(), "tried again at once");
     j.snapshot(&c).unwrap();
     assert_eq!(open(&m).1.to_snapshot(), c.to_snapshot());
 }
@@ -389,6 +464,19 @@ fn earlier_states_thin_out_with_age() {
     let day = |d: i64| start + d * DAY;
     let many: Vec<(i64, bool)> = (0..9).map(|k| (day(40) - k, false)).chain([(day(17), true), (day(17) - 1, false), (day(2), true)]).collect();
     assert_eq!(thin(&many, day(40))[9..], [true, false, false]);
+}
+
+/// A clock that was a year ahead for a while doesn't make the states of that time the newest.
+#[test]
+fn a_wrong_clock_does_not_cost_the_newest_states() {
+    let mut m = drive();
+    let now = 1_800_000_000;
+    let save = |m: &mut MemStore, seq: u64, at: i64| crate::segments::write_whole(m, b"{}", (seq, 1), at, "").unwrap();
+    (1..7).for_each(|k| save(&mut m, k, now + 365 * 86_400 + k as i64));
+    (7..15).for_each(|k| save(&mut m, k, now + k as i64));
+    let points: Vec<u64> = Journal::points(&mut m).unwrap().iter().map(|p| p.seq).collect();
+    assert!(points.starts_with(&[14, 13, 12, 11, 10]), "{points:?}");
+    assert!(points.len() < 9, "{points:?}");
 }
 
 #[test]

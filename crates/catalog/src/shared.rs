@@ -48,18 +48,49 @@ const RECENT: usize = 4;
 /// walking it as `Serialize` does, so no text is built (writing every float out costs as much as
 /// reading the library did).
 fn has_negative_zero<T: serde::Serialize + ?Sized>(value: &T) -> bool {
-    value.serialize(Walk).is_err()
+    value.serialize(Walk { odd: Odd::NegativeZero, optional: false }).is_err()
 }
 
-/// Walks a value; stops with an error at the first -0.0.
-struct Walk;
+/// Whether a value holds an infinite number or none (NaN) where one has to be. JSON has no such numbers: written as
+/// `null`, the value can't be read again. (Of an optional number, `null` reads as "not known".)
+pub(crate) fn has_no_number<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+    value.serialize(Walk { odd: Odd::NoNumber, optional: false }).is_err()
+}
+
+#[derive(Clone, Copy)]
+enum Odd {
+    NegativeZero,
+    NoNumber,
+}
+
+/// Walks a value; stops with an error at the first odd number.
+#[derive(Clone, Copy)]
+struct Walk {
+    odd: Odd,
+    /// It is what an `Option` holds.
+    optional: bool,
+}
+
+impl Walk {
+    fn inside(self) -> Walk {
+        Walk { optional: false, ..self }
+    }
+
+    fn number(self, v: f64) -> Walked {
+        let odd = match self.odd {
+            Odd::NegativeZero => v == 0.0 && v.is_sign_negative(),
+            Odd::NoNumber => !v.is_finite() && !self.optional,
+        };
+        if odd { Err(Found) } else { Ok(()) }
+    }
+}
 
 #[derive(Debug)]
 struct Found;
 
 impl std::fmt::Display for Found {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("negative zero")
+        f.write_str("an odd number")
     }
 }
 
@@ -95,11 +126,11 @@ impl serde::Serializer for Walk {
     nothing!(serialize_char(char), serialize_str(&str), serialize_bytes(&[u8]), serialize_unit_struct(&'static str));
 
     fn serialize_f32(self, v: f32) -> Walked {
-        if v == 0.0 && v.is_sign_negative() { Err(Found) } else { Ok(()) }
+        self.number(v.into())
     }
 
     fn serialize_f64(self, v: f64) -> Walked {
-        if v == 0.0 && v.is_sign_negative() { Err(Found) } else { Ok(()) }
+        self.number(v)
     }
 
     fn serialize_none(self) -> Walked {
@@ -107,7 +138,7 @@ impl serde::Serializer for Walk {
     }
 
     fn serialize_some<T: serde::Serialize + ?Sized>(self, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(Walk { optional: true, ..self })
     }
 
     fn serialize_unit(self) -> Walked {
@@ -119,39 +150,39 @@ impl serde::Serializer for Walk {
     }
 
     fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(self, _: &'static str, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(self.inside())
     }
 
     fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(self.inside())
     }
 
     fn serialize_seq(self, _: Option<usize>) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_tuple(self, _: usize) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_map(self, _: Option<usize>) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_struct(self, _: &'static str, _: usize) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 
     fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Walk, Found> {
-        Ok(Walk)
+        Ok(self.inside())
     }
 }
 
@@ -162,7 +193,7 @@ macro_rules! walk_elements {
             type Error = Found;
 
             fn $method<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Walked {
-                v.serialize(Walk)
+                v.serialize(self.inside())
             }
 
             fn end(self) -> Walked {
@@ -184,11 +215,11 @@ impl serde::ser::SerializeMap for Walk {
     type Error = Found;
 
     fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, k: &T) -> Walked {
-        k.serialize(Walk)
+        k.serialize(self.inside())
     }
 
     fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(self.inside())
     }
 
     fn end(self) -> Walked {
@@ -201,7 +232,7 @@ impl serde::ser::SerializeStruct for Walk {
     type Error = Found;
 
     fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, _: &'static str, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(self.inside())
     }
 
     fn end(self) -> Walked {
@@ -214,7 +245,7 @@ impl serde::ser::SerializeStructVariant for Walk {
     type Error = Found;
 
     fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, _: &'static str, v: &T) -> Walked {
-        v.serialize(Walk)
+        v.serialize(self.inside())
     }
 
     fn end(self) -> Walked {

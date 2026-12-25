@@ -54,7 +54,7 @@ pub use model::*;
 pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
-pub use segments::{Damaged, FOLDER as SEGMENTS_FOLDER, LoadProgress, Point};
+pub use segments::{Damaged, FOLDER as SEGMENTS_FOLDER, LoadProgress, Lost, Point};
 use serde::{Deserialize, Serialize};
 pub use store::{FsStore, MemStore, Store};
 
@@ -1038,7 +1038,12 @@ impl Catalog {
     ///
     /// The check is made on what the edit would do to the albums, before it is done: a refused
     /// edit never touched the library, so there is nothing to take back.
+    ///
+    /// Refused, too, when a number in it isn't one: it could be saved, but the library not read again.
     pub fn apply_new(&mut self, op: Op) -> Result<Op> {
+        if shared::has_no_number(&op) {
+            return Err(CatalogError::Invalid("a number in this change isn't one, so nothing was changed".into()));
+        }
         if let Some((id, name)) = self.would_put_on_a_loop(&op) {
             return Err(CatalogError::Invalid(format!(
                 "smart album “{name}” (album {}) would include itself: its rules lead back to it through the albums they test",
@@ -1814,6 +1819,18 @@ impl Catalog {
         }
     }
 
+    /// [`Self::replay_op`] for a library that has lost photos ([`Journal::open_mended`]): a batch that names one of them
+    /// is made as far as it can be. An error when there was nothing to do it to.
+    pub(crate) fn replay_what_is_left(&mut self, op: Op) -> Result<()> {
+        match op {
+            Op::Batch { ops } => {
+                let done = ops.into_iter().map(|op| self.replay_what_is_left(op)).fold(Ok(()), |all, one| if all.is_err() { all } else { one });
+                done
+            }
+            op => self.replay_op(op),
+        }
+    }
+
     pub fn op_to_log_line(op: &Op) -> String {
         let mut s = serde_json::to_string(op).unwrap_or_default();
         s.push('\n');
@@ -1995,6 +2012,8 @@ mod tests_background;
 mod tests_crash;
 #[cfg(test)]
 mod tests_custom_order;
+#[cfg(test)]
+mod tests_drive;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
