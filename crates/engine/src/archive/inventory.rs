@@ -5,18 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::{Photo, Source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Session, ingest};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Root {
-    path: String,
-    mark: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct Root {
+    pub path: String,
+    pub mark: Option<String>,
 }
 
-fn root(p: &Photo, imports: &BTreeMap<u32, ingest::ArchiveMarks>) -> Root {
+pub(super) fn root(p: &Photo, imports: &BTreeMap<u32, ingest::ArchiveMarks>) -> Root {
     let Source::File { path } = &p.source else { return Root { path: "Non-file source".into(), mark: None } };
     let known = p.ingest.and_then(|id| imports.get(&id)).filter(|a| a.stamp == p.imported);
     if let Some((at, mark)) = known.and_then(|a| {

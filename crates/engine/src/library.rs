@@ -59,6 +59,7 @@ pub fn is_own_file(name: &str) -> bool {
         "prefs.json",
         "catalog.backup-id",
         "catalog.backup-owner",
+        "archive.verify.json",
     ]
     .iter()
     .any(|own| name.eq_ignore_ascii_case(own))
@@ -68,8 +69,17 @@ pub fn is_own_file(name: &str) -> bool {
 /// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
 /// Lightroom catalog archives, denoised results and the records of imports. A folder walk (import, Synchronize Folder,
 /// Local) never enters them; the rest of the library's folder is walked like any other.
-pub const DATA_FOLDERS: &[&str] =
-    &[lightcraft_catalog::SEGMENTS_FOLDER, "thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR, INGESTS];
+pub const DATA_FOLDERS: &[&str] = &[
+    lightcraft_catalog::SEGMENTS_FOLDER,
+    "thumbs",
+    "Originals",
+    "Smart Previews",
+    "Profiles",
+    "Interop",
+    crate::denoise::DIR,
+    INGESTS,
+    "archive-verify",
+];
 
 /// The folder of the records of imports (`ingest.start`).
 pub const INGESTS: &str = "ingests";

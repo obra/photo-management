@@ -22,12 +22,56 @@ fn confirm(params: &Value, command: &str) -> Result<()> {
     if params.get("confirm").and_then(Value::as_bool) == Some(true) {
         Ok(())
     } else {
-        Err(bad(command, "confirm:true is required for catalog recovery"))
+        Err(bad(command, "confirm:true is required for this archive action"))
+    }
+}
+
+fn bounded(params: &Value, key: &str, default: u64, max: u64, command: &str) -> Result<u64> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_u64().filter(|v| *v > 0 && *v <= max).ok_or_else(|| bad(command, format!("{key} must be between 1 and {max}"))),
     }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592}", native, |s,p| {
+            let action=optional(p,"action","archive.verify")?.unwrap_or("state");
+            match action {
+                "state"=>crate::archive::verify::state(s),
+                "start"=>{
+                    confirm(p,"archive.verify")?;
+                    let scope=match p.get("scope") {
+                        Some(Value::String(v)) if v=="all"=>None,
+                        Some(Value::Array(ids))=>{
+                            let ids=ids.iter().map(|v|v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(||bad("archive.verify","scope ids must be photo numbers"))).collect::<Result<std::collections::BTreeSet<_>>>()?;
+                            Some(ids)
+                        }
+                        _=>return Err(bad("archive.verify","explicit scope all or a list of photo ids is required")),
+                    };
+                    crate::archive::verify::start(s,scope)
+                }
+                "pump"|"resume"=>{
+                    confirm(p,"archive.verify")?;
+                    let files=bounded(p,"maxFiles",64,256,"archive.verify")? as usize;
+                    let bytes=bounded(p,"maxBytes",64<<20,8<<30,"archive.verify")?;
+                    crate::archive::verify::pump(s,files,bytes)
+                }
+                _=>Err(bad("archive.verify","action must be state, start or pump")),
+            }
+        }),
+        cmd!(query "archive.duplicates", "Archive Duplicate Candidates", [], None, "{kind?: bytes, ids?: [two photo ids], confirm?: true, maxBytes?: 1..8589934592}", native, |s,p| {
+            let by=optional(p,"kind","archive.duplicates")?.unwrap_or("bytes");
+            if by!="bytes" { return Err(bad("archive.duplicates","picture similarity is not yet qualified")); }
+            if let Some(ids)=p.get("ids") {
+                confirm(p,"archive.duplicates")?;
+                let ids=ids.as_array().filter(|a|a.len()==2).ok_or_else(||bad("archive.duplicates","choose exactly two photo ids"))?;
+                let id=|v:&Value|v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(||bad("archive.duplicates","photo ids must be numbers"));
+                let max=bounded(p,"maxBytes",128<<20,8<<30,"archive.duplicates")?;
+                return crate::archive::verify::confirm_pair(s,[id(&ids[0])?,id(&ids[1])?],max);
+            }
+            crate::archive::verify::duplicates(s)
+        }),
         cmd!(read "archive.volumes", "Archive Volumes", [], None, "{inspect?: false, candidateRoots?: [absolute folder paths]} → {volumes}", native, |s,p| {
             let inspect = p.get("inspect").and_then(Value::as_bool).unwrap_or(false);
             let mut candidates = Vec::new();
