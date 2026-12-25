@@ -250,7 +250,8 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     if vis.is_empty() {
         return ok();
     }
-    let cur = s.selection.active.and_then(|a| vis.iter().position(|x| *x == a));
+    let positions = s.visible_positions();
+    let cur = s.selection.active.and_then(|a| positions.get(&a).copied());
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
@@ -260,6 +261,42 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     s.active_mask = None;
     s.active_spot = None;
     Ok(json!({"active": vis[next].0}))
+}
+
+/// Navigate forward/backward to the first photo matching a condition in the visible order.
+pub(super) fn step_matching(s: &mut Session, forward: bool, matches: impl Fn(&Session, PhotoId) -> bool) -> Result<Value> {
+    let vis = s.visible_shared().1;
+    let positions = s.visible_positions();
+    let current = s.selection.active.and_then(|a| positions.get(&a).copied());
+    let next = if forward {
+        vis.iter().skip(current.map_or(0, |i| i + 1)).find(|id| matches(s, **id))
+    } else {
+        vis[..current.unwrap_or(vis.len())].iter().rev().find(|id| matches(s, **id))
+    };
+    let Some(&id) = next else {
+        return Ok(json!({"active": s.selection.active.map(|id| id.0), "found": false}));
+    };
+    s.end_interaction()?;
+    s.selection = Selection::single(id);
+    s.active_mask = None;
+    s.active_spot = None;
+    Ok(json!({"active": id.0, "found": true}))
+}
+
+pub(super) fn step_stop(s: &mut Session, forward: bool) -> Result<Value> {
+    let stops = s.catalog.stops();
+    let current = s.selection.active.and_then(|id| stops.stop_of(id.0));
+    step_matching(s, forward, |_, id| current.is_none() || stops.stop_of(id.0) != current)
+}
+
+pub(super) fn select_end(s: &mut Session, last: bool) -> Result<Value> {
+    let vis = s.visible_shared().1;
+    let Some(&id) = (if last { vis.last() } else { vis.first() }) else { return ok() };
+    s.end_interaction()?;
+    s.selection = Selection::single(id);
+    s.active_mask = None;
+    s.active_spot = None;
+    Ok(json!({"active": id.0}))
 }
 
 /// `library.up` / `library.down`: how many photos to move (at least 1, capped so hostile input

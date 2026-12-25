@@ -638,7 +638,7 @@ pub struct Session {
     visible_content_gen: u64,
     visible_layout_gen: u64,
     /// Lazy membership index of the order on screen, for implicit edit gestures.
-    gesture_members: Option<(u64, HashSet<PhotoId>)>,
+    gesture_members: Option<(u64, Arc<HashMap<PhotoId, usize>>)>,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
@@ -3605,14 +3605,19 @@ impl Session {
     pub fn visible_selected(&mut self) -> Vec<PhotoId> {
         let mut ids = self.selected();
         if !ids.is_empty() {
-            let (generation, visible) = self.visible_shared();
-            if self.gesture_members.as_ref().is_none_or(|(g, _)| *g != generation) {
-                self.gesture_members = Some((generation, visible.iter().copied().collect()));
-            }
-            let members = &self.gesture_members.as_ref().unwrap().1;
-            ids.retain(|id| members.contains(id));
+            let members = self.visible_positions();
+            ids.retain(|id| members.contains_key(id));
         }
         ids
+    }
+
+    /// Rank of each visible photo, reused while membership and order are stable.
+    pub(crate) fn visible_positions(&mut self) -> Arc<HashMap<PhotoId, usize>> {
+        let (generation, visible) = self.visible_shared();
+        if self.gesture_members.as_ref().is_none_or(|(g, _)| *g != generation) {
+            self.gesture_members = Some((generation, Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect())));
+        }
+        self.gesture_members.as_ref().unwrap().1.clone()
     }
 
     /// The single exposure represented by each gesture target, with duplicates removed.

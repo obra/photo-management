@@ -4,7 +4,7 @@ use super::import::{import_batch_done, import_params, list_auto_import_folder, m
 use super::selection::{
     album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, has_library,
     in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
-    set_custom_order, shown_order, step, strs,
+    select_end, set_custom_order, shown_order, step, step_matching, step_stop, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -632,6 +632,15 @@ pub fn specs() -> Vec<CommandSpec> {
             s.selection = Selection { active: s.selection.active.filter(|a| vis.contains(a)).or(vis.first().copied()), ids: vis };
             Ok(json!({"selected": s.selection.ids.len()}))
         }),
+        cmd!("library.invertSelection", "Invert Selection", ["Edit"], None, "{} — invert among visible photos", always, |s, _| {
+            s.end_interaction()?;
+            let selected: std::collections::HashSet<_> = s.visible_selected().into_iter().collect();
+            let ids: Vec<_> = s.visible().iter().copied().filter(|id| !selected.contains(id)).collect();
+            s.selection = Selection { active: ids.first().copied(), ids };
+            s.active_mask = None;
+            s.active_spot = None;
+            Ok(json!({"selected": s.selection.ids.len()}))
+        }),
         cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
         }),
@@ -686,6 +695,16 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("library.next", "Next Photo", [], Some("Right"), "{}", always, |s, _| step(s, 1)),
         cmd!("library.previous", "Previous Photo", [], Some("Left"), "{}", always, |s, _| step(s, -1)),
+        cmd!("library.first", "First Photo", [], None, "{}", always, |s, _| select_end(s, false)),
+        cmd!("library.last", "Last Photo", [], None, "{}", always, |s, _| select_end(s, true)),
+        cmd!("library.nextUndecided", "Next Undecided", [], None, "{}", always, |s, _| {
+            step_matching(s, true, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+        }),
+        cmd!("library.previousUndecided", "Previous Undecided", [], None, "{}", always, |s, _| {
+            step_matching(s, false, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+        }),
+        cmd!("library.nextStack", "Next Stack", [], None, "{}", always, |s, _| step_stop(s, true)),
+        cmd!("library.previousStack", "Previous Stack", [], None, "{}", always, |s, _| step_stop(s, false)),
         cmd!(
             "library.down",
             "Photo Below",
