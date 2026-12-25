@@ -11,11 +11,15 @@ use lightcraft_raster::Rgba8;
 use lightcraft_reads::{FaceIn, Frame, Input, Rect, Source};
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(super) struct Job {
     pub id: PhotoId,
     pub key: Hash128,
+    pub retired: Arc<AtomicBool>,
     pub target: usize,
     pub thumb_only: bool,
     pub original_edge: usize,
@@ -202,6 +206,9 @@ fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry
 
 pub(super) fn run(mut job: Job) -> Result<Product, String> {
     crate::memory::in_background(|| {
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
         if job.thumb_only {
             let thumb =
                 job.pack.as_ref().and_then(|p| read_pack(p, Kind::Thumb, cache_key(job.key, Kind::Thumb))).or_else(|| {
@@ -210,7 +217,12 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             if let Some(thumb) = thumb {
                 let thumb = Arc::new(thumb);
                 return Ok(Product {
-                    picture: CullPicture { image: thumb.clone(), quality: Quality::StandIn, source: Source::Unknown },
+                    picture: CullPicture {
+                        image: thumb.clone(),
+                        quality: Quality::StandIn,
+                        source: Source::Unknown,
+                        stamp: super::presentation_stamp(job.key, Quality::StandIn),
+                    },
                     thumb,
                     frame: None,
                     error: None,
@@ -237,6 +249,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                 }
             }
         };
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
         if image.width == 0 || image.height == 0 || image.data.is_empty() {
             return Err("no picture pixels".into());
         }
@@ -268,6 +283,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         let thumb = if let Some(pack) = &job.pack { read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)) } else { None }
             .unwrap_or_else(|| if cull.width.max(cull.height) > THUMB_EDGE { fit_for_display(&cull, THUMB_EDGE, THUMB_EDGE) } else { cull.clone() });
         let mut error = unavailable;
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
         if let Some(pack) = &job.pack {
             pack.resume();
             let thumb_key = cache_key(job.key, Kind::Thumb);
@@ -291,6 +309,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                 || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
         {
             let (frame, entry) = measure_picture(&job, &cull, measured_source);
+            if job.retired.load(Ordering::Acquire) {
+                return Err("survey library closed".into());
+            }
             if (existing.is_none()
                 || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
                 && let Err(e) = job.store.put(job.id, entry)
@@ -302,7 +323,13 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             None
         };
         let image = if image.width.max(image.height) <= CULL_EDGE && quality != Quality::StandIn { cull } else { image };
-        Ok(Product { picture: CullPicture { image: Arc::new(image), quality, source }, thumb: Arc::new(thumb), frame, error, decoded })
+        Ok(Product {
+            picture: CullPicture { image: Arc::new(image), quality, source, stamp: super::presentation_stamp(job.key, quality) },
+            thumb: Arc::new(thumb),
+            frame,
+            error,
+            decoded,
+        })
     })
 }
 
@@ -327,6 +354,7 @@ mod tests {
         Job {
             id: PhotoId(1),
             key: Hash128(91),
+            retired: Arc::new(AtomicBool::new(false)),
             target: CULL_EDGE,
             thumb_only: false,
             original_edge: 1728,

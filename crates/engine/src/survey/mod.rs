@@ -27,6 +27,8 @@ pub struct CullPicture {
     pub image: Arc<Rgba8>,
     pub quality: Quality,
     pub source: Source,
+    /// Exact derived-picture identity. Echo this only after displaying these pixels.
+    pub stamp: lightcraft_preview::Hash128,
 }
 
 // The quick identity does not change when deferred whole-file hashing lands. Settings and
@@ -34,7 +36,7 @@ pub struct CullPicture {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn key(p: &Photo) -> Hash128 {
     let mut h = Hasher128::new();
-    h.str("survey-v1")
+    h.str("survey-v2")
         .str(p.quick_hash.as_deref().or(p.content_hash.as_deref()).unwrap_or(&p.file_name))
         .u64(p.id.0)
         .u64(p.file_size)
@@ -50,10 +52,22 @@ pub(crate) fn key(p: &Photo) -> Hash128 {
     if let Some(b) = p.meta.exposure_bias {
         h.u64(u64::from(b.to_bits()));
     }
-    if let lightcraft_catalog::Source::File { path } = &p.source {
-        h.str(path);
+    match &p.source {
+        lightcraft_catalog::Source::File { path } => {
+            h.str("file").str(path);
+        }
+        lightcraft_catalog::Source::Demo { scene } => {
+            h.str("demo").u64(u64::from(*scene));
+        }
     }
     h.finish()
+}
+
+/// A thumbnail and a decision picture of the same photo must not share an acknowledgment token.
+/// Decision/Full are interchangeable for the quality gate, but neither is interchangeable with a stand-in.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn presentation_stamp(id: Hash128, quality: Quality) -> Hash128 {
+    Hasher128::new().str("survey-present-v1").u64(id.0 as u64).u64((id.0 >> 64) as u64).u64(u64::from(quality != Quality::StandIn)).finish()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -80,10 +94,19 @@ impl crate::Session {
     pub fn cull_picture(&mut self, _id: PhotoId, _target: usize) -> Option<CullPicture> {
         None
     }
+    pub(crate) fn survey_stamp(&self, _id: PhotoId) -> Option<lightcraft_preview::Hash128> {
+        None
+    }
+    pub(crate) fn survey_decision_stamp(&self, _id: PhotoId) -> Option<lightcraft_preview::Hash128> {
+        None
+    }
     pub fn cull_traits(&self, _id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {
         None
     }
 
+    pub(crate) fn survey_cached_verdict(&self, _frames: &[PhotoId]) -> Option<Verdict> {
+        None
+    }
     pub fn survey_comparing(&self) -> bool {
         false
     }

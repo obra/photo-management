@@ -195,3 +195,130 @@ fn a_stale_run_token_cannot_decide_even_the_same_photo_id() {
     assert!(s.execute("cull.commit", &params).is_err());
     assert_eq!(flag(&s, a), Flag::None);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn survey_fixture(tag: &str) -> (Session, [PhotoId; 3], std::path::PathBuf) {
+    let dir = crate::tests_xmp::temp_dir(tag);
+    let mut s = Session::new().with_fs();
+    let (w, h) = (1728, 1152);
+    let sharp = lightcraft_scenes::render_srgb_linear(lightcraft_scenes::Kind::MistyForest, 17, w, h);
+    let ids = std::array::from_fn(|i| {
+        let img = match i {
+            0 => sharp.clone(),
+            1 => lightcraft_raster::blur::gaussian(&sharp, 5.0),
+            _ => lightcraft_raster::blur::gaussian(&sharp, 9.0),
+        }
+        .to_srgb8();
+        let name = format!("IMG_{i:04}.jpg");
+        let path = dir.join(&name);
+        std::fs::write(&path, lightcraft_preview::encode_jpeg(&img).unwrap()).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let time = format!("2026-05-01T10:00:0{i}");
+        let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, &name, "JPEG", w as u32, h as u32, &time);
+        p.captured = Some(time);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    });
+    assert_eq!(s.catalog.stops().frames(0), &ids.map(|id| id.0));
+    (s, ids, dir)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn await_pictures(s: &mut Session, ids: &[PhotoId]) {
+    let start = std::time::Instant::now();
+    loop {
+        s.cull_survey_tick(&[], false, 3);
+        if ids.iter().all(|&id| s.cull_picture(id, 2048).is_some_and(|pic| pic.quality != crate::survey::Quality::StandIn)) && !s.survey_comparing() {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 90, "survey did not deliver the required decision-quality pictures");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn ack(s: &mut Session, id: PhotoId, state: &Value) {
+    let stamp = s.cull_picture(id, 2048).unwrap().stamp.to_string();
+    call(s, "cull.presented", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":id.0,"stamp":stamp}));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-present");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    let first = PhotoId(state["photo"].as_u64().unwrap());
+    let gate = json!({"photo":first.0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    let before = s.commits();
+    assert!(s.execute("cull.commit", &gate).is_err());
+    assert_eq!(s.commits(), before);
+    await_pictures(&mut s, &ids);
+    assert!(ids.iter().all(|&id| s.cull_traits(id).is_some()));
+    let survey = call(&mut s, "cull.survey", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"]}));
+    let verdict: lightcraft_reads::Verdict = serde_json::from_value(survey["verdict"].clone()).unwrap();
+    if let lightcraft_reads::Best::Clear(i) = verdict.best {
+        if matches!(verdict.reason, lightcraft_reads::Reason::Sharper { .. } | lightcraft_reads::Reason::OthersHaveIssues { .. }) {
+            assert_eq!(survey["recommended"], ids[i].0);
+        }
+    } else {
+        assert!(survey["recommended"].is_null());
+    }
+    assert_eq!(s.commits(), before, "warming, judging and recommendations write no user decisions");
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    let stamp = s.cull_picture(first, 2048).unwrap().stamp.to_string();
+    let wrong = json!({"run":0,"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":stamp});
+    assert!(s.execute("cull.presented", &wrong).is_err());
+    let invalid =
+        json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":"00000000000000000000000000000000"});
+    assert!(s.execute("cull.presented", &invalid).is_err());
+    let thumb = s.cull_picture(first, 256).unwrap();
+    assert_eq!(thumb.quality, crate::survey::Quality::StandIn);
+    let stand_in = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":thumb.stamp.to_string()});
+    assert!(
+        s.execute("cull.presented", &stand_in).is_err(),
+        "a stand-in cannot be confirmed merely because a decision image later entered the cache"
+    );
+    ack(&mut s, first, &state);
+    assert!(s.cull_seen_decision(first));
+    let mut settings = s.catalog.photo(first).unwrap().develop.clone();
+    std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
+    s.commit("Edit before deciding", Op::SetDevelop { id: first, settings, label: "Rotate".into(), edited: Some("2026-05-01T10:01:00".into()) })
+        .unwrap();
+    assert!(!s.cull_seen_decision(first));
+    let stale = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":stamp});
+    assert!(s.execute("cull.presented", &stale).is_err());
+    let edited = s.commits();
+    assert!(s.execute("cull.commit", &gate).is_err());
+    assert_eq!(s.commits(), edited);
+    await_pictures(&mut s, &ids);
+    ack(&mut s, first, &state);
+    call(&mut s, "cull.commit", gate);
+    assert_eq!(flag(&s, first), Flag::Pick);
+    assert_eq!(s.commits(), edited + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_quality_requires_every_frame_and_rechecks_an_edited_frame() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-board");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    await_pictures(&mut s, &ids);
+    call(&mut s, "cull.board", json!({"rows":1}));
+    let row =
+        json!({"stop":0,"frames":ids.map(|id|id.0),"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    ack(&mut s, ids[0], &state);
+    assert!(s.execute("cull.boardSeen", &row).is_err());
+    ack(&mut s, ids[1], &state);
+    ack(&mut s, ids[2], &state);
+    call(&mut s, "cull.boardSeen", row);
+    let mut settings = s.catalog.photo(ids[1]).unwrap().develop.clone();
+    std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
+    s.commit("Edited board", Op::SetDevelop { id: ids[1], settings, label: "Rotate".into(), edited: None }).unwrap();
+    let count = s.commits();
+    let choice = json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    assert!(s.execute("cull.boardCommit", &choice).is_err());
+    assert_eq!(s.commits(), count);
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    std::fs::remove_dir_all(dir).unwrap();
+}

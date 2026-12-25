@@ -641,25 +641,35 @@ impl Run {
     /// What to have ready, nearest need first: the photo on the stage, the rest of its stack forward then backward, where
     /// the next `stops_ahead` stops are entered, where the one before is, and the other frames of the next stop.
     pub fn warm(&self, stops_ahead: usize) -> Vec<Key> {
-        let Some(pos) = self.pos() else { return Vec::new() };
+        self.warm_bounded(stops_ahead, usize::MAX)
+    }
+
+    /// Same walking priority as warm, without allocating a whole exceptionally long burst.
+    pub fn warm_bounded(&self, stops_ahead: usize, limit: usize) -> Vec<Key> {
+        let Some(pos) = self.pos().filter(|_| limit > 0) else { return Vec::new() };
         let shown = self.shown_classes();
         let range = self.stops.range(self.place.stop as usize);
         let in_scope = |pos: &usize| self.ledger.is(*pos, shown);
         let mut warm = vec![pos];
-        warm.extend((pos + 1..range.end).filter(in_scope));
-        warm.extend((range.start..pos).rev().filter(in_scope));
+        warm.extend((pos + 1..range.end).filter(in_scope).take(limit.saturating_sub(warm.len())));
+        warm.extend((range.start..pos).rev().filter(in_scope).take(limit.saturating_sub(warm.len())));
         let mut next = None;
         let mut from = range.end;
         for _ in 0..stops_ahead {
+            if warm.len() >= limit {
+                break;
+            }
             let Some(landing) = self.landing_from(from) else { break };
             warm.push(landing);
             let stop = self.stops.range(self.stops.stop_at(landing));
             from = stop.end;
             next.get_or_insert((landing, stop));
         }
-        warm.extend(self.landing_before(range.start));
+        if warm.len() < limit {
+            warm.extend(self.landing_before(range.start));
+        }
         if let Some((landing, stop)) = next {
-            warm.extend(stop.filter(|pos| *pos != landing).filter(in_scope));
+            warm.extend(stop.filter(|pos| *pos != landing).filter(in_scope).take(limit.saturating_sub(warm.len())));
         }
         warm.into_iter().map(|pos| self.stops.all()[pos]).collect()
     }

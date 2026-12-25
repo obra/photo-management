@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender},
 };
 use web_time::Instant;
@@ -130,6 +131,7 @@ type Signature = Vec<ReadIdentity>;
 type Judged = (Signature, Verdict);
 
 pub struct Survey {
+    retired: Arc<AtomicBool>,
     library: Option<Arc<()>>,
     opening: Option<Receiver<Resources>>,
     resources: Option<Resources>,
@@ -161,7 +163,7 @@ pub struct Survey {
     decoded: u64,
     failed: u64,
     last_error: Option<String>,
-    last_verdict: Option<Judged>,
+    verdicts: Lru<PhotoId, Judged>,
     verdict_job: Option<Receiver<Judged>>,
     activity: Option<crate::activity::TaskGuard>,
 }
@@ -177,6 +179,7 @@ impl Default for Survey {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            retired: Arc::new(AtomicBool::new(false)),
             library: None,
             opening: None,
             resources: None,
@@ -207,13 +210,18 @@ impl Default for Survey {
             decoded: 0,
             failed: 0,
             last_error: None,
-            last_verdict: None,
+            verdicts: Lru::new(64 << 20),
             verdict_job: None,
             activity: None,
         }
     }
 }
 
+impl Drop for Survey {
+    fn drop(&mut self) {
+        self.retired.store(true, Ordering::Release);
+    }
+}
 fn follow(s: &mut Session) {
     if !s.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity)) {
         s.survey = Survey::default();
@@ -227,9 +235,15 @@ fn follow(s: &mut Session) {
         let (tx, rx) = mpsc::channel();
         s.survey.opening = Some(rx);
         let activity = s.activity.clone();
+        let retired = s.survey.retired.clone();
         if let Err(e) = std::thread::Builder::new().name("survey-open".into()).spawn(move || {
-            let _ = tx.send(Resources::open(dir, gate));
-            activity.wake();
+            if !retired.load(Ordering::Acquire) {
+                let resources = Resources::open(dir, gate);
+                if !retired.load(Ordering::Acquire) {
+                    let _ = tx.send(resources);
+                    activity.wake();
+                }
+            }
         }) {
             s.survey.last_error = Some(e.to_string());
             s.survey.opening = None;
@@ -455,6 +469,7 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
     Some(Job {
         id: w.id,
         key: k,
+        retired: s.survey.retired.clone(),
         target,
         thumb_only: w.edge <= THUMB_EDGE,
         original_edge: p.width.max(p.height) as usize,
@@ -511,11 +526,26 @@ fn dispatch(s: &mut Session) {
     }
 }
 
+fn read_signature(s: &Session, frames: &[PhotoId]) -> Signature {
+    frames
+        .iter()
+        .map(|&id| {
+            let k = s.catalog.photo(id).map_or(Hash128(0), |p| key(p));
+            let stored = s.survey.resources.as_ref().and_then(|r| r.store.get(id, k));
+            let full = s.survey.frames.peek(&id).filter(|(pk, _)| *pk == k).map(|(_, f)| f.clone());
+            ReadIdentity { id, key: k, stored, full }
+        })
+        .collect::<Signature>()
+}
+
 fn collect_verdict(s: &mut Session) {
     if let Some(rx) = &s.survey.verdict_job {
         match rx.try_recv() {
             Ok(v) => {
-                s.survey.last_verdict = Some(v);
+                if let Some(first) = v.0.first() {
+                    let cost = v.0.len().saturating_mul(1024).saturating_add(v.0.iter().filter(|i| i.full.is_some()).count().saturating_mul(2 << 20));
+                    s.survey.verdicts.insert(first.id, v, cost);
+                }
                 s.survey.verdict_job = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => s.survey.verdict_job = None,
@@ -544,7 +574,12 @@ fn collect(s: &mut Session) {
                 if !stand_in || s.survey.pictures.peek(&done.id).is_none_or(|(k, p)| *k != done.key || p.quality == Quality::StandIn) {
                     s.survey.pictures.insert(done.id, (done.key, product.picture), cost);
                 }
-                let thumb = super::CullPicture { image: product.thumb, quality: Quality::StandIn, source: Source::Unknown };
+                let thumb = super::CullPicture {
+                    image: product.thumb,
+                    quality: Quality::StandIn,
+                    source: Source::Unknown,
+                    stamp: super::presentation_stamp(done.key, Quality::StandIn),
+                };
                 let cost = count(&thumb.image);
                 s.survey.thumbs.insert(done.id, (done.key, thumb), cost);
                 if let Some(frame) = product.frame
@@ -760,6 +795,14 @@ impl Session {
         picture.or_else(|| self.survey.thumbs.get(&id).filter(|(pk, _)| *pk == k).map(|(_, p)| p.clone()))
     }
 
+    pub(crate) fn survey_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        self.catalog.photo(id).filter(|p| p.in_library()).map(|p| super::presentation_stamp(key(p), Quality::Decision))
+    }
+    pub(crate) fn survey_decision_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        let stamp = self.survey_stamp(id)?;
+        self.survey.pictures.peek(&id).filter(|(_, pic)| pic.stamp == stamp && pic.quality != Quality::StandIn).map(|_| stamp)
+    }
+
     pub fn cull_traits(&self, id: PhotoId) -> Option<lightcraft_cull::taste::Traits> {
         use lightcraft_cull::taste::{Trait, Traits};
         let p = self.catalog.photo(id)?;
@@ -798,19 +841,11 @@ impl Session {
         collect_verdict(self);
         // Retain the input Arcs in the verdict identity, so an allocator cannot reuse a
         // retired entry's address and make an old verdict appear current.
-        let signature = frames
-            .iter()
-            .map(|&id| {
-                let k = self.catalog.photo(id).map_or(Hash128(0), |p| key(p));
-                let stored = self.survey.resources.as_ref().and_then(|r| r.store.get(id, k));
-                let full = self.survey.frames.peek(&id).filter(|(pk, _)| *pk == k).map(|(_, f)| f.clone());
-                ReadIdentity { id, key: k, stored, full }
-            })
-            .collect::<Signature>();
+        let signature = read_signature(self, frames);
         if signature.iter().all(|i| i.stored.is_none() && i.full.is_none()) {
             return lightcraft_reads::judge(&vec![Reading::Missing; frames.len()]);
         }
-        if let Some((have, v)) = &self.survey.last_verdict
+        if let Some((have, v)) = frames.first().and_then(|id| self.survey.verdicts.get(id))
             && *have == signature
         {
             return v.clone();
@@ -844,6 +879,10 @@ impl Session {
         lightcraft_reads::judge(&vec![Reading::Missing; frames.len()])
     }
 
+    pub(crate) fn survey_cached_verdict(&self, frames: &[PhotoId]) -> Option<Verdict> {
+        let (have, v) = self.survey.verdicts.peek(frames.first()?)?;
+        (*have == read_signature(self, frames)).then(|| v.clone())
+    }
     pub fn survey_comparing(&self) -> bool {
         self.survey.verdict_job.is_some()
     }
@@ -936,7 +975,7 @@ impl Session {
         self.catalog.remove_look_hash(id);
         self.survey.frames.remove(&id);
         self.survey.shared_faces.remove(&id);
-        self.survey.last_verdict = None;
+        self.survey.verdicts.clear();
         self.survey.verdict_job = None;
         Ok(())
     }
