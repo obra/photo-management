@@ -474,6 +474,12 @@ impl Filter {
         })
     }
 
+    /// Whether the filter reads stop sizes, which can change when look-alike measurements arrive
+    /// without advancing the catalog revision.
+    pub fn search_reads_stops(&self, cat: &Catalog) -> bool {
+        self.and_its_albums(cat).into_iter().any(|filter| filter.search().terms().iter().any(|term| matches!(term, Term::Number(Quantity::Burst, _))))
+    }
+
     /// The filter and those of the smart albums it leads to, each once.
     fn and_its_albums<'a>(&'a self, cat: &'a Catalog) -> Vec<&'a Filter> {
         let mut seen: HashSet<AlbumId> = HashSet::new();

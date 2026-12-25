@@ -549,3 +549,15 @@ fn a_burst_search_rechecks_the_other_frames_when_a_frame_is_added() {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     assert_eq!(s.visible().len(), 2);
 }
+
+/// New visual reads may join stops without changing the catalog revision.
+#[test]
+fn a_burst_search_updates_when_lookalike_reads_arrive() {
+    let (mut s, _, ids) = relative_clock_session(&["2026-10-23T12:00:00", "2026-10-23T12:00:20"]);
+    s.execute("library.filter", &json!({"text": "burst:2+"})).unwrap();
+    assert!(s.visible().is_empty());
+    let revision = s.catalog.revision;
+    s.catalog.add_look_hashes(&[(ids[0], 42), (ids[1], 42)]);
+    assert_eq!(s.catalog.revision, revision);
+    assert_eq!(s.visible().len(), 2);
+}
