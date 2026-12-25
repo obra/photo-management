@@ -338,7 +338,109 @@ fn board_can_present_decided_context_in_undecided_scope() {
     call(&mut s, "cull.pick", json!({"photo":ids[0].0}));
     call(&mut s, "cull.scope", json!({"scope":"undecided"}));
     call(&mut s, "cull.board", json!({"rows":1}));
-    for id in ids { ack(&mut s, id, &state); }
+    for id in ids {
+        ack(&mut s, id, &state);
+    }
     call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The source lens freezes all filtered frames before folding; a retained
+/// selection cannot add a hidden frame or silently narrow a source-only run.
+#[test]
+fn source_only_run_includes_matching_folded_frames_not_hidden_selection() {
+    let (mut s, [a, b, c, d]) = fixture();
+    for id in [a, b, d] {
+        s.catalog.apply(Op::SetRating { id, rating: 5 }).unwrap();
+    }
+    call(&mut s, "library.filter", json!({"rating":5,"wait":true}));
+    call(&mut s, "library.stopCollapsed", json!({"id":a.0,"collapsed":true}));
+    assert_eq!(s.visible().len(), 2);
+    s.selection = crate::Selection::new(vec![a, c], Some(a));
+    assert!(s.execute("cull.start", &json!({"sourceOnly":true,"ids":[c.0]})).is_err());
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"sourceOnly":true,"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["photo"], a.0);
+    assert_eq!(s.commits(), before);
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+    let account = call(&mut s, "library.account", json!({}));
+    assert_eq!(account["hiddenByFilters"], 1);
+    assert_eq!(account["skippedInRun"], 0);
+    call(&mut s, "cull.skip", json!({}));
+    // Skip changes no catalog revision; the account's cached counts must still
+    // reflect the live run cursor rather than a cached skipped value.
+    assert_eq!(call(&mut s, "library.account", json!({}))["skippedInRun"], 1);
+    assert_eq!(s.commits(), before);
+    let result = call(&mut s, "cull.commit", json!({"photo":b.0}));
+    assert_eq!(result["leftOut"], json!([c.0]));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::Reject, Flag::Pick, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+/// The same implicit source can be changing on a worker. A stale grid gesture
+/// must not act on its retained selection, while the explicitly requested run
+/// waits for the new source to settle before freezing any member.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn source_only_run_waits_for_pending_query_without_stale_flags() {
+    let (mut s, [a, b, c, d]) = fixture();
+    s.catalog.apply(Op::SetRating { id: d, rating: 5 }).unwrap();
+    s.selection = crate::Selection::single(a);
+    assert_eq!(s.visible().len(), 4);
+    s.async_view_min = 1;
+    s.set_async_views(true);
+    let pending = call(&mut s, "library.filter", json!({"rating":5,"wait":false}));
+    assert_eq!(pending["updating"], true);
+    assert_eq!(pending["count"], 4);
+    assert!(s.execute("photo.reject", &json!({})).is_err());
+    let state = call(&mut s, "cull.start", json!({"sourceOnly":true,"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(state["photo"], d.0);
+    assert!(!s.view_updating());
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+/// Both grid and run use the same exposure lead, preserving discrepant
+/// companion ratings on undo and mirroring an explicit cull decision once.
+#[test]
+fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let mut s = Session::new();
+    let raw = s.catalog.alloc_photo_id();
+    let jpeg = s.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, rating| {
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, name, format, 6000, 4000, "2026-05-01T10:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        p.rating = rating;
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "IMG_0001.NEF", "NEF", MediaKind::Raw, 2)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image, 4)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(s.visible(), &[raw]);
+    s.selection = crate::Selection::new(vec![raw, jpeg], Some(raw));
+    call(&mut s, "photo.rate", json!({"rating":3}));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(s.commits(), before);
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    call(&mut s, "cull.commit", json!({"photo":raw.0}));
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::Pick, Flag::Pick));
+    assert_eq!(s.commits(), before + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
 }
