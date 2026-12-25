@@ -49,8 +49,9 @@ USAGE:
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
   lightcraft-cli mcp --automation-read-root DIR --automation-write-root DIR [OPTIONS] [FILES/FOLDERS…]
-      Confined, in-memory MCP over stdio on Unix. Both absolute existing directories are required;
-      live/remote windows and persistent catalogs are refused until they can enforce the approved roots.
+      Confined, headless MCP over stdio on Unix. Both absolute existing directories are required;
+      optional --library DIR must be inside both roots and contain a current flat catalog (or be empty);
+      live/remote windows and segmented catalogs are refused.
       Only reviewed commands and bounded file imports, rendering and PNG/JPEG exports are exposed.
         --headless        accepted for compatibility; the confined session is always headless
         --demo            start with the procedurally generated demo library
@@ -395,6 +396,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
 }
 
 fn mcp_start(args: &[String]) -> Result<(), String> {
+    let mut library = None;
     let mut read_root = None;
     let mut write_root = None;
     let mut demo = false;
@@ -409,8 +411,9 @@ fn mcp_start(args: &[String]) -> Result<(), String> {
             "--demo" => demo = true,
             "--command-tools" => command_tools = true,
             "--compact" => command_tools = false,
-            "--connect" | "--library" | "--when-closed" => {
-                return Err("live/remote windows and persistent catalogs are not available until root confinement covers their file access".into());
+            "--library" => library = Some(take_value(args, &mut i, "--library")?.to_owned()),
+            "--connect" | "--when-closed" => {
+                return Err("live/remote windows are not available until root confinement covers their file access".into());
             }
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
             f => files.push(f.to_owned()),
@@ -419,13 +422,16 @@ fn mcp_start(args: &[String]) -> Result<(), String> {
     }
     let read = read_root.ok_or("MCP requires --automation-read-root DIR and --automation-write-root DIR")?;
     let write = write_root.ok_or("MCP requires --automation-read-root DIR and --automation-write-root DIR")?;
-    serve_confined_mcp(&read, &write, demo, command_tools, files)
+    serve_confined_mcp(&read, &write, library.as_deref(), demo, command_tools, files)
 }
 
 #[cfg(unix)]
-fn serve_confined_mcp(read: &str, write: &str, demo: bool, command_tools: bool, files: Vec<String>) -> Result<(), String> {
-    let mut backend = lightcraft_mcp::confined::Confined::new(read, write, demo)?;
-    let mut warnings = vec!["Confined in-memory session: only listed commands and explicit add-in-place imports (no sidecars), bounded rendering and exact new PNG/JPEG exports are supported. Live windows, persistent catalogs, ingest, archive, and arbitrary filesystem commands are refused.".into()];
+fn serve_confined_mcp(read: &str, write: &str, library: Option<&str>, demo: bool, command_tools: bool, files: Vec<String>) -> Result<(), String> {
+    let mut backend = lightcraft_mcp::confined::Confined::new(read, write, demo && library.is_none())?;
+    if let Some(path) = library {
+        backend.open_library(path, demo)?;
+    }
+    let mut warnings = vec!["Confined session: only listed commands and explicit add-in-place imports (no sidecars), bounded rendering and exact new PNG/JPEG exports are supported. Live windows, segmented catalogs, migration/repair, ingest, archive, and arbitrary filesystem commands are refused.".into()];
     if !files.is_empty() {
         let report = backend.import_files(&json!({"paths": files}))?;
         if report["rejected"].as_array().is_some_and(|r| !r.is_empty()) {
@@ -442,7 +448,7 @@ fn serve_confined_mcp(read: &str, write: &str, demo: bool, command_tools: bool, 
 }
 
 #[cfg(not(unix))]
-fn serve_confined_mcp(_: &str, _: &str, _: bool, _: bool, _: Vec<String>) -> Result<(), String> {
+fn serve_confined_mcp(_: &str, _: &str, _: Option<&str>, _: bool, _: bool, _: Vec<String>) -> Result<(), String> {
     Err("confined MCP is not yet supported on this platform; no server was started".into())
 }
 

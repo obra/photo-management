@@ -1176,10 +1176,24 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        self.open_library_in_checked(stores, seed_demo, |_, _| Ok(()))
+    }
+
+    /// Open host-provided storage, validating the loaded catalog before adopting it.
+    /// The host must also prevent any migration/repair writes during the read if required.
+    pub fn open_library_in_checked(
+        &mut self,
+        stores: LibraryStores,
+        seed_demo: bool,
+        validate: impl FnOnce(&Catalog, &LoadReport) -> Result<()>,
+    ) -> Result<&LoadReport> {
         if stores.on_disk {
             return Err(EngineError::Other("Native libraries must be opened with the directory lock through open_library".to_string()));
         }
-        self.open_stores(stores, seed_demo, &mut None, None)?;
+        self.save_before_switch()?;
+        let read = stores.read(self.denoise.models_dir.as_deref(), &Arc::default())?;
+        validate(&read.catalog, &read.report)?;
+        self.adopt(read, seed_demo, &mut None, None)?;
         self.loaded_report()
     }
 

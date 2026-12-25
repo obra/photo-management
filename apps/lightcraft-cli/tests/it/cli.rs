@@ -281,7 +281,7 @@ fn upstream_environment_cannot_redirect_teststrip_to_an_upstream_library() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Root arguments are mandatory, and desktop/persistent modes are refused before any I/O.
+/// Root arguments are mandatory; desktop and out-of-root catalogs are refused.
 #[test]
 fn mcp_refuses_unconfined_startup() {
     let root = tmp("mcp-roots");
@@ -293,7 +293,7 @@ fn mcp_refuses_unconfined_startup() {
         vec!["--automation-write-root", path],
         vec!["--automation-read-root", path, "--automation-write-root", path, "--connect", "127.0.0.1:9"],
         vec!["--automation-read-root", path, "--automation-write-root", path, "--when-closed", "launch"],
-        vec!["--automation-read-root", path, "--automation-write-root", path, "--library", path],
+        vec!["--automation-read-root", path, "--automation-write-root", path, "--library", "/"],
     ] {
         let out = Command::new(binary()).arg("mcp").args(&args).stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{args:?}");
@@ -1292,11 +1292,40 @@ fn a_library_open_in_another_process_is_refused() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A persistent confined process uses the same native lock as an ordinary CLI opener.
+#[cfg(unix)]
+#[test]
+fn mcp_flat_catalog_locks_against_another_process() {
+    let root = tmp("confined-lock");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_str().unwrap();
+    let mut child = Command::new(binary())
+        .args(["mcp", "--automation-read-root", path, "--automation-write-root", path, "--library", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("serving MCP on stdio") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "confined holder exited before opening");
+    }
+    let (ok, _, stderr) = run_cli(&["--library", path, "library.info"], None);
+    assert!(!ok, "ordinary CLI opened a held catalog: {stderr}");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let (ok, _, stderr) = run_cli(&["--library", path, "library.info"], None);
+    assert!(ok, "{stderr}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Issue #579: startup refusal reaches the protocol client and terminates even when stdin
 /// remains open or the client sends an incomplete/oversized request.
 #[test]
 fn mcp_startup_refusal_exits_with_open_input() {
-    let root = tmp("refused-persistent");
+    let root = tmp("refused-live");
     std::fs::create_dir_all(&root).unwrap();
     let path = root.to_str().unwrap();
     let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":
@@ -1305,7 +1334,7 @@ fn mcp_startup_refusal_exits_with_open_input() {
     let large = json!({"jsonrpc":"2.0","method":"initialize","id":"x".repeat(800_000)}).to_string() + "\n";
     for request in [encoded.as_str(), "", r#"{"jsonrpc":"2.0","method":"initialize","id":0"#, large.as_str()] {
         let mut child = Command::new(binary())
-            .args(["mcp", "--automation-read-root", path, "--automation-write-root", path, "--library", path])
+            .args(["mcp", "--automation-read-root", path, "--automation-write-root", path, "--connect", "127.0.0.1:9"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1315,7 +1344,7 @@ fn mcp_startup_refusal_exits_with_open_input() {
         input.write_all(request.as_bytes()).unwrap();
         assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut child).code(), Some(1));
         let out = child.wait_with_output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stderr).contains("persistent catalogs"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("live/remote windows"));
         if request == encoded {
             let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(reply["id"], "chat-B");

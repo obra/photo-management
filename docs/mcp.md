@@ -8,7 +8,7 @@ no C dependencies.
 
 ## Current automation boundary
 
-The public `teststrip-cli mcp` entry point is **confined, headless and in-memory** on Unix.
+The public `teststrip-cli mcp` entry point is **confined and headless** on Unix (in memory by default).
 It refuses to start without both absolute, existing directories:
 
 ```sh
@@ -19,7 +19,7 @@ Both roots are opened and held as directory capabilities. The process uses built
 opened relative to that directory with no symbolic-link following. Read access is limited to
 regular files under the read root; output files must be new files within the existing write-root
 directory tree. Relative paths are relative to the relevant root. No copying/moving, sidecar
-touching, pre-existing catalogs, desktop/window connections, ingest, archive or arbitrary
+touching, segmented catalogs, desktop/window connections, ingest, archive or arbitrary
 filesystem commands are available. Windows is refused until an equivalent capability boundary
 is available. Regular desktop and direct interactive CLI (including `run`) behavior is unchanged;
 do not use unrestricted control or interactive CLI as a substitute for the MCP boundary.
@@ -36,7 +36,19 @@ with `--command-tools`, only the allowed command IDs. `command_run` and every ne
 `command_batch` enforce the same rules. Import walks at most 10,000 entries and 32 levels
 per call, refuses a symlink or unreadable input rather than following it, and reads ordinary
 media files up to 512 MiB. It does not read adjacent XMP sidecars or move originals. Edits
-stay in session memory, so they disappear when the client disconnects.
+stay in session memory by default, so they disappear when the client disconnects.
+
+For persistent edits, supply an explicit absolute existing library directory reachable inside
+**both** roots, e.g. `--library /path/to/shared/catalog`. An empty directory creates a new
+flat catalog. An existing catalog must use the current format, have no segmented layout or
+unrepaired damage, and contain only absolute regular-file originals inside the read root
+(or synthetic demo scenes). Missing, linked, or out-of-root originals are refused before
+adoption. The catalog journal uses descriptor-relative, no-follow file operations, an
+exclusive native-compatible lock and synchronous writes, with a 512 MiB per-file limit.
+Catalog file links (including hard links) are refused. No native preferences, user profiles,
+sidecars, previews or settings folders are read or updated; selection/settings are ephemeral.
+Do not use this mode to migrate or repair another catalog. It is not a substitute for the
+segmented million-photo catalog backend or for remote desktop control.
 
 For example, a client can launch with these literal arguments (replace the directories with
 your own):
@@ -52,9 +64,9 @@ your own):
 }
 ```
 
-### Before restoring desktop and persistent automation
+### Before restoring desktop and full native automation
 
-The public CLI restriction is a temporary application-level boundary for trusted local root directories, not a general operating-system sandbox or a guarantee against hostile process races, privileged device creation, malicious mount changes, or the behavior of other applications. It is not a claim that feature parity is complete. Restoring persistent or live MCP requires a capability-aware engine I/O layer covering
+The public CLI restriction is a temporary application-level boundary for trusted local root directories, not a general operating-system sandbox or a guarantee against hostile process races, privileged device creation, malicious mount changes, or the behavior of other applications. It is not a claim that feature parity is complete. Restoring segmented persistent or live MCP requires a capability-aware engine I/O layer covering
 catalog journals/segments, imported source paths, implicit XMP reads/writes, model/profile and
 cache paths, export naming and same-as-original destinations, merges, ingest, archive cleanup,
 trash, and every newly registered filesystem command. Check permission again at actual I/O and

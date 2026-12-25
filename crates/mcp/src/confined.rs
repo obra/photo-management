@@ -1,6 +1,6 @@
-//! Restricted, in-memory automation. Hold directory capabilities and traverse every component
+//! Restricted automation with optional flat catalog persistence. Hold directory capabilities and traverse every component
 //! using no-follow opens relative to an already-open directory. Arbitrary engine commands,
-//! remote windows, persistent catalogs, copying/moving, sidecars, and dynamic export locations
+//! remote windows, copying/moving, sidecars, and dynamic export locations
 //! are not exposed here until their filesystem operations can use the same capabilities.
 
 use std::ffi::{OsStr, OsString};
@@ -10,15 +10,20 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_engine::{
-    Session,
-    catalog::{Op, PhotoId, Source},
+    EngineError, Session,
+    catalog::{MemStore, Op, PhotoId, Source, Store, journal::SNAPSHOT},
     files, import,
+    library::LibraryStores,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 use serde_json::{Value, json};
 
 use crate::{Backend, Headless, ToolResult, base64_encode, encode_image};
+
+#[path = "confined_store.rs"]
+mod persistent;
+use persistent::ConfinedStore;
 
 const MAX_FILE_BYTES: u64 = 512 << 20;
 const MAX_BATCH: usize = 10_000;
@@ -198,12 +203,12 @@ const COMMANDS: &[&str] = &[
     "app.export",
 ];
 
-/// A fresh, nonpersistent backend with a capability-limited byte reader. Files cannot be introduced
-/// through a pre-existing catalog; the only constructor for file-backed photos here is import.
+/// A capability-limited backend with optional flat catalog persistence.
 pub struct Confined {
     read: Arc<Root>,
     write: Root,
     inner: Headless,
+    persistent: bool,
 }
 
 impl Confined {
@@ -225,11 +230,60 @@ impl Confined {
         session.media.availability.set_probe(Arc::new(move |path| r.components(path).and_then(|parts| r.open_file(&parts)).is_ok()));
         session.media.online_only = |_| false;
         session.xmp.auto_write = false;
-        Ok(Self { read, write, inner: Headless::new(session) })
+        Ok(Self { read, write, inner: Headless::new(session), persistent: false })
     }
 
-    /// Import only reviewed source bytes, not adjacent sidecars, transfers, a stored catalog or
-    /// persistent files. An import refuses the whole requested path set if any cannot be confined.
+    /// A flat catalog must be explicitly selected within both roots. Validate every original
+    /// before adoption and enable journal writes only after all checks pass.
+    pub fn open_library(&mut self, path: &str, demo: bool) -> Result<(), String> {
+        if self.persistent {
+            return Err("a confined library is already open".into());
+        }
+        let mut gate = ConfinedStore::open(&self.read, &self.write, path)?;
+        let stores =
+            LibraryStores { dir: gate.path().to_path_buf(), catalog: Box::new(gate.clone()), files: Box::new(MemStore::new()), on_disk: false };
+        let read = Arc::clone(&self.read);
+        self.inner
+            .session
+            .open_library_in_checked(stores, demo, move |catalog, report| {
+                let deny = |message: String| EngineError::Other(message);
+                if report.created == gate.existing()
+                    || report.failed != 0
+                    || report.torn_bytes != 0
+                    || report.torn_fragments != 0
+                    || report.damaged.is_some()
+                    || report.upgraded_from.is_some()
+                    || !report.repaired.is_empty()
+                    || !report.kept.is_empty()
+                    || !report.lost.is_empty()
+                {
+                    return Err(deny("confined mode refuses catalog migration or repair; use the ordinary app first".into()));
+                }
+                for photo in catalog.photos() {
+                    if let Source::File { path } = &photo.source {
+                        if !Path::new(path).is_absolute() {
+                            return Err(deny(format!("catalog photo {} has a nonabsolute source", photo.id.0)));
+                        }
+                        read.components(path)
+                            .and_then(|parts| read.open_file(&parts))
+                            .map_err(|e| deny(format!("catalog photo {} source is not confined: {e}", photo.id.0)))?;
+                    }
+                }
+                if gate.len(SNAPSHOT).map_err(|e| deny(e.to_string()))?.is_none() {
+                    return Err(deny("initial confined catalog snapshot was not saved".into()));
+                }
+                gate.allow_writes();
+                Ok(())
+            })
+            .map_err(error)?;
+        self.inner.session.xmp.auto_write = false;
+        self.inner.session.persist().map_err(error)?;
+        self.persistent = true;
+        Ok(())
+    }
+
+    /// Import only reviewed source bytes, not adjacent sidecars or transfers.
+    /// An import refuses the whole requested path set if any cannot be confined.
     pub fn import_files(&mut self, params: &Value) -> Result<Value, String> {
         let fields = params.as_object().ok_or("import parameters must be an object")?;
         if fields.keys().any(|k| !matches!(k.as_str(), "paths" | "mode"))
@@ -275,6 +329,7 @@ impl Confined {
         if !photos.is_empty() {
             self.inner.session.commit("Confined import", Op::Batch { ops: photos.into_iter().map(|(_, op)| op).collect() }).map_err(error)?;
             self.inner.session.execute("library.select", &json!({"ids": ids, "active": ids[0]})).map_err(error)?;
+            self.inner.session.persist().map_err(error)?;
         }
         Ok(json!({"imported": ids, "files": files.len(), "rejected": rejected, "sidecars": "not read in confined mode"}))
     }
@@ -328,7 +383,7 @@ impl Confined {
 
 impl Backend for Confined {
     fn describe(&self) -> String {
-        "confined in-memory".into()
+        if self.persistent { "confined flat catalog" } else { "confined in-memory" }.into()
     }
     fn has_ui(&self) -> bool {
         false
@@ -338,7 +393,8 @@ impl Backend for Confined {
     }
     fn agent_folders(&self) -> Value {
         json!({"read_folder": self.read.canonical, "write_folder": self.write.canonical, "confined": true,
-            "note": "In-memory automation using pinned roots. Live windows, stored catalogs, ingest and filesystem commands are unavailable."})
+            "persistent": self.persistent,
+            "note": "Automation using pinned roots. Only validated flat catalogs are supported. Live windows, segmented catalogs, ingest and arbitrary filesystem commands are unavailable."})
     }
     fn allows_tool(&self, name: &str) -> bool {
         if let Some(id) = name.strip_prefix("cmd_") {
@@ -365,9 +421,9 @@ impl Backend for Confined {
     fn describe_tool(&self, tool: &mut Value) {
         let Some(name) = tool["name"].as_str() else { return };
         let (description, keys): (&str, &[&str]) = match name {
-            "agent_folders" => ("The enforced read and write roots selected when this in-memory MCP session started.", &[]),
+            "agent_folders" => ("The enforced read and write roots selected when this MCP session started.", &[]),
             "import" | "cmd_library_import" => {
-                ("Add-in-place to this in-memory session from the read root. No sidecars or copying/moving.", &["paths", "mode"])
+                ("Add-in-place to this session from the read root. No sidecars or copying/moving.", &["paths", "mode"])
             }
             "render_photo" | "render_preview" => (
                 "Render one photo as PNG/JPEG, at most 4096 pixels. An optional save path must be a new file within the write root.",
@@ -448,7 +504,13 @@ impl Backend for Confined {
                     "library.import" => self.import_files(&p),
                     "app.export" => self.export(&p),
                     "develop.set" if p.get("settings").is_some() => Err("only scalar develop controls are supported".into()),
-                    _ => self.inner.call(method, params),
+                    _ => {
+                        let result = self.inner.call(method, params)?;
+                        if self.persistent {
+                            self.inner.session.persist().map_err(error)?;
+                        }
+                        Ok(result)
+                    }
                 }
             }
             _ => Err(format!("method {method} is unavailable in confined automation")),
@@ -499,6 +561,72 @@ mod tests {
         assert!(write.write_new("new.png", b"new").is_ok());
         assert!(write.write_new("new.png", b"replacement").is_err());
         assert_eq!(std::fs::read(outside).unwrap(), b"outside");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flat_catalog_reopens_and_rejects_external_or_linked_sources() {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let approved = root.join("read");
+        let lib = approved.join("library");
+        std::fs::create_dir(&lib).unwrap();
+        let input = approved.join("nested/ok.png");
+        let pixels = lightcraft_raster::Rgba8::from_fn(32, 32, |_, _| [100, 120, 140, 255]);
+        let image = encode_image("png", &pixels, 92).unwrap();
+        std::fs::write(&input, &image).unwrap();
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, &image).unwrap();
+        let path = approved.to_str().unwrap();
+        let library = lib.to_str().unwrap();
+        let mut b = Confined::new(path, path, false).unwrap();
+        b.open_library(library, false).unwrap();
+        let out = b.import_files(&json!({"paths": ["nested/ok.png"]})).unwrap();
+        let id = out["imported"][0].as_u64().unwrap();
+        b.call("engine.execute", json!({"command": "photo.rate", "params": {"ids":[id], "rating":4}})).unwrap();
+        let mut other = Confined::new(path, path, false).unwrap();
+        assert!(other.open_library(library, false).is_err(), "same catalog must stay locked");
+        drop(b);
+        other.open_library(library, false).unwrap();
+        assert_eq!(other.inner.session.catalog.photo(PhotoId(id)).unwrap().rating, 4);
+        assert_eq!(other.inner.session.catalog.len(), 1);
+        drop(other);
+        std::fs::remove_file(&input).unwrap();
+        symlink(&outside, &input).unwrap();
+        let mut b = Confined::new(path, path, false).unwrap();
+        assert!(b.open_library(library, false).is_err(), "stored symlink path must fail before adoption");
+        assert_eq!(b.inner.session.catalog.len(), 0);
+        std::fs::remove_file(&input).unwrap();
+
+        // A legitimate current-format catalog can refer to files outside approved roots. It
+        // must be refused before exposing those photos or enabling journal writes.
+        use lightcraft_engine::catalog::{
+            Photo,
+            journal::{Journal, LOG},
+        };
+        let mem = MemStore::new();
+        let (mut journal, mut cat, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        let id = cat.alloc_photo_id();
+        let photo = Photo::new(id, Source::File { path: outside.to_str().unwrap().to_owned() }, "outside.png", "PNG", 32, 32, "2026-12-25");
+        cat.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        journal.snapshot(&cat).unwrap();
+        let hostile = approved.join("hostile");
+        std::fs::create_dir(&hostile).unwrap();
+        std::fs::write(hostile.join(SNAPSHOT), mem.get(SNAPSHOT).unwrap()).unwrap();
+        if let Some(log) = mem.get(LOG) {
+            std::fs::write(hostile.join(LOG), log).unwrap();
+        }
+        assert!(b.open_library(hostile.to_str().unwrap(), false).is_err());
+        assert_eq!(b.inner.session.catalog.len(), 0);
+        // Also refuse the catalog itself if it is a link (or hard link) to a different file.
+        let linked = approved.join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        symlink(hostile.join(SNAPSHOT), linked.join(SNAPSHOT)).unwrap();
+        assert!(b.open_library(linked.to_str().unwrap(), false).is_err());
+        std::fs::remove_file(linked.join(SNAPSHOT)).unwrap();
+        std::fs::hard_link(hostile.join(SNAPSHOT), linked.join(SNAPSHOT)).unwrap();
+        assert!(b.open_library(linked.to_str().unwrap(), false).is_err());
+        drop(b);
         std::fs::remove_dir_all(root).unwrap();
     }
 
