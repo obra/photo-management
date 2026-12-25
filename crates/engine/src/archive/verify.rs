@@ -1,9 +1,12 @@
 //! Explicit, read-only verification of originals. The separate checkpoint never changes a
-//! catalog's trusted baseline. Each call processes a bounded batch; a failed publication
-//! leaves the previous checkpoint valid. A network filesystem syscall can still block.
+//! catalog's trusted baseline. A worker reads one bounded batch, without a session or
+//! any write capability. The session publishes only results from the current scope.
+//! A failed publication leaves the previous checkpoint valid.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use lightcraft_catalog::{FsStore, Photo, PhotoId, Source, Store};
 use lightcraft_preview::{Hash128, Hasher128};
@@ -66,6 +69,7 @@ enum Outcome {
     UnverifiedRoot,
     Unreadable,
     BudgetRefusal,
+    StaleCatalogFact,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +93,32 @@ struct Checkpoint {
     checked: u64,
     #[serde(default)]
     outcomes: BTreeMap<Outcome, u64>,
+}
+
+struct Batch {
+    checkpoint: Checkpoint,
+    next: Checkpoint,
+    rows: Vec<Row>,
+}
+
+/// The thread can outlive a cancelled filesystem call. Keep this handle until it
+/// actually finishes, even after changing libraries. It cannot publish anything.
+pub(crate) struct Worker {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    received: mpsc::Receiver<Option<Batch>>,
+}
+
+impl Worker {
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 pub(super) fn locked_store(s: &Session) -> Result<FsStore> {
@@ -136,6 +166,9 @@ pub(super) fn token() -> String {
 /// A new scope is explicit. Old immutable observations remain in the directory; replacing the
 /// current checkpoint is only done with the scanner's explicit `start` action.
 pub fn start(s: &Session, ids: Option<BTreeSet<PhotoId>>) -> Result<Value> {
+    if s.archive_verify.is_some() {
+        return Err(err("finish or cancel and poll the current verification batch first"));
+    }
     let mut store = locked_store(s)?;
     let last = s.catalog.next_photo_id().0.saturating_sub(1);
     if ids.as_ref().is_some_and(|ids| ids.is_empty() || ids.iter().any(|id| s.catalog.photo(*id).is_none())) {
@@ -166,8 +199,15 @@ pub fn start(s: &Session, ids: Option<BTreeSet<PhotoId>>) -> Result<Value> {
 pub fn state(s: &Session) -> Result<Value> {
     let mut store = locked_store(s)?;
     Ok(
-        json!({"checkpoint":load(&mut store)?,"algorithm":"catalog SipHash-1-3/128 (fixed key, noncryptographic)","assurance":"accidental corruption detection, not a cryptographic manifest"}),
+        json!({"checkpoint":load(&mut store)?,"running":s.archive_verify.is_some(),"cancelRequested":s.archive_verify.as_ref().is_some_and(|w|w.cancel.load(Ordering::Relaxed)),"algorithm":"catalog SipHash-1-3/128 (fixed key, noncryptographic)","assurance":"accidental corruption detection, not a cryptographic manifest"}),
     )
+}
+
+pub fn cancel(s: &Session) -> Value {
+    if let Some(worker) = &s.archive_verify {
+        worker.cancel();
+    }
+    json!({"cancelRequested":s.archive_verify.is_some()})
 }
 
 fn modified(m: &std::fs::Metadata) -> Option<i64> {
@@ -230,41 +270,47 @@ fn same_observation(f: &Fact, before: &std::fs::Metadata, file: &std::fs::File, 
     a == b && same_meta(before, &later) && reopened.metadata().is_ok_and(|m| same_meta(&m, &later))
 }
 
-fn examine(fact: Fact, mark: &impl Fn(&Path) -> Option<String>, max: u64) -> Row {
+fn examine(fact: Fact, mark: &impl Fn(&Path) -> Option<String>, max: u64, cancel: &AtomicBool) -> Option<Row> {
     let row = |outcome, observed| Row { fact: fact.clone(), outcome, observed };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     if !root_online(&fact, mark) {
-        return row(Outcome::UnverifiedRoot, None);
+        return Some(row(Outcome::UnverifiedRoot, None));
     }
     let mut file = match open(&fact.path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && root_online(&fact, mark) => return row(Outcome::MissingAtRecordedPath, None),
-        Err(_) => return row(Outcome::Unreadable, None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && root_online(&fact, mark) => return Some(row(Outcome::MissingAtRecordedPath, None)),
+        Err(_) => return Some(row(Outcome::Unreadable, None)),
     };
     let Ok(meta) = file.metadata() else {
-        return row(Outcome::Unreadable, None);
+        return Some(row(Outcome::Unreadable, None));
     };
     if mark(Path::new(&fact.path)).as_ref() != fact.root.mark.as_ref() {
-        return row(Outcome::UnverifiedRoot, None);
+        return Some(row(Outcome::UnverifiedRoot, None));
     }
     if meta.len() != fact.size || fact.modified.is_some_and(|m| Some(m) != modified(&meta)) {
-        return row(Outcome::Changed, None);
+        return Some(row(Outcome::Changed, None));
     }
     if meta.len() > max {
-        return row(Outcome::BudgetRefusal, None);
+        return Some(row(Outcome::BudgetRefusal, None));
     }
     let mut digest = Hasher128::new();
     let mut buf = vec![0; PIECE];
     let mut remaining = meta.len();
     while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let n = remaining.min(PIECE as u64) as usize;
         if file.read_exact(&mut buf[..n]).is_err() {
-            return row(Outcome::Unreadable, None);
+            return Some(row(Outcome::Unreadable, None));
         }
         digest.update(&buf[..n]);
         remaining -= n as u64;
     }
     if !same_observation(&fact, &meta, &file, mark) {
-        return row(Outcome::Changed, None);
+        return Some(row(Outcome::Changed, None));
     }
     let observed = digest.finish().to_string();
     let outcome = match fact.expected.as_deref().and_then(Hash128::parse) {
@@ -273,7 +319,7 @@ fn examine(fact: Fact, mark: &impl Fn(&Path) -> Option<String>, max: u64) -> Row
         Some(_) if fact.modified.is_some() => Outcome::DigestMismatchSameRecordedTime,
         Some(_) => Outcome::DigestMismatchUnknownTime,
     };
-    row(outcome, Some(observed))
+    (!cancel.load(Ordering::Relaxed)).then(|| row(outcome, Some(observed)))
 }
 
 /// Each batch is a new immutable file, synced before the atomic manifest refers to it. A crash
@@ -293,16 +339,18 @@ fn publish(store: &mut dyn Store, rows_store: &mut dyn Store, checkpoint: &Check
     save(store, next)
 }
 
-pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64) -> Result<Value> {
+pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64, wait_ms: u64) -> Result<Value> {
+    if s.archive_verify.is_some() {
+        return poll(s, wait_ms);
+    }
     let mut store = locked_store(s)?;
     let checkpoint = load(&mut store)?.ok_or_else(|| err("start an explicit verification scope first"))?;
     if checkpoint.complete {
         return Ok(json!({"checkpoint":checkpoint,"observations":[]}));
     }
     let imports = ingest::archive_marks(s);
-    let disk = ingest::archive_disk(s);
     let mut next = checkpoint.clone();
-    let mut rows = Vec::new();
+    let mut facts = Vec::new();
     let mut budget = max_bytes;
     // Limit visited catalog IDs too, even if they aren't eligible original files.
     let mut examined = 0;
@@ -313,11 +361,11 @@ pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64) -> Result<Value> 
         if checkpoint.ids.as_ref().is_none_or(|ids| ids.contains(&p.id))
             && let Some(fact) = Fact::of(p, &imports)
         {
-            if fact.size > budget && !rows.is_empty() {
+            if fact.size > budget && !facts.is_empty() {
                 break;
             }
             let size = fact.size;
-            rows.push(examine(fact, &|p| disk.mark(p), budget));
+            facts.push((fact, budget));
             budget = budget.saturating_sub(size);
         }
         examined += 1;
@@ -327,9 +375,74 @@ pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64) -> Result<Value> 
     if next.complete {
         next.after = checkpoint.last;
     }
+    // The original-photo bytes are never read on the session/UI thread. Scope and
+    // cursor remain on disk unchanged until the result is consumed on this thread.
+    let disk = ingest::archive_disk(s);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    let task = s.activity.start("archiveVerify", "Verifying archive files", crate::activity::Cancel::Flag(Arc::clone(&cancel)));
+    let (send, received) = mpsc::channel();
+    let generation = s.library_generation();
+    std::thread::Builder::new()
+        .name("archive-verify".into())
+        .spawn(move || {
+            let mut rows = Vec::with_capacity(facts.len());
+            let count = facts.len() as u64;
+            for (fact, budget) in facts {
+                task.detail(&fact.path);
+                let Some(row) = examine(fact, &|p| disk.mark(p), budget, &stop) else {
+                    let _ = send.send(None);
+                    return;
+                };
+                rows.push(row);
+                task.progress(rows.len() as u64, count);
+            }
+            let result = (!stop.load(Ordering::Relaxed)).then_some(Batch { checkpoint, next, rows });
+            let _ = send.send(result);
+        })
+        .map_err(err)?;
+    s.archive_verify = Some(Worker { generation, cancel, received });
+    poll(s, wait_ms)
+}
+
+fn poll(s: &mut Session, wait_ms: u64) -> Result<Value> {
+    let Some(worker) = s.archive_verify.as_ref() else {
+        return Ok(json!({"running":false}));
+    };
+    if worker.generation != s.library_generation() {
+        worker.cancel();
+    }
+    // A short caller-selected wait is useful in a headless loop, while the default
+    // is a nonblocking poll. A hung drive retains this one worker, never starts more.
+    let received = worker.received.recv_timeout(std::time::Duration::from_millis(wait_ms));
+    let result = match received {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Ok(json!({"running":true,"cancelRequested":worker.cancel.load(Ordering::Relaxed)})),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            s.archive_verify = None;
+            return Err(err("verification reader stopped; the checkpoint was not advanced"));
+        }
+    };
+    let worker = s.archive_verify.take().ok_or_else(|| err("verification reader disappeared"))?;
+    if worker.cancel.load(Ordering::Relaxed) || worker.generation != s.library_generation() || result.is_none() {
+        return Ok(json!({"running":false,"cancelled":true,"checkpointAdvanced":false}));
+    }
+    let Batch { checkpoint, mut next, mut rows } = result.ok_or_else(|| err("verification reader did not finish"))?;
+    let mut store = locked_store(s)?;
+    let current = load(&mut store)?.ok_or_else(|| err("verification scope disappeared"))?;
+    if current.id != checkpoint.id || current.after != checkpoint.after {
+        return Err(err("verification scope changed while reading; checkpoint not advanced"));
+    }
+    let imports = ingest::archive_marks(s);
+    for row in &mut rows {
+        if s.catalog.photo(row.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() != Some(&row.fact) {
+            row.outcome = Outcome::StaleCatalogFact;
+            row.observed = None;
+        }
+    }
     let mut rows_store = chunks(&mut store, false)?;
     publish(&mut store, &mut rows_store, &checkpoint, &mut next, &rows)?;
-    Ok(json!({"checkpoint":next,"observations":rows,"algorithm":"catalog SipHash-1-3/128 (fixed key, noncryptographic)"}))
+    Ok(json!({"running":false,"checkpoint":next,"observations":rows,"algorithm":"catalog SipHash-1-3/128 (fixed key, noncryptographic)"}))
 }
 
 fn rows(store: &mut dyn Store, checkpoint: &Checkpoint) -> Result<Vec<Row>> {
@@ -468,19 +581,44 @@ mod tests {
         let fb = fact(&b, 2, original, &scratch.0);
         let fl = fact(&link, 3, original, &scratch.0);
         let mark = |_: &Path| Some("volume:test".into());
-        assert_eq!(examine(fa.clone(), &mark, 100).outcome, Outcome::Matched);
-        assert_eq!(examine(fa.clone(), &mark, 1).outcome, Outcome::BudgetRefusal);
-        assert_eq!(examine(fa.clone(), &|_| Some("volume:other".into()), 100).outcome, Outcome::UnverifiedRoot);
+        let stop = AtomicBool::new(false);
+        assert_eq!(examine(fa.clone(), &mark, 100, &stop).unwrap().outcome, Outcome::Matched);
+        assert_eq!(examine(fa.clone(), &mark, 1, &stop).unwrap().outcome, Outcome::BudgetRefusal);
+        assert_eq!(examine(fa.clone(), &|_| Some("volume:other".into()), 100, &stop).unwrap().outcome, Outcome::UnverifiedRoot);
+        assert!(examine(fa.clone(), &|_| panic!("cancelled scan touched a root"), 100, &AtomicBool::new(true)).is_none());
         assert!(compare(&fa, &fb, 100, &mark).unwrap());
         assert!(compare(&fa, &fl, 100, &mark).is_err(), "aliases aren't distinct duplicate files");
         let previous = std::fs::metadata(&b).unwrap().modified().unwrap();
         let replacement = vec![b'x'; original.len()];
         std::fs::write(&b, &replacement).unwrap();
         std::fs::OpenOptions::new().write(true).open(&b).unwrap().set_times(std::fs::FileTimes::new().set_modified(previous)).unwrap();
-        assert_eq!(examine(fb.clone(), &mark, 100).outcome, Outcome::DigestMismatchSameRecordedTime);
+        assert_eq!(examine(fb.clone(), &mark, 100, &stop).unwrap().outcome, Outcome::DigestMismatchSameRecordedTime);
         assert!(compare(&fa, &fb, 100, &mark).is_err());
         std::fs::remove_file(&a).unwrap();
-        assert_eq!(examine(fa, &mark, 100).outcome, Outcome::MissingAtRecordedPath);
+        assert_eq!(examine(fa, &mark, 100, &stop).unwrap().outcome, Outcome::MissingAtRecordedPath);
+    }
+
+    #[test]
+    fn switching_library_discards_unpublished_batch_even_when_it_finished() {
+        let scratch = crate::trash::Scratch::claim("archive-worker-switch");
+        let mut s = Session::new().with_fs();
+        let old = scratch.0.join("old");
+        s.open_library(&old, false).unwrap();
+        start(&s, None).unwrap();
+        let checkpoint = load(&mut locked_store(&s).unwrap()).unwrap().unwrap();
+        let (send, received) = mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        let generation = s.library_generation();
+        s.archive_verify = Some(Worker { generation, cancel: Arc::clone(&flag), received });
+        assert_eq!(poll(&mut s, 0).unwrap()["running"], true);
+        let batch = Batch { checkpoint: checkpoint.clone(), next: checkpoint, rows: Vec::new() };
+        send.send(Some(batch)).unwrap_or_else(|_| panic!("reader disappeared before switch"));
+        s.open_library(scratch.0.join("new"), false).unwrap();
+        assert!(flag.load(Ordering::Relaxed));
+        let end = poll(&mut s, 0).unwrap();
+        assert_eq!(end["checkpointAdvanced"], false);
+        assert!(load(&mut locked_store(&s).unwrap()).unwrap().is_none());
+        assert!(load(&mut FsStore::open(old).unwrap()).unwrap().is_some());
     }
     #[cfg(unix)]
     #[test]

@@ -1230,6 +1230,9 @@ impl Session {
                 // The on-disk restore may already have committed. Do not continue editing a
                 // possibly stale in-memory catalog or attempt another save through it.
                 self.library = None;
+                if let Some(worker) = &self.archive_verify {
+                    worker.cancel();
+                }
                 self.catalog = Catalog::new();
                 self.pending_log.clear();
                 self.undo.clear();
@@ -1455,6 +1458,10 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         drop(discard_guard);
         self.finish_prep_handoff();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.archive_verify {
+            worker.cancel();
+        }
         let carried_prep_stop_warning = self.library.as_ref().and_then(|old| {
             old.carried_prep_stop_warning
                 .as_ref()
@@ -1984,6 +1991,10 @@ impl Session {
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
         self.closing_snapshot()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.archive_verify {
+            worker.cancel();
+        }
         if self.library.is_some() {
             self.trash_library = Arc::default();
             self.finish_prep_handoff();

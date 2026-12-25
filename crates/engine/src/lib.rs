@@ -719,6 +719,9 @@ pub struct Session {
     /// Adding an archive in place (`ingest.start`), and the record of every import before.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) ingest: ingest::Ingest,
+    /// At most one explicit archive verification batch, including a cancelled drive that has not answered yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_verify: Option<archive::verify::Worker>,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -1008,6 +1011,8 @@ impl Session {
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ingest: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_verify: None,
             clipboard: None,
             meta_clipboard: None,
             browse: None,
