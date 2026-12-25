@@ -955,7 +955,8 @@ mod tests {
         let dir = dataset("fill");
         set_gps(&mut s, ids[0], Some((48.86, 2.34)), "");
         set_gps(&mut s, ids[1], Some((51.5, -0.1)), "Westminster");
-        set_gps(&mut s, ids[2], Some((f64::NAN, 0.0)), "");
+        // An invalid position that can round-trip through the catalog is skipped.
+        set_gps(&mut s, ids[2], Some((91.0, 0.0)), "");
         set_gps(&mut s, ids[3], Some((0.0, 0.0)), "");
         let r = s.execute("metadata.reverseGeocode", &json!({"ids": [ids[0].0, ids[1].0, ids[2].0, ids[3].0], "dataset": dir})).unwrap();
         assert_eq!((r["looked"].as_u64(), r["found"].as_u64(), r["changed"].as_u64()), (Some(3), Some(2), Some(2)), "{r}");
@@ -972,6 +973,22 @@ mod tests {
         s.execute("metadata.reverseGeocode", &json!({"ids": [ids[1].0], "dataset": dir, "overwrite": true})).unwrap();
         assert_eq!(s.catalog.photo(ids[1]).unwrap().meta.city, "London");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_non_finite_gps_edit_is_refused() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let before = s.catalog.photo(id).unwrap().meta.clone();
+        let rev = s.catalog.revision;
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut meta = before.clone();
+            meta.gps = Some((number, 0.0));
+            let err = s.commit("GPS", Op::SetMeta { id, meta: Box::new(meta) }).unwrap_err();
+            assert!(matches!(err, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::Invalid(_))));
+            assert_eq!(s.catalog.photo(id).unwrap().meta, before);
+            assert_eq!(s.catalog.revision, rev);
+        }
     }
 
     /// Issue #2242: the place names hold only towns of 15 000 people or more, so a photo in a

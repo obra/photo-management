@@ -3572,7 +3572,7 @@ fn presets_validate_groups_on_create_and_update() {
 #[test]
 fn oversized_spots_render() {
     use lightcraft_develop::{Spot, SpotMode};
-    for size in [10.0, 1e30, f64::MAX, f64::INFINITY, f64::NAN] {
+    for size in [10.0, 1e30, f64::MAX] {
         for mode in [SpotMode::Heal, SpotMode::Remove, SpotMode::Clone] {
             let mut s = demo();
             let id = s.active().unwrap();
@@ -3583,6 +3583,26 @@ fn oversized_spots_render() {
             let r = s.render_now(id, 300, 200).unwrap();
             assert!(r.image.width >= 1 && r.image.height >= 1, "{size} {mode:?}");
             assert!(t.elapsed().as_secs_f64() < 60.0, "{size} {mode:?}: {:?}", t.elapsed());
+        }
+    }
+}
+
+/// New edits containing numbers that cannot round-trip through the catalog are refused.
+#[test]
+fn non_finite_spot_edits_are_refused() {
+    use lightcraft_develop::{Spot, SpotMode};
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap_or_default();
+    let rev = s.catalog.revision;
+    for size in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for mode in [SpotMode::Heal, SpotMode::Remove, SpotMode::Clone] {
+            let mut dd = (*before).clone();
+            dd.spots.push(Spot { mode, points: vec![lightcraft_geom::Point::new(0.5, 0.5)], size, ..Default::default() });
+            let err = s.set_develop(id, dd, "Remove").unwrap_err();
+            assert!(matches!(err, crate::EngineError::Catalog(lightcraft_catalog::CatalogError::Invalid(_))));
+            assert_eq!(s.develop_of(id).unwrap_or_default(), before);
+            assert_eq!(s.catalog.revision, rev);
         }
     }
 }
