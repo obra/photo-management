@@ -920,7 +920,7 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 /// The record of a photo added where it is (`ingest.start`): what [`commit_batch`] makes of a file that stays in place,
 /// from facts that were read already.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn photo_in_place(
+pub fn photo_in_place(
     s: &Session,
     id: PhotoId,
     path: String,

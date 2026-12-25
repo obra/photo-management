@@ -189,12 +189,20 @@ fn mean(path: &std::path::Path) -> f64 {
     img.data.iter().map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) as f64).sum::<f64>() / (3 * img.data.len()) as f64
 }
 
+#[cfg(unix)]
 #[test]
 fn mcp_over_stdio_sets_exposure_and_renders() {
     let input = tmp("in.png");
     gradient_png(&input);
     let mut child = Command::new(binary())
-        .args(["mcp", input.to_str().unwrap()])
+        .args([
+            "mcp",
+            "--automation-read-root",
+            input.parent().unwrap().to_str().unwrap(),
+            "--automation-write-root",
+            input.parent().unwrap().to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -273,43 +281,37 @@ fn upstream_environment_cannot_redirect_teststrip_to_an_upstream_library() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
-/// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
-/// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode
-/// only, and `--connect` works without a deprecation notice.
+/// Root arguments are mandatory, and desktop/persistent modes are refused before any I/O.
 #[test]
-fn mcp_window_options() {
-    let config = tmp("mcp-window-config");
-    let _ = std::fs::create_dir_all(&config);
-    let agent_root = config.join("agents");
-    std::fs::create_dir_all(&agent_root).unwrap();
-    std::fs::write(config.join("agent-settings.json"), json!({"readRoot": agent_root, "writeRoot": agent_root}).to_string()).unwrap();
-    let mcp = |args: &[&str], flags: &str| {
-        Command::new(binary())
-            .arg("mcp")
-            .args(args)
-            .env("CRAFT_FLAGS", flags)
-            .env("TESTSTRIP_CONFIG_DIR", &config)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
-    };
-    let r = mcp(&["--when-closed", "later"], "AI-MCP");
-    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("launch, headless or error"), "{r:?}");
-    for (args, flags) in [(&["--headless", "--when-closed", "launch"][..], "AI-MCP"), (&["--when-closed", "launch"][..], "-AI-MCP")] {
-        let r = mcp(args, flags);
-        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("--when-closed"), "{args:?} {flags}: {r:?}");
+fn mcp_refuses_unconfined_startup() {
+    let root = tmp("mcp-roots");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_str().unwrap();
+    for args in [
+        vec![],
+        vec!["--automation-read-root", path],
+        vec!["--automation-write-root", path],
+        vec!["--automation-read-root", path, "--automation-write-root", path, "--connect", "127.0.0.1:9"],
+        vec!["--automation-read-root", path, "--automation-write-root", path, "--when-closed", "launch"],
+        vec!["--automation-read-root", path, "--automation-write-root", path, "--library", path],
+    ] {
+        let out = Command::new(binary()).arg("mcp").args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("serving MCP on stdio"));
     }
-    let r = mcp(&["--connect", "127.0.0.1:9"], "-AI-MCP");
-    assert!(!String::from_utf8_lossy(&r.stderr).contains("deprecated"), "{r:?}");
-    // no settings folder: no window to look for, so it works without one, as before
-    let r = Command::new(binary()).arg("mcp").env("CRAFT_FLAGS", "AI-MCP").env("TESTSTRIP_CONFIG_DIR", "").stdin(Stdio::null()).output().unwrap();
-    assert!(r.status.success() && String::from_utf8_lossy(&r.stderr).contains("serving MCP on stdio"), "{r:?}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "no catalog created");
+}
 
+#[cfg(unix)]
+#[test]
+fn mcp_reports_enforced_roots_and_filters_commands() {
+    let read = tmp("agent-in");
+    let write = tmp("agent-out");
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::create_dir_all(&write).unwrap();
     let mut child = Command::new(binary())
-        .args(["mcp", "--when-closed", "error", "--command-tools"])
-        .env("CRAFT_FLAGS", "AI-MCP")
-        .env("TESTSTRIP_CONFIG_DIR", &config)
+        .arg("mcp")
+        .args(["--automation-read-root", read.to_str().unwrap(), "--automation-write-root", write.to_str().unwrap(), "--command-tools"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -318,23 +320,28 @@ fn mcp_window_options() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut rpc = |id: u64, method: &str, params: Value| -> Value {
-        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
         stdin.flush().unwrap();
         let mut line = String::new();
         stdout.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
     };
-    rpc(1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cli-test", "version": "0"}}));
+    rpc(1, "initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"0"}}));
     let tools = rpc(2, "tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(names.contains(&"agent_folders") && names.iter().any(|n| n.starts_with("cmd_")), "{names:?}");
-    let descriptor = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "agent_folders").unwrap();
-    assert!(descriptor["description"].as_str().unwrap().contains("Documents/Teststrip/Agents"));
-    let r = rpc(3, "tools/call", json!({"name": "agent_folders", "arguments": {}}));
+    assert!(!names.contains(&"cmd_ingest_start"), "{names:?}");
+    let r = rpc(3, "tools/call", json!({"name":"agent_folders","arguments":{}}));
     let result = &r["result"]["structuredContent"];
-    assert_eq!(result["confined"], json!(false), "{r}");
-    assert_eq!(result["read_folder"], json!(agent_root), "{r}");
-    assert_eq!(result["write_folder"], json!(agent_root), "{r}");
+    assert_eq!(result["confined"], true, "{r}");
+    assert_eq!(result["read_folder"], json!(read.canonicalize().unwrap()), "{r}");
+    assert_eq!(result["write_folder"], json!(write.canonicalize().unwrap()), "{r}");
+    let denied = rpc(
+        4,
+        "tools/call",
+        json!({"name":"command_batch","arguments":{"steps":[{"id":"library.open","params":{"path":"/tmp"}},{"id":"ingest.start","params":{"paths":["/tmp"]}}],"stop_on_error":false}}),
+    );
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
@@ -1240,83 +1247,84 @@ fn devices_are_listed_and_imported_from() {
     assert_eq!(line["result"]["candidates"].as_array().map(Vec::len), Some(1), "{line}");
 }
 
-/// Issue #99: a library open in one process (here `mcp --library`) is refused by a second one,
-/// with who has it and how to drive the running app instead; free again once the first exits.
+/// Test-only holder: preserve the cross-process library lock regression without exposing a
+/// production unconfined MCP entry point. Run only as a child of the lock test below.
+#[test]
+fn lock_holder_for_test() {
+    use std::io::Read;
+    let Some(path) = std::env::var_os("TESTSTRIP_TEST_LOCK_HOLDER") else { return };
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(std::path::PathBuf::from(path), false).unwrap();
+    eprintln!("opened library");
+    let mut sink = Vec::new();
+    std::io::stdin().read_to_end(&mut sink).unwrap();
+    session.close_library().unwrap();
+}
+
+/// Issue #99: a library already open in another process is refused, then free when released.
 #[test]
 fn a_library_open_in_another_process_is_refused() {
     let lib = tmp("locked-lib");
     let _ = std::fs::remove_dir_all(&lib);
     let lib_s = lib.to_str().unwrap();
-    let mut holder =
-        Command::new(binary()).args(["mcp", "--library", lib_s]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "cli::lock_holder_for_test", "--nocapture"])
+        .env("TESTSTRIP_TEST_LOCK_HOLDER", lib_s)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut err = BufReader::new(holder.stderr.take().unwrap());
     let mut line = String::new();
     while !line.contains("opened library") {
         line.clear();
-        assert!(err.read_line(&mut line).unwrap() > 0, "mcp exited before opening the library");
+        assert!(err.read_line(&mut line).unwrap() > 0, "holder exited before opening library");
     }
     let (ok, _, stderr) = run_cli(&["--library", lib_s, "library.info"], None);
     assert!(!ok);
-    assert!(
-        stderr.contains(concat!("already open in ", lightcraft_engine::product::cli!())) && stderr.contains(&format!("process {}", holder.id())),
-        "{stderr}"
-    );
-    assert!(stderr.contains("mcp --connect"), "{stderr}");
-
-    // A second stdio connection from the same client may never display stderr (#579).
-    // Keep its input open until it replies, just like a client waiting for initialization.
-    let mut second = Command::new(binary())
-        .args(["mcp", "--library", lib_s, "--compact"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = second.stdin.take().unwrap();
-    let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":{
-        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}
-    }});
-    writeln!(input, "{init}").unwrap();
-    assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut second).code(), Some(1));
-    let out = second.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(&format!("process {}", holder.id())), "{stderr}");
-    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("no initialization error: {e}, stderr: {stderr}"));
-    assert_eq!(reply["jsonrpc"], "2.0");
-    assert_eq!(reply["id"], "chat-B");
-    assert_eq!(reply["error"]["code"], -32000);
-    assert!(reply.get("result").is_none(), "{reply}");
-    let why = reply["error"]["message"].as_str().unwrap();
-    assert!(why.contains(lightcraft_engine::product::CLI) && why.contains(&format!("process {}", holder.id())), "{why}");
-    assert!(why.contains("mcp --connect") && why.contains("--library"), "{why}");
-    // A stalled client can keep stdin open without sending anything, stop
-    // midway through a frame, or fail to drain a reply larger than its pipe.
-    let large = json!({"jsonrpc":"2.0","method":"initialize","id":"x".repeat(800_000)}).to_string() + "\n";
-    for request in ["", r#"{"jsonrpc":"2.0","method":"initialize","id":0"#, large.as_str()] {
-        let mut stalled = Command::new(binary())
-            .args(["mcp", "--library", lib_s])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = stalled.stdin.take().unwrap();
-        pipe.write_all(request.as_bytes()).unwrap();
-        assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut stalled).code(), Some(1));
-        let output = stalled.wait_with_output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("process {}", holder.id())));
-        if !request.ends_with('\n') {
-            assert!(output.stdout.is_empty());
-        }
-    }
-    assert!(!run_cli(&["--library", lib_s, "library.info"], None).0, "the first process must still own the library");
-
-    drop(holder.stdin.take()); // EOF: the server exits and lets go of the library
+    assert!(stderr.contains("already open") && stderr.contains(&format!("process {}", holder.id())), "{stderr}");
+    drop(holder.stdin.take());
     assert!(holder.wait().unwrap().success());
     let (ok, lines, stderr) = run_cli(&["--library", lib_s, "library.info"], None);
     assert!(ok, "{stderr}");
     assert_eq!(lines[0]["ok"], true);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #579: startup refusal reaches the protocol client and terminates even when stdin
+/// remains open or the client sends an incomplete/oversized request.
+#[test]
+fn mcp_startup_refusal_exits_with_open_input() {
+    let root = tmp("refused-persistent");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_str().unwrap();
+    let init = json!({"jsonrpc":"2.0","method":"initialize","id":"chat-B","params":
+        {"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli-test","version":"1"}}});
+    let encoded = format!("{init}\n");
+    let large = json!({"jsonrpc":"2.0","method":"initialize","id":"x".repeat(800_000)}).to_string() + "\n";
+    for request in [encoded.as_str(), "", r#"{"jsonrpc":"2.0","method":"initialize","id":0"#, large.as_str()] {
+        let mut child = Command::new(binary())
+            .args(["mcp", "--automation-read-root", path, "--automation-write-root", path, "--library", path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(request.as_bytes()).unwrap();
+        assert_eq!(super::mcp_shutdown::wait_with_open_input(&mut child).code(), Some(1));
+        let out = child.wait_with_output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("persistent catalogs"));
+        if request == encoded {
+            let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(reply["id"], "chat-B");
+            assert_eq!(reply["error"]["code"], -32000);
+        } else if !request.ends_with('\n') {
+            assert!(out.stdout.is_empty());
+        }
+    }
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }
 
 /// Issue #167: when `--connect ADDR` cannot reach the app, the recovery hint must name the port

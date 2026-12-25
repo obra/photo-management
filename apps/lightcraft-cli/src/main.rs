@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! teststrip-cli run [--demo | --library DIR | --connect [ADDR]] [--import PATH]… CMD [key=value…]…
-//! teststrip-cli mcp [--connect [ADDR]] [--demo] [--library DIR] [--command-tools] [FILES/FOLDERS…]
+//! teststrip-cli mcp --automation-read-root DIR --automation-write-root DIR [--demo] [--command-tools] [FILES/FOLDERS…]
 //! teststrip-cli render <in> -o <out> [--set control=value]… [--settings FILE.json|FILE.lcpreset] [--preset ID] [--size N] [--quality Q]
 //! teststrip-cli snapshot [--library DIR | --demo] [--script FILE.jsonl] [-o OUT.png] [--size WxH] [--scale S] [FILES…]
 //! teststrip-cli merge hdr|panorama|hdr-panorama|hdr-batch [OPTIONS] FILES…
@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use lightcraft_engine::Session;
 use lightcraft_engine::product::{self, CLI, CREDIT, NAME, PROGRAM};
-use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths, expand_startup_paths};
+use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
 use serde_json::{Value, json};
 
 /// `--help`, printed by [`usage`] with this app's names in it.
@@ -48,14 +48,13 @@ USAGE:
         --connect [ADDR]  drive the running app (`lightcraft --control 7980`; default 127.0.0.1:7980)
         --script FILE|-   also run JSON lines {\"command\": id, \"params\": {…}} (or {\"method\": …})
         --keep-going      continue after a failed command
-  lightcraft-cli mcp [OPTIONS] [FILES/FOLDERS…]
-      MCP server (JSON-RPC 2.0 over stdio). Works in this process, without a window, with the given
-      files imported; with --connect the tools go to the open window. Options:
-        --connect [ADDR]  drive an app started with `lightcraft --control 7980` (default
-                          127.0.0.1:7980)
-        --demo            headless: start with the procedurally generated demo library
-        --library DIR     headless: open (or create) a persistent LightCraft library; edits are saved
-        --command-tools   also list one cmd_* tool per command (several hundred; by default commands run through command_run)
+  lightcraft-cli mcp --automation-read-root DIR --automation-write-root DIR [OPTIONS] [FILES/FOLDERS…]
+      Confined, in-memory MCP over stdio on Unix. Both absolute existing directories are required;
+      live/remote windows and persistent catalogs are refused until they can enforce the approved roots.
+      Only reviewed commands and bounded file imports, rendering and PNG/JPEG exports are exposed.
+        --headless        accepted for compatibility; the confined session is always headless
+        --demo            start with the procedurally generated demo library
+        --command-tools   list cmd_* tools for supported commands
         --compact         accepted for old configs; it is now the default
   lightcraft-cli render <IN> -o <OUT> [OPTIONS]
       Develop one file and export it (.jpg, .png, .tif, .webp, .avif, .jxl, .psd or .dng by extension) with the
@@ -148,7 +147,7 @@ fn library_warnings(session: &mut Session, who: &str) {
 fn library_error(dir: &str, e: lightcraft_engine::EngineError) -> String {
     match e {
         lightcraft_engine::EngineError::LibraryInUse(why) => format!(
-            "{dir}: {why}\nUse only one headless `mcp --library` connection per library. To share it, close any headless owner, open the library in the desktop app with `--control PORT` and use `{CLI} mcp --connect 127.0.0.1:PORT` for each client."
+            "{dir}: {why}\nClose the other program before opening this library. A supervised local CLI can use `{CLI} run --connect 127.0.0.1:PORT` with a desktop app started with `--control PORT`."
         ),
         e @ lightcraft_engine::EngineError::LightroomCatalog { .. } => format!(
             "{e}\nOpen a {NAME} library with `--library DIR` (an empty folder makes a new one) and run `library.importLightroom` with the catalog's path."
@@ -385,118 +384,66 @@ fn optional_address(args: &[String], i: &mut usize) -> String {
 }
 
 fn mcp(args: &[String]) -> Result<(), String> {
-    let mut connect: Option<String> = None;
-    let mut headless = false;
-    let mut when_closed: Option<lightcraft_mcp::live::WhenAppClosed> = None;
+    let result = mcp_start(args);
+    if let Err(message) = &result {
+        // Only startup errors should reply to initialize. Transport errors occur after serving.
+        if !message.starts_with("MCP transport:") {
+            Server::reject_stdio(message);
+        }
+    }
+    result
+}
+
+fn mcp_start(args: &[String]) -> Result<(), String> {
+    let mut read_root = None;
+    let mut write_root = None;
     let mut demo = false;
-    let mut library: Option<String> = None;
     let mut command_tools = false;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--connect" => connect = Some(optional_address(args, &mut i)),
-            a if a.starts_with("--connect=") => connect = Some(a["--connect=".len()..].to_string()),
-            "--headless" => {
-                connect = None;
-                headless = true;
-            }
-            "--when-closed" => {
-                let name = take_value(args, &mut i, "--when-closed")?;
-                when_closed = Some(
-                    lightcraft_mcp::live::WhenAppClosed::parse(name)
-                        .ok_or_else(|| format!("--when-closed takes launch, headless or error, not `{name}`"))?,
-                );
-            }
+            "--automation-read-root" => read_root = Some(take_value(args, &mut i, "--automation-read-root")?.to_owned()),
+            "--automation-write-root" => write_root = Some(take_value(args, &mut i, "--automation-write-root")?.to_owned()),
+            "--headless" => {}
             "--demo" => demo = true,
             "--command-tools" => command_tools = true,
             "--compact" => command_tools = false,
-            "--library" => library = Some(take_value(args, &mut i, "--library")?.to_string()),
+            "--connect" | "--library" | "--when-closed" => {
+                return Err("live/remote windows and persistent catalogs are not available until root confinement covers their file access".into());
+            }
             a if a.starts_with("--") => return Err(format!("unknown option `{a}`")),
-            f => files.push(f.to_string()),
+            f => files.push(f.to_owned()),
         }
         i += 1;
     }
-    // A session with files or a library of its own works without a window, as --headless does.
-    let headless = headless || !files.is_empty() || demo || library.is_some();
-    let live = connect.is_none() && !headless && lightcraft_mcp::live::mcp_flag();
-    // the open window is found through the settings folder; without one, work without a window as before
-    let live_dir = if live { lightcraft_engine::config::config_dir() } else { None };
-    if live && live_dir.is_none() {
-        eprintln!("{CLI} mcp: no settings folder (no home folder, or TESTSTRIP_CONFIG_DIR is empty), so not looking for the open window");
+    let read = read_root.ok_or("MCP requires --automation-read-root DIR and --automation-write-root DIR")?;
+    let write = write_root.ok_or("MCP requires --automation-read-root DIR and --automation-write-root DIR")?;
+    serve_confined_mcp(&read, &write, demo, command_tools, files)
+}
+
+#[cfg(unix)]
+fn serve_confined_mcp(read: &str, write: &str, demo: bool, command_tools: bool, files: Vec<String>) -> Result<(), String> {
+    let mut backend = lightcraft_mcp::confined::Confined::new(read, write, demo)?;
+    let mut warnings = vec!["Confined in-memory session: only listed commands and explicit add-in-place imports (no sidecars), bounded rendering and exact new PNG/JPEG exports are supported. Live windows, persistent catalogs, ingest, archive, and arbitrary filesystem commands are refused.".into()];
+    if !files.is_empty() {
+        let report = backend.import_files(&json!({"paths": files}))?;
+        if report["rejected"].as_array().is_some_and(|r| !r.is_empty()) {
+            warnings.push(format!("startup import rejected: {}", report["rejected"]));
+        }
+        eprintln!("{CLI} mcp: imported {} photo(s)", report["imported"].as_array().map_or(0, Vec::len));
     }
-    let live = live_dir.is_some();
-    if when_closed.is_some() && !live {
-        return Err(concat!(
-            "--when-closed decides what happens while ",
-            product::name!(),
-            " is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)"
-        )
-        .into());
-    }
-    // what went wrong reading the startup folders, for the client as well as stderr
-    let mut startup_warnings = Vec::new();
-    let backend: Box<dyn Backend> = match (connect, live_dir) {
-        (Some(addr), _) => {
-            if !files.is_empty() || demo || library.is_some() {
-                return Err("FILES, --demo and --library apply to headless mode only (import through the `import` tool instead)".into());
-            }
-            match Remote::connect(&addr) {
-                Ok(r) => {
-                    eprintln!("{CLI} mcp: connected to {NAME} at {addr}");
-                    Box::new(r)
-                }
-                Err(e) => {
-                    eprintln!("{CLI} mcp: {NAME} is not reachable at {addr} yet ({e}); will retry on each call");
-                    Box::new(Remote::lazy(&addr))
-                }
-            }
-        }
-        (None, Some(dir)) => {
-            use lightcraft_mcp::live;
-            let mut config = live::LiveConfig::new(dir, Box::new(|| Ok(Headless::default())));
-            config.when_closed = when_closed;
-            config.launch = std::env::current_exe().ok().and_then(|exe| live::launcher(&exe));
-            Box::new(live::Live::new(config))
-        }
-        (None, None) => {
-            let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
-            let mut h = match &library {
-                Some(dir) => {
-                    let mut h = Headless::default();
-                    let r = h.session.open_library(dir, demo).map_err(|e| {
-                        let message = library_error(dir, e);
-                        // Clients may show only the protocol reply, never stderr (#579).
-                        Server::reject_stdio(&message);
-                        message
-                    })?;
-                    eprintln!("{CLI} mcp: opened library {dir} ({r:?})");
-                    library_warnings(&mut h.session, concat!(product::cli!(), " mcp"));
-                    h
-                }
-                None if demo => Headless::demo(),
-                None => Headless::default(),
-            };
-            for warning in &warnings {
-                eprintln!("{CLI} mcp: warning: {warning}");
-            }
-            startup_warnings = warnings;
-            if !files.is_empty() {
-                // A folder with no photos yet still serves (photos come later through `import`);
-                // `library.import` refuses an empty list, which would end the server before it starts.
-                if paths.is_empty() {
-                    eprintln!("{CLI} mcp: no photos found in {}; nothing imported", files.join(", "));
-                } else {
-                    let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
-                    eprintln!("{CLI} mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
-                }
-            }
-            Box::new(h)
-        }
-    };
     eprintln!("{CLI} mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools).with_startup_warnings(startup_warnings);
-    server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
+    Server::new(Box::new(backend))
+        .with_command_tools(command_tools)
+        .with_startup_warnings(warnings)
+        .serve_stdio(std::io::stdout())
+        .map_err(|e| format!("MCP transport: {e}"))
+}
+
+#[cfg(not(unix))]
+fn serve_confined_mcp(_: &str, _: &str, _: bool, _: bool, _: Vec<String>) -> Result<(), String> {
+    Err("confined MCP is not yet supported on this platform; no server was started".into())
 }
 
 fn merge(args: &[String]) -> Result<(), String> {
