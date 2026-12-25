@@ -64,7 +64,7 @@ mod lightroom_archive;
 pub mod lightroom_backup;
 pub mod lightroom_catalog;
 #[cfg(not(target_arch = "wasm32"))]
-mod teststrip_import;
+pub mod teststrip_import;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_sqlite;

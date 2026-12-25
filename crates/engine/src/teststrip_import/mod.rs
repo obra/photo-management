@@ -7,6 +7,7 @@ mod reader;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ingest::{
     Reading,
@@ -266,13 +267,26 @@ struct Plan {
     report: Value,
 }
 
-fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: usize) -> Result<Plan> {
+fn plan(
+    s: &Session,
+    path: &Path,
+    update_existing: bool,
+    offset: usize,
+    limit: usize,
+    library_dir: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<Plan> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(bad("import preview cancelled"));
+    }
     let mut old = reader::read(path).map_err(bad)?;
     carry_bonds(&mut old.assets, &mut old.warnings);
     let mut names = HashMap::<String, usize>::new();
     for person in old.people.values() {
         *names.entry(person.to_lowercase()).or_default() += 1;
     }
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_unstable();
     for (name, count) in names {
         if count > 1 {
             old.warnings.push(format!("{count} old people share the name {name}; source IDs retained, People view groups that name"));
@@ -291,7 +305,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             by_quick.entry((hash.to_ascii_lowercase(), name_key(path))).or_default().push(p.id);
         }
     }
-    let library = s.library.as_ref().filter(|l| l.on_disk).map(|l| crate::walk::LibraryFolder::new(&l.dir));
+    let library = library_dir.map(crate::walk::LibraryFolder::new);
     let disk = Files::default();
     let mut default_denoiser = None;
     let mut next = s.catalog.next_photo_id().0;
@@ -312,6 +326,9 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     }
     let now = (s.clock)();
     for asset in &old.assets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(bad("import preview cancelled"));
+        }
         let people: Vec<_> = old
             .members
             .get(&asset.id)
@@ -464,7 +481,9 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
         planned_paths.insert(id, asset.path.clone());
         assigned.insert(id);
         totals.added += 1;
-        detail!(json!({"asset":asset.id, "path":asset.path, "action":"add", "id":id.0,"after":decisions(&photo)}));
+        detail!(
+            json!({"asset":asset.id, "path":asset.path, "action":"add", "id":id.0,"format":photo.format,"width":photo.width,"height":photo.height,"bytes":photo.file_size,"after":decisions(&photo)})
+        );
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
     let mut album_names: HashSet<String> = s.catalog.albums().map(|album| album.name.to_lowercase()).collect();
@@ -540,11 +559,9 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
     })
 }
 
-pub(crate) fn run(s: &mut Session, path: &Path, preview: bool, update_existing: bool, offset: usize, limit: usize) -> Result<Value> {
-    let Plan { ops, mut report } = plan(s, path, update_existing, offset, limit)?;
-    if !preview && !ops.is_empty() {
-        // Keep the existing white balance on rotation-only edits. No source
-        // auto-WB work and no sidecar writes, even if an apply fails partway.
+fn apply_plan(s: &mut Session, plan: Plan) -> Result<Value> {
+    let Plan { ops, mut report } = plan;
+    if !ops.is_empty() {
         s.skip_auto_write = true;
         let before = s.commits;
         let applied = s.commit_keeping_wb("Import Teststrip", Op::Batch { ops });
@@ -555,8 +572,77 @@ pub(crate) fn run(s: &mut Session, path: &Path, preview: bool, update_existing: 
         }
         applied?;
     }
-    report["preview"] = json!(preview);
+    report["preview"] = json!(false);
     Ok(report)
+}
+
+/// A fully planned, read-only migration against one opening and catalog revision.
+/// The owner thread alone can commit it.
+pub struct PreparedImport {
+    plan: Plan,
+    library_generation: u64,
+    revision: u64,
+}
+impl PreparedImport {
+    pub fn report(&self) -> &Value {
+        &self.plan.report
+    }
+}
+
+/// Snapshot the import settings and catalog, not the live session. The returned
+/// closure opens the old database and probes referenced originals on a worker.
+pub fn prepare_job(
+    s: &Session,
+    path: PathBuf,
+    update_existing: bool,
+    offset: usize,
+    limit: usize,
+) -> impl FnOnce(&AtomicBool) -> Result<PreparedImport> + Send + 'static {
+    let catalog = s.catalog.clone();
+    let library_generation = s.library_generation();
+    let revision = s.catalog.revision;
+    let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
+    let defaults = s.import_defaults.clone();
+    let presets = s.presets.clone();
+    let metadata = s.metadata_presets.clone();
+    let luts = s.lut_profiles.clone();
+    let model_dir = s.denoise.models_dir.clone();
+    let xmp = s.xmp;
+    let now = (s.clock)();
+    move |cancel| {
+        let mut detached = Session::new();
+        detached.catalog = catalog;
+        detached.import_defaults = defaults;
+        detached.presets = presets;
+        detached.metadata_presets = metadata;
+        detached.lut_profiles = luts;
+        detached.denoise.models_dir = model_dir;
+        detached.xmp = xmp;
+        detached.clock = Box::new(move || now.clone());
+        let mut plan = plan(&detached, &path, update_existing, offset, limit, dir.as_deref(), cancel)?;
+        plan.report["preview"] = json!(true);
+        Ok(PreparedImport { plan, library_generation, revision })
+    }
+}
+
+/// Apply a prepared plan only to its original open library and unchanged revision.
+/// All original/SQLite I/O was performed before this call.
+pub fn apply_prepared(s: &mut Session, prepared: PreparedImport) -> Result<Value> {
+    if s.library_generation() != prepared.library_generation || s.catalog.revision != prepared.revision {
+        return Err(bad("the library changed while the import was previewed; preview again"));
+    }
+    s.execute_fn(COMMAND, |s| apply_plan(s, prepared.plan))
+}
+
+pub(crate) fn run(s: &mut Session, path: &Path, preview: bool, update_existing: bool, offset: usize, limit: usize) -> Result<Value> {
+    let dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.as_path());
+    let mut prepared = plan(s, path, update_existing, offset, limit, dir, &AtomicBool::new(false))?;
+    if preview {
+        prepared.report["preview"] = json!(true);
+        Ok(prepared.report)
+    } else {
+        apply_plan(s, prepared)
+    }
 }
 
 #[cfg(test)]
