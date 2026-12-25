@@ -64,9 +64,12 @@ impl LibrarySource {
             }
             LibrarySource::Album(a) => f.album = Some(*a),
             LibrarySource::RecentlyDeleted => f.deleted = true,
-            LibrarySource::Picks => f.flag = Some(lightcraft_catalog::Flag::Pick),
-            LibrarySource::Rejects | LibrarySource::NotCulled => {
-                let flag = if *self == LibrarySource::Rejects { lightcraft_catalog::Flag::Reject } else { lightcraft_catalog::Flag::None };
+            LibrarySource::Picks | LibrarySource::Rejects | LibrarySource::NotCulled => {
+                let flag = match self {
+                    LibrarySource::Picks => lightcraft_catalog::Flag::Pick,
+                    LibrarySource::Rejects => lightcraft_catalog::Flag::Reject,
+                    _ => lightcraft_catalog::Flag::None,
+                };
                 // An incompatible user filter is genuinely empty, not silently overridden.
                 if f.flag.is_some_and(|existing| existing != flag) || (!f.flags.is_empty() && !f.flags.contains(&flag)) {
                     f.only_none = true;
@@ -348,5 +351,9 @@ mod shell_source_tests {
         s.execute("library.source", &json!({"kind":"import","id":7})).unwrap();
         assert_eq!(s.filter.text, "red");
         assert_eq!(s.visible().len(), 2);
+        s.execute("library.filter", &json!({"flag":"reject"})).unwrap();
+        s.execute("library.source", &json!({"kind":"picks"})).unwrap();
+        assert_eq!(s.filter.flag, Some(Flag::Reject));
+        assert!(s.visible().is_empty(), "a conflicting source/filter is genuinely empty");
     }
 }
