@@ -604,6 +604,12 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "view.cull" {
+        return Some(crate::panels::cull::enter(app, p));
+    }
+    if id.starts_with("cullView.") {
+        return Some(crate::panels::cull::run_view_key(app, id));
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
@@ -2656,6 +2662,8 @@ fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> R
 fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Value, String> {
     if app.ui.dialog.is_some() {
         app.ui.dialog = None;
+    } else if app.ui.view == ViewMode::Cull {
+        crate::panels::cull::back(app);
     } else if app.ui.lights_out != crate::state::LightsOut::On {
         app.ui.lights_out = crate::state::LightsOut::On;
     } else if app.ui.keyword_painter.is_some() {

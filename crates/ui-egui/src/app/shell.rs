@@ -133,7 +133,9 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     return;
                 }
                 ui.set_style(host_style.clone());
-                crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
+                if app.ui.view != crate::state::ViewMode::Cull {
+                    crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
+                }
             },
         )
         .body(|ui, _cx, app| {
@@ -143,7 +145,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.set_style(host_style.clone());
             crate::panels::library_problem::banner(app, ui);
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
-            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| crate::docking::show(app, ui));
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| {
+                if app.ui.view == crate::state::ViewMode::Cull {
+                    crate::panels::cull::show(app, ui);
+                } else {
+                    crate::docking::show(app, ui);
+                }
+            });
         })
         .show(ui, app);
 }
