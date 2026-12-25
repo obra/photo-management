@@ -169,7 +169,9 @@ fn a_filter_reads_what_its_album_reads() {
 /// cross the rating threshold together. Verify the refreshed list with an arithmetic oracle.
 #[test]
 fn a_large_batch_refreshes_every_changed_photo() {
-    let mut c = roll(8300);
+    let mut c = Catalog::new();
+    // Repeated valid capture times also exercise the tie breakers.
+    c.apply(Op::Batch { ops: (1..=8300).map(|id| Op::AddPhoto { photo: Box::new(shot(id, id % 24)) }).collect() }).unwrap();
     let filter = Filter { text: "rating:4+".into(), ..Default::default() };
     let sort = Sort { ascending: true, ..Default::default() };
     let mut list = Listing::of(&c, filter, sort, false);
