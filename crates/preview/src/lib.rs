@@ -88,6 +88,18 @@ impl PreviewCache {
         self.disk.as_ref()
     }
 
+    /// A read-only cache fallback: neither the old disk cache nor the in-memory LRU is updated.
+    pub fn get_read_only(&self, key: Hash128) -> Option<Arc<Rgba8>> {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.is_none() {
+            return None;
+        }
+        if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).peek(&key) {
+            return Some(v.clone());
+        }
+        self.disk.as_ref()?.get_read_only(key).map(Arc::new)
+    }
+
     pub fn get(&self, key: Hash128) -> Option<Arc<Rgba8>> {
         self.get_at(self.generation(), key)
     }

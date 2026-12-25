@@ -17,6 +17,7 @@ pub(super) struct Job {
     pub id: PhotoId,
     pub key: Hash128,
     pub target: usize,
+    pub thumb_only: bool,
     pub original_edge: usize,
     pub class: Class,
     pub origin: Origin,
@@ -25,7 +26,7 @@ pub(super) struct Job {
     pub jpeg: bool,
     pub embedded: Option<(String, PreviewLoader)>,
     pub render: Option<RenderJob>,
-    pub old: Option<crate::media::QuickJob>,
+    pub old: Vec<(Arc<lightcraft_preview::PreviewCache>, Hash128)>,
     pub detector: Option<Arc<Detector>>,
     pub detected: Option<Vec<Face>>,
     pub focus: Option<Rect>,
@@ -201,6 +202,22 @@ fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry
 
 pub(super) fn run(mut job: Job) -> Result<Product, String> {
     crate::memory::in_background(|| {
+        if job.thumb_only {
+            let thumb =
+                job.pack.as_ref().and_then(|p| read_pack(p, Kind::Thumb, cache_key(job.key, Kind::Thumb))).or_else(|| {
+                    job.old.iter().find_map(|(cache, k)| cache.get_read_only(*k)).map(|img| fit_for_display(&img, THUMB_EDGE, THUMB_EDGE))
+                });
+            if let Some(thumb) = thumb {
+                let thumb = Arc::new(thumb);
+                return Ok(Product {
+                    picture: CullPicture { image: thumb.clone(), quality: Quality::StandIn, source: Source::Unknown },
+                    thumb,
+                    frame: None,
+                    error: None,
+                    decoded: false,
+                });
+            }
+        }
         let mut unavailable = None;
         let (image, source, decoded) = match choose_image(&mut job) {
             Ok(p) => p,
@@ -212,9 +229,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                 if let Some(thumb) = kept {
                     unavailable = Some(e);
                     (thumb, Source::Unknown, false)
-                } else if let Some(old) = job.old.take().and_then(|j| j.run().rendered.ok()) {
+                } else if let Some(old) = job.old.iter().find_map(|(cache, k)| cache.get_read_only(*k)) {
                     unavailable = Some(e);
-                    (fit_for_display(&old.image, THUMB_EDGE, THUMB_EDGE), Source::Unknown, false)
+                    (fit_for_display(&old, THUMB_EDGE, THUMB_EDGE), Source::Unknown, false)
                 } else {
                     return Err(e);
                 }
@@ -310,6 +327,7 @@ mod tests {
             id: PhotoId(1),
             key: Hash128(91),
             target: CULL_EDGE,
+            thumb_only: false,
             original_edge: 1728,
             class: Class::Run,
             origin: Origin::File { path: path.clone() },
@@ -318,7 +336,7 @@ mod tests {
             jpeg,
             embedded: (!jpeg).then(|| (path, crate::files::fs_preview_loader())),
             render: None,
-            old: None,
+            old: vec![],
             detector: None,
             detected: None,
             focus: None,

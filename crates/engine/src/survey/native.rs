@@ -256,12 +256,15 @@ fn volume(p: &Origin) -> String {
 fn eligible(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.in_library() && !p.is_video())
 }
-fn queue(s: &mut Session, w: Want, first: bool) {
+fn queue(s: &mut Session, mut w: Want, first: bool) {
     if !eligible(s, w.id) || s.survey.flight.contains_key(&w.id) {
         return;
     }
     let Some(p) = s.catalog.photo(w.id) else { return };
     let k = key(p);
+    if w.edge <= THUMB_EDGE && s.survey.thumbs.peek(&w.id).is_some_and(|(pk, _)| *pk == k) {
+        return;
+    }
     if let Some((pk, pic)) = s.survey.pictures.peek(&w.id)
         && *pk == k
         && (pic.quality != Quality::StandIn
@@ -282,9 +285,11 @@ fn queue(s: &mut Session, w: Want, first: bool) {
             return;
         }
         if let Some(q) = s.survey.pending.iter().find(|q| q.id == w.id) {
-            if q.priority > w.priority || q.edge > w.edge {
+            if q.priority > w.priority {
                 return;
             }
+            w.edge = w.edge.max(q.edge);
+            w.class = w.class.max(q.class);
         }
         s.survey.queued.remove(&w.id);
         s.survey.pending.retain(|q| q.id != w.id);
@@ -395,18 +400,26 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
         j.view_cache = None;
         j.stages = None;
     }
-    let old = s.quick_view_job(w.id, THUMB_EDGE, true).map(|mut j| {
-        j.embedded = None;
-        j.embedded_cache = None;
-        j.small = None;
-        j
-    });
+    let mut old = Vec::new();
+    if w.priority >= 3 {
+        let (salted, original) = s.view_keys(&p, true);
+        old.extend(original.into_iter().chain([salted]).map(|k| (s.media.rendered.clone(), k)));
+        for edge in crate::media::THUMB_SIZES.into_iter().rev() {
+            if let Some(thumb) = s.queued_thumb_job(w.id, edge) {
+                old.extend(thumb.cache_reads().map(|(cache, k)| (cache.clone(), k)));
+                if let Some((cache, k, _)) = s.quick_thumb_job(&thumb).and_then(|j| j.embedded_cache) {
+                    old.push((cache, k));
+                }
+            }
+        }
+    }
     let focus =
         if edited { None } else { p.meta.focus.as_ref().map(|f| Rect::new(f.rect.x0 as f32, f.rect.y0 as f32, f.rect.x1 as f32, f.rect.y1 as f32)) };
     Some(Job {
         id: w.id,
         key: k,
         target,
+        thumb_only: w.edge <= THUMB_EDGE,
         original_edge: p.width.max(p.height) as usize,
         class: w.class,
         origin: p.source.clone(),
@@ -439,7 +452,11 @@ fn dispatch(s: &mut Session) {
             inspected += 1;
             continue;
         }
-        let Some(job) = make_job(s, w) else { continue };
+        let prior = s.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut s.media.availability, prior);
+        let made = make_job(s, w);
+        s.media.availability = visible;
+        let Some(job) = made else { continue };
         let k = job.key;
         let tx = s.survey.tx.clone();
         let activity = s.activity.clone();
@@ -587,7 +604,7 @@ impl Session {
         }
         self.survey.pinned = new;
         for &id in visible.iter().take(128).rev() {
-            queue(self, Want { id, edge: CULL_EDGE, class: Class::Keep, priority: 3 }, true);
+            queue(self, Want { id, edge: THUMB_EDGE, class: Class::Keep, priority: 3 }, true);
         }
         for &id in warm.iter().take(24).rev() {
             queue(self, Want { id, edge: CULL_EDGE, class: Class::Run, priority: 4 }, true);
