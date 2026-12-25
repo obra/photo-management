@@ -381,7 +381,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             detail!(json!({"asset":asset.id, "path":asset.path, "action":"missing"}));
             continue;
         };
-        let probe = match disk.probe(file, &Reading::default()) {
+        let mut probe = match disk.probe(file, &Reading::default()) {
             Ok(probe) => probe,
             Err(error) => {
                 totals.failed += 1;
@@ -401,6 +401,10 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             detail!(json!({"asset":asset.id,"path":asset.path,"action":"refused","reason":"old partial identity differs from current original"}));
             continue;
         }
+        // The same embedded metadata path as ordinary archive ingest. Do not
+        // guess shared-stem XMP ownership from an incomplete legacy catalog;
+        // older confirmed metadata remains the authoritative portable decisions.
+        let (sidecar, _) = crate::import::import_sidecar(&asset.path, &mut probe.info, None, s.xmp.region_frame, false);
         let id = PhotoId(next);
         next = next.checked_add(1).ok_or_else(|| bad("photo ID space exhausted"))?;
         let mut photo = crate::import::photo_in_place(
@@ -408,7 +412,7 @@ fn plan(s: &Session, path: &Path, update_existing: bool, offset: usize, limit: u
             id,
             asset.path.clone(),
             probe.info,
-            None,
+            sidecar,
             &Default::default(),
             asset.imported.as_deref().unwrap_or(&now),
         );
