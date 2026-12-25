@@ -1766,6 +1766,6 @@ fn rename_pair_shares_sequence_number_and_collision_suffix() {
     assert_eq!(s.catalog.companion_of(PhotoId(2)), Some(PhotoId(1)));
     let groups = rename_groups(&s.catalog, &[PhotoId(2), PhotoId(1), PhotoId(3)]);
     assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
-    let rows = plan_rename_groups(&groups, "Trip-{seq:3}", 7, &|p| p == "/lib/Trip-007.jpg");
+    let rows = plan_rename_groups(&groups, "Trip-{seq:3}", 7, &|p| Path::new(p).file_name().is_some_and(|n| n == "Trip-007.jpg"));
     assert_eq!(rows.iter().map(|p| p.to.as_str()).collect::<Vec<_>>(), vec!["Trip-007-1.nef", "Trip-007-1.jpg", "Trip-008.jpg"]);
 }
