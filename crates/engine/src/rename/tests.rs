@@ -1747,3 +1747,25 @@ fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck(
     assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
     assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
 }
+
+#[test]
+fn rename_pair_shares_sequence_number_and_collision_suffix() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let mut s = Session::new();
+    s.catalog.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+    let mut raw = file_photo(1, "/lib/img.nef");
+    raw.kind = MediaKind::Raw;
+    raw.format = "NEF".into();
+    let mut jpg = file_photo(2, "/lib/img.jpg");
+    jpg.kind = MediaKind::Image;
+    jpg.format = "JPEG".into();
+    let other = file_photo(3, "/lib/other.jpg");
+    for p in [raw, jpg, other] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    assert_eq!(s.catalog.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    let groups = rename_groups(&s.catalog, &[PhotoId(2), PhotoId(1), PhotoId(3)]);
+    assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1]);
+    let rows = plan_rename_groups(&groups, "Trip-{seq:3}", 7, &|p| p == "/lib/Trip-007.jpg");
+    assert_eq!(rows.iter().map(|p| p.to.as_str()).collect::<Vec<_>>(), vec!["Trip-007-1.nef", "Trip-007-1.jpg", "Trip-008.jpg"]);
+}

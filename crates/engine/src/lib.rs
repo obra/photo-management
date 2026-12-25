@@ -3597,9 +3597,14 @@ impl Session {
 
     /// Explicit IDs are respected; an implicit gesture acts only on photos on screen.
     pub(crate) fn gesture_targets(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
-        let mut ids = self.targets(p)?;
         let named = [p.get("ids"), p.get("id")].into_iter().any(|v| v.is_some_and(|v| !v.is_null()));
-        if !named && !ids.is_empty() {
+        if named { self.targets(p) } else { Ok(self.visible_selected()) }
+    }
+
+    /// Selection for gestures and their previews, without hidden IDs.
+    pub fn visible_selected(&mut self) -> Vec<PhotoId> {
+        let mut ids = self.selected();
+        if !ids.is_empty() {
             let (generation, visible) = self.visible_shared();
             if self.gesture_members.as_ref().is_none_or(|(g, _)| *g != generation) {
                 self.gesture_members = Some((generation, visible.iter().copied().collect()));
@@ -3607,7 +3612,7 @@ impl Session {
             let members = &self.gesture_members.as_ref().unwrap().1;
             ids.retain(|id| members.contains(id));
         }
-        Ok(ids)
+        ids
     }
 
     /// The single exposure represented by each gesture target, with duplicates removed.
