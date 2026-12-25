@@ -108,7 +108,25 @@ struct Flight {
 }
 type Cached = (Hash128, CullPicture);
 type CachedFrame = (Hash128, Arc<Frame>);
-type Signature = Vec<(PhotoId, Hash128, usize, usize)>;
+struct ReadIdentity {
+    id: PhotoId,
+    key: Hash128,
+    stored: Option<Arc<crate::reads::Entry>>,
+    full: Option<Arc<Frame>>,
+}
+impl PartialEq for ReadIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        self.id == other.id && self.key == other.key && same(&self.stored, &other.stored) && same(&self.full, &other.full)
+    }
+}
+type Signature = Vec<ReadIdentity>;
 type Judged = (Signature, Verdict);
 
 pub struct Survey {
@@ -474,6 +492,19 @@ fn dispatch(s: &mut Session) {
     }
 }
 
+fn collect_verdict(s: &mut Session) {
+    if let Some(rx) = &s.survey.verdict_job {
+        match rx.try_recv() {
+            Ok(v) => {
+                s.survey.last_verdict = Some(v);
+                s.survey.verdict_job = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => s.survey.verdict_job = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
 fn collect(s: &mut Session) {
     let mut looks = Vec::new();
     while let Ok(done) = s.survey.rx.try_recv() {
@@ -614,6 +645,7 @@ impl Session {
     pub fn survey_pump(&mut self, pause: bool) -> bool {
         follow(self);
         collect(self);
+        collect_verdict(self);
         if self.survey.resources.is_none() {
             return self.survey.opening.is_some();
         }
@@ -654,7 +686,8 @@ impl Session {
             fill(self);
             dispatch(self);
         }
-        let active = self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty();
+        let active =
+            self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty() || self.survey.verdict_job.is_some();
         if let Some(a) = &self.survey.activity {
             a.progress(self.survey.completed + self.survey.failed, self.survey.scan.as_ref().map_or(0, |s| s.total));
         }
@@ -727,36 +760,21 @@ impl Session {
 
     pub fn survey_verdict(&mut self, frames: &[PhotoId]) -> Verdict {
         follow(self);
-        if let Some(rx) = &self.survey.verdict_job {
-            match rx.try_recv() {
-                Ok(v) => {
-                    self.survey.last_verdict = Some(v);
-                    self.survey.verdict_job = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.survey.verdict_job = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let stored =
-            frames.iter().map(|id| self.catalog.photo(*id).and_then(|p| self.survey.resources.as_ref()?.store.get(*id, key(p)))).collect::<Vec<_>>();
-        let full = frames
-            .iter()
-            .map(|id| self.catalog.photo(*id).and_then(|p| self.survey.frames.peek(id).filter(|(k, _)| *k == key(p)).map(|(_, f)| f.clone())))
-            .collect::<Vec<_>>();
-        // A result belongs to the exact derived entries and full frames, not to another stop
-        // with the same ids and changed edit settings. One comparison task at a time.
+        collect_verdict(self);
+        // Retain the input Arcs in the verdict identity, so an allocator cannot reuse a
+        // retired entry's address and make an old verdict appear current.
         let signature = frames
             .iter()
-            .zip(stored.iter().zip(&full))
-            .map(|(id, (e, f))| {
-                (
-                    *id,
-                    self.catalog.photo(*id).map_or(Hash128(0), |p| key(p)),
-                    e.as_ref().map_or(0, |e| Arc::as_ptr(e) as usize),
-                    f.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
-                )
+            .map(|&id| {
+                let k = self.catalog.photo(id).map_or(Hash128(0), |p| key(p));
+                let stored = self.survey.resources.as_ref().and_then(|r| r.store.get(id, k));
+                let full = self.survey.frames.peek(&id).filter(|(pk, _)| *pk == k).map(|(_, f)| f.clone());
+                ReadIdentity { id, key: k, stored, full }
             })
-            .collect::<Vec<_>>();
+            .collect::<Signature>();
+        if signature.iter().all(|i| i.stored.is_none() && i.full.is_none()) {
+            return lightcraft_reads::judge(&vec![Reading::Missing; frames.len()]);
+        }
         if let Some((have, v)) = &self.survey.last_verdict
             && *have == signature
         {
@@ -764,16 +782,15 @@ impl Session {
         }
         if self.survey.verdict_job.is_none() {
             let (sig_tx, sig_rx) = mpsc::channel();
-            let work = signature.clone();
+            let work = signature;
             let activity = self.activity.clone();
             let spawn = std::thread::Builder::new().name("survey-verdict".into()).spawn(move || {
-                let reading = stored
+                let reading = work
                     .iter()
-                    .zip(&full)
-                    .map(|(e, f)| {
-                        if let Some(f) = f {
+                    .map(|i| {
+                        if let Some(f) = &i.full {
                             Reading::Full(f)
-                        } else if let Some(e) = e {
+                        } else if let Some(e) = &i.stored {
                             Reading::Stored(&e.summary)
                         } else {
                             Reading::Missing
@@ -817,6 +834,7 @@ impl Session {
 
     pub(crate) fn survey_state(&mut self) -> Value {
         follow(self);
+        collect_verdict(self);
         let comparing = self.survey_comparing();
         let face_model = if self.survey.detector.is_some() {
             "available"
@@ -872,6 +890,8 @@ impl Session {
         self.catalog.remove_look_hash(id);
         self.survey.frames.remove(&id);
         self.survey.shared_faces.remove(&id);
+        self.survey.last_verdict = None;
+        self.survey.verdict_job = None;
         Ok(())
     }
 }
