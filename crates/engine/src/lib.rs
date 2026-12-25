@@ -639,6 +639,9 @@ pub struct Session {
     visible_layout_gen: u64,
     /// Lazy membership index of the order on screen, for implicit edit gestures.
     gesture_members: Option<(u64, Arc<HashMap<PhotoId, usize>>)>,
+    /// Expanded/collapsed state for catalog stops, keyed by the first frame.
+    /// It belongs to this view and is never a catalog op or undo entry.
+    stop_folds: view::StopFolds,
     /// A view's own narrowing over the library's filter (the Map view's location filter: Tagged,
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
@@ -977,6 +980,7 @@ impl Session {
             visible_content_gen: 0,
             visible_layout_gen: 0,
             gesture_members: None,
+            stop_folds: Default::default(),
             narrow: None,
             narrowed: Vec::new().into(),
             narrowed_gen: 0,
@@ -3159,6 +3163,54 @@ impl Session {
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
+        self.visible_before_stop_folding();
+        if self.stop_folds.library != self.library_generation {
+            self.stop_folds = view::StopFolds { library: self.library_generation, ..Default::default() };
+        }
+        if self.stop_folds.collapsed.is_empty() || self.source == LibrarySource::RecentlyDeleted {
+            self.stop_folds.active = false;
+            return if self.narrow.is_some() { &self.narrowed } else { &self.visible };
+        }
+        let (generation, content, layout, ids) = if self.narrow.is_some() {
+            (self.narrowed_gen, self.narrow_content_gen, self.narrow_content_gen, &self.narrowed)
+        } else {
+            (self.visible_gen, self.visible_content_gen, self.visible_layout_gen, &self.visible)
+        };
+        let stops_generation = self.catalog.stops_generation();
+        let key = (generation, stops_generation, self.stop_folds.revision);
+        if self.stop_folds.key != Some(key) {
+            let stops = self.catalog.stops();
+            // Only the frames of collapsed stops need a lookup. One pass of the displayed
+            // list retains the first visible frame in each and leaves the rest in order.
+            let mut fold = HashMap::new();
+            for first in &self.stop_folds.collapsed {
+                if let Some(stop) = stops.stop_of(first.0)
+                    && stops.frames(stop).first() == Some(&first.0)
+                {
+                    fold.extend(stops.frames(stop).iter().map(|id| (PhotoId(*id), stop)));
+                }
+            }
+            let mut kept = HashSet::new();
+            let shown: Vec<_> = ids.iter().copied().filter(|id| fold.get(id).is_none_or(|stop| kept.insert(*stop))).collect();
+            if self.stop_folds.generation == 0 || &*self.stop_folds.ids != shown.as_slice() {
+                self.stop_folds.ids = shown.into();
+                self.stop_folds.generation = next_view_generation();
+            }
+            self.stop_folds.key = Some(key);
+        }
+        self.stop_folds.active = true;
+        if self.stop_folds.content_key != (self.stop_folds.generation, content) {
+            self.stop_folds.content_key = (self.stop_folds.generation, content);
+            self.stop_folds.content_generation = next_view_generation();
+        }
+        if self.stop_folds.layout_key != (self.stop_folds.generation, layout) {
+            self.stop_folds.layout_key = (self.stop_folds.generation, layout);
+            self.stop_folds.layout_generation = next_view_generation();
+        }
+        &self.stop_folds.ids
+    }
+
+    fn visible_before_stop_folding(&mut self) -> &[PhotoId] {
         self.visible_unnarrowed();
         let Some(rules) = &self.narrow else { return &self.visible };
         let key = (self.visible_gen, self.catalog.revision, format!("{rules:?}"));
@@ -3175,6 +3227,31 @@ impl Session {
             self.narrow_key = Some(key);
         }
         &self.narrowed
+    }
+
+    /// Collapse/expand the stop of a photo without touching the catalog or undo history.
+    /// Its first frame is the stable key even when a filter shows only later frames.
+    pub(crate) fn set_stop_collapsed(&mut self, id: PhotoId, collapsed: bool) -> Result<Value> {
+        self.visible();
+        let stops = self.catalog.stops();
+        let stop = stops.stop_of(self.catalog.shown_for(id).0).ok_or_else(|| EngineError::Other("photo is not in a library stop".into()))?;
+        let frames = stops.frames(stop);
+        let first = PhotoId(*frames.first().ok_or_else(|| EngineError::Other("empty stop".into()))?);
+        let changed = if collapsed { self.stop_folds.collapsed.insert(first) } else { self.stop_folds.collapsed.remove(&first) };
+        if changed {
+            self.stop_folds.revision += 1;
+            self.stop_folds.key = None;
+            let shown = self.visible_shared().1;
+            if collapsed
+                && self.selection.active.is_some_and(|a| frames.contains(&a.0) && !shown.contains(&a))
+                && let Some(lead) = shown.iter().find(|id| frames.contains(&id.0))
+            {
+                self.selection = Selection::single(*lead);
+                self.active_mask = None;
+                self.active_spot = None;
+            }
+        }
+        Ok(serde_json::json!({"first": first.0, "frames": frames, "collapsed": collapsed, "changed": changed}))
     }
 
     /// The photos for the current source, filter and sort before [`Session::narrow`], with their
@@ -3373,13 +3450,25 @@ impl Session {
     /// The current order with a generation that also changes when cells change.
     pub fn visible_content_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
         self.visible();
-        if self.narrow.is_some() { (self.narrow_content_gen, self.narrowed.clone()) } else { (self.visible_content_gen, self.visible.clone()) }
+        if self.stop_folds.active {
+            (self.stop_folds.content_generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrow_content_gen, self.narrowed.clone())
+        } else {
+            (self.visible_content_gen, self.visible.clone())
+        }
     }
 
     /// Grid geometry and order; a flag/rating edit that leaves both alone is not a layout edit.
     pub fn visible_layout_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
         self.visible();
-        if self.narrow.is_some() { (self.narrow_content_gen, self.narrowed.clone()) } else { (self.visible_layout_gen, self.visible.clone()) }
+        if self.stop_folds.active {
+            (self.stop_folds.layout_generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrow_content_gen, self.narrowed.clone())
+        } else {
+            (self.visible_layout_gen, self.visible.clone())
+        }
     }
 
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
@@ -3649,7 +3738,13 @@ impl Session {
     /// whatever it derives from the list under that number.
     pub fn visible_shared(&mut self) -> (u64, Arc<[PhotoId]>) {
         self.visible();
-        if self.narrow.is_some() { (self.narrowed_gen, self.narrowed.clone()) } else { (self.visible_gen, self.visible.clone()) }
+        if self.stop_folds.active {
+            (self.stop_folds.generation, self.stop_folds.ids.clone())
+        } else if self.narrow.is_some() {
+            (self.narrowed_gen, self.narrowed.clone())
+        } else {
+            (self.visible_gen, self.visible.clone())
+        }
     }
 
     /// Targets of photo commands: the explicit `ids` (photo ids) or `id` (a photo id) param, else [`Self::selected`].

@@ -81,6 +81,23 @@ impl LibrarySource {
     }
 }
 
+/// View-only folding of catalog stops. The legacy manual Stack arrangement is
+/// still applied upstream; this state also supports automatic multi-frame stops.
+#[derive(Clone, Default)]
+pub(crate) struct StopFolds {
+    pub library: u64,
+    pub collapsed: std::collections::HashSet<PhotoId>,
+    pub revision: u64,
+    pub key: Option<(u64, u64, u64)>,
+    pub ids: std::sync::Arc<[PhotoId]>,
+    pub generation: u64,
+    pub content_key: (u64, u64),
+    pub content_generation: u64,
+    pub layout_key: (u64, u64),
+    pub layout_generation: u64,
+    pub active: bool,
+}
+
 /// Selected photos (ordered) and the active (most-selected) one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {

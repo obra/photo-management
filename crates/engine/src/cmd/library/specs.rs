@@ -701,6 +701,21 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("library.next", "Next Photo", [], Some("Right"), "{}", always, |s, _| step(s, 1)),
         cmd!("library.previous", "Previous Photo", [], Some("Left"), "{}", always, |s, _| step(s, -1)),
+        cmd!(
+            "library.stopCollapsed",
+            "Fold Stop In View",
+            [],
+            None,
+            "{id: photoId, collapsed: bool} — fold or expand this stop in the view only (not undoable)",
+            always,
+            |s, p| {
+                let id = p.get("id").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad("library.stopCollapsed", "missing photo id"))?;
+                let collapsed =
+                    p.get("collapsed").and_then(Value::as_bool).ok_or_else(|| bad("library.stopCollapsed", "missing collapsed boolean"))?;
+                s.end_interaction()?;
+                s.set_stop_collapsed(id, collapsed)
+            }
+        ),
         cmd!("library.first", "First Photo", [], None, "{}", always, |s, _| select_end(s, false)),
         cmd!("library.last", "Last Photo", [], None, "{}", always, |s, _| select_end(s, true)),
         cmd!("library.nextUndecided", "Next Undecided", [], None, "{}", always, |s, _| {
