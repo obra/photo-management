@@ -1248,3 +1248,32 @@ fn million_photo_view_gestures() {
     measure("select_all_flag", start);
     assert_eq!(s.catalog.library_counts().rejects as u64, n);
 }
+
+/// Forgiving search operators may not escape a receipt's source scope.
+#[test]
+fn import_source_membership_cannot_escape_through_unmatched_search_groups() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for (id, name, ingest) in [(1, "foo.jpg", 2), (2, "bar.jpg", 1), (3, "bar.jpg", 2)] {
+        let mut photo = Photo::new(PhotoId(id), Source::File { path: format!("/nowhere/{id}/{name}") }, name, "JPEG", 40, 30, "2026-05-01T00:00:00");
+        photo.ingest = Some(ingest);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.execute("library.source", &json!({"kind":"import","id":1,"wait":true})).unwrap();
+    assert_eq!(s.visible(), &[PhotoId(2)]);
+    s.execute("library.filter", &json!({"text":"foo) OR (bar","wait":true})).unwrap();
+    assert_eq!(s.visible(), &[PhotoId(2)]);
+    assert!(!s.view_matches(PhotoId(1)));
+    assert!(!s.view_matches(PhotoId(3)));
+    assert_eq!(s.cull_source_ids(), vec![PhotoId(2)]);
+    let run = s.execute("cull.start", &json!({"sourceOnly":true,"observedOnly":false})).unwrap();
+    assert_eq!(run["counts"]["photos"], 1);
+    assert_eq!(run["photo"], 2);
+
+    // Saving a view as a smart album must not drop the transient predicate.
+    // It stores the receipt exposure IDs in the old format's only-list.
+    let saved = s.view_rules();
+    assert_eq!(saved.source_import, None);
+    let restored: lightcraft_catalog::Filter = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+    assert_eq!(s.catalog.query(&restored, &lightcraft_catalog::Sort::default()), vec![PhotoId(2)]);
+}
