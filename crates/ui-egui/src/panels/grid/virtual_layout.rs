@@ -143,6 +143,33 @@ impl Sections {
         rect.translate(egui::vec2(0.0, (self.start(sec) - scroll) as f32))
     }
 
+    /// Approximate index at an unmeasured global position; use actual row geometry
+    /// once refined. Exact here means the current section geometry, not the whole rail.
+    pub fn index_at(&self, y: f64) -> (usize, bool) {
+        let s = self.at(y);
+        let local = (y - self.start(s)).max(0.0);
+        let start = s * SECTION;
+        let n = (self.ids.len().saturating_sub(start)).min(SECTION);
+        if let Some(m) = self.cached(s) {
+            let i = m.layout.rows.partition_point(|r| f64::from(r.bottom) < local);
+            let at = m.layout.rows.get(i).or_else(|| m.layout.rows.last()).map_or(0, |r| r.start);
+            return (start + at, true);
+        }
+        let fraction = (local / (self.start(s + 1) - self.start(s)).max(1.0)).clamp(0.0, 0.999999);
+        (start + (n as f64 * fraction) as usize, false)
+    }
+
+    pub fn offset_for_index(&self, index: usize) -> f64 {
+        let s = (index / SECTION).min(self.parts.len().saturating_sub(1));
+        if let Some(m) = self.cached(s)
+            && let Some(r) = m.layout.cells.get(index % SECTION)
+        {
+            return self.start(s) + f64::from(r.top());
+        }
+        let n = (self.ids.len().saturating_sub(s * SECTION)).min(SECTION).max(1);
+        self.start(s) + (self.start(s + 1) - self.start(s)) * ((index % SECTION) as f64 / n as f64)
+    }
+
     pub fn cached(&self, section: usize) -> Option<&Measured> {
         self.parts.get(section)?.measured.as_deref()
     }
@@ -151,6 +178,25 @@ impl Sections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn section_refinement_keeps_anchor_offset_and_true_aspect() {
+        let ids: Arc<[PhotoId]> = (1..=1024).map(PhotoId).collect::<Vec<_>>().into();
+        let key = LayoutKey { generation: 1, width: 800.0f32.to_bits(), target: 180.0f32.to_bits(), square: false, date: None, by: GroupBy::None };
+        let mut sections = Sections::new(key, ids);
+        let mut stats = GridStats::default();
+        let m = sections.measure(2, &Catalog::new(), &mut stats).unwrap();
+        let r = m.layout.cells[8];
+        let pin = sections.start(2);
+        let scroll = pin + f64::from(r.top()) - 13.0;
+        let before = sections.relative(2, r, scroll);
+        sections.measure(0, &Catalog::new(), &mut stats);
+        let corrected = scroll + sections.start(2) - pin;
+        let after = sections.relative(2, r, corrected);
+        assert!((before.top() - after.top()).abs() < 0.001);
+        assert!((r.width() / r.height() - 1.5).abs() < 0.001);
+        assert_eq!(stats.photos_read, 512);
+    }
+
     #[test]
     fn million_photo_offsets_preserve_single_point_motion_at_bottom() {
         let ids: Arc<[PhotoId]> = (1..=1_000_000).map(PhotoId).collect::<Vec<_>>().into();

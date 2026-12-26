@@ -1448,6 +1448,9 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
+        if over_slider(app, ctx) {
+            return true;
+        }
         // Home / End in a grid: make the first / last photo of the view the active, selected one
         let vis = app.session.visible_shared().1;
         let edge = if f == "grid:first" { vis.first() } else { vis.last() };
@@ -1666,6 +1669,9 @@ fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, ro
 /// Whether the pointer is over a slider: there the arrows nudge it (`widgets::slider` takes the key), in
 /// the grids and in Survey and Compare alike.
 fn over_slider(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    if ctx.memory(|m| m.focused().is_some_and(|id| id == egui::Id::unique("grid-time-rail") || id == egui::Id::unique("film-f64-scrollbar"))) {
+        return true;
+    }
     ctx.pointer_hover_pos().is_some_and(|p| app.widgets.iter().any(|(id, r)| id.starts_with("slider:") && r.contains(p)))
 }
 
