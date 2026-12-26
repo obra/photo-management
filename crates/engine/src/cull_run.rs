@@ -56,11 +56,22 @@ struct TasteInput {
 }
 
 pub(crate) fn mark(catalog: &Catalog, key: u64) -> Mark {
-    match catalog.photo(PhotoId(key)).map(|p| p.flag) {
-        Some(Flag::Pick) => Mark::Pick,
-        Some(Flag::Reject) => Mark::Reject,
-        _ => Mark::None,
+    // A hidden JPEG pick is still the photographer's pick: protect it from
+    // an automatic rejection when keeping another frame. A group is rejected
+    // only when every member is rejected. Explicit decisions still apply to
+    // the exposure as a whole and can be undone to the independent old flags.
+    let lead = catalog.shown_for(PhotoId(key));
+    let flags = std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).filter_map(|id| catalog.photo(id).map(|p| p.flag));
+    let mut all_reject = true;
+    let mut any = false;
+    for flag in flags {
+        any = true;
+        if flag == Flag::Pick {
+            return Mark::Pick;
+        }
+        all_reject &= flag == Flag::Reject;
     }
+    if any && all_reject { Mark::Reject } else { Mark::None }
 }
 
 pub(crate) fn flag(mark: Mark) -> Flag {
@@ -88,6 +99,27 @@ pub(crate) fn flag_ops(catalog: &Catalog, marks: impl IntoIterator<Item = (u64, 
 pub(crate) fn targets(catalog: &Catalog, key: u64) -> Vec<PhotoId> {
     let lead = catalog.shown_for(PhotoId(key));
     std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).collect()
+}
+
+/// Differences in flags are a file-level choice, not permission for a
+/// stack or bracket's implicit decisions to overwrite either file.
+pub(crate) fn divergent_flags(catalog: &Catalog, key: u64) -> bool {
+    let lead = catalog.shown_for(PhotoId(key));
+    let Some(raw) = catalog.photo(lead) else { return false };
+    catalog.companions(lead).iter().filter_map(|id| catalog.photo(*id)).any(|p| p.flag != raw.flag)
+}
+
+fn source_with_pair_mode(source: String, pairs: bool) -> String {
+    let mut source = serde_json::from_str::<serde_json::Value>(&source)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({"namedSource": source}));
+    if pairs {
+        source["pairMode"] = serde_json::json!(true);
+    } else if let Some(object) = source.as_object_mut() {
+        object.remove("pairMode");
+    }
+    source.to_string()
 }
 
 impl CullRun {
@@ -170,9 +202,31 @@ impl CullRun {
         self.run.staged().filter(|key| self.run.shows(*key))
     }
 
-    pub fn plan(&self) -> Option<Commit> {
+    pub fn pair_mode_matches(&self, pairs: bool) -> bool {
+        // Legacy non-JSON named runs recorded no mode. Do not guess which
+        // files belonged to the frozen membership; require a fresh run.
+        serde_json::from_str::<serde_json::Value>(&self.source)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .is_some_and(|source| source["pairMode"].as_bool().unwrap_or(false) == pairs)
+    }
+
+    pub fn plan(&self, catalog: &Catalog) -> Option<Commit> {
         self.staged()?;
-        self.run.plan_commit()
+        let mut plan = self.run.plan_commit()?;
+        // The staged keep is explicit. Every other automatic pick/reject
+        // leaves independent conflicting companion flags unchanged.
+        for keys in [&mut plan.exposures, &mut plan.reject] {
+            keys.retain(|key| {
+                if divergent_flags(catalog, *key) {
+                    plan.left_out.push(*key);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        Some(plan)
     }
 
     fn set_partition(&mut self, stops: Arc<Stops>, catalog: &Catalog) {
@@ -194,8 +248,18 @@ impl CullRun {
         if self.revision == catalog.revision {
             return;
         }
-        let changed = catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE));
-        let keys: Vec<u64> = changed.map_or_else(|| self.frozen.all().to_vec(), |ids| ids.into_iter().map(|id| id.0).collect());
+        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR);
+        let topology_changed = catalog.settings().pairs && catalog.photos_changed_since(self.revision, topology).is_none_or(|ids| !ids.is_empty());
+        let changed = if topology_changed { None } else { catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE)) };
+        let keys: Vec<u64> = changed.map_or_else(
+            || self.frozen.all().to_vec(),
+            |ids| {
+                let mut keys: Vec<_> = ids.into_iter().flat_map(|id| [id.0, catalog.shown_for(id).0]).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            },
+        );
         let gone: std::collections::HashSet<u64> = keys
             .iter()
             .copied()
@@ -307,6 +371,7 @@ impl Session {
         self.start_cull_observed(ids, name, source, restart, None)
     }
     pub fn start_cull_observed(&mut self, ids: &[PhotoId], name: String, source: String, restart: bool, observed_only: Option<bool>) -> Result<()> {
+        let source = source_with_pair_mode(source, self.catalog.settings().pairs);
         if !restart
             && let Some(cull) = &mut self.cull_run
             && cull.source == source
@@ -332,6 +397,7 @@ impl Session {
         restart: bool,
         observed_only: Option<bool>,
     ) -> Result<()> {
+        let source = source_with_pair_mode(source, self.catalog.settings().pairs);
         if !restart
             && let Some(cull) = &mut self.cull_run
             && cull.source == source

@@ -332,14 +332,21 @@ fn source_mismatch(app: &LightcraftApp) -> bool {
     let Some(run) = app.session.cull_run.as_ref() else {
         return false;
     };
+    let s = &app.session;
+    if !run.pair_mode_matches(s.catalog.settings().pairs) {
+        return true;
+    }
     let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
-        return false;
+        return true;
     };
     if source.get("source").is_none() {
         return false;
     }
-    let s = &app.session;
-    source != json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
+    let mut current = json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow});
+    if s.catalog.settings().pairs {
+        current["pairMode"] = json!(true);
+    }
+    source != current
 }
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     if source_mismatch(app) {
@@ -1032,11 +1039,25 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
         }
     });
 }
+fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
+    let catalog = &app.session.catalog;
+    let companions = catalog.companions(id);
+    let raw = catalog.photo(id)?;
+    (!companions.is_empty())
+        .then(|| companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
+}
+
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 5.0;
     let roomy = ui.available_width() >= 1150.0;
     stop_strip(app, ui, s);
+    if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
+        let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
+        ui.label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label })).on_hover_text(tr(
+            "Both originals are retained. Mixed file decisions are not changed automatically; review details in Reads or ungroup in Settings.",
+        ));
+    }
     ui.horizontal(|ui| {
         let keep = if s.bracket { "Keep bracket" } else { "Keep" };
         let armed = app.cull_view.armed == Some(s.target);

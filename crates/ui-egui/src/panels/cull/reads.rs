@@ -3,7 +3,7 @@
 use super::Snapshot;
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
 use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, pos2, vec2};
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{ColorLabel, Flag, PhotoId};
 use lightcraft_reads::words::About;
 use lightcraft_reads::{Best, Cue, FaceCard, FrameVerdict, Gap, Level, Reason, Summary, Verdict, words};
 use serde_json::{Value, json};
@@ -327,6 +327,45 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
     }
 }
 
+fn exposure_files(app: &LightcraftApp, ui: &mut Ui, id: PhotoId) {
+    let catalog = &app.session.catalog;
+    let companions = catalog.companions(id);
+    if companions.is_empty() {
+        return;
+    }
+    section(ui, "Exposure files", Some(format!("{}", companions.len() + 1)));
+    let Some(raw) = catalog.photo(id) else { return };
+    let photos = std::iter::once(raw).chain(companions.iter().filter_map(|id| catalog.photo(*id)));
+    if !photos.clone().any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)) {
+        note(ui, "RAW with companions", Some("Decisions apply to all files of this exposure."));
+        return;
+    }
+    note(
+        ui,
+        "Different decisions on companion files",
+        Some(
+            "Existing picks are protected when culling other frames. Explicit new decisions apply to all files. Ungroup in Settings to review individual decisions.",
+        ),
+    );
+    for photo in photos {
+        let flag = tr(match photo.flag {
+            Flag::Pick => "Picked",
+            Flag::Reject => "Rejected",
+            Flag::None => "Unflagged",
+        });
+        let label = tr(match photo.label {
+            Some(ColorLabel::Red) => "Red",
+            Some(ColorLabel::Yellow) => "Yellow",
+            Some(ColorLabel::Green) => "Green",
+            Some(ColorLabel::Blue) => "Blue",
+            Some(ColorLabel::Purple) => "Purple",
+            None => "No color label",
+        });
+        ui.label(photo.file_name.as_str());
+        ui.small(format!("{flag} · {} ★ · {label}", photo.rating));
+    }
+}
+
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let id = PhotoId(s.target.photo);
     let read = app.run("reads.of", json!({"id":id.0})).unwrap_or_default();
@@ -351,6 +390,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let total_h = ui.available_height();
     let face_h = (total_h - 236.0).max(96.0);
     egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
+        exposure_files(app, ui, id);
         section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
         if n == 0 {
             let explanation = match state {

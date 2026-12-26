@@ -182,6 +182,19 @@ fn cull_bindings_do_not_steal_library_shortcuts() {
 }
 
 #[test]
+fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
+    let lib = SyntheticLibrary::new("cull-pair-mode");
+    let mut app = lib.app();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(!super::source_mismatch(&app), "paired mode is part of the source identity");
+    app.run("library.pairs", json!({"on":false})).unwrap();
+    assert!(super::source_mismatch(&app));
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(!super::source_mismatch(&app));
+}
+
+#[test]
 fn changing_filter_does_not_decide_in_the_old_frozen_run() {
     let lib = SyntheticLibrary::new("cull-filter-guard");
     let mut app = lib.app();

@@ -1001,6 +1001,8 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     let dir = temp_dir("pair-setting");
     let mut s = open(&dir, false);
+    assert!(s.catalog.settings().pairs, "new on-disk catalogs group by default");
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
     let raw = PhotoId(9801);
     let jpeg = PhotoId(9802);
     let make = |id, name: &str, format, kind, rating| {
@@ -1041,12 +1043,22 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     let flags = (s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating);
     assert_eq!(flags, (2, 4));
 
-    // Mode cannot change while a frozen run still contains outstanding decisions,
-    // even through an undo or redo step.
-    s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
-    assert!(s.execute("library.pairs", &json!({"on":false})).is_err());
-    assert!(s.execute("edit.undo", &json!({})).is_err());
+    // Changing the grouping explicitly must invalidate old run commands, not
+    // require the user to decide every exposure in the wrong grouping.
+    let old = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(old["counts"]["photos"], 1);
+    assert_eq!(s.execute("library.pairs", &json!({"on":false})).unwrap()["changed"], true);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":old["run"]})).is_err());
+    assert!(!s.catalog.settings().pairs);
+    let separate = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(separate["counts"]["photos"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.settings().pairs);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":separate["run"]})).is_err());
+    let grouped = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(grouped["counts"]["photos"], 1);
     s.close_library().unwrap();
     drop(s);
     let mut s = open(&dir, false);
@@ -1055,6 +1067,44 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     assert_eq!(s.execute("library.pairDifferences", &json!({})).unwrap(), json!([{"raw":raw.0,"companion":jpeg.0}]));
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn grouped_cull_protects_existing_companion_picks() {
+    use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_cull::run::Mark;
+    let mut s = Session::new();
+    let raw = PhotoId(9901);
+    let jpeg = PhotoId(9902);
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.flag = flag;
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::Pick);
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject, "grouping never writes the flags");
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    assert!(s.cull_flags([(raw.0, Mark::Reject)], "Explicit reject").unwrap());
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Reject);
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::None }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::None, "one undecided file is not a rejected exposure");
+    s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::Reject }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::Reject);
 }
 
 #[test]
