@@ -72,9 +72,12 @@ struct Review {
 }
 impl Review {
     fn new() -> Self {
+        Self::with_session(lightcraft_engine::Session::new())
+    }
+
+    fn with_session(mut session: lightcraft_engine::Session) -> Self {
         crate::i18n::set_language(crate::i18n::Locale::En);
         let owned = OwnedFolders::new();
-        let mut session = lightcraft_engine::Session::new();
         session.xmp.auto_write = false;
         // Genuine synchronous engine Browse seeds both owned trees, including the later-hidden row.
         for dir in ["first", "second"] {
@@ -399,7 +402,8 @@ fn folder_header_native_release_outside_and_repeated_empty_action_are_inert() {
 }
 #[test]
 fn folder_header_native_layout_breadcrumbs_count_and_owned_fixture_cleanup() {
-    let mut r = Review::new();
+    // Probe the owned PNGs with the same native file-facts hook as a real Browse.
+    let mut r = Review::with_session(lightcraft_engine::Session::new().with_fs());
     let path = r.owned.root.clone();
     let before = r.docs();
     for width in [900.0, 1400.0] {
