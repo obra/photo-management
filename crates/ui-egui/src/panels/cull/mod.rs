@@ -603,7 +603,7 @@ fn selection_colors(t: Tokens, dark: bool) -> (egui::Color32, egui::Color32) {
     if dark { (t.photo_include.lerp_to_gamma(t.photo_accent, 0.5), t.photo_shade) } else { (t.plot_green.lerp_to_gamma(t.accent, 0.5), t.on_accent) }
 }
 fn selection_color(ctx: &egui::Context) -> egui::Color32 {
-    selection_colors(Tokens::get(ctx), ctx.style().visuals.dark_mode).0
+    selection_colors(Tokens::get(ctx), ctx.global_style().visuals.dark_mode).0
 }
 
 /// Quiet, keyboard-aware controls. Register the real response so pointer
