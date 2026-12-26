@@ -260,8 +260,8 @@ fn add_persisted(s: &mut Session, n: usize, when: &str) -> PhotoId {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn refreshed_stacks_and_current_place_survive_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let dir = super::TestDir::new("cull-refresh-reopen");
+    let root = &*dir;
     let (a, b, c, d);
     {
         let mut s = Session::new().with_fs();
