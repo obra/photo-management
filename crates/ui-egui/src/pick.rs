@@ -198,7 +198,9 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.pending_picks = waiting;
     for (p, paths) in answered {
         // photos named by id when the dialog opened: in a library opened since, those numbers are other photos
-        if (p.params.get("ids").is_some() || p.command == "photo.locate") && p.library != app.session.library_generation() {
+        if (p.params.get("ids").is_some() || matches!(p.command.as_str(), "photo.locate" | "photo.locateGroup"))
+            && p.library != app.session.library_generation()
+        {
             app.toast_error(ctx, crate::i18n::tr("Another library was opened while the dialog was up: nothing was done").to_string());
             continue;
         }
@@ -475,7 +477,7 @@ mod tests {
         let other = picture_in(&dir.path().join("other"), 20);
         let new = dir.path().join("replacement.png").to_string_lossy().into_owned();
         let mut session = lightcraft_engine::Session::new().with_fs();
-        let original = session.execute("library.import", &json!({"paths":[old, other]})).unwrap()["imported"][0].as_u64().unwrap();
+        let original = session.execute("library.import", &json!({"paths":[old, other],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
         let copy = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap();
         let independent = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"other path"})).unwrap()["ids"][0].as_u64().unwrap();
         session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
@@ -489,8 +491,14 @@ mod tests {
             Ok(rx)
         }));
         let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
-        assert_eq!(h.app.run("photo.locateGroup", json!({"id":original})).unwrap(), Value::Null);
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "source:missing")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"source:missing"}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("thumb:{original}"),"button":"right"}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:contextRelinkGroup")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:contextRelinkGroup"}), SETTLE)["ok"], true);
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
+        h.app.session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
         asked.lock().unwrap()[0].1.send(vec![new.clone()]).unwrap();
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{copy}"))));
         assert_eq!(source(&h.app, original), old);
@@ -523,6 +531,56 @@ mod tests {
         assert_eq!(source(&h.app, copy), old);
         assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        h.request("ui.dialog.cancel", json!({}), SETTLE);
+        let pending = h.app.session.catalog.queue_xmp(lightcraft_catalog::PhotoId(copy)).unwrap();
+        h.app.session.catalog.apply(pending).unwrap();
+        h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+        h.step();
+        assert!(h.painted_text().iter().any(|t| t.contains("Pending XMP write")));
+        h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE);
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        assert_eq!(source(&h.app, copy), old);
+        assert_eq!(source(&h.app, independent), other);
+    }
+
+    #[test]
+    fn shared_missing_file_picker_and_review_cannot_cross_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = picture_in(&dir.path().join("old"), 10);
+        let new = dir.path().join("replacement.png").to_string_lossy().into_owned();
+        let other = picture_in(&dir.path().join("other"), 20);
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.path().join("a"), false).unwrap();
+        session.execute("library.import", &json!({"paths":[old]})).unwrap();
+        let id = session.active().unwrap().0;
+        std::fs::rename(&old, &new).unwrap();
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let recorded = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            recorded.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        h.app.run("photo.locateGroup", json!({"id":id})).unwrap();
+        h.app.session.open_library(dir.path().join("b"), false).unwrap();
+        h.app.session.execute("library.import", &json!({"paths":[other]})).unwrap();
+        assert_eq!(h.app.session.active().unwrap().0, id);
+        asked.lock().unwrap()[0].1.send(vec![new.clone()]).unwrap();
+        assert!(h.step_until(SETTLE, |h| h.app.pending_picks.is_empty()));
+        assert!(h.app.ui.dialog.is_none(), "a picker for another library cannot open a review");
+        assert_eq!(source(&h.app, id), other);
+
+        h.app.session.open_library(dir.path().join("a"), false).unwrap();
+        h.app.run("photo.locateGroup", json!({"id":id,"path":new})).unwrap();
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{id}")}), SETTLE)["ok"], true);
+        h.app.session.open_library(dir.path().join("b"), false).unwrap();
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        assert_eq!(source(&h.app, id), other, "stale review does not edit a reused photo ID");
+        h.app.session.open_library(dir.path().join("a"), false).unwrap();
+        assert_eq!(source(&h.app, id), old, "the original record is also untouched");
     }
 
     /// As a move: a Locate Missing File… answered after another library was opened would relink the photo with

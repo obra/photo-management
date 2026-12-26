@@ -114,6 +114,13 @@ impl NameEdit {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    /// Exact engine preview of a missing path, with explicitly checked records.
+    RelinkGroup {
+        library: u64,
+        review: serde_json::Value,
+        selected: Vec<u64>,
+        error: Option<String>,
+    },
     /// The archive tools are a separate workspace, preserving source/lens/selection.
     Archive,
     /// A Lightroom import result stays readable after its activity row disappears.

@@ -452,6 +452,7 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
             || matches!(
                 d,
                 crate::state::Dialog::Import { .. }
+                    | crate::state::Dialog::RelinkGroup { .. }
                     | crate::state::Dialog::SamModel { .. }
                     | crate::state::Dialog::SmartRules { .. }
                     | crate::state::Dialog::SaveEffect { .. }

@@ -2189,6 +2189,14 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     {
         app.toast_error(ui.ctx(), e);
     }
+    if missing
+        && !cfg!(target_arch = "wasm32")
+        && (app.services.picker.is_some() || app.services.pick_files.is_some())
+        && Row::new(crate::i18n::tr("Review Shared Missing File…")).named("button:contextRelinkGroup").show(ui)
+        && let Err(e) = app.run("photo.locateGroup", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
     let reveal = crate::menus::ui_enabled(app, "app.showInFinder");
     if Row::new(crate::i18n::tr(crate::menus::reveal_label())).enabled(reveal).show(ui) {
         let _ = app.run("app.showInFinder", json!({}));

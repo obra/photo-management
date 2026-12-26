@@ -587,7 +587,7 @@ impl LightcraftApp {
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
         if r.is_ok() || not_saved {
             let library = self.session.library_generation();
-            if redo_relink {
+            if redo_relink || id == "library.applyRelinkGroup" {
                 self.recipes.forget_library(library);
             }
             if let Some(photo) = relinked {
