@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader},
     time::Instant,
 };
-use teststrip_journal_codec_prototype::{VersionGate, decode, encode};
+use teststrip_journal_codec_prototype::{BASELINE_POLICY, Level, Policy, VersionGate, decode, encode_with_policy};
 
 fn known(v: &Value) -> bool {
     match v.get("op").and_then(Value::as_str) {
@@ -19,16 +19,20 @@ fn known(v: &Value) -> bool {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().collect();
     if args.len() != 4 {
-        return Err("usage: journal-codec-prototype body-jsonl plain|adaptive records".into());
+        return Err("usage: journal-codec-prototype body-jsonl plain|adaptive|level1|level1-large|level1-ratio|level3-large records".into());
     }
     let limit: usize = args[3].parse()?;
     if !(1..=200_000).contains(&limit) {
         return Err("1..=200000 records only".into());
     }
     let mode = args[2].as_str();
-    let opt_in = match mode {
-        "plain" => false,
-        "adaptive" => true,
+    let (opt_in, policy) = match mode {
+        "plain" => (false, BASELINE_POLICY),
+        "adaptive" => (true, BASELINE_POLICY),
+        "level1" => (true, Policy { level: Level::One, ..BASELINE_POLICY }),
+        "level1-large" => (true, Policy { level: Level::One, min_body: 4096, min_savings_percent: 40 }),
+        "level1-ratio" => (true, Policy { level: Level::One, min_savings_percent: 50, ..BASELINE_POLICY }),
+        "level3-large" => (true, Policy { level: Level::Three, min_body: 4096, min_savings_percent: 40 }),
         _ => return Err("unknown mode".into()),
     };
     let mut source = Vec::new();
@@ -60,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut batch = Vec::with_capacity(hi - lo);
         for i in lo..hi {
             let body = &source[i % source.len()];
-            let line = encode((i + 1) as u64, body, gate).map_err(|e| format!("encode: {e:?}"))?;
+            let line = encode_with_policy((i + 1) as u64, body, gate, policy).map_err(|e| format!("encode: {e:?}"))?;
             bytes += line.len();
             compressed += usize::from(line.contains(",\"op\":{\"codec\":"));
             batch.push(line);

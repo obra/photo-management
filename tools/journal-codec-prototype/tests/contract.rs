@@ -120,3 +120,23 @@ fn shared_body_semantics_and_unsupported_writer_version() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&decoded).unwrap(), serde_json::from_str::<serde_json::Value>(&b).unwrap());
     assert_eq!(encode(7, &b, VersionGate { durable_snapshot: 1006, opt_in: true }), Err(Error::Newer(7)));
 }
+
+#[test]
+fn level_one_and_thresholds_share_bounded_reader() {
+    use teststrip_journal_codec_prototype::{Level, Policy, encode_with_policy};
+    let gate = VersionGate { durable_snapshot: 1005, opt_in: true };
+    let b = body(2200);
+    let fast = Policy { level: Level::One, min_body: 512, min_savings_percent: 0 };
+    let line = encode_with_policy(5, &b, gate, fast).unwrap();
+    assert!(line.contains("\"codec\":\"zlib1-v1\""));
+    assert_eq!(decode(&line, 1004, known), Err(Error::Newer(5)));
+    assert_eq!(decode(&line, 1005, known).unwrap().0, 5);
+    let fast_size = Policy { min_body: 4096, ..fast };
+    assert_eq!(encode_with_policy(5, &b, gate, fast_size).unwrap(), record(5, &b));
+    let impossible = Policy { min_savings_percent: 100, ..fast };
+    assert_eq!(encode_with_policy(5, &b, gate, impossible).unwrap(), record(5, &b));
+    let old = VersionGate { durable_snapshot: 1004, opt_in: true };
+    assert_eq!(encode_with_policy(5, &b, old, fast).unwrap(), record(5, &b));
+    let truncated = compressed(&b);
+    assert_eq!(decode(&self::line(5, "zlib1-v1", b.len(), &truncated[..truncated.len() - 1]), 1005, known), Err(Error::ProtectedDamage(5)));
+}

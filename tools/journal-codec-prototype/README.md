@@ -28,3 +28,34 @@ Contract tests red on framing-only baseline (3 explicit behavior failures), then
 |Fresh process peak RSS KiB|25,680 / 25,608|24,968 / 25,232|
 
 Full framed size savings 55.62%. These four alternating CPU runs are not native journal disk timings; plain encode has no serialization cost, whereas compressed encode includes zlib and base64. CPU cost substantially increases; adaptive decode also parses envelope. The earlier Python fdatasync probe provided separate I/O behavior and actual v1004 CLI refusal proof. For actual adoption measure Rust real serialization/shared encoding, app mutation, writes and replay on a rights-free fixture with enough disk, partial append/recovery, old-executable upgrade refusal, snapshot backup/restore and wasm. Current Rust experiment shows a storage tradeoff, not a latency or durability win. Do not lift any archive bounds based on this diagnostic.
+
+## Bounded follow-up sweep (same Dot, same body stream)
+
+Added diagnostic modes `level1` (>=512B, retain only smaller full envelope), `level1-large` (>=4096B and >=40% full record savings), `level3-large` (same gates), `level1-ratio` (>=512B and >=50% savings after encoding). Existing `adaptive` remains zlib3 >=512B and any real savings. These modes are isolated; no application versions or settings changed. Both prototype codec tags use the same bounded zlib decoder, and the new exact fixture test verifies old reader refusal and threshold behavior. 8/8 contracts and strict Clippy passed. LZ4 and zstd are absent from the product lock and the available local cached archives; no additional dependencies fetched.
+
+Fresh run of the same 200,000 body-record stream, body serialization excluded, batch250 no I/O. Two repeats for plain/level1-large (median of 2); one for each other mode. Logical decimal MB, seconds, process peak KiB:
+
+|Mode|Encoded MB|Saved|Compressed count|Encode s|Decode s|Elapsed s|RSS KiB|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|Plain|701.85|0%|0|.253|5.200|5.468|25,612|
+|Level1-large|540.66|22.97%|14,800|.760|5.379|6.153|25,506|
+|Level3-large|526.00|25.06%|14,800|1.114|5.441|6.571|25,400|
+|Level1-ratio|540.66|22.97%|14,800|3.697|5.608|9.336|25,692|
+|Level1|415.99|40.73%|155,555|3.630|7.308|10.959|25,228|
+|Level3 adaptive|311.48|55.62%|155,555|6.115|7.417|13.546|25,232|
+
+Plain repeats elapsed 5.724/5.212s; level1-large 6.083/6.224s. Other runs single, no claims about small decode differences. The Pareto frontier for bytes/CPU elapsed includes plain, level1-large, level3-large, level1, level3 adaptive. The ratio-only level1 mode yields identical bytes to level1-large but wastes CPU trying compression on every eligible small body. Only large history-shaped synthetic AddPhoto bodies exceed 4096B here; real shared-settings journal serialization may make them substantially smaller, so size selectivity in the actual product is unknown.
+
+### Simplified break-even throughput
+
+Bytes saved divided by incremental encode or decode seconds gives the estimated **write-only** or **read-only** sequential disk MB/s at which a codec would offset extra CPU time. Combined is 2×saved bytes / elapsed delta, assuming one write plus one read at same effective throughput. Below these throughputs a simple serial I/O+CPU model favors compression, above it plain is theoretically faster. This is not a measured filesystem break-even, excludes fsync, cache, parallelism and real application operations.
+
+|Mode|Write-only MB/s|Read-only MB/s|Combined MB/s|
+|---|---:|---:|---:|
+|Level1-large|318|900|470|
+|Level3-large|204|731|319|
+|Level1-ratio|47|396|83|
+|Level1|85|136|104|
+|Level3 adaptive|67|176|97|
+
+Decode deltas for selective modes are particularly noisy; don't overinterpret their read-only estimates. In the measured CPU-only setting selective L1 incurs small incremental time per logical record while saving ~23% of stream bytes, but full adaptive has a substantially larger encode cost. Park all modes as diagnostic; if integrating later, test selective large-body L1 first on genuinely shared-encoded operation streams and application durability, not broad default compression.

@@ -7,7 +7,8 @@ pub const CAP: usize = 1024 * 1024;
 const MIN_BODY: usize = 512;
 const VERSION: u32 = 1005;
 const WIRE_CAP: usize = 4 * (CAP + CAP / 1000 + 64).div_ceil(3) + 1024;
-const CODEC: &str = "zlib3-v1";
+const CODEC3: &str = "zlib3-v1";
+const CODEC1: &str = "zlib1-v1";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Bad,
@@ -42,20 +43,39 @@ pub fn record(seq: u64, body: &str) -> String {
 }
 /// Existing selected serialized body (shared/protected/plain).
 /// This diagnostic never writes a header; opt-in requires a durable v1005 header.
+#[derive(Clone, Copy)]
+pub enum Level {
+    One,
+    Three,
+}
+#[derive(Clone, Copy)]
+pub struct Policy {
+    pub level: Level,
+    pub min_body: usize,
+    pub min_savings_percent: u8,
+}
+pub const BASELINE_POLICY: Policy = Policy { level: Level::Three, min_body: MIN_BODY, min_savings_percent: 0 };
 pub fn encode(seq: u64, body: &str, gate: VersionGate) -> Result<String, Error> {
+    encode_with_policy(seq, body, gate, BASELINE_POLICY)
+}
+pub fn encode_with_policy(seq: u64, body: &str, gate: VersionGate, policy: Policy) -> Result<String, Error> {
     if !VersionGate::reader_accepts(VERSION, gate.durable_snapshot) {
         return Err(Error::Newer(seq));
     }
-    if gate.durable_snapshot == VERSION && gate.opt_in && (MIN_BODY..=CAP).contains(&body.len()) {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(3));
+    if gate.durable_snapshot == VERSION && gate.opt_in && (policy.min_body.max(MIN_BODY)..=CAP).contains(&body.len()) {
+        let (level, codec) = match policy.level {
+            Level::One => (1, CODEC1),
+            Level::Three => (3, CODEC3),
+        };
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(level));
         encoder.write_all(body.as_bytes()).map_err(|_| Error::ProtectedDamage(seq))?;
         let data = encoder.finish().map_err(|_| Error::ProtectedDamage(seq))?;
-        let candidate = serde_json::to_string(&Envelope { codec: CODEC.into(), n: body.len(), data: STANDARD.encode(data) })
+        let candidate = serde_json::to_string(&Envelope { codec: codec.into(), n: body.len(), data: STANDARD.encode(data) })
             .map_err(|_| Error::ProtectedDamage(seq))?;
         // CRC decimal widths vary; compare full records.
         let packed = record(seq, &candidate);
         let plain = record(seq, body);
-        if packed.len() < plain.len() {
+        if packed.len() < plain.len() && packed.len() * 100 <= plain.len() * usize::from(100u8.saturating_sub(policy.min_savings_percent)) {
             return Ok(packed);
         }
         return Ok(plain);
@@ -81,7 +101,7 @@ fn unpack(seq: u64, text: &str) -> Result<String, Error> {
         return Err(Error::ProtectedDamage(seq));
     }
     let tag: CodecTag = serde_json::from_str(text).map_err(|_| Error::ProtectedDamage(seq))?;
-    if tag.codec != CODEC {
+    if !matches!(tag.codec.as_str(), CODEC1 | CODEC3) {
         return Err(Error::Newer(seq));
     }
     let env: Envelope = serde_json::from_str(text).map_err(|_| Error::ProtectedDamage(seq))?;
