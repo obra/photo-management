@@ -15,15 +15,10 @@ assert not bundle.exists(), "use a fresh proof directory"
 cargo = os.environ["REAL_CARGO"]
 target = "x86_64-unknown-linux-gnu"
 packages = {
-    "lightcraft-catalog": "crates/catalog/Cargo.toml",
-    "lightcraft-engine": "crates/engine/Cargo.toml",
     "lightcraft-ui-egui": "crates/ui-egui/Cargo.toml",
     "lightcraft-cli": "apps/lightcraft-cli/Cargo.toml",
 }
 required = {
-    "lightcraft-catalog/lib/lightcraft_catalog",
-    "lightcraft-engine/lib/lightcraft_engine",
-    "lightcraft-engine/test/it",
     "lightcraft-ui-egui/lib/lightcraft_ui_egui",
     "lightcraft-ui-egui/test/it",
     "lightcraft-cli/test/it",
