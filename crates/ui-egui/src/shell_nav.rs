@@ -236,9 +236,6 @@ fn account(app: &mut LightcraftApp, _: &egui::Context) {
     app.shell_nav.error = Some(tr("Source account runs in the desktop app").into());
 }
 
-/// Draw the lens/source row into its parent's ordinary layout. A nested
-/// Panel::top does not contribute its height to the SDK's Stack and previously
-/// left every lens clipped out of the actual window.
 /// A stable-height, horizontally scrollable region for asynchronous chrome. Long translations
 /// or newly arrived results must not move the filter bar under a pointer.
 pub(crate) fn fixed_chrome_row(ui: &mut egui::Ui, id: &str, width: f32, draw: impl FnOnce(&mut egui::Ui)) {
@@ -251,6 +248,9 @@ pub(crate) fn fixed_chrome_row(ui: &mut egui::Ui, id: &str, width: f32, draw: im
     });
 }
 
+/// Draw the lens/source row into its parent's ordinary layout. A nested
+/// Panel::top does not contribute its height to the SDK's Stack and previously
+/// left every lens clipped out of the actual window.
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         account(app, ui.ctx());

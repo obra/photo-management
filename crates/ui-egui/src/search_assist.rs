@@ -185,6 +185,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.search_assist.visible = visible;
         if wanted {
             poll(app, ui.ctx(), focused);
+        } else if visible {
+            // Make an idle pass even if the application receives no further input.
+            ui.ctx().request_repaint();
         }
     }
     if !visible {
