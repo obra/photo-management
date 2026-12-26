@@ -535,6 +535,41 @@ fn source_only_run_waits_for_pending_query_without_stale_flags() {
     assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
+#[test]
+fn stack_refresh_refuses_to_drop_a_jpeg_when_its_raw_companion_arrives_late() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let mut s = Session::new();
+    let jpeg = s.catalog.alloc_photo_id();
+    let raw = s.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, name, format, 6000, 4000, "2026-05-01T10:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        p
+    };
+    s.catalog.apply(Op::Batch { ops: vec![
+        Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+        Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image)) },
+    ] }).unwrap();
+    let started = call(&mut s, "cull.start", json!({"ids":[jpeg.0]}));
+    assert_eq!(started["photo"], jpeg.0);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "IMG_0001.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert!(s.catalog.photo(jpeg).unwrap().in_library());
+    assert!(s.catalog.stops().position(jpeg.0).is_none());
+    let commits = s.commits();
+    // Check the partition-level guard independently of any stale-source
+    // command guard, so a future internal caller also cannot drop a member.
+    let problem = s.refresh_cull_stacks().unwrap_err().to_string();
+    assert!(problem.contains("membership"), "{problem}");
+    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
+    let run = s.cull_run.as_ref().unwrap().run();
+    assert_eq!(run.staged(), Some(jpeg.0));
+    assert_eq!(run.stops().all(), &[jpeg.0]);
+    assert_eq!(s.commits(), commits);
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+}
+
 /// Both grid and run use the same exposure lead, preserving discrepant
 /// companion ratings on undo and mirroring an explicit cull decision once.
 #[test]
