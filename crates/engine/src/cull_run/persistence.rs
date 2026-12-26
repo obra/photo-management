@@ -1,6 +1,6 @@
 //! Native, debounced run-only metadata writer. Catalog flags are never written here.
 use std::collections::BTreeSet;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -23,12 +23,34 @@ pub(super) struct Membership {
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Checkpoint {
     pub serial: u64,
+    /// Catalog journal sequence required by this cursor; old files lack it.
+    #[serde(default)]
+    pub catalog_sequence: Option<u64>,
     pub position: Saved,
     pub plain: bool,
     #[serde(default)]
     pub pace: lightcraft_cull::backlog::Pace,
     #[serde(default)]
     pub taste: lightcraft_cull::taste::Taste,
+}
+impl Checkpoint {
+    /// The cursor writer and catalog journal are independent, so a crash
+    /// may leave the former ahead of a recovered (shorter) log. Do not let
+    /// an absent flag operation look like completed work. Revisit the
+    /// open photos from the beginning; the catalog alone owns marks.
+    pub(super) fn recover_catalog(&mut self, recovered: u64) -> bool {
+        if self.catalog_sequence.is_none_or(|needed| needed <= recovered) {
+            return false;
+        }
+        self.catalog_sequence = Some(recovered);
+        self.position.photo = None;
+        self.position.near.clear();
+        self.position.at_ms = None;
+        self.position.scope = lightcraft_cull::run::Scope::Undecided;
+        self.position.told = None;
+        self.taste = Default::default();
+        true
+    }
 }
 fn members_file(serial: u64) -> String {
     format!("run-{serial}.members.json")
@@ -38,12 +60,13 @@ fn state_file(serial: u64) -> String {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("cull run file is too large"));
-    }
+    // Library-owned files are not allowed to follow planted links or block
+    // waiting for a writer on a FIFO. Use the catalog's existing safe open.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = lightcraft_catalog::safe_file::open_regular(path, &opts)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cull run file is missing"))?;
+    let bytes = lightcraft_catalog::safe_file::read_capped(file, LIMIT)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
@@ -82,7 +105,14 @@ pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
 
 #[derive(Debug)]
 enum Message {
-    Update { position: Saved, plain: bool, states: Vec<StateChange>, pace: lightcraft_cull::backlog::Pace, taste: lightcraft_cull::taste::Taste },
+    Update {
+        position: Saved,
+        plain: bool,
+        states: Vec<StateChange>,
+        pace: lightcraft_cull::backlog::Pace,
+        taste: lightcraft_cull::taste::Taste,
+        catalog_sequence: Option<u64>,
+    },
     Flush(mpsc::Sender<io::Result<()>>),
     Repartition(lightcraft_cull::stops::FrozenStops),
 }
@@ -111,8 +141,9 @@ impl Writer {
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
         taste: lightcraft_cull::taste::Taste,
+        catalog_sequence: Option<u64>,
     ) {
-        if self.tx.send(Message::Update { position, plain, states, pace, taste }).is_err() {
+        if self.tx.send(Message::Update { position, plain, states, pace, taste, catalog_sequence }).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -194,7 +225,9 @@ impl Worker {
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
         taste: lightcraft_cull::taste::Taste,
+        catalog_sequence: Option<u64>,
     ) {
+        self.checkpoint.catalog_sequence = catalog_sequence;
         self.checkpoint.pace = pace;
         self.checkpoint.taste = taste;
         self.checkpoint.position = position;
@@ -223,11 +256,11 @@ impl Worker {
             }
             let timeout = if self.dirty { due.saturating_duration_since(Instant::now()) } else { Duration::from_secs(60) };
             match rx.recv_timeout(timeout) {
-                Ok(Message::Update { position, plain, states, pace, taste }) => {
+                Ok(Message::Update { position, plain, states, pace, taste, catalog_sequence }) => {
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
                     }
-                    self.update(position, plain, states, pace, taste);
+                    self.update(position, plain, states, pace, taste, catalog_sequence);
                 }
                 Ok(Message::Repartition(partition)) => {
                     self.membership.partition = partition;
@@ -247,5 +280,44 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_not_run_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let actual = dir.path().join("actual.json");
+        std::fs::write(&actual, b"42").unwrap();
+        let link = dir.path().join("active.json");
+        std::os::unix::fs::symlink(&actual, &link).unwrap();
+        assert!(read::<u64>(&link).is_err());
+        assert_eq!(read::<u64>(&actual).unwrap(), 42);
+    }
+
+    #[test]
+    fn cursor_ahead_of_recovered_catalog_restarts_undecided() {
+        use lightcraft_cull::run::Scope;
+        let saved = Saved { photo: Some(72), near: vec![71, 73], at_ms: Some(100), scope: Scope::Picks, told: Some(0), ..Default::default() };
+        let mut checkpoint = Checkpoint {
+            serial: 1,
+            position: saved.clone(),
+            plain: false,
+            pace: Default::default(),
+            taste: Default::default(),
+            catalog_sequence: Some(12),
+        };
+        assert!(!checkpoint.recover_catalog(12));
+        assert_eq!(checkpoint.position, saved);
+        assert!(checkpoint.recover_catalog(11));
+        assert_eq!(checkpoint.position.photo, None);
+        assert!(checkpoint.position.near.is_empty());
+        assert_eq!(checkpoint.position.scope, Scope::Undecided);
+        assert_eq!(checkpoint.position.told, None);
+        assert_eq!(checkpoint.catalog_sequence, Some(11));
     }
 }
