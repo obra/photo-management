@@ -289,7 +289,8 @@ fn mixed_companions_have_conservative_exposure_flags() {
             assert_eq!(c.query(&f(flag), &sort), matches);
             assert_eq!(c.count(&Filter { flags: vec![flag], ..Default::default() }), matches.len());
         }
-        assert_eq!(listing.photos().as_slice(), if expected == Flag::Pick { &[raw][..] } else { &[] });
+        let expected_listing = if expected == Flag::Pick { vec![raw] } else { Vec::new() };
+        assert_eq!(listing.photos().as_slice(), expected_listing.as_slice());
         let counts = c.library_counts();
         assert_eq!((counts.total, counts.picks, counts.rejects), (1, usize::from(expected == Flag::Pick), usize::from(expected == Flag::Reject)));
         assert_eq!(c.count(&Filter { missing: Some("flag".into()), ..Default::default() }), usize::from(expected == Flag::None));
