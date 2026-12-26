@@ -103,6 +103,33 @@ fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewrit
 }
 
 #[test]
+fn refreshing_during_temporary_removal_cannot_lose_a_frozen_member() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    s.commit("remove temporarily", Op::RemovePhoto { id: c }).unwrap();
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 2);
+    assert_eq!(state["stackUpdatesReady"], false);
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("removed"), "{error}");
+    call(&mut s, "edit.undo", json!({}));
+    let restored = call(&mut s, "cull.state", json!({}));
+    assert_eq!(restored["counts"]["photos"], 3);
+    assert_eq!(restored["stackUpdatesReady"], true);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["counts"]["photos"], 3);
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(flag(&s,a), Flag::Pick);
+    assert!(s.cull_run.as_ref().unwrap().run().stops().position(c.0).is_some());
+}
+
+#[test]
 fn a_scope_with_no_shown_frames_cannot_change_a_flag() {
     let (mut s, [a, b, c, d]) = fixture();
     call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
@@ -220,7 +247,10 @@ fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     assert_eq!(summary["undecided"], 3);
     let result = call(&mut s, "backlog.sitting", json!({"minutes":1}));
     assert_eq!(result["sitting"]["photos"], 3);
-    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["stackUpdatesReady"], false);
+    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
     assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
