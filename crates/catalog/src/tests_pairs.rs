@@ -154,6 +154,7 @@ fn what_is_not_of_one_press_is_not_a_pair() {
     assert_eq!(with(&|p| p.captured = Some("2016-05-14T10:00:07".into())), 2, "of another time");
     assert_eq!(with(&|p| (p.width, p.height) = (4000, 4000)), 2, "cropped");
     assert_eq!(with(&|p| p.format = "TIFF".into()), 2, "an export");
+    assert_eq!(with(&|p| p.format = "HEIF".into()), 1, "a camera HEIF companion");
     assert_eq!(with(&|p| p.source = Source::File { path: "/other/DSC_1.JPG".into() }), 2, "in another folder");
     assert_eq!(shown(&library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG"), file(3, "dsc_1.nef")]), "").len(), 3, "two raws of one name");
 }

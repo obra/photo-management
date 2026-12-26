@@ -1072,7 +1072,6 @@ fn linked_gestures_are_persistent_undoable_and_never_split_visible_exposures() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-
 #[test]
 fn always_grouped_legacy_policy_does_not_widen_file_actions() {
     use lightcraft_catalog::{Flag, MediaKind, Op, Photo, PhotoId, Source};
@@ -1084,10 +1083,14 @@ fn always_grouped_legacy_policy_does_not_widen_file_actions() {
         p.captured = Some("2026-01-01T00:00:00".into());
         p
     };
-    s.catalog.apply(Op::Batch { ops: vec![
-        Op::AddPhoto { photo: Box::new(make(raw, "same.NEF", "NEF", MediaKind::Raw)) },
-        Op::AddPhoto { photo: Box::new(make(jpeg, "same.JPG", "JPEG", MediaKind::Image)) }
-    ] }).unwrap();
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "same.NEF", "NEF", MediaKind::Raw)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "same.JPG", "JPEG", MediaKind::Image)) },
+            ],
+        })
+        .unwrap();
     assert!(!s.catalog.settings().pairs);
     assert_eq!(s.visible(), &[raw]);
     s.execute("photo.pick", &json!({"id":jpeg.0})).unwrap();

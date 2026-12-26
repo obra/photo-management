@@ -39,8 +39,9 @@ pub fn live(app: &LightcraftApp, id: PhotoId) -> bool {
 
 pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.compare {
-        let (a, b) = (PhotoId(a), PhotoId(b));
+        let (a, b) = (app.session.catalog.shown_for(PhotoId(a)), app.session.catalog.shown_for(PhotoId(b)));
         if a != b && live(app, a) && live(app, b) {
+            app.ui.compare = Some((a.0, b.0));
             return Some((a, b));
         }
     }
@@ -52,8 +53,8 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
 /// A pair for a new comparison, without opening it in the main view.
 pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
-    let sel = app.session.active().or(vis.first().copied())?;
-    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
+    let sel = app.session.active().map(|id| app.session.catalog.shown_for(id)).or(vis.first().copied())?;
+    let cand = app.session.selection.ids.iter().copied().map(|id| app.session.catalog.shown_for(id)).find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
@@ -109,6 +110,7 @@ pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
 /// active (the one the Edit panel and the rating keys act on). A photo already on the other side
 /// swaps the two. The photo becomes the active one, so what is edited is always on screen.
 pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_selection: bool) -> Result<Value, String> {
+    let id = app.session.catalog.shown_for(id);
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -170,7 +172,7 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     // are full instead of comparing every visible photo with every selection.
     let vis = app.session.visible_shared().1;
     let sel = &app.session.selection;
-    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().collect();
+    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().map(|id| app.session.catalog.shown_for(id)).collect();
     let mut photos = Vec::new();
     for &id in vis.iter() {
         if photos.len() == SURVEY_MAX || remaining.is_empty() {
@@ -182,9 +184,16 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     }
     // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
     let slots = SURVEY_MAX - photos.len();
-    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    photos.extend(
+        sel.ids
+            .iter()
+            .copied()
+            .map(|id| app.session.catalog.shown_for(id))
+            .filter(|&id| remaining.remove(&id) && app.session.catalog.photo(id).is_some())
+            .take(slots),
+    );
     if photos.is_empty() {
-        photos.extend(app.session.active());
+        photos.extend(app.session.active().map(|id| app.session.catalog.shown_for(id)));
     }
     photos
 }

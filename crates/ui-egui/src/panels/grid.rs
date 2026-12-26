@@ -1138,12 +1138,14 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     };
     let badge = crate::thumb::overlay(app, ui, &overlay);
     let auto = if stack.is_none() && onscreen { auto_stop_badge(app, ui, id, photo_rect) } else { None };
-    if app.session.catalog.settings().pairs && !app.session.catalog.companions(id).is_empty() && photo_rect.width() > 100.0 {
+    if let Some(label) = exposure_label(&app.session.catalog, id).filter(|_| photo_rect.width() > 54.0 && photo_rect.height() > 25.0) {
         let t = Tokens::get(ui.ctx());
-        let label = "RAW + JPEG";
-        let mark = Rect::from_min_size(pos2(photo_rect.right() - 78.0, photo_rect.top() + 5.0), vec2(73.0, 20.0));
+        let label = if photo_rect.width() > 100.0 { label } else { "RAW+" };
+        let text = ui.painter().layout_no_wrap(label.into(), t.semibold(11.0), t.photo_mark);
+        let w = text.size().x + 10.0;
+        let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
         ui.painter().rect_filled(mark, 4.0, t.shade(170));
-        ui.painter().text(mark.center(), Align2::CENTER_CENTER, label, t.semibold(11.0), t.photo_mark);
+        ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
     }
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge.or(auto));
@@ -1257,12 +1259,53 @@ fn auto_stop_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, rect
     Some(resp)
 }
 
+/// Compact truthful group label, separate from the surrounding burst stack badge.
+pub(crate) fn exposure_label(catalog: &lightcraft_catalog::Catalog, id: PhotoId) -> Option<&'static str> {
+    let lead = catalog.shown_for(id);
+    let companions = catalog.companions(lead);
+    if companions.is_empty() {
+        return None;
+    }
+    let jpeg =
+        companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| p.format.eq_ignore_ascii_case("JPEG") || p.format.eq_ignore_ascii_case("JPG"));
+    let heif = companions
+        .iter()
+        .filter_map(|id| catalog.photo(*id))
+        .any(|p| ["HEIC", "HEIF", "HIF"].iter().any(|format| p.format.eq_ignore_ascii_case(format)));
+    Some(match (jpeg, heif) {
+        (true, false) => "RAW+JPEG",
+        (false, true) => "RAW+HEIF",
+        _ => "RAW+files",
+    })
+}
+
+/// Inspect one exact member in Detail without changing any flag or adding a
+/// separate cell to the library. It uses the normal exact-ID selection route;
+/// the walk and all exposure counts remain grouped.
+pub(crate) fn inspect_exposure_file(app: &mut LightcraftApp, ctx: &egui::Context, lead: PhotoId, member: PhotoId) {
+    if app.session.catalog.shown_for(member) != lead || app.session.catalog.photo(member).is_none() {
+        app.toast_error(ctx, crate::i18n::tr("Exposure files changed; choose a file again."));
+        return;
+    }
+    if let Err(e) = app.run("library.select", json!({"ids":[member.0],"active":member.0})).and_then(|_| app.run("view.detail", json!({}))) {
+        app.toast_error(ctx, e);
+    }
+}
+
 /// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
 /// then rating / flag / label.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
-    if catalog.settings().pairs && !catalog.companions(photo.id).is_empty() {
-        spoken.push_str(", paired RAW and JPEG");
+    if exposure_label(catalog, photo.id).is_some() {
+        spoken.push_str(crate::i18n::tr(", one exposure with RAW and companion files"));
+        if catalog
+            .companions(catalog.shown_for(photo.id))
+            .iter()
+            .filter_map(|id| catalog.photo(*id))
+            .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
+        {
+            spoken.push_str(crate::i18n::tr(", mixed decisions"));
+        }
     }
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
@@ -1981,6 +2024,27 @@ fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     }
     if Row::new(crate::i18n::tr("Open in Detail")).show(ui) {
         let _ = app.run("view.detail", json!({}));
+    }
+    let lead = app.session.catalog.shown_for(id);
+    let companions = app.session.catalog.companions(lead);
+    if !companions.is_empty() {
+        let members = std::iter::once(lead)
+            .chain(companions.iter().copied())
+            .filter_map(|id| app.session.catalog.photo(id).map(|p| (id, p.file_name.clone())))
+            .collect::<Vec<_>>();
+        Menu::submenu_row(ui, crate::i18n::tr("Exposure files"), |ui, _| {
+            for (member, name) in &members {
+                if Row::new(crate::i18n::tr_format!("Inspect {name}", name = name)).named(format!("exposure:inspect:{}", member.0)).show(ui) {
+                    inspect_exposure_file(app, ui.ctx(), lead, *member);
+                }
+                if (app.services.reveal.is_some() || app.services.reveal_many.is_some())
+                    && Row::new(crate::i18n::tr_format!("Reveal {name}", name = name)).show(ui)
+                    && let Err(e) = app.run("app.showInFinder", json!({"id":member.0}))
+                {
+                    app.toast_error(ui.ctx(), e);
+                }
+            }
+        });
     }
     // Photo ▸ Edit In: a copy with this photo's edits, opened in PhotoCraft or another editor
     // (desktop only: the web can't start programs)

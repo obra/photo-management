@@ -33,11 +33,13 @@ pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let count = app.session.selected().iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).count();
+    let Ok(targets) = app.session.delete_gesture_targets() else { return false };
+    let count = targets.len();
     if count == 0 {
         return false;
     }
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count });
+    app.ui.dialog =
+        Some(Dialog::ConfirmDelete { count, ids: targets.into_iter().map(|id| id.0).collect(), library: app.session.library_generation() });
     true
 }
 

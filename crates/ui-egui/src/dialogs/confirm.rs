@@ -328,7 +328,15 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         }
         Dialog::Merge { opts } => crate::merge::start_final(app, opts),
         Dialog::Import { opts } => crate::import::start(app, opts),
-        Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
+        Dialog::ConfirmDelete { count, ids, library } => {
+            let now = app.session.delete_gesture_targets().map_err(|e| e.to_string())?.into_iter().map(|id| id.0).collect::<Vec<_>>();
+            if *library != app.session.library_generation() || ids != &now || *count != now.len() || now.is_empty() {
+                return Err(
+                    crate::i18n::tr("The files to delete changed since you were asked. Nothing was deleted; choose Delete again.").to_string()
+                );
+            }
+            app.run("photo.delete", json!({}))
+        }
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
             // another library opened, or photos trashed or restored meanwhile (an agent, a command):

@@ -283,10 +283,10 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(
             "library.pairs",
-            "RAW and Companion Pairing",
+            "Link Exposure File Actions",
             [],
             None,
-            "{on?: bool} → {on, changed}; omit on to read the current catalog setting. Explicitly group camera RAW+JPEG/HEIF exposures; decisions and file gestures then apply to the pair. Existing decisions stay as recorded. Undoable.",
+            "{on?: bool} → {on, changed}; omit on to read the current catalog setting. Matching RAW+JPEG/HEIF are always one exposure in the view. Link supported decisions and file gestures when on; when off keep exact-file scope. Existing decisions stay as recorded. Undoable.",
             always,
             |s, p| {
                 let mut settings = *s.catalog.settings();
@@ -295,7 +295,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let changed = on != settings.pairs;
                 if changed {
                     settings.pairs = on;
-                    s.commit(if on { "Group RAW and Companions" } else { "Separate RAW and Companions" }, Op::SetLibrarySettings { settings })?;
+                    s.commit(if on { "Link Exposure File Actions" } else { "Unlink Exposure File Actions" }, Op::SetLibrarySettings { settings })?;
                 }
                 Ok(json!({"on":on,"changed":changed}))
             }
@@ -978,6 +978,9 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = p.get("id").and_then(Value::as_u64).map(PhotoId).ok_or_else(|| bad("photo.rejectStack", "missing photo id"))?;
                 let lead = s.catalog.shown_for(id);
+                if lead != id && !s.catalog.settings().pairs {
+                    return Err(bad("photo.rejectStack", "choose the displayed exposure to reject its stack, or reject this exact companion file"));
+                }
                 let stops = s.catalog.stops();
                 let stop = stops.stop_of(lead.0).ok_or_else(|| bad("photo.rejectStack", "photo is not in a library stop"))?;
                 let frames = stops.frames(stop);

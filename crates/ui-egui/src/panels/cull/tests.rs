@@ -610,7 +610,6 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     }
 }
 
-
 #[test]
 fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decisions() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
@@ -620,16 +619,22 @@ fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decision
     let raw = app.session.catalog.alloc_photo_id();
     let jpeg = app.session.catalog.alloc_photo_id();
     let make = |id, name: &str, format, kind, flag| {
-        let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
         p.kind = kind;
         p.captured = Some("2026-01-01T11:00:00".into());
         p.flag = flag;
         p
     };
-    app.session.catalog.apply(Op::Batch { ops: vec![
-        Op::AddPhoto { photo: Box::new(make(raw, "INSPECT.NEF", "NEF", MediaKind::Raw, Flag::None)) },
-        Op::AddPhoto { photo: Box::new(make(jpeg, "INSPECT.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
-    ] }).unwrap();
+    app.session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "INSPECT.NEF", "NEF", MediaKind::Raw, Flag::None)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "INSPECT.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
     assert!(!app.session.catalog.settings().pairs);
     assert!(app.session.visible().contains(&raw));
     assert!(!app.session.visible().contains(&jpeg));
@@ -647,6 +652,14 @@ fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decision
     assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
     assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
     assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    h.app.run("lens.grid", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(raw), "return to Grid selects the exposure");
+    h.app.run("library.select", json!({"ids":[raw.0,jpeg.0],"active":jpeg.0})).unwrap();
+    let pair = crate::panels::compare::compare_pair(&mut h.app).unwrap();
+    assert_ne!(pair.0, pair.1);
+    assert!([pair.0, pair.1].contains(&raw));
+    assert!(![pair.0, pair.1].contains(&jpeg), "Compare and Survey don't treat the second file as another exposure");
+    assert_eq!(crate::panels::compare::survey_photos(&mut h.app), vec![raw]);
 }
 
 #[test]

@@ -2670,9 +2670,9 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
         Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
-        Dialog::ConfirmDelete { count } => {
+        Dialog::ConfirmDelete { count, .. } => {
             let what =
-                if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
+                if *count == 1 { crate::i18n::tr("this file").to_string() } else { crate::i18n::tr_format!("these {count} files", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
         }

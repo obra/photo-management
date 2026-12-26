@@ -160,7 +160,7 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
         && !imported.is_empty()
     {
         // (album.addPhotos wants a selection: the new photos are about to be it)
-        s.selection = Selection::single(PhotoId(imported[0]));
+        s.selection = Selection::single(s.catalog.shown_for(PhotoId(imported[0])));
         s.execute("album.addPhotos", &json!({"id": a, "ids": imported}))?;
         report["album"] = json!(a);
     }

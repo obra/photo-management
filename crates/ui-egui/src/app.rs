@@ -384,9 +384,21 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
-        let pairs_before = self.session.catalog.settings().pairs;
+        let view_before = self.ui.view;
         let r = self.run_command(id, params);
-        if source_before != self.session.source || pairs_before != self.session.catalog.settings().pairs {
+        // An explicitly inspected companion is an individual Detail image,
+        // not a second selected exposure when returning to a library lens.
+        if view_before == state::ViewMode::Detail
+            && self.ui.view != state::ViewMode::Detail
+            && let Some(member) = self.session.active()
+            && self.session.selection.ids.as_slice() == &[member]
+        {
+            let lead = self.session.catalog.shown_for(member);
+            if lead != member && self.session.visible_positions().contains_key(&lead) {
+                let _ = self.session.execute("library.select", &serde_json::json!({"ids":[lead.0],"active":lead.0}));
+            }
+        }
+        if source_before != self.session.source {
             crate::shell_nav::source_changed(self);
         }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
@@ -453,6 +465,12 @@ impl LightcraftApp {
 
     /// A cell's selection state now uses the engine's ordered-set lookup.
     pub(crate) fn selection_state(&self, id: lightcraft_catalog::PhotoId) -> lightcraft_engine::SelectionState {
+        if self.ui.view == state::ViewMode::Detail
+            && let Some(active) = self.session.active()
+            && self.session.catalog.shown_for(active) == id
+        {
+            return lightcraft_engine::SelectionState::Active;
+        }
         self.session.selection.state_of(id)
     }
 

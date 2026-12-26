@@ -1648,7 +1648,7 @@ impl Session {
         invalidate_reads: bool,
         preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {
-        let pairs_before = self.catalog.settings().pairs;
+        let revision_before = self.catalog.revision;
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
@@ -1793,21 +1793,29 @@ impl Session {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (replaced, preserve_faces);
-        if self.catalog.settings().pairs != pairs_before {
-            self.remap_selection_after_pairing();
+        // A newly arrived RAW may fold an already selected JPEG out of the
+        // view, independently of the file-action setting. Follow only known
+        // affected selections, not a deliberately inspected hidden companion.
+        let topology = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FILE);
+        if let Some(changed) = self.catalog.photos_changed_since(revision_before, topology)
+            && !changed.is_empty()
+        {
+            self.remap_selection_after_pairing(&changed);
         }
         Ok(applied?)
     }
 
-    fn remap_selection_after_pairing(&mut self) {
-        // A setting can fold selected JPEGs out of the grid. Retain only the
-        // actual mapped leads still visible in this exact source and filter.
-        // Never widen to a different source or select an arbitrary new target.
-        let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
+    fn remap_selection_after_pairing(&mut self, changed: &[PhotoId]) {
+        // The catalog's sorted physical delta also names the files affected by
+        // pairing. A selected companion stays exact when merely inspected;
+        // only a changed hidden target can follow its current visible lead.
+        let mapped = |id| if changed.binary_search(&id).is_ok() { self.catalog.shown_for(id) } else { id };
+        if self.selection.ids.iter().chain(self.selection.active.as_ref()).all(|&id| mapped(id) == id) {
+            return;
+        }
         let mapped_active = self.selection.active.map(mapped);
         let mut seen = HashSet::new();
         let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
-        self.refresh_view();
         self.wait_for_view();
         let positions = self.visible_positions();
         ids.retain(|id| positions.contains_key(id));
@@ -4144,9 +4152,7 @@ impl Session {
             if let Some(stop) = stops.stop_of(id.0) {
                 *stack_members.entry(stop).or_default() += 1;
             }
-            if cat.settings().pairs {
-                companions += cat.companions(*id).len();
-            }
+            companions += cat.companions(*id).len();
         }
         let photos = ids.len();
         let stacks = stack_members.values().filter(|n| **n > 1).count();
@@ -4291,6 +4297,16 @@ impl Session {
             return Ok(leads);
         }
         Ok(leads.into_iter().flat_map(|id| std::iter::once(id).chain(self.catalog.companions(id).iter().copied())).collect())
+    }
+
+    /// Physical, live targets of an implicit Delete gesture, for confirmation.
+    /// The confirmation must not proceed if this target set changes.
+    pub fn delete_gesture_targets(&mut self) -> Result<Vec<PhotoId>> {
+        let mut ids = self.gesture_files(&serde_json::json!({}))?;
+        ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| !p.deleted));
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.

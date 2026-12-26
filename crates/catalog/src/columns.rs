@@ -726,9 +726,8 @@ impl Columns {
         }
         out.restack(cat);
         Folders::follow(&mut out.folders, &out.pools.folder);
-        if cat.settings.pairs {
-            out.pair();
-        }
+        // Exposure recognition is part of the view, not a file-action preference.
+        out.pair();
         log::info!("catalog: columns of {} photos made in {:.1} ms", cat.photos.len(), t.elapsed().as_secs_f64() * 1e3);
         out
     }
@@ -1070,16 +1069,6 @@ impl Kept {
         paired.sort_unstable();
         paired.dedup();
         Some(paired)
-    }
-
-    /// The library keeps the files of a press together from now on, or apart.
-    pub(crate) fn pair_again(&mut self, together: bool) {
-        if let Some(columns) = self.columns.get_mut() {
-            columns.unpair();
-            if together {
-                columns.pair();
-            }
-        }
     }
 }
 

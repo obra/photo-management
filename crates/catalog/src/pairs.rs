@@ -307,7 +307,7 @@ impl Columns {
         self.pairs = Some(pairs);
     }
 
-    /// Find the pairs among all photos. None may be paired ([`Columns::unpair`]).
+    /// Find the pairs among all photos when constructing the derived exposure index.
     pub(crate) fn pair(&mut self) {
         let mut pairs = Pairs::default();
         let at: Vec<usize> = (0..self.chunks.len()).collect();
@@ -338,16 +338,6 @@ impl Columns {
             self.set_found(&mut pairs, f);
         }
         self.pairs = Some(pairs);
-    }
-
-    /// Every photo is one of its own.
-    pub(crate) fn unpair(&mut self) {
-        self.pairs = None;
-        for chunk in &mut self.chunks {
-            if chunk.tags.iter().any(|t| t & tag::PAIR != 0) {
-                Arc::make_mut(chunk).tags.iter_mut().for_each(|t| *t &= !tag::PAIR);
-            }
-        }
     }
 
     /// The row of the photo that is shown for the one in `row`: its raw's, or its own.

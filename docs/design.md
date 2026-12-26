@@ -77,12 +77,14 @@ Measured by `crates/catalog/examples/archive_bench.rs`, which is also how change
 
 A raw and a camera JPEG/HEIF with the same folder and stem, whose capture times agree when both are known and whose
 cameras agree when both are known, are one photo. The raw leads; the JPEG is its *companion*. This is a derived index
-(`Catalog::companion_of`, `Catalog::companions`), not a stored field. While pairing is on (the planned default once engine gestures carry both files; until then, off),
-companions are left out of every list and every count, flags/ratings/labels set on the lead are set on the companion too (one
-undo step, one sidecar, the raw's), and moves and cleanup carry both. Where an older library holds different decisions
-on the two, the lead's win, and the difference is listed once so it can be looked at. "JPEG" and "raw" in a search look
-at the companions too: a pair is both. An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never
-a companion.
+(`Catalog::companion_of`, `Catalog::companions`), not a stored field. Companions are always folded out of exposure lists and
+counts, with an explicit file list and an individual Detail inspection route. The saved `pairs` setting is a separate
+action policy: new journals link supported flags, ratings, labels and file gestures across the exposure; old journals with
+the policy off retain the original exact-file action scope. Changing the policy never separates the visible exposure or
+rewrites prior decisions. Mixed file decisions remain inspectable; implicit Cull proposals leave conflicting flags alone.
+A frozen run records exact exposure membership and action policy, and an older or changed scope must be restarted explicitly
+when the membership cannot be proved unchanged. "JPEG" and "raw" in a search look at the companions too: a pair is both.
+An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never a companion.
 
 ### 4.3 Stops
 

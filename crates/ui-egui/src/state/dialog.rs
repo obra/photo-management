@@ -481,6 +481,10 @@ pub enum Dialog {
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default)]
+        library: u64,
     },
     /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
     EmptyRecentlyDeleted {

@@ -1924,9 +1924,6 @@ impl Catalog {
                     return Err(CatalogError::Invalid("a stack can pause for a minute at most".into()));
                 }
                 let old = std::mem::replace(&mut self.settings, settings);
-                if old.pairs != settings.pairs {
-                    self.kept.pair_again(settings.pairs);
-                }
                 Op::SetLibrarySettings { settings: old }
             }
             Op::SetXmpIntent { id, expected, value } => {
