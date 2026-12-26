@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(crate) struct State {
     pub open: bool,
+    explicit_in_cull: bool,
     generation: Option<u64>,
     state: Value,
     last_notified: Option<(u64, String)>,
@@ -59,7 +60,9 @@ impl State {
     }
 }
 fn error(app: &mut LightcraftApp, error: String) {
-    app.import_shell.open = true;
+    if app.ui.view != crate::state::ViewMode::Cull {
+        app.import_shell.open = true;
+    }
     app.import_shell.message = Some(error);
 }
 fn paths(p: &Value) -> Result<Option<Vec<String>>, String> {
@@ -83,6 +86,7 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "view.importActivity" {
         sync_generation(app);
         app.import_shell.open = true;
+        app.import_shell.explicit_in_cull = app.ui.view == crate::state::ViewMode::Cull;
         refresh_history(app, None);
         return Some(Ok(json!({"open":true})));
     }
@@ -121,11 +125,16 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             return Some(Err("Choose one earlier Teststrip catalog".into()));
         }
         app.import_shell.open = true;
+        app.import_shell.explicit_in_cull = app.ui.view == crate::state::ViewMode::Cull;
         return Some(start_legacy(app, paths[0].clone(), false, None).map(|_| json!({"preview":true,"running":true})));
     }
     let result = app.session.execute("ingest.start", &json!({"paths":paths})).map_err(|e| e.to_string());
     if let Ok(state) = &result {
-        app.import_shell.open = true;
+        // An import started in Cull belongs in its status strip. Do not pop a
+        // second window in front of the photo unless the person opens details.
+        if app.ui.view != crate::state::ViewMode::Cull {
+            app.import_shell.open = true;
+        }
         app.import_shell.state = state.clone();
         app.import_shell.message = None;
         command_completed(app, "ingest.start");
@@ -362,8 +371,52 @@ enum Action {
     Legacy(String, bool, Option<Value>),
     CancelLegacy,
 }
+pub(crate) struct DockStatus {
+    pub text: String,
+    pub attention: bool,
+}
+
+/// Compact engine-backed import state, including a hidden dialog's errors or
+/// pending preview. A completed successful import need not occupy the strip.
+pub(crate) fn dock_status(app: &LightcraftApp) -> Option<DockStatus> {
+    let state = &app.import_shell;
+    if state.generation != Some(app.session.library_generation()) {
+        return None;
+    }
+    let message = |text: String, attention| Some(DockStatus { text, attention });
+    if state.message.is_some() {
+        return message(tr("Import needs attention").into(), true);
+    }
+    if state.legacy_running() {
+        return message(tr("Reading earlier catalog").into(), false);
+    }
+    if state.legacy.as_ref().is_some_and(|legacy| legacy.report["preview"] == true) {
+        return message(tr("Review earlier catalog").into(), true);
+    }
+    let now = &state.state;
+    if now["active"] == true {
+        let paused = now["status"] == "paused";
+        let attention = paused || count(now, "refused") > 0 || count(now, "unreadableFolders") > 0;
+        let text = if paused { tr("Import paused").to_owned() } else { tr_format!("Import · {n} added", n = count(now, "added")) };
+        return message(text, attention);
+    }
+    if let Some(last) = now.get("last")
+        && (last["canResume"] == true || count(last, "refused") > 0 || count(last, "unreadableFolders") > 0)
+    {
+        return message(tr("Review last import").into(), true);
+    }
+    None
+}
+
 pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     poll(app, ctx);
+    if app.ui.view == crate::state::ViewMode::Cull {
+        if !app.import_shell.explicit_in_cull {
+            app.import_shell.open = false;
+        }
+    } else {
+        app.import_shell.explicit_in_cull = false;
+    }
     if !app.import_shell.open {
         return;
     }
@@ -374,11 +427,16 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Window::new(tr("Import activity"))
         .id(egui::Id::unique("import-shell"))
         .open(&mut open)
-        .default_width(600.0)
-        .max_width(760.0)
+        .default_width(520.0)
+        .max_width(680.0)
+        .collapsible(false)
+        .resizable(true)
+        .frame(egui::Frame::window(&ctx.style()).fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).inner_margin(egui::Margin::same(14)))
         .max_height((ctx.content_rect().height() - 80.0).max(240.0))
         .vscroll(true)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            crate::widgets::announce_region(ui, egui::accesskit::Role::Region, tr("Import activity"));
             ui.horizontal_wrapped(|ui| {
                 if button(ui, "addFolders", "Add folders in place…", "Add all photos under a folder without moving or copying") {
                     action = Some(Action::Command("file.addInPlaceFolder", json!({})));
@@ -396,8 +454,16 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             ui.separator();
             let now = &state.state;
             if now["active"] == true {
-                ui.heading(if now["status"] == "paused" { tr("Paused") } else { tr("Adding photos in place") });
+                let paused = now["status"] == "paused";
+                ui.heading(if paused { tr("Import paused") } else { tr("Adding photos in place") });
                 summary(ui, now);
+                let found = count(now, "found");
+                let waiting = count(now, "waiting");
+                let fraction = (now["walking"] == false && found > 0).then(|| (found.saturating_sub(waiting) as f64 / found as f64) as f32);
+                if fraction.is_some() || !paused {
+                    let response = crate::progress::Progress::new(fraction).dimmed(paused).show_with_refresh(ui, crate::progress::BACKGROUND_REFRESH);
+                    crate::widgets::screen_reader_name(ui.ctx(), response.id, tr("Import progress"));
+                }
                 ui.horizontal(|ui| {
                     if now["status"] == "paused" {
                         if button(ui, "resume", "Resume", "Continue reading the paused import") {
@@ -418,25 +484,43 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 } else if now["walking"] == true {
                     ui.label(tr("Still looking through folders. Total not known yet."));
                 }
+                let stuck_folders = now["stuckFolders"].as_array().map_or(0, Vec::len);
+                let stuck_files = now["drives"].as_array().into_iter().flatten().map(|d| d["stuck"].as_array().map_or(0, Vec::len)).sum::<usize>();
+                if stuck_folders + stuck_files > 0 {
+                    ui.colored_label(t.caution, tr_format!("Waiting on {n} files or folders", n = stuck_folders + stuck_files));
+                }
                 if let Some(drives) = now["drives"].as_array() {
-                    for d in drives.iter().take(32) {
-                        ui.label(tr_format!(
-                            "{name}: {waiting} waiting, {reading} reading",
-                            name = d["name"].as_str().unwrap_or(""),
-                            waiting = count(d, "waiting"),
-                            reading = count(d, "reading")
-                        ));
-                        if let Some(stuck) = d["stuck"].as_array() {
-                            for file in stuck.iter().take(10) {
-                                ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = file["path"].as_str().unwrap_or("")));
+                    egui::CollapsingHeader::new(tr_format!("Drive details ({n})", n = drives.len()))
+                        .id_salt("import-activity-drives")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for d in drives.iter().take(32) {
+                                ui.label(tr_format!(
+                                    "{name}: {waiting} waiting, {reading} reading",
+                                    name = d["name"].as_str().unwrap_or(""),
+                                    waiting = count(d, "waiting"),
+                                    reading = count(d, "reading")
+                                ));
+                                if let Some(stuck) = d["stuck"].as_array() {
+                                    for file in stuck.iter().take(10) {
+                                        ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = file["path"].as_str().unwrap_or("")));
+                                    }
+                                }
                             }
-                        }
-                    }
+                            if let Some(stuck) = now["stuckFolders"].as_array() {
+                                for folder in stuck.iter().take(32) {
+                                    ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = folder["path"].as_str().unwrap_or("")));
+                                }
+                            }
+                        });
                 }
             } else if let Some(last) = now.get("last") {
                 ui.heading(tr("Last import"));
                 summary(ui, last);
                 ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
+                if let Some(why) = last["why"].as_str().filter(|why| !why.is_empty()) {
+                    ui.colored_label(t.caution, why);
+                }
                 let id = count(last, "id");
                 if last["canResume"] == true
                     && id != 0
@@ -498,15 +582,20 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         action = Some(Action::Legacy(legacy.path.clone(), !legacy.update, None));
                     }
                     if let Some(details) = v["details"].as_array() {
-                        for d in details.iter().take(200) {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(d["action"].as_str().unwrap_or(""));
-                                ui.label(d["path"].as_str().or_else(|| d["name"].as_str()).unwrap_or(""));
-                                if let Some(reason) = d["reason"].as_str() {
-                                    ui.colored_label(t.caution, reason);
+                        egui::CollapsingHeader::new(tr_format!("Preview entries ({n})", n = count(v, "detailsCount")))
+                            .id_salt("import-legacy-details")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                for d in details.iter().take(200) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(d["action"].as_str().unwrap_or(""));
+                                        ui.label(d["path"].as_str().or_else(|| d["name"].as_str()).unwrap_or(""));
+                                        if let Some(reason) = d["reason"].as_str() {
+                                            ui.colored_label(t.caution, reason);
+                                        }
+                                    });
                                 }
                             });
-                        }
                     }
                     if count(v, "detailsCount") > 200 {
                         ui.label(tr("Showing the first 200 report entries; totals include all records."));
@@ -532,26 +621,33 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if button(ui, "history", "Refresh history", "Read saved import receipts") {
                 action = Some(Action::History(None));
             }
-            for row in state.history.iter().take(100) {
-                let id = count(row, "id");
-                ui.group(|ui| {
-                    ui.label(tr_format!("Import {id}: {status}", id = id, status = tr(row["status"].as_str().unwrap_or(""))));
-                    summary(ui, row);
-                    ui.horizontal_wrapped(|ui| {
-                        if row["canResume"] == true && button(ui, &format!("resume:{id}"), "Resume", "Continue this interrupted import") {
-                            action = Some(Action::Command("ingest.resume", json!({"id":id})));
-                        }
-                        if row["status"] == "finished"
-                            && (count(row, "refused") > 0 || count(row, "unreadableFolders") > 0)
-                            && button(ui, &format!("retry:{id}"), "Retry refused", "Retry only refused files and folders")
-                        {
-                            action = Some(Action::Command("ingest.retry", json!({"id":id})));
-                        }
-                        if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
-                            action = Some(Action::History(u32::try_from(id).ok()));
+            if !state.history.is_empty() {
+                egui::CollapsingHeader::new(tr_format!("Saved imports ({n})", n = state.history.len()))
+                    .id_salt("import-activity-history")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for row in state.history.iter().take(100) {
+                            let id = count(row, "id");
+                            ui.group(|ui| {
+                                ui.label(tr_format!("Import {id}: {status}", id = id, status = tr(row["status"].as_str().unwrap_or(""))));
+                                summary(ui, row);
+                                ui.horizontal_wrapped(|ui| {
+                                    if row["canResume"] == true && button(ui, &format!("resume:{id}"), "Resume", "Continue this interrupted import") {
+                                        action = Some(Action::Command("ingest.resume", json!({"id":id})));
+                                    }
+                                    if row["status"] == "finished"
+                                        && (count(row, "refused") > 0 || count(row, "unreadableFolders") > 0)
+                                        && button(ui, &format!("retry:{id}"), "Retry refused", "Retry only refused files and folders")
+                                    {
+                                        action = Some(Action::Command("ingest.retry", json!({"id":id})));
+                                    }
+                                    if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
+                                        action = Some(Action::History(u32::try_from(id).ok()));
+                                    }
+                                });
+                            });
                         }
                     });
-                });
             }
             if let Some(receipt) = &state.receipt {
                 ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
@@ -576,6 +672,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
         });
     app.import_shell.open = open;
+    if !open {
+        app.import_shell.explicit_in_cull = false;
+    }
     match action {
         Some(Action::Command(id, p)) => match app.run(id, p) {
             Ok(_) => {}

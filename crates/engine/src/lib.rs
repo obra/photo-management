@@ -1204,6 +1204,7 @@ impl Session {
                     | "ingest.pause"
                     | "ingest.resume"
                     | "ingest.cancel"
+                    | "activity.cancel"
                     | "edit.undo"
                     | "edit.redo"
                     | "library.save"

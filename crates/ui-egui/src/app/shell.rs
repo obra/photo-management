@@ -161,6 +161,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| {
                 if app.ui.view == crate::state::ViewMode::Cull {
+                    // Reserve inside the framework's actual body, not its
+                    // whole-window mount: no overlay on the photo or controls.
+                    let interactive = !crate::panels::notices::blocks_input(app)
+                        && !crate::library_open::blocks_input(app)
+                        && !crate::panels::library_problem::blocks_dialog_input(app)
+                        && app.ui.dialog.is_none();
+                    crate::panels::activity::cull_dock(app, ui, interactive);
                     crate::panels::cull::show(app, ui);
                 } else {
                     crate::docking::show(app, ui);
