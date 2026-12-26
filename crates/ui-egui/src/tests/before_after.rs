@@ -616,6 +616,9 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
     h.app.ui.view = ViewMode::Detail;
     h.app.ui.before_after = BeforeAfter::Split;
+    // The request above painted the Off mode. Observe a new wipe frame rather than
+    // allowing step_until's initial predicate to accept that earlier full-canvas error.
+    h.step();
     let error_shape = |h: &Headless| {
         h.view.shapes.iter().find_map(|c| match &c.shape {
             egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => Some(t.visual_bounding_rect()),
@@ -644,6 +647,10 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
         })
         .collect();
     assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}; text geometry {shapes:?}");
+    assert!(
+        !shapes.is_empty() && shapes.iter().all(|shape| after_side.expand(0.5).contains_rect(shape.0)),
+        "the matching error paint is also clipped to After: {shapes:?}"
+    );
 }
 
 /// Review of #3993: a wipe (Split, Top/Bottom wipe) drew the edited After view across the whole canvas and covered

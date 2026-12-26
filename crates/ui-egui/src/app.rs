@@ -706,8 +706,9 @@ impl LightcraftApp {
                     .map(|d| d.crop.aspect.map_or(serde_json::json!("free"), |(w, h)| serde_json::json!([w as f64 / 100.0, h as f64 / 100.0])))
             };
         }
-        if r.is_ok() && id == "library.toggleFilters" {
-            // the search field shows the text filter: empty while the filters are off, back with them
+        if r.is_ok() && (id == "library.toggleFilters" || (id == "library.filter" && params.get("text").is_some())) {
+            // Explicit text-filter commands (including search chips and external callers) own
+            // the displayed search text. Other filter controls do not overwrite an in-progress draft.
             self.ui.search = self.session.filter.text.clone();
         }
         if r.is_ok() && id == "library.clearFilter" {

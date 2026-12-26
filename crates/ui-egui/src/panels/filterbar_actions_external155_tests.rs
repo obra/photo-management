@@ -27,8 +27,7 @@ fn filtered(width: f32) -> (Headless, Vec<u64>) {
     let all = visible(&mut h);
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [102]}}));
     ask(&mut h, "engine.execute", json!({"command": "library.filter", "params": {"kind": "raw", "rating": 3, "text": "fixture"}}));
-    h.app.ui.search = "fixture".into();
-    h.step();
+    assert_eq!(h.app.ui.search, "fixture", "the real filter command synchronizes search");
     assert_eq!(visible(&mut h), vec![102]);
     assert_eq!(h.app.ui.search, "fixture");
     (h, all)
@@ -36,23 +35,36 @@ fn filtered(width: f32) -> (Headless, Vec<u64>) {
 
 /// Press and release on separate frames: the SDK must not run the action on press, or run twice on release.
 fn pointer(h: &mut Headless, widget: &str, before_release: impl Fn(&Headless)) {
+    // This test exercises press/release semantics, not a pending worker's geometry.
+    // The separate asynchronous rect test covers the worker transition itself.
+    assert!(
+        h.step_until(std::time::Duration::from_secs(20), |h| {
+            h.app.widgets.iter().any(|(w, _)| w == "search:remove:0") && h.app.widgets.iter().any(|(w, _)| w == "account:hidden")
+        }),
+        "actual current search and source counts arrive"
+    );
+    let before = response(h, widget);
     let at = h.app.widgets.iter().find(|(id, _)| id == widget).unwrap().1.center();
-    h.app.synthetic.push(egui::Event::PointerMoved(at));
+    assert!(
+        before.enabled()
+            && before.sense.senses_click()
+            && crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, widget), at),
+        "real target {widget} rect {:?} hit {:?} at {at:?}",
+        before.rect,
+        before.interact_rect
+    );
+    h.events.push(egui::Event::PointerMoved(at));
     h.step();
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
+    let moved = response(h, widget);
+    assert_eq!((moved.id, moved.rect), (before.id, before.rect), "hover cannot move or retarget {widget}");
+    assert!(crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, widget), at), "hovered target stays visible");
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     h.step();
+    let pressed = response(h, widget);
+    assert_eq!((pressed.id, pressed.rect), (before.id, before.rect), "press stays on its original target");
+    assert!(pressed.is_pointer_button_down_on(), "the real button {widget} owns the held press at {at:?}");
     before_release(h);
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.step();
     h.step();
 }

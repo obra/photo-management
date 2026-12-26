@@ -102,7 +102,7 @@ fn filter_kind_real_input_apply_cancel_no_match_and_clear_exact_identities() {
         ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [102]}}));
         // Clear must clear the complete filter and the search field, not only this picker.
         ask(&mut h, "engine.execute", json!({"command": "library.filter", "params": {"rating": 3, "text": "fixture"}}));
-        h.app.ui.search = "fixture".into();
+        assert_eq!(h.app.ui.search, "fixture", "the real text command synchronizes the search field");
         let before = visible(&mut h);
         assert_eq!(before.len(), 2);
         assert!(before.contains(&101) && before.contains(&102));
