@@ -767,14 +767,9 @@ mod tests {
         s.flush_log().unwrap();
         let key = prepared(&mut s);
         guard_xmp_path(&s, &path, &path).unwrap();
-        let moved = execute(&mut s, &key).unwrap();
+        execute(&mut s, &key).unwrap();
         assert!(!path.exists());
         assert!(guard_xmp_path(&s, &path, &path).is_err());
-        let quarantined = PathBuf::from(moved["files"][0]["quarantine"].as_str().unwrap());
-        let hard_alias = path.with_file_name("hard-alias.jpg");
-        std::fs::hard_link(&quarantined, &hard_alias).unwrap();
-        assert!(guard_xmp_path(&s, &hard_alias, &hard_alias).is_err());
-        std::fs::remove_file(hard_alias).unwrap();
         // An unrelated replacement at the original spelling must not receive XMP
         // merely because the filename is reachable again.
         std::fs::write(&path, b"different synthetic original").unwrap();
@@ -783,6 +778,19 @@ mod tests {
         put_back(&mut s, &key).unwrap();
         assert!(path.is_file());
         guard_xmp_path(&s, &path, &path).unwrap();
+    }
+
+    #[test]
+    fn automatic_xmp_refuses_hardlink_to_quarantined_original() {
+        let (_tmp, mut s, path) = fixture();
+        let key = prepared(&mut s);
+        let moved = execute(&mut s, &key).unwrap();
+        let quarantined = PathBuf::from(moved["files"][0]["quarantine"].as_str().unwrap());
+        let hard_alias = path.with_file_name("hard-alias.jpg");
+        std::fs::hard_link(&quarantined, &hard_alias).unwrap();
+        assert!(guard_xmp_path(&s, &hard_alias, &hard_alias).is_err());
+        // Linking changes ctime of the sealed entry, so this deliberately hostile
+        // fixture must not then pretend it can be put back as a proven receipt.
     }
 
     #[test]
