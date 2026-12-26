@@ -794,6 +794,8 @@ pub struct Session {
     /// Prefix of the unwritten log already considered for automatic XMP.
     /// Suppressed records may have no intent marker; never stage them anew.
     xmp_log_staged: usize,
+    // Exact pending record positions carrying only a qualified preview interpretation update.
+    xmp_safe_preview_reload: std::collections::BTreeMap<usize, std::collections::BTreeSet<PhotoId>>,
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
@@ -1098,6 +1100,7 @@ impl Session {
             journal: Vec::new(),
             pending_log: Vec::new(),
             xmp_log_staged: 0,
+            xmp_safe_preview_reload: Default::default(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             trash: std::sync::Arc::new(trash::SystemBin),
@@ -1519,6 +1522,7 @@ impl Session {
         if album_order.is_some() {
             self.end_interaction()?;
         }
+        let safe_preview = if label == "Reload Changed Files" { self.safe_preview_reload_content(&op) } else { Default::default() };
         let fwd = op.clone();
         let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
@@ -1530,6 +1534,9 @@ impl Session {
         };
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
+        if failure.is_none() && !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -2163,6 +2170,7 @@ impl Session {
             Some(at) => {
                 self.pending_log.truncate(at);
                 self.xmp_log_staged = self.xmp_log_staged.min(at);
+                self.xmp_safe_preview_reload.retain(|index, _| *index < at);
             }
             None => self.pending_log.push(e.op),
         }
@@ -2217,6 +2225,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         ingest::undo::prepare(self, &mut e);
         let album_order = self.album_removal_order(&e.op);
+        let safe_preview = if e.label == "Reload Changed Files" { self.safe_preview_reload_content(&e.op) } else { Default::default() };
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2238,6 +2247,9 @@ impl Session {
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
+        if !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -2359,6 +2371,7 @@ impl Session {
             self.redo.push(e);
             return Err(err);
         }
+        let safe_preview = if e.label == "Reload Changed Files" { self.safe_preview_reload_content(&e.op) } else { Default::default() };
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2381,6 +2394,9 @@ impl Session {
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
+        if !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(e.op);
         #[cfg(not(target_arch = "wasm32"))]
         let undo = ingest::undo::redone(self, e.ingest, undo);
@@ -2574,6 +2590,7 @@ impl Session {
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
         self.xmp_log_staged = 0;
+        self.xmp_safe_preview_reload.clear();
         std::mem::take(&mut self.pending_log)
     }
 

@@ -222,7 +222,8 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     let mut h = grid(ViewMode::SquareGrid);
     let top = PhotoId(2001);
     let sid = StackId(21);
-    let collapsed = |h: &Headless| h.app.session.catalog.stack(sid).unwrap().collapsed;
+    let saved_default = h.app.session.catalog.stack(sid).unwrap().collapsed;
+    let collapsed = |h: &Headless| h.app.session.stack_collapsed(sid).unwrap();
     select(&mut h, top);
     let r = h.request("engine.execute", json!({"command": "stack.toggle", "params": {"ids": [top.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -248,6 +249,7 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     click_at(&mut h, badge);
     h.settle(SETTLE);
     assert!(!collapsed(&h), "a single click toggles it");
+    assert_eq!(h.app.session.catalog.stack(sid).unwrap().collapsed, saved_default, "saved stack default unchanged");
 }
 
 #[test]
@@ -265,7 +267,12 @@ fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
     let r = h.request("ui.clickWidget", json!({"id": format!("stack:{}", top.0)}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(h.app.session.catalog.stack_of(top).unwrap().collapsed, "a click on an unselected stack's badge toggles it");
+    assert_eq!(
+        h.app.session.stack_collapsed(h.app.session.catalog.stack_of(top).unwrap().id),
+        Some(true),
+        "a click on an unselected stack's badge toggles it"
+    );
+    assert!(!h.app.session.catalog.stack_of(top).unwrap().collapsed, "saved stack default remains open");
     assert_eq!((h.app.session.selection.ids.to_vec(), h.app.session.selection.active), (vec![loose], Some(loose)), "and leaves the selection alone");
 }
 

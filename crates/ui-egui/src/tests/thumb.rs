@@ -73,12 +73,14 @@ fn the_filmstrip_stack_badge_toggles_its_stack_like_the_grid_s() {
     run(&mut h, "stack.group", json!({"ids": [ids[0].0, ids[1].0], "collapsed": false}));
     h.request("ui.set", json!({"view": "detail"}), T);
     h.settle(SETTLE);
-    let collapsed = |h: &Headless| h.app.session.catalog.stack_of(ids[0]).map(|s| s.collapsed);
+    let sid = h.app.session.catalog.stack_of(ids[0]).unwrap().id;
+    let collapsed = |h: &Headless| h.app.session.stack_collapsed(sid);
     assert_eq!(collapsed(&h), Some(false));
     let r = h.request("ui.clickWidget", json!({"id": format!("film:stack:{}", ids[0].0)}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(collapsed(&h), Some(true), "a click on the filmstrip's badge collapses the stack");
+    assert!(!h.app.session.catalog.stack(sid).unwrap().collapsed, "saved default unchanged");
 }
 
 #[test]

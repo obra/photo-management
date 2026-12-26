@@ -630,7 +630,20 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
     let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
     let after_side = crate::region::window_clip(BeforeAfter::Split, false, canvas, canvas, img);
     let text = error_shape(&h).expect("the error is painted");
-    assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}");
+    assert_eq!(h.app.ui.before_after, BeforeAfter::Split, "still in the requested wipe");
+    // Include the actual clip/galley geometry if the error is ever painted outside again.
+    let shapes: Vec<_> = h
+        .view
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => {
+                Some((c.clip_rect, t.pos, t.galley.job.wrap.max_width, t.galley.rows.len(), t.galley.rect, t.visual_bounding_rect()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}; text geometry {shapes:?}");
 }
 
 /// Review of #3993: a wipe (Split, Top/Bottom wipe) drew the edited After view across the whole canvas and covered

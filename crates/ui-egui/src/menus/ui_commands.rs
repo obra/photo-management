@@ -59,12 +59,12 @@ pub fn language_from_command(id: &str) -> Option<crate::i18n::Locale> {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
-    ("lens.cull", "Cull Lens", Some("Cmd+1"), "View"),
-    ("lens.grid", "Grid Lens", Some("Cmd+2"), "View"),
-    ("lens.loupe", "Loupe Lens", Some("Cmd+3"), "View"),
-    ("lens.compare", "Compare Lens", Some("Cmd+4"), "View"),
-    ("lens.map", "Map Lens", Some("Cmd+5"), "View"),
-    ("lens.people", "People Lens", Some("Cmd+6"), "View"),
+    ("lens.cull", "Cull Lens", Some("Cmd+1"), "View>Lenses"),
+    ("lens.grid", "Grid Lens", Some("Cmd+2"), "View>Lenses"),
+    ("lens.loupe", "Loupe Lens", Some("Cmd+3"), "View>Lenses"),
+    ("lens.compare", "Compare Lens", Some("Cmd+4"), "View>Lenses"),
+    ("lens.map", "Map Lens", Some("Cmd+5"), "View>Lenses"),
+    ("lens.people", "People Lens", Some("Cmd+6"), "View>Lenses"),
     ("archive.open", "Archive", None, "View"),
     ("ui.dock", "Arrange Panel", None, ""),
     ("ui.dock.reset", "Reset Panel Layout", None, "Window"),
@@ -138,14 +138,14 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.beforeAfterTopBottom", "Before/After Top/Bottom", Some("Alt+Y"), "View>Before/After"),
     ("view.beforeAfterSplitTopBottom", "Before/After Split Top/Bottom", Some("Alt+Shift+Y"), "View>Before/After"),
     ("view.showOriginal", "Show Original", Some("\\"), "View>Before/After"),
-    ("view.zoomFit", "Zoom to Fit", Some("Cmd+0"), "View"),
-    ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View"),
-    ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View"),
+    ("view.zoomFit", "Zoom to Fit", Some("Cmd+0"), "View>Zoom"),
+    ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View>Zoom"),
+    ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
     ("view.clickZoom", "Click Zoom Ratio", None, ""),
     ("view.navigate", "Set Image Zoom and Pan", None, ""),
-    ("view.zoomIn", "Zoom In", Some("Cmd+="), "View"),
-    ("view.zoomOut", "Zoom Out", Some("Cmd+-"), "View"),
+    ("view.zoomIn", "Zoom In", Some("Cmd+="), "View>Zoom"),
+    ("view.zoomOut", "Zoom Out", Some("Cmd+-"), "View>Zoom"),
     // Library grids only (Photo Grid, Square Grid, People): the bottom-bar slider's step by key
     ("view.thumbSizeUp", "Increase Grid Thumbnail Size", Some("="), "View"),
     ("view.importThumbSize", "Import Thumbnail Size", None, ""),
