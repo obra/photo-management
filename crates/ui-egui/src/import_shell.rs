@@ -349,6 +349,12 @@ fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
         false
     }
 }
+fn register_disclosure(ui: &egui::Ui, id: &str, response: &egui::Response) {
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        crate::widgets::register_response(format!("importShell:{id}"), response.rect, response);
+    }
+}
+
 fn summary(ui: &mut egui::Ui, v: &Value) {
     ui.label(tr_format!(
         "{found} found  •  {added} added  •  {here} already here  •  {refused} refused",
@@ -396,8 +402,18 @@ pub(crate) fn dock_status(app: &LightcraftApp) -> Option<DockStatus> {
     let now = &state.state;
     if now["active"] == true {
         let paused = now["status"] == "paused";
-        let attention = paused || count(now, "refused") > 0 || count(now, "unreadableFolders") > 0;
-        let text = if paused { tr("Import paused").to_owned() } else { tr_format!("Import · {n} added", n = count(now, "added")) };
+        let stalled = now["stuckFolders"].as_array().is_some_and(|items| !items.is_empty())
+            || now["drives"]
+                .as_array()
+                .is_some_and(|drives| drives.iter().any(|d| d["answers"] == false || d["stuck"].as_array().is_some_and(|items| !items.is_empty())));
+        let attention = paused || stalled || count(now, "refused") > 0 || count(now, "unreadableFolders") > 0;
+        let text = if paused {
+            tr("Import paused").to_owned()
+        } else if stalled {
+            tr("Import waiting on a drive").to_owned()
+        } else {
+            tr_format!("Import · {n} added", n = count(now, "added"))
+        };
         return message(text, attention);
     }
     if let Some(last) = now.get("last")
@@ -417,7 +433,12 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else {
         app.import_shell.explicit_in_cull = false;
     }
-    if !app.import_shell.open {
+    if !app.import_shell.open
+        || crate::panels::notices::blocks_input(app)
+        || crate::library_open::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || app.ui.dialog.is_some()
+    {
         return;
     }
     let mut action = None;
@@ -432,7 +453,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(true)
         .frame(egui::Frame::window(&ctx.style()).fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).inner_margin(egui::Margin::same(14)))
-        .max_height((ctx.content_rect().height() - 80.0).max(240.0))
+        .max_height((ctx.content_rect().height() - 64.0).max(80.0).min(ctx.content_rect().height()))
         .vscroll(true)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -476,13 +497,13 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         action = Some(Action::ActiveControl("ingest.cancel", count(now, "id")));
                     }
                 });
-                if let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+                if !paused && let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
                     ui.label(tr_format!("{speed:.1} photos/second", speed = speed));
                 }
                 if let Some(secs) = now["secondsLeft"].as_u64() {
                     ui.label(tr_format!("About {secs} seconds left", secs = secs));
                 } else if now["walking"] == true {
-                    ui.label(tr("Still looking through folders. Total not known yet."));
+                    ui.label(tr(if paused { "Total not known yet." } else { "Still looking through folders. Total not known yet." }));
                 }
                 let stuck_folders = now["stuckFolders"].as_array().map_or(0, Vec::len);
                 let stuck_files = now["drives"].as_array().into_iter().flatten().map(|d| d["stuck"].as_array().map_or(0, Vec::len)).sum::<usize>();
@@ -490,7 +511,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     ui.colored_label(t.caution, tr_format!("Waiting on {n} files or folders", n = stuck_folders + stuck_files));
                 }
                 if let Some(drives) = now["drives"].as_array() {
-                    egui::CollapsingHeader::new(tr_format!("Drive details ({n})", n = drives.len()))
+                    let disclosure = egui::CollapsingHeader::new(tr_format!("Drive details ({n})", n = drives.len()))
                         .id_salt("import-activity-drives")
                         .default_open(false)
                         .show(ui, |ui| {
@@ -513,6 +534,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                                 }
                             }
                         });
+                    register_disclosure(ui, "drivesDisclosure", &disclosure.header_response);
                 }
             } else if let Some(last) = now.get("last") {
                 ui.heading(tr("Last import"));
@@ -527,6 +549,13 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     && button(ui, "resumeLast", "Resume this import", "Continue the cancelled or interrupted import where it stopped")
                 {
                     action = Some(Action::Command("ingest.resume", json!({"id":id})));
+                }
+                if last["status"] == "finished"
+                    && id != 0
+                    && (count(last, "refused") > 0 || count(last, "unreadableFolders") > 0)
+                    && button(ui, "retryLast", "Retry refused files", "Retry only refused files and unreadable folders from this receipt")
+                {
+                    action = Some(Action::Command("ingest.retry", json!({"id":id})));
                 }
                 if last["status"] == "finished"
                     && count(last, "added") > 0
@@ -582,7 +611,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         action = Some(Action::Legacy(legacy.path.clone(), !legacy.update, None));
                     }
                     if let Some(details) = v["details"].as_array() {
-                        egui::CollapsingHeader::new(tr_format!("Preview entries ({n})", n = count(v, "detailsCount")))
+                        let disclosure = egui::CollapsingHeader::new(tr_format!("Preview entries ({n})", n = count(v, "detailsCount")))
                             .id_salt("import-legacy-details")
                             .default_open(false)
                             .show(ui, |ui| {
@@ -594,6 +623,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                                             ui.colored_label(t.caution, reason);
                                         }
                                     });
+                                    register_disclosure(ui, "legacyDisclosure", &disclosure.header_response);
                                 }
                             });
                     }
@@ -622,7 +652,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 action = Some(Action::History(None));
             }
             if !state.history.is_empty() {
-                egui::CollapsingHeader::new(tr_format!("Saved imports ({n})", n = state.history.len()))
+                let disclosure = egui::CollapsingHeader::new(tr_format!("Saved imports ({n})", n = state.history.len()))
                     .id_salt("import-activity-history")
                     .default_open(false)
                     .show(ui, |ui| {
@@ -648,6 +678,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                             });
                         }
                     });
+                register_disclosure(ui, "historyDisclosure", &disclosure.header_response);
             }
             if let Some(receipt) = &state.receipt {
                 ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
