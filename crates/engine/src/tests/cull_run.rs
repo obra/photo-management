@@ -493,6 +493,31 @@ fn late_hidden_companion_pick_is_synced_and_not_rejected_by_sibling_commit() {
     assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 0);
     call(&mut s, "edit.redo", json!({}));
     assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 1);
+
+    // Mixed Reject + None is undecided, not permission to overwrite either
+    // file on an implicit stage or board decision.
+    call(&mut s, "edit.undo", json!({}));
+    s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["plan"]["rejected"], json!([c.0]));
+    assert_eq!(state["plan"]["leftOut"], json!([raw.0]));
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
+    call(&mut s, "edit.undo", json!({}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"restart":true}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    let frames = board["rows"][0]["frames"].clone();
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    let outcome = call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[raw.0]}]}));
+    assert_eq!(outcome["leftAlone"], json!([0]));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[a.0]}]}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Pick, Flag::Reject));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
 }
 
 #[test]
