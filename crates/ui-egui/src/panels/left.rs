@@ -129,7 +129,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
             }
-            crate::shell_nav::import_sources(app,ui);
+            import_source_rows(app, ui);
             if src == LibrarySource::Missing && missing > 0 && kde_mount {
                 ui.scope(|ui| {
                     ui.set_max_width(viewport.width());

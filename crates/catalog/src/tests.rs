@@ -2022,3 +2022,20 @@ fn file_facts_and_stop_hints_undo_exactly() {
     }
     assert_eq!(*c.photo(id).unwrap(), before);
 }
+
+#[test]
+fn editing_with_a_worker_snapshot_only_copies_the_touched_photo_block() {
+    let mut c = Catalog::new();
+    let one = PhotoId(1);
+    let other = PhotoId(8192);
+    for id in [one, other] {
+        let p = Photo::new(id, Source::Demo { scene: 1 }, "test.jpg", "JPEG", 4, 3, "2026-01-01");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let snapshot = c.clone();
+    assert_eq!(Arc::strong_count(c.photo(other).unwrap()), 1);
+    c.apply(Op::SetFlag { id: one, flag: Flag::Pick }).unwrap();
+    assert_eq!(snapshot.photo(one).unwrap().flag, Flag::None);
+    assert_eq!(c.photo(one).unwrap().flag, Flag::Pick);
+    assert_eq!(Arc::strong_count(c.photo(other).unwrap()), 1, "untouched photo block remains shared without cloning every Arc<Photo>");
+}

@@ -1058,7 +1058,7 @@ impl Kept {
 
     /// Bring the rows of the photos an op touched up to date with `photos`. Gives the photos that are paired otherwise now;
     /// `None` when that is not known, as the columns have to be made anew.
-    pub(crate) fn settle(&mut self, photos: &std::collections::BTreeMap<PhotoId, Arc<Photo>>) -> Option<Vec<PhotoId>> {
+    pub(crate) fn settle(&mut self, photos: &crate::photo_map::PhotoMap) -> Option<Vec<PhotoId>> {
         let mut paired = Vec::new();
         for id in std::mem::take(&mut self.stale) {
             let columns = self.columns.get_mut()?;

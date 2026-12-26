@@ -318,7 +318,7 @@ fn count(v: &Value, key: &str) -> u64 {
     v[key].as_u64().unwrap_or(0)
 }
 fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
-    let shown = Button::new(tr(label)).id_salt(id).tooltip(tr(tip)).show(ui);
+    let shown = Button::new(tr(label).to_owned()).id_salt(id).tooltip(tr(tip).to_owned()).show(ui);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         crate::widgets::register_response(format!("importShell:{id}"), shown.response.rect, &shown.response);
         shown.clicked()
@@ -357,7 +357,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let state = &app.import_shell;
     let t = crate::theme::Tokens::get(ctx);
     egui::Window::new(tr("Import activity"))
-        .id(egui::Id::new("import-shell"))
+        .id(egui::Id::unique("import-shell"))
         .open(&mut open)
         .default_width(600.0)
         .max_width(760.0)
