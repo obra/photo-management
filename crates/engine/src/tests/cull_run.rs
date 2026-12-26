@@ -103,6 +103,31 @@ fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewrit
 }
 
 #[test]
+fn a_latched_update_that_returns_to_the_original_partition_is_a_safe_noop() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    s.catalog.remove_look_hash(b);
+    assert_eq!(s.catalog.stops().len(), 2);
+    let before = call(&mut s, "cull.state", json!({}));
+    // Do not scan the entire run for every new survey batch once we've
+    // announced an update. Revalidate the current partition when clicked.
+    assert_eq!(before["stackUpdatesReady"], true);
+    let commits = s.commits();
+    let after = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(after["stackUpdatesReady"], false);
+    assert_eq!(after["photo"], before["photo"]);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(s.commits(), commits);
+    assert_eq!(flag(&s, a), Flag::Pick);
+}
+
+#[test]
 fn refreshing_during_temporary_removal_cannot_lose_a_frozen_member() {
     let mut s = Session::new();
     let a = add(&mut s, 1, "2026-05-01T10:00:00");
