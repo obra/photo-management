@@ -876,6 +876,7 @@ mod native {
                 ui.label(tr("Only catalog preview is available on this platform. Managed quarantine needs native filesystem qualification."));
             } else {
                 ui.label(tr("Managed quarantine pilot: up to 128 selected paths and 4096 other resolvable catalog paths. Preparation and execution inspect file metadata to refuse aliases. Large or unavailable catalogs are refused."));
+                ui.label(tr("Only qualified managed copies with recorded file size and precise modification time can be prepared. Unqualified legacy or Add imports are refused."));
             }
             let mut action = None;
             if button(ui, "archive:previewRejected", "Preview all rejected library photos", self.job.is_none()) {
@@ -982,8 +983,9 @@ mod native {
         }
     }
 
-    pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32) {
         let mut state = std::mem::take(&mut app.archive_ui);
+        let top = ui.cursor().top();
         if !measuring(ui) {
             state.follow(app.session.library_generation());
             state.poll_inventory(app, ui.ctx());
@@ -1012,17 +1014,21 @@ mod native {
             ui.label(error);
         }
         let selected: Vec<_> = app.session.selection.ids.iter().map(|id| id.0).collect();
-        let action = egui::ScrollArea::vertical()
-            .max_height(420.0)
-            .show(ui, |ui| match state.tab {
-                Tab::Drives => state.drives(ui, app.session.catalog.revision),
-                Tab::Health => state.health(ui, &selected),
-                Tab::Storage => state.storage(ui, app.session.catalog.revision),
-                Tab::Duplicates => state.duplicates(ui),
-                Tab::Backups => state.backups(ui),
-                Tab::Cleanup => state.cleanup(ui, &selected),
-            })
-            .inner;
+        // Use the measured dialog body, not a fixed 420pt viewport on a large window.
+        // Compact windows still scroll; expose only the actual viewport geometry to tests.
+        let room = (body_max - (ui.cursor().top() - top) - 1.0).max(120.0);
+        let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| match state.tab {
+            Tab::Drives => state.drives(ui, app.session.catalog.revision),
+            Tab::Health => state.health(ui, &selected),
+            Tab::Storage => state.storage(ui, app.session.catalog.revision),
+            Tab::Duplicates => state.duplicates(ui),
+            Tab::Backups => state.backups(ui),
+            Tab::Cleanup => state.cleanup(ui, &selected),
+        });
+        if !measuring(ui) {
+            crate::widgets::register_geometry(ui.ctx(), "archive:scrollRoom", scroll.inner_rect);
+        }
+        let action = scroll.inner;
         if !measuring(ui) {
             if let Some(action) = action {
                 match action {
@@ -1113,7 +1119,8 @@ mod native {
             let bytes = lightcraft_engine::export::encode_image(
                 &img,
                 &lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() },
-            ).unwrap();
+            )
+            .unwrap();
             std::fs::write(path, &bytes).unwrap();
             bytes
         }
@@ -1131,7 +1138,7 @@ mod native {
                 assert_eq!(h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t)["ok"], true);
                 let dy = (room.center().y - target.center().y).clamp(-300.0, 300.0);
                 assert_eq!(h.request("ui.scroll", json!({"dy":dy}), t)["ok"], true);
-                h.settle(t);
+                assert!(h.settle(t), "archive scroll settles before the next gesture");
             }
             panic!("archive control {id} never became visible");
         }
@@ -1170,8 +1177,11 @@ mod native {
                 session.flush_log().unwrap();
                 let preview = session.execute("archive.cleanupPlan", &json!({"ids":[id]})).unwrap();
                 assert!(session.execute("archive.prepareCleanup", &json!({"plan":preview["plan"],"confirm":true})).is_err());
+            } else {
+                assert!(!report.failed.is_empty(), "the import must actively refuse the replacement");
+                assert_eq!(session.catalog.photos().count(), 0);
             }
-            assert!(path.exists() && camera.exists());
+            assert!(path.exists() && camera.exists() && root.join("Originals/retained.png").exists());
         }
 
         #[cfg(target_os = "linux")]
@@ -1253,6 +1263,6 @@ pub(crate) use native::{State, body};
 #[derive(Default)]
 pub(crate) struct State;
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn body(_: &mut LightcraftApp, ui: &mut egui::Ui) {
+pub(crate) fn body(_: &mut LightcraftApp, ui: &mut egui::Ui, _: f32) {
     ui.label(tr("Archive tools are available in the native desktop app."));
 }

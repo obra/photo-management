@@ -1055,7 +1055,7 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
+                let ReadyFile { path, stored, info, input_hash, copy, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
@@ -1072,9 +1072,21 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
+                // A normal Copy already verified and published its own output. Only the original
+                // worker stamp can supply precise cleanup facts; Add/Move/legacy entries without
+                // that stamp remain unknown. Never infer a fresh mtime from an unqualified path.
+                // Linux is the only managed quarantine pilot platform.
+                #[cfg(target_os = "linux")]
+                let recorded_modified = copy.as_ref().and_then(|output| output.recorded_millis(&stored, info.file_size));
+                #[cfg(not(target_os = "linux"))]
+                let _ = copy;
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
                 p.file_size = info.file_size;
+                #[cfg(target_os = "linux")]
+                {
+                    p.modified = recorded_modified;
+                }
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
