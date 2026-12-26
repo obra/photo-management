@@ -2258,6 +2258,16 @@ mod tests {
     }
 
     #[test]
+    fn reused_numeric_photo_id_in_another_library_follows_the_new_photo() {
+        let old = Seen {
+            library: 1,
+            ..Seen::of(&lightcraft_catalog::Sort::default(), lightcraft_engine::LibrarySource::All, Some(PhotoId(1)), Some(220.0))
+        };
+        let next = Seen { library: 2, ..old };
+        assert_eq!(follow_changed(old, 4, next, 5), Follow::Active);
+    }
+
+    #[test]
     fn only_a_new_arrangement_is_a_new_order() {
         use lightcraft_catalog::Sort;
         use lightcraft_engine::LibrarySource;
