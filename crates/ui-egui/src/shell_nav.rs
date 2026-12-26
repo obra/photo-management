@@ -122,9 +122,9 @@ fn current(app: &LightcraftApp) -> &'static str {
     }
 }
 fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str, active: bool) -> bool {
-    let shown = Button::new(tr(label))
+    let shown = Button::new(tr(label).to_owned())
         .id_salt(id)
-        .tooltip(tr(tip))
+        .tooltip(tr(tip).to_owned())
         .variant(if active { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY })
         .show(ui);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {

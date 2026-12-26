@@ -53,9 +53,9 @@ fn simple_conjunction(reading: &Reading) -> bool {
     reading.problems.is_empty() && reading.tokens.iter().all(|t| matches!(t.kind, TokenKind::Text | TokenKind::Mark | TokenKind::Field))
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+fn poll(app: &mut LightcraftApp, ctx: &egui::Context, focused: bool) {
     use std::sync::mpsc::{self, TryRecvError};
-    let key = Key { library: app.session.library_generation(), revision: app.session.catalog.revision, text: app.ui.search.clone() };
+    let key = Key { library: app.session.library_generation(), revision: app.session.catalog.revision, text: app.ui.search.clone(), focused };
     let now = ctx.input(|i| i.time);
     if app.search_assist.key.as_ref() != Some(&key) {
         app.search_assist.key = Some(key.clone());
@@ -102,13 +102,13 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 #[cfg(target_arch = "wasm32")]
-fn poll(_: &mut LightcraftApp, _: &egui::Context) {
+fn poll(_: &mut LightcraftApp, _: &egui::Context, _: bool) {
     // Search descriptions can consult catalog columns. Until browser workers
     // are wired, don't build those columns in a paint callback.
 }
 
 fn chip(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
-    let shown = Button::new(label).id_salt(id).tooltip(tip).variant(craft::theme::Variant::GHOST).show(ui);
+    let shown = Button::new(label.to_owned()).id_salt(id).tooltip(tip.to_owned()).variant(craft::theme::Variant::GHOST).show(ui);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         crate::widgets::register_response(id, shown.response.rect, &shown.response);
         shown.clicked()
@@ -123,7 +123,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        poll(app, ui.ctx());
+        poll(app, ui.ctx(), focused);
     }
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut replace = None;
