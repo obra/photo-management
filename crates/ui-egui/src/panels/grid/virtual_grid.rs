@@ -10,7 +10,7 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const RAIL: f32 = 52.0;
+const RAIL: f32 = 76.0;
 const PREFETCH: f64 = 0.65;
 const MAX_SECTIONS_PER_FRAME: usize = 8;
 const RAIL_BINS: usize = 64;
@@ -346,11 +346,17 @@ impl VirtualGrid {
     fn rail(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, sections: &Sections, rail: Rect, h: f64) -> bool {
         let t = Tokens::get(ui.ctx());
         let p = ui.painter_at(rail);
-        p.rect_filled(rail, 0.0, t.canvas);
-        let track = rail.shrink2(vec2(4.0, 2.0));
-        let response = ui.interact(track, egui::Id::unique("grid-time-rail"), Sense::click_and_drag());
-        crate::widgets::register(ui, "slider:grid-time-rail", track);
+        p.rect_filled(rail, 0.0, t.chrome);
+        p.line_segment([rail.left_top(), rail.left_bottom()], Stroke::new(1.0, t.divider));
         let dated = matches!(sections.key.date, Some(SortKey::CaptureDate | SortKey::ImportDate | SortKey::EditDate));
+        let caption = if dated { crate::i18n::tr("Date") } else { crate::i18n::tr("Position") };
+        let font = Tokens::role(ui, craft::theme::TypeRole::Caption);
+        p.text(pos2(rail.center().x, rail.top() + 11.0), Align2::CENTER_CENTER, caption, font.clone(), t.text_label);
+        let track = Rect::from_min_max(rail.min + vec2(6.0, 24.0f32.min(rail.height() * 0.25)), rail.max - vec2(6.0, 4.0));
+        let bar = Rect::from_min_max(pos2(track.right() - 7.0, track.top()), track.right_bottom());
+        p.rect_filled(bar, 3.0, t.inset);
+        let response = ui.interact(track, egui::Id::unique("grid-time-rail"), Sense::click_and_drag());
+        crate::widgets::register_response("slider:grid-time-rail", track, &response);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, if dated { "Photo time rail" } else { "Photo position" }));
         let mut changed = false;
         let limit = (sections.total() - h).max(0.0);
@@ -413,15 +419,14 @@ impl VirtualGrid {
                 };
                 let ratio = summary.undecided[b] as f32 / summary.count[b] as f32;
                 p.rect_filled(
-                    Rect::from_min_max(pos2(track.right() - 5.0, y0), pos2(track.right(), y1.max(y0 + 1.0))),
-                    0.0,
-                    t.accent.gamma_multiply(0.15 + ratio * 0.7),
+                    Rect::from_min_max(pos2(bar.left(), y0), pos2(bar.right(), y1.max(y0 + 1.0))),
+                    1.0,
+                    t.accent.gamma_multiply(0.12 + ratio * 0.62),
                 );
             }
         }
         // Tick labels are actual sampled capture/import/edit dates; their position is ordinal
         // photo density, never a claim about unsampled decisions.
-        let font = Tokens::role(ui, craft::theme::TypeRole::Caption);
         if dated && let Some(sort) = sections.key.date {
             let n = (track.height() / 28.0).floor().clamp(1.0, 24.0) as usize;
             let mut previous = String::new();
@@ -434,12 +439,25 @@ impl VirtualGrid {
                     continue;
                 }
                 previous = key.clone();
-                let y = track.top() + track.height() * fraction as f32;
-                p.text(pos2(track.left(), y), Align2::LEFT_CENTER, key, font.clone(), t.text_dim);
+                let y = (track.top() + track.height() * fraction as f32).clamp(track.top() + 5.0, (track.bottom() - 5.0).max(track.top() + 5.0));
+                p.line_segment([pos2(bar.left() - 3.0, y), pos2(bar.left(), y)], Stroke::new(1.0, t.text_dim));
+                p.with_clip_rect(Rect::from_min_max(track.min, pos2(bar.left() - 4.0, track.bottom()))).text(
+                    pos2(track.left(), y),
+                    Align2::LEFT_CENTER,
+                    key,
+                    font.clone(),
+                    t.text_dim,
+                );
             }
         }
-        let y = track.top() + track.height() * (if limit > 0.0 { (self.scroll / limit).clamp(0.0, 1.0) as f32 } else { 0.0 });
-        p.line_segment([pos2(track.left(), y), pos2(track.right(), y)], Stroke::new(2.0, t.accent));
+        // A viewport grip shows the actual fraction of the estimated scroll
+        // extent; minimum thickness keeps it legible at a million photos.
+        let span = (track.height() * (h / sections.total().max(1.0)).clamp(0.0, 1.0) as f32).max(12.0).min(track.height());
+        let position = if limit > 0.0 { (self.scroll / limit).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let y = track.top() + (track.height() - span) * position;
+        let grip = Rect::from_min_size(pos2(bar.left() - 2.0, y), vec2(bar.width() + 4.0, span));
+        p.rect_filled(grip, 4.0, if response.hovered() || response.has_focus() { t.focus } else { t.ring_active });
+        p.rect_stroke(grip, 4.0, Stroke::new(1.0, t.ring_inner), egui::StrokeKind::Inside);
         if response.hovered()
             && let Some(q) = ui.ctx().pointer_hover_pos()
         {
