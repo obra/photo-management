@@ -629,11 +629,11 @@ impl Session {
     }
 
     pub(crate) fn cull_paced(&mut self, before: u32, finished: bool, frames: usize) {
-        if let Some(cull) = &mut self.cull_run {
-            if finished || cull.run.place().stop != before {
-                self.cull_pace.stop_done(frames, cull.entered.elapsed().as_secs_f64());
-                cull.entered = web_time::Instant::now();
-            }
+        if let Some(cull) = &mut self.cull_run
+            && (finished || cull.run.place().stop != before)
+        {
+            self.cull_pace.stop_done(frames, cull.entered.elapsed().as_secs_f64());
+            cull.entered = web_time::Instant::now();
         }
     }
 

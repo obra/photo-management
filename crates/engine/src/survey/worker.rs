@@ -103,9 +103,7 @@ fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
         Quality::StandIn
     } else if native > 0 && edge >= native && source != Source::Preview {
         Quality::Full
-    } else if edge >= THUMB_EDGE && edge >= if native == 0 { 1600 } else { native.min(1600) } {
-        Quality::Decision
-    } else if native > 0 && edge >= native {
+    } else if (edge >= THUMB_EDGE && edge >= if native == 0 { 1600 } else { native.min(1600) }) || (native > 0 && edge >= native) {
         Quality::Decision
     } else {
         Quality::StandIn
