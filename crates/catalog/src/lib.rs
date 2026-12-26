@@ -373,9 +373,25 @@ pub enum Op {
         settings: LibrarySettings,
     },
     /// Several ops as one step (undo applies the inverses in reverse).
+    /// Catalog-local compare-and-set of automatic XMP's desired mirror state.
+    /// Engine-internal: never an independent user undo step. An obsolete receipt
+    /// is a no-op and cannot acknowledge a later edit.
+    SetXmpIntent {
+        id: PhotoId,
+        expected: Option<XmpIntent>,
+        value: Option<XmpIntent>,
+    },
     Batch {
         ops: Vec<Op>,
     },
+}
+
+/// A pending generation remains until the exact corresponding write is acknowledged.
+/// The clean tombstone retains the last generation across restart and compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmpIntent {
+    pub version: u64,
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -383,6 +399,8 @@ pub struct Catalog {
     photos: Arc<BTreeMap<PhotoId, Arc<Photo>>>,
     albums: BTreeMap<AlbumId, Album>,
     next_photo: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    xmp_intents: BTreeMap<PhotoId, XmpIntent>,
     next_album: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stacks: BTreeMap<StackId, Stack>,
@@ -772,6 +790,33 @@ impl Catalog {
     }
 
     // ---- reads
+
+    /// Prepare an intent operation from the current state, to be applied and
+    /// journaled *in the same Batch record* as the metadata edit. The caller
+    /// serializes preparation with other catalog changes.
+    pub fn queue_xmp(&self, id: PhotoId) -> Result<Op> {
+        self.photo(id).ok_or(CatalogError::NoPhoto(id))?;
+        let expected = self.xmp_intents.get(&id).copied();
+        let version =
+            expected.map_or(0, |v| v.version).checked_add(1).ok_or_else(|| CatalogError::Invalid("XMP intent generation exhausted".into()))?;
+        Ok(Op::SetXmpIntent { id, expected, value: Some(XmpIntent { version, pending: true }) })
+    }
+
+    /// A successful mirror write can clear only the precise pending generation
+    /// that it wrote. Repeating or delivering an old receipt is harmless.
+    pub fn ack_xmp(id: PhotoId, version: u64) -> Op {
+        Op::SetXmpIntent { id, expected: Some(XmpIntent { version, pending: true }), value: Some(XmpIntent { version, pending: false }) }
+    }
+
+    pub fn xmp_pending(&self, id: PhotoId) -> Option<u64> {
+        self.xmp_intents.get(&id).filter(|v| v.pending).map(|v| v.version)
+    }
+
+    /// Raw outbox entries are library-local. A worker must resolve each photo
+    /// against the current catalog and refuse vanished, virtual or moved targets.
+    pub fn pending_xmp(&self) -> impl Iterator<Item = (PhotoId, u64)> + '_ {
+        self.xmp_intents.iter().filter(|(_, v)| v.pending).map(|(id, v)| (*id, v.version))
+    }
 
     pub fn photo(&self, id: PhotoId) -> Option<&Arc<Photo>> {
         self.photos.get(&id)
@@ -1388,7 +1433,9 @@ impl Catalog {
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } | Op::SetStopHint { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetFileFacts { .. } => self.changes.now = Aspects::FILE,
-            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetXmpIntent { .. } => {
+                self.changes.now = Aspects::NONE
+            }
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1839,6 +1886,18 @@ impl Catalog {
                 }
                 Op::SetLibrarySettings { settings: old }
             }
+            Op::SetXmpIntent { id, expected, value } => {
+                let actual = self.xmp_intents.get(&id).copied();
+                if actual == expected {
+                    match value {
+                        Some(value) => self.xmp_intents.insert(id, value),
+                        None => self.xmp_intents.remove(&id),
+                    };
+                    Op::SetXmpIntent { id, expected: value, value: actual }
+                } else {
+                    Op::Batch { ops: Vec::new() }
+                }
+            }
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
@@ -2172,6 +2231,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetBrowsed { .. }
         | Op::SetKeyword { .. }
         | Op::SetFolderRecord { .. }
+        | Op::SetXmpIntent { .. }
         | Op::SetLibrarySettings { .. } => false,
     }
 }

@@ -813,6 +813,7 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } | Op::SetLibrarySettings { .. } => 1001,
+            Op::SetXmpIntent { .. } => 1003,
         }
     }
     /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`, and `Catalog.settings`; v30: `DevelopSettings.infrared`.
@@ -826,7 +827,7 @@ fn op_variants_are_versioned() {
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
     const NEWEST_FIELDS: u32 = 1002;
-    let newest = since(&Op::SetStopHint { id: PhotoId(1), hint: crate::StopHint::Break });
+    let newest = since(&Catalog::ack_xmp(PhotoId(1), 1));
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -2123,7 +2124,7 @@ fn imported_people_require_format_1002_before_appending() {
     drop(journal);
     let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!((report.upgraded_from, report.replayed), (Some(1001), 1));
-    assert_eq!(snapshot_version(&files), 1002);
+    assert_eq!(snapshot_version(&files), VERSION);
     assert!(catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
     journal.append(&[op]).unwrap();
     drop(journal);
