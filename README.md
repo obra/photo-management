@@ -17,6 +17,14 @@ For a first persistent trial, use an isolated library: `--no-demo --library /pat
 The first build takes a while. `cargo run --release -p lightcraft-cli -- --help` lists the command line; everything the app does is
 also a command there.
 
+## Experimental autobuilds
+
+After a native build succeeds, [open the autobuild workflow](https://github.com/obra/photo-management/actions/workflows/autobuild.yml),
+choose its recent run on main, and download your platform's archive under **Artifacts** (sign in to GitHub).
+Extract the downloaded artifact ZIP, then the inner platform archive. These seven-day builds are experimental,
+not officially signed/notarized releases or installers. See [autobuilds](docs/autobuilds.md) for available
+platforms, font/HEIF limitations and how to try a disposable library safely.
+
 ## Where it comes from
 
 Teststrip is based on LightCraft by the ArtCraft team (<https://github.com/storytold/lightcraft>), a pure-Rust photo library and
