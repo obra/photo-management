@@ -137,3 +137,22 @@ fn sidecar_stem_index_is_kept_after_moves_undo_and_case_or_separator_changes() {
     assert_eq!(ids(&c, &stem), [raw, jpeg]);
     assert_eq!(ids(&c, &other), [unrelated]);
 }
+
+#[test]
+fn exact_path_review_refuses_cold_or_warm_work_over_budget_and_never_case_folds_matches() {
+    let mut c = Catalog::new();
+    let x = add(&mut c, "/a/b/x.jpg");
+    let same = add(&mut c, "/a/b/x.jpg");
+    let case = add(&mut c, "/A/b/x.jpg");
+    add(&mut c, "/other/x.jpg");
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 3, 2), None, "cold catalog exceeds budget");
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 4, 1), None, "too many exact references");
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 4, 2), Some(vec![x, same]));
+    assert_eq!(c.photos_in_folder_any_case(&folder_index_key("/a/b")), vec![x, same, case]);
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 2, 2), None, "warm folder still exceeds budget");
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 3, 2), Some(vec![x, same]));
+    let inverse = c.apply(Op::SetDeleted { id: same, deleted: true }).unwrap();
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 3, 2), Some(vec![x]), "deleted is outside library review");
+    c.apply(inverse).unwrap();
+    assert_eq!(c.bounded_exact_library_path("/a/b/x.jpg", 3, 2), Some(vec![x, same]));
+}

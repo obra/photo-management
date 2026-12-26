@@ -826,7 +826,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 1002;
+    const NEWEST_FIELDS: u32 = 1004;
     let newest = since(&Catalog::ack_xmp(PhotoId(1), 1));
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -2160,4 +2160,45 @@ fn xmp_intents_require_format_1003_before_appending() {
     let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
     assert_eq!(catalog.photo(id).unwrap().rating, 3);
     assert_eq!(catalog.xmp_pending(id), Some(1));
+}
+
+#[test]
+fn managed_copy_publication_requires_durable_format_1004_before_appending() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1003, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    assert!(!journal.managed_copy_format_ready());
+    assert!(catalog.photos().all(|p| p.managed_copy.is_none()));
+    let id = catalog.alloc_photo_id();
+    let path = "/fixture/Originals/new.jpg";
+    let mut photo = crate::Photo::new(id, crate::Source::File { path: path.into() }, "new.jpg", "JPEG", 10, 10, "fixture");
+    let instant = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let identity = crate::ManagedCopyIdentity { dev: 1, ino: 2, born: instant };
+    let proof = crate::ManagedCopyPublication {
+        path: path.into(),
+        library: "/fixture".into(),
+        library_id: identity.clone(),
+        parent_id: identity.clone(),
+        file_id: identity,
+        length: 123,
+        modified: instant,
+        ctime: (100, 0),
+    };
+    photo.managed_copy = Some(Box::new(proof.clone()));
+    let op = Op::AddPhoto { photo: Box::new(photo) };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)));
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    assert_eq!(snapshot_version(&files), 1003);
+    drop(journal);
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(1003));
+    assert!(journal.managed_copy_format_ready());
+    assert_eq!(snapshot_version(&files), 1004);
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(catalog.photo(id).unwrap().managed_copy.as_deref(), Some(&proof));
 }

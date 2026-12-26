@@ -604,6 +604,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    grouped_relink_plan: Option<cmd::missing::GroupedRelinkPlan>,
+    grouped_relink_serial: u64,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -998,6 +1000,8 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            grouped_relink_plan: None,
+            grouped_relink_serial: 0,
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -1776,23 +1780,27 @@ impl Session {
         #[cfg(target_arch = "wasm32")]
         let _ = (replaced, preserve_faces);
         if self.catalog.settings().pairs != pairs_before {
-            // A setting can fold selected JPEGs out of the grid. Retain only the
-            // actual mapped leads still visible in this exact source and filter.
-            // Never widen to a different source or select an arbitrary new target.
-            let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
-            let mapped_active = self.selection.active.map(mapped);
-            let mut seen = HashSet::new();
-            let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
-            self.refresh_view();
-            self.wait_for_view();
-            let positions = self.visible_positions();
-            ids.retain(|id| positions.contains_key(id));
-            let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
-            self.selection = Selection::new(ids, active);
-            self.active_mask = None;
-            self.active_spot = None;
+            self.remap_selection_after_pairing();
         }
         Ok(applied?)
+    }
+
+    fn remap_selection_after_pairing(&mut self) {
+        // A setting can fold selected JPEGs out of the grid. Retain only the
+        // actual mapped leads still visible in this exact source and filter.
+        // Never widen to a different source or select an arbitrary new target.
+        let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
+        let mapped_active = self.selection.active.map(mapped);
+        let mut seen = HashSet::new();
+        let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
+        self.refresh_view();
+        self.wait_for_view();
+        let positions = self.visible_positions();
+        ids.retain(|id| positions.contains_key(id));
+        let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
+        self.selection = Selection::new(ids, active);
+        self.active_mask = None;
+        self.active_spot = None;
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -2277,7 +2285,9 @@ impl Session {
 
     /// Whether the next Redo restores paths from Relink or Find Missing without a new probe.
     pub fn redo_is_relink(&self) -> bool {
-        self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
+        self.redo.last().is_some_and(|entry| {
+            matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL | cmd::missing::GROUP_RELINK_LABEL)
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -2325,7 +2335,7 @@ impl Session {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
-            cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
+            cmd::missing::FIND_LABEL | cmd::missing::GROUP_RELINK_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
             _ => {}
         }
         let album_order = self.album_removal_order(&e.op);

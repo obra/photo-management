@@ -876,7 +876,7 @@ mod native {
                 ui.label(tr("Only catalog preview is available on this platform. Managed quarantine needs native filesystem qualification."));
             } else {
                 ui.label(tr("Managed quarantine pilot: up to 128 selected paths and 4096 other resolvable catalog paths. Preparation and execution inspect file metadata to refuse aliases. Large or unavailable catalogs are refused."));
-                ui.label(tr("Only qualified managed copies with recorded file size and precise modification time can be prepared. Unqualified legacy or Add imports are refused."));
+                ui.label(tr("Only a qualified managed Copy at its original published path and file identity can be prepared. Legacy, Add and other unqualified imports are refused."));
             }
             let mut action = None;
             if button(ui, "archive:previewRejected", "Preview all rejected library photos", self.job.is_none()) {

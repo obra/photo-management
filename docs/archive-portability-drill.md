@@ -53,3 +53,36 @@ With a distinct RAW+JPEG fixture and no unfinished Cull run, query `library.pair
 Release evidence: per-step command reports, semantic truth/disposition ledger, exact versions, screenshots of real imported/relocated fixtures and external-app observations (or explicit unrun labels). A fresh-restore pass proves recovery of the tested catalog fields only. An external interchange claim requires passing both directions on the stated versions; any missing leg remains an open post-alpha gate.
 
 Existing implementation references: [Lightroom catalog import](lightroom-catalog-import.md), [earlier Teststrip import](teststrip-import.md), [XMP sidecars](xmp-interop.md), [archive backup and identity limits](archive-next.md).
+
+## Executed disposable seed: 26 December 2026
+
+The private alpha's exact native CLI completed the reproducible
+`tools/portability_drill.py` seed twice, including the portable invocation below.
+Each run recorded 64/64 exact semantic assertions across 10 successful CLI batches.
+Two authored JPEGs and a virtual copy survive catalog-only backup, independent
+fresh-profile restore with all three original paths unavailable, explicit relinking,
+undo/redo and reopen. Field-level evidence includes distinct flags, ratings, labels,
+Unicode title and caption, hierarchical keywords, GPS, album membership, virtual copy
+identity, pairing setting and differing native exposure adjustments. Parent-only
+relink does not silently update a separately stored copy; the final explicit relink
+of that copy resolves the last missing reference. The script writes an explicit XMP
+packet for one 0-star picked fixture, independently parses rating=0, pick=1 and good=True,
+then reads it in a fresh Teststrip catalog and recovers the same decision.
+
+```sh
+python tools/portability_drill.py --cli /path/to/teststrip-cli --out /path/to/new-disposable-drill
+```
+
+This requires Python and Pillow, does not fetch data, and writes only new disposable
+fixtures, catalog/profile directories, and command and disposition logs. It proves
+this narrow seed, not external Lightroom/Swift semantics, complete original/sidecar
+backup, rendered develop equivalence, custom album order, real multi-drive recovery
+or all conflicts. The full matrix above remains the broader qualification plan.
+
+### Explicit grouped missing-path repair (engine/CLI candidate)
+
+`library.previewRelinkGroup {oldPath,path}` takes the exact absolute old path spelling and an explicitly chosen absolute new path. The old path must be unavailable (not a permission error); the destination must be a regular file with usable file metadata. The single live session review returns a token and at most 128 exact in-library records, including independent copy names, pending XMP indicators, and `identityVerified:false`. No candidate search or automatic matching is performed. A cold catalog larger than 8192 records is refused; an already-warm folder index may be used if its candidate bucket is no larger than 8192. There is no background index build or user-facing index-prewarm action in this first pilot. In particular, opening or browsing a folder does not promise to warm this specific index. If the review refuses at scale, use the existing **Locate Photo** (`photo.relink {id,path}`) separately for each intended missing record; do not initiate a Trash operation just to warm the index. If no records match, retry with an exact path from `library.missing` rather than changing case or guessing a path. A future cancellable background exact-path index can remove this pilot limit.
+
+`library.applyRelinkGroup {plan,ids,confirm:true}` applies only the explicit unique subset after verifying the review is current for the session/library, catalog revision and old exact-path references, the old path is still missing, and destination file metadata identity still agrees with preview. An invalid/expired token, pending XMP or stale/oversized selection refuses before edits. Successful use consumes the token. A new preview replaces it. Destination metadata is **not** content identity evidence. It remains the person's decision whether this destination is the intended original.
+
+One catalog batch updates only the chosen paths, clears inherited recorded modification time and content/quick keys (identity was not established), and invalidates their derived recipe/lens observations where needed; it keeps independent ratings, flags, edits and other copy paths. Relinked paths are not eligible for managed quarantine merely because the prior path was a qualified Copy, and the catalog-only Undo restores the prior recorded facts. No file moves or sidecar writes occur on apply/undo/redo, including recovery Undo after a partially applied failure. The existing single-photo relink remains available; it and Find Missing retire the old managed-Copy timestamp when changing catalog paths, without changing their existing content-key probe semantics. Even a verified byte match at a new path does not transfer managed-quarantine qualification. This is a candidate until the native regression runs; a full archive-scale missing-path recovery worker and UI are subsequent work, not implied by this command.

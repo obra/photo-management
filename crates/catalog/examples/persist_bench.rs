@@ -1,5 +1,5 @@
 //! Catalog persistence costs on large synthetic catalogs (issue #37): an import that compacts as
-//! the app does (how often, and how much it writes in all), log append, compaction (snapshot
+//! the app does (how often, and the cumulative logical snapshot footprints), log append, compaction (snapshot
 //! serialise / write+fsync / log reset), synchronous and on the background worker, load, and a
 //! catalog clone.
 //!
@@ -11,6 +11,9 @@
 //! photos are Local browse records, the rest library photos with a few edits and history steps;
 //! `PERSIST_BENCH_MIX=library` makes them all unedited JPEGs of a library, with a title;
 //! `PERSIST_BENCH_MIX=edited` makes them all edited raws with 20 history steps each.
+//! SnapshotTiming.bytes is the current complete logical snapshot footprint, including reused
+//! segments; summing it is NOT actual storage write volume. For OS-level write accounting,
+//! measure the process separately (e.g. Linux /proc/PID/io or getrusage).
 //! Peak memory: run under `/usr/bin/time -l` (macOS) / `-v` (Linux) with one size;
 //! `PERSIST_BENCH_NO_LOAD=1` skips the final load, so the peak is building + compacting.
 
@@ -138,7 +141,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         // an import: photos added one op each, the log compacted whenever the journal asks for
         // it (as the app does; synchronously here, so the numbers don't depend on timing)
         let t = Instant::now();
-        let (mut compactions, mut written, mut log_written) = (0u64, 0u64, 0u64);
+        let (mut compactions, mut logical_snapshot_sum, mut log_written) = (0u64, 0u64, 0u64);
         for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
             let ops: Vec<Op> = chunk.iter().map(|i| Op::AddPhoto { photo: Box::new(photo(&mut cat, *i)) }).collect();
             for op in &ops {
@@ -150,14 +153,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             if j.wants_snapshot() {
                 j.snapshot(&cat)?;
                 compactions += 1;
-                written += j.stats().last_snapshot.bytes;
+                logical_snapshot_sum += j.stats().last_snapshot.bytes;
             }
         }
         let log_left = j.log_bytes();
         // (a last batch that reached a threshold was snapshotted already: not again)
         if log_left > 0 {
             j.snapshot(&cat)?;
-            written += j.stats().last_snapshot.bytes;
+            logical_snapshot_sum += j.stats().last_snapshot.bytes;
         }
         let import_ms = ms(t);
         let first = j.stats().last_snapshot;
@@ -168,9 +171,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             first.bytes as f64 / n.max(1) as f64
         );
         println!(
-            "  import: {compactions} compactions wrote {:.1} MB of snapshots ({:.1}x the final one) + {:.1} MB of log in {:.1} s; {:.1} MB of log left at the end",
-            written as f64 / 1e6,
-            written as f64 / first.bytes.max(1) as f64,
+            "  import: {compactions} compactions, cumulative logical snapshot footprints {:.1} MB ({:.1}x final footprint; NOT bytes written); {:.1} MB of appended log in {:.1} s; {:.1} MB of log left at the end",
+            logical_snapshot_sum as f64 / 1e6,
+            logical_snapshot_sum as f64 / first.bytes.max(1) as f64,
             log_written as f64 / 1e6,
             import_ms / 1e3,
             log_left as f64 / 1e6
