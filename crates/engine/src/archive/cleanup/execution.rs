@@ -113,7 +113,8 @@ pub(crate) fn observe_copy_publication(s: &Session, path: &str) -> Result<Manage
     if !lock.matches_locked_file(&named_lock) {
         return Err(err("named lock no longer refers to held lock inode"));
     }
-    let parent = directory(source.parent().ok_or_else(|| err("no parent"))?)?;
+    let parent_path = source.parent().ok_or_else(|| err("publication source has no parent"))?;
+    let parent = directory(parent_path)?;
     let parent_id = publication_identity(&Identity::file(&parent)?);
     let name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| err("invalid publication name"))?;
     let file = regular(&parent, name)?.ok_or_else(|| err("published file absent"))?;
@@ -129,7 +130,7 @@ pub(crate) fn observe_copy_publication(s: &Session, path: &str) -> Result<Manage
         return Err(err("cross-filesystem, empty or unqualified managed Copy metadata"));
     }
     if publication_identity(&Identity::file(&directory(root)?)?) != library_id
-        || publication_identity(&Identity::file(&directory(source.parent().unwrap())?)?) != parent_id
+        || publication_identity(&Identity::file(&directory(parent_path)?)?) != parent_id
     {
         return Err(err("publication parent or library changed"));
     }
@@ -457,11 +458,12 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
     let at = Opened::new(s)?;
     ready(s)?;
     at.check(s)?;
-    if !s.library.as_ref().unwrap().journal().managed_copy_format_ready() {
+    let journal = s.library.as_ref().ok_or_else(|| err("native library closed during cleanup preparation"))?.journal();
+    if !journal.managed_copy_format_ready() {
         return Err(err("save the current catalog format before preparing managed quarantine"));
     }
+    let seq = journal.seq();
     let preview = read(&at.shelf, &format!("{}.json", id(key)?))?;
-    let seq = s.library.as_ref().unwrap().journal().seq();
     if preview["plan"] != key || preview["catalogSequence"].as_u64() != Some(seq) {
         return Err(err("catalog preview stale"));
     }
@@ -479,12 +481,12 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
         if !f["omittedReferences"].as_array().is_some_and(Vec::is_empty) || !f["omittedCompanions"].as_array().is_some_and(Vec::is_empty) {
             return Err(err("all references and companions must be selected and rejected"));
         }
-        let path = PathBuf::from(f["path"].as_str().unwrap());
+        let path = PathBuf::from(f["path"].as_str().ok_or_else(|| err("invalid cleanup draft path"))?);
         if !path.starts_with(at.path.join("Originals")) || std::fs::canonicalize(&path).map_err(err)? != path {
             return Err(err("only canonical managed Originals can be quarantined"));
         }
         let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| err("bad file name"))?.to_owned();
-        let parent = directory(path.parent().unwrap())?;
+        let parent = directory(path.parent().ok_or_else(|| err("cleanup source has no parent"))?)?;
         let parent_id = Identity::file(&parent)?;
         let fd = regular(&parent, &name)?.ok_or_else(|| err("original absent"))?;
         let fact = Fact::of(&fd)?;
@@ -544,10 +546,11 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
     ready(s)?;
     at.check(s)?;
     let p = at.load(key)?;
-    if p.version != 2 || !s.library.as_ref().unwrap().journal().managed_copy_format_ready() {
+    let journal = s.library.as_ref().ok_or_else(|| err("native library closed before cleanup execution"))?.journal();
+    if p.version != 2 || !journal.managed_copy_format_ready() {
         return Err(err("legacy prepared plans cannot execute; request a fresh managed Copy preview"));
     }
-    if p.seq != s.library.as_ref().unwrap().journal().seq() {
+    if p.seq != journal.seq() {
         return Err(err("prepared plan stale"));
     }
     draft_now(s, &p.draft)?;
