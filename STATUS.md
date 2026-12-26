@@ -1,6 +1,6 @@
 # Teststrip: status and handover
 
-*26 December 2026. Private alpha integration; not a release.*
+*26 December 2026. Experimental alpha integration; not a release.*
 
 Teststrip is a local photo manager for a lifetime of pictures, built on LightCraft's Rust catalog and developer. Its focus is fast, human-controlled culling, a responsive large archive and explicit, recoverable file operations.
 
