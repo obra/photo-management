@@ -17,12 +17,12 @@ fn has_run(s: &Session) -> std::result::Result<(), String> {
 /// A completed run can be retained for its receipt after changing the grouping
 /// preference, but its old stage/board commands must not mutate the new grouping.
 fn old_pair_mode(s: &Session) -> bool {
-    s.cull_run.as_ref().is_some_and(|run| !run.pair_mode_matches(s.catalog.settings().pairs))
+    s.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&s.catalog))
 }
 
 fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
     if old_pair_mode(s) {
-        return Err(bad(command, "pairing changed; start a new Cull run"));
+        return Err(bad(command, "exposure grouping changed or is unknown; start a new Cull run"));
     }
     if let Some(run) = p.get("run")
         && run.as_u64() != s.cull_run.as_ref().map(|cull| cull.serial)
@@ -95,7 +95,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -> Result<Value> {
     if old_pair_mode(s) {
-        return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
+        return Ok(json!({"active":false,"reason":"Exposure grouping changed or is unknown; start a new Cull run"}));
     }
     s.sync_cull();
     // Survey already checked (or deliberately deferred) the source partition.

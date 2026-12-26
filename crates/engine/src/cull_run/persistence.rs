@@ -18,6 +18,10 @@ pub(super) struct Membership {
     pub name: String,
     pub source: String,
     pub partition: lightcraft_cull::stops::FrozenStops,
+    /// Exact companion membership at freeze time; older paired runs must be
+    /// restarted rather than guessing which originals they contained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_scope: Option<super::PairScope>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

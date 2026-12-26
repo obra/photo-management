@@ -7,7 +7,8 @@ use lightcraft_cull::stops::Stops;
 use lightcraft_cull::taste::{Lesson, Trait, Traits};
 use lightcraft_preview::Hash128;
 use lightcraft_reads::{Best, Reason, Verdict};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::{Result, Session};
@@ -25,6 +26,9 @@ pub struct CullRun {
     /// Live catalog partition generation last compared to this run.
     stack_updates: Option<(u64, bool)>,
     stack_updates_checked: Option<web_time::Instant>,
+    /// Exact companions at the start, absent only in old saved runs.
+    pair_scope: Option<PairScope>,
+    pair_scope_checked: Cell<Option<(u64, bool)>>,
     pub(crate) revision: u64,
     pub(crate) plain: bool,
     pub(crate) source: String,
@@ -120,6 +124,22 @@ fn source_with_pair_mode(source: String, pairs: bool) -> String {
         object.remove("pairMode");
     }
     source.to_string()
+}
+
+/// Sparse, stable file membership; an empty map explicitly means no frozen
+/// lead had companions. Persist this rather than reconstructing it on reopen.
+type PairScope = BTreeMap<u64, Vec<u64>>;
+
+fn capture_pair_scope(catalog: &Catalog, stops: &Stops) -> PairScope {
+    stops
+        .all()
+        .iter()
+        .filter_map(|&key| {
+            let mut companions: Vec<_> = catalog.companions(PhotoId(key)).iter().map(|id| id.0).collect();
+            companions.sort_unstable();
+            (!companions.is_empty()).then_some((key, companions))
+        })
+        .collect()
 }
 
 impl CullRun {
@@ -220,6 +240,36 @@ impl CullRun {
             .is_some_and(|source| source["pairMode"].as_bool().unwrap_or(false) == pairs)
     }
 
+    /// No frozen exposure may acquire a file or change its lead behind the
+    /// photographer's back. Unrelated imports do not change the old scope.
+    pub fn pair_scope_matches(&self, catalog: &Catalog) -> bool {
+        if !self.pair_mode_matches(catalog.settings().pairs) {
+            return false;
+        }
+        if !catalog.settings().pairs {
+            return true;
+        }
+        let Some(scope) = &self.pair_scope else { return false };
+        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR);
+        if let Some((revision, matches)) = self.pair_scope_checked.get()
+            && (revision == catalog.revision || catalog.photo_aspects_since(revision).is_some_and(|a| !a.any_of(topology)))
+        {
+            self.pair_scope_checked.set(Some((catalog.revision, matches)));
+            return matches;
+        }
+        let matches = self.frozen.all().iter().all(|&key| {
+            let id = PhotoId(key);
+            if catalog.shown_for(id) != id {
+                return false;
+            }
+            let expected = scope.get(&key).map_or(&[][..], Vec::as_slice);
+            let actual = catalog.companions(id);
+            expected.len() == actual.len() && actual.iter().all(|id| expected.binary_search(&id.0).is_ok())
+        });
+        self.pair_scope_checked.set(Some((catalog.revision, matches)));
+        matches
+    }
+
     pub fn plan(&self, catalog: &Catalog) -> Option<Commit> {
         self.staged()?;
         let mut plan = self.run.plan_commit()?;
@@ -244,6 +294,7 @@ impl CullRun {
         self.frozen = stops;
         self.stack_updates = None;
         self.stack_updates_checked = None;
+        self.pair_scope_checked.set(None);
         self.board = None;
         self.taste_input = None;
         self.presented.clear();
@@ -385,6 +436,9 @@ impl Session {
             && let Some(cull) = &mut self.cull_run
             && cull.source == source
         {
+            if !cull.pair_scope_matches(&self.catalog) {
+                return Err(crate::EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
+            }
             if let Some(on) = observed_only {
                 cull.run.set_observed_only(on);
             }
@@ -411,6 +465,9 @@ impl Session {
             && let Some(cull) = &mut self.cull_run
             && cull.source == source
         {
+            if !cull.pair_scope_matches(&self.catalog) {
+                return Err(crate::EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
+            }
             if let Some(on) = observed_only {
                 cull.run.set_observed_only(on);
             }
@@ -419,6 +476,7 @@ impl Session {
         self.flush_cull()?;
         let time = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |t| t.as_micros().min(u128::from(u64::MAX)) as u64);
         self.cull_serial = self.cull_serial.saturating_add(1).max(time);
+        let pair_scope = self.catalog.settings().pairs.then(|| capture_pair_scope(&self.catalog, &stops));
         let mut run = CullRun {
             serial: self.cull_serial,
             name,
@@ -426,6 +484,8 @@ impl Session {
             frozen: Arc::new(stops.clone()),
             stack_updates: Some((self.catalog.stops_generation(), false)),
             stack_updates_checked: Some(web_time::Instant::now()),
+            pair_scope,
+            pair_scope_checked: Cell::new(None),
             run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
             revision: self.catalog.revision,
             plain: false,
@@ -443,6 +503,7 @@ impl Session {
                 name: run.name.clone(),
                 source: run.source.clone(),
                 partition: run.run.stops().freeze(),
+                pair_scope: run.pair_scope.clone(),
             };
             let mut position = run.run.save_position();
             position.seen = run.run.staged().filter(|id| run.run.is_seen(*id)).into_iter().collect();
@@ -493,6 +554,7 @@ impl Session {
         let name = membership.name.clone();
         let source = membership.source.clone();
         let plain = checkpoint.plain;
+        let pair_scope = membership.pair_scope.clone();
         self.cull_pace = checkpoint.pace.clone();
         self.cull_taste = checkpoint.taste.clone();
         let writer = match persistence::Writer::start(&lib.dir, membership, checkpoint, false) {
@@ -510,6 +572,8 @@ impl Session {
             frozen,
             stack_updates: None,
             stack_updates_checked: None,
+            pair_scope,
+            pair_scope_checked: Cell::new(None),
             revision: self.catalog.revision,
             plain,
             writer,
@@ -595,7 +659,9 @@ impl Session {
     /// Acknowledge a decision-sized picture only after the frontend displayed its exact stamp.
     /// An old run/library, hidden frame, or stale/stand-in image cannot create this acknowledgment.
     pub fn cull_presented(&mut self, run: u64, library_generation: u64, id: PhotoId, stamp: Hash128) -> Result<()> {
-        if self.library_generation() != library_generation || self.cull_run.as_ref().is_none_or(|r| r.serial != run) {
+        if self.library_generation() != library_generation
+            || self.cull_run.as_ref().is_none_or(|r| r.serial != run || !r.pair_scope_matches(&self.catalog))
+        {
             return Err(crate::EngineError::Other("the cull run or library changed".into()));
         }
         self.sync_cull();
@@ -790,6 +856,9 @@ impl Session {
     }
 
     pub(crate) fn cull_flags(&mut self, marks: impl IntoIterator<Item = (u64, Mark)>, label: &str) -> Result<bool> {
+        if self.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&self.catalog)) {
+            return Err(crate::EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
+        }
         let ops = flag_ops(&self.catalog, marks);
         if ops.is_empty() {
             return Ok(false);
