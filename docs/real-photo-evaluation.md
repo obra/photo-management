@@ -30,3 +30,17 @@ Blind review random presentation order, never algorithm badges/filename/rating/s
 - Compare existing full vs stored/early verdicts for same exact keys, calibration drift, false clear upgrades and downgraded/abstained cases. Independent synthetic mild/severe noise, crop, JPEG encoding, ISO, flash failure, missing source & mismatched metadata remain regressions, not real keeper evidence. Face cue: report recall/precision of tentative Poor only on reliably annotated eyes; abstention on tiny/blurry/turned/no-model; per-person split, separate detector recall from manually provided landmarks. No identity labels.
 - Pair integrity: true positives match capture time (including timezone/subsec), camera body, filename stem and folder, shape/crop and format; test same filename across volumes, different body/time/shape, duplicate RAW, JPEG export, HEIF rotation/crop, edited copies, missing settings/timestamps, stale source/volume and permission. Report false folds separately (zero wrong fold is critical; conservative no-fold tolerated). Verify exact scoped flag/rating/label undo and prior hidden semantics, no original/sidecar changes except explicit authorized decisions. 
 - UI actual stage polling: compare current baseline 20-frame headless median 20.35ms/p95 64ms/max70.4ms; 3 fresh-library cold Enter→observed 332–585ms. New ≥10 scene-cohort runs ×20 distinct stage transitions, >=3 repeats cold/warm, JPEG/native raw/available cached and offline volume paths, 1440×900,1100×700,1025×700 and light/dark. Measure monotonic request→first actual observed picture at decision quality, initial stand-in→decision and read arrival; no 3.5s settle artifact. Include decode duration, queue high-water, cache hit/size, bounded working set, timeouts, perf frame/layout and stable geometry. Headless does not establish native OS input/performance; later explicit native-window test on supported platforms using disposable copies. Report p50/p95/max and failures, not averages only. No automatic decisions, no claims from screenshot alone.
+
+## Executed true focus-plane abstention seed (26 December 2026)
+
+Using five unmodified, non-person Canon EOS R5 Mark II CR3 originals (indices 000,
+250, 500, 750, 998; 44.77 MB) from Johannes Sood's
+[focus-stack sample, CC BY 4.0](https://huggingface.co/datasets/jjjsood/focus-stack-sample),
+the exact alpha native CLI imported all five. Their capture-time gaps naturally
+placed them in five stops; for this explicit focus-sweep test they were manually
+joined into one reviewed stack. The actual headless script completed 106 successful
+commands. Its final full verdict was Unread / NoDetail, with two Different and three
+NoDetail focus observations, all five exposures rated Good, no recommended frame
+and every catalog flag unchanged. This is correct conservative abstention on the
+one macro scene, not positive identification of FocusMoved, a benchmark of keeper
+accuracy, five independent captures, or evidence about a photographer's intention.
