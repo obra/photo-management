@@ -337,6 +337,8 @@ fn board_can_present_decided_context_in_undecided_scope() {
     ack(&mut s, ids[0], &state);
     // Observed runs require the same live run and library-generation tokens
     // that the UI sends for a decision and a board presentation.
+    assert!(s.execute("cull.pick", &json!({"photo":ids[0].0})).is_err());
+    assert_eq!(flag(&s, ids[0]), Flag::None);
     let pick = json!({"photo":ids[0].0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
     call(&mut s, "cull.pick", pick);
     assert_eq!(flag(&s, ids[0]), Flag::Pick);
@@ -347,6 +349,7 @@ fn board_can_present_decided_context_in_undecided_scope() {
     for id in ids {
         ack(&mut s, id, &state);
     }
+    assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":ids.map(|id|id.0)})).is_err());
     let seen =
         json!({"stop":0,"frames":ids.map(|id|id.0),"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
     call(&mut s, "cull.boardSeen", seen);
