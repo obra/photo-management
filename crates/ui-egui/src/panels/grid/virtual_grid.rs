@@ -344,6 +344,9 @@ impl VirtualGrid {
     }
 
     fn rail(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, sections: &Sections, rail: Rect, h: f64) -> bool {
+        if rail.height() < 20.0 || rail.width() < 22.0 {
+            return false;
+        }
         let t = Tokens::get(ui.ctx());
         let p = ui.painter_at(rail);
         p.rect_filled(rail, 0.0, t.chrome);
