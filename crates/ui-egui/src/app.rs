@@ -369,7 +369,7 @@ impl LightcraftApp {
         (library == self.session.library_generation()
             && self.ui.view == state::ViewMode::Detail
             && self.session.active() == Some(member)
-            && self.session.selection.ids.as_slice() == &[member]
+            && self.session.selection.ids.as_slice() == [member]
             && self.session.catalog.shown_for(member) == lead
             && self.session.catalog.photo(member).is_some())
         .then_some(member)
@@ -460,7 +460,7 @@ impl LightcraftApp {
         if view_before == state::ViewMode::Detail
             && self.ui.view != state::ViewMode::Detail
             && let Some(member) = self.session.active()
-            && self.session.selection.ids.as_slice() == &[member]
+            && self.session.selection.ids.as_slice() == [member]
         {
             let lead = self.session.catalog.shown_for(member);
             if lead != member && self.session.visible_positions().contains_key(&lead) {
