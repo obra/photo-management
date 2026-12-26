@@ -1108,21 +1108,93 @@ mod native {
         }
 
         #[cfg(target_os = "linux")]
+        fn camera_fixture(path: &std::path::Path) -> Vec<u8> {
+            let img = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 80, 255]);
+            let bytes = lightcraft_engine::export::encode_image(
+                &img,
+                &lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() },
+            ).unwrap();
+            std::fs::write(path, &bytes).unwrap();
+            bytes
+        }
+
+        #[cfg(target_os = "linux")]
+        fn reveal_archive_control(h: &mut Headless, id: &str) {
+            use crate::control::{widget_hit, widget_rect, widget_target_visible};
+            let t = Duration::from_secs(10);
+            for _ in 0..30 {
+                let room = widget_rect(&h.app, "archive:scrollRoom").expect("actual archive scroll viewport");
+                let target = widget_rect(&h.app, id).expect("actual archive control is laid out");
+                if room.contains(target.center()) && widget_target_visible(&h.view.ctx, widget_hit(&h.app, id), target.center()) {
+                    return;
+                }
+                assert_eq!(h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t)["ok"], true);
+                let dy = (room.center().y - target.center().y).clamp(-300.0, 300.0);
+                assert_eq!(h.request("ui.scroll", json!({"dy":dy}), t)["ok"], true);
+                h.settle(t);
+            }
+            panic!("archive control {id} never became visible");
+        }
+
+        #[cfg(target_os = "linux")]
+        fn click_archive_control(h: &mut Headless, id: &str) {
+            reveal_archive_control(h, id);
+            let r = h.request("ui.clickWidget", json!({"id":id}), Duration::from_secs(10));
+            assert_eq!(r["ok"], true, "{id}: {r}");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn replaced_copy_before_catalog_commit_cannot_acquire_quarantine_facts() {
+            use lightcraft_engine::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap().join("library");
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(&root, false).unwrap();
+            let camera = tmp.path().join("camera.png");
+            let bytes = camera_fixture(&camera);
+            let opts = ImportOptions { mode: ImportMode::Copy, organize: Organize::Flat, ..Default::default() };
+            let mut job = ImportJob::new(&mut session, opts.clone()).unwrap();
+            let prepared = job.prepare(&[camera.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+            let path = root.join("Originals/camera.png");
+            assert!(path.is_file());
+            std::fs::rename(&path, root.join("Originals/retained.png")).unwrap();
+            std::fs::write(&path, vec![0_u8; bytes.len()]).unwrap();
+            let report = commit_prepared(&mut session, &opts, job.now(), prepared).unwrap();
+            // If the importer keeps the catalog entry, unknown identity stays unknown. Never invent
+            // timestamp evidence from the replacement currently at the name.
+            if let Some(id) = report.imported.first() {
+                assert!(session.catalog.photo(PhotoId(*id)).unwrap().modified.is_none());
+                session.execute("photo.flag", &json!({"ids":[id],"flag":"reject"})).unwrap();
+                session.persist_if_dirty();
+                session.flush_log().unwrap();
+                let preview = session.execute("archive.cleanupPlan", &json!({"ids":[id]})).unwrap();
+                assert!(session.execute("archive.prepareCleanup", &json!({"plan":preview["plan"],"confirm":true})).is_err());
+            }
+            assert!(path.exists() && camera.exists());
+        }
+
+        #[cfg(target_os = "linux")]
         #[test]
         fn managed_quarantine_requires_visible_confirmation_after_preparation() {
             let tmp = tempfile::tempdir().unwrap();
             let root = std::fs::canonicalize(tmp.path()).unwrap().join("library");
             let mut session = lightcraft_engine::Session::new().with_fs();
             session.open_library(&root, false).unwrap();
-            let path = root.join("Originals/a.jpg");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"synthetic cleanup bytes").unwrap();
+            let camera = tmp.path().join("camera.png");
+            let bytes = camera_fixture(&camera);
+            let report = session.execute("library.import", &json!({"paths":[camera],"mode":"copy","organize":"flat"})).unwrap();
+            let ids = report["imported"].as_array().unwrap();
+            assert_eq!(ids.len(), 1, "{report}");
+            let id = ids[0].as_u64().unwrap();
+            let photo = session.catalog.photo(PhotoId(id)).unwrap();
+            let path = std::path::PathBuf::from(photo.library_file().unwrap());
+            assert!(path.starts_with(root.join("Originals")));
             let meta = std::fs::metadata(&path).unwrap();
-            let mut photo = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "a.jpg", "JPEG", 20, 20, "fixture");
-            photo.file_size = meta.len();
-            photo.modified = i64::try_from(meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).ok();
-            photo.flag = Flag::Reject;
-            session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            assert_eq!(photo.file_size, meta.len());
+            assert_eq!(photo.modified, i64::try_from(meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).ok());
+            assert!(photo.modified.is_some(), "a qualified managed Copy records precise modification time");
+            session.execute("photo.flag", &json!({"ids":[id],"flag":"reject"})).unwrap();
             session.persist_if_dirty();
             session.flush_log().unwrap();
             let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1600.0, 1100.0], 1.0);
@@ -1132,7 +1204,7 @@ mod native {
             h.app.archive_ui.tab = Tab::Cleanup;
             h.step();
             h.step();
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:previewRejected"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:previewRejected");
             for _ in 0..200 {
                 h.step();
                 if h.app.archive_ui.cleanup.is_some() {
@@ -1141,31 +1213,35 @@ mod native {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(h.app.archive_ui.cleanup.is_some());
-            assert!(path.exists());
+            assert!(path.exists() && camera.exists());
             h.step();
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:prepareCleanup"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:prepareCleanup");
             h.step();
             h.step();
             assert!(h.app.archive_ui.prepared_cleanup.is_some(), "{:?}", h.app.archive_ui.error);
-            assert!(path.exists());
+            assert!(path.exists() && camera.exists());
             assert!(!h.app.archive_ui.cleanup_confirm);
             // An attempted click while disabled cannot perform the move.
-            let _ = h.request("ui.clickWidget", json!({"id":"archive:executeCleanup"}), Duration::from_secs(10));
+            reveal_archive_control(&mut h, "archive:executeCleanup");
+            assert!(!crate::control::widget_hit(&h.app, "archive:executeCleanup").unwrap().enabled);
+            click_archive_control(&mut h, "archive:executeCleanup");
             h.step();
             assert!(path.exists());
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:cleanupConfirm"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:cleanupConfirm");
             h.step();
             assert!(h.app.archive_ui.cleanup_confirm);
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:executeCleanup"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:executeCleanup");
             h.step();
             assert!(!path.exists(), "{:?}", h.app.archive_ui.error);
+            assert!(camera.exists());
             assert!(!h.app.archive_ui.receipt_id.is_empty());
             assert!(!h.app.archive_ui.put_back_confirm);
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:putBackConfirm"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:putBackConfirm");
             h.step();
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:putBack"}), Duration::from_secs(10))["ok"], true);
+            click_archive_control(&mut h, "archive:putBack");
             h.step();
-            assert_eq!(std::fs::read(path).unwrap(), b"synthetic cleanup bytes");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(camera.exists());
         }
     }
 }
