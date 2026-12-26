@@ -199,3 +199,24 @@ fn a_photo_dragged_in_an_album_is_the_only_one_touched() {
         assert!(touched.contains(&PhotoId(moved)) && touched.len() <= 2, "{order:?}: {touched:?}");
     }
 }
+
+/// Group changes, even broad changes to matching, are not photo changes. A
+/// consumer that retries a failed decoder still needs every own-photo touch,
+/// including touches with no tally aspect, and an honest unknown fallback.
+#[test]
+fn photo_touches_are_independent_of_group_changes_and_tally_aspects() {
+    let mut c = library();
+    let before = c.revision;
+    c.apply(Op::SetAlbumPhotos { id: AlbumId(1), photos: vec![PhotoId(1)] }).unwrap();
+    assert!(c.touched_since(before).unwrap().contains(&PhotoId(1)));
+    assert_eq!(c.photos_touched_since(before), Some(vec![]));
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Sky".into()) }).unwrap();
+    assert_eq!(c.touched_since(before), None);
+    assert_eq!(c.photos_touched_since(before), Some(vec![]));
+    c.apply(Op::SetRating { id: PhotoId(2), rating: 3 }).unwrap();
+    c.apply(Op::SetLensChecked { id: PhotoId(1), checked: "probe".into() }).unwrap();
+    c.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
+    assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
+    c.revision += 1;
+    assert_eq!(c.photos_touched_since(before), None);
+}

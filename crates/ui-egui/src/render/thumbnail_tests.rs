@@ -428,11 +428,30 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     catalog.apply(Op::SetRating { id: p.id, rating: 2 }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(r.request_needed(slot, 77, 10), "its own photo changed");
-    // so is a change the catalog can't attribute to photos
+    // Album changes are now known group changes, not changes to the photo or
+    // its decoder. This includes one naming the failed photo itself, and a
+    // broad change that could change what any photo matches in a smart album.
     r.failed.insert(slot, (77, "unrecognised image format".into(), r.catalog_rev, p.id));
     assert!(!r.request_needed(slot, 77, 10));
     let album = catalog.alloc_album_id();
     catalog.apply(Op::AddAlbum { album: lightcraft_catalog::Album::new(album, "Trip") }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.request_needed(slot, 77, 10), "empty album changes no photo");
+    catalog.apply(Op::SetAlbumPhotos { id: album, photos: vec![p.id] }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.request_needed(slot, 77, 10), "album membership does not change pixels");
+    catalog.apply(Op::SetLabelName { label: lightcraft_catalog::ColorLabel::Blue, name: Some("Sky".into()) }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.request_needed(slot, 77, 10), "broad matching changes do not change photos");
+    // A change to the photo is still a retry even when it carries no tally
+    // aspect, as with bookkeeping or a decode probe.
+    catalog.apply(Op::SetLensChecked { id: p.id, checked: "probe".into() }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(r.request_needed(slot, 77, 10), "the failed photo itself was touched");
+    // Keep conservative fallback when actual photo changes are unknown, such
+    // as after a replacement catalog assigns its own revision range.
+    r.failed.insert(slot, (77, "unrecognised image format".into(), r.catalog_rev, p.id));
+    catalog.revision += 1;
     r.follow_catalog(&catalog, &files);
     assert!(r.request_needed(slot, 77, 10), "which photos changed is unknown");
     // a file known to be missing (its drive unplugged) is tried at every change, as before, so
