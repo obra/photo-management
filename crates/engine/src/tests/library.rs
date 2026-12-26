@@ -1277,3 +1277,24 @@ fn import_source_membership_cannot_escape_through_unmatched_search_groups() {
     let restored: lightcraft_catalog::Filter = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
     assert_eq!(s.catalog.query(&restored, &lightcraft_catalog::Sort::default()), vec![PhotoId(2)]);
 }
+
+/// A temporary manual collapse must not leave the ordinary async view
+/// permanently disabled after restoring the saved expanded default.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reopening_manual_stack_reenables_async_listing() {
+    use lightcraft_catalog::{Op, Stack, StackId};
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(9001), photos: vec![a, b], collapsed: false } }).unwrap();
+    s.visible();
+    s.execute("library.stopCollapsed", &json!({"id":a.0,"collapsed":true})).unwrap();
+    s.execute("library.stopCollapsed", &json!({"id":a.0,"collapsed":false})).unwrap();
+    assert!(s.stop_folds.manual.is_empty());
+    s.async_view_min = 1;
+    s.set_async_views(true);
+    let state = s.execute("library.filter", &json!({"text":"nothing-at-all-here","wait":false})).unwrap();
+    assert_eq!(state["updating"], true);
+    assert_eq!(s.wait_for_view(), 0);
+}
