@@ -539,6 +539,31 @@ mod tests {
             assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
             assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
             assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
+            // Inspect the actual painted glyph bounds, not just the face crop's widget.
+            // A horizontally clipped card can keep its crop visible while silently
+            // losing most of its status cues outside the rail.
+            let prefixes = [About::Eyes, About::FaceSharpness, About::Facing, About::FaceLight].map(|about| format!("{} · ", tr(words::name(about))));
+            let painted_cues = |h: &Headless| {
+                prefixes
+                    .iter()
+                    .filter_map(|prefix| {
+                        h.view.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text().starts_with(prefix) => {
+                                Some((egui::Rect::from_min_size(t.pos, t.galley.size()), shape.clip_rect))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(h.step_until(timeout, |h| painted_cues(h).len() == prefixes.len()), "four visible face cue labels required");
+            for (text, clip) in painted_cues(&h) {
+                assert!(
+                    text.is_positive() && text.left() >= stage.right() && text.right() <= width && text.bottom() <= height,
+                    "face cue outside rail: {text:?}"
+                );
+                assert!(clip.expand(1.0).contains_rect(text), "face cue clipped: {text:?} in {clip:?}");
+            }
             assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
             assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
         }
