@@ -318,7 +318,16 @@ mod tests {
     #[test]
     fn cursor_ahead_of_recovered_catalog_restarts_undecided() {
         use lightcraft_cull::run::Scope;
-        let saved = Saved { photo: Some(72), near: vec![71, 73], at_ms: Some(100), scope: Scope::Picks, told: Some(0), ..Default::default() };
+        let saved = Saved {
+            photo: Some(72),
+            near: vec![71, 73],
+            at_ms: Some(100),
+            scope: Scope::Picks,
+            told: Some(0),
+            skipped: [71].into_iter().collect(),
+            seen: [71].into_iter().collect(),
+            ..Default::default()
+        };
         let mut checkpoint = Checkpoint {
             serial: 1,
             position: saved.clone(),
