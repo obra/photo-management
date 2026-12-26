@@ -36,7 +36,9 @@ impl RailSummary {
             if let Some(changed) =
                 app.session.catalog.photos_changed_since(self.revision, lightcraft_catalog::Aspects::FLAG.with(lightcraft_catalog::Aspects::PRESENCE))
             {
-                if !changed.is_empty() {
+                if changed.len() > RAIL_SLICE {
+                    *self = Self::new(self.ids.clone(), revision);
+                } else if !changed.is_empty() {
                     let rank = app.session.visible_positions();
                     for id in changed {
                         if let Some(i) = rank.get(&id).copied().filter(|i| *i < self.scanned.len()) {

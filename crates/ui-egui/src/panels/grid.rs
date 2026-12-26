@@ -95,11 +95,11 @@ pub struct GridCache {
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
-    local: Option<(u64, usize)>,
+    local: Option<(u64, u64, usize, usize)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
     large: Option<virtual_grid::VirtualGrid>,
-    selection_size: Option<(u64, u64, u64, u64, usize)>,
+    selection_size: Option<(u64, u64, u64, usize, u64, usize)>,
     stop_badges: HashMap<PhotoId, Option<StopBadge>>,
     stop_badge_key: Option<(u64, u64, u64)>,
 }
@@ -274,15 +274,19 @@ impl GridCache {
         }
     }
 
-    fn local(&mut self, cat: &Catalog, ids: &[PhotoId], generation: u64) -> usize {
-        match self.local {
-            Some((g, n)) if g == generation => n,
-            _ => {
-                let n = ids.iter().filter(|id| cat.photo(**id).is_some_and(|p| p.local)).count();
-                self.local = Some((generation, n));
-                n
-            }
-        }
+    fn local(&mut self, cat: &Catalog, ids: &[PhotoId], generation: u64) -> Option<usize> {
+        let (mut next, mut count) = self
+            .local
+            .filter(|(g, r, _, _)| {
+                *g == generation && (*r == cat.revision || cat.aspects_since(*r).is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::PRESENCE)))
+            })
+            .map(|(_, _, i, n)| (i, n))
+            .unwrap_or((0, 0));
+        let end = if ids.len() <= 4096 { ids.len() } else { (next + 1024).min(ids.len()) };
+        count += ids[next..end].iter().filter(|id| cat.photo(**id).is_some_and(|p| p.local)).count();
+        next = end;
+        self.local = Some((generation, cat.revision, next, count));
+        (next == ids.len()).then_some(count)
     }
 }
 
@@ -325,7 +329,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let generation = app.session.selection.ids.generation();
         let library = app.session.library_generation();
         let rev = cat.revision;
-        let cached = app.caches.grid.selection_size.filter(|(l, g, r, _, _)| {
+        let cached = app.caches.grid.selection_size.filter(|(l, g, r, _, _, _)| {
             *l == library
                 && *g == generation
                 && (*r == rev
@@ -333,21 +337,27 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         .aspects_since(*r)
                         .is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::FILE.with(lightcraft_catalog::Aspects::PRESENCE))))
         });
-        let (bytes, unknown) = cached.map(|(_, _, _, b, u)| (b, u)).unwrap_or_else(|| {
-            app.session.selection.ids.iter().fold((0u64, 0usize), |(b, u), id| {
-                let n = cat.photo(*id).map_or(0, |p| p.file_size);
-                (b.saturating_add(n), u + usize::from(n == 0))
-            })
-        });
-        app.caches.grid.selection_size = Some((library, generation, rev, bytes, unknown));
-        let size = if bytes >= 1 << 30 {
-            format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-        } else if bytes >= 1 << 20 {
-            format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
+        let (next, mut bytes, mut unknown) = cached.map(|(_, _, _, i, b, u)| (i, b, u)).unwrap_or((0, 0, 0));
+        let end = if sel_n <= 4096 { sel_n } else { (next + 1024).min(sel_n) };
+        for id in &app.session.selection.ids[next..end] {
+            let n = cat.photo(*id).map_or(0, |p| p.file_size);
+            bytes = bytes.saturating_add(n);
+            unknown += usize::from(n == 0);
+        }
+        app.caches.grid.selection_size = Some((library, generation, rev, end, bytes, unknown));
+        if end < sel_n {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            "Counting sizes…".to_owned()
         } else {
-            format!("{bytes} B")
-        };
-        if unknown > 0 { format!("{size} known ({unknown} sizes unknown)") } else { size }
+            let size = if bytes >= 1 << 30 {
+                format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+            } else if bytes >= 1 << 20 {
+                format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
+            } else {
+                format!("{bytes} B")
+            };
+            if unknown > 0 { format!("{size} known ({unknown} sizes unknown)") } else { size }
+        }
     } else {
         String::new()
     };
@@ -365,7 +375,12 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
         Some(b) => {
             let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
-            folder_header(app, ui, &b, &ids, local, &cnt);
+            if let Some(n) = local {
+                folder_header(app, ui, &b, &ids, n, &cnt);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                folder_header(app, ui, &b, &ids, 0, &format!("{cnt} · Counting folder photos…"));
+            }
         }
         None => {
             library_header(app, ui, &cnt);
