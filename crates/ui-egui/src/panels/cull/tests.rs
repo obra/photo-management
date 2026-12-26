@@ -390,3 +390,26 @@ fn cull_accesskit_controls_and_decided_context_are_real_and_safe() {
         vec![Flag::Pick, Flag::Reject, Flag::None, Flag::None, Flag::None]
     );
 }
+
+/// Check the actual reserved canvas, not the ratio of a letterboxed picture.
+/// Both side panels remain available at the accepted desktop widths.
+#[test]
+fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
+    let lib = SyntheticLibrary::new("cull-compact-layout");
+    let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    for (width, height, fraction) in [(1440.0, 900.0, 0.60), (1100.0, 700.0, 0.55), (1025.0, 700.0, 0.55)] {
+        h.size = egui::vec2(width, height);
+        for _ in 0..4 {
+            h.step();
+        }
+        let stage = h.app.canvas_rect.expect("Cull stage is laid out");
+        assert!(stage.width() >= width * fraction, "stage {stage:?} in {width}×{height}");
+        for widget in ["cull:keep", "cull:skip", "cull:next-stop"] {
+            let rect = crate::control::widget_rect(&h.app, widget).expect("the actual dock control exists");
+            assert!(rect.top() >= stage.bottom() && rect.bottom() <= height && rect.right() <= width, "{widget} {rect:?} in {width}×{height}");
+        }
+        assert!(h.app.cull_view.reads, "compact width must not turn off readings");
+    }
+}
