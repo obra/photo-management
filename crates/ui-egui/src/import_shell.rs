@@ -128,6 +128,7 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         app.import_shell.open = true;
         app.import_shell.state = state.clone();
         app.import_shell.message = None;
+        command_completed(app, "ingest.start");
     }
     Some(result)
 }
@@ -204,6 +205,19 @@ fn sync_generation(app: &mut LightcraftApp) {
     } else {
         app.import_shell.generation = Some(generation);
     }
+}
+
+/// Immediate command feedback must not depend on the next periodic pump.
+pub(crate) fn command_completed(app: &mut LightcraftApp, id: &str) {
+    if !matches!(id, "ingest.start" | "ingest.pause" | "ingest.resume" | "ingest.cancel" | "ingest.retry") {
+        return;
+    }
+    let ctx = app.egui_ctx.clone().or_else(|| app.tasks.repaint.clone()).unwrap_or_default();
+    if let Ok(state) = app.session.execute("ingest.state", &json!({})) {
+        observe(app, &ctx, state);
+    }
+    app.caches.ingest_next_pump = 0.0;
+    ctx.request_repaint();
 }
 
 pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value) {
@@ -343,6 +357,7 @@ fn summary(ui: &mut egui::Ui, v: &Value) {
 }
 enum Action {
     Command(&'static str, Value),
+    ActiveControl(&'static str, u64),
     History(Option<u32>),
     Legacy(String, bool, Option<Value>),
     CancelLegacy,
@@ -383,6 +398,18 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if now["active"] == true {
                 ui.heading(if now["status"] == "paused" { tr("Paused") } else { tr("Adding photos in place") });
                 summary(ui, now);
+                ui.horizontal(|ui| {
+                    if now["status"] == "paused" {
+                        if button(ui, "resume", "Resume", "Continue reading the paused import") {
+                            action = Some(Action::ActiveControl("ingest.resume", count(now, "id")));
+                        }
+                    } else if button(ui, "pause", "Pause", "Pause reading; photos already added stay in the library") {
+                        action = Some(Action::ActiveControl("ingest.pause", count(now, "id")));
+                    }
+                    if button(ui, "cancel", "Cancel import", "Stop this import; arrivals stay, Undo removes them") {
+                        action = Some(Action::ActiveControl("ingest.cancel", count(now, "id")));
+                    }
+                });
                 if let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
                     ui.label(tr_format!("{speed:.1} photos/second", speed = speed));
                 }
@@ -406,23 +433,17 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                         }
                     }
                 }
-                ui.horizontal(|ui| {
-                    if now["status"] == "paused" {
-                        if button(ui, "resume", "Resume", "Continue reading the paused import") {
-                            action = Some(Action::Command("ingest.resume", json!({})));
-                        }
-                    } else if button(ui, "pause", "Pause", "Pause reading; photos already added stay in the library") {
-                        action = Some(Action::Command("ingest.pause", json!({})));
-                    }
-                    if button(ui, "cancel", "Cancel import", "Stop this import; arrivals stay, Undo removes them") {
-                        action = Some(Action::Command("ingest.cancel", json!({})));
-                    }
-                });
             } else if let Some(last) = now.get("last") {
                 ui.heading(tr("Last import"));
                 summary(ui, last);
                 ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
                 let id = count(last, "id");
+                if last["canResume"] == true
+                    && id != 0
+                    && button(ui, "resumeLast", "Resume this import", "Continue the cancelled or interrupted import where it stopped")
+                {
+                    action = Some(Action::Command("ingest.resume", json!({"id":id})));
+                }
                 if last["status"] == "finished"
                     && count(last, "added") > 0
                     && button(ui, "cullLast", "Cull this import", "Open the photos added by this import in the Cull lens")
@@ -559,6 +580,21 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         Some(Action::Command(id, p)) => match app.run(id, p) {
             Ok(_) => {}
             Err(e) => error(app, e),
+        },
+        Some(Action::ActiveControl(id, expected)) => match app.session.execute("ingest.state", &json!({})) {
+            Ok(now)
+                if now["active"] == true
+                    && now["id"].as_u64() == Some(expected)
+                    && (id == "ingest.cancel" || (id == "ingest.resume") == (now["status"] == "paused")) =>
+            {
+                if let Err(e) = app.run(id, json!({})) {
+                    error(app, e);
+                }
+            }
+            _ => {
+                command_completed(app, id);
+                error(app, tr("The running import changed. Review its current status before controlling it.").into());
+            }
         },
         Some(Action::History(id)) => refresh_history(app, id),
         Some(Action::Legacy(path, update, expected)) => {
