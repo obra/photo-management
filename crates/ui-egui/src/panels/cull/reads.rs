@@ -169,7 +169,7 @@ fn compact_cue(about: About, c: Cue) -> &'static str {
     }
 }
 
-fn badge(ui: &mut Ui, about: About, cue: Cue) {
+fn badge(ui: &mut Ui, face: usize, key: &str, about: About, cue: Cue) {
     let t = Tokens::get(ui.ctx());
     let name = tr(words::name(about));
     let full = format!("{name}: {}", tr(words::cue(about, cue)));
@@ -177,11 +177,16 @@ fn badge(ui: &mut Ui, about: About, cue: Cue) {
     egui::Frame::new().fill(t.inset).stroke(Stroke::new(1.0, t.divider)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(5, 2)).show(
         ui,
         |ui| {
-            ui.horizontal(|ui| {
+            // The scroll content can measure wider than the actual rail. Bound text
+            // to the visible width (leaving the badge/card margins at the right).
+            let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x - 16.0).max(1.0));
+            ui.set_max_width(width);
+            ui.horizontal_top(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(6.0, 13.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot.center(), 2.5, indicator(t, cue));
-                let response = ui.label(RichText::new(text).small().color(t.text));
+                let response = ui.add(egui::Label::new(RichText::new(text).small().color(t.text)).wrap());
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
+                crate::widgets::register(ui, format!("cull:face:{face}:cue:{key}"), response.rect);
                 response.on_hover_text(&full);
             });
         },
@@ -245,12 +250,14 @@ fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summ
             });
         });
         if let Some(c) = reading.filter(|c| c.person.is_some()) {
-            ui.horizontal_wrapped(|ui| {
+            // Give each cue its own row: nested framed badges in a wrapping
+            // horizontal layout can overrun the bounded rail and be clipped.
+            ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                badge(ui, About::Eyes, c.eyes);
-                badge(ui, About::FaceSharpness, c.sharpness);
-                badge(ui, About::Facing, c.facing);
-                badge(ui, About::FaceLight, c.light);
+                badge(ui, idx + 1, "eyes", About::Eyes, c.eyes);
+                badge(ui, idx + 1, "sharpness", About::FaceSharpness, c.sharpness);
+                badge(ui, idx + 1, "facing", About::Facing, c.facing);
+                badge(ui, idx + 1, "light", About::FaceLight, c.light);
             });
             if c.bigger_smile {
                 ui.label(RichText::new(tr(words::BIGGER_SMILE)).small().color(t.text_label));
@@ -539,6 +546,31 @@ mod tests {
             assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
             assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
             assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
+            // Inspect the actual painted glyph bounds, not just the face crop's widget.
+            // A horizontally clipped card can keep its crop visible while silently
+            // losing most of its status cues outside the rail.
+            let prefixes = [About::Eyes, About::FaceSharpness, About::Facing, About::FaceLight].map(|about| format!("{} · ", tr(words::name(about))));
+            let painted_cues = |h: &Headless| {
+                prefixes
+                    .iter()
+                    .filter_map(|prefix| {
+                        h.view.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.text().starts_with(prefix.as_str()) => {
+                                Some((egui::Rect::from_min_size(t.pos, t.galley.size()), shape.clip_rect))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(h.step_until(timeout, |h| painted_cues(h).len() == prefixes.len()), "four visible face cue labels required");
+            for (text, clip) in painted_cues(&h) {
+                assert!(
+                    text.is_positive() && text.left() >= stage.right() && text.right() <= width && text.bottom() <= height,
+                    "face cue outside rail: {text:?}"
+                );
+                assert!(clip.expand(1.0).contains_rect(text), "face cue clipped: {text:?} in {clip:?}");
+            }
             assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
             assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
         }
