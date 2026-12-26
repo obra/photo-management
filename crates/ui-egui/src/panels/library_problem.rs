@@ -1299,7 +1299,12 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
         |ui| {
             ui.label(RichText::new(crate::i18n::tr("Choose the library to open.")).color(t.text_label));
             if chooser.libraries.is_empty() {
-                let r = ui.label(RichText::new(crate::i18n::tr("No recent libraries. Open one from a folder, or make a new one.")).color(t.text_dim));
+                let r = ui.label(
+                    RichText::new(crate::i18n::tr(
+                        "No recent libraries. Open an existing catalog, or create a new catalog and then choose where your photos live.",
+                    ))
+                    .color(t.text_dim),
+                );
                 register(ui, "indicator:noRecentLibraries", r.rect);
             }
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
