@@ -268,7 +268,10 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     let old = app.session.cull_run.as_ref().map(|r| r.serial);
     let mut params = if p.is_object() { p.clone() } else { json!({}) };
     params["observedOnly"] = json!(true);
-    let response = app.run("cull.start", params)?;
+    // Returning to Cull must show its explicit restart offer for a stale
+    // legacy grouping, rather than silently replacing the run or bouncing to Grid.
+    let stale = params["restart"] != true && app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog));
+    let response = if stale { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
     let serial = response["run"].as_u64().unwrap_or_default();
     let hints = app.ui.settings.cull_key_hints;
     app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
@@ -1059,9 +1062,9 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     stop_strip(app, ui, s);
     if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
         let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
-        let response = ui.label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label })).on_hover_text(tr(
-            "Both originals are retained. Mixed file decisions are not changed automatically; review details in Reads or ungroup in Settings.",
-        ));
+        let response = ui
+            .label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label }))
+            .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
         crate::widgets::register_response("cull:companions", response.rect, &response);
     }
     ui.horizontal(|ui| {

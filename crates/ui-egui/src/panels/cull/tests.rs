@@ -191,6 +191,8 @@ fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
     app.run("library.pairs", json!({"on":false})).unwrap();
     assert!(super::source_mismatch(&app));
     app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(super::source_mismatch(&app), "returning to Cull never silently replaces the run");
+    app.run("view.cull", json!({"sourceOnly":true,"restart":true})).unwrap();
     assert!(!super::source_mismatch(&app));
 }
 
@@ -606,6 +608,74 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
             assert!(hit.interact_rect.contains_rect(rect), "{widget} clipped: {:?} vs {rect:?}", hit.interact_rect);
         }
     }
+}
+
+#[test]
+fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decisions() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-inspect-pair");
+    let mut app = lib.app();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p.flag = flag;
+        p
+    };
+    app.session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "INSPECT.NEF", "NEF", MediaKind::Raw, Flag::None)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "INSPECT.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
+    assert!(!app.session.catalog.settings().pairs);
+    assert!(app.session.visible().contains(&raw));
+    assert!(!app.session.visible().contains(&jpeg));
+    app.run("view.cull", json!({"ids":[raw.0,jpeg.0]})).unwrap();
+    let serial = app.session.cull_run.as_ref().unwrap().serial;
+    let mut h = Headless::new(app, [1280.0, 850.0], 1.0);
+    key(&mut h, "Enter");
+    let widget = format!("exposure:inspect:{}", jpeg.0);
+    assert!(h.step_until(Duration::from_secs(2), |h| h.app.widgets.iter().any(|(id, _)| id == &widget)));
+    let clicked = h.request("ui.clickWidget", json!({"id":widget}), TIMEOUT);
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert_eq!(h.app.session.active(), Some(jpeg));
+    assert!(!h.app.session.visible().contains(&jpeg), "inspection does not add a grid cell");
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    // The Detail controls are real exact file controls, not a no-op on a
+    // hidden selection. The scoped inspection must not widen legacy OFF.
+    h.app.ui.auto_advance = false;
+    key(&mut h, "3");
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().rating, 3);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().rating, 0);
+    h.app.run("photo.reject", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Reject);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    let confirmed = h.app.ui.dialog.as_ref().unwrap();
+    assert!(matches!(confirmed, crate::state::Dialog::ConfirmDelete { ids, .. } if ids==&[jpeg.0]));
+    let r = h.request("ui.dialog.cancel", json!({}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.run("lens.grid", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(raw), "return to Grid selects the exposure");
+    h.app.run("library.select", json!({"ids":[raw.0,jpeg.0],"active":jpeg.0})).unwrap();
+    let pair = crate::panels::compare::compare_pair(&mut h.app).unwrap();
+    assert_ne!(pair.0, pair.1);
+    assert!([pair.0, pair.1].contains(&raw));
+    assert!(![pair.0, pair.1].contains(&jpeg), "Compare and Survey don't treat the second file as another exposure");
+    assert_eq!(crate::panels::compare::survey_photos(&mut h.app), vec![raw]);
 }
 
 #[test]

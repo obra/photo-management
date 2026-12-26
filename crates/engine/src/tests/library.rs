@@ -997,11 +997,11 @@ fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() 
 }
 
 #[test]
-fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selection() {
+fn linked_gestures_are_persistent_undoable_and_never_split_visible_exposures() {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     let dir = temp_dir("pair-setting");
     let mut s = open(&dir, false);
-    assert!(s.catalog.settings().pairs, "new on-disk catalogs group by default");
+    assert!(s.catalog.settings().pairs, "new on-disk catalogs link gestures by default");
     s.execute("library.pairs", &json!({"on":false})).unwrap();
     let raw = PhotoId(9801);
     let jpeg = PhotoId(9802);
@@ -1024,7 +1024,9 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     .unwrap();
     assert_eq!(s.execute("library.pairs", &json!({})).unwrap()["on"], false);
     assert!(s.execute("library.pairs", &json!({"on":"true"})).is_err());
-    s.selection = crate::Selection::new(vec![jpeg, raw], Some(jpeg));
+    s.selection = crate::Selection::new(vec![raw], Some(raw));
+    assert_eq!(s.visible(), &[raw]);
+    assert_eq!(s.execute("library.account", &json!({})).unwrap()["companionsFolded"], 1);
     s.set_async_views(true);
     assert_eq!(s.execute("library.pairs", &json!({"on":true})).unwrap()["changed"], true);
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
@@ -1036,7 +1038,7 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     assert_eq!(s.execute("library.pairs", &json!({"on":true})).unwrap()["changed"], false);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!s.catalog.settings().pairs);
-    assert_eq!(s.visible().len(), 2);
+    assert_eq!(s.visible(), &[raw]);
     assert_eq!(s.selection.ids.as_slice(), &[raw]);
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(s.catalog.settings().pairs);
@@ -1051,13 +1053,14 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
     assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":old["run"]})).is_err());
     assert!(!s.catalog.settings().pairs);
-    let separate = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
-    assert_eq!(separate["counts"]["photos"], 2);
+    assert!(s.execute("cull.start", &json!({"sourceOnly":true})).is_err());
+    let separate = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
+    assert_eq!(separate["counts"]["photos"], 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.settings().pairs);
     assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
     assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":separate["run"]})).is_err());
-    let grouped = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    let grouped = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
     assert_eq!(grouped["counts"]["photos"], 1);
     s.close_library().unwrap();
     drop(s);
@@ -1067,6 +1070,63 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     assert_eq!(s.execute("library.pairDifferences", &json!({})).unwrap(), json!([{"raw":raw.0,"companion":jpeg.0}]));
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn always_grouped_legacy_policy_does_not_widen_file_actions() {
+    use lightcraft_catalog::{Flag, MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let (raw, jpeg) = (PhotoId(9001), PhotoId(9002));
+    let make = |id, name: &str, format, kind| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T00:00:00".into());
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "same.NEF", "NEF", MediaKind::Raw)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "same.JPG", "JPEG", MediaKind::Image)) },
+            ],
+        })
+        .unwrap();
+    assert!(!s.catalog.settings().pairs);
+    assert_eq!(s.visible(), &[raw]);
+    s.execute("photo.pick", &json!({"id":jpeg.0})).unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::None);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    s.execute("photo.rate", &json!({"id":raw.0,"rating":3})).unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().rating, 3);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().rating, 0);
+    s.selection = crate::Selection::new(vec![raw], Some(raw));
+    s.execute("photo.delete", &json!({})).unwrap();
+    assert!(s.catalog.photo(raw).unwrap().deleted);
+    assert!(!s.catalog.photo(jpeg).unwrap().deleted);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.catalog.photo(raw).unwrap().deleted);
+    assert!(!s.catalog.photo(jpeg).unwrap().deleted);
+    assert_eq!(s.visible(), &[raw]);
+
+    let run = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(run["counts"]["photos"], 1);
+    s.execute("cull.reject", &json!({"photo":raw.0})).unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick, "unlinked Cull leaves the other file's pick untouched");
+    let counts = s.execute("cull.state", &json!({})).unwrap()["counts"].clone();
+    assert_eq!(counts["picked"], 1);
+    assert_eq!(counts["rejected"], 0, "a hidden pick protects the exposure's virtual mark");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("photo.unflag", &json!({"id":jpeg.0})).unwrap();
+    s.execute("cull.scope", &json!({"scope":"all"})).unwrap();
+    s.execute("cull.reject", &json!({"photo":raw.0})).unwrap();
+    let counts = s.execute("cull.state", &json!({})).unwrap()["counts"].clone();
+    assert_eq!(counts["rejected"], 0, "rejecting only the RAW cannot reject the whole exposure");
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::None);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
 }
 
 #[test]

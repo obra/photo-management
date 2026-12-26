@@ -377,7 +377,9 @@ pub(super) fn cameras(app: &LightcraftApp) -> Vec<String> {
 
 fn pairing_preference(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut pairs = app.session.catalog.settings().pairs;
-    if check(ui, "settings.rawCompanions", &mut pairs, "Group camera RAW and JPEG/HEIF files as one exposure") && library_launch_input(ui) {
+    if check(ui, "settings.rawCompanions", &mut pairs, "Apply supported decisions and file actions to all files of an exposure")
+        && library_launch_input(ui)
+    {
         match app.run("library.pairs", json!({"on":pairs})) {
             Err(error) => app.toast_error(ui.ctx(), error),
             Ok(_) if pairs => {
@@ -385,17 +387,17 @@ fn pairing_preference(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 app.toast(
                     ui.ctx(),
                     crate::i18n::tr_format!(
-                        "Grouping changed. {n} companions have different decisions. Previous decisions are kept; start a fresh Cull run.",
+                        "Linked file actions. {n} companions have different decisions. Previous decisions are kept; start a fresh Cull run.",
                         n = differences
                     ),
                 );
             }
-            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("Grouping turned off. Previous decisions are kept; start a fresh Cull run.")),
+            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("File actions unlinked. Previous decisions are kept; start a fresh Cull run.")),
         }
     }
     hint(
         ui,
         t,
-        "Applies to this library. The RAW is shown; ratings, flags and supported file gestures apply to its companions. Existing differences are preserved. Ungroup to review each file. Changing grouping requires a fresh Cull run. Your ratings and flags are kept, but the old run position is not.",
+        "Matching RAW and JPEG/HEIF are always shown as one exposure. This only changes action scope: when linked, supported ratings, flags and file gestures apply to all its files; when unlinked, they affect only the targeted file. Existing differences remain. Changing action scope requires a fresh Cull run.",
     );
 }

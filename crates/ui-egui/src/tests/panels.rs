@@ -3478,12 +3478,12 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
 
     // ⌫ and Photo ▸ Delete Photo ask; Cancel keeps the photo
     h.request("ui.key", json!({"key": "delete"}), T);
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "the key asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "the key asks");
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
     // (what a click on the menu bar's item runs; `ui.menu.invoke` is the agents' engine.execute)
     crate::menubar::run_item(&mut h.app, "photo.delete", json!({})).unwrap();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "the menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "the menu asks");
     h.request("ui.dialog.cancel", json!({}), T);
     assert!(!deleted(&h));
 
@@ -3491,7 +3491,7 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     let thumb = format!("thumb:{}", photo.0);
     right_click(&mut h, &thumb);
     click(&mut h, "button:contextDeletePhoto");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "the right-click menu asks");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "the right-click menu asks");
     assert!(!deleted(&h), "nothing deleted before the answer");
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -3505,6 +3505,59 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     click(&mut h, "button:contextDeletePhoto");
     assert_eq!(h.app.ui.dialog, None);
     assert!(deleted(&h));
+}
+
+#[test]
+fn explicit_delete_confirmation_names_its_requested_file_not_the_selection() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    let ids = h.app.session.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    exec(&mut h, "library.select", json!({"ids":[a.0]}));
+    crate::menubar::run_item(&mut h.app, "photo.delete", json!({"id":b.0})).unwrap();
+    assert!(matches!(h.app.ui.dialog.as_ref(), Some(crate::state::Dialog::ConfirmDelete { ids, .. }) if ids==&[b.0]));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.session.catalog.photo(a).unwrap().deleted);
+    assert!(h.app.session.catalog.photo(b).unwrap().deleted);
+}
+
+#[test]
+fn delete_confirmation_refuses_a_same_count_changed_target() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    let ids = h.app.session.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    exec(&mut h, "library.select", json!({"ids":[a.0]}));
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    exec(&mut h, "library.select", json!({"ids":[b.0]}));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "stale confirmation: {r}");
+    assert!(!h.app.session.catalog.photo(a).unwrap().deleted);
+    assert!(!h.app.session.catalog.photo(b).unwrap().deleted);
+}
+
+#[test]
+fn delete_confirmation_refuses_a_late_companion_even_when_selection_folds() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    h.app.run("library.pairs", json!({"on":false})).unwrap();
+    let jpeg = h.app.session.catalog.alloc_photo_id();
+    let raw = h.app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut photo = Photo::new(id, Source::File { path: format!("/synthetic/{name}") }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        photo.kind = kind;
+        photo.captured = Some("2026-01-01T11:00:00".into());
+        photo
+    };
+    h.app.session.commit("JPEG first", Op::AddPhoto { photo: Box::new(make(jpeg, "PAIR.JPG", "JPEG", MediaKind::Image)) }).unwrap();
+    exec(&mut h, "library.select", json!({"ids":[jpeg.0]}));
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    h.app.session.commit("Matching RAW arrives", Op::AddPhoto { photo: Box::new(make(raw, "PAIR.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    assert_eq!(h.app.session.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(h.app.session.active(), Some(raw));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], false, "the one-file count was unchanged, but the file was not: {r}");
+    assert!(!h.app.session.catalog.photo(raw).unwrap().deleted);
+    assert!(!h.app.session.catalog.photo(jpeg).unwrap().deleted);
 }
 
 /// In Recently Deleted, the Delete key deletes the selected photos permanently, as the menus' Delete
@@ -3547,8 +3600,15 @@ fn the_delete_key_in_recently_deleted_deletes_permanently() {
         assert_eq!(h.app.session.selected(), vec![photos[0], live], "a mixed selection in {kind}");
         h.request("ui.key", json!({"key": "delete"}), T);
         h.settle(SETTLE);
-        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 }), "the dialog counts only the photo that moves ({kind})");
-        h.request("ui.dialog.cancel", json!({}), T);
+        if kind == "all" {
+            assert!(
+                matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1, .. })),
+                "the dialog counts only the visible live file"
+            );
+            h.request("ui.dialog.cancel", json!({}), T);
+        } else {
+            assert_eq!(h.app.ui.dialog, None, "the hidden live file is not an implicit target");
+        }
         assert!(in_trash(&h, 0), "the deleted photo stays in Recently Deleted ({kind})");
         assert!(h.app.session.catalog.photo(live).is_some_and(|p| !p.deleted), "the photo of the library stays ({kind})");
     }

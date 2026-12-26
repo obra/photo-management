@@ -327,26 +327,24 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
     }
 }
 
-fn exposure_files(app: &LightcraftApp, ui: &mut Ui, id: PhotoId) {
+fn exposure_files(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
     let catalog = &app.session.catalog;
     let companions = catalog.companions(id);
     if companions.is_empty() {
         return;
     }
-    section(ui, "Exposure files", Some(format!("{}", companions.len() + 1)));
     let Some(raw) = catalog.photo(id) else { return };
-    let photos = std::iter::once(raw).chain(companions.iter().filter_map(|id| catalog.photo(*id)));
-    if !photos.clone().any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)) {
-        note(ui, "RAW with companions", Some("Decisions apply to all files of this exposure."));
-        return;
+    let linked = catalog.settings().pairs;
+    let photos = std::iter::once(raw).chain(companions.iter().filter_map(|id| catalog.photo(*id))).cloned().collect::<Vec<_>>();
+    section(ui, "Exposure files", Some(format!("{}", photos.len())));
+    if photos.iter().any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)) {
+        note(ui, "Different decisions on companion files", Some("Existing file decisions are protected when culling other frames."));
     }
-    note(
-        ui,
-        "Different decisions on companion files",
-        Some(
-            "Existing picks are protected when culling other frames. Explicit new decisions apply to all files. Ungroup in Settings to review individual decisions.",
-        ),
-    );
+    ui.small(tr(if linked {
+        "Explicit decisions apply to all files of this exposure."
+    } else {
+        "Decisions apply to the displayed RAW only. A picked companion keeps the exposure picked; unmarked companions keep it open until they are decided. Link actions in Settings to decide together."
+    }));
     for photo in photos {
         let flag = tr(match photo.flag {
             Flag::Pick => "Picked",
@@ -361,7 +359,11 @@ fn exposure_files(app: &LightcraftApp, ui: &mut Ui, id: PhotoId) {
             Some(ColorLabel::Purple) => "Purple",
             None => "No color label",
         });
-        ui.label(photo.file_name.as_str());
+        let response = ui.link(photo.file_name.as_str()).on_hover_text(tr("Inspect this original in Detail"));
+        crate::widgets::register_response(format!("exposure:inspect:{}", photo.id.0), response.rect, &response);
+        if response.clicked() {
+            super::super::grid::inspect_exposure_file(app, ui.ctx(), id, photo.id);
+        }
         ui.small(format!("{flag} · {} ★ · {label}", photo.rating));
     }
 }
