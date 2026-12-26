@@ -1255,6 +1255,7 @@ impl Session {
                 self.catalog = Catalog::new();
                 self.pending_log.clear();
                 self.xmp_log_staged = 0;
+                self.xmp_safe_preview_reload.clear();
                 self.undo.clear();
                 self.redo.clear();
                 self.cull_run = None;
@@ -1644,6 +1645,7 @@ impl Session {
         self.interaction = None;
         self.pending_log.clear();
         self.xmp_log_staged = 0;
+        self.xmp_safe_preview_reload.clear();
         self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
@@ -1985,6 +1987,7 @@ impl Session {
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
             self.xmp_log_staged = 0;
+            self.xmp_safe_preview_reload.clear();
             lib.last_error = None;
         }
         poll_compaction(lib);
@@ -2204,6 +2207,7 @@ impl Session {
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
             self.xmp_log_staged = 0;
+            self.xmp_safe_preview_reload.clear();
             lib.unsaved_error = None;
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
