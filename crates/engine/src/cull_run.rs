@@ -186,7 +186,7 @@ impl CullRun {
             return true;
         }
         let Some(scope) = &self.pair_scope else { return false };
-        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR);
+        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR).with(Aspects::META);
         if let Some((revision, matches)) = self.pair_scope_checked.get()
             && (revision == catalog.revision || catalog.photo_aspects_since(revision).is_some_and(|a| !a.any_of(topology)))
         {
@@ -242,7 +242,7 @@ impl CullRun {
         if self.revision == catalog.revision {
             return;
         }
-        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR);
+        let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR).with(Aspects::META);
         let topology_changed = catalog.settings().pairs && catalog.photos_changed_since(self.revision, topology).is_none_or(|ids| !ids.is_empty());
         let changed = if topology_changed { None } else { catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE)) };
         let keys: Vec<u64> = changed.map_or_else(
