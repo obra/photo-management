@@ -25,7 +25,7 @@ fn window_handle(ui: &mut egui::Ui, bar: Rect) {
 /// active count, and the right-side action icons.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     show_title(app, ui);
-    show_below_title(app, ui);
+    egui::Panel::top("legacy-source-and-lens").frame(egui::Frame::NONE).show(ui, |ui| show_below_title(app, ui));
 }
 
 /// Only the fixed-height native title-bar content. The source/lens and search
@@ -92,13 +92,11 @@ pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
         let problem = search_problem_in_words(problem);
         let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
-        egui::Panel::top("search-problem")
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.chrome)
-                    .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::theme::Space::S4.px() as i8)),
-            )
+        egui::Frame::NONE
+            .fill(t.chrome)
+            .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::theme::Space::S4.px() as i8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let r = ui.add(
                     egui::Label::new(egui::RichText::new(message).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text))
                         .wrap()
