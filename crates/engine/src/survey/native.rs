@@ -1219,6 +1219,31 @@ mod tests {
     }
 
     #[test]
+    fn an_already_warm_whole_photo_read_gains_faces_after_a_detector_is_available() {
+        let dir = crate::tests_xmp::temp_dir("survey-face-upgrade");
+        let original = dir.join("original.jpg");
+        fixture(&original, 7);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths":[original],"mode":"add"})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let revision = s.catalog.revision;
+        s.survey_scan(Some(vec![id]), true).unwrap();
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        assert!(s.survey.pictures.peek(&id).is_some());
+        assert!(s.survey.frames.peek(&id).is_some());
+        assert_eq!(s.survey_of(id)["faces"], "notAnalyzed");
+        s.survey.detector = Some(Arc::new(lightcraft_faces::yunet::Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap()));
+        s.survey.detector_checked = true;
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        assert_eq!(s.survey_of(id)["faces"], "analyzed");
+        assert_eq!(s.catalog.revision, revision);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn survey_does_not_change_flags_ratings_or_history_and_pumps_after_resume() {
         let dir = crate::tests_xmp::temp_dir("survey-session");
         let paths: Vec<_> = (0..3)

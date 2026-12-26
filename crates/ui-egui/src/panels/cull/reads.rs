@@ -371,6 +371,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn face_setup_distinguishes_detector_from_recognition_and_unavailable_runtime() {
+        assert_eq!(detector_setup(&json!({"runtime":false,"dir":"models"})), None);
+        assert_eq!(detector_setup(&json!({"runtime":true,"dir":null})), None);
+        assert_eq!(detector_setup(&json!({"runtime":true,"dir":"models","models":[
+            {"id":"yunet-2023mar","role":"detector","installed":false},
+            {"id":"sface-2021dec","role":"embedder","installed":true}
+        ]})), Some(DetectorSetup::Download));
+        assert_eq!(detector_setup(&json!({"runtime":true,"dir":"models","enabled":false,"models":[
+            {"id":"yunet-2023mar","role":"detector","installed":true}
+        ]})), Some(DetectorSetup::Read));
+    }
+
+    #[test]
     fn only_a_completed_detector_may_say_no_faces() {
         assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(0)), FaceState::NoneDetected);
         assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(3)), FaceState::Detected(3));
