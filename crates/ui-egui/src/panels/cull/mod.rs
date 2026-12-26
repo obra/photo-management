@@ -75,7 +75,8 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
         && !hidden
         && app.session.library_generation() == context.generation
         && app.session.cull_run.as_ref().is_some_and(|r| r.serial == context.run)
-        && app.ui.dialog.is_none();
+        && app.ui.dialog.is_none()
+        && !source_mismatch(app);
     if !valid {
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;

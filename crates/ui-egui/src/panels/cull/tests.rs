@@ -87,3 +87,19 @@ fn cull_bindings_do_not_steal_library_shortcuts() {
     assert_eq!(crate::shortcuts::shortcut_of(&map, "photo.reject"), Some("X"));
     assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.reject"), None);
 }
+
+#[test]
+fn changing_filter_does_not_decide_in_the_old_frozen_run() {
+    let lib = SyntheticLibrary::new("cull-filter-guard");
+    let mut app = lib.app();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    let id = app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    app.cull_view.mode = Mode::Stage;
+    let target = super::target(&app).unwrap();
+    app.cull_view.armed = Some(target);
+    app.run("library.filter", json!({"rating":5})).unwrap();
+    assert!(super::source_mismatch(&app));
+    super::action(&mut app, "cull.reject", json!({}));
+    assert!(app.cull_view.armed.is_none());
+    assert_eq!(app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
+}

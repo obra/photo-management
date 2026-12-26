@@ -178,6 +178,16 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
         app.cull_view.armed = None;
         return true;
     }
+    if super::source_mismatch(app) {
+        app.cull_view.armed = None;
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            let _ = app.run("view.cull", json!({"sourceOnly":true}));
+        } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            app.cull_view.mode = Mode::Stage;
+            super::back(app);
+        }
+        return true;
+    }
     let events = ctx.input(|i| i.events.clone());
     for event in events {
         match event {
