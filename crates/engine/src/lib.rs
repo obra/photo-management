@@ -1610,6 +1610,28 @@ impl Session {
         }
     }
 
+    /// Track denoise model changes together with the decode invalidations from a develop edit.
+    fn track_develop_change(
+        &self,
+        id: PhotoId,
+        settings: &DevelopSettings,
+        denoise_changed: &mut Vec<(PhotoId, bool)>,
+        invalidated: &mut Vec<(PhotoId, bool)>,
+        forget_measurements: &mut Vec<PhotoId>,
+    ) {
+        if let Some(p) = self.catalog.photo(id) {
+            let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
+            if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                // (once for a photo a batch changes twice: a model change among them counts for all)
+                match denoise_changed.iter_mut().find(|(changed, _)| *changed == id) {
+                    Some((_, model)) => *model |= model_changed,
+                    None => denoise_changed.push((id, model_changed)),
+                }
+            }
+            self.track_decode_change(p, settings, invalidated, forget_measurements);
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1661,17 +1683,7 @@ impl Session {
                 }
                 // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
                 Op::SetDevelop { id, settings, .. } => {
-                    if let Some(p) = self.catalog.photo(*id) {
-                        let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
-                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
-                            // (once for a photo a batch changes twice: a model change among them counts for all)
-                            match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
-                                Some((_, model)) => *model |= model_changed,
-                                None => denoise_changed.push((*id, model_changed)),
-                            }
-                        }
-                        self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
-                    }
+                    self.track_develop_change(*id, settings, &mut denoise_changed, &mut invalidated, &mut forget_measurements);
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
