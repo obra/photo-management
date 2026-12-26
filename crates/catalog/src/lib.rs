@@ -1183,6 +1183,14 @@ impl Catalog {
         self.remembers(revision).then(|| self.touched_after(revision, Aspects::ALL))
     }
 
+    /// The photos themselves touched since `revision`, including changes with no tally aspect.
+    /// Album/stack membership and broad changes to what photos match do not touch their own records.
+    /// As with the other photo-delta methods, `None` means the actual photo history is unknown;
+    /// a changed companion also names its current lead when pairing is known.
+    pub fn photos_touched_since(&self, revision: u64) -> Option<Vec<PhotoId>> {
+        self.remembers_photos(revision).then(|| self.with_touched_leads(self.changes.photos.since(revision).map(|(_, id, _)| *id).collect()))
+    }
+
     /// The photos whose `reads` (what a tally or a list reads of them) changed since the catalog was at `revision`,
     /// added and removed photos included, each once, in id order; ops that change no photo of their own (the keyword
     /// list, a folder's label) and other things of a photo (a rating, a slider) aside. `None` when that is not known:
@@ -1209,13 +1217,17 @@ impl Catalog {
 
     fn touched_after(&self, revision: u64, reads: Aspects) -> Vec<PhotoId> {
         let changes = &self.changes;
-        let mut ids: Vec<PhotoId> = changes
+        let ids = changes
             .photos
             .since(revision)
             .chain(changes.groups.since(revision))
             .filter(|(_, _, a)| reads == Aspects::ALL || a.any_of(reads))
             .map(|(_, id, _)| *id)
             .collect();
+        self.with_touched_leads(ids)
+    }
+
+    fn with_touched_leads(&self, mut ids: Vec<PhotoId>) -> Vec<PhotoId> {
         // (what a companion is says something of the photo that is shown for it)
         let raws: Vec<PhotoId> = ids.iter().filter_map(|id| self.kept.raw_of(*id)).collect();
         ids.extend(raws);
