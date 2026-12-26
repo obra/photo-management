@@ -78,13 +78,14 @@ impl RailSummary {
 
 #[derive(Default)]
 pub(super) struct VirtualGrid {
+    library: u64,
     sections: Option<Sections>,
     scroll: f64,
     // ID as well as previous index: after insertions/deletion/crop or thumbnail zoom,
     // retain the pictured photo and its offset instead of an absolute coordinate.
     anchor: Option<(PhotoId, usize, f64)>,
     active_seen: bool,
-    marquee: Option<egui::Pos2>,
+    marquee: Option<(egui::Pos2, u64)>,
     rail_summary: Option<RailSummary>,
 }
 
@@ -131,6 +132,14 @@ impl VirtualGrid {
         by: GroupBy,
         pages: &[f32],
     ) {
+        let library = app.session.library_generation();
+        if self.library != library {
+            *self = Self::default();
+            self.library = library;
+        }
+        if self.marquee.is_some_and(|(_, g)| g != generation) || app.session.view_updating() {
+            self.marquee = None;
+        }
         let full = ui.available_rect_before_wrap();
         let rail = Rect::from_min_max(pos2((full.right() - RAIL).max(full.left()), full.top()), full.max);
         let area = Rect::from_min_max(full.min, pos2(rail.left(), full.bottom()));
@@ -243,9 +252,11 @@ impl VirtualGrid {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         child.set_clip_rect(area.intersect(ui.clip_rect()));
         let t = Tokens::get(ui.ctx());
-        let bg = child.interact(area, egui::Id::unique("grid-marquee"), Sense::drag());
+        let bg = child.interact(area, egui::Id::unique(("grid-marquee", library, generation)), Sense::drag());
         if bg.drag_started_by(egui::PointerButton::Primary) {
-            self.marquee = child.input(|i| i.pointer.press_origin());
+            if !app.session.view_updating() {
+                self.marquee = child.input(|i| i.pointer.press_origin()).map(|p| (p, generation));
+            }
         }
         let ppp = ui.ctx().pixels_per_point();
         let mut visible = HashSet::new();
@@ -297,11 +308,13 @@ impl VirtualGrid {
                 let r = sections.relative(s, *rect, self.scroll).translate(area.min.to_vec2());
                 if r.intersects(area) {
                     let local_ids = &ids[s * SECTION..(s * SECTION + SECTION).min(ids.len())];
-                    super::section_header(app, &mut child, run, local_ids, r);
+                    super::section_header(app, &mut child, run, local_ids, r, generation);
                 }
             }
         }
-        if let Some(from) = self.marquee
+        if let Some((from, g)) = self.marquee
+            && g == generation
+            && !app.session.view_updating()
             && let Some(to) = child.input(|i| i.pointer.latest_pos())
         {
             let selection = Rect::from_two_pos(from, to).intersect(area);
