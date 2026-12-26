@@ -595,11 +595,27 @@ fn button(ui: &mut Ui, text: &str, tip: &str) -> bool {
     let response = ui.add_sized([text.chars().count() as f32 * 7.5 + 20.0, 28.0], egui::Button::new(tr(text))).on_hover_text(tr(tip));
     release_pointer_focus(&response).clicked()
 }
+/// Culling's quiet teal accent derives from the existing green and blue
+/// theme roles. Light chrome needs a deeper mix; dark chrome uses the
+/// existing photo-mark colors. The surrounding application's palette is
+/// unchanged, and the contrast contract is exercised for all four themes.
+fn selection_colors(t: Tokens, dark: bool) -> (egui::Color32, egui::Color32) {
+    if dark { (t.photo_include.lerp_to_gamma(t.photo_accent, 0.5), t.photo_shade) } else { (t.plot_green.lerp_to_gamma(t.accent, 0.5), t.on_accent) }
+}
+fn selection_color(ctx: &egui::Context) -> egui::Color32 {
+    selection_colors(Tokens::get(ctx), ctx.style().visuals.dark_mode).0
+}
+
 /// Quiet, keyboard-aware controls. Register the real response so pointer
 /// automation and accessibility use the same target as a human click.
 fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool {
     let t = Tokens::get(ui.ctx());
-    let (fill, ink, stroke) = if primary { (t.accent, t.on_accent, egui::Stroke::NONE) } else { (t.cell, t.text, egui::Stroke::new(1.0, t.divider)) };
+    let (fill, ink, stroke) = if primary {
+        let (selection, ink) = selection_colors(t, ui.visuals().dark_mode);
+        (selection, ink, egui::Stroke::NONE)
+    } else {
+        (t.cell, t.text, egui::Stroke::new(1.0, t.divider))
+    };
     let button = egui::Button::new(RichText::new(text).size(13.0).color(ink).strong())
         .fill(fill)
         .stroke(stroke)
@@ -613,7 +629,7 @@ fn shortcut(app: &LightcraftApp, id: &str) -> String {
     let key = crate::shortcuts::binding(&app.ui.settings.keymap, id, keys::default_key(id)).unwrap_or("");
     match key {
         "Enter" => "↵",
-        "Space" => "⎵",
+        "Space" => "Space",
         "Backspace" => "⌫",
         "Escape" => "Esc",
         "Left" => "←",
@@ -635,7 +651,7 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             app.cull_view.mode = Mode::Stage;
             back(app);
         }
-        ui.label(RichText::new(tr("CULL")).color(t.accent).small().strong());
+        ui.label(RichText::new(tr("CULL")).color(selection_color(ui.ctx())).small().strong());
         let width = (ui.available_width() - 312.0).max(50.0);
         ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&s.name).size(14.0).strong()).truncate()).on_hover_text(&s.name);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -685,14 +701,15 @@ fn metric(ui: &mut Ui, number: usize, label: &str, color: egui::Color32) {
 fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     card(ui, 580.0, 380.0, |ui| {
-        ui.label(RichText::new(tr("YOUR NEXT SITTING")).small().strong().color(t.accent));
+        ui.label(RichText::new(tr("YOUR NEXT SITTING")).small().strong().color(selection_color(ui.ctx())));
         ui.label(RichText::new(tr("Ready to cull")).size(30.0).strong());
         ui.label(RichText::new(&s.name).color(t.text_label).size(14.0));
         ui.add_space(16.0);
         ui.columns(3, |cols| {
             metric(&mut cols[0], s.counts.photos, "Photos", t.text);
             metric(&mut cols[1], s.pos.stacks, "Stacks", t.text);
-            metric(&mut cols[2], s.counts.to_go(), "To decide", t.accent);
+            let selection = selection_color(cols[2].ctx());
+            metric(&mut cols[2], s.counts.to_go(), "To decide", selection);
         });
         ui.add_space(12.0);
         ui.separator();
@@ -749,12 +766,13 @@ fn scope_controls(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
 fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     card(ui, 620.0, 350.0, |ui| {
-        ui.label(RichText::new(tr("SITTING COMPLETE")).small().strong().color(t.accent));
+        ui.label(RichText::new(tr("SITTING COMPLETE")).small().strong().color(selection_color(ui.ctx())));
         ui.label(RichText::new(tr("Run complete")).size(30.0).strong());
         ui.label(RichText::new(format!("{} {}", s.counts.photos, tr("photos in this run"))).color(t.text_label));
         ui.add_space(16.0);
         ui.columns(3, |cols| {
-            metric(&mut cols[0], s.counts.picked, "Picked", t.pick);
+            let picked = if cols[0].visuals().dark_mode { t.photo_include } else { t.plot_green };
+            metric(&mut cols[0], s.counts.picked, "Picked", picked);
             metric(&mut cols[1], s.counts.rejected, "Rejected", t.reject);
             metric(&mut cols[2], s.counts.to_go(), "Remaining", t.text);
         });
@@ -797,12 +815,36 @@ fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         }
     });
 }
+fn stack_name(first: &str, last: &str) -> String {
+    if first == last {
+        return first.to_owned();
+    }
+    fn numbered(name: &str) -> Option<(&str, &str, &str)> {
+        let (stem, ext) = name.rsplit_once('.')?;
+        let n = stem.as_bytes().iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        let (prefix, digits) = stem.split_at(stem.len() - n);
+        (!prefix.is_empty()).then_some((prefix, digits, ext))
+    }
+    if let (Some((a, x, ext)), Some((b, y, other_ext))) = (numbered(first), numbered(last))
+        && a == b
+        && ext == other_ext
+        && x.len() == y.len()
+    {
+        format!("{a}{x}–{y}.{ext}")
+    } else {
+        format!("{first} – {last}")
+    }
+}
 fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(tr("CURRENT STACK")).color(t.text_label).small().strong());
     if let (Some(first), Some(last)) = (s.frames.first(), s.frames.last()) {
-        let name = if first.id == last.id { first.name.clone() } else { format!("{} – {}", first.name, last.name) };
-        ui.add(egui::Label::new(RichText::new(&name).size(12.0).strong()).truncate()).on_hover_text(name);
+        let name = stack_name(&first.name, &last.name);
+        let full = if first.id == last.id { first.name.clone() } else { format!("{} – {}", first.name, last.name) };
+        ui.add(egui::Label::new(RichText::new(&name).size(12.0).strong()).truncate()).on_hover_text(full);
     }
     let time = s.captured.as_deref().and_then(|time| time.get(11..16)).unwrap_or("");
     ui.label(RichText::new(format!("{} {} · {} {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"), time)).size(11.0).color(t.text_dim));
@@ -815,8 +857,23 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         return;
     }
     let width = ui.available_width().max(1.0);
-    let height = (width * 0.67).clamp(76.0, 116.0);
+    let natural = (width * 0.67).clamp(76.0, 116.0);
+    let spacing = 5.0;
+    ui.spacing_mut().item_spacing.y = spacing;
+    // A normal short burst remains unclipped when the whole set fits at a
+    // useful contact-sheet size. Long bursts retain legible previews.
+    let n = s.frames.len();
+    let available = ui.available_height();
+    let fit = ((available - spacing * n.saturating_sub(1) as f32 - 4.0) / n as f32).floor();
+    let height = if n <= 6 && fit >= 74.0 { natural.min(fit) } else { natural };
+    let overflow = n as f32 * height + spacing * n.saturating_sub(1) as f32 > available;
+    if overflow {
+        ui.label(RichText::new(format!("{} {n} {}", tr("Scroll for all"), tr("frames"))).size(11.0).color(t.text_label));
+    }
     let mut scroll = egui::ScrollArea::vertical().id_salt("cull-rail-scroll").auto_shrink([false, false]);
+    if overflow {
+        scroll = scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+    }
     // Center the current frame when walking by keys, but don't fight a user's
     // own scroll while the staged photo is unchanged.
     if app.cull_view.rail_photo != Some(s.target.photo) {
@@ -853,9 +910,16 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 Mark::None if frame.skipped => tr("Skipped"),
                 Mark::None => tr("Undecided"),
             };
-            crate::widgets::announce_cell(&resp, format!("{} · {} · {}", frame.index + 1, frame.name, decision), selected);
+            let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
+            if frame.best {
+                spoken.push_str(&format!(" · {}", tr("Recommended")));
+            }
+            if frame.stars > 0 {
+                spoken.push_str(&format!(" · {} {}", frame.stars, tr("stars")));
+            }
+            crate::widgets::announce_cell(&resp, &spoken, selected);
             crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
-            if release_pointer_focus(&resp.on_hover_text(&frame.name)).clicked() {
+            if release_pointer_focus(&resp.on_hover_text(spoken)).clicked() {
                 action(app, "cull.go", json!({"photo":frame.id}));
             }
         }
@@ -1001,7 +1065,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             s.pos.frames
         );
         ui.label(RichText::new(pos).size(12.0).strong());
-        let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(t.accent);
+        let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(selection_color(ui.ctx()));
         ui.add(progress);
         ui.label(RichText::new(format!("{done}/{} {}", s.counts.photos, tr("decided"))).small().color(t.text_label));
         if ui.available_width() > 200.0 {

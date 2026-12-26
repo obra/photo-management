@@ -427,7 +427,10 @@ fn common_camera_names_make_an_unambiguous_compact_range() {
 
 #[test]
 fn cull_selection_and_recommendation_colors_remain_readable_in_every_theme() {
-    use crate::{button::contrast, theme::{ThemeKind, Tokens}};
+    use crate::{
+        button::contrast,
+        theme::{ThemeKind, Tokens},
+    };
     for kind in ThemeKind::ALL {
         let t = Tokens::for_kind(kind);
         let (selection, ink) = super::selection_colors(t, kind.is_dark());

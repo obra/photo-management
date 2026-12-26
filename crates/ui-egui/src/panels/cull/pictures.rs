@@ -184,13 +184,17 @@ pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Fr
     // Standing is only a measured, comparable score; flags are not scores.
     if let Some(score) = standing {
         let score = score.clamp(0.0, 1.0);
-        let tint = if score >= 0.5 { t.caution.lerp_to_gamma(t.pick, (score - 0.5) * 2.0) } else { t.reject.lerp_to_gamma(t.caution, score * 2.0) };
+        let tint = if score >= 0.5 {
+            t.photo_caution.lerp_to_gamma(t.photo_include, (score - 0.5) * 2.0)
+        } else {
+            t.photo_reject.lerp_to_gamma(t.photo_caution, score * 2.0)
+        };
         ui.painter().rect_filled(Rect::from_min_max(inner.left_bottom() - vec2(0.0, 4.0), inner.right_bottom()), 2.0, tint);
     }
     ui.painter().rect_stroke(
         area,
         6.0,
-        egui::Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { t.ring_active } else { t.divider }),
+        egui::Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { super::selection_color(ui.ctx()) } else { t.divider }),
         egui::StrokeKind::Inside,
     );
 }
@@ -221,7 +225,7 @@ pub(super) fn stop_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, id: Option
     ui.painter().rect_stroke(
         area,
         9.0,
-        egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { t.ring_active } else { t.divider }),
+        egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { super::selection_color(ui.ctx()) } else { t.divider }),
         egui::StrokeKind::Inside,
     );
 }
@@ -337,7 +341,7 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
         let observed = tile(app, ui, id, rect, zoom && mode != Mode::Grid);
         if id == s.target.photo {
             ready = observed;
-            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0, Tokens::get(ui.ctx()).accent), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0, super::selection_color(ui.ctx())), egui::StrokeKind::Inside);
         }
         crate::widgets::announce_cell(&resp, format!("{} {}", tr("Photo"), id), id == s.target.photo);
         if resp.clicked() {
