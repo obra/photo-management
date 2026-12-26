@@ -9341,3 +9341,84 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+#[test]
+fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records() {
+    let dir = super::TestDir::new("grouped-relink");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let moved = dir.join("relocated.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths":[a,b]})).unwrap();
+    let original = PhotoId(ids["imported"][0].as_u64().unwrap());
+    let unrelated = PhotoId(ids["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap());
+    let independent =
+        PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"independent path"})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id":independent.0,"path":b})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[original.0],"rating":5})).unwrap();
+    s.execute("photo.flag", &json!({"ids":[copy.0],"flag":"reject"})).unwrap();
+    s.execute("develop.set", &json!({"ids":[copy.0],"control":"light.exposure","value":0.75})).unwrap();
+    let old = a.to_str().unwrap();
+    let new = moved.to_str().unwrap();
+    let other = b.to_str().unwrap();
+    std::fs::rename(&a, &moved).unwrap();
+    let preview = |s: &mut Session| s.execute("library.previewRelinkGroup", &json!({"oldPath":old,"path":new})).unwrap();
+    let path = |s: &Session, id| s.catalog.photo(id).unwrap().library_file().unwrap().to_owned();
+    let check_untouched = |s: &Session| {
+        assert_eq!(path(s, original), old);
+        assert_eq!(path(s, copy), old);
+        assert_eq!(path(s, unrelated), other);
+        assert_eq!(path(s, independent), other);
+    };
+    let plan = preview(&mut s);
+    assert_eq!(plan["records"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), vec![original.0, copy.0]);
+    assert_eq!(plan["identityVerified"], false);
+    check_untouched(&s);
+    let apply = |s: &mut Session, plan: &Value, ids: Value, confirm: bool| {
+        s.execute("library.applyRelinkGroup", &json!({"plan":plan["plan"],"ids":ids,"confirm":confirm}))
+    };
+    assert!(apply(&mut s, &plan, json!([original.0]), false).is_err());
+    check_untouched(&s);
+    let plan = preview(&mut s);
+    assert!(apply(&mut s, &plan, json!([original.0, independent.0]), true).is_err());
+    check_untouched(&s);
+    let plan = preview(&mut s);
+    s.execute("photo.rate", &json!({"ids":[unrelated.0],"rating":1})).unwrap();
+    assert!(apply(&mut s, &plan, json!([original.0,copy.0]), true).is_err());
+    check_untouched(&s);
+    let plan = preview(&mut s);
+    let former = dir.join("former.png");
+    std::fs::rename(&moved, &former).unwrap();
+    write_png(&moved, 90);
+    assert!(apply(&mut s, &plan, json!([original.0,copy.0]), true).is_err());
+    check_untouched(&s);
+    std::fs::rename(&moved, dir.join("other-candidate.png")).unwrap();
+    std::fs::rename(&former, &moved).unwrap();
+    let plan = preview(&mut s);
+    apply(&mut s, &plan, json!([original.0]), true).unwrap();
+    assert_eq!(path(&s, original), new);
+    assert_eq!(path(&s, copy), old);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check_untouched(&s);
+    let plan = preview(&mut s);
+    let undo = s.undo.len();
+    apply(&mut s, &plan, json!([copy.0,original.0]), true).unwrap();
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(path(&s, original), new);
+    assert_eq!(path(&s, copy), new);
+    assert_eq!(path(&s, independent), other);
+    assert_eq!(path(&s, unrelated), other);
+    assert_eq!(s.catalog.photo(original).unwrap().rating, 5);
+    assert_eq!(s.catalog.photo(copy).unwrap().flag, lightcraft_catalog::Flag::Reject);
+    assert_eq!(s.catalog.photo(copy).unwrap().develop.light.exposure, 0.75);
+    assert!(moved.is_file() && b.is_file() && !a.exists());
+    assert!(apply(&mut s, &plan, json!([original.0]), true).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    check_untouched(&s);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(path(&s, original), new);
+    assert_eq!(path(&s, copy), new);
+}
