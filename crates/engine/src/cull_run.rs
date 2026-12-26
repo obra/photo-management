@@ -115,11 +115,8 @@ impl CullRun {
         let current = self.run.stops();
         let changed = live.len() != current.len()
             || live.all() != current.all()
-            || (0..live.len()).any(|i| {
-                live.frames(i) != current.frames(i)
-                    || live.why(i) != current.why(i)
-                    || live.left_out(i).ne(current.left_out(i))
-            });
+            || (0..live.len())
+                .any(|i| live.frames(i) != current.frames(i) || live.why(i) != current.why(i) || live.left_out(i).ne(current.left_out(i)));
         self.stack_updates = Some((generation, changed));
     }
 
