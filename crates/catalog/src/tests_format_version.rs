@@ -2133,3 +2133,31 @@ fn imported_people_require_format_1002_before_appending() {
     assert_eq!(photo.rating, 4);
     assert_eq!(photo.meta.confirmed_people, vec![crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() }]);
 }
+
+/// A library with a failed v1002 -> v1003 snapshot upgrade may still save ordinary
+/// edits, but cannot append a transaction carrying an outbox op until the new
+/// snapshot format is durable. An old build must not lose the pending intent.
+#[test]
+fn xmp_intents_require_format_1003_before_appending() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1002, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let intent = catalog.queue_xmp(id).unwrap();
+    let atomic = Op::Batch { ops: vec![Op::SetRating { id, rating: 3 }, intent] };
+    assert!(journal.append(std::slice::from_ref(&atomic)).is_err());
+    journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
+    drop(journal);
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(1002), 1));
+    assert_eq!(catalog.photo(id).unwrap().rating, 4);
+    assert_eq!(catalog.xmp_pending(id), None);
+    journal.append(&[atomic]).unwrap();
+    drop(journal);
+    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(catalog.photo(id).unwrap().rating, 3);
+    assert_eq!(catalog.xmp_pending(id), Some(1));
+}
