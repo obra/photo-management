@@ -3826,6 +3826,48 @@ fn failed_auto_xmp_refuses_replaced_bytes_and_relink_retires_request() {
     assert!(!src.join("other.xmp").exists());
 }
 
+/// A reload of a genuinely different source must not inherit the old automatic
+/// mirror request, even when the read discovers previously missing GPS metadata.
+#[test]
+fn reload_replaces_source_and_does_not_mirror_older_metadata() {
+    use std::sync::Arc;
+    let src = crate::tests::TestDir::new("xmp-reload-replacement-source");
+    let lib = crate::tests::TestDir::new("xmp-reload-replacement-library");
+    let file = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths":[file]})).unwrap();
+    let id = only(&s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids":[id.0],"rating":3})).unwrap();
+    assert!(s.catalog.xmp_pending(id).is_some());
+    std::fs::remove_dir(&sidecar).unwrap();
+    let image = lightcraft_raster::Rgba8::from_fn(75, 37, |x, y| [(x * 3) as u8, (y * 5) as u8, 99, 255]);
+    let opts = crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(&file, crate::export::encode_image(&image, &opts).unwrap()).unwrap();
+    let native = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(Arc::new(move |path| {
+        let mut info = native(path)?;
+        info.meta.gps = Some((41.0, 2.0));
+        Ok(info)
+    }));
+    s.execute("photo.reload", &json!({"ids":[id.0]})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!((photo.width, photo.height), (75, 37));
+    assert_eq!(photo.meta.gps, Some((41.0, 2.0)));
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!sidecar.exists());
+    s.close_library().unwrap();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert!(!sidecar.exists());
+}
+
 /// The same command record may be reconsidered after a failed append. It must
 /// not acquire a second CAS prepared after later pending records.
 #[test]

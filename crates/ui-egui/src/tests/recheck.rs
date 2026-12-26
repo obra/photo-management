@@ -373,6 +373,13 @@ fn a_background_reload_writes_the_sidecar_with_auto_write_on() {
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, Some((41.0, 2.0)));
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "the sidecar was not written");
+    assert!(app.session.catalog.xmp_pending(id).is_none(), "successful mirror is acknowledged");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, None);
+    assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "undo mirrors the restored metadata");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, Some((41.0, 2.0)));
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "redo mirrors the reapplied metadata");
 }
 
 /// Bad `ids` are refused naming the command once, as the engine's own reply does (`wait: true`).
