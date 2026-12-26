@@ -1,6 +1,6 @@
-name: Private Linux desktop source check
+name: Private Linux all-target source check
 
-# Separate opt-in check for the native app and its startup/tests. No binary linking,
+# Separate opt-in check for native desktop startup, engine, UI, MCP, CLI and tests. No binary linking,
 # publishing, artifact upload, or changes to the normal CI or prebuilt binary workflow.
 on:
   pull_request:
@@ -84,11 +84,11 @@ jobs:
           restore-keys: |
             dot-desktop-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
             dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
-      - name: Typecheck native desktop startup, app, and tests
+      - name: Typecheck all native application, engine, UI, MCP and CLI targets
         shell: bash
         run: |
           set -euo pipefail
-          "$REAL_CARGO" check --locked -p lightcraft --all-targets
+          "$REAL_CARGO" check --locked -p lightcraft -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft-mcp -p lightcraft-cli --all-targets
       - uses: actions/cache/save@v4
         if: always() && !cancelled() && steps.deps-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -97,7 +97,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
-      - name: Bound the desktop check-only compiler cache
+      - name: Bound the all-target check-only compiler cache
         id: check-size
         if: always() && !cancelled()
         shell: bash
@@ -105,7 +105,7 @@ jobs:
           set -euo pipefail
           if [ -d target/debug ]; then
             mib="$(du -sm target/debug | awk '{print $1}')"
-            echo "Desktop check target size: $mib MiB"
+            echo "All-target check size: $mib MiB"
             if [ "$mib" -le 3500 ]; then
               echo "bounded=true" >> "$GITHUB_OUTPUT"
             fi
