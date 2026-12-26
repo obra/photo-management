@@ -279,7 +279,10 @@ fn siblings(parent: &File, path: &Path, selected: &BTreeSet<PathBuf>) -> Result<
     let stem = path.file_stem().ok_or_else(|| err("no stem"))?.to_string_lossy().to_lowercase();
     let full = path.file_name().ok_or_else(|| err("no name"))?.to_string_lossy().to_lowercase();
     let path_parent = path.parent().ok_or_else(|| err("no parent"))?;
-    for item in Dir::read_from(parent).map_err(err)? {
+    for (index, item) in Dir::read_from(parent).map_err(err)?.enumerate() {
+        if index >= ALIAS_LIMIT + 2 {
+            return Err(err("too many directory entries to qualify managed quarantine companions"));
+        }
         let item = item.map_err(err)?;
         let name = OsStr::from_bytes(item.file_name().to_bytes());
         if name == "." || name == ".." {
@@ -645,17 +648,45 @@ pub(crate) fn receipts(s: &Session) -> Result<Value> {
     let at = Opened::new(s)?;
     let mut rows = Vec::new();
     let mut names = Vec::new();
-    for item in Dir::read_from(&at.shelf).map_err(err)? {
+    for (index, item) in Dir::read_from(&at.shelf).map_err(err)?.enumerate() {
+        if index >= ALIAS_LIMIT + 2 {
+            return Err(err("cleanup receipt shelf exceeds the 4096-entry pilot budget"));
+        }
         let item = item.map_err(err)?;
         let name = OsStr::from_bytes(item.file_name().to_bytes());
         let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".receipt.json")) else {
             continue;
         };
         names.push(key.to_owned());
+        if names.len() > LIMIT {
+            return Err(err("cleanup receipt listing exceeds the 128-receipt pilot budget"));
+        }
     }
     names.sort_unstable();
+    let (mut bytes, mut paths) = (0u64, 0usize);
     for key in names {
-        rows.push(at.receipt(&key).map(|(r, q)| status(&at, &r.plan, &q)).unwrap_or_else(|e| json!({"receipt":key,"error":e.to_string()})));
+        // Read only bounded immutable receipt/plan evidence. An invalid record
+        // has its own error row instead of silently hiding a recovery path.
+        for name in [format!("{key}.receipt.json"), format!("{key}.prepared.json")] {
+            if let Ok(Some(f)) = regular(&at.shelf, &name)
+                && let Ok(m) = f.metadata()
+            {
+                bytes = bytes.checked_add(m.len()).ok_or_else(|| err("cleanup receipt size overflow"))?;
+                if bytes > MAX {
+                    return Err(err("cleanup receipt listing exceeds the 16 MiB evidence budget"));
+                }
+            }
+        }
+        match at.receipt(&key) {
+            Ok((r, q)) => {
+                paths += r.plan.entries.len();
+                if paths > ALIAS_LIMIT {
+                    return Err(err("cleanup receipt listing exceeds the 4096-path pilot budget"));
+                }
+                rows.push(status(&at, &r.plan, &q));
+            }
+            Err(e) => rows.push(json!({"receipt":key,"error":e.to_string()})),
+        }
     }
     at.check(s)?;
     Ok(json!({"receipts":rows}))
@@ -761,6 +792,25 @@ mod tests {
         assert!(execute(&mut s, &key).is_err());
         assert!(path.exists());
         assert!(raw.exists());
+    }
+
+    #[test]
+    fn managed_xmp_alias_and_escape_do_not_bypass_receipt_guard() {
+        let (tmp, s, path) = fixture();
+        let alias = tmp.0.join("library-alias");
+        let library = path.parent().unwrap().parent().unwrap();
+        std::os::unix::fs::symlink(library, &alias).unwrap();
+        let lexical = alias.join("Originals/a.jpg");
+        assert!(crate::sidecar::managed_xmp_root(&alias, &lexical, &path).is_err());
+        assert!(guard_xmp_path(&s, &lexical, &path).is_err());
+        let outside = tmp.0.join("outside.jpg");
+        std::fs::write(&outside, b"disposable external fixture").unwrap();
+        let outside = std::fs::canonicalize(outside).unwrap();
+        let escape = path.with_file_name("escape.jpg");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        assert!(guard_xmp_path(&s, &escape, &outside).is_err());
+        // An ordinary external source is not scanned against this managed shelf.
+        assert!(guard_xmp_path(&s, &outside, &outside).is_ok());
     }
 
     #[test]
