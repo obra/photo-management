@@ -3797,6 +3797,35 @@ fn disabled_auto_write_does_not_resurrect_an_old_retry() {
     assert!(!sidecar.exists());
 }
 
+#[test]
+fn failed_auto_xmp_refuses_replaced_bytes_and_relink_retires_request() {
+    use std::io::Write;
+    let src = crate::tests::TestDir::new("xmp-outbox-relink-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-relink-library");
+    let file = src.join("a.png");
+    let other = src.join("other.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    write_png(&other, 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"different file facts").unwrap();
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert!(!sidecar.exists());
+    s.execute("photo.relink", &json!({"id": id.0, "path": other})).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(!src.join("other.xmp").exists());
+}
+
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
 /// read-only) waits instead of being forgotten, and `library.retrySidecars` writes it once the folder takes writes
 /// again.
