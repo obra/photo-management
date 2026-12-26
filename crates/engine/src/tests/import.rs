@@ -9487,3 +9487,69 @@ fn grouped_relink_never_transfers_a_managed_copy_quarantine_stamp_to_a_replaceme
     assert_eq!(s.catalog.photo(id).unwrap().library_file(), new_path.to_str());
     assert!(new_path.exists() && camera.exists() && !old_path.exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relink_and_find_missing_never_transfer_managed_copy_quarantine_time() {
+    use std::io::{Seek, SeekFrom, Write};
+    for (kind, replace) in [("single-probed-replacement", true), ("single-probed-move", false), ("find-submitted-replacement", true)] {
+        let dir = super::TestDir::new(kind);
+        let root = dir.join("library");
+        let camera = dir.join("camera.png");
+        write_png(&camera, 17);
+        std::fs::OpenOptions::new().append(true).open(&camera).unwrap().write_all(&[1]).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&root, false).unwrap();
+        let imported = s.execute("library.import", &json!({"paths":[camera],"mode":"copy","organize":"flat"})).unwrap();
+        let id = PhotoId(imported["imported"][0].as_u64().unwrap());
+        let p = s.catalog.photo(id).unwrap();
+        let old = PathBuf::from(p.library_file().unwrap());
+        let former = (p.modified, p.quick_hash.clone(), p.content_hash.clone());
+        assert!(former.0.is_some() && former.2.is_some(), "{kind}: normal Copy");
+        let metadata = std::fs::metadata(&old).unwrap();
+        let target = root.join("Originals").join("target.png");
+        if replace {
+            std::fs::copy(&camera, &target).unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).open(&target).unwrap();
+            file.seek(SeekFrom::End(-1)).unwrap();
+            file.write_all(&[2]).unwrap();
+            file.set_modified(metadata.modified().unwrap()).unwrap();
+            drop(file);
+            std::fs::rename(&old, dir.join("offline.png")).unwrap();
+        } else {
+            // A true filesystem relocation before this catalog-only command, not a replacement.
+            std::fs::rename(&old, &target).unwrap();
+        }
+        let new_meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(new_meta.len(), metadata.len());
+        assert_eq!(new_meta.modified().unwrap(), metadata.modified().unwrap());
+        s.execute("photo.flag", &json!({"ids":[id.0],"flag":"reject"})).unwrap();
+        if kind.starts_with("find") {
+            // Submit an explicit accepted candidate; this route performs no new content scan.
+            let r = s.execute("library.findMissing", &json!({"found":[{"id":id.0,"from":old,"to":target,"by":"name","verified":false}]})).unwrap();
+            assert_eq!(r["found"].as_array().unwrap().len(), 1);
+        } else {
+            s.execute("photo.relink", &json!({"id":id.0,"path":target})).unwrap();
+        }
+        let facts = |s: &Session| {
+            let p = s.catalog.photo(id).unwrap();
+            (p.modified, p.quick_hash.clone(), p.content_hash.clone())
+        };
+        let after = facts(&s);
+        assert_eq!(after.0, None, "{kind}: inherited time must not qualify its new path");
+        if !replace || kind.starts_with("find") {
+            assert_eq!((&after.1, &after.2), (&former.1, &former.2), "{kind}: existing content-key semantics");
+        }
+        let preview = s.execute("archive.cleanupPlan", &json!({"ids":[id.0]})).unwrap();
+        assert!(preview["draft"]["files"][0]["references"][0]["modified"].is_null());
+        let refused = s.execute("archive.prepareCleanup", &json!({"plan":preview["plan"],"confirm":true})).unwrap_err();
+        assert!(refused.to_string().contains("precise recorded modification time"), "{kind}: {refused}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(facts(&s), former);
+        assert_eq!(s.catalog.photo(id).unwrap().library_file(), old.to_str());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(facts(&s), after);
+        assert_eq!(s.catalog.photo(id).unwrap().library_file(), target.to_str());
+        assert!(target.exists() && camera.exists() && !old.exists());
+    }
+}
