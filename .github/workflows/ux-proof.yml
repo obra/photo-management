@@ -1,4 +1,4 @@
-name: Linux grouped relink unit proof
+name: Linux cull feedback proof binaries
 
 # Opt-in screenshot, targeted UI and engine runtime verification, independent of the
 # existing final integrated desktop/safety bundle. No release or public data.
@@ -90,12 +90,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog --all-targets
+          "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog -p lightcraft-cull -p lightcraft-faces --all-targets
       - name: Strict lint for exact catalog, engine, CLI and UI targets
         shell: bash
         run: |
           set -euo pipefail
-          "$REAL_CARGO" clippy --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog --all-targets --keep-going -- -D warnings
+          "$REAL_CARGO" clippy --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog -p lightcraft-cull -p lightcraft-faces --all-targets --keep-going -- -D warnings
       # Save only registry/git content (never Cargo credentials/config) plus bounded
       # compiler outputs from check, before the heavier code generation/linking step.
       - uses: actions/cache/save@v4
@@ -129,26 +129,48 @@ jobs:
           key: ${{ steps.check-cache.outputs.cache-primary-key }}
       # A source/type error still fails the job. Only a successful check proceeds to
       # expensive binary linking; the optional cache saves cannot turn a failure into success.
-      - name: Link the remaining native grouped UI unit target
+      - name: Build the project's existing relocatable test bundle
         shell: bash
         run: |
           set -euo pipefail
-          bundle="$RUNNER_TEMP/teststrip-grouped-unit-proof"
+          bundle="$RUNNER_TEMP/teststrip-prebuilt"
+          # One shared feature graph, selected linked harnesses only (not a full workspace shard).
+          # Keep separate diagnostics even when Actions' job-log endpoint is temporarily unavailable.
           diagnostics="$RUNNER_TEMP/focused-build-diagnostics"
-          mkdir -p "$bundle" "$diagnostics"
-          CARGO_BUILD_JOBS=1 "$REAL_CARGO" test --locked --target x86_64-unknown-linux-gnu -p lightcraft-ui-egui --lib --no-run --message-format=json-render-diagnostics > "$diagnostics/cargo-messages.jsonl"
-          mapfile -t exe < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == "lightcraft_ui_egui" and .executable != null) | .executable' "$diagnostics/cargo-messages.jsonl")
-          test "${#exe[@]}" -eq 1
-          test -x "${exe[0]}"
-          cp "${exe[0]}" "$bundle/ui-unit"
-          git rev-parse HEAD > "$bundle/build-info.txt"
-          rustc -Vv >> "$bundle/build-info.txt"
-          ldd "$bundle/ui-unit" > "$bundle/native-libraries.txt"
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-grouped-unit-proof.tar.gz" teststrip-grouped-unit-proof
+          mkdir -p "$diagnostics"
+          {
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            free -m
+            "$REAL_CARGO" build --locked -p xtask
+            python3 .github/scripts/focused-proof.py "$bundle" "$diagnostics"
+            mkdir -p "$bundle/runner"
+            cp target/debug/xtask "$bundle/runner/xtask"
+            test -s "$bundle/tests.json"
+          } 2>&1 | tee "$diagnostics/build.log"
+          du -sh "$bundle"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          {
+            git rev-parse HEAD
+            rustc -Vv
+            uname -m
+            cat /etc/os-release
+            ldd --version
+            printf '\nCargo test profile: opt-level=1; debug=0\n'
+            printf 'Focused native runtime proof: lib and integration it, not full CI shard coverage\n'
+          } > "$bundle/build-info.txt"
+          # Native shared-library dependencies may differ from the build host. List them
+          # explicitly so the target can diagnose an unavailable library without guessing.
+          for file in "$bundle"/bin/* "$bundle"/runner/xtask; do
+            printf '\n--- %s ---\n' "$(basename "$file")"
+            ldd "$file" || true
+          done > "$bundle/native-libraries.txt"
+          # Tar preserves the executability of the binaries; uploading a directory of
+          # individual files through the Actions zip would not preserve those modes.
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-prebuilt-linux-x86_64.tar.gz" teststrip-prebuilt
       - uses: actions/upload-artifact@v4
         with:
-          name: teststrip-grouped-unit-proof-linux-x86_64-${{ github.run_id }}
-          path: ${{ runner.temp }}/teststrip-grouped-unit-proof.tar.gz
+          name: teststrip-ux-proof-linux-x86_64-${{ github.run_id }}
+          path: ${{ runner.temp }}/teststrip-prebuilt-linux-x86_64.tar.gz
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
