@@ -529,3 +529,46 @@ fn segmented_library_settings_survive_snapshot_and_reopen() {
     assert_eq!(*back.settings(), settings);
     assert_eq!(back.len(), 3);
 }
+
+#[test]
+fn a_backup_reuses_verified_segments_and_retains_the_earlier_point() {
+    let source = drive();
+    let mut backup = drive();
+    let (mut j, mut c, _) = open(&source);
+    change(&mut j, &mut c, spread(3));
+    let first = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    assert_eq!(first.photos, 3);
+    assert!(first.copied_segments >= 3);
+    assert_eq!(first.reused_segments, 0);
+    change(&mut j, &mut c, vec![Op::SetRating { id: PhotoId(1), rating: 4 }]);
+    let second = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    assert!(second.reused_segments >= 2);
+    let earlier = Journal::open_point(&mut backup, &first.point, &Arc::default()).unwrap();
+    let latest = Journal::open_point(&mut backup, &second.point, &Arc::default()).unwrap();
+    assert_eq!(earlier.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(latest.photo(PhotoId(1)).unwrap().rating, 4);
+
+    let dst = drive();
+    let (mut target, empty, _) = open(&dst);
+    let restored = target.restore_catalog(&empty, latest).unwrap();
+    assert_eq!(restored.photo(PhotoId(1)).unwrap().rating, 4);
+    let kept = target.earlier_points().unwrap().into_iter().find(|p| p.kept).unwrap();
+    assert_eq!(kept.photos, 0, "even an empty pre-restore catalog is retained");
+    let undone = target.restore(&restored, &kept.name, &Arc::default()).unwrap();
+    assert!(undone.is_empty());
+}
+
+#[test]
+fn a_conflicting_backup_segment_is_refused_and_not_overwritten() {
+    let source = drive();
+    let mut backup = drive();
+    let (mut j, mut c, _) = open(&source);
+    change(&mut j, &mut c, spread(3));
+    let _ = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    let file = segment_files(&backup).into_iter().find(|n| n.contains("000000-")).unwrap();
+    backup.set(&file, b"do not overwrite".to_vec());
+    let points = Journal::points(&mut backup).unwrap().len();
+    assert!(j.backup_to(&c, &mut backup, &Arc::default()).is_err());
+    assert_eq!(Journal::points(&mut backup).unwrap().len(), points);
+    assert_eq!(backup.read(&file).unwrap().unwrap(), b"do not overwrite");
+}

@@ -73,6 +73,8 @@ pub(crate) const SPAN: u64 = 4096;
 const SUFFIX: &str = ".seg";
 const POINT: &str = "point-";
 const KEPT: &str = "kept-";
+const BACKUP_PIN: &str = "backup-pin-";
+const PIN_SUFFIX: &str = ".hold";
 /// Most threads that read or write segments at once.
 const MAX_READERS: usize = 8;
 const MAX_WRITERS: usize = 4;
@@ -792,14 +794,41 @@ impl New {
     /// Make `snapshot` the library: its point first, then, when everything `m` names is there, `catalog.snap`. Returns
     /// the point's name.
     fn commit(&self, store: &mut dyn Store, snapshot: &[u8], point: &[u8], seq: u64, m: Option<&Manifest>) -> std::result::Result<String, Failed> {
+        self.commit_checked(store, snapshot, point, seq, m, false)
+    }
+
+    /// A backup, unlike a normal snapshot, must read back both its point and manifest before
+    /// it can be reported verified and before old backups are collected.
+    fn commit_checked(
+        &self,
+        store: &mut dyn Store,
+        snapshot: &[u8],
+        point: &[u8],
+        seq: u64,
+        m: Option<&Manifest>,
+        verify: bool,
+    ) -> std::result::Result<String, Failed> {
         let name = self.write(store, &format!("{POINT}{seq}"), point)?;
+        if verify && store.read(&format!("{FOLDER}/{name}"))?.as_deref() != Some(point) {
+            return Err(io::Error::other("backup point did not read back correctly").into());
+        }
         let there = listed(store)?;
         if let Some(gone) = m.and_then(|m| m.all_files().find(|f| there.get(&f.file) != Some(&f.bytes))) {
             let error = io::Error::other(format!("{FOLDER}/{} is gone or was changed", gone.file));
             return Err(Failed { lost: true, ..error.into() });
         }
         store.sync_folder(FOLDER)?;
-        let Err(e) = store.write_atomic(SNAPSHOT, snapshot) else { return Ok(name) };
+        let written = store.write_atomic(SNAPSHOT, snapshot);
+        if verify {
+            return match store.read(SNAPSHOT) {
+                Ok(Some(there)) if there == snapshot => Ok(name),
+                _ => Err(Failed {
+                    unsure: true,
+                    ..written.err().unwrap_or_else(|| io::Error::other("backup manifest did not read back correctly")).into()
+                }),
+            };
+        }
+        let Err(e) = written else { return Ok(name) };
         // (a share can lose the answer to a write that was done)
         match store.read(SNAPSHOT) {
             Ok(Some(there)) if there == snapshot => {
@@ -906,6 +935,64 @@ pub(crate) fn write_whole(
     let point = new.commit(store, snapshot, &point, seq, None).inspect_err(|e| new.take_back(store, e))?;
     collect(store, snapshot.len() as u64, now, &[&point, hold], &new);
     Ok(())
+}
+
+/// Result of a complete, verified backup point. Existing immutable segment files are reused only
+/// after reading and validating them against the manifest. The destination is an independent copy.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub point: String,
+    pub photos: u64,
+    pub seq: u64,
+    pub copied_segments: usize,
+    pub reused_segments: usize,
+    /// A successful copy whose source pin could not be durably released may retain
+    /// extra source storage until the person inspects and explicitly releases it.
+    pub source_pin_release_uncertain: bool,
+}
+
+/// Publish a backup from a validated snapshot. Callers must hold exclusive access to both stores.
+/// Existing mismatching segment files cause an error, never an overwrite.
+pub(crate) fn copy_backup(source: &mut dyn Store, target: &mut dyn Store, snapshot: &[u8], seq: u64, photos: u64, at: i64) -> Result<BackupReport> {
+    let new = New::in_folder(target).map_err(io_error)?;
+    let mut copied = 0;
+    let mut reused = 0;
+    let done = (|| -> std::result::Result<String, Failed> {
+        if let Ok(mut m) = Manifest::read(snapshot) {
+            m.at = at;
+            for (file, kind) in std::iter::once((&m.tables, Kind::Tables)).chain(m.files.iter().map(|f| (f, Kind::Photos))) {
+                let name = format!("{FOLDER}/{}", file.file);
+                let range = (kind == Kind::Photos).then(|| (numbers(file.i).start().0, numbers(file.i).end().0));
+                let invalid = |e: CatalogError| io::Error::other(e.to_string());
+                if target.len(&name)?.is_some() {
+                    read_file(target, file, kind, range).map_err(invalid)?;
+                    reused += 1;
+                } else {
+                    let bytes = read_file(source, file, kind, range).map_err(invalid)?;
+                    // Atomically create a file under its final name; source and backup never
+                    // share an inode. An answer lost here can leave an unreferenced file.
+                    match target.write_new_with(&name, &mut |w| w.write_all(&bytes)) {
+                        Ok(_) => new.names().push(file.file.clone()),
+                        Err(e) => return Err(Failed { unsure: true, ..e.into() }),
+                    }
+                    read_file(target, file, kind, range).map_err(invalid)?;
+                    copied += 1;
+                }
+            }
+            let text = m.text()?;
+            let point = new.commit_checked(target, text.as_bytes(), &m.point(&text)?, m.seq, Some(&m), true)?;
+            collect(target, m.bytes(), at, &[&point], &new);
+            Ok(point)
+        } else {
+            let point = pack(Kind::WholePoint, (at as u64, seq, photos), |w| w.write_all(snapshot))?;
+            let point = new.commit_checked(target, snapshot, &point, seq, None, true)?;
+            collect(target, snapshot.len() as u64, at, &[&point], &new);
+            Ok(point)
+        }
+    })();
+    let point = done.inspect_err(|e| new.take_back(target, e)).map_err(|e| io_error(e.error))?;
+    Ok(BackupReport { point, photos, seq, copied_segments: copied, reused_segments: reused, source_pin_release_uncertain: false })
 }
 
 // ---- points
@@ -1028,6 +1115,60 @@ pub(crate) fn set_aside(store: &mut dyn Store, snapshot: &[u8], seq: u64, photos
     Ok(name)
 }
 
+/// A durable pin must exist before a worker can read a point's files. It is deliberately
+/// not a segment suffix: normal thinning never removes a pin. A crash leaves a harmless
+/// storage leak; never guess that an unreadable or unrecognized pin can be ignored.
+pub(crate) fn pin_backup(store: &mut dyn Store, point: &str) -> io::Result<String> {
+    if !is_point(point) || point.contains(['/', '\\']) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid backup point"));
+    }
+    let name = format!("{FOLDER}/{BACKUP_PIN}{point}{PIN_SUFFIX}");
+    store.write_new_with(&name, &mut |w| w.write_all(b"Teststrip backup source pin\n"))?;
+    store.sync_folder(FOLDER)?;
+    Ok(name)
+}
+
+fn pinned_point(name: &str) -> Option<&str> {
+    name.strip_prefix(BACKUP_PIN).and_then(|s| s.strip_suffix(PIN_SUFFIX)).filter(|s| is_point(s) && !s.contains(['/', '\\']))
+}
+
+/// A retained backup pin, including unresolved/corrupt pins. Such a pin can prevent
+/// normal segment collection; never guess that it is safe to remove automatically.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPin {
+    pub name: String,
+    pub point: Option<String>,
+    pub available: bool,
+}
+
+pub(crate) fn backup_pins(store: &mut dyn Store) -> io::Result<Vec<BackupPin>> {
+    if !store.supports_folders() {
+        return Ok(Vec::new());
+    }
+    let there = listed(store)?;
+    let found = find_points(store, &there)?;
+    Ok(there
+        .keys()
+        .filter(|name| name.starts_with(BACKUP_PIN))
+        .map(|name| {
+            let point = pinned_point(name).map(str::to_owned);
+            let available = point.as_ref().is_some_and(|point| found.iter().any(|f| f.point.name == *point && f.point.missing == 0));
+            BackupPin { name: name.clone(), point, available }
+        })
+        .collect())
+}
+
+/// Explicit recovery of one pin. Caller proves no source reader can still be active
+/// under the native source lock. This removes only the pin, not the point or a segment.
+pub(crate) fn release_backup_pin(store: &mut dyn Store, name: &str) -> io::Result<()> {
+    if !name.starts_with(BACKUP_PIN) || name.contains(['/', '\\']) || !listed(store)?.contains_key(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown backup pin"));
+    }
+    store.remove(&format!("{FOLDER}/{name}"))?;
+    store.sync_folder(FOLDER)
+}
+
 const DAY: i64 = 86_400;
 /// How many points stay whatever their age.
 const NEWEST: usize = 5;
@@ -1070,13 +1211,21 @@ fn sweep(store: &mut dyn Store, bytes: u64, now: i64, hold: &[&str], new: &New) 
     let live = store.read(SNAPSHOT)?.and_then(|text| Manifest::read(&text).ok());
     // (one that has lost a file can't be opened any more; what was set aside is all that is left of a damaged library)
     let found: Vec<Found> = find_points(store, &there)?.into_iter().filter(|f| f.point.missing == 0 || f.point.kept).collect();
+    let mut pins = HashSet::new();
+    for name in there.keys().filter(|name| name.starts_with(BACKUP_PIN)) {
+        let point = pinned_point(name).ok_or_else(|| io::Error::other("unrecognized backup source pin; not tidying segments"))?;
+        if !found.iter().any(|f| f.point.name == point && f.point.missing == 0) {
+            return Err(io::Error::other("backup source pin refers to an unavailable point; not tidying segments"));
+        }
+        pins.insert(point);
+    }
     let ages: Vec<_> = found.iter().map(|f| (f.point.at, f.point.kept)).collect();
     let budget = bytes.saturating_mul(POINTS_SHARE).saturating_add(POINTS_FLOOR);
     let mut needed: HashSet<String> = live.iter().flat_map(Manifest::all_files).map(|f| f.file.clone()).collect();
     let mut extra = 0u64;
     for (i, (f, stays)) in found.iter().zip(thin(&ages, now)).enumerate() {
         let own = f.files().filter(|f| !needed.contains(&f.file)).map(|f| f.bytes).sum::<u64>();
-        let held = hold.contains(&f.point.name.as_str());
+        let held = hold.contains(&f.point.name.as_str()) || pins.contains(f.point.name.as_str());
         if held || (stays && (i < ALWAYS || extra.saturating_add(own) <= budget)) {
             extra = extra.saturating_add(own);
             needed.insert(f.point.name.clone());
@@ -1088,7 +1237,7 @@ fn sweep(store: &mut dyn Store, bytes: u64, now: i64, hold: &[&str], new: &New) 
     // (a point goes before the files it is made of)
     gone.sort_by_key(|name| !is_point(name));
     // another program may have saved the library meanwhile, with files that were left over a moment ago
-    if listed(store)?.keys().any(|name| is_point(name) && !there.contains_key(name)) {
+    if listed(store)?.keys().any(|name| (is_point(name) || name.starts_with(BACKUP_PIN)) && !there.contains_key(name)) {
         return Ok(());
     }
     gone.into_iter().try_for_each(|name| store.remove(&format!("{FOLDER}/{name}")))
@@ -1233,4 +1382,39 @@ pub(crate) fn as_if_newer(store: &mut dyn Store, name: &str) {
     let text = m.text().unwrap();
     let file = pack(h.kind, (h.index, h.seq, h.photos), |w| w.write_all(text.as_bytes())).unwrap();
     store.write_atomic(&path, &file).unwrap();
+}
+
+#[cfg(test)]
+mod backup_pin_tests {
+    use super::*;
+
+    #[test]
+    fn durable_backup_pin_protects_a_point_past_normal_retention() {
+        let mut store = crate::MemStore { folders: true, ..Default::default() };
+        let old = set_aside(&mut store, b"{}", 1, Some(1), 0).unwrap();
+        let pin = pin_backup(&mut store, &old).unwrap();
+        for seq in 2..=10 {
+            set_aside(&mut store, b"{}", seq, Some(1), 0).unwrap();
+        }
+        let new = New::in_folder(&mut store).unwrap();
+        sweep(&mut store, 100, 90 * DAY, &[], &new).unwrap();
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_some());
+        store.remove(&pin).unwrap();
+        let new = New::in_folder(&mut store).unwrap();
+        sweep(&mut store, 100, 90 * DAY, &[], &new).unwrap();
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unrecognized_backup_pin_refuses_collection() {
+        let mut store = crate::MemStore { folders: true, ..Default::default() };
+        let old = set_aside(&mut store, b"{}", 1, Some(1), 0).unwrap();
+        for seq in 2..=10 {
+            set_aside(&mut store, b"{}", seq, Some(1), 0).unwrap();
+        }
+        store.write_new_with(&format!("{FOLDER}/{BACKUP_PIN}unknown"), &mut |w| w.write_all(b"pin")).unwrap();
+        let new = New::in_folder(&mut store).unwrap();
+        assert!(sweep(&mut store, 100, 90 * DAY, &[], &new).is_err());
+        assert!(store.read(&format!("{FOLDER}/{old}")).unwrap().is_some());
+    }
 }

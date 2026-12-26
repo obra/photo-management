@@ -745,3 +745,76 @@ fn segments_without_a_library_are_never_a_new_library() {
     assert!(matches!(open(&drive, true), Err(CatalogError::Damaged(d)) if d.file == SNAPSHOT));
     assert_eq!(drive.files(), lost);
 }
+
+/// A full backup drive cannot publish a new point over the only complete earlier copy.
+#[test]
+fn a_full_backup_drive_retains_the_complete_earlier_point() {
+    let source = Drive::default();
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1), photo(SPAN + 1)]);
+    let first = j.backup_to(&c, &mut target, &Arc::default()).unwrap();
+    change(&mut j, &mut c, vec![rate(1, 5)]);
+    let used = target.used();
+    target.shelf.lock().unwrap().room = Some(used + 1);
+    assert!(j.backup_to(&c, &mut target, &Arc::default()).is_err());
+    target.shelf.lock().unwrap().room = None;
+    let old = Journal::open_point(&mut target, &first.point, &Arc::default()).unwrap();
+    assert_eq!(old.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(Journal::points(&mut target).unwrap().len(), 1);
+}
+
+#[test]
+fn a_prepared_backup_uses_its_pinned_catalog_even_after_source_edits() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1), photo(SPAN + 1)]);
+    let prepared = j.prepare_backup(&c, &Arc::default()).unwrap();
+    assert!(source.files().keys().any(|name| name.contains("backup-pin-")));
+    change(&mut j, &mut c, vec![rate(1, 5)]);
+    j.snapshot(&c).unwrap();
+    let report = prepared.copy_to(&mut target).unwrap();
+    assert!(!source.files().keys().any(|name| name.contains("backup-pin-")));
+    let old = Journal::open_point(&mut target, &report.point, &Arc::default()).unwrap();
+    assert_eq!(old.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(c.photo(PhotoId(1)).unwrap().rating, 5);
+}
+
+#[test]
+fn abandoned_backup_source_pin_is_retained() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1)]);
+    drop(j.prepare_backup(&c, &Arc::default()).unwrap());
+    assert!(source.files().keys().any(|name| name.contains("backup-pin-")));
+    let pins = j.backup_pins().unwrap();
+    assert_eq!(pins.len(), 1);
+    assert!(pins[0].available);
+    let point = pins[0].point.clone().unwrap();
+    j.release_backup_pin(&pins[0].name).unwrap();
+    assert!(j.backup_pins().unwrap().is_empty());
+    assert!(j.preview_point(&point, &Arc::default()).unwrap().photo(PhotoId(1)).is_some());
+}
+
+#[test]
+fn successful_background_copy_reports_a_source_pin_release_failure() {
+    let source = Drive { threads: true, ..Drive::default() };
+    let mut target = Drive::default();
+    let (mut j, mut c, _) = open(&source, true).unwrap();
+    change(&mut j, &mut c, vec![photo(1)]);
+    let prepared = j.prepare_backup(&c, &Arc::default()).unwrap();
+    let drive = source.clone();
+    source.shelf.lock().unwrap().meanwhile = Some((
+        Box::new(|_, what| what.starts_with("remove ") && what.contains("backup-pin-")),
+        Box::new(move || {
+            let mut shelf = drive.shelf.lock().unwrap();
+            shelf.bad = Some((shelf.calls - 1, 1, Fault::Refused));
+        }),
+    ));
+    let report = prepared.copy_to(&mut target).unwrap();
+    assert!(report.source_pin_release_uncertain);
+    assert!(source.calm());
+    assert_eq!(j.backup_pins().unwrap().len(), 1);
+    assert_eq!(Journal::open_point(&mut target, &report.point, &Arc::default()).unwrap().len(), 1);
+}

@@ -6,6 +6,8 @@
 
 mod activity;
 mod aidefringe;
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
 mod backlog;
 mod before;
 pub(crate) mod browse;
@@ -196,6 +198,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(library::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(archive::specs());
         v.extend(develop::specs());
         v.extend(negative::specs());
         v.extend(color::specs());

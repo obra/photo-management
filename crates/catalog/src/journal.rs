@@ -789,6 +789,48 @@ fn now() -> i64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// A pinned immutable source snapshot. It contains no live Catalog or Journal and
+/// is safe to hand to one background worker while the session appends and compacts.
+/// The caller must retain the source's exclusive native lock; the worker must also
+/// acquire and retain the destination lock. If abandoned, the source pin stays on
+/// disk rather than risking deleting segments that might still be read.
+pub struct PreparedBackup {
+    source: Box<dyn Store>,
+    snapshot: Vec<u8>,
+    pin: String,
+    seq: u64,
+    photos: u64,
+}
+
+impl PreparedBackup {
+    /// Copy to a distinct, exclusively locked destination. A completed or failed copy
+    /// has no further source reads, so its pin can be removed. Lost/failed pin cleanup
+    /// does not invalidate a published backup and is reported separately in the log.
+    pub fn copy_to(mut self, target: &mut dyn Store) -> Result<crate::BackupReport> {
+        let mut result = segments::copy_backup(self.source.as_mut(), target, &self.snapshot, self.seq, self.photos, now());
+        let released = self.release_pin();
+        if let Ok(report) = &mut result {
+            report.source_pin_release_uncertain = !released;
+        }
+        result
+    }
+
+    /// The worker could not even open its destination. No read is in flight, so
+    /// it can explicitly retire its source pin (plain Drop intentionally cannot).
+    pub fn discard(mut self) {
+        let _ = self.release_pin();
+    }
+
+    fn release_pin(&mut self) -> bool {
+        if let Err(e) = self.source.remove(&self.pin).and_then(|()| self.source.sync_folder(segments::FOLDER)) {
+            log::warn!("catalog: backup source pin retained or not synced: {e}");
+            false
+        } else {
+            true
+        }
+    }
+}
+
 /// Write the state after op `seq`. Fills in the serialise / write+sync times and the size.
 /// `hold` is a point that must stay whatever its age.
 fn write_snapshot(store: &mut dyn Store, seq: u64, draft: Draft, hold: &str) -> std::result::Result<Snapshot, segments::Failed> {
@@ -2042,6 +2084,78 @@ impl Journal {
         read_point(store, name, progress).map(|(catalog, _)| catalog)
     }
 
+    /// List earlier states in this journal's own store.
+    pub fn earlier_points(&mut self) -> Result<Vec<Point>> {
+        Self::points(self.store.as_mut())
+    }
+
+    /// Preview a point without writing to the library.
+    pub fn preview_point(&mut self, name: &str, progress: &Arc<LoadProgress>) -> Result<Catalog> {
+        Self::open_point(self.store.as_mut(), name, progress)
+    }
+
+    /// Prepare a durable, immutable source for a background catalog backup. The caller
+    /// must hold the native source library lock until the returned worker finishes, even
+    /// if the session opens a different library. A durable pin additionally protects the
+    /// point from this session's own subsequent compactions. Abandoned pins are retained
+    /// conservatively; they must not be silently reclaimed after a crash.
+    pub fn prepare_backup(&mut self, current: &Catalog, progress: &Arc<LoadProgress>) -> Result<PreparedBackup> {
+        if !self.store.supports_folders() {
+            return Err(CatalogError::Invalid("a background backup needs a folder store".into()));
+        }
+        let source = self.store.background_writer().ok_or_else(|| CatalogError::Invalid("this store cannot be read by a backup worker".into()))?;
+        self.snapshot(current)?;
+        self.flush()?;
+        let text = self.store.read(SNAPSHOT).map_err(io)?.ok_or_else(|| CatalogError::Io("snapshot missing".into()))?;
+        let loaded = read_snapshot(self.store.as_mut(), &text, progress)?;
+        if loaded.version != VERSION || loaded.file.seq != self.seq || loaded.file.catalog.len() != current.len() {
+            return Err(CatalogError::Corrupt("the source snapshot is not the current catalog".into()));
+        }
+        drop(loaded);
+        let photos = current.len() as u64;
+        let point = segments::set_aside(self.store.as_mut(), &text, self.seq, self.saved.is_none().then_some(photos), now()).map_err(io)?;
+        let pin = segments::pin_backup(self.store.as_mut(), &point).map_err(io)?;
+        Ok(PreparedBackup { source, snapshot: text, pin, seq: self.seq, photos })
+    }
+
+    /// Retained source pins explain why normal segment reclamation may be blocked.
+    pub fn backup_pins(&mut self) -> Result<Vec<crate::BackupPin>> {
+        segments::backup_pins(self.store.as_mut()).map_err(io)
+    }
+
+    /// Explicit recovery only under exclusive native lock, with no live prepared
+    /// backup worker. Removing a pin never immediately removes the retained point.
+    pub fn release_backup_pin(&mut self, name: &str) -> Result<()> {
+        self.wait()?;
+        segments::release_backup_pin(self.store.as_mut(), name).map_err(io)
+    }
+
+    /// Back up this catalog to an independent folder store. Both stores must be locked by the
+    /// caller. Commit the source snapshot before copying, and validate it before publishing a point.
+    pub fn backup_to(&mut self, current: &Catalog, target: &mut dyn Store, progress: &Arc<LoadProgress>) -> Result<crate::BackupReport> {
+        if !target.supports_folders() {
+            return Err(CatalogError::Invalid("the backup needs a folder store".into()));
+        }
+        self.snapshot(current)?;
+        self.flush()?;
+        let text = self.store.read(SNAPSHOT).map_err(io)?.ok_or_else(|| CatalogError::Io("snapshot missing".into()))?;
+        let loaded = read_snapshot(self.store.as_mut(), &text, progress)?;
+        if loaded.version != VERSION || loaded.file.seq != self.seq || loaded.file.catalog.len() != current.len() {
+            return Err(CatalogError::Corrupt("the source snapshot is not the current catalog".into()));
+        }
+        drop(loaded);
+        segments::copy_backup(self.store.as_mut(), target, &text, self.seq, current.len() as u64, now())
+    }
+
+    /// Put the library back to an already verified catalog from another store. The old local
+    /// state is kept first. No segment from the other store is referenced by the new snapshot.
+    pub fn restore_catalog(&mut self, current: &Catalog, catalog: Catalog) -> Result<Catalog> {
+        self.wait()?;
+        let now = self.set_aside(current)?;
+        self.put_back(&catalog, None, now)?;
+        Ok(catalog)
+    }
+
     /// Put the library back to a point: returns the catalog as it was then, which takes the place of `current` (the
     /// catalog as it is, with every appended op). It is another catalog: whatever was worked out from `current`, and the
     /// changes that could be undone in it, are of no use with it. The library as it is now becomes a point first, kept for
@@ -2062,10 +2176,8 @@ impl Journal {
     fn set_aside(&mut self, current: &Catalog) -> Result<Vec<u8>> {
         self.snapshot(current)?;
         let text = self.store.read(SNAPSHOT).map_err(io)?.unwrap_or_default();
-        if !current.is_empty() {
-            let whole = self.saved.is_none().then_some(current.photos.len() as u64);
-            segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
-        }
+        let whole = self.saved.is_none().then_some(current.photos.len() as u64);
+        segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
         Ok(text)
     }
 

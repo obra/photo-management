@@ -21,6 +21,8 @@ pub mod agent_settings;
 pub mod aidefringe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
 pub mod availability;
 pub mod camera_detail;
 pub(crate) mod camera_preview;
@@ -753,6 +755,14 @@ pub struct Session {
     /// Adding an archive in place (`ingest.start`), and the record of every import before.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) ingest: ingest::Ingest,
+    /// At most one explicit archive verification batch, including a cancelled drive that has not answered yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_verify: Option<archive::verify::Worker>,
+    /// An independently locked catalog backup may finish after the current library changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_backup: Option<archive::backup::Worker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive_schedule: archive::schedule::Runtime,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
@@ -1060,6 +1070,12 @@ impl Session {
             survey: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ingest: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_verify: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_backup: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            archive_schedule: Default::default(),
             clipboard: None,
             meta_clipboard: None,
             browse: None,
@@ -1293,6 +1309,7 @@ impl Session {
         let before = sequence(self);
         let log_start = self.pending_log.len();
         let was_active = self.active();
+        let command_library = self.library_generation;
         if self.depth == 0 {
             self.auto_wb_kept.clear();
         }
@@ -1344,7 +1361,7 @@ impl Session {
                 other => other,
             });
         }
-        if self.depth == 0 && was_active.is_some() && self.active() != was_active {
+        if self.depth == 0 && self.library_generation == command_library && was_active.is_some() && self.active() != was_active {
             self.previous_active = was_active;
             if let Some(left) = was_active {
                 self.auto_version(left);

@@ -88,6 +88,8 @@ pub(crate) struct Ingest {
     pub arrivals: Arrivals,
     disk: Arc<dyn disk::Disk>,
     patience: lanes::Patience,
+    /// Finished ingest root hints are stable until that import is retried or a library changes.
+    archive_roots: std::collections::BTreeMap<u32, ArchiveMarks>,
 }
 
 impl Default for Ingest {
@@ -101,6 +103,7 @@ impl Default for Ingest {
             arrivals: Arrivals::default(),
             disk: Arc::new(disk::Files::default()),
             patience: lanes::Patience::default(),
+            archive_roots: Default::default(),
         }
     }
 }
@@ -117,6 +120,7 @@ fn follow_library(s: &mut Session) {
     s.ingest.next.clear();
     s.ingest.last = None;
     s.ingest.arrivals.end();
+    s.ingest.archive_roots.clear();
 }
 
 /// A library was opened.
@@ -173,6 +177,7 @@ fn begin(s: &mut Session, ledger: Ledger, again: bool) -> Result<()> {
         return Err(EngineError::Other("this import record predates durable drive identities; choose its folders again instead of resuming".into()));
     }
     let id = ledger.account.asked.id;
+    s.ingest.archive_roots.remove(&id);
     let setup = Setup { disk: Arc::clone(&s.ingest.disk), patience: s.ingest.patience, again };
     undo::begin(s, id)?;
     s.ingest.run = Some(Run::begin(s, ledger, setup)?);
@@ -345,6 +350,46 @@ pub fn state(s: &mut Session) -> Value {
     };
     out["next"] = json!(s.ingest.next);
     out
+}
+
+/// Read-only archive identity hints, scoped to the import that produced a photo.
+#[derive(Clone)]
+pub(crate) struct ArchiveMarks {
+    pub stamp: String,
+    pub roots: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks(s: &mut Session) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    let ids: std::collections::BTreeSet<_> = s.catalog.photos().filter_map(|p| p.ingest).collect();
+    archive_marks_for(s, ids)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks_for(s: &mut Session, ids: std::collections::BTreeSet<u32>) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    follow_library(s);
+    ids.into_iter()
+        .filter_map(|id| {
+            if let Some(run) = s.ingest.run.as_ref().filter(|r| r.id == id) {
+                let account = run.account();
+                return Some((id, ArchiveMarks { stamp: account.asked.stamp.clone(), roots: account.roots.clone() }));
+            }
+            if let Some(cached) = s.ingest.archive_roots.get(&id) {
+                return Some((id, cached.clone()));
+            }
+            let a = account(s, id).ok()?;
+            let mark = ArchiveMarks { stamp: a.asked.stamp, roots: a.roots };
+            if a.status == Status::Finished || a.status == Status::Undone {
+                s.ingest.archive_roots.insert(id, mark.clone());
+            }
+            Some((id, mark))
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_disk(s: &Session) -> Arc<dyn disk::Disk> {
+    Arc::clone(&s.ingest.disk)
 }
 
 /// Every import of the library, the latest first.

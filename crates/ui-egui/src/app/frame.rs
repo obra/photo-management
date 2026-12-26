@@ -308,6 +308,12 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         self.session.persist_if_dirty();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.headless_host
+            && let Some(after) = self.session.poll_catalog_backup_schedule()
+        {
+            ctx.request_repaint_after(after);
+        }
         self.expire_gestures();
         #[cfg(not(target_arch = "wasm32"))]
         self.reclaim_cold_caches_when_hidden(ctx);
