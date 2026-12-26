@@ -1,0 +1,9 @@
+# Reviewed missing-file recovery (bounded native pilot)
+
+Keep Locate Missing File… unchanged. A separate context-menu action, Review Shared Missing File…, starts a native file picker for the exact path of the clicked missing record, captured when the picker opens. Cancel, switching libraries, or editing the old path while choosing never relinks. Explicitly choosing a file invokes the existing engine preview in the same session; refusal is visible and does not fall back. No scanning or content identity inference is performed.
+
+The dialog displays old and selected paths, a plain-language identity warning, catalog-only/undo semantics, each exact reviewed record's filename, copy name and ID. Start with no checked records. Pending XMP rows are labeled and disabled; confirmation requires selected eligible records and the original session/revision. Use the current token and explicit unique IDs only. The engine rechecks destination identity and all eligibility, retains the unselected records, never moves originals or writes sidecars. Failed apply remains visible, clears selections, disables confirmation, and explains how to start a fresh review. Cancel does not apply anything; a new preview supersedes the old engine token.
+
+Use the existing modal framework, keyboard/accessibility and scrolling; no new web or platform file picker. The native metadata calls are bounded by the existing engine pilot, not a general offline-volume worker. Avoid wording suggesting an automatic match. Do not lift archive-scale bounds.
+
+Acceptance: actual headless picker and modal controls; exact group includes virtual copy sharing path but excludes independently relinked copies, no auto-selection, subset apply, undo/redo paths, cancel nothing, stale revision refusal and invalid candidate refusal. UI should show identity and pending-XMP warnings and stay within compact laptop width. Existing single Locate regression stays intact.

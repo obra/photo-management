@@ -468,6 +468,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn shared_missing_file_review_chooses_only_checked_records_and_refuses_stale_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = picture_in(&dir.path().join("old"), 10);
+        let other = picture_in(&dir.path().join("other"), 20);
+        let new = dir.path().join("replacement.png").to_string_lossy().into_owned();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let original = session.execute("library.import", &json!({"paths":[old, other]})).unwrap()["imported"][0].as_u64().unwrap();
+        let copy = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap();
+        let independent = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"other path"})).unwrap()["ids"][0].as_u64().unwrap();
+        session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let mut app = LightcraftApp::new(session, Default::default());
+        let asked: Asked = Default::default();
+        let recorded = asked.clone();
+        app.services.picker = Some(Box::new(move |req| {
+            let (tx, rx) = channel();
+            recorded.lock().unwrap().push((req, tx));
+            Ok(rx)
+        }));
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        assert_eq!(h.app.run("photo.locateGroup", json!({"id":original})).unwrap(), Value::Null);
+        assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
+        asked.lock().unwrap()[0].1.send(vec![new.clone()]).unwrap();
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{copy}"))));
+        assert_eq!(source(&h.app, original), old);
+        assert_eq!(source(&h.app, independent), other);
+        assert_eq!(source(&h.app, copy), old);
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{independent}")));
+        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false, "zero selections cannot apply");
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, copy), old);
+        assert!(h.app.run("photo.locateGroup", json!({"id":original,"path":dir.path()})).is_err(), "directory isn't a file");
+        h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, copy), new);
+        assert_eq!(source(&h.app, original), old);
+        assert_eq!(source(&h.app, independent), other);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(source(&h.app, copy), old);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(source(&h.app, copy), new);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+        h.app.run("photo.rate", json!({"ids":[independent],"rating":3})).unwrap();
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        h.step();
+        assert_eq!(source(&h.app, copy), old);
+        assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+    }
+
     /// As a move: a Locate Missing File… answered after another library was opened would relink the photo with
     /// that number there. It relinks nothing.
     #[test]
