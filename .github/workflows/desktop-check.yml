@@ -23,6 +23,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
+      # A dependency checkout may contain its own rust-toolchain file. An explicit
+      # job-wide Rustup selection takes priority over that file in every child cwd.
+      RUSTUP_TOOLCHAIN: stable
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -41,12 +44,23 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = x86_64
           rustup toolchain install stable --profile minimal
-          rustup override set stable
-          rustup target add x86_64-unknown-linux-gnu
-          rustc --version
-          cargo --version
-          printf 'release=%s\n' "$(rustc -Vv | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
-          printf 'commit=%s\n' "$(rustc -Vv | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+          rustup target add --toolchain stable x86_64-unknown-linux-gnu
+          real_cargo="$(rustup which --toolchain stable cargo)"
+          real_rustc="$(rustup which --toolchain stable rustc)"
+          real_rustdoc="$(rustup which --toolchain stable rustdoc)"
+          "$real_rustc" -Vv
+          "$real_cargo" -V
+          # Pin the actual executables as well as Rustup's shim selection. Cargo
+          # build scripts, the xtask wrapper, rustdoc and direct child invocations
+          # must all use the same compiler, even inside dependency repositories.
+          {
+            printf 'REAL_CARGO=%s\n' "$real_cargo"
+            printf 'RUSTC=%s\n' "$real_rustc"
+            printf 'RUSTDOC=%s\n' "$real_rustdoc"
+          } >> "$GITHUB_ENV"
+          dirname "$real_cargo" >> "$GITHUB_PATH"
+          printf 'release=%s\n' "$("$real_rustc" -Vv | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$("$real_rustc" -Vv | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
       # Same scoped dependency cache prefix as the existing opt-in prebuilt job.
       # Do not include Cargo configuration, access tokens, or any user files.
       - uses: actions/cache/restore@v4
@@ -74,7 +88,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked -p lightcraft --all-targets
+          "$REAL_CARGO" check --locked -p lightcraft --all-targets
       - uses: actions/cache/save@v4
         if: always() && !cancelled() && steps.deps-cache.outputs.cache-hit != 'true'
         continue-on-error: true
