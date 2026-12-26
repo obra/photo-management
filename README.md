@@ -17,6 +17,10 @@ For a first persistent trial, use an isolated library: `--no-demo --library /pat
 The first build takes a while. `cargo run --release -p lightcraft-cli -- --help` lists the command line; everything the app does is
 also a command there.
 
+## Experimental autobuilds
+
+When a native build succeeds, download its disposable-library alpha artifact from the Actions run. See [autobuilds](docs/autobuilds.md) for platforms and limitations. These are not signed releases.
+
 ## Where it comes from
 
 Teststrip is based on LightCraft by the ArtCraft team (<https://github.com/storytold/lightcraft>), a pure-Rust photo library and
