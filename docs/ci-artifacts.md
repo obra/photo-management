@@ -72,3 +72,15 @@ macOS/Windows and real-camera validation remains separate.
 
 This is a test-only workflow branch, not a product feature or a normal CI change. Remove
 or leave it out of the release integration unless separately reviewed and explicitly approved.
+
+## Native desktop check (separate opt-in)
+
+The optional `Private Linux desktop source check` workflow runs only when the
+`dot-check-desktop` label is explicitly applied to a same-repository private PR. It
+checks the actual reviewed PR head using `cargo check --locked -p lightcraft --all-targets`
+on Linux x86-64 (including native startup and test targets). It neither links desktop
+binaries nor uploads artifacts. Desktop runtime, other platforms and WASM remain
+separate qualification. Its independent concurrency group cannot cancel the binary
+artifact workflow; it shares the authorized dependency/check cache prefixes for warm
+typechecks and saves only bounded check metadata and registry/git content. This file
+is also test-only and must not be merged into the product without separate review.
