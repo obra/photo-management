@@ -215,8 +215,12 @@ mod intrinsic_shell_tests {
         (app.canvas_rect.expect("the empty detail view still allocates its canvas"), widgets)
     }
 
-    /// This fails with the previous shell (same root, different reserved body), independently
-    /// of the source-level intrinsic formula. It compares the actual old and new drawing paths.
+    /// Compare the actual old and new drawing paths. The compact source/lens chrome is now a
+    /// content-sized SDK slot, not an egui Panel with its separator in the outer margin.
+    /// Its height is intentionally allowed to differ; the unchanged canvas width and bottom,
+    /// real lens targets above that canvas, and rail geometry anchored to the actual chrome
+    /// boundary must still agree exactly. This catches a clipped/omitted source slot and the
+    /// previous incorrect horizontal reservation without padding the new chrome to the old one.
     #[test]
     fn shell_matches_actual_legacy_canvas_and_rail_rectangles() {
         const RAIL: &[&str] = &[
@@ -237,10 +241,28 @@ mod intrinsic_shell_tests {
                 for zoom in [1.0, 1.25] {
                     let (legacy_canvas, legacy_widgets) = capture(width, scale, zoom, true);
                     let (shell_canvas, shell_widgets) = capture(width, scale, zoom, false);
-                    assert_eq!(shell_canvas, legacy_canvas, "width={width} scale={scale} zoom={zoom}");
+                    let context = format!("width={width} scale={scale} zoom={zoom}");
+                    let rect = |ws: &[(String, egui::Rect)], id: &str| ws.iter().find(|(name, _)| name == id).map(|(_, r)| *r).expect("real control");
+                    assert_eq!(shell_canvas.x_range(), legacy_canvas.x_range(), "{context}");
+                    assert_eq!(shell_canvas.bottom(), legacy_canvas.bottom(), "{context}");
+                    assert!(shell_canvas.top() <= legacy_canvas.top(), "compact chrome consumed more room: {context}");
+                    // Both paths must reserve actual room for all seven live navigation
+                    // controls. Testing only canvas size would miss the original zero-height
+                    // content slot and a canvas that covered the lenses.
+                    for (canvas, widgets) in [(shell_canvas, &shell_widgets), (legacy_canvas, &legacy_widgets)] {
+                        for id in ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"] {
+                            let r = rect(widgets, id);
+                            assert!(r.is_positive() && r.bottom() <= canvas.top(), "{id} {r:?} overlaps canvas {canvas:?}: {context}");
+                        }
+                    }
+                    let dy = legacy_canvas.top() - shell_canvas.top();
                     for id in RAIL {
-                        let rect = |ws: &[(String, egui::Rect)]| ws.iter().find(|(name, _)| name == id).map(|(_, r)| *r).expect("rail button");
-                        assert_eq!(rect(&shell_widgets), rect(&legacy_widgets), "{id} width={width} scale={scale} zoom={zoom}");
+                        // Presets through More follow the top of the workspace.
+                        // Keywords and Info are anchored to its unchanged bottom.
+                        let new = rect(&shell_widgets, id);
+                        let old = rect(&legacy_widgets, id);
+                        let anchored = if matches!(*id, "icon:keywords" | "icon:info") { new } else { new.translate(egui::vec2(0.0, dy)) };
+                        assert_eq!(anchored, old, "{id} {context}");
                     }
                 }
             }
