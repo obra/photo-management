@@ -75,4 +75,26 @@ After a successful CI artifact, a separate authorized clean-machine test should 
 archive, check both executables' help/version and run the GUI in `--memory` with no external
 photo folders. A disposable persistent library test should follow, covering explicit import,
 review, undo and reopen. Test application-window/keyboard/accessibility behavior separately.
-No such build or native window test has run for this workflow at the time of preparation.
+Native window tests have not yet run for these autobuild artifacts.
+
+## First successful autobuilds — 26 December 2026
+
+[Actions run 51966962903](https://github.com/obra/photo-management/actions/runs/51966962903)
+built both requested targets from main commit `d9ff02c0`. The normal seven-day artifact
+retention still applies; select a newer successful run when the files expire.
+
+- **Linux x86-64:** native release compilation, staging, shared-library resolution and
+  help/version checks passed in CI. The downloaded archive was independently unpacked on
+  Dot cloud: both executables ran help/version, the CLI imported three newly generated
+  synthetic JPEGs into a disposable catalog, reopened it with all three records, and produced
+  a 1280×800 CPU-rendered headless UI with their thumbnails.
+- **macOS Apple silicon:** native release compilation, Mach-O architecture check (`lipo`),
+  ad-hoc signing and `codesign --verify`, staging, and help/version checks passed on the GitHub
+  macOS runner. Independent inspection of the downloadable archive on Linux found the expected
+  Teststrip.app bundle, arm64 Mach-O executables, embedded signature load commands, bundle
+  metadata and licence files. That inspection did not execute either macOS binary or independently
+  validate the signature cryptographically.
+
+These results are build and limited startup/CLI evidence, not native graphical, real-library,
+GPU, compatibility, installation or file-operation safety qualification. No personal archive
+was accessed. Follow the disposable-library guidance above.
