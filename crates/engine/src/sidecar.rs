@@ -2077,11 +2077,13 @@ impl Session {
             }
         }
         let mut all = std::collections::BTreeSet::new();
-        for index in log_start..self.pending_log.len() {
+        let begin = log_start.max(self.xmp_log_staged).min(self.pending_log.len());
+        for index in begin..self.pending_log.len() {
             // A failed append or a nested flush can expose an already-decorated
             // record again. Its CAS was prepared at its original sequence;
             // appending a newer generation to that old record breaks replay.
             if op_has_xmp_intent(&self.pending_log[index]) {
+                self.xmp_log_staged = index + 1;
                 continue;
             }
             let mut ids = Vec::new();
@@ -2128,6 +2130,7 @@ impl Session {
                 self.unsaved_sidecars.extend(queued.iter().copied());
             }
             all.extend(queued);
+            self.xmp_log_staged = index + 1;
         }
         Ok(all.into_iter().collect())
     }

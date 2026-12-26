@@ -789,6 +789,9 @@ pub struct Session {
     pub journal: Vec<(String, Value)>,
     /// Ops applied since the last `drain_log` (for persistence).
     pending_log: Vec<Op>,
+    /// Prefix of the unwritten log already considered for automatic XMP.
+    /// Suppressed records may have no intent marker; never stage them anew.
+    xmp_log_staged: usize,
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
@@ -1090,6 +1093,7 @@ impl Session {
             profile_recent: Vec::new(),
             journal: Vec::new(),
             pending_log: Vec::new(),
+            xmp_log_staged: 0,
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             trash: std::sync::Arc::new(trash::SystemBin),
@@ -2108,7 +2112,10 @@ impl Session {
             .pending
             .filter(|at| at.saturating_add(1) == self.pending_log.len() && !self.pending_log.get(*at).is_some_and(sidecar::op_has_xmp_intent))
         {
-            Some(at) => self.pending_log.truncate(at),
+            Some(at) => {
+                self.pending_log.truncate(at);
+                self.xmp_log_staged = self.xmp_log_staged.min(at);
+            }
             None => self.pending_log.push(e.op),
         }
         // The step is gone, so what it displaced comes back (popping it made room for the oldest step).
@@ -2516,6 +2523,7 @@ impl Session {
 
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
+        self.xmp_log_staged = 0;
         std::mem::take(&mut self.pending_log)
     }
 
