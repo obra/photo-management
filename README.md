@@ -19,7 +19,11 @@ also a command there.
 
 ## Experimental autobuilds
 
-When a native build succeeds, download its disposable-library alpha artifact from the Actions run. See [autobuilds](docs/autobuilds.md) for platforms and limitations. These are not signed releases.
+After a native build succeeds, [open the autobuild workflow](https://github.com/obra/photo-management/actions/workflows/autobuild.yml),
+choose its recent run on main, and download your platform's archive under **Artifacts** (sign in to GitHub).
+Extract the downloaded artifact ZIP, then the inner platform archive. These seven-day builds are experimental,
+not officially signed/notarized releases or installers. See [autobuilds](docs/autobuilds.md) for available
+platforms, font/HEIF limitations and how to try a disposable library safely.
 
 ## Where it comes from
 

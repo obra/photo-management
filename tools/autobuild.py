@@ -25,7 +25,8 @@ These binaries have only been built and smoke-tested on the named GitHub-hosted 
 No GUI, installer, archive-safety, GPU, or older-OS qualification is implied.
 No publisher signature, notarization, installer or update channel. macOS is ad-hoc signed;
 Gatekeeper may reject it. Windows SmartScreen may warn. Do not disable OS security.
-Optional HEIF and additional craft-fonts are not included in this portable alpha.
+Optional HEIF decoding and additional craft-fonts are not included in this portable alpha.
+Some non-Latin text, notably Japanese/Chinese, may be missing glyphs.
 """
 
 

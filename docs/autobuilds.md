@@ -2,8 +2,10 @@
 
 The `Experimental native autobuilds` GitHub Actions workflow produces a portable alpha for
 each successful platform job. It does not create a GitHub Release, tag, installer, update feed,
-publisher signature, or notarization submission. Download from the successful run's **Artifacts**
-section. Run/attempt and platform are in the artifact name; its inner archive includes the
+publisher signature, or notarization submission. [Open the autobuild workflow](https://github.com/obra/photo-management/actions/workflows/autobuild.yml),
+choose a recent main run, then the successful platform's **Artifacts** entry. GitHub requires a
+signed-in account with repository read access. Extract the outer artifact ZIP and the inner
+platform archive; an absent or expired artifact is not a successful downloadable build. Run/attempt and platform are in the artifact name; its inner archive includes the
 workspace version and `BUILD-SOURCE.txt` with the exact Git commit and platform.
 
 **Use a separate disposable library, never the primary archive.** Read
@@ -20,7 +22,8 @@ workspace version and `BUILD-SOURCE.txt` with the exact Git commit and platform.
 All archives include the project's MIT and Apache licences, NOTICE, asset attribution,
 embedded Inter OFL and app icon licence; macOS places these inside the app as well. This
 small alpha omits optional HEIF and additional `craft-fonts` (the existing embedded fonts
-remain). It reuses the project's app icon, Info.plist template and entitlements; the
+remain); CJK and some other text may lack glyphs, including Japanese and Chinese.
+It reuses the project's app icon, Info.plist template and entitlements; the
 existing full distro packaging scripts are unchanged. macOS is ad-hoc signed only, which
 is required for Apple silicon execution, **not** an Apple Developer ID signature. Gatekeeper
 may reject the bundle and Windows SmartScreen may warn. Do not bypass security controls.
@@ -36,12 +39,16 @@ The four jobs run at most two simultaneously, cancel superseded same-ref runs, t
 after 180 minutes each and keep successful artifacts for seven days (subject to the repo
 retention limit). While private, these builds consume GitHub Actions minutes and artifact
 storage; public standard hosted runner builds are free under GitHub's current policy.
-Rust release code generation is expensive; Windows x64 and macOS ARM standard runners
-are especially constrained. Do not automatically rerun a failed job before investigating its log.
+Rust release code generation is expensive. Current standard private runners have 8 GB RAM on Linux/Windows,
+7 GB on Apple silicon, and 14 GB on Intel Mac; all list 14 GB storage. One Cargo job is used on
+Windows and Apple silicon, two on Linux and Intel Mac. Free disk is logged before and after
+building; no preinstalled tools or compiler caches are deleted. Linux installs the upstream
+Nix build's X11/Wayland headers and native runtime dependencies, but does not install GPU drivers. Do not automatically rerun a failed job before investigating its log.
 
 Runner labels and retention policy:
 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
 [artifact retention](https://docs.github.com/en/actions/tutorials/store-and-share-data),
+[artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts),
 [workflow syntax](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax).
 They were checked 26 December 2026.
 

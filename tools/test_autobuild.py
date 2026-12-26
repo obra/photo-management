@@ -69,3 +69,17 @@ class AutobuildTest(unittest.TestCase):
             with zipfile.ZipFile(archive) as z:
                 for name in ("teststrip.exe", "teststrip-cli.exe", "NOTICE", "ALPHA.txt"):
                     self.assertIn("stage/" + name, z.namelist())
+
+    def test_payload_allowlist_omits_unrelated_binary_directory_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("teststrip", "teststrip-cli", ".local", "unrelated-photo.jpg"):
+                (root / name).write_bytes(b"test fixture")
+            stage = root / "stage"
+            autobuild.stage_payload(ROOT, root, stage, "linux-x86_64", "test-source")
+            self.assertEqual(
+                {p.name for p in stage.iterdir()},
+                {"teststrip", "teststrip-cli", "README.md", "LICENSE-MIT",
+                 "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt",
+                 "ICON-LICENSE.txt", "ALPHA.txt", "BUILD-SOURCE.txt"},
+            )
