@@ -66,11 +66,15 @@ fn on_screen(h: &Headless, id: PhotoId) -> bool {
 fn assert_cheap_frames(h: &mut Headless) {
     let before = h.app.caches.grid_stats.clone();
     let frames = 10;
+    let passes_before = h.view.ctx.cumulative_pass_nr();
     for _ in 0..frames {
         h.step();
     }
     let s = &h.app.caches.grid_stats;
-    assert_eq!(s.frames - before.frames, frames);
+    let draws = s.frames - before.frames;
+    let max_passes = h.view.ctx.options(|o| o.max_passes.get()) as u64;
+    assert!((frames..=frames * max_passes).contains(&draws), "{draws} draws across {frames} host frames");
+    assert_eq!(draws, h.view.ctx.cumulative_pass_nr() - passes_before, "each emitted UI pass draws the grid");
     assert_eq!(s.view_builds, before.view_builds, "date runs rebuilt on an unchanged frame");
     assert_eq!(s.layout_builds, before.layout_builds, "layout rebuilt on an unchanged frame");
     assert_eq!(s.stack_index_builds, before.stack_index_builds, "stack index rebuilt on an unchanged frame");
@@ -165,11 +169,11 @@ fn unloaded_thumbnails_show_their_selection() {
     };
     let mut checked = 0;
     let mut saw_active = false;
-    for (w, r) in h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")) {
+    // A photo cell is thumb:<numeric id>; its stop and stack badges are separate widgets.
+    for (id, r) in h.app.widgets.iter().filter_map(|(w, r)| Some((w.strip_prefix("thumb:")?.parse::<u64>().ok()?, r))) {
         if !canvas.shrink(4.0).contains_rect(*r) {
             continue;
         }
-        let id = w.trim_start_matches("thumb:").parse::<u64>().unwrap();
         let strokes = ring(*r);
         if id == active.0 {
             assert_ne!(t.ring_active, egui::Color32::WHITE, "the light theme's ring must not vanish on its grid");

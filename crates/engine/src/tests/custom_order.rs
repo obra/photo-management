@@ -341,12 +341,14 @@ fn a_held_custom_order_view_keeps_what_it_held() {
     let o = shown(&mut s);
     s.execute("photo.rate", &json!({"rating": 3, "ids": o})).unwrap();
     s.execute("library.filter", &json!({"rating": 3, "ratingOp": "atLeast"})).unwrap();
-    s.hold_view = true;
-    shown(&mut s);
+    assert_eq!(s.execute("library.holdView", &json!({"on": true})).unwrap()["hold"], true);
+    assert_eq!(shown(&mut s), o, "hold starts with the current order");
     s.execute("photo.rate", &json!({"rating": 1, "ids": [o[1]]})).unwrap();
-    assert!(shown(&mut s).contains(&o[1]), "held after it stopped matching");
+    assert_eq!(shown(&mut s), o, "held after it stopped matching");
     s.execute("photo.rate", &json!({"rating": 4, "ids": [o[3]]})).unwrap();
-    assert!(shown(&mut s).contains(&o[1]), "still held after an edit to another photo");
+    assert_eq!(shown(&mut s), o, "still held after an edit to another photo");
+    s.execute("library.refresh", &json!({})).unwrap();
+    assert_eq!(shown(&mut s), o.iter().copied().filter(|&id| id != o[1]).collect::<Vec<_>>(), "refresh releases just the nonmatching photo");
 }
 
 /// New Album from photos shown in a descending Custom Order keeps the order they were shown in, also in

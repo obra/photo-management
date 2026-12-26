@@ -135,6 +135,9 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
     let mut h = loupe();
     let ids = h.app.session.visible_cloned();
     let strip = widget(&h, "filmstrip");
+    let first_name = format!("film:{}", ids[0].0);
+    assert_eq!(h.app.session.selection.active, Some(ids[0]));
+    assert!(widget(&h, &first_name).intersects(strip));
     let r = h.request("ui.move", json!({"x": strip.center().x, "y": strip.center().y}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..3 {
@@ -146,11 +149,17 @@ fn resizing_a_strip_scrolled_away_from_the_active_photo_keeps_its_middle() {
         let c = widget(h, "filmstrip").center();
         ids.iter().find(|id| h.app.widgets.iter().rev().find(|(w, _)| *w == format!("film:{}", id.0)).is_some_and(|(_, r)| r.x_range().contains(c.x)))
     };
-    let first = widget(&h, &format!("film:{}", ids[0].0));
-    assert!(!first.intersects(widget(&h, "filmstrip")), "scrolled away from the active (first) photo");
+    // Offscreen cells may no longer be built by the virtual strip.
+    assert!(
+        !h.app.widgets.iter().any(|(w, r)| *w == first_name && r.intersects(widget(&h, "filmstrip"))),
+        "scrolled away from the active (first) photo"
+    );
+    assert!(h.app.film_scroll.is_some_and(|x| x > 0.0));
+    assert_eq!(h.app.session.selection.active, Some(ids[0]));
     let was = middle(&h).copied().expect("a photo in the middle");
     drag_edge(&mut h, -100.0);
     assert_eq!(middle(&h).copied(), Some(was), "the same photo in the middle");
+    assert_eq!(h.app.session.selection.active, Some(ids[0]));
 }
 
 /// Only the primary button resizes the strip: a right or middle button drag on its top edge leaves the height alone.

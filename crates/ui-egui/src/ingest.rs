@@ -48,6 +48,12 @@ mod tests {
         h.app.session.execute("ingest.start", &json!({"paths": [folder]})).unwrap();
         assert!(h.app.session.catalog.is_empty(), "nothing is added before a frame asks for it");
         assert!(h.step_until(Duration::from_secs(30), |h| h.app.session.catalog.len() == 5 && h.app.session.activity.list().is_empty()));
-        assert!(h.step_until(Duration::from_secs(30), |h| h.app.widgets.iter().filter(|(id, _)| id.starts_with("thumb:")).count() == 5));
+        assert!(h.step_until(Duration::from_secs(30), |h| {
+            let mut cells = h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("thumb:")?.parse::<u64>().ok()).collect::<Vec<_>>();
+            cells.sort_unstable();
+            let mut photos = h.app.session.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>();
+            photos.sort_unstable();
+            cells.len() == 5 && cells == photos
+        }));
     }
 }
