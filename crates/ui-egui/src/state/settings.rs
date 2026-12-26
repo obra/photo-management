@@ -125,6 +125,8 @@ pub struct AppSettings {
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
     pub startup_view: StartupView,
+    /// Cull keyboard hints stay hidden once dismissed.
+    pub cull_key_hints: bool,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
     #[serde(rename = "askBeforeDelete")]
@@ -283,6 +285,7 @@ impl Default for AppSettings {
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
             startup_view: StartupView::Last,
+            cull_key_hints: true,
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,

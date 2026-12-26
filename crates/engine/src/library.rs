@@ -1414,7 +1414,6 @@ impl Session {
     }
 
     pub(crate) fn save_before_switch(&mut self) -> Result<()> {
-        self.flush_cull()?;
         self.finish_preview_budget();
         let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
@@ -1437,7 +1436,11 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
-        self.save_settings_before_switch()
+        self.save_settings_before_switch()?;
+        // A damaged optional run file must never stop the main catalog
+        // from recording decisions. Only after it is safe do we refuse a
+        // switch whose live run writer has not finished.
+        self.flush_cull()
     }
 
     /// A retry uses a library-local photo ID. Give the old library a last
@@ -2101,7 +2104,14 @@ impl Session {
     }
 
     fn closing_snapshot(&mut self) -> Result<()> {
-        self.flush_cull()?;
+        // The flags are the work; the run's place is ancillary. A cull
+        // checkpoint failure should not skip the catalog's closing snapshot.
+        let catalog = self.closing_catalog_snapshot();
+        let place = self.flush_cull();
+        catalog.and(place)
+    }
+
+    fn closing_catalog_snapshot(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
         }

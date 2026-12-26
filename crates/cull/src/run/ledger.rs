@@ -101,6 +101,7 @@ impl Classes {
         match scope {
             Scope::All => Classes(!0),
             Scope::Undecided => Classes::OPEN,
+            Scope::Left => Classes(Classes::of(Class::Undecided) | Classes::of(Class::FreshUndecided)),
             Scope::Picks => Classes(Classes::of(Class::Picked)),
             Scope::Rejects => Classes(Classes::of(Class::Rejected)),
             Scope::Skipped => Classes(Classes::of(Class::Skipped) | Classes::of(Class::FreshSkipped)),

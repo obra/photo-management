@@ -11,7 +11,7 @@ use proptest::prelude::{Just, Strategy, any, prop, prop_oneof};
 
 use crate::library::Choice;
 
-pub const SCOPES: [Scope; 6] = [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects, Scope::Skipped, Scope::NeverSeen];
+pub const SCOPES: [Scope; 7] = [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects, Scope::Skipped, Scope::NeverSeen, Scope::Left];
 
 /// Something that happens to a run. Photos and stops are given as numbers that are brought into range.
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +134,7 @@ impl Model {
         match scope {
             Scope::All => true,
             Scope::Undecided => self.is_open(key),
+            Scope::Left => self.is_open(key) && self.seen.contains(&key) && !self.skipped.contains(&key),
             Scope::Picks => self.marks[&key] == Mark::Pick,
             Scope::Rejects => self.marks[&key] == Mark::Reject,
             Scope::Skipped => self.is_open(key) && self.seen.contains(&key) && self.skipped.contains(&key),

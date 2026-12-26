@@ -460,3 +460,82 @@ fn board_manual_keeps_do_not_write_flags_before_commit() {
     assert_eq!(s.commits(), count);
     assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None; 3]);
 }
+
+#[test]
+fn end_card_left_scope_excludes_unseen_and_skipped() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    // a is seen but undecided; b is skipped; d is never seen.
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    call(&mut s, "cull.skip", json!({}));
+    let r = call(&mut s, "cull.scope", json!({"scope":"left","fromStart":true}));
+    assert_eq!(r["photo"], a.0);
+    assert_eq!(r["shown"], 2); // a and the frame skip landed on, c
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(b.0));
+    assert!(s.cull_run.as_ref().unwrap().run().shows(c.0));
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(d.0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_checkpoint_ahead_of_the_catalog_revisits_open_photos_without_inventing_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, serial);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.path(), false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T11:00:00");
+        s.persist().unwrap();
+        let start = call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+        serial = start["run"].as_u64().unwrap();
+        call(&mut s, "cull.skip", json!({}));
+        assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], b.0);
+        s.close_library().unwrap();
+    }
+    // A genuine no-flag skip leaves the cursor advanced, and is durable on its own.
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.path(), false).unwrap();
+        let current = call(&mut s, "cull.state", json!({}));
+        assert_eq!(current["photo"], b.0);
+        assert_eq!(current["counts"]["skipped"], 1);
+        s.close_library().unwrap();
+    }
+    // Emulate a run checkpoint from a journal sequence not present after recovery.
+    let path = dir.path().join("cull-runs").join(format!("run-{serial}.state.json"));
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["catalog_sequence"] = json!(u64::MAX);
+    lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.path(), false).unwrap();
+    let recovered = call(&mut s, "cull.state", json!({}));
+    assert_eq!(recovered["scope"], "undecided");
+    assert_eq!(recovered["counts"]["skipped"], 1, "the intentional skip remains recorded");
+    assert_eq!(recovered["photo"], a.0, "revisit the open membership from the start");
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None; 2]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unsavable_cull_place_does_not_prevent_the_catalog_from_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let a;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.path(), false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        s.persist().unwrap();
+        // Deliberately make optional cull metadata unwritable, not the catalog.
+        std::fs::write(dir.path().join("cull-runs"), "not a directory").unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0]}));
+        s.commit("pick", Op::SetFlag { id: a, flag: Flag::Pick }).unwrap();
+        assert!(s.close_library().is_err(), "the optional place failure is still reported");
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.path(), false).unwrap();
+    assert_eq!(flag(&s, a), Flag::Pick, "catalog decisions survived the run-only writer failure");
+    assert!(s.cull_run.is_none(), "a damaged optional run must not prevent the library reopening");
+    s.close_library().unwrap();
+}

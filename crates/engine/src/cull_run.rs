@@ -103,6 +103,10 @@ impl CullRun {
         }
     }
 
+    /// The frozen source identity, or an explicit selection/sitting name.
+    pub fn source_key(&self) -> &str {
+        &self.source
+    }
     pub fn plain(&self) -> bool {
         self.plain
     }
@@ -296,8 +300,14 @@ impl Session {
             };
             let mut position = run.run.save_position();
             position.seen = run.run.staged().filter(|id| run.run.is_seen(*id)).into_iter().collect();
-            let checkpoint =
-                persistence::Checkpoint { serial: run.serial, position, plain: false, pace: self.cull_pace.clone(), taste: self.cull_taste.clone() };
+            let checkpoint = persistence::Checkpoint {
+                serial: run.serial,
+                position,
+                plain: false,
+                pace: self.cull_pace.clone(),
+                taste: self.cull_taste.clone(),
+                catalog_sequence: Some(lib.journal().seq().saturating_add(self.pending_log.len() as u64)),
+            };
             run.writer = Some(
                 persistence::Writer::start(&lib.dir, membership, checkpoint, true)
                     .map_err(|e| crate::EngineError::Other(format!("cannot start saving cull run: {e}")))?,
@@ -313,7 +323,7 @@ impl Session {
     pub(crate) fn restore_cull(&mut self) {
         let Some(lib) = self.library.as_ref().filter(|lib| lib.on_disk) else { return };
         let restored = persistence::load(&lib.dir);
-        let (membership, checkpoint) = match restored {
+        let (membership, mut checkpoint) = match restored {
             Ok(Some(saved)) => saved,
             Ok(None) => return,
             Err(e) => {
@@ -321,6 +331,10 @@ impl Session {
                 return;
             }
         };
+        let rewound = checkpoint.recover_catalog(lib.journal().seq());
+        if rewound {
+            log::warn!("cull run place was ahead of the recovered catalog; reviewing undecided photos from the start");
+        }
         self.cull_serial = self.cull_serial.max(membership.serial);
         let Some(stops) = membership.partition.clone().into_stops() else {
             log::warn!("cull run is damaged; refusing its partition");
@@ -356,17 +370,22 @@ impl Session {
             taste_input: None,
             presented: HashMap::new(),
         });
+        if rewound {
+            self.queue_cull();
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn restore_cull(&mut self) {}
 
     pub(crate) fn queue_cull(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let catalog_sequence = self.library.as_ref().map(|lib| lib.journal().seq().saturating_add(self.pending_log.len() as u64));
         let Some(cull) = &mut self.cull_run else { return };
         let states = cull.run.drain_state_changes();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = &cull.writer {
-            writer.update(cull.run.save_position(), cull.plain, states, self.cull_pace.clone(), self.cull_taste.clone());
+            writer.update(cull.run.save_position(), cull.plain, states, self.cull_pace.clone(), self.cull_taste.clone(), catalog_sequence);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = states;

@@ -87,3 +87,163 @@ fn cull_bindings_do_not_steal_library_shortcuts() {
     assert_eq!(crate::shortcuts::shortcut_of(&map, "photo.reject"), Some("X"));
     assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.reject"), None);
 }
+
+#[test]
+fn changing_filter_does_not_decide_in_the_old_frozen_run() {
+    let lib = SyntheticLibrary::new("cull-filter-guard");
+    let mut app = lib.app();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    let id = app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    app.cull_view.mode = Mode::Stage;
+    let target = super::target(&app).unwrap();
+    app.cull_view.armed = Some(target);
+    app.run("library.filter", json!({"rating":5})).unwrap();
+    assert!(super::source_mismatch(&app));
+    super::action(&mut app, "cull.reject", json!({}));
+    assert!(app.cull_view.armed.is_none());
+    assert_eq!(app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
+}
+
+// Private, opt-in proof-shoot harness. Inputs are copied into a disposable
+// library; the reference shoot itself is never opened for mutation.
+#[derive(Clone)]
+struct Truth {
+    stop: usize,
+    bracket: bool,
+    best: bool,
+}
+fn proof_shot(h: &mut Headless, name: &str) {
+    let Some(dir) = std::env::var_os("LC_SHOTS_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let img = h.paint();
+    let rgba = lightcraft_raster::Rgba8 { width: img.size[0], height: img.size[1], data: img.pixels.iter().map(|p| p.to_array()).collect() };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&rgba), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+    eprintln!("SHOT {name} {}x{}", rgba.width, rgba.height);
+}
+fn wait_for_stage(h: &mut Headless, id: u64) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        h.step();
+        if h.app.cull_view.displayed_ready && h.app.session.cull_seen_decision(lightcraft_catalog::PhotoId(id)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+#[test]
+#[ignore = "private opt-in proof shoot, set TESTSTRIP_PROOF_SHOOT to shoot folder and LC_SHOTS_DIR to a private output folder"]
+fn proof_shoot_keyboard_walk_and_screenshots() {
+    let shoot = std::path::PathBuf::from(std::env::var_os("TESTSTRIP_PROOF_SHOOT").expect("set TESTSTRIP_PROOF_SHOOT"));
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    let csv = std::fs::read_to_string(shoot.join("truth.csv")).unwrap();
+    let mut truth = std::collections::BTreeMap::new();
+    let mut paths = Vec::new();
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert!(fields.len() >= 7, "invalid proof ledger row");
+        let name = fields[0];
+        assert_eq!(std::path::Path::new(name).file_name().and_then(|p| p.to_str()), Some(name));
+        let path = copy.join(name);
+        std::fs::copy(shoot.join("DCIM/100TEST").join(name), &path).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+        truth.insert(name.to_owned(), Truth { stop: fields[1].parse().unwrap(), bracket: fields[4] == "bracket", best: fields[5] == "best" });
+    }
+    assert!(!paths.is_empty());
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(temp.path().join("library"), false).unwrap();
+    session.execute("library.import", &json!({"paths":paths})).unwrap();
+    let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"sourceOnly":true,"name":"Proof shoot"})).unwrap();
+    let counts = h.app.session.cull_run.as_ref().unwrap().run().counts();
+    let expected_stops = truth.values().map(|t| t.stop).collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!(counts.photos, truth.len());
+    assert_eq!(counts.stops, expected_stops, "the proof shoot must preserve its authored stop partition");
+    proof_shot(&mut h, "cull-01-start-1440");
+    key(&mut h, "Enter");
+    let first = h.app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    assert!(wait_for_stage(&mut h, first), "first decision image never loaded");
+    proof_shot(&mut h, "cull-02-stage-1440");
+    key(&mut h, "C");
+    proof_shot(&mut h, "cull-03-compare-1440");
+    key(&mut h, "Escape");
+    key(&mut h, "R");
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    proof_shot(&mut h, "cull-04-board-1440");
+    key(&mut h, "Escape");
+    h.size = egui::vec2(1100.0, 700.0);
+    h.pixels_per_point = 2.0;
+    assert!(wait_for_stage(&mut h, first));
+    proof_shot(&mut h, "cull-05-stage-1100-scale2");
+    let mut walked = 0;
+    let mut recommended = 0;
+    let mut matched = 0;
+    loop {
+        let (stop, frames, staged, best) = {
+            let c = h.app.session.cull_run.as_ref().unwrap();
+            if c.run().counts().to_go() == 0 {
+                break;
+            }
+            let stop = c.run().place().stop;
+            (stop, c.run().stops().frames(stop as usize).to_vec(), c.staged().unwrap(), c.run().best(stop))
+        };
+        walked += 1;
+        assert!(walked <= expected_stops + 1, "run failed to advance");
+        let names: Vec<_> =
+            frames.iter().map(|&id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().file_name.clone()).collect();
+        let group = truth[&names[0]].stop;
+        assert!(names.iter().all(|name| truth[name].stop == group), "stop {stop} mixed unrelated authored groups: {names:?}");
+        let bracket = truth[&names[0]].bracket;
+        if let Some(best) = best {
+            if names.iter().any(|name| truth[name].best) {
+                recommended += 1;
+                if frames.iter().position(|id| *id == best).is_some_and(|i| truth[&names[i]].best) {
+                    matched += 1;
+                }
+            }
+        }
+        let goal = names.iter().position(|name| truth[name].best).unwrap_or(0);
+        let current = frames.iter().position(|id| *id == staged).unwrap();
+        for _ in current..goal {
+            key(&mut h, "Down");
+        }
+        for _ in goal..current {
+            key(&mut h, "Up");
+        }
+        let keep = frames[goal];
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(keep));
+        assert!(wait_for_stage(&mut h, keep), "decision-quality image unavailable for {}", names[goal]);
+        key(&mut h, "Enter");
+        for (i, &id) in frames.iter().enumerate() {
+            let expected = if bracket || i == goal { Flag::Pick } else { Flag::Reject };
+            assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, expected, "{} {}", names[i], group);
+        }
+        if walked == 1 {
+            key(&mut h, "Backspace");
+            assert!(frames.iter().all(|&id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag == Flag::None));
+            assert!(wait_for_stage(&mut h, keep));
+            key(&mut h, "Enter");
+        }
+    }
+    let counts = h.app.session.cull_run.as_ref().unwrap().run().counts();
+    assert_eq!(counts.to_go(), 0);
+    eprintln!(
+        "PROOF stops={walked} picked={} rejected={} clear_recommendations_on_truth_groups={recommended} matching={matched}",
+        counts.picked, counts.rejected
+    );
+    proof_shot(&mut h, "cull-06-end-1100-scale2");
+    super::mode(&mut h.app, Mode::Backlog);
+    proof_shot(&mut h, "cull-07-backlog-1100-scale2");
+    h.app.session.close_library().unwrap();
+}
