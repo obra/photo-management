@@ -547,10 +547,14 @@ fn stack_refresh_refuses_to_drop_a_jpeg_when_its_raw_companion_arrives_late() {
         p.captured = Some("2026-05-01T10:00:00".into());
         p
     };
-    s.catalog.apply(Op::Batch { ops: vec![
-        Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
-        Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image)) },
-    ] }).unwrap();
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image)) },
+            ],
+        })
+        .unwrap();
     let started = call(&mut s, "cull.start", json!({"ids":[jpeg.0]}));
     assert_eq!(started["photo"], jpeg.0);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "IMG_0001.NEF", "NEF", MediaKind::Raw)) }).unwrap();
