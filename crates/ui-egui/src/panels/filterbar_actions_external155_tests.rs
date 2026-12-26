@@ -27,8 +27,7 @@ fn filtered(width: f32) -> (Headless, Vec<u64>) {
     let all = visible(&mut h);
     ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [102]}}));
     ask(&mut h, "engine.execute", json!({"command": "library.filter", "params": {"kind": "raw", "rating": 3, "text": "fixture"}}));
-    h.app.ui.search = "fixture".into();
-    h.step();
+    assert_eq!(h.app.ui.search, "fixture", "the real filter command synchronizes search");
     assert_eq!(visible(&mut h), vec![102]);
     assert_eq!(h.app.ui.search, "fixture");
     (h, all)
