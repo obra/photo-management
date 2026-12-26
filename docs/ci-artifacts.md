@@ -10,7 +10,12 @@ Do not use this workflow on a public fork. It is opt-in, including for drafts.
 
 The Ubuntu 24.04 x86-64 job first runs locked `cargo check --all-targets` for engine, UI,
 MCP and CLI. A failed check stops before code generation/linking and no binary artifact is
-uploaded. After that check passes, it uses the repository's existing `xtask ci --build-tests`
+uploaded. The opt-in workflow explicitly retains its private registry/git cache on either
+check outcome (not cancellation); a check-only target of at most 3,500 MiB is also cached
+before linking. The per-attempt keys fall back only to that repository's same lockfile and
+runner/compiler build caches, so fixing a Rust type error need not redownload dependencies.
+No Cargo credential/config directory or user data is cached. After the check passes,
+it uses the repository's existing `xtask ci --build-tests`
 mechanism. Dev/test debug information is disabled to keep compile/link disk and memory
 costs down; the repository's normal test optimization settings remain in effect. It
 builds test targets for the CLI, MCP, UI, engine, catalog, preview, culling and reads

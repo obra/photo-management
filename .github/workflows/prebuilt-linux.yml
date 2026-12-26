@@ -38,6 +38,7 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Set up the x86-64 Linux compiler
+        id: rust
         shell: bash
         run: |
           set -euo pipefail
@@ -47,19 +48,69 @@ jobs:
           rustup target add x86_64-unknown-linux-gnu
           rustc --version
           cargo --version
-      - uses: actions/cache@v4
+          printf 'release=%s\n' "$(rustc -Vv | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$(rustc -Vv | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+      # A failed Rust typecheck is still useful dependency/check work. Explicit saves
+      # below run after success OR failure, unlike cache@v4's success-only post-step.
+      # The immutable per-attempt keys permit progress in the next retry while fallback
+      # is confined to the same repository, architecture, compiler and locked dependencies.
+      - uses: actions/cache/restore@v4
+        id: deps-cache
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ hashFiles('Cargo.lock') }}
+          key: dot-deps-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dot-deps-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache/restore@v4
+        id: check-cache
+        with:
+          path: |
+            target/debug
+            target/.rustc_info.json
+          key: dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
       - name: Check source and test targets before compiling binaries
         shell: bash
         run: |
           set -euo pipefail
           cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft-mcp -p lightcraft-cli --all-targets
-      # A source/type error must stop here. Only the successful check proceeds to expensive
-      # code generation/linking and a private artifact; the cache and build tree stay warm.
+      # Save only registry/git content (never Cargo credentials/config) plus bounded
+      # compiler outputs from check, before the heavier code generation/linking step.
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Bound the check-only compiler cache
+        id: check-size
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d target/debug ]; then
+            mib="$(du -sm target/debug | awk '{print $1}')"
+            echo "Check target size: $mib MiB"
+            if [ "$mib" -le 3500 ]; then
+              echo "bounded=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.check-size.outputs.bounded == 'true' && steps.check-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug
+            target/.rustc_info.json
+          key: ${{ steps.check-cache.outputs.cache-primary-key }}
+      # A source/type error still fails the job. Only a successful check proceeds to
+      # expensive binary linking; the optional cache saves cannot turn a failure into success.
       - name: Build the project's existing relocatable test bundle
         shell: bash
         run: |
