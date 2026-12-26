@@ -129,14 +129,51 @@ pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Services, headless::Headless, state::Dialog};
-    use std::time::Duration;
+    use crate::{
+        Services,
+        headless::{Headless, HeadlessView},
+        state::Dialog,
+    };
+    use std::time::{Duration, Instant};
 
     const WAIT: Duration = Duration::from_secs(30);
 
     fn setup() -> Headless {
         let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
         Headless::new(app, [1300.0, 900.0], 1.0)
+    }
+
+    /// Await the actual asynchronous copy callback, not global UI quiescence.
+    /// Drive the same task poll *inside a host frame* so CopyImage is delivered
+    /// through HeadlessView. Avoid repeatedly laying out and rendering unrelated
+    /// panes while this CPU/memory-bound export competes with other test renders.
+    /// The worker, rendering, cancellation and platform-output path are real.
+    fn wait_copy(h: &mut Headless) {
+        let started = Instant::now();
+        if is_copying(&h.app) {
+            let raw = HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), vec![]);
+            let app = &mut h.app;
+            h.view.run(raw, |ui| {
+                while is_copying(app) && started.elapsed() < WAIT {
+                    crate::tasks::poll(app, ui.ctx());
+                    if is_copying(app) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            });
+        }
+        assert!(
+            !is_copying(&h.app),
+            "clipboard copy did not complete within {WAIT:?}; result={:?}, tasks={:?}, export gate bytes={:?}",
+            h.app.clipboard_photo,
+            h.app.tasks.labels(),
+            lightcraft_engine::memory::export_gate().usage()
+        );
+        assert!(
+            h.app.clipboard_photo.as_ref().is_some_and(|r| r["status"] != "pending"),
+            "clipboard worker vanished without a terminal result: {:?}",
+            h.app.clipboard_photo,
+        );
     }
 
     #[test]
@@ -184,9 +221,9 @@ mod tests {
         let copy = |h: &mut Headless| {
             let r = h.request("engine.execute", json!({"command": "app.copyPhoto", "params": {"longEdge": 400}}), WAIT);
             assert_eq!(r["result"]["id"], ids[1].0, "{r}");
-            h.settle(WAIT);
+            wait_copy(h);
             let status = h.request("ui.inspect", json!({}), WAIT);
-            assert_eq!(status["result"]["clipboardPhoto"]["status"], "sent");
+            assert_eq!(status["result"]["clipboardPhoto"]["status"], "sent", "{status}");
             h.view.clipboard_image.take().unwrap()
         };
         let before = copy(&mut h);
@@ -210,7 +247,8 @@ mod tests {
         assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label() == Some("Copy Active Photo")));
         let reply = h.request("ui.clickWidget", json!({"id": "button:exportClipboard"}), WAIT);
         assert_eq!(reply["ok"], true, "{reply}");
-        h.settle(WAIT);
+        wait_copy(&mut h);
+        assert_eq!(h.app.clipboard_photo.as_ref().unwrap()["status"], "sent");
         let marked = h.view.clipboard_image.take().unwrap();
         assert_eq!(marked.size, edited.size);
         assert!(marked.pixels != edited.pixels, "the file dialog's watermark is applied");
@@ -230,7 +268,7 @@ mod tests {
         assert!(h.app.run("app.copyPhoto", json!({})).is_err(), "a second copy cannot overtake the first");
         let task = h.app.session.activity.list().into_iter().find(|t| t.kind == "export").unwrap();
         h.app.session.activity.cancel(task.id).unwrap();
-        h.settle(WAIT);
+        wait_copy(&mut h);
         assert_eq!(h.app.clipboard_photo.as_ref().unwrap()["status"], "cancelled");
         assert_eq!(h.view.clipboard, "earlier text");
         assert!(h.view.clipboard_image.is_none());
