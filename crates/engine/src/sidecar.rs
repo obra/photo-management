@@ -1436,6 +1436,35 @@ fn stem_key_into(key: &mut String, original: &str) {
     }
 }
 
+/// Identify managed original paths by both their lexical and resolved forms.
+/// A path alias must not bypass a cleanup receipt check. The pilot accepts only
+/// canonical native managed paths, refusing ambiguous case or symlink spellings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn managed_xmp_root(library: &Path, lexical: &Path, resolved: &Path) -> Result<Option<PathBuf>> {
+    fn within_folded(path: &Path, ancestor: &Path) -> bool {
+        let mut parts = path.components();
+        ancestor
+            .components()
+            .all(|a| parts.next().is_some_and(|b| a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())))
+    }
+    let canonical = std::fs::canonicalize(library).map_err(|e| EngineError::Other(e.to_string()))?;
+    let absolute = if library.is_absolute() {
+        library.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| EngineError::Other(e.to_string()))?.join(library)
+    };
+    let managed = canonical.join("Originals");
+    if !within_folded(lexical, &absolute.join("Originals")) && !within_folded(lexical, &managed) && !within_folded(resolved, &managed) {
+        return Ok(None);
+    }
+    if library != canonical || lexical != resolved || !resolved.starts_with(&managed) {
+        return Err(EngineError::Other(
+            "automatic XMP requires canonical managed original and library paths; review the cleanup receipt before relinking an alias".into(),
+        ));
+    }
+    Ok(Some(canonical))
+}
+
 fn quarantine_path(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case("archive-cleanup")))
 }
@@ -2177,14 +2206,14 @@ impl Session {
             return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
         }
         #[cfg(target_os = "linux")]
-        crate::archive::cleanup::execution::guard_xmp_path(self, &resolved)?;
+        crate::archive::cleanup::execution::guard_xmp_path(self, path, &resolved)?;
         // A Linux pilot library may later be opened on another platform; only
         // Linux can prove the receipt's native identity, so refuse such work there.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk)
-            && resolved.starts_with(std::fs::canonicalize(&lib.dir).map_err(|e| EngineError::Other(e.to_string()))?.join("Originals"))
+            && let Some(root) = managed_xmp_root(&lib.dir, path, &resolved)?
         {
-            let shelf = lib.dir.join(crate::archive::cleanup::DIRECTORY);
+            let shelf = root.join(crate::archive::cleanup::DIRECTORY);
             match std::fs::symlink_metadata(&shelf) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(EngineError::Other(e.to_string())),

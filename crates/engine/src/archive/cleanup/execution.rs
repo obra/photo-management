@@ -559,12 +559,9 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
 /// check of exact receipt entries under the same pinned native library lock.
 /// Historical receipts can conservatively refuse a subsequently replaced file;
 /// the pilot does not guess whether it is safe to retire such evidence.
-pub(crate) fn guard_xmp_path(s: &Session, source_path: &Path) -> Result<()> {
+pub(crate) fn guard_xmp_path(s: &Session, lexical: &Path, source_path: &Path) -> Result<()> {
     let Some(lib) = s.library.as_ref().filter(|l| l.on_disk) else { return Ok(()) };
-    let canonical = std::fs::canonicalize(&lib.dir).map_err(err)?;
-    if !source_path.starts_with(canonical.join("Originals")) {
-        return Ok(());
-    }
+    let Some(canonical) = crate::sidecar::managed_xmp_root(&lib.dir, lexical, source_path)? else { return Ok(()) };
     let store = super::locked_store(s)?;
     let named_lib = directory(&canonical)?;
     let lock = lib.lock.as_ref().ok_or_else(|| err("native lock absent"))?;
@@ -592,7 +589,8 @@ pub(crate) fn guard_xmp_path(s: &Session, source_path: &Path) -> Result<()> {
     let at = Opened { path: canonical, lib: named_lib, shelf };
     at.check(s)?;
     let mut entries = rustix::fs::Dir::read_from(&at.shelf).map_err(err)?;
-    let (mut names, mut receipts, mut bytes) = (0usize, 0usize, 0u64);
+    let target = std::fs::metadata(source_path).map_err(err)?;
+    let (mut names, mut receipts, mut paths, mut bytes) = (0usize, 0usize, 0usize, 0u64);
     while let Some(entry) = entries.read() {
         let entry = entry.map_err(err)?;
         let name = entry.file_name().to_bytes();
@@ -618,8 +616,18 @@ pub(crate) fn guard_xmp_path(s: &Session, source_path: &Path) -> Result<()> {
             }
         }
         let (r, q) = at.receipt(key)?;
-        for e in r.plan.entries.iter().filter(|entry| entry.source == source_path) {
-            if regular(&q, &e.dest)?.is_some() || source(e, false).is_err() {
+        for e in &r.plan.entries {
+            paths += 1;
+            if paths > ALIAS_LIMIT {
+                return Err(err("automatic XMP cannot qualify more than 4096 receipt paths"));
+            }
+            let same_spelling = e.source == source_path || e.source.to_string_lossy().eq_ignore_ascii_case(&source_path.to_string_lossy());
+            let same_identity = match std::fs::metadata(&e.source) {
+                Ok(m) => m.dev() == target.dev() && m.ino() == target.ino(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(err(e)),
+            };
+            if (same_spelling || same_identity) && (regular(&q, &e.dest)?.is_some() || source(e, false).is_err()) {
                 return Err(err(format!("automatic XMP blocked by cleanup receipt {key}; put back the exact original or review the receipt")));
             }
         }
@@ -720,18 +728,18 @@ mod tests {
         s.persist().unwrap();
         s.flush_log().unwrap();
         let key = prepared(&mut s);
-        guard_xmp_path(&s, &path).unwrap();
+        guard_xmp_path(&s, &path, &path).unwrap();
         execute(&mut s, &key).unwrap();
         assert!(!path.exists());
-        assert!(guard_xmp_path(&s, &path).is_err());
+        assert!(guard_xmp_path(&s, &path, &path).is_err());
         // An unrelated replacement at the original spelling must not receive XMP
         // merely because the filename is reachable again.
         std::fs::write(&path, b"different synthetic original").unwrap();
-        assert!(guard_xmp_path(&s, &path).is_err());
+        assert!(guard_xmp_path(&s, &path, &path).is_err());
         std::fs::remove_file(&path).unwrap();
         put_back(&mut s, &key).unwrap();
         assert!(path.is_file());
-        guard_xmp_path(&s, &path).unwrap();
+        guard_xmp_path(&s, &path, &path).unwrap();
     }
 
     #[test]
