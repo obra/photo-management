@@ -1323,6 +1323,19 @@ impl Catalog {
     ///
     /// Refused, too, when a number in it isn't one: it could be saved, but the library not read again.
     pub fn apply_new(&mut self, op: Op) -> Result<Op> {
+        // An outbox inverse belongs only to rollback of an *uncommitted* system
+        // transaction. Putting it in user history could rewind the generation,
+        // allowing a late receipt to acknowledge a different edit (ABA).
+        fn has_xmp_intent(op: &Op) -> bool {
+            match op {
+                Op::SetXmpIntent { .. } => true,
+                Op::Batch { ops } => ops.iter().any(has_xmp_intent),
+                _ => false,
+            }
+        }
+        if has_xmp_intent(&op) {
+            return Err(CatalogError::Invalid("XMP intents are system operations, not user undo history".into()));
+        }
         if shared::has_no_number(&op) {
             return Err(CatalogError::Invalid("a number in this change isn't one, so nothing was changed".into()));
         }
@@ -1894,8 +1907,14 @@ impl Catalog {
                         None => Arc::make_mut(&mut self.xmp_intents).remove(&id),
                     };
                     Op::SetXmpIntent { id, expected: value, value: actual }
-                } else {
+                } else if matches!((expected, value),
+                    (Some(from), Some(to)) if from.pending && !to.pending && from.version == to.version)
+                {
+                    // Retried/late acknowledgment: safe no-op. A stale *queue*
+                    // must instead reject its whole enclosing metadata batch.
                     Op::Batch { ops: Vec::new() }
+                } else {
+                    return Err(CatalogError::Invalid("XMP intent preparation is stale".into()));
                 }
             }
             Op::Batch { ops } => {
