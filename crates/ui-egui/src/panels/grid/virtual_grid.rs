@@ -13,6 +13,66 @@ use std::sync::Arc;
 const RAIL: f32 = 52.0;
 const PREFETCH: f64 = 0.65;
 const MAX_SECTIONS_PER_FRAME: usize = 8;
+const RAIL_BINS: usize = 64;
+const RAIL_SLICE: usize = 1024;
+
+struct RailSummary {
+    ids: Arc<[PhotoId]>,
+    revision: u64,
+    scanned: Vec<bool>,
+    count: [usize; RAIL_BINS],
+    undecided: [usize; RAIL_BINS],
+}
+impl RailSummary {
+    fn new(ids: Arc<[PhotoId]>, revision: u64) -> Self {
+        Self { ids, revision, scanned: Vec::new(), count: [0; RAIL_BINS], undecided: [0; RAIL_BINS] }
+    }
+    fn bin(&self, i: usize) -> usize {
+        (i.saturating_mul(RAIL_BINS) / self.ids.len().max(1)).min(RAIL_BINS - 1)
+    }
+    fn update(&mut self, app: &mut LightcraftApp) {
+        let revision = app.session.catalog.revision;
+        if self.revision != revision {
+            if let Some(changed) =
+                app.session.catalog.photos_changed_since(self.revision, lightcraft_catalog::Aspects::FLAG.with(lightcraft_catalog::Aspects::PRESENCE))
+            {
+                if !changed.is_empty() {
+                    let rank = app.session.visible_positions();
+                    for id in changed {
+                        if let Some(i) = rank.get(&id).copied().filter(|i| *i < self.scanned.len()) {
+                            let now = app.session.catalog.photo(id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None);
+                            if now != self.scanned[i] {
+                                let bin = self.bin(i);
+                                if now {
+                                    self.undecided[bin] += 1;
+                                } else {
+                                    self.undecided[bin] = self.undecided[bin].saturating_sub(1);
+                                }
+                                self.scanned[i] = now;
+                            }
+                        }
+                    }
+                }
+                self.revision = revision;
+            } else {
+                *self = Self::new(self.ids.clone(), revision);
+            }
+        }
+        let end = (self.scanned.len() + RAIL_SLICE).min(self.ids.len());
+        for i in self.scanned.len()..end {
+            let no = app.session.catalog.photo(self.ids[i]).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None);
+            let b = self.bin(i);
+            self.count[b] += 1;
+            self.undecided[b] += usize::from(no);
+            self.scanned.push(no);
+        }
+    }
+    fn complete_bin(&self, b: usize) -> bool {
+        let n = self.ids.len();
+        let end = ((b + 1) * n).div_ceil(RAIL_BINS);
+        self.scanned.len() >= end
+    }
+}
 
 #[derive(Default)]
 pub(super) struct VirtualGrid {
@@ -23,6 +83,7 @@ pub(super) struct VirtualGrid {
     anchor: Option<(PhotoId, usize, f64)>,
     active_seen: bool,
     marquee: Option<egui::Pos2>,
+    rail_summary: Option<RailSummary>,
 }
 
 fn rank(app: &mut LightcraftApp, ids: &[PhotoId], id: PhotoId, hint: usize) -> Option<usize> {
@@ -123,6 +184,15 @@ impl VirtualGrid {
         self.scroll -= f64::from(wheel.y);
         for step in pages {
             self.scroll += f64::from(*step) * h;
+        }
+        if self.rail_summary.as_ref().is_none_or(|r| !Arc::ptr_eq(&r.ids, &ids)) {
+            self.rail_summary = Some(RailSummary::new(ids.clone(), app.session.catalog.revision));
+        }
+        if let Some(summary) = &mut self.rail_summary {
+            summary.update(app);
+            if summary.scanned.len() < ids.len() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            }
         }
         let scrubbed = self.rail(app, ui, &sections, rail, h);
         let limit = (sections.total() - h).max(0.0);
@@ -278,7 +348,7 @@ impl VirtualGrid {
             }
         }
         if response.has_focus() {
-            let step = ui.input_mut(|i| {
+            let step: Option<f64> = ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
                     Some(-1.0)
                 } else if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
@@ -296,8 +366,42 @@ impl VirtualGrid {
                 }
             });
             if let Some(step) = step {
-                self.scroll = (self.scroll + limit * step).clamp(0.0, limit);
+                if dated && step.abs() < 1.0 {
+                    let (at, _) = sections.index_at(self.scroll);
+                    let by = if step.abs() > 0.05 { GroupBy::Year } else { GroupBy::Month };
+                    if let Some(next) = date_jump(app, sections, at, by, step > 0.0) {
+                        self.scroll = sections.offset_for_index(next).clamp(0.0, limit);
+                    } else {
+                        self.scroll = (self.scroll + limit * step).clamp(0.0, limit);
+                    }
+                } else {
+                    self.scroll = (self.scroll + limit * step).clamp(0.0, limit);
+                }
                 changed = true;
+            }
+        }
+        // Tint only bins whose actual shown cells have all been counted. Grey bins
+        // are deliberately unknown until their bounded incremental scan completes.
+        if let Some(summary) = &self.rail_summary {
+            let n = summary.ids.len();
+            for b in 0..RAIL_BINS {
+                if summary.count[b] == 0 || !summary.complete_bin(b) {
+                    continue;
+                }
+                let a = (b * n).div_ceil(RAIL_BINS);
+                let end = ((b + 1) * n).div_ceil(RAIL_BINS);
+                let y0 = track.top() + track.height() * (sections.offset_for_index(a) / sections.total().max(1.0)).clamp(0.0, 1.0) as f32;
+                let y1 = if end >= n {
+                    track.bottom()
+                } else {
+                    track.top() + track.height() * (sections.offset_for_index(end) / sections.total().max(1.0)).clamp(0.0, 1.0) as f32
+                };
+                let ratio = summary.undecided[b] as f32 / summary.count[b] as f32;
+                p.rect_filled(
+                    Rect::from_min_max(pos2(track.right() - 5.0, y0), pos2(track.right(), y1.max(y0 + 1.0))),
+                    0.0,
+                    t.accent.gamma_multiply(0.15 + ratio * 0.7),
+                );
             }
         }
         // Tick labels are actual sampled capture/import/edit dates; their position is ordinal
@@ -308,7 +412,7 @@ impl VirtualGrid {
             let mut previous = String::new();
             for i in 0..=n {
                 let fraction = i as f64 / n as f64;
-                let at = ((sections.ids.len().saturating_sub(1)) as f64 * fraction) as usize;
+                let (at, _) = sections.index_at(sections.total() * fraction);
                 let Some(id) = sections.ids.get(at) else { continue };
                 let key = app.session.catalog.date_group(*id, sort, GroupBy::Month);
                 if key == previous || key.is_empty() {
@@ -325,7 +429,7 @@ impl VirtualGrid {
             && let Some(q) = ui.ctx().pointer_hover_pos()
         {
             let f = fraction_at(q.y);
-            let at = (sections.ids.len().saturating_sub(1) as f64 * f) as usize;
+            let (at, exact) = sections.index_at(limit * f);
             if let Some(id) = sections.ids.get(at).copied() {
                 let label = sections
                     .key
@@ -336,7 +440,15 @@ impl VirtualGrid {
                 super::request_thumb(app, id, 256, 4);
                 let thumb = app.renderer.thumb(id).map(|tex| (tex.id(), tex.size));
                 response.on_hover_ui(|ui| {
-                    ui.label(label);
+                    ui.label(if exact { label } else { format!("Near {label}") });
+                    if let Some(summary) = &self.rail_summary {
+                        let b = summary.bin(at);
+                        if summary.complete_bin(b) {
+                            ui.label(format!("{} of {} shown undecided", summary.undecided[b], summary.count[b]));
+                        } else {
+                            ui.label("Counting shown decisions…");
+                        }
+                    }
                     if let Some((id, [w, h])) = thumb {
                         let scale = 120.0 / (w.max(h).max(1) as f32);
                         ui.add(egui::Image::new((id, vec2(w as f32 * scale, h as f32 * scale))));
@@ -345,5 +457,153 @@ impl VirtualGrid {
             }
         }
         changed
+    }
+}
+
+// Date-sorted lists have contiguous date buckets. Use bounded binary search for the
+// adjacent month/year; if an unusual order breaks contiguity, the caller falls back to a
+// positional step instead of claiming an exact calendar jump.
+fn date_jump(app: &LightcraftApp, sections: &Sections, at: usize, by: GroupBy, forward: bool) -> Option<usize> {
+    let sort = sections.key.date?;
+    let ids = &sections.ids;
+    let at = at.min(ids.len().checked_sub(1)?);
+    let date = |i: usize| app.session.catalog.date_group(ids[i], sort, by);
+    let current = date(at);
+    if current.is_empty() {
+        return None;
+    }
+    if forward {
+        let (mut lo, mut hi) = (at + 1, ids.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if date(mid) == current { lo = mid + 1 } else { hi = mid }
+        }
+        (lo < ids.len() && date(lo) != current).then_some(lo)
+    } else {
+        let (mut lo, mut hi) = (0, at);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if date(mid) == current { hi = mid } else { lo = mid + 1 }
+        }
+        let prev = lo.checked_sub(1)?;
+        (date(prev) != current).then_some(prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Services, headless::Headless, state::ViewMode};
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::time::Duration;
+
+    fn fixture(n: u64) -> Headless {
+        let mut s = lightcraft_engine::Session::new();
+        let ops = (1..=n)
+            .map(|i| {
+                let name = format!("IMG_{i:07}.jpg");
+                let mut p = Photo::new(
+                    PhotoId(i),
+                    Source::File { path: format!("/teststrip-synthetic-grid/{name}") },
+                    &name,
+                    "JPEG",
+                    [1200, 400, 3200][i as usize % 3],
+                    800,
+                    "2026-01-01T00:00:00",
+                );
+                p.captured = Some(format!("20{:02}-{:02}-{:02}T10:00:00", 10 + (i / 24000) % 15, 1 + (i / 2000) % 12, 1 + (i / 100) % 28));
+                p.file_size = 100_000 + i;
+                Op::AddPhoto { photo: Box::new(p) }
+            })
+            .collect();
+        s.commit("Synthetic grid", Op::Batch { ops }).unwrap();
+        let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        app.ui.view = ViewMode::PhotoGrid;
+        app.ui.left_panel = false;
+        app.ui.thumb_size = 180.0;
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        assert!(h.step_until(Duration::from_secs(30), |h| h.app.widgets.iter().any(|(id, _)| id == "slider:grid-time-rail")));
+        h
+    }
+
+    fn cell(h: &Headless, id: PhotoId) -> Option<Rect> {
+        h.app.widgets.iter().find(|(name, _)| *name == format!("thumb:{}", id.0)).map(|(_, r)| *r)
+    }
+
+    #[test]
+    fn large_grid_and_filmstrip_follow_end_and_resize_without_full_layout() {
+        let mut h = fixture(5000);
+        let t = Duration::from_secs(15);
+        let (generation, ids) = h.app.session.visible_shared();
+        assert_eq!(ids.len(), 5000);
+        let last = *ids.last().unwrap();
+        assert!(h.app.caches.grid_stats.photos_read < 5000, "initial geometry must be sectioned");
+        let r = h.request("ui.key", json!({"key":"end"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(t, |h| h.app.session.selection.active == Some(last) && cell(h, last).is_some()));
+        let anchor = h.app.caches.grid.large.as_ref().unwrap().anchor.unwrap().0;
+        let before = h.app.caches.grid_stats.photos_read;
+        h.app.ui.thumb_size = 210.0;
+        h.size = vec2(1050.0, 740.0);
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(cell(&h, anchor).is_some(), "resize/zoom must retain an anchored photo");
+        assert!(h.app.caches.grid_stats.photos_read - before < 5000, "resize must not re-read every photo");
+        assert_eq!(h.app.session.visible_shared().0, generation);
+        let visits = h.app.caches.grid_stats.cells_visited;
+        for _ in 0..3 {
+            h.step();
+        }
+        assert!(h.app.caches.grid_stats.cells_visited - visits < 1500);
+        h.request("ui.set", json!({"view":"detail","filmstrip":true}), t);
+        assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("film:{}", last.0))));
+        let n = h.app.widgets.iter().filter(|(id, _)| id.strip_prefix("film:").is_some_and(|s| s.parse::<u64>().is_ok())).count();
+        assert!(n < 100, "filmstrip visits only the viewport window, got {n}");
+        let copies = h.app.session.visible_copies();
+        for _ in 0..3 {
+            h.step();
+        }
+        assert_eq!(h.app.session.visible_copies(), copies);
+    }
+
+    /// Full real UI measurement, intentionally ignored for normal CI: this allocates one
+    /// million synthetic catalog records and reports measured frame time, never a claimed budget.
+    #[test]
+    #[ignore]
+    fn grid_frame_million() {
+        let mut h = fixture(1_000_000);
+        let t = Duration::from_secs(120);
+        for _ in 0..8 {
+            h.step();
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..30 {
+            h.step();
+        }
+        eprintln!("1M grid at rest: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / 30.0);
+        let start = std::time::Instant::now();
+        h.request("ui.key", json!({"key":"end"}), t);
+        h.step();
+        eprintln!("1M grid end jump: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+        let start = std::time::Instant::now();
+        h.app.ui.thumb_size = 230.0;
+        h.size = vec2(1040.0, 720.0);
+        h.step();
+        eprintln!("1M grid resize+zoom: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+        let start = std::time::Instant::now();
+        h.request("ui.key", json!({"key":"a","cmd":true}), t);
+        h.step();
+        eprintln!("1M grid select all: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            h.step();
+        }
+        eprintln!("1M grid all selected: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / 10.0);
+        let id = h.app.session.selection.active.unwrap();
+        let start = std::time::Instant::now();
+        h.request("engine.execute", json!({"command":"photo.flag","params":{"ids":[id.0],"flag":"pick"}}), t);
+        h.step();
+        eprintln!("1M grid flag one: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     }
 }
