@@ -121,15 +121,24 @@ fn current(app: &LightcraftApp) -> &'static str {
         ViewMode::Survey | ViewMode::Reference => "",
     }
 }
+/// Dense, quiet segmented choice. Keep the framework's actual press/focus and
+/// accessibility semantics, but reserve colour for the active lens.
 fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str, active: bool) -> bool {
-    let shown = Button::new(tr(label).to_owned())
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let shown = Button::new(label.to_owned())
         .id_salt(id)
-        .tooltip(tr(tip).to_owned())
-        .variant(if active { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY })
+        .tooltip(tip.to_owned())
+        .size(craft::theme::ControlSize::Sm)
+        .variant(craft::theme::Variant::GHOST)
+        .selected(active)
         .show(ui);
+    if active {
+        let r = shown.response.rect.shrink2(egui::vec2(5.0, 2.0));
+        ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0, t.focus));
+    }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         crate::widgets::register_response(id.replace('.', ":"), shown.response.rect, &shown.response);
-        shown.clicked()
+        shown.clicked() || crate::widgets::same_pass_click(&shown.response)
     } else {
         false
     }
@@ -227,6 +236,9 @@ fn account(app: &mut LightcraftApp, _: &egui::Context) {
     app.shell_nav.error = Some(tr("Source account runs in the desktop app").into());
 }
 
+/// Draw the lens/source row into its parent's ordinary layout. A nested
+/// Panel::top does not contribute its height to the SDK's Stack and previously
+/// left every lens clipped out of the actual window.
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         account(app, ui.ctx());
@@ -234,41 +246,82 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let displayed = app.shell_nav.account.as_ref().map(|(_, value)| value.clone());
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut action = None;
-    egui::Panel::top("shell-lenses").frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+    let width = ui.available_width();
+    egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, tr("Source and lens"));
         ui.horizontal_wrapped(|ui| {
-            for (id, label, tip) in LENSES {
-                let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id)
-                    .map(|s| crate::menubar::shortcut_text(s, ui.ctx().os() == egui::os::OperatingSystem::Mac));
-                let tooltip = shortcut.map_or_else(|| tr(tip).to_owned(), |sc| format!("{} ({sc})", tr(tip)));
-                if button(ui, id, label, &tooltip, current(app) == id) {
-                    action = Some((id, json!({})));
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(
+                egui::RichText::new(lightcraft_engine::product::NAME.to_uppercase())
+                    .font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Mono))
+                    .color(t.text_label)
+                    .strong(),
+            );
+            ui.separator();
+            let source = crate::i18n::source_title(&app.session);
+            let source_width = (width * 0.16).clamp(84.0, 240.0);
+            let label =
+                egui::Label::new(egui::RichText::new(&source).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::BodyStrong)).color(t.text))
+                    .truncate();
+            ui.add_sized(egui::vec2(source_width, 24.0), label).on_hover_text(source);
+            ui.separator();
+            // A single lens group stays together in the normal desktop widths;
+            // the outer row may wrap in translated or compact windows.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                for (id, label, tip) in LENSES {
+                    let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id)
+                        .map(|s| crate::menubar::shortcut_text(s, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+                    let tooltip = shortcut.map_or_else(|| tr(tip).to_owned(), |sc| format!("{} ({sc})", tr(tip)));
+                    if button(ui, id, tr(label), &tooltip, current(app) == id) {
+                        action = Some((id, json!({})));
+                    }
                 }
-            }
-            if button(ui, "archive.open", "Archive", "Inspect drive identity, storage, verification, duplicates and catalog backups", false) {
+            });
+            ui.separator();
+            if button(ui, "archive.open", tr("Archive"), tr("Inspect drive identity, storage, verification, duplicates and catalog backups"), false) {
                 action = Some(("archive.open", json!({})));
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(crate::i18n::source_title(&app.session));
+            ui.separator();
             if let Some(v) = &displayed {
                 let n = |key: &str| v[key].as_u64().unwrap_or(0);
-                ui.label(tr_format!(
+                let details = tr_format!(
                     "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
                     photos = n("photos"),
                     stacks = n("stacks"),
                     picks = n("picked"),
                     rejects = n("rejected")
-                ));
+                );
+                let compact = if width < 1240.0 { tr_format!("{n} photos", n = n("photos")) } else { details.clone() };
+                let mut tooltip = details;
+                if n("companionsFolded") > 0 {
+                    tooltip.push_str(&format!(
+                        "
+{}",
+                        tr_format!("{n} companions folded", n = n("companionsFolded"))
+                    ));
+                }
+                if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
+                    tooltip.push_str(&format!(
+                        "
+{}",
+                        tr_format!("{n} skipped in the open run", n = skipped)
+                    ));
+                }
+                ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text_label))
+                    .on_hover_text(tooltip);
                 if n("hiddenByFilters") > 0 {
-                    let label = tr_format!("{n} hidden by filters", n = n("hiddenByFilters"));
-                    if button(ui, "account.hidden", &label, "Clear filters to show the entire source", false) {
+                    let label = tr_format!("{n} hidden", n = n("hiddenByFilters"));
+                    if button(ui, "account.hidden", &label, tr("Clear filters to show the entire source"), false) {
                         action = Some(("library.clearFilter", json!({})));
                     }
                 }
-                if n("undecided") > 0 {
-                    let label = tr_format!("{n} undecided in source", n = n("undecided"));
-                    if button(ui, "account.cull", &label, "Cull the visible undecided results", false) {
+                // Cull owns its current run, progress, and scope. Don't pile on
+                // a second run-entry call while someone is already deciding.
+                if n("undecided") > 0 && app.ui.view != ViewMode::Cull {
+                    let label = tr_format!("{n} undecided", n = n("undecided"));
+                    if button(ui, "account.cull", &label, tr("Cull the visible undecided results"), false) {
                         let ids: Vec<_> = app
                             .session
                             .cull_source_ids()
@@ -283,16 +336,10 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                if n("companionsFolded") > 0 {
-                    ui.label(tr_format!("{n} companions folded", n = n("companionsFolded")));
-                }
-                if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
-                    ui.label(tr_format!("{n} skipped in the open run", n = skipped));
-                }
             } else if let Some(error) = &app.shell_nav.error {
-                ui.label(error);
+                ui.label(egui::RichText::new(tr("Source totals unavailable")).color(t.text_dim)).on_hover_text(error);
             } else {
-                ui.label(tr("Counting this source…"));
+                ui.label(egui::RichText::new(tr("Counting this source…")).color(t.text_dim));
             }
         });
     });

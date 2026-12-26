@@ -127,7 +127,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut replace = None;
-    egui::Panel::top("search-assistance").frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+    egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         if let Some(answer) = &app.search_assist.answer {
             if !text.is_empty() {
                 ui.horizontal_wrapped(|ui| {

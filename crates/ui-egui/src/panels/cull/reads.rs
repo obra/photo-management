@@ -1,111 +1,353 @@
-//! Honest machine reads and face crops. Gaps remain visible, never good scores.
-use super::{Snapshot, button};
+//! Reading cards for the cull stage. Keep the photographer's picture dominant: words, not
+//! aggregate quality scores; a calm empty state when a read is absent, not a wall of indicators.
+use super::Snapshot;
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
-use egui::{Rect, RichText, Ui, pos2, vec2};
+use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_reads::words::About;
-use lightcraft_reads::{Cue, Level, Summary, words};
-use serde_json::json;
+use lightcraft_reads::{Best, Cue, FaceCard, FrameVerdict, Gap, Level, Reason, Summary, Verdict, words};
+use serde_json::{Value, json};
 
-fn cue(ui: &mut Ui, about: About, c: Cue) {
-    let t = Tokens::get(ui.ctx());
-    let (color, n) = match c.level {
-        Some(Level::Good) => (t.pick, 3),
-        Some(Level::Fair) => (t.caution, 2),
-        Some(Level::Poor) => (t.reject, 1),
-        None => (t.text_dim, 0),
-    };
-    let (rect, response) = ui.allocate_exact_size(vec2(18.0, 24.0), egui::Sense::hover());
-    let center = rect.center();
-    ui.painter().circle_stroke(center, 6.0, egui::Stroke::new(1.0, t.divider));
-    if n > 0 {
-        ui.painter().circle_stroke(center, 6.0, egui::Stroke::new(n as f32, color));
-    }
-    let text = tr(words::cue(about, c));
-    response.on_hover_text(text);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceState {
+    Detected(usize),
+    NoneDetected,
+    TooUncertain,
+    NotAnalyzed,
+    Failed,
+    Pending,
+    Forgotten,
+    Unavailable,
 }
-pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+
+/// No successful detector result is not evidence of absence. A measured whole-photo
+/// read can coexist with a missing detector, and a deliberate forget is not a pending read.
+fn face_state(read: &Value, measured_faces: Option<usize>) -> FaceState {
+    match (read["status"].as_str(), read["faces"].as_str(), measured_faces) {
+        (Some("measured"), Some("analyzed"), Some(n)) if n > 0 => FaceState::Detected(n),
+        (Some("measured"), Some("analyzed"), Some(0)) if read["boxes"].as_array().is_some_and(|b| !b.is_empty()) => FaceState::TooUncertain,
+        (Some("measured"), Some("analyzed"), Some(0)) => FaceState::NoneDetected,
+        (Some("measured"), Some("failed"), _) => FaceState::Failed,
+        (Some("measured"), _, _) => FaceState::NotAnalyzed,
+        (Some("forgotten"), _, _) => FaceState::Forgotten,
+        (Some("unavailable" | "unsupported"), _, _) => FaceState::Unavailable,
+        _ => FaceState::Pending,
+    }
+}
+
+fn face_message(state: FaceState) -> &'static str {
+    match state {
+        FaceState::Detected(_) => "",
+        FaceState::NoneDetected => "No faces detected",
+        FaceState::TooUncertain => "Faces detected, but not read",
+        FaceState::NotAnalyzed => "Face readings unavailable",
+        FaceState::Failed => "Face detection failed",
+        FaceState::Pending => "Not analyzed yet",
+        FaceState::Forgotten => "Readings forgotten",
+        FaceState::Unavailable => "Readings unavailable",
+    }
+}
+
+/// There may be an apparent first place in a tie; only a clear comparable
+/// verdict earns the word Best. Never imply that a different staged photo won.
+fn clear_best(v: &Verdict) -> Option<usize> {
+    match (&v.best, v.reason) {
+        (Best::Clear(i), Reason::Sharper { .. } | Reason::OthersHaveIssues { .. }) if *i < v.frames.len() => Some(*i),
+        _ => None,
+    }
+}
+
+fn indicator(t: Tokens, cue: Cue) -> Color32 {
+    match cue.level {
+        Some(Level::Good) => t.pick,
+        Some(Level::Fair) => t.caution,
+        Some(Level::Poor) => t.reject,
+        None => t.text_dim,
+    }
+}
+
+fn section(ui: &mut Ui, text: &str, right: Option<String>) {
+    let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tr("Faces")).small().strong());
-        if button(ui, if app.cull_view.background_faces { "Hide background" } else { "Show background" }, "Toggle background faces (F)") {
-            app.cull_view.background_faces = !app.cull_view.background_faces;
+        ui.label(RichText::new(tr(text)).small().strong().color(t.text_label));
+        if let Some(right) = right {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(right).small().color(t.text_label));
+            });
         }
     });
+}
+
+fn card(ui: &mut Ui, highlight: bool, add: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::new()
+        .fill(t.field)
+        .stroke(Stroke::new(1.0, if highlight { t.focus } else { t.divider }))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn note(ui: &mut Ui, text: &str, explanation: Option<&str>) {
+    let t = Tokens::get(ui.ctx());
+    card(ui, false, |ui| {
+        ui.label(RichText::new(tr(text)).color(t.text).strong());
+        if let Some(explanation) = explanation {
+            ui.label(RichText::new(tr(explanation)).small().color(t.text_label));
+        }
+    });
+}
+
+/// Only a brief, textual face badge; the tooltip and screen-reader label keep the full
+/// conservative measured statement. No percentage, "confidence", or inferred identity.
+fn compact_cue(about: About, c: Cue) -> &'static str {
+    match (about, c.level, c.gap) {
+        (About::Eyes, Some(Level::Good), _) => "Looks open",
+        (About::Eyes, Some(Level::Fair), _) => "Narrower",
+        (About::Eyes, Some(Level::Poor), _) => "May be closed",
+        (About::Focus | About::FaceSharpness, Some(Level::Good), _) => "As sharp as best",
+        (About::Focus | About::FaceSharpness, Some(Level::Fair), _) => "A little soft",
+        (About::Focus | About::FaceSharpness, Some(Level::Poor), _) => "Soft",
+        (About::Facing, Some(Level::Good), _) => "Facing camera",
+        (About::Facing, Some(Level::Fair), _) => "Turned a little",
+        (About::Facing, Some(Level::Poor), _) => "Turned away",
+        (About::FaceLight, Some(Level::Good), _) => "Fine",
+        (About::FaceLight, Some(Level::Fair), _) => "A little off",
+        (About::FaceLight, Some(Level::Poor), _) => "Dark or blown",
+        (_, None, Some(Gap::NoLandmarks)) => "Eyes not found",
+        (_, None, Some(Gap::TooSmall)) => "Too small to read",
+        (_, None, Some(Gap::TooSoft)) => "Too soft to read",
+        (_, None, Some(Gap::TooFewFrames)) => "Too few frames",
+        (_, None, Some(Gap::SameInAll)) => "Looks the same",
+        (_, None, Some(Gap::TurnedAway)) => "Turned away",
+        (_, None, Some(Gap::Alone)) => "Not compared",
+        (_, None, _) => "Not read",
+        _ => words::cue(about, c),
+    }
+}
+
+fn badge(ui: &mut Ui, about: About, cue: Cue) {
+    let t = Tokens::get(ui.ctx());
+    let name = tr(words::name(about));
+    let full = format!("{name}: {}", tr(words::cue(about, cue)));
+    let text = format!("{name} · {}", tr(compact_cue(about, cue)));
+    egui::Frame::new().fill(t.inset).stroke(Stroke::new(1.0, t.divider)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(5, 2)).show(
+        ui,
+        |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(6.0, 13.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 2.5, indicator(t, cue));
+                let response = ui.label(RichText::new(text).small().color(t.text));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
+                response.on_hover_text(&full);
+            });
+        },
+    );
+}
+
+fn detail_row(ui: &mut Ui, about: About, cue: Cue) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal_top(|ui| {
+        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 17.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, indicator(t, cue));
+        ui.vertical(|ui| {
+            ui.label(RichText::new(tr(words::name(about))).small().strong().color(t.text_label));
+            ui.label(RichText::new(tr(words::cue(about, cue))).color(t.text));
+        });
+    });
+}
+
+fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summary: &Summary, reading: Option<&FaceCard>) {
+    let t = Tokens::get(ui.ctx());
+    card(ui, false, |ui| {
+        ui.horizontal_top(|ui| {
+            let (crop, response) = ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::click());
+            ui.painter().rect_filled(crop, 4.0, t.skeleton);
+            let rect = summary.faces()[idx].rect();
+            let uv = Rect::from_min_max(pos2(rect.x0, rect.y0), pos2(rect.x1, rect.y1));
+            if ui.is_rect_visible(crop) {
+                super::pictures::face(app, ui, id, crop, uv);
+            }
+            ui.painter().rect_stroke(
+                crop,
+                4.0,
+                Stroke::new(1.0, if response.hovered() || response.has_focus() { t.focus } else { t.divider }),
+                egui::StrokeKind::Inside,
+            );
+            let name = format!("{} {}", tr("Face"), idx + 1);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {name}", tr("Zoom to face"))));
+            crate::widgets::register(ui, format!("cull:face:{}", idx + 1), crop);
+            if super::release_pointer_focus(&response).clicked() {
+                app.cull_view.center = uv.center();
+                app.cull_view.zoom = true;
+                app.cull_view.armed = None;
+            }
+            response.on_hover_text(tr("Zoom to face"));
+            ui.vertical(|ui| {
+                ui.label(RichText::new(name).strong().color(t.text));
+                if let Some(c) = reading {
+                    // Prominence is a measured property of the comparison, not a guess from
+                    // a rectangle. An untracked face does not get called background.
+                    if c.person.is_some() {
+                        ui.label(RichText::new(tr(if c.prominent { "Main face" } else { "Background face" })).small().color(t.text_label));
+                    }
+                    if let Some(version) = words::version(c.version) {
+                        ui.label(RichText::new(tr(version)).small().color(t.text_label));
+                    } else if c.person.is_none() {
+                        ui.label(RichText::new(tr("Not compared")).small().color(t.text_label));
+                    }
+                } else {
+                    ui.label(RichText::new(tr("Not compared")).small().color(t.text_label));
+                }
+            });
+        });
+        if let Some(c) = reading.filter(|c| c.person.is_some()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                badge(ui, About::Eyes, c.eyes);
+                badge(ui, About::FaceSharpness, c.sharpness);
+                badge(ui, About::Facing, c.facing);
+                badge(ui, About::FaceLight, c.light);
+            });
+            if c.bigger_smile {
+                ui.label(RichText::new(tr(words::BIGGER_SMILE)).small().color(t.text_label));
+            }
+        }
+    });
+}
+
+/// Only real comparisons can hide background faces. Untracked boxes or pending
+/// comparisons are shown, never classified as background for convenient layout.
+fn is_background(c: Option<&FaceCard>) -> bool {
+    c.is_some_and(|c| c.person.is_some() && !c.prominent)
+}
+
+fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict>, frame: Option<&FrameVerdict>, index: Option<usize>) {
+    let t = Tokens::get(ui.ctx());
+    section(ui, "Whole photo", None);
+    if let Some(v) = verdict {
+        let best = clear_best(v);
+        let current_best = best.is_some() && best == index;
+        card(ui, current_best, |ui| {
+            if let Some(best) = best {
+                let visible = s.frames.iter().any(|f| f.index == best);
+                let label = if visible { format!("{} · {} {}", tr("Best"), tr("Frame"), best + 1) } else { tr("Best frame hidden").to_owned() };
+                ui.label(RichText::new(label).strong().color(t.text));
+            }
+            let phrase = words::verdict(v);
+            ui.label(RichText::new(phrase.fill(tr(phrase.text))).strong().color(t.text));
+            if v.early {
+                ui.label(RichText::new(tr(words::EARLY)).small().color(t.text_label));
+            }
+            if let (Some(i), Some(_)) = (index, frame) {
+                if best.is_some() && !current_best {
+                    ui.label(RichText::new(format!("{} {} · {}", tr("Frame"), i + 1, tr(words::standing(v, i)))).small().color(t.text_label));
+                }
+            }
+            if let Some(f) = frame {
+                if let Some(region) = f.region {
+                    ui.label(RichText::new(tr(words::region(region))).small().color(t.text_label));
+                }
+                if !f.issues.is_empty() {
+                    ui.separator();
+                    for issue in &f.issues {
+                        ui.label(RichText::new(tr(words::issue(*issue))).color(t.text));
+                    }
+                }
+                // A single reason for all missing cues is clearer than three repeating rows;
+                // labels are explicit whenever there is evidence about distinct dimensions.
+                let cues = [(About::Focus, f.focus), (About::Motion, f.motion), (About::Light, f.light)];
+                if cues.iter().all(|(_, c)| c.level.is_none() && c.gap == cues[0].1.gap) {
+                    if let Some(gap) = cues[0].1.gap {
+                        let gap = tr(words::gap(gap));
+                        if gap != phrase.fill(tr(phrase.text)) {
+                            ui.label(RichText::new(gap).small().color(t.text_label));
+                        }
+                    }
+                } else {
+                    ui.add_space(3.0);
+                    for (about, c) in cues {
+                        detail_row(ui, about, c);
+                    }
+                }
+            }
+        });
+    } else {
+        let (heading, detail) = match read["status"].as_str() {
+            Some("measured") => ("Not compared", "Readings are available; no comparison yet."),
+            Some("forgotten") => ("Readings forgotten", "No comparison is available."),
+            Some("unavailable" | "unsupported") => ("Readings unavailable", "No comparison is available."),
+            _ => ("Not analyzed yet", "Waiting for the photo readings."),
+        };
+        note(ui, heading, Some(detail));
+    }
+}
+
+pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let id = PhotoId(s.target.photo);
     let read = app.run("reads.of", json!({"id":id.0})).unwrap_or_default();
     let summary = serde_json::from_value::<Summary>(read["summary"].clone()).ok();
     let verdict = app.cull_view.verdict.clone();
     let frame_index = s.frames.iter().find(|f| f.id == id.0).map(|f| f.index);
     let frame = verdict.as_ref().and_then(|v| frame_index.and_then(|i| v.frames.get(i)));
-    if let Some(summary) = summary {
-        let face_cards = frame.map(|f| f.faces.as_slice()).unwrap_or_default();
-        let mut order: Vec<_> = (0..summary.faces().len()).collect();
-        order.sort_by_key(|&i| (!face_cards.get(i).is_some_and(|f| f.prominent), i));
-        let visible: Vec<_> =
-            order.iter().copied().filter(|&i| app.cull_view.background_faces || face_cards.get(i).is_none_or(|f| f.prominent)).collect();
-        if order.is_empty() {
-            ui.label(if read["faces"] == "analyzed" { tr(words::NO_FACES) } else { tr("Face readings unavailable") });
+    let state = face_state(&read, summary.as_ref().map(|s| s.faces().len()));
+    let face_cards = frame.map(|f| f.faces.as_slice()).unwrap_or_default();
+    let n = match state {
+        FaceState::Detected(n) => n,
+        _ => 0,
+    };
+    let mut faces: Vec<_> = (0..n).collect();
+    faces.sort_by_key(|&i| (is_background(face_cards.get(i)), i));
+    let bg = faces.iter().filter(|&&i| is_background(face_cards.get(i))).count();
+    let visible: Vec<_> = faces.into_iter().filter(|&i| app.cull_view.background_faces || !is_background(face_cards.get(i))).collect();
+
+    // The fixed-width parent panel never resizes to fit a face or a verdict. Scroll a long
+    // face list, leave space for the whole-photo section, and place it directly after a
+    // compact empty state for singles/non-person photos.
+    let total_h = ui.available_height();
+    let face_h = (total_h - 236.0).max(96.0);
+    egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
+        section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
+        if n == 0 {
+            let explanation = match state {
+                FaceState::NotAnalyzed => Some("Whole-photo readings can still be available."),
+                FaceState::Failed | FaceState::TooUncertain => Some("No face comparison is available."),
+                FaceState::Pending => Some("Waiting for the photo readings."),
+                _ => None,
+            };
+            note(ui, face_message(state), explanation);
         } else {
-            let hidden = order.len().saturating_sub(visible.len());
-            if hidden > 0 {
-                ui.label(format!("{hidden} {}", tr("background faces")));
-            }
-            let height = (ui.available_height() - 145.0).max(80.0);
-            egui::ScrollArea::vertical().id_salt("cull-faces").max_height(height).show_rows(ui, 73.0, visible.len(), |ui, range| {
-                for &idx in &visible[range] {
-                    let rect = summary.faces()[idx].rect();
-                    let c = face_cards.get(idx);
-                    ui.horizontal(|ui| {
-                        let (crop, response) = ui.allocate_exact_size(vec2(60.0, 60.0), egui::Sense::click());
-                        let uv = Rect::from_min_max(pos2(rect.x0, rect.y0), pos2(rect.x1, rect.y1));
-                        super::pictures::face(app, ui, id, crop, uv);
-                        if super::release_pointer_focus(&response).clicked() {
-                            app.cull_view.center = uv.center();
-                            app.cull_view.zoom = true;
-                            app.cull_view.armed = None;
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(format!("{} {}", tr("Face"), idx + 1));
-                            if let Some(c) = c {
-                                ui.horizontal(|ui| {
-                                    cue(ui, About::Eyes, c.eyes);
-                                    cue(ui, About::FaceSharpness, c.sharpness);
-                                    cue(ui, About::Facing, c.facing);
-                                    cue(ui, About::FaceLight, c.light);
-                                });
-                            } else {
-                                ui.label(tr("Not compared"));
-                            }
-                        });
-                    });
+            if bg > 0 || app.cull_view.background_faces {
+                let label = if app.cull_view.background_faces { "Hide background" } else { "Show background" };
+                let response = ui.button(tr(label));
+                crate::widgets::register(ui, "cull:backgroundFaces", response.rect);
+                if super::release_pointer_focus(&response).clicked() {
+                    app.cull_view.background_faces = !app.cull_view.background_faces;
                 }
-            });
-        }
-    } else {
-        ui.label(if read["status"] == "unavailable" { tr("Readings unavailable") } else { tr("Not analyzed yet") });
-    }
-    ui.separator();
-    ui.label(RichText::new(tr("Whole photo")).small().strong());
-    if let Some(v) = verdict.as_ref() {
-        let phrase = words::verdict(v);
-        ui.label(phrase.fill(tr(phrase.text)));
-        if v.early {
-            ui.label(RichText::new(tr(words::EARLY)).small());
-        }
-        if let Some(f) = frame {
-            ui.horizontal(|ui| {
-                cue(ui, About::Focus, f.focus);
-                cue(ui, About::Motion, f.motion);
-                cue(ui, About::Light, f.light);
-            });
-            for issue in &f.issues {
-                ui.label(tr(words::issue(*issue)));
+                response.on_hover_text(tr("Toggle background faces (F)"));
+            }
+            if !app.cull_view.background_faces && bg > 0 {
+                ui.label(RichText::new(format!("{bg} {}", tr("background faces"))).small().color(Tokens::get(ui.ctx()).text_label));
+            }
+            if let Some(summary) = summary.as_ref() {
+                // In a group portrait only the visible card crops request textures. The
+                // stored face list is bounded by the survey record; no new read is triggered.
+                egui::ScrollArea::vertical().id_salt("cull-faces").max_height(face_h).auto_shrink([false, true]).show(ui, |ui| {
+                    for &idx in &visible {
+                        face_card(app, ui, id, idx, summary, face_cards.get(idx));
+                        ui.add_space(4.0);
+                    }
+                });
             }
         }
-    } else {
-        ui.label(tr("Not analyzed yet"));
-    }
+        ui.add_space(12.0);
+        whole_photo(ui, s, &read, verdict.as_ref(), frame, frame_index);
+    });
 }
+
 pub(super) fn next_face(app: &mut LightcraftApp) {
     let Some(target) = super::target(app) else {
         return;
@@ -120,5 +362,81 @@ pub(super) fn next_face(app: &mut LightcraftApp) {
             app.cull_view.face = face + 1;
             app.cull_view.zoom = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_completed_detector_may_say_no_faces() {
+        assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(0)), FaceState::NoneDetected);
+        assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(3)), FaceState::Detected(3));
+        assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed","boxes":[{}]}), Some(0)), FaceState::TooUncertain);
+        assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), None), FaceState::NotAnalyzed);
+        assert_eq!(face_state(&json!({"status":"measured","faces":"notAnalyzed"}), Some(0)), FaceState::NotAnalyzed);
+        assert_eq!(face_state(&json!({"status":"measured","faces":"failed"}), Some(0)), FaceState::Failed);
+        assert_eq!(face_state(&json!({"status":"notAnalyzed"}), None), FaceState::Pending);
+        assert_eq!(face_state(&json!({"status":"forgotten"}), None), FaceState::Forgotten);
+        assert_eq!(face_state(&json!({"status":"unavailable"}), None), FaceState::Unavailable);
+    }
+
+    #[test]
+    fn only_a_clear_comparable_verdict_gets_a_best_badge() {
+        let absent = Cue::none(Gap::NoRead);
+        let frame = FrameVerdict { standing: None, issues: vec![], region: None, focus: absent, motion: absent, light: absent, faces: vec![] };
+        let mut v = Verdict {
+            best: Best::Clear(1),
+            reason: Reason::Sharper { percent: None, over: 1 },
+            frames: vec![frame.clone(), frame],
+            people: vec![],
+            early: true,
+        };
+        assert_eq!(clear_best(&v), Some(1));
+        v.best = Best::Tied(vec![1, 0]);
+        assert_eq!(clear_best(&v), None);
+        v.best = Best::Clear(1);
+        for reason in [
+            Reason::Bracket,
+            Reason::OnlyOneRead,
+            Reason::NoDetail,
+            Reason::TooClose { tied: 2 },
+            Reason::NotAlike { tied: 0 },
+            Reason::FocusMoved { tied: 2 },
+        ] {
+            v.reason = reason;
+            assert_eq!(clear_best(&v), None);
+        }
+        v.reason = Reason::Sharper { percent: None, over: 1 };
+        v.best = Best::Clear(2);
+        assert_eq!(clear_best(&v), None);
+    }
+
+    #[test]
+    fn compact_badges_do_not_turn_ambiguous_eyes_into_a_definite_claim() {
+        assert_eq!(compact_cue(About::Eyes, Cue::is(Level::Poor)), "May be closed");
+        assert_eq!(compact_cue(About::Eyes, Cue::none(Gap::SameInAll)), "Looks the same");
+        assert_eq!(compact_cue(About::Eyes, Cue::none(Gap::TooSoft)), "Too soft to read");
+    }
+
+    #[test]
+    fn untracked_face_is_not_assumed_background() {
+        let mut face = FaceCard {
+            person: None,
+            prominent: false,
+            version: lightcraft_reads::Version::Unknown,
+            eyes: Cue::none(Gap::NoRead),
+            sharpness: Cue::none(Gap::NoRead),
+            facing: Cue::none(Gap::NoRead),
+            light: Cue::none(Gap::NoRead),
+            bigger_smile: false,
+        };
+        assert!(!is_background(None));
+        assert!(!is_background(Some(&face)));
+        face.person = Some(0);
+        assert!(is_background(Some(&face)));
+        face.prominent = true;
+        assert!(!is_background(Some(&face)));
     }
 }

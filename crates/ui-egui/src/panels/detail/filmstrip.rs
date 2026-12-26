@@ -180,11 +180,18 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             }
             let p = ui.painter();
             let label = app.session.catalog.photo(*id).and_then(|ph| ph.label);
-            let base = if resp.hovered() { t.cell_selected.gamma_multiply(0.6) } else { t.canvas };
-            p.rect_filled(cr, 0.0, crate::theme::label_background(base, label, selected));
+            let active_cell = state == lightcraft_engine::SelectionState::Active;
+            let base = if active_cell {
+                t.cell_selected
+            } else if resp.hovered() {
+                t.inset
+            } else {
+                t.canvas
+            };
+            p.rect_filled(cr.shrink2(vec2(2.0, 1.0)), 4.0, crate::theme::label_background(base, label, selected));
             // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
             // hover, and the labels must not blink off there
-            let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
+            let names = app.ui.settings.film_names || active_cell || resp.contains_pointer() || resp.has_focus();
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                 let font = Tokens::role(ui, TypeRole::Caption);
@@ -195,7 +202,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                 let room = (cr.width() - 16.0 - format.size().x - 6.0).max(0.0);
                 let shown =
                     crate::widgets::elide_head(&film_label(name), room, |s| p.layout_no_wrap(s.to_string(), font.clone(), t.text_dim).size().x);
-                p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, shown, font, t.text_dim);
+                p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, shown, font, if active_cell { t.text } else { t.text_dim });
             }
             let mut badge = None;
             if let Some(photo) = app.session.catalog.photo(*id).cloned() {
@@ -325,8 +332,20 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         }
         child.painter().rect_filled(rail, 0.0, t.canvas);
         let position = if limit > 0.0 { (offset / limit) as f32 } else { 0.0 };
-        let grip = Rect::from_center_size(pos2(rail.left() + 8.0 + (rail.width() - 16.0).max(0.0) * position, rail.center().y), vec2(16.0, 6.0));
-        child.painter().rect_filled(grip, 2.0, t.accent);
+        let track = rail.shrink2(vec2(4.0, 1.0));
+        child.painter().rect_filled(track, 3.0, t.inset);
+        let span = (track.width() * (width / (ids.len() as f64 * w).max(1.0)).clamp(0.0, 1.0) as f32).max(16.0).min(track.width());
+        let grip = Rect::from_min_size(pos2(track.left() + (track.width() - span) * position, track.top()), vec2(span, track.height()));
+        child.painter().rect_filled(grip, 3.0, if resp.hovered() || resp.has_focus() { t.focus } else { t.ring_active });
+        if resp.hovered()
+            && let Some(q) = child.ctx().pointer_hover_pos()
+        {
+            let at = (((q.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0) as f64 * ids.len() as f64) as usize;
+            let at = at.min(ids.len() - 1);
+            if let Some(photo) = app.session.catalog.photo(ids[at]) {
+                resp.on_hover_text(format!("{} / {} · {}", at + 1, ids.len(), photo.file_name));
+            }
+        }
         let anchor = ((offset + width / 2.0) / w).floor() as usize;
         if let Some(id) = ids.get(anchor.min(ids.len() - 1)).copied() {
             let at = anchor.min(ids.len() - 1);

@@ -801,7 +801,9 @@ impl LightcraftApp {
         }
         export_task::poll(self, &ctx);
         slideshow_export::poll(self, &ctx);
-        panels::activity::show(self, &ctx);
+        if self.ui.view != crate::state::ViewMode::Cull {
+            panels::activity::show(self, &ctx);
+        }
         crate::import_shell::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
