@@ -87,17 +87,26 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = p.get("stopsAhead").map(|v| v.as_u64().filter(|n| *n <= 4).ok_or_else(|| bad(C, "stopsAhead must be 0..4"))).transpose()?.unwrap_or(3)
         as usize;
     let (active, verdict) = s.cull_survey_tick(&visible, pause, ahead);
-    let mut result = state(s, p)?;
+    let mut result = state_after_stack_check(s, p, true)?;
     result["surveyActive"] = json!(active);
     result["comparing"] = json!(s.survey_comparing());
     result["verdict"] = json!(verdict);
     Ok(result)
 }
 fn state(s: &mut Session, p: &Value) -> Result<Value> {
+    state_after_stack_check(s, p, false)
+}
+
+fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -> Result<Value> {
     if old_pair_mode(s) {
         return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
     }
     s.sync_cull();
+    // Survey already checked (or deliberately deferred) the source partition.
+    // Do not defeat the large-run throttle merely by serializing its result.
+    if !stack_check_done {
+        s.sync_cull_stack_updates(false);
+    }
     // A state query must not advertise a recommendation made before an edit/reload.
     if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
         s.cull_refresh_recommendations(2);
@@ -119,7 +128,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
     )
 }
 
@@ -487,6 +496,17 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
 }
+fn refresh_stacks(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.refreshStacks";
+    context(s, p, C)?;
+    s.sync_cull();
+    if let Some(problem) = s.cull_run.as_ref().and_then(|run| run.refresh_stacks_problem()) {
+        return Err(bad(C, problem));
+    }
+    s.refresh_cull_stacks();
+    state(s, p)
+}
+
 fn hint(s: &mut Session, p: &Value, hint: lightcraft_catalog::StopHint) -> Result<Value> {
     let id = staged(s, p, "cull stack")?;
     let id = lightcraft_catalog::PhotoId(id);
@@ -514,6 +534,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start)
         },
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(query "cull.refreshStacks","Refresh discovered stacks",[],None,"{} — update existing run stacks without changing flags or adding photos",has_run,refresh_stacks),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
         cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_stop)),

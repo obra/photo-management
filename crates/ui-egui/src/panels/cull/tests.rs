@@ -37,6 +37,39 @@ fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
 }
 
 #[test]
+fn new_stack_affordance_is_visible_in_stage_and_refresh_keeps_place_and_flags() {
+    let lib = SyntheticLibrary::with_photos("cull-refresh-visible", 3);
+    let app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1024.0, 720.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    h.app.session.catalog.apply(lightcraft_catalog::Op::SetFlag { id: ids[0], flag: Flag::Pick }).unwrap();
+    key(&mut h, "Right");
+    h.step();
+    let here = h.app.session.cull_run.as_ref().unwrap().staged();
+    let visible = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "cull:refresh-stacks").map(|(_, r)| *r);
+    assert!(visible(&h).is_none());
+    h.app.session.catalog.add_look_hashes(&ids.iter().map(|&id| (id, 0xaaaa_aaaa_aaaa_aaaa)).collect::<Vec<_>>());
+    h.step();
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().counts().stops, 3);
+    let button = visible(&h).expect("new stack updates have a visible action without opening More");
+    assert!(button.is_positive() && button.bottom() < h.app.canvas_rect.unwrap().top() && button.right() < h.size.x);
+    let r = h.request("ui.clickWidget", json!({"id":"cull:refresh-stacks"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(run.staged(), here);
+    assert_eq!(run.run().counts().stops, 1);
+    assert_eq!(h.app.session.catalog.photo(ids[0]).unwrap().flag, Flag::Pick);
+    assert!(visible(&h).is_none(), "refresh clears the update notice");
+}
+
+#[test]
 fn an_armed_return_belongs_to_the_exact_library_run_and_photo() {
     let mut state = State::default();
     let a = super::Target { generation: 1, run: 2, photo: 3 };

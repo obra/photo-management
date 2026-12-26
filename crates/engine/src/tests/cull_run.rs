@@ -72,6 +72,91 @@ fn picks_and_rejects_are_synced_and_frozen_membership_does_not_include_new_photo
 }
 
 #[test]
+fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewriting_decisions() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    let initial = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(initial["counts"]["stops"], 3);
+    assert_eq!(initial["stackUpdatesReady"], false);
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let here = call(&mut s, "cull.state", json!({}))["photo"].clone();
+    let outside = add(&mut s, 4, "2026-05-01T10:00:12");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], false, "unrelated new photo does not stale the run");
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look), (c, look), (outside, look)]);
+    assert_eq!(s.catalog.stops().frames(0), &[a.0, b.0, c.0, outside.0]);
+    let survey = call(&mut s, "cull.survey", json!({"pause":true}));
+    assert_eq!(survey["stackUpdatesReady"], true, "the survey response exposes its own stack update check");
+    assert_eq!(survey["counts"]["stops"], 3, "no unsolicited scope change");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    let commits = s.commits();
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]}));
+    assert_eq!(refreshed["photo"], here, "keep the current photo");
+    assert_eq!(refreshed["counts"]["stops"], 1);
+    assert_eq!(refreshed["stackUpdatesReady"], false);
+    assert_eq!(refreshed["counts"]["photos"], 3, "never expand frozen membership");
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(s.commits(), commits, "no catalog edits");
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert_eq!(flag(&s, outside), Flag::None);
+    assert!(s.execute("cull.refreshStacks", &json!({"run":0})).is_err());
+}
+
+#[test]
+fn a_latched_update_that_returns_to_the_original_partition_is_a_safe_noop() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    s.catalog.remove_look_hash(b);
+    assert_eq!(s.catalog.stops().len(), 2);
+    let before = call(&mut s, "cull.state", json!({}));
+    // Do not scan the entire run for every new survey batch once we've
+    // announced an update. Revalidate the current partition when clicked.
+    assert_eq!(before["stackUpdatesReady"], true);
+    let commits = s.commits();
+    let after = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(after["stackUpdatesReady"], false);
+    assert_eq!(after["photo"], before["photo"]);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(s.commits(), commits);
+    assert_eq!(flag(&s, a), Flag::Pick);
+}
+
+#[test]
+fn refreshing_during_temporary_removal_cannot_lose_a_frozen_member() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    s.commit("remove temporarily", Op::RemovePhoto { id: c }).unwrap();
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 2);
+    assert_eq!(state["stackUpdatesReady"], false);
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("removed"), "{error}");
+    call(&mut s, "edit.undo", json!({}));
+    let restored = call(&mut s, "cull.state", json!({}));
+    assert_eq!(restored["counts"]["photos"], 3);
+    assert_eq!(restored["stackUpdatesReady"], true);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["counts"]["photos"], 3);
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert!(s.cull_run.as_ref().unwrap().run().stops().position(c.0).is_some());
+}
+
+#[test]
 fn a_scope_with_no_shown_frames_cannot_change_a_flag() {
     let (mut s, [a, b, c, d]) = fixture();
     call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
@@ -149,6 +234,38 @@ fn add_persisted(s: &mut Session, n: usize, when: &str) -> PhotoId {
     id
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refreshed_stacks_and_current_place_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (a, b);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T10:00:04");
+        s.persist().unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+        call(&mut s, "cull.pick", json!({"photo":a.0}));
+        let look = 0xaaaa_aaaa_aaaa_aaaa;
+        s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+        let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+        assert_eq!(refreshed["photo"], b.0);
+        assert_eq!(refreshed["counts"]["stops"], 1);
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(root, false).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["photo"], b.0);
+    assert_eq!(state["counts"]["stops"], 1);
+    assert_eq!(state["counts"]["picked"], 1);
+    assert_eq!(flag(&s, a), Flag::Pick);
+    s.close_library().unwrap();
+}
+
 #[test]
 fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     let (mut s, [a, b, c, d]) = fixture();
@@ -157,7 +274,10 @@ fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     assert_eq!(summary["undecided"], 3);
     let result = call(&mut s, "backlog.sitting", json!({"minutes":1}));
     assert_eq!(result["sitting"]["photos"], 3);
-    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["stackUpdatesReady"], false);
+    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
     assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
