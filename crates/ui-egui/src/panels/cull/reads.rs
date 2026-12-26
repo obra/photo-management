@@ -2,7 +2,7 @@
 //! aggregate quality scores; a calm empty state when a read is absent, not a wall of indicators.
 use super::Snapshot;
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
-use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Rect, RichText, Stroke, Ui, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_reads::words::About;
 use lightcraft_reads::{Best, Cue, FaceCard, FrameVerdict, Gap, Level, Reason, Summary, Verdict, words};
@@ -108,12 +108,14 @@ fn indicator(t: Tokens, cue: Cue) -> Color32 {
 
 fn section(ui: &mut Ui, text: &str, right: Option<String>) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    // A nested right-to-left layout in a horizontal row can expand to the entire
+    // available width *after* the heading. On a right-anchored Panel egui clamps
+    // that overflow against the wrong edge, so the photo stage covers the rail.
+    // Keep both labels in one bounded, wrapping row instead.
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(tr(text)).small().strong().color(t.text_label));
         if let Some(right) = right {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(right).small().color(t.text_label));
-            });
+            ui.label(RichText::new(format!("· {right}")).small().color(t.text_label));
         }
     });
 }
@@ -345,11 +347,9 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let bg = faces.iter().filter(|&&i| is_background(face_cards.get(i))).count();
     let visible: Vec<_> = faces.into_iter().filter(|&i| app.cull_view.background_faces || !is_background(face_cards.get(i))).collect();
 
-    // The fixed-width parent panel never resizes to fit a face or a verdict. Scroll a long
-    // face list, leave space for the whole-photo section, and place it directly after a
-    // compact empty state for singles/non-person photos.
-    let total_h = ui.available_height();
-    let face_h = (total_h - 236.0).max(96.0);
+    // A single vertical scroll container owns the bounded inspection rail. Nested
+    // scroll areas/greedy rows must not ask the right-anchored panel for more width.
+    // The whole-photo section follows the cards and remains reachable by scrolling.
     egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
         section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
         if n == 0 {
@@ -379,12 +379,10 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             if let Some(summary) = summary.as_ref() {
                 // In a group portrait only the visible card crops request textures. The
                 // stored face list is bounded by the survey record; no new read is triggered.
-                egui::ScrollArea::vertical().id_salt("cull-faces").max_height(face_h).auto_shrink([false, true]).show(ui, |ui| {
-                    for &idx in &visible {
-                        face_card(app, ui, id, idx, summary, face_cards.get(idx));
-                        ui.add_space(4.0);
-                    }
-                });
+                for &idx in &visible {
+                    face_card(app, ui, id, idx, summary, face_cards.get(idx));
+                    ui.add_space(4.0);
+                }
             }
         }
         ui.add_space(12.0);
