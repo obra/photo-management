@@ -1,0 +1,218 @@
+name: Private Linux UX proof binaries
+
+# Opt-in screenshot and targeted UI runtime verification, independent of the
+# existing final integrated desktop/safety bundle. No release or public data.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ux-proof-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'obra/photo-management' &&
+      github.event.repository.private == true &&
+      github.event.label.name == 'dot-build-ux' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      # A dependency checkout may contain its own rust-toolchain file. An explicit
+      # job-wide Rustup selection takes priority over that file in every child cwd.
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Compile the reviewed PR head, not an implicit merge commit.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Set up the x86-64 Linux compiler
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable x86_64-unknown-linux-gnu
+          real_cargo="$(rustup which --toolchain stable cargo)"
+          real_rustc="$(rustup which --toolchain stable rustc)"
+          real_rustdoc="$(rustup which --toolchain stable rustdoc)"
+          "$real_rustc" -Vv
+          "$real_cargo" -V
+          # Pin the actual executables as well as Rustup's shim selection. Cargo
+          # build scripts, the xtask wrapper, rustdoc and direct child invocations
+          # must all use the same compiler, even inside dependency repositories.
+          {
+            printf 'REAL_CARGO=%s\n' "$real_cargo"
+            printf 'RUSTC=%s\n' "$real_rustc"
+            printf 'RUSTDOC=%s\n' "$real_rustdoc"
+          } >> "$GITHUB_ENV"
+          dirname "$real_cargo" >> "$GITHUB_PATH"
+          printf 'release=%s\n' "$("$real_rustc" -Vv | sed -n 's/^release: //p')" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$("$real_rustc" -Vv | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+      # A failed Rust typecheck is still useful dependency/check work. Explicit saves
+      # below run after success OR failure, unlike cache@v4's success-only post-step.
+      # The immutable per-attempt keys permit progress in the next retry while fallback
+      # is confined to the same repository, architecture, compiler and locked dependencies.
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: dot-deps-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dot-deps-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache/restore@v4
+        id: check-cache
+        with:
+          path: |
+            target/debug
+            target/.rustc_info.json
+          key: dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Check source and test targets before compiling binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui --all-targets
+      # Save only registry/git content (never Cargo credentials/config) plus bounded
+      # compiler outputs from check, before the heavier code generation/linking step.
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Bound the check-only compiler cache
+        id: check-size
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d target/debug ]; then
+            mib="$(du -sm target/debug | awk '{print $1}')"
+            echo "Check target size: $mib MiB"
+            if [ "$mib" -le 3500 ]; then
+              echo "bounded=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - uses: actions/cache/save@v4
+        if: always() && !cancelled() && steps.check-size.outputs.bounded == 'true' && steps.check-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: |
+            target/debug
+            target/.rustc_info.json
+          key: ${{ steps.check-cache.outputs.cache-primary-key }}
+      # A source/type error still fails the job. Only a successful check proceeds to
+      # expensive binary linking; the optional cache saves cannot turn a failure into success.
+      - name: Build the project's existing relocatable test bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/teststrip-prebuilt"
+          # xtask's existing --build-tests collects Cargo's exact test executables and a
+          # package-relative manifest. Build xtask separately so the downloaded bundle can
+          # execute its shards without Cargo, Rustup, or access to any dependency registry.
+          # The git checkout is available after the successful source check.
+          # Verify the exact compiler and Cargo from that dependency's cwd,
+          # where its own toolchain pin previously caused incompatible artifacts.
+          egui_checkout="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -mindepth 3 -maxdepth 3 -path '*/egui-*/*/rust-toolchain*' -print -quit)"
+          test -n "$egui_checkout"
+          expected_rustc="$("$RUSTC" -Vv)"
+          expected_cargo="$("$REAL_CARGO" -V)"
+          (
+            cd "$(dirname "$egui_checkout")"
+            test "$(rustc -Vv)" = "$expected_rustc"
+            test "$(cargo -V)" = "$expected_cargo"
+            test "$(rustup which rustc)" = "$RUSTC"
+            test "$(rustup which cargo)" = "$REAL_CARGO"
+            rustc -Vv
+            cargo -V
+          )
+          "$REAL_CARGO" build --locked -p xtask
+          export CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/xtask"
+          # xtask itself asks Cargo for metadata/test targets. Apply --locked to those
+          # invocations too, rather than allowing a dependency resolution change in CI.
+          cat > "$RUNNER_TEMP/cargo-locked" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "${1:-}" in
+            metadata|test|build) exec "$REAL_CARGO" "$@" --locked ;;
+            *) exec "$REAL_CARGO" "$@" ;;
+          esac
+          WRAPPER
+          chmod 700 "$RUNNER_TEMP/cargo-locked"
+          CARGO="$RUNNER_TEMP/cargo-locked" target/debug/xtask ci --build-tests "$bundle" --target x86_64-unknown-linux-gnu \
+            -p lightcraft-cli -p lightcraft-ui-egui
+          mkdir -p "$bundle/runner"
+          cp target/debug/xtask "$bundle/runner/xtask"
+          test -s "$bundle/tests.json"
+          # Require the actual ordinary CLI (used for snapshots) and the UI
+          # unit/integration test harnesses, not just a successful build exit.
+          python3 - "$bundle" <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+          bundle = pathlib.Path(sys.argv[1])
+          manifest = json.loads((bundle / "tests.json").read_text())
+          expected_packages = {"lightcraft-cli", "lightcraft-ui-egui"}
+          if set(manifest["test_targets"]) != expected_packages:
+              raise SystemExit("unexpected package scope in UX proof manifest")
+          required = {"lightcraft-ui-egui/lib/lightcraft_ui_egui", "lightcraft-ui-egui/test/it"}
+          by_key = {item["key"]: item["exe"] for item in manifest["binaries"]}
+          names = [manifest["bins"]["teststrip-cli"]]
+          for key in required:
+              if key not in by_key:
+                  raise SystemExit(f"missing actual test harness: {key}")
+              names.append(by_key[key])
+          for name in names:
+              executable = bundle / "bin" / name
+              if pathlib.Path(name).name != name or not executable.is_file() or not os.access(executable, os.X_OK):
+                  raise SystemExit(f"required UX proof executable missing: {name}")
+          print("Bundled", len(manifest["binaries"]), "CLI/UI test executables and ordinary CLI")
+          PY
+          du -sh "$bundle"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          {
+            git rev-parse HEAD
+            rustc -Vv
+            uname -m
+            cat /etc/os-release
+            ldd --version
+            printf '\nCargo test profile: opt-level=1; debug=0\n'
+          } > "$bundle/build-info.txt"
+          # Native shared-library dependencies may differ from the build host. List them
+          # explicitly so the target can diagnose an unavailable library without guessing.
+          for file in "$bundle"/bin/* "$bundle"/runner/xtask; do
+            printf '\n--- %s ---\n' "$(basename "$file")"
+            ldd "$file" || true
+          done > "$bundle/native-libraries.txt"
+          # Tar preserves the executability of the binaries; uploading a directory of
+          # individual files through the Actions zip would not preserve those modes.
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-ux-proof-linux-x86_64.tar.gz" teststrip-prebuilt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teststrip-ux-proof-linux-x86_64-${{ github.run_id }}
+          path: ${{ runner.temp }}/teststrip-ux-proof-linux-x86_64.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
