@@ -548,6 +548,23 @@ mod tests {
     use super::*;
     use crate::call_tool;
 
+    #[test]
+    fn quarantine_commands_are_denied_even_with_explicit_confirm() {
+        let root = fixture();
+        let mut backend = Confined::new(root.join("read").to_str().unwrap(), root.join("write").to_str().unwrap(), false).unwrap();
+        let commands = backend.call("engine.commands", json!({})).unwrap();
+        for command in ["archive.prepareCleanup", "archive.cleanup", "archive.putBack", "archive.receipts"] {
+            assert!(commands.as_array().unwrap().iter().all(|c| c["id"] != command));
+            assert!(!backend.allows_tool(&format!("cmd_{}", command.replace('.', "_"))));
+            let denied = backend
+                .call("engine.execute", json!({"command":command,"params":{"plan":"1","receipt":"1","to":"quarantine","confirm":true}}))
+                .unwrap_err();
+            assert!(denied.contains("unavailable in confined automation"));
+        }
+        drop(backend);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn fixture() -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(

@@ -12,6 +12,9 @@ use super::{
 };
 use crate::{EngineError, Result, Session, ingest};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod execution;
+
 pub const DIRECTORY: &str = "archive-cleanup";
 
 #[derive(Debug, Serialize)]
@@ -124,7 +127,7 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
             let recorded_bytes = references.iter().map(|r| r.size).max().unwrap_or_default();
             // These are explicit blockers, not removal authorization. Raw/JPEG pairs, virtual copies,
             // case-folding aliases and hard links still require independently verified physical identity.
-            let mut warnings = vec!["lastCopyUnknown", "physicalIdentityUnverified", "cleanupExecutionNotAvailable"];
+            let mut warnings = vec!["lastCopyUnknown", "physicalIdentityUnverified", "cleanupPreparationRequired"];
             if !omitted_references.is_empty() {
                 warnings.push("otherCatalogReferences");
             }
