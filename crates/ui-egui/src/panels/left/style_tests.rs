@@ -114,6 +114,9 @@ fn narrow_library_sidebar_keeps_date_count_ink_inside_the_viewport() {
 #[test]
 fn a_dialog_does_not_change_the_narrow_sidebar_count_room() {
     let (mut h, _, long) = fixture(205.0);
+    let r =
+        h.request("ui.set", json!({"sidebar":["keywords","albums","byDate",{"id":"folders","hidden":true},{"id":"local","hidden":true}]}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
     let mut parent = None;
     for i in 0..6 {
         let folder = h.app.session.execute("album.create", &json!({"name":format!("Level {i}"),"folder":true,"parent":parent})).unwrap();
@@ -131,6 +134,10 @@ fn a_dialog_does_not_change_the_narrow_sidebar_count_room() {
     let slot = format!("count:album:{long}");
     let before_slot = widget(&h, &slot);
 
+    let target = widget(&h, "icon:keywordNew").center();
+    let clip = h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar clip");
+    let pinned = h.view.ctx.data(|d| d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect"))).flatten();
+    assert!(clip.contains(target) && pinned.is_none_or(|r| !r.contains(target)), "real modal target is visible");
     let r = h.request("ui.clickWidget", json!({"id":"icon:keywordNew"}), TIMEOUT);
     assert_eq!(r["ok"], true, "{r}");
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::KeywordTag { .. })), "genuine modal is open");

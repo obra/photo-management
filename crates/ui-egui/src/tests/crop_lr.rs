@@ -730,7 +730,9 @@ fn a_new_box_that_never_lands_does_not_commit_the_remembered_ratio() {
     let id = h.app.session.active().expect("a photo");
     let before = h.app.session.develop_of(id).expect("develop").crop;
     let undo = h.app.session.undo.len();
-    let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.52, "y": 0.5}]}), T);
+    let img = h.app.image_rect.expect("photo");
+    assert!(img.width() * 0.05 > h.view.ctx.options(|o| o.input_options.max_click_dist), "the real gesture clears click slop");
+    let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}]}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.gesture.is_some(), "a gesture is held");

@@ -480,8 +480,13 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     assert_eq!(listed(&drawn), ["keywords", "albums", "folders"], "{drawn:?}");
     assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
     // every header sits the same gap below the last row above it
-    let mut rows: Vec<egui::Rect> =
-        h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:") || w.starts_with("sidebarEmpty:")).map(|(_, r)| *r).collect();
+    let mut rows: Vec<egui::Rect> = h
+        .app
+        .widgets
+        .iter()
+        .filter(|(w, _)| w.starts_with("source:") || w.starts_with("sidebarEmpty:") || w == "sidebarImportSources")
+        .map(|(_, r)| *r)
+        .collect();
     rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
     for id in &drawn {
         let header = widget(&h, &format!("sidebarSection:{id}"));
@@ -816,10 +821,24 @@ fn a_section_moves_up_and_down_from_its_menu() {
 #[test]
 fn recently_deleted_is_listed_with_my_photos() {
     let h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let (picks, deleted) = (widget(&h, "source:picks"), widget(&h, "source:recentlyDeleted"));
-    assert_eq!(deleted.top(), picks.bottom(), "no gap: the same group");
+    let sources = ["all", "notCulled", "picks", "rejects", "recentlyAdded", "recentlyDeleted"];
+    for pair in sources.windows(2) {
+        assert_eq!(
+            widget(&h, &format!("source:{}", pair[0])).bottom(),
+            widget(&h, &format!("source:{}", pair[1])).top(),
+            "no gap: the same group, {pair:?}"
+        );
+    }
+    let deleted = widget(&h, "source:recentlyDeleted");
+    let bottom = if cfg!(target_arch = "wasm32") {
+        deleted.bottom()
+    } else {
+        let imports = widget(&h, "sidebarImportSources");
+        assert_eq!(imports.top(), deleted.bottom(), "Imports disclosure directly follows the fixed sources");
+        imports.bottom()
+    };
     let first = sections_drawn(&h).remove(0);
-    assert_eq!(header(&h, &first).top() - deleted.bottom(), 10.0, "the sections start below it");
+    assert_eq!(header(&h, &first).top() - bottom, 10.0, "the configurable sections start below the fixed sources");
 }
 
 /// An arrangement set through the control channel is checked: a wrong one is refused and leaves

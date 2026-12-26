@@ -175,7 +175,12 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                     ui.label(egui::RichText::new(crate::i18n::tr(fallback)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // A picked color replaces the fallback label, but the button's focus identity
+            // must not move when a neighboring widget disappears.
+            let buttons = egui::UiBuilder::new()
+                .scope_id(ui.scope_id().with(("negative-picker-buttons", tool)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center));
+            ui.scope_builder(buttons, |ui| {
                 let active = app.ui.tool == tool;
                 // (named by the row's label, the instruction as its hint)
                 let how = if tool == "negBase" { "Pick the film base from the unexposed border" } else { "Pick something that should be gray" };
