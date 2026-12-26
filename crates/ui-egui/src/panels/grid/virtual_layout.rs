@@ -166,7 +166,7 @@ impl Sections {
         {
             return self.start(s) + f64::from(r.top());
         }
-        let n = (self.ids.len().saturating_sub(s * SECTION)).min(SECTION).max(1);
+        let n = (self.ids.len().saturating_sub(s * SECTION)).clamp(1, SECTION);
         self.start(s) + (self.start(s + 1) - self.start(s)) * ((index % SECTION) as f64 / n as f64)
     }
 

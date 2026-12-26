@@ -78,10 +78,10 @@ fn segment_name(name: &str) -> io::Result<()> {
         if !fields.next().is_some_and(number) {
             return false;
         }
-        if let Some(copy) = fields.next() {
-            if !number(copy) {
-                return false;
-            }
+        if let Some(copy) = fields.next()
+            && !number(copy)
+        {
+            return false;
         }
         fields.next().is_none()
     };
@@ -113,8 +113,8 @@ fn named_file(dir: &OwnedFd, name: &str, held: &File) -> io::Result<()> {
         && named.is_some_and(|i| {
             FileType::from_raw_mode(i.st_mode) == FileType::RegularFile
                 && i.st_nlink == 1
-                && i.st_dev as u64 == md.dev()
-                && i.st_ino as u64 == md.ino()
+                && i128::from(i.st_dev) == i128::from(md.dev())
+                && i128::from(i.st_ino) == i128::from(md.ino())
         })
     {
         Ok(())

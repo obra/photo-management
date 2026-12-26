@@ -424,6 +424,231 @@ pub(crate) fn dock_status(app: &LightcraftApp) -> Option<DockStatus> {
     None
 }
 
+fn draw_active(ui: &mut egui::Ui, now: &Value, t: &crate::theme::Tokens, action: &mut Option<Action>) {
+    let paused = now["status"] == "paused";
+    ui.heading(if paused { tr("Import paused") } else { tr("Adding photos in place") });
+    summary(ui, now);
+    let found = count(now, "found");
+    let waiting = count(now, "waiting");
+    let fraction = (now["walking"] == false && found > 0).then(|| (found.saturating_sub(waiting) as f64 / found as f64) as f32);
+    if fraction.is_some() || !paused {
+        let response = crate::progress::Progress::new(fraction).dimmed(paused).show_with_refresh(ui, crate::progress::BACKGROUND_REFRESH);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, tr("Import progress"));
+    }
+    ui.horizontal(|ui| {
+        if now["status"] == "paused" {
+            if button(ui, "resume", "Resume", "Continue reading the paused import") {
+                *action = Some(Action::ActiveControl("ingest.resume", count(now, "id")));
+            }
+        } else if button(ui, "pause", "Pause", "Pause reading; photos already added stay in the library") {
+            *action = Some(Action::ActiveControl("ingest.pause", count(now, "id")));
+        }
+        if button(ui, "cancel", "Cancel import", "Stop this import; arrivals stay, Undo removes them") {
+            *action = Some(Action::ActiveControl("ingest.cancel", count(now, "id")));
+        }
+    });
+    if !paused && let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+        ui.label(tr_format!("{speed:.1} photos/second", speed = speed));
+    }
+    if let Some(secs) = now["secondsLeft"].as_u64() {
+        ui.label(tr_format!("About {secs} seconds left", secs = secs));
+    } else if now["walking"] == true {
+        ui.label(tr(if paused { "Total not known yet." } else { "Still looking through folders. Total not known yet." }));
+    }
+    let stuck_folders = now["stuckFolders"].as_array().map_or(0, Vec::len);
+    let stuck_files = now["drives"].as_array().into_iter().flatten().map(|d| d["stuck"].as_array().map_or(0, Vec::len)).sum::<usize>();
+    if stuck_folders + stuck_files > 0 {
+        ui.colored_label(t.caution, tr_format!("Waiting on {n} files or folders", n = stuck_folders + stuck_files));
+    }
+    if let Some(drives) = now["drives"].as_array() {
+        let disclosure = egui::CollapsingHeader::new(tr_format!("Drive details ({n})", n = drives.len()))
+            .id_salt("import-activity-drives")
+            .default_open(false)
+            .show(ui, |ui| {
+                for d in drives.iter().take(32) {
+                    ui.label(tr_format!(
+                        "{name}: {waiting} waiting, {reading} reading",
+                        name = d["name"].as_str().unwrap_or(""),
+                        waiting = count(d, "waiting"),
+                        reading = count(d, "reading")
+                    ));
+                    if let Some(stuck) = d["stuck"].as_array() {
+                        for file in stuck.iter().take(10) {
+                            ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = file["path"].as_str().unwrap_or("")));
+                        }
+                    }
+                }
+                if let Some(stuck) = now["stuckFolders"].as_array() {
+                    for folder in stuck.iter().take(32) {
+                        ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = folder["path"].as_str().unwrap_or("")));
+                    }
+                }
+            });
+        register_disclosure(ui, "drivesDisclosure", &disclosure.header_response);
+    }
+}
+
+fn draw_last(ui: &mut egui::Ui, last: &Value, t: &crate::theme::Tokens, action: &mut Option<Action>) {
+    ui.heading(tr("Last import"));
+    summary(ui, last);
+    ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
+    if let Some(why) = last["why"].as_str().filter(|why| !why.is_empty()) {
+        ui.colored_label(t.caution, why);
+    }
+    let id = count(last, "id");
+    if last["canResume"] == true
+        && id != 0
+        && button(ui, "resumeLast", "Resume this import", "Continue the cancelled or interrupted import where it stopped")
+    {
+        *action = Some(Action::Command("ingest.resume", json!({"id":id})));
+    }
+    if last["status"] == "finished"
+        && id != 0
+        && (count(last, "refused") > 0 || count(last, "unreadableFolders") > 0)
+        && button(ui, "retryLast", "Retry refused files", "Retry only refused files and unreadable folders from this receipt")
+    {
+        *action = Some(Action::Command("ingest.retry", json!({"id":id})));
+    }
+    if last["status"] == "finished"
+        && count(last, "added") > 0
+        && button(ui, "cullLast", "Cull this import", "Open the photos added by this import in the Cull lens")
+    {
+        *action = Some(Action::Command("lens.cullImport", json!({"id":id})));
+    }
+    if button(ui, "lastReceipt", "View receipt", "See paths and reasons for refused files") {
+        *action = Some(Action::History(u32::try_from(id).ok()));
+    }
+}
+
+fn draw_legacy(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, action: &mut Option<Action>) {
+    if state.legacy_running() {
+        ui.heading(tr("Reading earlier Teststrip catalog"));
+        ui.label(tr("The old database and original files are read only."));
+        if button(ui, "cancelLegacy", "Cancel preview", "Discard the preview without adding photos") {
+            *action = Some(Action::CancelLegacy);
+        }
+    } else if let Some(legacy) = &state.legacy {
+        let v = &legacy.report;
+        ui.heading(if v["preview"] == true { tr("Preview earlier Teststrip decisions") } else { tr("Earlier Teststrip imported") });
+        ui.label(&legacy.path);
+        ui.label(tr_format!(
+            "{added} added, {changed} updated, {preserved} preserved, {missing} missing, {failed} refused",
+            added = count(v, "added"),
+            changed = count(v, "changed"),
+            preserved = count(v, "preserved"),
+            missing = count(v, "missing"),
+            failed = count(v, "failed")
+        ));
+        ui.label(tr_format!("{albums} albums and {batches} import batches", albums = count(v, "albums"), batches = count(v, "importBatches")));
+        if v["preview"] == true {
+            ui.label(tr(if legacy.update {
+                "Older confirmed decisions may replace current ones."
+            } else {
+                "Current decisions are preserved. Only unset fields are filled."
+            }));
+            if button(
+                ui,
+                "legacyToggle",
+                if legacy.update { "Keep current decisions" } else { "Preview replacing current decisions" },
+                "Recalculate the preview with this choice",
+            ) {
+                *action = Some(Action::Legacy(legacy.path.clone(), !legacy.update, None));
+            }
+            if let Some(details) = v["details"].as_array() {
+                let disclosure = egui::CollapsingHeader::new(tr_format!("Preview entries ({n})", n = count(v, "detailsCount")))
+                    .id_salt("import-legacy-details")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for d in details.iter().take(200) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(d["action"].as_str().unwrap_or(""));
+                                ui.label(d["path"].as_str().or_else(|| d["name"].as_str()).unwrap_or(""));
+                                if let Some(reason) = d["reason"].as_str() {
+                                    ui.colored_label(t.caution, reason);
+                                }
+                            });
+                        }
+                    });
+                register_disclosure(ui, "legacyDisclosure", &disclosure.header_response);
+            }
+            if count(v, "detailsCount") > 200 {
+                ui.label(tr("Showing the first 200 report entries; totals include all records."));
+            }
+            if button(ui, "applyLegacy", "Apply preview", "Re-read and apply only if the preview still matches; one undo step") {
+                *action = Some(Action::Legacy(legacy.path.clone(), legacy.update, Some(v.clone())));
+            }
+        } else {
+            ui.label(tr("Use Edit > Undo to take back this import. The old catalog and original files were not written."));
+        }
+        if let Some(warnings) = v["warnings"].as_array() {
+            for w in warnings.iter().take(100) {
+                ui.colored_label(t.caution, w.as_str().unwrap_or(""));
+            }
+        }
+    }
+}
+
+fn draw_history(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, action: &mut Option<Action>) {
+    ui.heading(tr("Import history"));
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.history_job.is_some() {
+        ui.label(tr("Reading import receipts…"));
+    }
+    if button(ui, "history", "Refresh history", "Read saved import receipts") {
+        *action = Some(Action::History(None));
+    }
+    if !state.history.is_empty() {
+        let disclosure = egui::CollapsingHeader::new(tr_format!("Saved imports ({n})", n = state.history.len()))
+            .id_salt("import-activity-history")
+            .default_open(false)
+            .show(ui, |ui| {
+                for row in state.history.iter().take(100) {
+                    let id = count(row, "id");
+                    ui.group(|ui| {
+                        ui.label(tr_format!("Import {id}: {status}", id = id, status = tr(row["status"].as_str().unwrap_or(""))));
+                        summary(ui, row);
+                        ui.horizontal_wrapped(|ui| {
+                            if row["canResume"] == true && button(ui, &format!("resume:{id}"), "Resume", "Continue this interrupted import") {
+                                *action = Some(Action::Command("ingest.resume", json!({"id":id})));
+                            }
+                            if row["status"] == "finished"
+                                && (count(row, "refused") > 0 || count(row, "unreadableFolders") > 0)
+                                && button(ui, &format!("retry:{id}"), "Retry refused", "Retry only refused files and folders")
+                            {
+                                *action = Some(Action::Command("ingest.retry", json!({"id":id})));
+                            }
+                            if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
+                                *action = Some(Action::History(u32::try_from(id).ok()));
+                            }
+                        });
+                    });
+                }
+            });
+        register_disclosure(ui, "historyDisclosure", &disclosure.header_response);
+    }
+    if let Some(receipt) = &state.receipt {
+        ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
+        summary(ui, receipt);
+        for key in ["refusedFiles", "unreadable"] {
+            if let Some(items) = receipt[key].as_array() {
+                for item in items.iter().take(200) {
+                    ui.colored_label(
+                        t.caution,
+                        tr_format!(
+                            "{path}: {why}",
+                            path = item["path"].as_str().unwrap_or(""),
+                            why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
+                        ),
+                    );
+                }
+                if items.len() > 200 {
+                    ui.label(tr_format!("{n} more entries in the engine receipt", n = items.len() - 200));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     poll(app, ctx);
     if app.ui.view == crate::state::ViewMode::Cull {
@@ -475,97 +700,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             ui.separator();
             let now = &state.state;
             if now["active"] == true {
-                let paused = now["status"] == "paused";
-                ui.heading(if paused { tr("Import paused") } else { tr("Adding photos in place") });
-                summary(ui, now);
-                let found = count(now, "found");
-                let waiting = count(now, "waiting");
-                let fraction = (now["walking"] == false && found > 0).then(|| (found.saturating_sub(waiting) as f64 / found as f64) as f32);
-                if fraction.is_some() || !paused {
-                    let response = crate::progress::Progress::new(fraction).dimmed(paused).show_with_refresh(ui, crate::progress::BACKGROUND_REFRESH);
-                    crate::widgets::screen_reader_name(ui.ctx(), response.id, tr("Import progress"));
-                }
-                ui.horizontal(|ui| {
-                    if now["status"] == "paused" {
-                        if button(ui, "resume", "Resume", "Continue reading the paused import") {
-                            action = Some(Action::ActiveControl("ingest.resume", count(now, "id")));
-                        }
-                    } else if button(ui, "pause", "Pause", "Pause reading; photos already added stay in the library") {
-                        action = Some(Action::ActiveControl("ingest.pause", count(now, "id")));
-                    }
-                    if button(ui, "cancel", "Cancel import", "Stop this import; arrivals stay, Undo removes them") {
-                        action = Some(Action::ActiveControl("ingest.cancel", count(now, "id")));
-                    }
-                });
-                if !paused && let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
-                    ui.label(tr_format!("{speed:.1} photos/second", speed = speed));
-                }
-                if let Some(secs) = now["secondsLeft"].as_u64() {
-                    ui.label(tr_format!("About {secs} seconds left", secs = secs));
-                } else if now["walking"] == true {
-                    ui.label(tr(if paused { "Total not known yet." } else { "Still looking through folders. Total not known yet." }));
-                }
-                let stuck_folders = now["stuckFolders"].as_array().map_or(0, Vec::len);
-                let stuck_files = now["drives"].as_array().into_iter().flatten().map(|d| d["stuck"].as_array().map_or(0, Vec::len)).sum::<usize>();
-                if stuck_folders + stuck_files > 0 {
-                    ui.colored_label(t.caution, tr_format!("Waiting on {n} files or folders", n = stuck_folders + stuck_files));
-                }
-                if let Some(drives) = now["drives"].as_array() {
-                    let disclosure = egui::CollapsingHeader::new(tr_format!("Drive details ({n})", n = drives.len()))
-                        .id_salt("import-activity-drives")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            for d in drives.iter().take(32) {
-                                ui.label(tr_format!(
-                                    "{name}: {waiting} waiting, {reading} reading",
-                                    name = d["name"].as_str().unwrap_or(""),
-                                    waiting = count(d, "waiting"),
-                                    reading = count(d, "reading")
-                                ));
-                                if let Some(stuck) = d["stuck"].as_array() {
-                                    for file in stuck.iter().take(10) {
-                                        ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = file["path"].as_str().unwrap_or("")));
-                                    }
-                                }
-                            }
-                            if let Some(stuck) = now["stuckFolders"].as_array() {
-                                for folder in stuck.iter().take(32) {
-                                    ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = folder["path"].as_str().unwrap_or("")));
-                                }
-                            }
-                        });
-                    register_disclosure(ui, "drivesDisclosure", &disclosure.header_response);
-                }
+                draw_active(ui, now, &t, &mut action);
             } else if let Some(last) = now.get("last") {
-                ui.heading(tr("Last import"));
-                summary(ui, last);
-                ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
-                if let Some(why) = last["why"].as_str().filter(|why| !why.is_empty()) {
-                    ui.colored_label(t.caution, why);
-                }
-                let id = count(last, "id");
-                if last["canResume"] == true
-                    && id != 0
-                    && button(ui, "resumeLast", "Resume this import", "Continue the cancelled or interrupted import where it stopped")
-                {
-                    action = Some(Action::Command("ingest.resume", json!({"id":id})));
-                }
-                if last["status"] == "finished"
-                    && id != 0
-                    && (count(last, "refused") > 0 || count(last, "unreadableFolders") > 0)
-                    && button(ui, "retryLast", "Retry refused files", "Retry only refused files and unreadable folders from this receipt")
-                {
-                    action = Some(Action::Command("ingest.retry", json!({"id":id})));
-                }
-                if last["status"] == "finished"
-                    && count(last, "added") > 0
-                    && button(ui, "cullLast", "Cull this import", "Open the photos added by this import in the Cull lens")
-                {
-                    action = Some(Action::Command("lens.cullImport", json!({"id":id})));
-                }
-                if button(ui, "lastReceipt", "View receipt", "See paths and reasons for refused files") {
-                    action = Some(Action::History(u32::try_from(id).ok()));
-                }
+                draw_last(ui, last, &t, &mut action);
             } else {
                 ui.label(tr("No import is running. Add photos in place or choose an earlier catalog."));
             }
@@ -573,134 +710,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 ui.label(tr_format!("{n} imports queued", n = queued.len()));
             }
             ui.separator();
-            if state.legacy_running() {
-                ui.heading(tr("Reading earlier Teststrip catalog"));
-                ui.label(tr("The old database and original files are read only."));
-                if button(ui, "cancelLegacy", "Cancel preview", "Discard the preview without adding photos") {
-                    action = Some(Action::CancelLegacy);
-                }
-            } else if let Some(legacy) = &state.legacy {
-                let v = &legacy.report;
-                ui.heading(if v["preview"] == true { tr("Preview earlier Teststrip decisions") } else { tr("Earlier Teststrip imported") });
-                ui.label(&legacy.path);
-                ui.label(tr_format!(
-                    "{added} added, {changed} updated, {preserved} preserved, {missing} missing, {failed} refused",
-                    added = count(v, "added"),
-                    changed = count(v, "changed"),
-                    preserved = count(v, "preserved"),
-                    missing = count(v, "missing"),
-                    failed = count(v, "failed")
-                ));
-                ui.label(tr_format!(
-                    "{albums} albums and {batches} import batches",
-                    albums = count(v, "albums"),
-                    batches = count(v, "importBatches")
-                ));
-                if v["preview"] == true {
-                    ui.label(tr(if legacy.update {
-                        "Older confirmed decisions may replace current ones."
-                    } else {
-                        "Current decisions are preserved. Only unset fields are filled."
-                    }));
-                    if button(
-                        ui,
-                        "legacyToggle",
-                        if legacy.update { "Keep current decisions" } else { "Preview replacing current decisions" },
-                        "Recalculate the preview with this choice",
-                    ) {
-                        action = Some(Action::Legacy(legacy.path.clone(), !legacy.update, None));
-                    }
-                    if let Some(details) = v["details"].as_array() {
-                        let disclosure = egui::CollapsingHeader::new(tr_format!("Preview entries ({n})", n = count(v, "detailsCount")))
-                            .id_salt("import-legacy-details")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for d in details.iter().take(200) {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(d["action"].as_str().unwrap_or(""));
-                                        ui.label(d["path"].as_str().or_else(|| d["name"].as_str()).unwrap_or(""));
-                                        if let Some(reason) = d["reason"].as_str() {
-                                            ui.colored_label(t.caution, reason);
-                                        }
-                                    });
-                                }
-                            });
-                        register_disclosure(ui, "legacyDisclosure", &disclosure.header_response);
-                    }
-                    if count(v, "detailsCount") > 200 {
-                        ui.label(tr("Showing the first 200 report entries; totals include all records."));
-                    }
-                    if button(ui, "applyLegacy", "Apply preview", "Re-read and apply only if the preview still matches; one undo step") {
-                        action = Some(Action::Legacy(legacy.path.clone(), legacy.update, Some(v.clone())));
-                    }
-                } else {
-                    ui.label(tr("Use Edit > Undo to take back this import. The old catalog and original files were not written."));
-                }
-                if let Some(warnings) = v["warnings"].as_array() {
-                    for w in warnings.iter().take(100) {
-                        ui.colored_label(t.caution, w.as_str().unwrap_or(""));
-                    }
-                }
-            }
+            draw_legacy(ui, state, &t, &mut action);
             ui.separator();
-            ui.heading(tr("Import history"));
-            #[cfg(not(target_arch = "wasm32"))]
-            if state.history_job.is_some() {
-                ui.label(tr("Reading import receipts…"));
-            }
-            if button(ui, "history", "Refresh history", "Read saved import receipts") {
-                action = Some(Action::History(None));
-            }
-            if !state.history.is_empty() {
-                let disclosure = egui::CollapsingHeader::new(tr_format!("Saved imports ({n})", n = state.history.len()))
-                    .id_salt("import-activity-history")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for row in state.history.iter().take(100) {
-                            let id = count(row, "id");
-                            ui.group(|ui| {
-                                ui.label(tr_format!("Import {id}: {status}", id = id, status = tr(row["status"].as_str().unwrap_or(""))));
-                                summary(ui, row);
-                                ui.horizontal_wrapped(|ui| {
-                                    if row["canResume"] == true && button(ui, &format!("resume:{id}"), "Resume", "Continue this interrupted import") {
-                                        action = Some(Action::Command("ingest.resume", json!({"id":id})));
-                                    }
-                                    if row["status"] == "finished"
-                                        && (count(row, "refused") > 0 || count(row, "unreadableFolders") > 0)
-                                        && button(ui, &format!("retry:{id}"), "Retry refused", "Retry only refused files and folders")
-                                    {
-                                        action = Some(Action::Command("ingest.retry", json!({"id":id})));
-                                    }
-                                    if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
-                                        action = Some(Action::History(u32::try_from(id).ok()));
-                                    }
-                                });
-                            });
-                        }
-                    });
-                register_disclosure(ui, "historyDisclosure", &disclosure.header_response);
-            }
-            if let Some(receipt) = &state.receipt {
-                ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
-                summary(ui, receipt);
-                for key in ["refusedFiles", "unreadable"] {
-                    if let Some(items) = receipt[key].as_array() {
-                        for item in items.iter().take(200) {
-                            ui.colored_label(
-                                t.caution,
-                                tr_format!(
-                                    "{path}: {why}",
-                                    path = item["path"].as_str().unwrap_or(""),
-                                    why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
-                                ),
-                            );
-                        }
-                        if items.len() > 200 {
-                            ui.label(tr_format!("{n} more entries in the engine receipt", n = items.len() - 200));
-                        }
-                    }
-                }
-            }
+            draw_history(ui, state, &t, &mut action);
         });
     app.import_shell.open = open;
     if !open {

@@ -242,10 +242,11 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
             if v.early {
                 ui.label(RichText::new(tr(words::EARLY)).small().color(t.text_label));
             }
-            if let (Some(i), Some(_)) = (index, frame) {
-                if best.is_some() && !current_best {
-                    ui.label(RichText::new(format!("{} {} · {}", tr("Frame"), i + 1, tr(words::standing(v, i)))).small().color(t.text_label));
-                }
+            if let (Some(i), Some(_)) = (index, frame)
+                && best.is_some()
+                && !current_best
+            {
+                ui.label(RichText::new(format!("{} {} · {}", tr("Frame"), i + 1, tr(words::standing(v, i)))).small().color(t.text_label));
             }
             if let Some(f) = frame {
                 if let Some(region) = f.region {

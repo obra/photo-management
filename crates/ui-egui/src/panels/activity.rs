@@ -242,10 +242,11 @@ pub(crate) fn cull_dock(app: &mut LightcraftApp, ui: &mut egui::Ui, interactive:
         app.activity_expanded = !app.activity_expanded;
         ui.ctx().request_repaint();
     }
-    if interactive && inspect_import {
-        if let Err(e) = app.run("view.importActivity", json!({})) {
-            app.toast_error(ui.ctx(), e);
-        }
+    if interactive
+        && inspect_import
+        && let Err(e) = app.run("view.importActivity", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
     if interactive && let Some(id) = cancel_id {
         cancel(app, id);

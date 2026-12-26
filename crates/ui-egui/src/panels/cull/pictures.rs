@@ -301,11 +301,11 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             app.cull_view.center = pos2(app.cull_view.center.x.clamp(0.0, 1.0), app.cull_view.center.y.clamp(0.0, 1.0));
         }
         active_ready = tile(app, ui, s.target.photo, area, zoom);
-        if app.cull_view.details {
-            if let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo)) {
-                let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
-                ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
-            }
+        if app.cull_view.details
+            && let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo))
+        {
+            let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
+            ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
         }
     }
     // Do not acknowledge or commit from a paint attempt. The host's actual
