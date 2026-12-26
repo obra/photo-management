@@ -3,6 +3,7 @@ use super::{Mode, State, action, command, contextual};
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
 use egui::{FontId, Rect, RichText, Stroke, StrokeKind, Ui, vec2};
 use lightcraft_catalog::PhotoId;
+use lightcraft_cull::run::Mark;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -37,6 +38,21 @@ fn seen(app: &LightcraftApp, row: &Value) -> usize {
 }
 fn ready(app: &LightcraftApp, row: &Value) -> bool {
     row["onScreen"] == true && !keep(row).is_empty() && !ids(row).is_empty() && seen(app, row) == ids(row).len()
+}
+
+/// The existing decision and a board keep are distinct things. A prior pick
+/// is protected by the engine; a prior reject may have been explicitly chosen
+/// for a new keep, but is still a reject until the page commits.
+fn tile_status(actual: Option<Mark>, selected: bool, proposed: bool, chosen: bool) -> (&'static str, &'static str) {
+    match actual {
+        Some(Mark::Pick) => ("Picked", "Already picked · protected"),
+        Some(Mark::Reject) if selected => ("Reject → Keep", "Previously rejected · keep chosen"),
+        Some(Mark::Reject) => ("Rejected", "Rejected"),
+        Some(Mark::None) if selected && proposed && !chosen => ("Proposed", "Proposed keep"),
+        Some(Mark::None) if selected => ("Keep", "Selected keep"),
+        Some(Mark::None) => ("Undecided", "Undecided · not selected"),
+        None => ("Unknown", "Decision state unavailable"),
+    }
 }
 
 const GAP: f32 = 8.0;
@@ -426,25 +442,22 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
                             if focus {
                                 ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
                             }
-                            let mark = if selected {
-                                if proposed == Some(id) && row["chosen"] != true { tr("Proposed") } else { tr("Keep") }
-                            } else {
-                                tr("Not selected")
+                            let actual = app.session.cull_run.as_ref().and_then(|run| run.run().mark(id));
+                            let (caption, detail) = tile_status(actual, selected, proposed == Some(id), row["chosen"] == true);
+                            let color = match actual {
+                                Some(Mark::Pick) => t.pick,
+                                Some(Mark::Reject) => t.reject,
+                                _ if selected => t.star,
+                                _ => t.text_dim,
                             };
-                            let label = format!("{} · {mark}", f + 1);
-                            let line = crate::widgets::one_line(
-                                ui.painter(),
-                                &label,
-                                FontId::proportional(12.0),
-                                if selected { t.star } else { t.text_dim },
-                                rect.width() - 12.0,
-                            );
-                            ui.painter().galley(rect.left_bottom() + vec2(6.0, -20.0), line, if selected { t.star } else { t.text_dim });
-                            crate::widgets::announce_cell(&response, format!("{} {} · {} · {mark}", tr("Photo"), f + 1, names[f]), selected);
+                            let label = format!("{} · {}", f + 1, tr(caption));
+                            let line = crate::widgets::one_line(ui.painter(), &label, FontId::proportional(12.0), color, rect.width() - 12.0);
+                            ui.painter().galley(rect.left_bottom() + vec2(6.0, -20.0), line, color);
+                            crate::widgets::announce_cell(&response, format!("{} {} · {} · {}", tr("Photo"), f + 1, names[f], tr(detail)), selected);
                             if ui.is_rect_visible(rect) {
                                 crate::widgets::register_response(format!("cull:board:{stop}:{id}"), rect, &response);
                             }
-                            let response = response.on_hover_text(format!("{} · {}", names[f], mark));
+                            let response = response.on_hover_text(format!("{} · {}", names[f], tr(detail)));
                             if super::release_pointer_focus(&response).clicked() && !ui.ctx().will_discard() {
                                 app.cull_view.board_cursor = (row_index, f);
                                 choose(app, id, false);
@@ -706,5 +719,16 @@ mod tests {
         let tiny = contact_sheet(&[1.5], 85.0, 0);
         assert!(tiny.widths.is_empty());
         assert!(!tiny.complete(1));
+    }
+
+    #[test]
+    fn board_labels_distinguish_protected_marks_from_pending_choices() {
+        assert_eq!(tile_status(Some(Mark::Pick), true, true, false), ("Picked", "Already picked · protected"));
+        assert_eq!(tile_status(Some(Mark::Reject), false, false, false).0, "Rejected");
+        assert_eq!(tile_status(Some(Mark::Reject), true, false, true).0, "Reject → Keep");
+        assert_eq!(tile_status(Some(Mark::None), true, true, false).0, "Proposed");
+        assert_eq!(tile_status(Some(Mark::None), true, true, true).0, "Keep");
+        assert_eq!(tile_status(Some(Mark::None), false, false, false).0, "Undecided");
+        assert_eq!(tile_status(None, true, true, false).0, "Unknown");
     }
 }
