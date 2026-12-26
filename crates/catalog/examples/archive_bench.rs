@@ -4,13 +4,14 @@
 //! ```text
 //! cargo run --release -p lightcraft-catalog --example archive_bench -- <new scratch dir> [photos=1000000] [own-wb] [queries]
 //! archive_bench <unused new path> [photos=1000000] mutations
+//! archive_bench <unused new path> [photos=1000000] cold-queries
 //! archive_bench <scratch dir> open
 //! archive_bench <new scratch dir> legacy-create [photos=1000000]
 //! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
 //! The full benchmark creates a new scratch directory and removes it on completion; it refuses an existing directory.
-//! `queries` and `mutations` leave out saving and opening and do not touch the named directory. Prints one
+//! `queries`, `mutations` and `cold-queries` leave out saving and opening and do not touch the named directory. Prints one
 //! `bench <name> <wall ms> <thread ms>` line per measurement and
 //! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
@@ -282,16 +283,24 @@ fn main() -> Res<()> {
     let mut own_wb = false;
     let mut only_queries = false;
     let mut mutation_breakdown = false;
+    let mut cold = false;
     for mode in args {
         match mode.as_str() {
             "own-wb" => own_wb = true,
             "queries" => only_queries = true,
             "mutations" => mutation_breakdown = true,
+            "cold-queries" => cold = true,
             _ => return Err(format!("unknown benchmark mode: {mode}").into()),
         }
     }
     if n == 0 {
         return Err("the benchmark requires at least one photo".into());
+    }
+    if cold {
+        if only_queries || mutation_breakdown || n > 1_000_000 || dir.exists() {
+            return Err("cold-queries requires an unused path, 1..=1000000 photos and no other benchmark mode".into());
+        }
+        return cold_queries(&generated(n, own_wb)?);
     }
     if mutation_breakdown {
         if only_queries || n > 1_000_000 || dir.exists() {
@@ -458,6 +467,25 @@ fn mutations(cat: &mut Catalog) -> Res<()> {
     assert_eq!(snapshot.photo(selected).ok_or("snapshot missing fixture")?.flag, old);
     once("mutation_large_album_snapshot_drop", || drop(snapshot));
     mem("mutation_end");
+    Ok(())
+}
+
+/// A single fixture supplies five independently cold catalog clones. Measure
+/// whole-photo traversals separately from metadata-column and listing construction.
+/// No new on-disk catalog and no fixture regeneration between samples.
+fn cold_queries(cat: &Catalog) -> Res<()> {
+    let all = Filter::default();
+    let sort = Sort::default();
+    for i in 0..5 {
+        let id_sum = once(&format!("cold_photo_scan_{i}"), || cat.photos().map(|p| std::hint::black_box(p.id.0)).sum::<u64>());
+        assert_eq!(id_sum, once(&format!("cold_reverse_scan_{i}"), || cat.photos_before(None).map(|p| std::hint::black_box(p.id.0)).sum::<u64>()));
+        let snapshot = cat.clone();
+        assert_eq!(cat.len(), once(&format!("cold_count_{i}"), || snapshot.count(&all)));
+        drop(snapshot);
+        let snapshot = cat.clone();
+        let listing = once(&format!("cold_listing_{i}"), || Listing::of(&snapshot, all.clone(), sort, false));
+        assert_eq!(listing.photos().len(), cat.len());
+    }
     Ok(())
 }
 
