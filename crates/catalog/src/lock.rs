@@ -177,6 +177,21 @@ impl LibraryLock {
         self.held
     }
 
+    /// A native operation that moves original files must also prove that the named
+    /// lock entry in its pinned directory still refers to the open, locked inode.
+    /// A replaced lock pathname or a copied owner note is not an exclusive lock.
+    /// The caller opens `candidate` descriptor-relative, without following links.
+    #[cfg(unix)]
+    pub fn matches_locked_file(&self, candidate: &File) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if !self.held {
+            return false;
+        }
+        let Some(held) = self.file.as_ref().and_then(|f| f.metadata().ok()) else { return false };
+        let Ok(named) = candidate.metadata() else { return false };
+        held.is_file() && named.is_file() && held.nlink() == 1 && named.nlink() == 1 && held.dev() == named.dev() && held.ino() == named.ino()
+    }
+
     /// Not held because `catalog.lock` is a link, a folder or anything else that isn't a regular file
     /// (issue #2552), rather than because the file system can't lock: removing it fixes it.
     pub fn refused_entry(&self) -> bool {

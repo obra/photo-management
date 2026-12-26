@@ -373,10 +373,26 @@ pub enum Op {
     SetLibrarySettings {
         settings: LibrarySettings,
     },
+    /// Catalog-local compare-and-set of automatic XMP's desired mirror state.
+    /// Engine-internal: never an independent user undo step. An obsolete receipt
+    /// is a no-op and cannot acknowledge a later edit.
+    SetXmpIntent {
+        id: PhotoId,
+        expected: Option<XmpIntent>,
+        value: Option<XmpIntent>,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
     },
+}
+
+/// A pending generation remains until the exact corresponding write is acknowledged.
+/// The clean tombstone retains the last generation across restart and compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XmpIntent {
+    pub version: u64,
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -384,6 +400,8 @@ pub struct Catalog {
     photos: photo_map::PhotoMap,
     albums: BTreeMap<AlbumId, Album>,
     next_photo: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    xmp_intents: Arc<BTreeMap<PhotoId, XmpIntent>>,
     next_album: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stacks: BTreeMap<StackId, Stack>,
@@ -773,6 +791,50 @@ impl Catalog {
     }
 
     // ---- reads
+
+    /// Prepare an intent operation from the current state, to be applied and
+    /// journaled *in the same Batch record* as the metadata edit. The caller
+    /// serializes preparation with other catalog changes.
+    pub fn queue_xmp(&self, id: PhotoId) -> Result<Op> {
+        self.photo(id).ok_or(CatalogError::NoPhoto(id))?;
+        let expected = self.xmp_intents.get(&id).copied();
+        let version =
+            expected.map_or(0, |v| v.version).checked_add(1).ok_or_else(|| CatalogError::Invalid("XMP intent generation exhausted".into()))?;
+        Ok(Op::SetXmpIntent { id, expected, value: Some(XmpIntent { version, pending: true }) })
+    }
+
+    /// A successful mirror write can clear only the precise pending generation
+    /// that it wrote. Repeating or delivering an old receipt is harmless.
+    pub fn ack_xmp(id: PhotoId, version: u64) -> Op {
+        Op::SetXmpIntent { id, expected: Some(XmpIntent { version, pending: true }), value: Some(XmpIntent { version, pending: false }) }
+    }
+
+    /// Restoring metadata is not an instruction to publish historical sidecar
+    /// writes. Keep the greatest generation of either state as a clean tombstone
+    /// in the restored snapshot, so no prior receipt can match a future request.
+    pub(crate) fn retire_xmp_for_restore(&mut self, current: &Catalog) {
+        if self.xmp_intents.is_empty() && current.xmp_intents.is_empty() {
+            return;
+        }
+        let intents = Arc::make_mut(&mut self.xmp_intents);
+        for intent in intents.values_mut() {
+            intent.pending = false;
+        }
+        for (id, old) in current.xmp_intents.iter() {
+            let intent = intents.entry(*id).or_insert(XmpIntent { version: old.version, pending: false });
+            intent.version = intent.version.max(old.version);
+        }
+    }
+
+    pub fn xmp_pending(&self, id: PhotoId) -> Option<u64> {
+        self.xmp_intents.get(&id).filter(|v| v.pending).map(|v| v.version)
+    }
+
+    /// Raw outbox entries are library-local. A worker must resolve each photo
+    /// against the current catalog and refuse vanished, virtual or moved targets.
+    pub fn pending_xmp(&self) -> impl Iterator<Item = (PhotoId, u64)> + '_ {
+        self.xmp_intents.iter().filter(|(_, v)| v.pending).map(|(id, v)| (*id, v.version))
+    }
 
     pub fn photo(&self, id: PhotoId) -> Option<&Arc<Photo>> {
         self.photos.get(&id)
@@ -1279,6 +1341,19 @@ impl Catalog {
     ///
     /// Refused, too, when a number in it isn't one: it could be saved, but the library not read again.
     pub fn apply_new(&mut self, op: Op) -> Result<Op> {
+        // An outbox inverse belongs only to rollback of an *uncommitted* system
+        // transaction. Putting it in user history could rewind the generation,
+        // allowing a late receipt to acknowledge a different edit (ABA).
+        fn has_xmp_intent(op: &Op) -> bool {
+            match op {
+                Op::SetXmpIntent { .. } => true,
+                Op::Batch { ops } => ops.iter().any(has_xmp_intent),
+                _ => false,
+            }
+        }
+        if has_xmp_intent(&op) {
+            return Err(CatalogError::Invalid("XMP intents are system operations, not user undo history".into()));
+        }
         if shared::has_no_number(&op) {
             return Err(CatalogError::Invalid("a number in this change isn't one, so nothing was changed".into()));
         }
@@ -1389,7 +1464,9 @@ impl Catalog {
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } | Op::SetStopHint { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetFileFacts { .. } => self.changes.now = Aspects::FILE,
-            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetXmpIntent { .. } => {
+                self.changes.now = Aspects::NONE
+            }
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1840,6 +1917,24 @@ impl Catalog {
                 }
                 Op::SetLibrarySettings { settings: old }
             }
+            Op::SetXmpIntent { id, expected, value } => {
+                let actual = self.xmp_intents.get(&id).copied();
+                if actual == expected {
+                    match value {
+                        Some(value) => Arc::make_mut(&mut self.xmp_intents).insert(id, value),
+                        None => Arc::make_mut(&mut self.xmp_intents).remove(&id),
+                    };
+                    Op::SetXmpIntent { id, expected: value, value: actual }
+                } else if matches!((expected, value),
+                    (Some(from), Some(to)) if from.pending && !to.pending && from.version == to.version)
+                {
+                    // Retried/late acknowledgment: safe no-op. A stale *queue*
+                    // must instead reject its whole enclosing metadata batch.
+                    Op::Batch { ops: Vec::new() }
+                } else {
+                    return Err(CatalogError::Invalid("XMP intent preparation is stale".into()));
+                }
+            }
             Op::Batch { ops } => {
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
@@ -2173,6 +2268,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetBrowsed { .. }
         | Op::SetKeyword { .. }
         | Op::SetFolderRecord { .. }
+        | Op::SetXmpIntent { .. }
         | Op::SetLibrarySettings { .. } => false,
     }
 }

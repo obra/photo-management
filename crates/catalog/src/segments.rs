@@ -661,6 +661,7 @@ fn tables_of(catalog: &Catalog) -> Catalog {
         photos: _,
         albums,
         next_photo,
+        xmp_intents,
         next_album,
         stacks,
         next_stack,
@@ -680,6 +681,7 @@ fn tables_of(catalog: &Catalog) -> Catalog {
     Catalog {
         albums: albums.clone(),
         next_photo: *next_photo,
+        xmp_intents: xmp_intents.clone(),
         next_album: *next_album,
         stacks: stacks.clone(),
         next_stack: *next_stack,
