@@ -337,8 +337,12 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
         let parent_id = Identity::file(&parent)?;
         let fd = regular(&parent, &name)?.ok_or_else(|| err("original absent"))?;
         let fact = Fact::of(&fd)?;
-        if fact.identity.dev != shelf_id.dev || parent_id.dev != shelf_id.dev || !seen.insert((fact.identity.dev, fact.identity.ino)) {
-            return Err(err("cross-filesystem or aliased original"));
+        if fact.length == 0
+            || fact.identity.dev != shelf_id.dev
+            || parent_id.dev != shelf_id.dev
+            || !seen.insert((fact.identity.dev, fact.identity.ino))
+        {
+            return Err(err("empty, cross-filesystem or aliased original"));
         }
         check_references(f, &fact)?;
         siblings(&path, &selected)?;
@@ -350,7 +354,7 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
     at.validate(&p, &key)?;
     publish(&at.shelf, &format!("{key}.prepared.json"), &p)?;
     Ok(
-        json!({"plan":key,"draft":p.draft,"executable":true,"destination":at.path.join(DIRECTORY).join(format!("{key}.quarantine")),"note":"Same-filesystem managed-file quarantine only. Catalog records retain original paths; use the receipt to put files back. No space reclaimed."}),
+        json!({"plan":key,"draft":p.draft,"executable":true,"reclaimableBytes":null,"destination":at.path.join(DIRECTORY).join(format!("{key}.quarantine")),"note":"Same-filesystem managed-file quarantine only. Catalog records retain original paths; use the receipt to put files back. No space reclaimed."}),
     )
 }
 
@@ -367,6 +371,20 @@ fn status(at: &Opened, p: &Prepared, q: &File) -> Value {
         json!({"source":e.source,"quarantine":at.path.join(DIRECTORY).join(format!("{}.quarantine",p.id)).join(&e.dest),"status":state,"bytes":e.fact.length})
     }).collect();
     json!({"receipt":p.id,"files":files,"note":"Locations observed by inode and metadata, not cryptographic verification. Catalog paths unchanged. No bytes reclaimed."})
+}
+fn result_after(s: &Session, at: &Opened, r: &Receipt, q: &File, failure: Option<String>) -> Value {
+    let validated = at.check(s).and_then(|()| {
+        if Identity::file(&at.quarantine(&r.plan.id)?)? != r.quarantine_id {
+            return Err(err("quarantine no longer at its recorded path"));
+        }
+        Ok(())
+    });
+    if let Err(e) = validated {
+        return json!({"receipt":r.plan.id,"error":e.to_string(),"earlierError":failure,"note":"The library or quarantine location changed. Restore the original library folder; no guessed recovery was attempted."});
+    }
+    let mut report = status(at, &r.plan, q);
+    report["error"] = json!(failure);
+    report
 }
 pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
     ready(s)?;
@@ -418,9 +436,7 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
             s.media.availability.invalidate(path);
         }
     }
-    let mut report = status(&at, &r.plan, &q);
-    report["error"] = json!(failure);
-    Ok(report)
+    Ok(result_after(s, &at, &r, &q, failure))
 }
 pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
     ready(s)?;
@@ -463,9 +479,7 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
             s.media.availability.invalidate(path);
         }
     }
-    let mut report = status(&at, &r.plan, &q);
-    report["error"] = json!(failure);
-    Ok(report)
+    Ok(result_after(s, &at, &r, &q, failure))
 }
 pub(crate) fn receipts(s: &Session) -> Result<Value> {
     let at = Opened::new(s)?;
