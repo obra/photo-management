@@ -331,7 +331,7 @@ fn source_mismatch(app: &LightcraftApp) -> bool {
         return false;
     };
     let s = &app.session;
-    if !run.pair_mode_matches(s.catalog.settings().pairs) {
+    if !run.pair_scope_matches(&s.catalog) {
         return true;
     }
     let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
@@ -450,7 +450,7 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
 
 pub(crate) fn commit_return(app: &mut LightcraftApp) {
     if source_mismatch(app) {
-        let _ = enter(app, &json!({"sourceOnly":true}));
+        let _ = enter(app, &json!({"sourceOnly":true,"restart":true}));
         return;
     }
     match app.cull_view.mode {
@@ -534,10 +534,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         app.cull_view.displayed_ready = false;
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            ui.heading(tr("Source or filters changed"));
+            let pairing_changed = app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog));
+            ui.heading(tr(if pairing_changed { "Exposure grouping changed" } else { "Source or filters changed" }));
             ui.label(tr("Start a run from the new source. Your previous decisions are kept."));
             if button(ui, "Cull this source", "Start a new run (Return)") {
-                let _ = enter(app, &json!({"sourceOnly":true}));
+                let _ = enter(app, &json!({"sourceOnly":true,"restart":true}));
             }
             if button(ui, "Back to grid", "Return to the library") {
                 app.cull_view.mode = Mode::Stage;

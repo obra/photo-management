@@ -162,6 +162,41 @@ fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
 }
 
 #[test]
+fn late_companion_requires_explicit_fresh_cull_and_preserves_decisions() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-late-pair");
+    let mut app = lib.app();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p
+    };
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "LATE.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    let serial = app.session.cull_run.as_ref().unwrap().serial;
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(make(jpeg, "LATE.JPG", "JPEG", MediaKind::Image)) }).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(super::source_mismatch(&h.app));
+    assert!(h.painted_text().iter().any(|s| s.contains("Exposure grouping changed")));
+    super::action(&mut h.app, "cull.reject", json!({}));
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    key(&mut h, "Enter");
+    assert_ne!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert!(!super::source_mismatch(&h.app));
+    assert!([raw, jpeg].iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
 fn changing_filter_does_not_decide_in_the_old_frozen_run() {
     let lib = SyntheticLibrary::new("cull-filter-guard");
     let mut app = lib.app();
