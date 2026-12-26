@@ -1267,6 +1267,9 @@ fn apply_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
     for id in &ids {
         let ph = s.catalog.photo(*id).expect("reviewed library record");
         ops.push(relink_op(*id, &path));
+        // The person's choice identifies a location, not the bytes previously imported.
+        // In particular, never let a different path inherit a qualified managed Copy stamp.
+        ops.push(Op::SetFileFacts { id: *id, modified: None, quick_hash: None, content_hash: None });
         if !convert::converted_dng(&s.catalog, ph) {
             // Neither the explicit location nor metadata identifies the file's camera recipe.
             ops.extend(convert::forget_fuji_recipe_op(ph));
@@ -1274,13 +1277,19 @@ fn apply_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, ids.iter().copied()));
     // No member outside the explicit selection participates, even if it is a virtual-copy relative.
-    // One catalog transaction, no filesystem moves and no sidecar writes on apply/undo/redo.
+    // One catalog transaction (catalog rollback on failure), no filesystem moves and no sidecar writes on apply/undo/redo.
     s.grouped_relink_plan = None;
-    s.commit_keeping_wb(GROUP_RELINK_LABEL, Op::Batch { ops })?;
-    s.skip_auto_write = true;
-    if let Some(step) = s.undo.last_mut() {
-        step.leave_sidecars = true;
+    let commits = s.commits();
+    let committed = s.commit_keeping_wb(GROUP_RELINK_LABEL, Op::Batch { ops });
+    // A fully refused batch has no undo entry; a partly applied failure does.
+    // As for photo.relink, mark the latter too, so recovery Undo never writes sidecars.
+    if s.commits() != commits {
+        s.skip_auto_write = true;
+        if let Some(step) = s.undo.last_mut() {
+            step.leave_sidecars = true;
+        }
     }
+    committed?;
     for id in &ids {
         s.media.forget(*id);
     }
