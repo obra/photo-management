@@ -1082,14 +1082,24 @@ fn grouped_cull_protects_existing_companion_picks() {
         p.flag = flag;
         p
     };
-    s.catalog.apply(Op::Batch { ops: vec![
-        Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
-        Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
-        Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
-    ] }).unwrap();
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
     assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::Pick);
     assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject, "grouping never writes the flags");
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    assert!(s.cull_flags([(raw.0, Mark::Reject)], "Explicit reject").unwrap());
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Reject);
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
     assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
     s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::None }).unwrap();
     assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::None, "one undecided file is not a rejected exposure");

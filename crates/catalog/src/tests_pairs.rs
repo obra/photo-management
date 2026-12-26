@@ -172,9 +172,9 @@ fn a_list_follows_the_pairs() {
     assert_eq!(list.photos().len(), 40);
 }
 
-/// Until engine gestures carry companions, creating a library must not hide a JPEG.
+/// Unconfigured in-memory and legacy/omitted settings preserve the separate-file default.
 #[test]
-fn a_new_library_shows_both_files() {
+fn unconfigured_catalog_preserves_legacy_default() {
     let mut c = Catalog::new();
     c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(file(1, "DSC_1.NEF")) }, Op::AddPhoto { photo: Box::new(file(2, "DSC_1.JPG")) }] })
         .unwrap();
@@ -204,7 +204,8 @@ fn only_new_journals_start_with_pairs_enabled() {
 
     let mut legacy = MemStore::new();
     let ordinary = Catalog::new();
-    let snapshot = format!(r#"{{"format":"{}","version":{},"seq":0,"catalog":{}}}"#, crate::journal::FORMAT, crate::journal::VERSION, ordinary.to_snapshot());
+    let snapshot =
+        format!(r#"{{"format":"{}","version":{},"seq":0,"catalog":{}}}"#, crate::journal::FORMAT, crate::journal::VERSION, ordinary.to_snapshot());
     Store::write_atomic(&mut legacy, "catalog.snap", snapshot.as_bytes()).unwrap();
     let (_, reopened, report) = Journal::open(Box::new(legacy)).unwrap();
     assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to regroup");

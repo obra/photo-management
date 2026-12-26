@@ -333,11 +333,18 @@ fn source_mismatch(app: &LightcraftApp) -> bool {
     let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
         return false;
     };
+    let s = &app.session;
+    if source["pairMode"].as_bool().unwrap_or(false) != s.catalog.settings().pairs {
+        return true;
+    }
     if source.get("source").is_none() {
         return false;
     }
-    let s = &app.session;
-    source != json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
+    let mut current = json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow});
+    if s.catalog.settings().pairs {
+        current["pairMode"] = json!(true);
+    }
+    source != current
 }
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     if source_mismatch(app) {

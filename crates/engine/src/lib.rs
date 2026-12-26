@@ -1676,11 +1676,6 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
-                Op::SetLibrarySettings { settings } if settings.pairs != pairs_before => {
-                    if self.cull_run.as_ref().is_some_and(|run| run.run().counts().to_go() > 0) {
-                        return Err(EngineError::Other("Finish the open Cull run before changing RAW+JPEG pairing, including undo or redo.".into()));
-                    }
-                }
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
                     // A change to file facts alone leaves the faces from the same bytes usable.

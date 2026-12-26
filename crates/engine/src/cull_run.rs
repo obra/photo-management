@@ -53,11 +53,22 @@ struct TasteInput {
 }
 
 pub(crate) fn mark(catalog: &Catalog, key: u64) -> Mark {
-    match catalog.photo(PhotoId(key)).map(|p| p.flag) {
-        Some(Flag::Pick) => Mark::Pick,
-        Some(Flag::Reject) => Mark::Reject,
-        _ => Mark::None,
+    // A hidden JPEG pick is still the photographer's pick: protect it from
+    // an automatic rejection when keeping another frame. A group is rejected
+    // only when every member is rejected. Explicit decisions still apply to
+    // the exposure as a whole and can be undone to the independent old flags.
+    let lead = catalog.shown_for(PhotoId(key));
+    let flags = std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).filter_map(|id| catalog.photo(id).map(|p| p.flag));
+    let mut all_reject = true;
+    let mut any = false;
+    for flag in flags {
+        any = true;
+        if flag == Flag::Pick {
+            return Mark::Pick;
+        }
+        all_reject &= flag == Flag::Reject;
     }
+    if any && all_reject { Mark::Reject } else { Mark::None }
 }
 
 pub(crate) fn flag(mark: Mark) -> Flag {
