@@ -500,14 +500,14 @@ mod tests {
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("thumb:{original}"),"button":"right"}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:contextRelinkGroup")));
-        let menu_row = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "button:contextRelinkGroup").unwrap().1;
+        let menu_row = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "button:contextRelinkGroup").map(|(_, rect)| *rect);
         let screen = h.view.ctx.content_rect();
         // On a compact viewport, the existing context menu scrolls to its later rows.
-        if !screen.contains_rect(menu_row(&h)) {
-            let x = menu_row(&h).center().x;
+        if !menu_row(&h).is_some_and(|r| r.is_positive() && screen.contains_rect(r)) {
+            let x = menu_row(&h).expect("context menu row was registered").center().x;
             h.request("ui.move", json!({"x":x,"y":screen.bottom()-100.0}), SETTLE);
             h.request("ui.scroll", json!({"dy":-500.0}), SETTLE);
-            assert!(h.step_until(SETTLE, |h| screen.contains_rect(menu_row(h))));
+            assert!(h.step_until(SETTLE, |h| menu_row(h).is_some_and(|r| r.is_positive() && screen.contains_rect(r))));
         }
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:contextRelinkGroup"}), SETTLE)["ok"], true);
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
