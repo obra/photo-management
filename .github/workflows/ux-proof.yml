@@ -86,6 +86,7 @@ jobs:
           key: dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             dot-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
+            dot-desktop-check-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.release }}-${{ steps.rust.outputs.commit }}-${{ hashFiles('Cargo.lock') }}-
       - name: Check source and test targets before compiling binaries
         shell: bash
         run: |
@@ -134,68 +135,19 @@ jobs:
         run: |
           set -euo pipefail
           bundle="$RUNNER_TEMP/teststrip-prebuilt"
-          # xtask's existing --build-tests collects Cargo's exact test executables and a
-          # package-relative manifest. Build xtask separately so the downloaded bundle can
-          # execute its shards without Cargo, Rustup, or access to any dependency registry.
-          # The git checkout is available after the successful source check.
-          # Verify the exact compiler and Cargo from that dependency's cwd,
-          # where its own toolchain pin previously caused incompatible artifacts.
-          egui_checkout="$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -mindepth 3 -maxdepth 3 -path '*/egui-*/*/rust-toolchain*' -print -quit)"
-          test -n "$egui_checkout"
-          expected_rustc="$("$RUSTC" -Vv)"
-          expected_cargo="$("$REAL_CARGO" -V)"
-          (
-            cd "$(dirname "$egui_checkout")"
-            test "$(rustc -Vv)" = "$expected_rustc"
-            test "$(cargo -V)" = "$expected_cargo"
-            test "$(rustup which rustc)" = "$RUSTC"
-            test "$(rustup which cargo)" = "$REAL_CARGO"
-            rustc -Vv
-            cargo -V
-          )
-          "$REAL_CARGO" build --locked -p xtask
-          export CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/xtask"
-          # xtask itself asks Cargo for metadata/test targets. Apply --locked to those
-          # invocations too, rather than allowing a dependency resolution change in CI.
-          cat > "$RUNNER_TEMP/cargo-locked" <<'WRAPPER'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          case "${1:-}" in
-            metadata|test|build) exec "$REAL_CARGO" "$@" --locked ;;
-            *) exec "$REAL_CARGO" "$@" ;;
-          esac
-          WRAPPER
-          chmod 700 "$RUNNER_TEMP/cargo-locked"
-          CARGO="$RUNNER_TEMP/cargo-locked" target/debug/xtask ci --build-tests "$bundle" --target x86_64-unknown-linux-gnu \
-            -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog
-          mkdir -p "$bundle/runner"
-          cp target/debug/xtask "$bundle/runner/xtask"
-          test -s "$bundle/tests.json"
-          # Require the actual ordinary CLI (used for snapshots) and the UI
-          # unit/integration test harnesses, not just a successful build exit.
-          python3 - "$bundle" <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-          bundle = pathlib.Path(sys.argv[1])
-          manifest = json.loads((bundle / "tests.json").read_text())
-          expected_packages = {"lightcraft-cli", "lightcraft-ui-egui", "lightcraft-engine", "lightcraft-catalog"}
-          if set(manifest["test_targets"]) != expected_packages:
-              raise SystemExit("unexpected package scope in UX proof manifest")
-          required = {"lightcraft-ui-egui/lib/lightcraft_ui_egui", "lightcraft-ui-egui/test/it", "lightcraft-engine/lib/lightcraft_engine", "lightcraft-catalog/lib/lightcraft_catalog"}
-          by_key = {item["key"]: item["exe"] for item in manifest["binaries"]}
-          names = [manifest["bins"]["teststrip-cli"]]
-          for key in required:
-              if key not in by_key:
-                  raise SystemExit(f"missing actual test harness: {key}")
-              names.append(by_key[key])
-          for name in names:
-              executable = bundle / "bin" / name
-              if pathlib.Path(name).name != name or not executable.is_file() or not os.access(executable, os.X_OK):
-                  raise SystemExit(f"required UX proof executable missing: {name}")
-          print("Bundled", len(manifest["binaries"]), "CLI/UI/engine/catalog test executables and ordinary CLI")
-          PY
+          # One shared feature graph, selected linked harnesses only (not a full workspace shard).
+          # Keep separate diagnostics even when Actions' job-log endpoint is temporarily unavailable.
+          diagnostics="$RUNNER_TEMP/focused-build-diagnostics"
+          mkdir -p "$diagnostics"
+          {
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            free -m
+            "$REAL_CARGO" build --locked -p xtask
+            python3 .github/scripts/focused-proof.py "$bundle" "$diagnostics"
+            mkdir -p "$bundle/runner"
+            cp target/debug/xtask "$bundle/runner/xtask"
+            test -s "$bundle/tests.json"
+          } 2>&1 | tee "$diagnostics/build.log"
           du -sh "$bundle"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           {
@@ -205,6 +157,7 @@ jobs:
             cat /etc/os-release
             ldd --version
             printf '\nCargo test profile: opt-level=1; debug=0\n'
+            printf 'Focused native runtime proof: lib and integration it, not full CI shard coverage\n'
           } > "$bundle/build-info.txt"
           # Native shared-library dependencies may differ from the build host. List them
           # explicitly so the target can diagnose an unavailable library without guessing.
@@ -222,3 +175,10 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: teststrip-focused-build-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/focused-build-diagnostics
+          retention-days: 1
+          if-no-files-found: ignore
