@@ -569,8 +569,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
             .exact_size(if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 })
             .frame(frame)
             .show(ui, |ui| bottom(app, ui, &s));
-        let rail_width = if ui.available_width() < 950.0 { 140.0 } else { 184.0 };
-        let read_width = if ui.available_width() < 950.0 { 220.0 } else { 292.0 };
+        // Keep both inspection rails while leaving the photograph dominant.
+        // The original threshold kept the wide rails on 1025/1100px desktop
+        // windows, reducing the actual canvas to roughly half the window.
+        let compact = ui.available_width() < 1200.0;
+        let rail_width = if compact { 140.0 } else { 184.0 };
+        let read_width = if compact { 220.0 } else { 292.0 };
         egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
         if app.cull_view.reads && ui.available_width() > read_width + 300.0 {
             egui::Panel::right("cull-reads").exact_size(read_width).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
