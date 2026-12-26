@@ -1,0 +1,234 @@
+//! The stops kept up to date, and what is counted of them, beside the ones made anew from the photos themselves.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use chrono::{NaiveDate, NaiveDateTime};
+use lightcraft_cull::Key;
+use lightcraft_cull::stops::{Hint, Shot, Stops, looks_alike, split};
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+
+use super::*;
+use crate::columns::ROWS;
+use crate::columns::tests::{Dice, filter, library, op};
+use crate::tallies::{DayTally, Tallies};
+use crate::tally::AlbumTally;
+use crate::tests_pairs::time_parts;
+
+/// The capture time in milliseconds, and whether it says the second.
+fn at_ms(p: &Photo) -> Option<(i64, bool)> {
+    let captured = p.captured.as_deref()?.trim();
+    let parts = time_parts(Some(captured));
+    let part = |i: usize, none: u32| parts.get(i).copied().unwrap_or(none);
+    let year = parts.first().filter(|_| captured.len() >= 4 && !(parts[0] == 0 && parts.len() == 1))?;
+    // (a day the month doesn't have is so many days after its first)
+    let day = NaiveDate::from_ymd_opt(*year as i32, part(1, 1), 1)? + chrono::Days::new(u64::from(part(2, 1)) - 1);
+    let time: NaiveDateTime = day.and_hms_opt(part(3, 0), part(4, 0), part(5, 0))?;
+    let fraction: String = captured.get(20..).unwrap_or_default().chars().take_while(char::is_ascii_digit).chain("000".chars()).take(3).collect();
+    let ms = if parts.len() == 6 && captured[19..].starts_with('.') { fraction.parse().unwrap() } else { 0 };
+    Some((time.and_utc().timestamp_millis() + ms, parts.len() == 6))
+}
+
+/// The number `kept` for `text`, which no other text has.
+fn numbered(numbers: &mut HashMap<String, u32>, texts: &mut HashMap<u32, String>, text: String, kept: u32) -> u32 {
+    assert_eq!(texts.entry(kept).or_insert_with(|| text.clone()), &text);
+    assert_eq!(*numbers.entry(text).or_insert(kept), kept);
+    kept
+}
+
+/// The facts of the photos the library shows, read from the photos. Only which number stands for a camera and a folder is
+/// the columns' to say: photos of two of them taken in one moment go in the order of those.
+fn shots(c: &Catalog) -> Vec<Shot> {
+    let photos: Vec<&Arc<Photo>> = c.photos().filter(|p| p.in_library() && c.companion_of(p.id).is_none()).collect();
+    let shown = |id: &PhotoId| photos.iter().any(|p| p.id == *id);
+    let stack_of = |id: PhotoId| c.stacks().find(|s| s.photos.contains(&id)).map(|s| s.id);
+    let columns = c.columns();
+    let (mut bodies, mut folders) = (<(HashMap<_, _>, HashMap<_, _>)>::default(), <(HashMap<_, _>, HashMap<_, _>)>::default());
+    let mut shot = |p: &Photo| {
+        let row = columns.row_of(p.id).and_then(|row| columns.chunks[row / ROWS].row(row % ROWS)).unwrap();
+        let time = at_ms(p);
+        let serial = p.meta.serial_number.trim().to_lowercase();
+        let model = format!("{} {}", p.meta.make.trim(), p.meta.camera.trim()).to_lowercase();
+        let body = if serial.trim_matches('0').is_empty() { format!("model {model}") } else { format!("serial {serial}") };
+        let folder = match &p.source {
+            Source::File { path } => crate::query::folder_key(&path[..path.rfind(['/', '\\']).map_or(0, |at| at + 1)]),
+            _ => String::new(),
+        };
+        let stem = p.file_name.rsplit_once('.').map_or(&*p.file_name, |(stem, _)| stem);
+        let digits = stem.split(|c: char| !c.is_ascii_digit()).rfind(|run| !run.is_empty());
+        let hand = stack_of(p.id).filter(|stack| photos.iter().filter(|o| shown(&o.id) && stack_of(o.id) == Some(*stack)).count() > 1);
+        Shot {
+            key: p.id.0,
+            at_ms: time.map(|(at, _)| at),
+            body: numbered(&mut bodies.0, &mut bodies.1, format!("{:?} {body}", p.kind == MediaKind::Video), row.body),
+            folder: numbered(&mut folders.0, &mut folders.1, folder, columns.folders.first(row.folder)),
+            number: digits.map(|run| run[run.len().saturating_sub(9)..].parse().unwrap()),
+            bias_thirds: p.meta.exposure_bias.map(|b| (b * 3.0).round() as i8),
+            hint: match p.stop_hint {
+                StopHint::Break => Hint::Break,
+                StopHint::Join => Hint::Join,
+                StopHint::None if time.is_some_and(|(_, to_the_second)| !to_the_second) => Hint::Break,
+                StopHint::None => Hint::None,
+            },
+            hand: hand.map(|stack| stack.0 as u32),
+        }
+    };
+    photos.iter().map(|p| shot(p)).collect()
+}
+
+fn frames(stops: &Stops) -> Vec<Vec<Key>> {
+    (0..stops.len()).map(|i| stops.frames(i).to_vec()).collect()
+}
+
+fn anew(c: &Catalog, hashes: &HashMap<PhotoId, u64>) -> Stops {
+    let alike = |a, b| Some(looks_alike(*hashes.get(&PhotoId(a))?, *hashes.get(&PhotoId(b))?));
+    split(&shots(c), &c.settings().stop_rules(), &alike)
+}
+
+/// The stops kept are the ones the photos make now, and their number stays as long as they do.
+pub(crate) fn stops_agree(c: &Catalog) -> std::result::Result<(), TestCaseError> {
+    let anew = anew(c, &HashMap::new());
+    prop_assert_eq!(frames(&c.stops()), frames(&anew));
+    for p in c.photos() {
+        prop_assert_eq!(c.stop_of(p.id), anew.stop_of(p.id.0));
+    }
+    Ok(())
+}
+
+/// What is counted of a list and by its days is what going through its photos counts.
+pub(crate) fn tallies_agree(c: &Catalog, views: &[(Filter, Sort)]) -> std::result::Result<(), TestCaseError> {
+    for pair in views.windows(2) {
+        let [(source, _), (shown, _)] = pair else { continue };
+        let photos = c.query(shown, &Sort::default());
+        let flagged = |flag| photos.iter().filter(|id| c.photo(**id).is_some_and(|p| p.flag == flag)).count();
+        let stops = c.stops();
+        let mut in_stops: BTreeMap<usize, usize> = BTreeMap::new();
+        photos.iter().filter_map(|id| stops.stop_of(id.0)).for_each(|stop| *in_stops.entry(stop).or_default() += 1);
+        let asked = Tallies {
+            photos: photos.len(),
+            stacks: in_stops.values().filter(|n| **n > 1).count(),
+            picked: flagged(Flag::Pick),
+            rejected: flagged(Flag::Reject),
+            undecided: flagged(Flag::None),
+            hidden: c.query(source, &Sort::default()).iter().filter(|id| !photos.contains(id)).count(),
+        };
+        prop_assert_eq!(c.tallies(source, shown), asked, "{:?} in {:?}", shown, source);
+
+        let mut days: BTreeMap<Option<NaiveDate>, (usize, usize)> = BTreeMap::new();
+        for p in photos.iter().filter_map(|id| c.photo(*id)) {
+            let parts = time_parts(p.captured.as_deref());
+            let day = if let [y, m, d, ..] = parts[..] { NaiveDate::from_ymd_opt(y as i32, m, d) } else { None };
+            let of = days.entry(day).or_default();
+            *of = (of.0 + 1, of.1 + usize::from(p.flag == Flag::None));
+        }
+        let asked: Vec<DayTally> = days.into_iter().map(|(day, (photos, undecided))| DayTally { day, photos, undecided }).collect();
+        prop_assert_eq!(c.calendar(shown), asked, "{:?}", shown);
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    /// With pictures that look alike, as their hashes come in and change, and through any ops: the stops, and the lists and the
+    /// album counts that ask how large they are.
+    #[test]
+    fn stops_follow_the_photos_and_their_pictures(seed in any::<u64>()) {
+        follow_stops_seed(seed)?;
+    }
+}
+
+#[test]
+fn named_album_listing_after_random_edit_regression() {
+    follow_stops_seed(12042596204703332994).unwrap();
+}
+
+fn follow_stops_seed(seed: u64) -> std::result::Result<(), TestCaseError> {
+    let d = &mut Dice(seed);
+    let mut c = library(d);
+    let mut hashes: HashMap<PhotoId, u64> = HashMap::new();
+    let burst = |text: &str| Filter { text: text.into(), ..Default::default() };
+    let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("burst:2+ -picks"))), ..Album::new(AlbumId(90), "Bursts") } });
+    let _ = c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(burst("import:last OR album:best"))), ..Album::new(AlbumId(91), "Last") } });
+    let mut views: Vec<(Filter, bool)> =
+        ["burst:2+", "burst:1 undecided", "import:last", "album:best", "album:last"].into_iter().map(|text| (burst(text), d.one_in(2))).collect();
+    views.push((filter(d, 2), false));
+    let list = |c: &Catalog, (filter, stacked): &(Filter, bool)| Listing::of(c, filter.clone(), Sort::default(), *stacked);
+    let mut lists: Vec<Listing> = views.iter().map(|view| list(&c, view)).collect();
+    let mut tally = AlbumTally::of(&c);
+    let (mut last, mut generation) = (frames(&c.stops()), c.stops_generation());
+    let mut edits = Vec::new();
+    for step in 0..16 {
+        match d.roll(5) {
+            0 => {
+                let new: Vec<(PhotoId, u64)> =
+                    (0..d.roll(6)).map(|_| (PhotoId(d.roll(24) as u64 + 1), if d.one_in(3) { u64::MAX } else { 1 << d.roll(3) })).collect();
+                hashes.extend(new.iter().copied());
+                c.add_look_hashes(&new);
+            }
+            1 => {
+                hashes.retain(|_, _| !d.one_in(4));
+                c.set_look_hashes(Arc::new(hashes.clone()));
+            }
+            _ => {
+                let edit = op(d, &c);
+                edits.push(match &edit {
+                    Op::AddPhoto { photo } => format!("{step}: AddPhoto {:?}", photo.id),
+                    _ => format!("{step}: {edit:?}"),
+                });
+                let _ = c.apply(edit);
+            }
+        }
+        if d.one_in(3) {
+            continue;
+        }
+        let now = frames(&c.stops());
+        prop_assert_eq!(&now, &frames(&anew(&c, &hashes)), "step {}", step);
+        prop_assert!(now == last || c.stops_generation() != generation, "step {}: a change is told", step);
+        (last, generation) = (now, c.stops_generation());
+        for (followed, view) in lists.iter_mut().zip(&views) {
+            followed.refresh(&c, None);
+            let fresh = list(&c, view);
+            if followed.photos() != fresh.photos() {
+                eprintln!("edits: {edits:#?}");
+                eprintln!("albums: {:#?}", c.albums().collect::<Vec<_>>());
+                eprintln!(
+                    "fresh vs scalar: {:?}",
+                    fresh.photos().iter().map(|id| (*id, view.0.matches(c.photo(*id).unwrap(), &c))).collect::<Vec<_>>()
+                );
+            }
+            prop_assert_eq!(followed.photos().clone(), fresh.photos().clone(), "step {}: {:?}", step, view);
+        }
+        if !tally.update(&c) {
+            tally = AlbumTally::of(&c);
+        }
+        let made = AlbumTally::of(&c);
+        prop_assert_eq!(tally.counts(), made.counts(), "step {}", step);
+    }
+    Ok(())
+}
+
+/// An edit that has nothing to do with the stops leaves them where they are.
+#[test]
+fn a_flag_leaves_the_stops_alone() {
+    let d = &mut Dice(11);
+    let mut c = library(d);
+    let (before, generation) = (c.stops(), c.stops_generation());
+    let id = c.photos().next().unwrap().id;
+    c.apply(Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    assert!(Arc::ptr_eq(&before, &c.stops()) && c.stops_generation() == generation);
+}
+
+/// Scans that say only their year are no burst, whatever they are called.
+#[test]
+fn photos_that_say_only_the_day_are_stops_of_their_own() {
+    let mut c = Catalog::new();
+    for id in 1..=6 {
+        let mut p =
+            Photo::new(PhotoId(id), Source::File { path: format!("/scans/{id}.jpg") }, &format!("{id}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
+        p.captured = Some(if id < 4 { "1987".into() } else { "1987-06-01T10:00:00".into() });
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    assert_eq!(frames(&c.stops()), [vec![1], vec![2], vec![3], vec![4, 5, 6]]);
+}

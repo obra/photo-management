@@ -812,10 +812,10 @@ fn op_variants_are_versioned() {
             Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
-            Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } => 1001,
+            Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } | Op::SetLibrarySettings { .. } => 1001,
         }
     }
-    /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`; v30: `DevelopSettings.infrared`.
+    /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`, and `Catalog.settings`; v30: `DevelopSettings.infrared`.
     /// v29: `Filter.jpeg_only`.
     /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
     /// v27: `Photo.dng_origin`.
@@ -2078,5 +2078,28 @@ fn numbers_between_lightcrafts_formats_and_ours_are_refused() {
         let msg = e.expect("refused").to_string();
         assert!(msg.contains("newer version of LightCraft") && msg.contains("update LightCraft") && msg.contains("left unchanged"), "{msg}");
         assert_eq!(files.get(SNAPSHOT), Some(bytes));
+    }
+}
+
+/// LightCraft and Teststrip do not interpret advanced text in the same way. While a v30 snapshot
+/// can't be upgraded, don't log a new smart rule that an older reader would silently reinterpret.
+#[test]
+fn new_search_syntax_waits_for_a_teststrip_snapshot() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(crate::journal::LIGHTCRAFT_VERSION, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();
+    for (text, allowed) in [
+        ("ordinary words", true),
+        ("\"camra:d850\"", true),
+        ("picks OR rating:4+", false),
+        ("burst:2+", false),
+        ("camra:d850", false),
+        ("-snow", false),
+    ] {
+        let set = Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(Filter { text: text.into(), ..Default::default() }) };
+        assert_eq!(journal.append(&[set]).is_ok(), allowed, "{text}");
     }
 }

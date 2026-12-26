@@ -113,7 +113,7 @@
 //! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
-//! | 1001 | Teststrip's first: where the person put a stack's start; the facts of a file read in place; which import a photo came with; a large library in segments; what changes in an album instead of all its photos; settings once per log record | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record |
+//! | 1001 | Teststrip’s first: stack starts, source file facts and imports; large libraries in segments, album deltas, shared log settings, and library settings | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record, `Op::SetLibrarySettings`, `Catalog.settings` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -1690,6 +1690,7 @@ impl Journal {
             (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata())
                 || (version < FILM_FORMAT_VERSION && names_film_field(filter))
                 || (version < JPEG_FILTER_FORMAT_VERSION && filter.jpeg_only)
+                || (version < STOP_HINT_FORMAT_VERSION && crate::search::needs_our_format(&filter.text))
         })
     }
 

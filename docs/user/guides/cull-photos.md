@@ -38,6 +38,7 @@ Choose **View** > **Survey** to see the selected photos tiled. In both views, th
 
 - Choose **View** > **Loupe Overlay** > **3×3 Composition Grid** to check the horizon or where a subject falls in the frame. The guides follow the photo in Detail and each tile in Survey. They stay out of Crop, edit history and exports.
 - **Rejected** only marks a photo for culling. It does not delete the original or remove it from the library.
-- The sidebar has **Picks** for the photos you flagged. The search box understands fields, for example `rating:>3 flag:pick`.
+- The sidebar has **Picks** for the photos you flagged. The search box understands fields, for example `rating:>3 flag:pick`, `camera:d850 date:2016`, or `(picks OR rating:4+) -keyword:travel`. Use double quotes around phrases and around text containing a colon that is not a field. Incorrect fields or values are explained below the search box.
+- Raw and JPEG photos remain separate until companion-file actions are available. A decision on one does not change the other.
 - Choose **Help** > **Keyboard Shortcuts** to see every shortcut.
 - Typing in a text field keeps the keys for typing.

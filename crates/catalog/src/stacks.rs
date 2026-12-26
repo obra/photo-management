@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::columns::{NO_STACK, Rows};
 use crate::query::cmp_name;
 use crate::{Catalog, CatalogError, Op, PhotoId, Result, Stack, StackId};
 
@@ -151,16 +152,20 @@ impl Catalog {
 
     /// Ops that dissolve every stack containing one of `photos`.
     pub fn ungroup_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
-        let photos: HashSet<PhotoId> = photos.iter().copied().collect();
-        self.stacks.values().filter(|s| s.photos.iter().any(|p| photos.contains(p))).map(|s| Op::RemoveStack { id: s.id }).collect()
+        self.stacks_holding(photos).map(|s| Op::RemoveStack { id: s.id }).collect()
+    }
+
+    /// The stacks that contain one of `photos`, by id.
+    fn stacks_holding(&self, photos: &[PhotoId]) -> impl Iterator<Item = &Stack> {
+        let ids: std::collections::BTreeSet<StackId> = photos.iter().filter_map(|p| self.stack_id_of(*p)).collect();
+        ids.into_iter().filter_map(|id| self.stacks.get(&id))
     }
 
     /// Ops that take `photos` out of their stacks (a stack left with one photo is dissolved).
     pub fn remove_from_stacks_ops(&self, photos: &[PhotoId]) -> Vec<Op> {
+        let stacks = self.stacks_holding(photos);
         let photos: HashSet<PhotoId> = photos.iter().copied().collect();
-        self.stacks
-            .values()
-            .filter(|s| s.photos.iter().any(|p| photos.contains(p)))
+        stacks
             .map(|s| {
                 let rest: Vec<PhotoId> = s.photos.iter().copied().filter(|p| !photos.contains(p)).collect();
                 if rest.len() < 2 { Op::RemoveStack { id: s.id } } else { Op::SetStack { id: s.id, photos: rest, collapsed: s.collapsed } }
@@ -196,28 +201,32 @@ impl Catalog {
         if self.stacks.is_empty() {
             return ids.to_vec();
         }
-        let index = self.stack_index();
-        let present: HashSet<PhotoId> = ids.iter().copied().collect();
-        let mut done: HashSet<StackId> = HashSet::new();
+        let columns = self.columns();
+        // the stacked photos of the list that are still to be shown
+        let mut left = Rows::none(columns);
+        let mut finder = columns.finder();
+        let mut stacked = |id: &PhotoId| finder.find(*id).and_then(|(row, chunk, i)| Some((row, *chunk.stack.get(i).filter(|s| **s != NO_STACK)?)));
+        ids.iter().filter_map(&mut stacked).for_each(|(row, _)| left.add(row));
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            match index.get(id) {
-                None => out.push(*id),
-                Some((sid, _)) => {
-                    if !done.insert(*sid) {
-                        continue;
-                    }
-                    let Some(s) = self.stacks.get(sid) else {
-                        out.push(*id);
-                        continue;
-                    };
-                    let members = s.photos.iter().copied().filter(|p| present.contains(p));
-                    if s.collapsed {
-                        out.extend(members.take(1));
-                    } else {
-                        out.extend(members);
-                    }
-                }
+            let Some((row, stack)) = stacked(id) else {
+                out.push(*id);
+                continue;
+            };
+            if !left.has(row) {
+                continue;
+            }
+            // the first of its stack in the list: the stack goes here, as much of it as is in the list
+            let Some(s) = self.stacks.get(&stack) else {
+                out.push(*id);
+                continue;
+            };
+            let mut members = s.photos.iter().copied().filter(|p| columns.row_of(*p).is_some_and(|row| left.take(row)));
+            if s.collapsed {
+                out.extend(members.next());
+                members.for_each(drop);
+            } else {
+                out.extend(members);
             }
         }
         out
@@ -227,11 +236,10 @@ impl Catalog {
     /// capture time) whose consecutive captures are at most `gap_secs` apart, in time order.
     /// Only runs of two or more are returned.
     pub fn auto_stack_groups(&self, ids: &[PhotoId], gap_secs: f64) -> Vec<Vec<PhotoId>> {
-        let index = self.stack_index();
         let mut timed: Vec<(i64, &str, PhotoId)> = ids
             .iter()
             .filter_map(|id| self.photos.get(id))
-            .filter(|p| !p.deleted && !index.contains_key(&p.id))
+            .filter(|p| !p.deleted && self.stack_id_of(p.id).is_none() && self.companion_of(p.id).is_none())
             .filter_map(|p| Some((iso_seconds(p.captured.as_deref()?)?, p.file_name.as_str(), p.id)))
             .collect();
         // a burst within one second stays in file name order (the first file is the stack's cover)
@@ -278,7 +286,7 @@ impl Catalog {
         let mut timed: Vec<(i64, &str, PhotoId, f64, f64)> = loose
             .iter()
             .filter_map(|id| self.photos.get(id))
-            .filter(|p| !p.deleted && !merged(p))
+            .filter(|p| !p.deleted && !merged(p) && self.companion_of(p.id).is_none())
             .filter_map(|p| {
                 let t = iso_seconds(p.captured.as_deref()?)?;
                 let s = p.meta.shutter_seconds()?;

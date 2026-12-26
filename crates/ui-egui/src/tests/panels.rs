@@ -3908,3 +3908,23 @@ fn kde_recovery_hint_fits_the_visible_sidebar() {
         .expect("missing KDE photo shows recovery guidance");
     assert!(text.visual_bounding_rect().right() <= clip.right(), "the full hint fits without scrolling sideways");
 }
+
+/// A search typo stays visible rather than silently looking like an empty collection.
+#[test]
+fn an_invalid_search_shows_the_problem_until_corrected() {
+    let mut h = demo([1400.0, 900.0], json!({}));
+    h.view.ctx.enable_accesskit();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "field:search"}), T)["ok"], true);
+    assert_eq!(h.request("ui.text", json!({"text": "camra:d850"}), T)["ok"], true);
+    h.step();
+    assert!(h.painted_text().iter().any(|text| text.contains("camra")));
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite) && n.label().or(n.value()).unwrap_or_default().contains("Did you mean"))
+    );
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), T)["ok"], true);
+    h.step();
+    assert!(!h.painted_text().iter().any(|text| text.contains("Did you mean")));
+}

@@ -463,7 +463,7 @@ pub(crate) fn key_of(parts: impl std::hash::Hash) -> u64 {
 /// count, a slider changes none at all). Each of these tallies asks every photo, so one kept is a pass over the
 /// library saved on every edit.
 pub(crate) fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, reads: lightcraft_catalog::Aspects) -> bool {
-    revision == cat.revision || cat.aspects_since(revision).is_some_and(|changed| !changed.any_of(reads))
+    revision == cat.revision || cat.photo_aspects_since(revision).is_some_and(|changed| !changed.any_of(reads))
 }
 
 /// Runs `list` on a thread of its own (named for the library's files) with `flag` set for as long as it runs. The flag
@@ -491,6 +491,9 @@ pub(crate) fn run_listing(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>, 
 /// What the tallies below read of a photo, besides whether it is in the library.
 const READS_FILE: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FILE);
 
+/// The folder tree: where the photos' files are, and the labels the folders have.
+const READS_FOLDERS: lightcraft_catalog::Aspects = READS_FILE.with(lightcraft_catalog::Aspects::FOLDER_RECORD);
+
 const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::META);
 
 /// The keyword tree: the keywords photos carry, and the keyword list's own.
@@ -510,14 +513,14 @@ const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 impl Caches {
     /// The folders the library's photos were imported from.
     pub fn folder_tree(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<lightcraft_catalog::FolderNode>> {
-        let kept = self.folder_tree.take().filter(|(r, _)| still_right(cat, *r, READS_FILE)).map(|(_, t)| t);
+        let kept = self.folder_tree.take().filter(|(r, _)| still_right(cat, *r, READS_FOLDERS)).map(|(_, t)| t);
         let t = kept.unwrap_or_else(|| std::sync::Arc::new(cat.folder_tree()));
         self.folder_tree = Some((cat.revision, t.clone()));
         t
     }
     /// The folder tree as last built, when it still holds (a read-only check cannot rebuild it).
     pub(crate) fn folder_tree_if_fresh(&self, cat: &lightcraft_catalog::Catalog) -> Option<std::sync::Arc<Vec<lightcraft_catalog::FolderNode>>> {
-        self.folder_tree.as_ref().filter(|(r, _)| still_right(cat, *r, READS_FILE)).map(|(_, t)| t.clone())
+        self.folder_tree.as_ref().filter(|(r, _)| still_right(cat, *r, READS_FOLDERS)).map(|(_, t)| t.clone())
     }
     /// The library's keyword tree.
     pub fn keyword_tree(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>> {

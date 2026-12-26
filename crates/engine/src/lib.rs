@@ -408,7 +408,8 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetKeyword { .. }
-            | Op::SetFolderRecord { .. } => {}
+            | Op::SetFolderRecord { .. }
+            | Op::SetLibrarySettings { .. } => {}
         }
     }
     ids
@@ -484,22 +485,7 @@ fn clock_minute(now: &str) -> &str {
 
 /// Whether a query can change membership without a catalog edit, including the smart albums it tests.
 fn filter_depends_on_clock(filter: &Filter, catalog: &Catalog) -> bool {
-    if filter.depends_on_now() {
-        return true;
-    }
-    let mut pending = filter.albums_tested();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let Some(smart) = catalog.album(id).and_then(|album| album.smart.as_deref()) else { continue };
-        if smart.depends_on_now() {
-            return true;
-        }
-        pending.extend(smart.albums_tested());
-    }
-    false
+    filter.depends_on_clock(catalog)
 }
 
 /// Source of [`Session::visible_shared`] generations (process-wide, so two sessions never share one).
@@ -624,6 +610,7 @@ pub struct Session {
     visible_key: Option<(u64, String)>,
     /// The minute used for a cached view whose rules depend on the session clock.
     visible_clock_minute: Option<String>,
+    visible_stops_generation: Option<u64>,
     /// A view holds the photos it shows until it is refreshed (`library.holdView`): an edit that makes a photo stop
     /// matching a smart album's rules, Picks or the filter bar leaves it where it is. Off: the photo goes at once.
     pub hold_view: bool,
@@ -653,7 +640,7 @@ pub struct Session {
     narrow_key: Option<(u64, String)>,
     visible_copies: u64,
     /// Photos in the current source with no filter on (cached like `visible`).
-    total: Option<((u64, String), usize, Option<String>)>,
+    total: Option<((u64, String), usize, Option<String>, Option<u64>)>,
     pub undo: Vec<UndoEntry>,
     /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
     /// its length can't tell how many steps a command just made; see [`Session::commits`]).
@@ -965,6 +952,7 @@ impl Session {
             visible: Vec::new().into(),
             visible_key: None,
             visible_clock_minute: None,
+            visible_stops_generation: None,
             hold_view: false,
             base: None,
             view_followed: 0,
@@ -3199,7 +3187,8 @@ impl Session {
         let current_now = (key_changed || self.visible_clock_minute.is_some()).then(|| (self.clock)());
         let current_minute = current_now.as_deref().map(clock_minute);
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
-        if key_changed || clock_changed {
+        let stops_changed = self.visible_stops_generation.is_some_and(|generation| generation != self.catalog.stops_generation());
+        if key_changed || clock_changed || stops_changed {
             // Use this same value to evaluate relative rules and stamp the result.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lightcraft_catalog::rules::set_now(Some(now.clone()));
@@ -3223,7 +3212,7 @@ impl Session {
             });
             // Views whose photos are not the query's alone are worked out whole each time: Recently Added (how far
             // back it reaches moves with every import) and Missing Photos.
-            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            let whole = matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing) || f.search_reads_library(&self.catalog);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = filter_depends_on_clock(&f, &self.catalog);
@@ -3295,6 +3284,7 @@ impl Session {
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.visible_key = Some(key);
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());
+            self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
         }
         &self.visible
     }
@@ -3375,6 +3365,7 @@ impl Session {
             self.base.clone(),
             self.visible_key.clone(),
             self.visible_clock_minute.clone(),
+            self.visible_stops_generation,
             self.visible.clone(),
             self.visible_gen,
             self.view_followed,
@@ -3384,7 +3375,16 @@ impl Session {
         self.visible_key = None;
         let whole = self.visible().to_vec();
         self.never_follow = false;
-        (self.base, self.visible_key, self.visible_clock_minute, self.visible, self.visible_gen, self.view_followed, self.view_worked_out) = kept;
+        (
+            self.base,
+            self.visible_key,
+            self.visible_clock_minute,
+            self.visible_stops_generation,
+            self.visible,
+            self.visible_gen,
+            self.view_followed,
+            self.view_worked_out,
+        ) = kept;
         whole
     }
 
@@ -3418,7 +3418,8 @@ impl Session {
         let current_now = cached_minute.map(|_| (self.clock)());
         let current_minute = current_now.as_deref().map(clock_minute);
         let clock_changed = cached_minute.is_some_and(|cached| current_minute != Some(cached));
-        if key_changed || clock_changed {
+        let stops_changed = self.total.as_ref().and_then(|total| total.3).is_some_and(|generation| generation != self.catalog.stops_generation());
+        if key_changed || clock_changed || stops_changed {
             // The source count can be requested before `visible`; bind it to the session's clock itself.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lightcraft_catalog::rules::set_now(Some(now.clone()));
@@ -3434,7 +3435,8 @@ impl Session {
             // (how many, not which: nothing to put in order)
             let n = self.catalog.count(&f);
             let clocked = filter_depends_on_clock(&f, &self.catalog);
-            self.total = Some((key, n, clocked.then(|| clock_minute(&now).to_owned())));
+            let stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
+            self.total = Some((key, n, clocked.then(|| clock_minute(&now).to_owned()), stops_generation));
         }
         self.total.as_ref().map(|t| t.1)
     }

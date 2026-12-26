@@ -551,6 +551,7 @@ pub(crate) fn segments_changed(op: &crate::Op, out: &mut BTreeSet<u64>) {
         Op::AddAlbum { .. }
         | Op::SetAlbumPhotos { .. }
         | Op::ChangeAlbumPhotos { .. }
+        | Op::SetLibrarySettings { .. }
         | Op::SetAlbumPhotoOrder { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }
@@ -666,11 +667,13 @@ fn tables_of(catalog: &Catalog) -> Catalog {
         keyword_list,
         folder_records,
         grids: _,
+        settings,
         revision: _,
         changes: _,
         index: _,
         plans: _,
         stamps: _,
+        kept: _,
     } = catalog;
     Catalog {
         albums: albums.clone(),
@@ -682,6 +685,7 @@ fn tables_of(catalog: &Catalog) -> Catalog {
         browsed: browsed.clone(),
         keyword_list: keyword_list.clone(),
         folder_records: folder_records.clone(),
+        settings: *settings,
         ..Catalog::default()
     }
 }
