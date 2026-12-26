@@ -256,10 +256,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if button(ui, "account.cull", &label, "Cull the visible undecided results", false) {
                         let ids: Vec<_> = app
                             .session
-                            .visible_base_shared()
-                            .1
-                            .iter()
-                            .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None))
+                            .cull_source_ids()
+                            .into_iter()
+                            .filter(|id| app.session.catalog.photo(*id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None))
                             .map(|id| id.0)
                             .collect();
                         if ids.is_empty() {
@@ -272,7 +271,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if n("companionsFolded") > 0 {
                     ui.label(tr_format!("{n} companions folded", n = n("companionsFolded")));
                 }
-                // The detached calculation cannot know the live run's skips.
+                if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
+                    ui.label(tr_format!("{n} skipped in the open run", n = skipped));
+                }
             } else if let Some(error) = &app.shell_nav.error {
                 ui.label(error);
             } else {

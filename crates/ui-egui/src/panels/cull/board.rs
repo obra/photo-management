@@ -100,7 +100,7 @@ pub(super) fn commit(app: &mut LightcraftApp) {
     let rows = app.cull_view.board["rows"].as_array().cloned().unwrap_or_default();
     let chosen: Vec<_> = rows
         .iter()
-        .filter(|r| r["onScreen"] == true)
+        .filter(|r| r["onScreen"] == true && ids(r).iter().all(|id| app.session.cull_seen_decision(lightcraft_catalog::PhotoId(*id))))
         .filter_map(|r| {
             let ks = keep(r);
             (!ks.is_empty()).then(|| json!({"stop":r["stop"],"keep":ks}))
@@ -110,9 +110,15 @@ pub(super) fn commit(app: &mut LightcraftApp) {
         app.cull_view.message = Some(tr("No fully seen row with a keep; nothing changed").into());
         return;
     }
+    let omitted = rows.len().saturating_sub(chosen.len());
+    let old_page = app.cull_view.board["page"].clone();
     let p = contextual(app, json!({"rows":chosen,"requireDecisionQuality":true}));
     if let Some(r) = command(app, "cull.boardCommit", p) {
-        app.cull_view.message = Some(format!("{} {} · {} {}", r["changed"], tr("changes"), r["leftAlone"], tr("left alone")));
+        let left = omitted + r["leftAlone"].as_array().map_or(0, Vec::len);
+        app.cull_view.message = Some(format!("{} {} · {} {}", r["changed"], tr("changes"), left, tr("rows left alone")));
+        if r["page"] != old_page {
+            app.cull_view.board_cursor = (0, 0);
+        }
         app.cull_view.board = r;
     }
 }

@@ -93,6 +93,13 @@ struct Painted {
 
 fn current(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, target: usize) -> Option<Painted> {
     let picture = app.session.cull_picture(id, target);
+    if target > 256
+        && picture.as_ref().is_none_or(|p| p.quality == Quality::StandIn)
+        && let Some(stamp) = app.session.cull_seen_stamp(id)
+        && let Some(painted) = app.cull_view.textures.observed(id, stamp)
+    {
+        return Some(painted);
+    }
     if let Some(pic) = picture.as_ref()
         && let Some(painted) = app.cull_view.textures.get(ctx, id, pic)
     {
