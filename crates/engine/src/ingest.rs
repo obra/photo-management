@@ -392,6 +392,19 @@ pub(crate) fn archive_disk(s: &Session) -> Arc<dyn disk::Disk> {
     Arc::clone(&s.ingest.disk)
 }
 
+/// Read persisted root marks from a captured native library on an inventory worker.
+/// No mutable Session, catalog, or import ledger is handed to the worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks_on_disk(dir: &std::path::Path, ids: std::collections::BTreeSet<u32>) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    let shelf = Shelf::of(Some(dir));
+    ids.into_iter()
+        .filter_map(|id| {
+            let ledger = shelf.open(id).ok()?;
+            Some((id, ArchiveMarks { stamp: ledger.account.asked.stamp, roots: ledger.account.roots }))
+        })
+        .collect()
+}
+
 /// Every import of the library, the latest first.
 pub fn sessions(s: &mut Session) -> Vec<Value> {
     follow_library(s);

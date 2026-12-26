@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{Photo, Source};
+use lightcraft_catalog::{Catalog, Photo, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -113,7 +113,16 @@ fn status(
 pub fn volumes(s: &mut Session, inspect: bool, candidates: &[PathBuf]) -> Value {
     let imports = ingest::archive_marks(s);
     let disk = ingest::archive_disk(s);
-    let mark = |p: &Path| disk.mark(p);
+    volumes_from(&s.catalog, &imports, inspect, candidates, &|p| disk.mark(p))
+}
+
+fn volumes_from(
+    catalog: &Catalog,
+    imports: &BTreeMap<u32, ingest::ArchiveMarks>,
+    inspect: bool,
+    candidates: &[PathBuf],
+    mark: &impl Fn(&Path) -> Option<String>,
+) -> Value {
     let mut connected = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     if inspect {
         for path in candidates {
@@ -123,13 +132,13 @@ pub fn volumes(s: &mut Session, inspect: bool, candidates: &[PathBuf]) -> Value 
         }
     }
     let mut groups = BTreeMap::<Root, Group>::new();
-    for p in s.catalog.photos().filter(|p| !p.local) {
-        groups.entry(root(p, &imports)).or_default().add(p);
+    for p in catalog.photos().filter(|p| !p.local) {
+        groups.entry(root(p, imports)).or_default().add(p);
     }
     let rows: Vec<_> = groups
         .into_iter()
         .map(|(root, group)| {
-            let (state, remounts) = status(&root, inspect, &mark, &connected);
+            let (state, remounts) = status(&root, inspect, mark, &connected);
             json!({"root":root.path, "volumeId":root.mark, "status":state, "remountCandidates":remounts, "counts":group.finish()})
         })
         .collect();
@@ -231,14 +240,25 @@ impl GroupBy {
 
 pub fn storage(s: &mut Session, by: GroupBy, inspect: Option<usize>) -> Value {
     let imports = if by == GroupBy::Volume || inspect.is_some() { ingest::archive_marks(s) } else { BTreeMap::new() };
+    let disk = ingest::archive_disk(s);
+    storage_from(&s.catalog, &imports, by, inspect, &|p| disk.mark(p))
+}
+
+fn storage_from(
+    catalog: &Catalog,
+    imports: &BTreeMap<u32, ingest::ArchiveMarks>,
+    by: GroupBy,
+    inspect: Option<usize>,
+    mark: &impl Fn(&Path) -> Option<String>,
+) -> Value {
     let mut total = Group::default();
     let mut groups = BTreeMap::<String, Group>::new();
     let mut paths = BTreeMap::new();
-    for p in s.catalog.photos().filter(|p| !p.local) {
+    for p in catalog.photos().filter(|p| !p.local) {
         if inspect.is_some()
             && let Source::File { path } = &p.source
         {
-            let root = root(p, &imports);
+            let root = root(p, imports);
             paths
                 .entry(path.clone())
                 .and_modify(|was: &mut Root| {
@@ -250,7 +270,7 @@ pub fn storage(s: &mut Session, by: GroupBy, inspect: Option<usize>) -> Value {
         }
         let key = match by {
             GroupBy::Volume => {
-                let r = root(p, &imports);
+                let r = root(p, imports);
                 r.mark.unwrap_or_else(|| format!("unidentified:{}", r.path))
             }
             GroupBy::Folder => match &p.source {
@@ -264,12 +284,95 @@ pub fn storage(s: &mut Session, by: GroupBy, inspect: Option<usize>) -> Value {
         total.add(p);
     }
     let rows: Vec<_> = groups.into_iter().map(|(key, group)| json!({"key":key,"counts":group.finish()})).collect();
-    let observations = inspect.map(|limit| {
-        let disk = ingest::archive_disk(s);
-        observe(paths, limit, &|path| disk.mark(path))
-    });
+    let observations = inspect.map(|limit| observe(paths, limit, mark));
     json!({"by":by,"groups":rows,"total":total.finish(),"physicalBytes":null,"reclaimableBytes":null,"metadataInspection":observations,
         "note":"Recorded file lengths; group path totals can overlap. Optional metadata inspection deduplicates Unix hard links, not shared clone blocks. Exclusive physical and reclaimable space are unknown."})
+}
+
+/// The UI can request the same reports without blocking a frame on catalog enumeration,
+/// ledger reads or explicit root metadata inspection. A captured native lock keeps the
+/// authorized library alive; the UI drops results from changed library/revision.
+pub enum InventoryRequest {
+    Volumes {
+        inspect: bool,
+        candidates: Vec<PathBuf>,
+    },
+    Storage {
+        by: GroupBy,
+        inspect_paths: Option<usize>,
+    },
+    DuplicateCandidates,
+    /// The UI must get explicit permission for these two source reads before constructing this request.
+    ComparePair {
+        ids: [lightcraft_catalog::PhotoId; 2],
+        max_bytes: u64,
+    },
+    CleanupPreview {
+        ids: Option<BTreeSet<lightcraft_catalog::PhotoId>>,
+    },
+}
+
+impl Session {
+    pub fn archive_inventory_job(&self, request: InventoryRequest) -> crate::Result<Box<dyn FnOnce() -> Result<Value, String> + Send>> {
+        let lib = self.library.as_ref().filter(|l| l.on_disk).ok_or_else(|| crate::EngineError::Other("a native library must be open".into()))?;
+        let lock = lib
+            .lock
+            .as_ref()
+            .filter(|l| l.held())
+            .cloned()
+            .ok_or_else(|| crate::EngineError::Other("an exclusive native library lock is required".into()))?;
+        let catalog = self.catalog.clone();
+        let seq = lib.journal().seq();
+        let disk = ingest::archive_disk(self);
+        if let InventoryRequest::Volumes { candidates, .. } = &request
+            && (candidates.len() > 32 || candidates.iter().any(|p| !p.is_absolute()))
+        {
+            return Err(crate::EngineError::Other("candidate roots must be absolute directories (at most 32)".into()));
+        }
+        if let InventoryRequest::Storage { inspect_paths: Some(n), .. } = &request
+            && !(1..=1000).contains(n)
+        {
+            return Err(crate::EngineError::Other("metadata inspection limit must be 1..1000".into()));
+        }
+        if let InventoryRequest::ComparePair { max_bytes, .. } = &request
+            && !(1..=8u64 << 30).contains(max_bytes)
+        {
+            return Err(crate::EngineError::Other("comparison byte budget must be 1..8 GiB".into()));
+        }
+        Ok(Box::new(move || {
+            let folder = lock.folder().ok_or_else(|| "native library folder identity unavailable".to_owned())?;
+            folder.check().map_err(|e| e.to_string())?;
+            let needs_marks = match &request {
+                InventoryRequest::Storage { by, inspect_paths } => *by == GroupBy::Volume || inspect_paths.is_some(),
+                _ => true,
+            };
+            let imports = if needs_marks {
+                ingest::archive_marks_on_disk(lock.dir(), catalog.photos().filter_map(|p| p.ingest).collect())
+            } else {
+                BTreeMap::new()
+            };
+            folder.check().map_err(|e| e.to_string())?;
+            let mark = |p: &Path| disk.mark(p);
+            let value = match request {
+                InventoryRequest::Volumes { inspect, candidates } => volumes_from(&catalog, &imports, inspect, &candidates, &mark),
+                InventoryRequest::Storage { by, inspect_paths } => storage_from(&catalog, &imports, by, inspect_paths, &mark),
+                InventoryRequest::DuplicateCandidates => {
+                    super::verify::duplicates_from(&mut lightcraft_catalog::FsStore::in_folder(folder.clone()), &catalog, &imports)
+                        .map_err(|e| e.to_string())?
+                }
+                InventoryRequest::ComparePair { ids, max_bytes } => {
+                    super::verify::pair_from(&mut lightcraft_catalog::FsStore::in_folder(folder.clone()), &catalog, &imports, ids, max_bytes, &mark)
+                        .map_err(|e| e.to_string())?
+                }
+                InventoryRequest::CleanupPreview { ids } => {
+                    super::cleanup::preview_from(&mut lightcraft_catalog::FsStore::in_folder(folder.clone()), &catalog, ids, &imports, Some(seq))
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            folder.check().map_err(|e| e.to_string())?;
+            Ok(value)
+        }))
+    }
 }
 
 #[cfg(test)]

@@ -245,6 +245,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "lens.compare",
             "lens.map",
             "lens.people",
+            "archive.open",
             "---",
             "view.photoGrid",
             "view.squareGrid",

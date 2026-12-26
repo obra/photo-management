@@ -29,6 +29,10 @@ pub(crate) struct State {
     error: Option<String>,
 }
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "archive.open" {
+        app.ui.dialog = Some(crate::state::Dialog::Archive);
+        return Some(Ok(json!({"dialog":"archive"})));
+    }
     if id == "lens.cullImport" {
         let id = p.get("id").and_then(Value::as_u64);
         return Some(match id {
@@ -240,6 +244,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if button(ui, id, label, &tooltip, current(app) == id) {
                     action = Some((id, json!({})));
                 }
+            }
+            if button(ui, "archive.open", "Archive", "Inspect drive identity, storage, verification, duplicates and catalog backups", false) {
+                action = Some(("archive.open", json!({})));
             }
         });
         ui.horizontal_wrapped(|ui| {
