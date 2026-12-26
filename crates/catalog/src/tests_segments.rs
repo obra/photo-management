@@ -676,3 +676,32 @@ fn stale_xmp_queue_refuses_whole_metadata_transaction() {
     assert_eq!(c.photo(id).unwrap().rating, 0);
     assert_eq!(c.xmp_pending(id), current);
 }
+
+/// Restoring an earlier catalog changes catalog metadata, not originals.
+/// Old automatic-write requests cannot be resurrected or reuse a newer receipt.
+#[test]
+fn restoring_a_point_retires_historical_xmp_requests_without_generation_reuse() {
+    let files = drive();
+    let (mut j, mut c, _) = open(&files);
+    let id = PhotoId(1);
+    change(&mut j, &mut c, vec![add(photo(id.0))]);
+    let first = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 2 }, first] }]);
+    j.snapshot(&c).unwrap();
+    let point = j.earlier_points().unwrap().first().unwrap().name.clone();
+    let second = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, second] }]);
+    let latest = c.xmp_pending(id).unwrap();
+    let restored = j.restore(&c, &point, &Arc::default()).unwrap();
+    assert_eq!(restored.photo(id).unwrap().rating, 2);
+    assert_eq!(restored.xmp_pending(id), None);
+    drop(j);
+    let (mut j, mut c, _) = open(&files);
+    assert_eq!(c.xmp_pending(id), None);
+    let next = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![next]);
+    let new = c.xmp_pending(id).unwrap();
+    assert!(new > latest);
+    change(&mut j, &mut c, vec![Catalog::ack_xmp(id, latest)]);
+    assert_eq!(c.xmp_pending(id), Some(new));
+}
