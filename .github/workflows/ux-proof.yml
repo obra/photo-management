@@ -208,11 +208,11 @@ jobs:
           done > "$bundle/native-libraries.txt"
           # Tar preserves the executability of the binaries; uploading a directory of
           # individual files through the Actions zip would not preserve those modes.
-          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-ux-proof-linux-x86_64.tar.gz" teststrip-prebuilt
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-prebuilt-linux-x86_64.tar.gz" teststrip-prebuilt
       - uses: actions/upload-artifact@v4
         with:
           name: teststrip-ux-proof-linux-x86_64-${{ github.run_id }}
-          path: ${{ runner.temp }}/teststrip-ux-proof-linux-x86_64.tar.gz
+          path: ${{ runner.temp }}/teststrip-prebuilt-linux-x86_64.tar.gz
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
