@@ -48,6 +48,46 @@ fn face_message(state: FaceState) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetectorSetup {
+    Download,
+    Read,
+}
+
+/// Detection needs only YuNet, not an identity recognizer or recognition enabled.
+fn detector_setup(list: &Value) -> Option<DetectorSetup> {
+    if list["runtime"] != true || list["dir"].is_null() {
+        return None;
+    }
+    let detector = list["models"].as_array()?.iter().find(|m| m["id"] == "yunet-2023mar" && m["role"] == "detector")?;
+    Some(if detector["installed"] == true { DetectorSetup::Read } else { DetectorSetup::Download })
+}
+
+fn face_setup(app: &mut LightcraftApp, ui: &mut Ui) {
+    let list = crate::dialogs::faces::models(app, ui.ctx());
+    let Some(setup) = detector_setup(&list) else { return };
+    let (detail, button, command, params) = match setup {
+        DetectorSetup::Download => (
+            "Face readings need a separate, optional detector. It runs locally and does not identify anyone.",
+            "Set up face readings…",
+            "app.settings",
+            json!({"tab":"faces"}),
+        ),
+        DetectorSetup::Read => (
+            "The face detector is installed. Refresh the library readings locally; photos and decisions stay in place.",
+            "Read faces in library",
+            "reads.scan",
+            json!({}),
+        ),
+    };
+    ui.label(RichText::new(tr(detail)).small().color(Tokens::get(ui.ctx()).text_label));
+    let response = ui.button(tr(button));
+    crate::widgets::register(ui, "cull:faceSetup", response.interact_rect);
+    if super::release_pointer_focus(&response).clicked() {
+        let _ = app.run(command, params);
+    }
+}
+
 /// There may be an apparent first place in a tie; only a clear comparable
 /// verdict earns the word Best. Never imply that a different staged photo won.
 fn clear_best(v: &Verdict) -> Option<usize> {
@@ -320,6 +360,9 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 _ => None,
             };
             note(ui, face_message(state), explanation);
+            if state == FaceState::NotAnalyzed {
+                face_setup(app, ui);
+            }
         } else {
             if bg > 0 || app.cull_view.background_faces {
                 let label = if app.cull_view.background_faces { "Hide background" } else { "Show background" };
@@ -369,6 +412,51 @@ pub(super) fn next_face(app: &mut LightcraftApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_setup_distinguishes_detector_from_recognition_and_unavailable_runtime() {
+        assert_eq!(detector_setup(&json!({"runtime":false,"dir":"models"})), None);
+        assert_eq!(detector_setup(&json!({"runtime":true,"dir":null})), None);
+        assert_eq!(
+            detector_setup(&json!({"runtime":true,"dir":"models","models":[
+                {"id":"yunet-2023mar","role":"detector","installed":false},
+                {"id":"sface-2021dec","role":"embedder","installed":true}
+            ]})),
+            Some(DetectorSetup::Download)
+        );
+        assert_eq!(
+            detector_setup(&json!({"runtime":true,"dir":"models","enabled":false,"models":[
+                {"id":"yunet-2023mar","role":"detector","installed":true}
+            ]})),
+            Some(DetectorSetup::Read)
+        );
+    }
+
+    #[test]
+    fn unavailable_cull_faces_offer_the_native_detector_setup_without_downloading() {
+        use crate::headless::Headless;
+        use crate::tests::fixtures::SyntheticLibrary;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = SyntheticLibrary::with_dimensions("cull-face-setup", 1, [256, 192]);
+        let mut app = lib.app();
+        app.session.face_models_dir = Some(dir.path().join("models"));
+        let id = app.session.visible_cloned()[0];
+        app.session.execute("reads.scan", &json!({"ids":[id],"wait":true})).unwrap();
+        assert_eq!(app.session.execute("reads.of", &json!({"id":id})).unwrap()["faces"], "notAnalyzed");
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        let timeout = Duration::from_secs(20);
+        h.app.run("view.cull", json!({})).unwrap();
+        assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
+        assert!(h.step_until(timeout, |h| h.app.widgets.iter().any(|(id, r)| id == "cull:faceSetup" && r.is_positive())));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:faceSetup"}), timeout)["ok"], true);
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "faces"));
+        let list = h.app.session.execute("faces.models.list", &json!({})).unwrap();
+        assert!(list["models"].as_array().unwrap().iter().all(|m| m["installed"] == false));
+        assert_eq!(list["enabled"], false);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lightcraft_catalog::Flag::None);
+    }
 
     #[test]
     fn only_a_completed_detector_may_say_no_faces() {
