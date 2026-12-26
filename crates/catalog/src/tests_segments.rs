@@ -572,3 +572,59 @@ fn a_conflicting_backup_segment_is_refused_and_not_overwritten() {
     assert_eq!(Journal::points(&mut backup).unwrap().len(), points);
     assert_eq!(backup.read(&file).unwrap().unwrap(), b"do not overwrite");
 }
+
+/// One replay record contains both the metadata edit and its desired XMP mirror.
+/// Coalescing changes the version; neither losing a receipt nor an obsolete
+/// completion can discard newer work. Compaction preserves the acknowledgement
+/// tombstone so a later edit never reuses the old version.
+#[test]
+fn xmp_intent_survives_replay_compaction_and_stale_ack() {
+    for files in [MemStore::new(), drive()] {
+        let (mut j, mut c, _) = open(&files);
+        let id = PhotoId(1);
+        change(&mut j, &mut c, vec![add(photo(id.0))]);
+        let first = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 2 }, first] }]);
+        assert_eq!(j.log_records(), 2);
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.photo(id).unwrap().rating, 2);
+        let v1 = c.xmp_pending(id).unwrap();
+        let next = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, next] }]);
+        let v2 = c.xmp_pending(id).unwrap();
+        assert!(v2 > v1);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v1)]);
+        assert_eq!(c.xmp_pending(id), Some(v2));
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.xmp_pending(id), Some(v2));
+        assert_eq!(c.photo(id).unwrap().rating, 4);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v2)]);
+        assert_eq!(c.xmp_pending(id), None);
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.xmp_pending(id), None);
+        let next = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![next]);
+        let v3 = c.xmp_pending(id).unwrap();
+        assert!(v3 > v2);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v2)]);
+        assert_eq!(c.xmp_pending(id), Some(v3));
+    }
+}
+
+#[test]
+fn failed_metadata_batch_rolls_back_xmp_intent() {
+    let mut c = Catalog::new();
+    let id = PhotoId(1);
+    c.apply(add(photo(id.0))).unwrap();
+    let before = c.to_snapshot();
+    let queued = c.queue_xmp(id).unwrap();
+    let failed = c.apply_new(Op::Batch { ops: vec![queued, Op::SetRating { id, rating: 6 }] });
+    assert!(failed.is_err());
+    assert_eq!(c.xmp_pending(id), None);
+    assert_eq!(c.to_snapshot(), before);
+}
