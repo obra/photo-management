@@ -39,7 +39,7 @@ fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
 #[test]
 fn new_stack_affordance_is_visible_in_stage_and_refresh_keeps_place_and_flags() {
     let lib = SyntheticLibrary::with_photos("cull-refresh-visible", 3);
-    let app = lib.app();
+    let mut app = lib.app();
     let mut ids = app.session.visible_cloned();
     ids.sort_unstable();
     for path in lib.paths() {
