@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(snap["version"], 1004);
         assert_eq!(snap["photos"], 2002);
         assert!(snap["files"].as_array().is_some_and(|files| !files.is_empty()), "a segmented manifest");
-        let old = super::super::preview(&mut s, Some(&BTreeSet::from([PhotoId(1)]))).unwrap()["plan"].as_str().unwrap().to_owned();
+        let old = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(1)]))).unwrap()["plan"].as_str().unwrap().to_owned();
         drop(s);
         let mut s = Session::new().with_fs();
         s.open_library(root, false).unwrap();
@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy, Some(proof));
         assert!(prepare(&mut s, &old).is_err(), "a preview from the closed session is not a live authorization");
         assert!(path.exists() && camera.exists());
-        let fresh = super::super::preview(&mut s, Some(&BTreeSet::from([PhotoId(1)]))).unwrap();
+        let fresh = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(1)]))).unwrap();
         assert!(prepare(&mut s, fresh["plan"].as_str().unwrap()).is_ok(), "fresh, durable path-bound proof can prepare");
         assert!(path.exists() && camera.exists(), "preparation never moves either file");
     }
