@@ -683,10 +683,20 @@ impl Session {
         self.survey.shared_faces.insert(id, (key(p), faces), cost);
     }
 
+    /// The user has installed the detector. Recheck it on the next paced survey/cull
+    /// tick instead of retaining a cached "not installed" for the rest of the session.
+    pub(crate) fn survey_detector_installed(&mut self) {
+        self.survey.detector_checked = false;
+        self.survey.detector_error = None;
+    }
+
     pub fn survey_prioritize(&mut self, warm: &[PhotoId], visible: &[PhotoId]) {
         follow(self);
         if self.survey.resources.is_none() {
             return;
+        }
+        if !warm.is_empty() {
+            detector(self);
         }
         self.survey.warm = warm.iter().copied().take(MAX_QUEUED).collect();
         let new: HashSet<Hash128> = self.survey.warm.iter().filter_map(|id| self.catalog.photo(*id)).map(|p| cache_key(key(p), Kind::Cull)).collect();
@@ -1230,6 +1240,8 @@ mod tests {
         let original = dir.join("original.jpg");
         fixture(&original, 7);
         let mut s = Session::new().with_fs();
+        let model_dir = dir.join("models");
+        s.face_models_dir = Some(model_dir.clone());
         s.execute("library.import", &json!({"paths":[original],"mode":"add"})).unwrap();
         let id = s.catalog.photos().next().unwrap().id;
         let revision = s.catalog.revision;
@@ -1239,8 +1251,11 @@ mod tests {
         assert!(s.survey.pictures.peek(&id).is_some());
         assert!(s.survey.frames.peek(&id).is_some());
         assert_eq!(s.survey_of(id)["faces"], "notAnalyzed");
-        s.survey.detector = Some(Arc::new(lightcraft_faces::yunet::Detector::new(&lightcraft_faces::synthetic::tiny_detector_model()).unwrap()));
-        s.survey.detector_checked = true;
+        let home = model_dir.join(lightcraft_faces::known::YUNET_ID);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("model.onnx"), lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        std::fs::write(home.join("face-model.json"), b"{}").unwrap();
+        s.survey_detector_installed();
         s.survey_prioritize(&[id], &[]);
         finish(&mut s);
         assert_eq!(s.survey_of(id)["faces"], "analyzed");
