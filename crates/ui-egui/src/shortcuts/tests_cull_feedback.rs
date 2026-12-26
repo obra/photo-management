@@ -143,8 +143,14 @@ fn shift_digits_and_aliases_name_the_photo_they_changed_in_compare() {
     // Compare / Survey act on the active photo only, though the selection holds three
     for view in [ViewMode::Compare, ViewMode::Survey] {
         let mut app = fresh();
-        app.ui.view = view;
         select(&mut app, &[1, 2, 3], 1);
+        // The shortcut-only frame does not paint the comparison. Enter by
+        // the normal lens command so it establishes the displayed pair.
+        if view == ViewMode::Compare {
+            assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 1);
+        } else {
+            app.run("view.survey", json!({})).unwrap();
+        }
         let ctx = egui::Context::default();
         press(&mut app, &ctx, Key::X, Modifiers::SHIFT);
         assert_eq!(toast(&mut app).as_deref(), Some("Flagged as Reject"), "{view:?}: one photo, so no count");

@@ -153,8 +153,8 @@ fn relative_rating_keys_use_auto_advance_and_compare_active_target() {
     assert_eq!(ratings(&app).unwrap(), [1, 2, 5]);
     assert_eq!(app.session.active(), Some(PhotoId(2)));
     app.ui.auto_advance = false;
-    app.ui.view = ViewMode::Compare;
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 2);
     super::assign(&mut app.ui.settings.keymap, "photo.increaseRating", Some("F3")).unwrap();
     frame(&mut app, &ctx, Some(Key::F3), None);
     assert_eq!(ratings(&app).unwrap(), [1, 3, 5]);

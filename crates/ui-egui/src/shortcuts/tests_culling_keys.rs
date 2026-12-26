@@ -421,8 +421,8 @@ fn a_remapped_key_goes_through_the_culling_path() {
     // Compare: the key labels the active photo only, not the whole selection
     let mut rig = Rig::new();
     rig.assign("photo.labelRed", "F4");
-    rig.app.ui.view = ViewMode::Compare;
     rig.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(rig.app.run("lens.compare", json!({})).unwrap()["select"], 2);
     rig.event(chord("F4"));
     assert_eq!((rig.photo(1).label, rig.photo(2).label), (None, Some(ColorLabel::Red)));
     // the rating key rates the active photo of Compare the same way
@@ -471,8 +471,8 @@ fn the_commands_run_by_name_like_the_menu_rows() {
     rig.app.run("photo.labelBlue", json!({})).unwrap();
     assert_eq!((rig.photo(1).rating, rig.photo(1).label), (3, Some(ColorLabel::Blue)));
     // in Compare only the active photo, as the keys and the rows do
-    rig.app.ui.view = ViewMode::Compare;
     rig.app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(rig.app.run("lens.compare", json!({})).unwrap()["select"], 2);
     rig.app.run("photo.rate5", json!({})).unwrap();
     assert_eq!((rig.photo(1).rating, rig.photo(2).rating), (3, 5));
 }
