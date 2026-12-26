@@ -945,6 +945,20 @@ fn offers_never_cover_the_box() {
         let many: Vec<String> = (1..=9).map(|i| format!("Parks|park {i}")).collect();
         ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": &ids[2..], "keywords": many}}));
         ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": &ids[..2]}}));
+        // At an extremely short viewport, the normal panel header can put the box below the
+        // window. Reveal it with the same Add Keywords shortcut a photographer can use, then
+        // still require a genuine, visible pointer target before typing. Never click offscreen.
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, height));
+        if !window.contains_rect(rect(&h, "field:keyword")) {
+            ask(&mut h, "ui.key", json!({"key": "K", "cmd": true}));
+            assert!(crate::panels::keywording::field_focused(&h.view.ctx), "{height}: Add Keywords focuses the box");
+        }
+        let field = rect(&h, "field:keyword");
+        assert!(field.is_positive() && window.contains_rect(field), "{height}: the box is visible in the window: {field:?}");
+        assert!(
+            crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "field:keyword"), field.center()),
+            "{height}: the box owns its real pointer target: {field:?}"
+        );
         typed(&mut h, "pa");
         let field = rect(&h, "field:keyword");
         let offers: Vec<egui::Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("kwComplete")).map(|(_, r)| *r).collect();
