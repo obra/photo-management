@@ -134,6 +134,19 @@ impl DateItems {
     }
 }
 
+// Moving the virtual window is not keyboard navigation: the SDK may choose a new default lead.
+fn retained_date_lead(ui: &egui::Ui, source: &DateItems, lead_id: egui::Id) -> Option<String> {
+    ui.data(|d| d.get_temp::<String>(lead_id))
+        .filter(|key| source.has_row(key) && !source.index.contains_key(key))
+        .filter(|_| {
+            !ui.input(|input| input.pointer.any_pressed())
+                && !craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
+                    matches!(event, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt)
+                })
+        })
+}
+
 fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use craft::behavior::{ColumnKey, ColumnWidth, PartKey, Selection};
     use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, ColumnAlign, ColumnSpec, Props as _, SelectMode, ShowCollection as _};
@@ -245,7 +258,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
         _ => None,
     });
-    let current_lead = moved_lead.or(drawn_lead);
+    let current_lead = retained_date_lead(ui, &source, lead_id).or(moved_lead).or(drawn_lead);
     if let Some(key) = &current_lead {
         ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
     }
