@@ -143,6 +143,15 @@ fn picks_and_the_filter_bar_hold_too_and_an_album_lets_go_of_what_is_taken_out_o
     assert_eq!(s.visible_cloned(), picks, "a pick unflagged stays until the view is refreshed");
     s.execute("library.refresh", &json!({})).unwrap();
     assert_eq!(s.visible_cloned(), picks.iter().copied().filter(|id| *id != picks[1]).collect::<Vec<_>>());
+    // A retained selection may still name the unflagged photo, but an implicit
+    // gesture in Picks must not edit it. An explicit ID remains deliberate.
+    let hidden = picks[1];
+    let visible = s.visible_cloned()[0];
+    s.execute("photo.rate", &json!({"id": hidden.0, "rating": 1})).unwrap();
+    s.execute("library.select", &json!({"ids": [visible.0, hidden.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(s.catalog.photo(visible).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(hidden).unwrap().rating, 1, "an implicit Picks gesture does not rate a hidden selection member");
     // the filter bar over an album: a rating under the filter's stays, a photo taken out of the album goes
     let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
     let ids: Vec<u64> = all.iter().take(5).map(|p| p.0).collect();
