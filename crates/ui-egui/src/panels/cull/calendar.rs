@@ -211,7 +211,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui) {
                             let d = &cal.days[index];
                             let fraction = (d.undecided as f32 / d.photos.max(1) as f32).clamp(0.0, 1.0);
                             let selected = cal.selected == Some(index);
-                            let response = ui.interact(rect, ui.id().with(("calendar-day", d.date)), egui::Sense::click());
+                            let response = ui.interact(rect, ui.scope_id().with(("calendar-day", d.date)), egui::Sense::click());
                             let fill = t.cell.lerp_to_gamma(t.accent, 0.82 * fraction);
                             ui.painter().rect_filled(rect, 3.0, if response.hovered() { fill.lerp_to_gamma(t.text, 0.16) } else { fill });
                             if fraction == 0.0 {

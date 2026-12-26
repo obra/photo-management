@@ -278,3 +278,115 @@ fn pointer_keep_and_skip_live_in_the_dock_below_the_photo() {
     assert!(h.app.cull_view.armed.is_none(), "Skip disarms a pending Keep");
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
+
+/// Read the same native AccessKit tree the framework exposes to screen
+/// readers, not the automation rectangle registry or the painted text.
+fn access_node(h: &Headless, widget: &str) -> (egui::accesskit::NodeId, egui::accesskit::Node) {
+    let hit = crate::control::widget_hit(&h.app, widget).expect("widget has a real egui response");
+    let id = hit.id.accesskit_id();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is enabled");
+    let node = tree.update().nodes.iter().find(|(key, _)| *key == id).expect("real response is in the AccessKit tree").1.clone();
+    (id, node)
+}
+
+fn access_text(h: &Headless, text: &str) {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is enabled");
+    assert!(tree.update().nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(text))), "screen reader lacks {text:?}");
+}
+
+fn access_action(h: &mut Headless, action: egui::accesskit::Action, target_node: egui::accesskit::NodeId) {
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node,
+        data: None,
+    }));
+    h.step();
+}
+
+#[test]
+fn cull_accesskit_controls_and_decided_context_are_real_and_safe() {
+    use egui::accesskit::{Action, Role};
+    // A real five-photo stack, with four photos in the frozen run and an
+    // excluded sibling. Two prior decisions must remain recognizable as such.
+    let lib = SyntheticLibrary::with_photos("cull-accesskit", 5);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids, "top":ids[0], "collapsed":false})).unwrap();
+    app.run("photo.pick", json!({"ids":[ids[0]]})).unwrap();
+    app.run("photo.reject", json!({"ids":[ids[1]]})).unwrap();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap(); // deliberately unread, no fabricated observation
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":&ids[..4],"name":"Accessible proof run"})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[2]}));
+    for _ in 0..4 {
+        h.step();
+    }
+    access_text(&h, "Accessible proof run");
+    access_text(&h, "4 shown · 0 hidden");
+    access_text(&h, "4 shown · 1 hidden"); // the excluded sibling is disclosed by the rail
+
+    let (_, board) = access_node(&h, "cull:board");
+    assert_eq!(board.role(), Role::Button);
+    assert!(board.label().is_some_and(|s| s.contains("Board")));
+    for (id, expected, selected) in [(ids[0], "Picked", false), (ids[1], "Rejected", false), (ids[2], "Undecided", true)] {
+        let (_, node) = access_node(&h, &format!("cull:frame:{}", id.0));
+        let file = &h.app.session.catalog.photo(id).unwrap().file_name;
+        assert_eq!(node.role(), Role::ListItem);
+        assert_eq!(node.is_selected(), Some(selected));
+        assert!(node.label().is_some_and(|s| s.contains(file) && s.contains(expected)), "{node:?}");
+    }
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", ids[4].0)).is_none());
+
+    // The actual screen-reader focus and click target, not a direct command.
+    let (keep_id, keep) = access_node(&h, "cull:keep");
+    assert_eq!(keep.role(), Role::Button);
+    assert!(keep.label().is_some_and(|s| s.starts_with("Keep")));
+    assert!(keep.supports_action(Action::Focus) && keep.supports_action(Action::Click));
+    access_action(&mut h, Action::Focus, keep_id);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, keep_id, "native focus is on the real Keep control");
+    access_action(&mut h, Action::Click, keep_id);
+    assert!(h.app.cull_view.armed.is_some());
+    let (skip_id, skip) = access_node(&h, "cull:skip");
+    assert_eq!(skip.role(), Role::Button);
+    assert!(skip.label().is_some_and(|s| s.starts_with("Skip")));
+    access_action(&mut h, Action::Focus, skip_id);
+    access_action(&mut h, Action::Click, skip_id);
+    assert!(h.app.cull_view.armed.is_none());
+
+    // Decided context is still present in the board under undecided scope.
+    // No unread row can be committed, and the hidden sibling has no target.
+    super::action(&mut h.app, "cull.scope", json!({"scope":"undecided","fromStart":true}));
+    key(&mut h, "R");
+    for _ in 0..4 {
+        h.step();
+    }
+    access_text(&h, "2 shown · 2 hidden");
+    access_text(&h, "Review board controls");
+    access_text(&h, "1 hidden · left alone");
+    let rows = h.app.cull_view.board["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let stop = rows[0]["stop"].as_u64().unwrap();
+    for (id, expected, selected) in [(ids[0], "Already picked · protected", true), (ids[1], "Rejected", false), (ids[3], "Undecided", false)] {
+        let (_, node) = access_node(&h, &format!("cull:board:{stop}:{}", id.0));
+        let file = &h.app.session.catalog.photo(id).unwrap().file_name;
+        assert_eq!(node.role(), Role::ListItem);
+        assert_eq!(node.is_selected(), Some(selected));
+        assert!(node.label().is_some_and(|s| s.contains(file) && s.contains(expected)), "{node:?}");
+    }
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{stop}:{}", ids[4].0)).is_none());
+    let (_, commit) = access_node(&h, "cull:board:commit");
+    assert_eq!(commit.role(), Role::Button);
+    assert!(commit.is_disabled(), "unread board row cannot commit");
+    assert_eq!(
+        ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().flag).collect::<Vec<_>>(),
+        vec![Flag::Pick, Flag::Reject, Flag::None, Flag::None, Flag::None]
+    );
+}

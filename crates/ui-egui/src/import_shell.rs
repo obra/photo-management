@@ -452,7 +452,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         .max_width(680.0)
         .collapsible(false)
         .resizable(true)
-        .frame(egui::Frame::window(&ctx.style()).fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).inner_margin(egui::Margin::same(14)))
+        .frame(egui::Frame::window(&ctx.global_style()).fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).inner_margin(egui::Margin::same(14)))
         .max_height((ctx.content_rect().height() - 64.0).max(80.0).min(ctx.content_rect().height()))
         .vscroll(true)
         .show(ctx, |ui| {
@@ -623,9 +623,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                                             ui.colored_label(t.caution, reason);
                                         }
                                     });
-                                    register_disclosure(ui, "legacyDisclosure", &disclosure.header_response);
                                 }
                             });
+                        register_disclosure(ui, "legacyDisclosure", &disclosure.header_response);
                     }
                     if count(v, "detailsCount") > 200 {
                         ui.label(tr("Showing the first 200 report entries; totals include all records."));
