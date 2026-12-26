@@ -9435,3 +9435,55 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     assert!(!moved.with_extension("xmp").exists());
     assert!(!a.with_extension("xmp").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn grouped_relink_never_transfers_a_managed_copy_quarantine_stamp_to_a_replacement() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = super::TestDir::new("grouped-relink-quarantine");
+    let root = dir.join("library");
+    let camera = dir.join("camera.png");
+    write_png(&camera, 17);
+    // A harmless trailing byte lets us author a distinct, still decodable, equal-length fixture.
+    std::fs::OpenOptions::new().append(true).open(&camera).unwrap().write_all(&[1]).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&root, false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[camera],"mode":"copy","organize":"flat"})).unwrap();
+    let id = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let photo = s.catalog.photo(id).unwrap();
+    let old_path = PathBuf::from(photo.library_file().unwrap());
+    assert!(old_path.starts_with(root.join("Originals")));
+    let former = (photo.modified, photo.quick_hash.clone(), photo.content_hash.clone());
+    assert!(former.0.is_some());
+    let metadata = std::fs::metadata(&old_path).unwrap();
+    let new_path = root.join("Originals").join("replacement.png");
+    std::fs::copy(&camera, &new_path).unwrap();
+    let mut replacement = std::fs::OpenOptions::new().write(true).open(&new_path).unwrap();
+    replacement.seek(SeekFrom::End(-1)).unwrap();
+    replacement.write_all(&[2]).unwrap();
+    replacement.set_modified(metadata.modified().unwrap()).unwrap();
+    drop(replacement);
+    let new_metadata = std::fs::metadata(&new_path).unwrap();
+    assert_eq!(new_metadata.len(), metadata.len());
+    assert_eq!(new_metadata.modified().unwrap(), metadata.modified().unwrap());
+    std::fs::rename(&old_path, dir.join("offline.png")).unwrap();
+    s.execute("photo.flag", &json!({"ids":[id.0],"flag":"reject"})).unwrap();
+    let plan = s.execute("library.previewRelinkGroup", &json!({"oldPath":old_path,"path":new_path})).unwrap();
+    s.execute("library.applyRelinkGroup", &json!({"plan":plan["plan"],"ids":[id.0],"confirm":true})).unwrap();
+    let facts = |s: &Session| {
+        let p = s.catalog.photo(id).unwrap();
+        (p.modified, p.quick_hash.clone(), p.content_hash.clone())
+    };
+    assert_eq!(facts(&s), (None, None, None));
+    let preview = s.execute("archive.cleanupPlan", &json!({"ids":[id.0]})).unwrap();
+    assert!(preview["draft"]["files"][0]["references"][0]["modified"].is_null());
+    let refused = s.execute("archive.prepareCleanup", &json!({"plan":preview["plan"],"confirm":true})).unwrap_err();
+    assert!(refused.to_string().contains("precise recorded modification time"), "{refused}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(facts(&s), former);
+    assert_eq!(s.catalog.photo(id).unwrap().library_file(), old_path.to_str());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(facts(&s), (None, None, None));
+    assert_eq!(s.catalog.photo(id).unwrap().library_file(), new_path.to_str());
+    assert!(new_path.exists() && camera.exists() && !old_path.exists());
+}
