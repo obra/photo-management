@@ -652,6 +652,22 @@ fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decision
     assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
     assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
     assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    // The Detail controls are real exact file controls, not a no-op on a
+    // hidden selection. The scoped inspection must not widen legacy OFF.
+    h.app.ui.auto_advance = false;
+    key(&mut h, "3");
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().rating, 3);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().rating, 0);
+    h.app.run("photo.reject", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Reject);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    let confirmed = h.app.ui.dialog.as_ref().unwrap();
+    assert!(matches!(confirmed, crate::state::Dialog::ConfirmDelete { ids, .. } if ids==&[jpeg.0]));
+    let r = h.request("ui.dialog.cancel", json!({}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
     h.app.run("lens.grid", json!({})).unwrap();
     assert_eq!(h.app.session.active(), Some(raw), "return to Grid selects the exposure");
     h.app.run("library.select", json!({"ids":[raw.0,jpeg.0],"active":jpeg.0})).unwrap();

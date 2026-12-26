@@ -3508,6 +3508,20 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
 }
 
 #[test]
+fn explicit_delete_confirmation_names_its_requested_file_not_the_selection() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    let ids = h.app.session.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    exec(&mut h, "library.select", json!({"ids":[a.0]}));
+    crate::menubar::run_item(&mut h.app, "photo.delete", json!({"id":b.0})).unwrap();
+    assert!(matches!(h.app.ui.dialog.as_ref(), Some(crate::state::Dialog::ConfirmDelete { ids, .. }) if ids==&[b.0]));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.session.catalog.photo(a).unwrap().deleted);
+    assert!(h.app.session.catalog.photo(b).unwrap().deleted);
+}
+
+#[test]
 fn delete_confirmation_refuses_a_same_count_changed_target() {
     let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
     let ids = h.app.session.visible_cloned();

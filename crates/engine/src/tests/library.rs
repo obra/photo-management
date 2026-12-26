@@ -1113,6 +1113,17 @@ fn always_grouped_legacy_policy_does_not_widen_file_actions() {
     s.execute("cull.reject", &json!({"photo":raw.0})).unwrap();
     assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
     assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick, "unlinked Cull leaves the other file's pick untouched");
+    let counts = s.execute("cull.state", &json!({})).unwrap()["counts"].clone();
+    assert_eq!(counts["picked"], 1);
+    assert_eq!(counts["rejected"], 0, "a hidden pick protects the exposure's virtual mark");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("photo.unflag", &json!({"id":jpeg.0})).unwrap();
+    s.execute("cull.scope", &json!({"scope":"all"})).unwrap();
+    s.execute("cull.reject", &json!({"photo":raw.0})).unwrap();
+    let counts = s.execute("cull.state", &json!({})).unwrap()["counts"].clone();
+    assert_eq!(counts["rejected"], 0, "rejecting only the RAW cannot reject the whole exposure");
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::None);
+    s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::None);
     assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
