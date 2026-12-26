@@ -1780,23 +1780,27 @@ impl Session {
         #[cfg(target_arch = "wasm32")]
         let _ = (replaced, preserve_faces);
         if self.catalog.settings().pairs != pairs_before {
-            // A setting can fold selected JPEGs out of the grid. Retain only the
-            // actual mapped leads still visible in this exact source and filter.
-            // Never widen to a different source or select an arbitrary new target.
-            let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
-            let mapped_active = self.selection.active.map(mapped);
-            let mut seen = HashSet::new();
-            let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
-            self.refresh_view();
-            self.wait_for_view();
-            let positions = self.visible_positions();
-            ids.retain(|id| positions.contains_key(id));
-            let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
-            self.selection = Selection::new(ids, active);
-            self.active_mask = None;
-            self.active_spot = None;
+            self.remap_selection_after_pairing();
         }
         Ok(applied?)
+    }
+
+    fn remap_selection_after_pairing(&mut self) {
+        // A setting can fold selected JPEGs out of the grid. Retain only the
+        // actual mapped leads still visible in this exact source and filter.
+        // Never widen to a different source or select an arbitrary new target.
+        let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
+        let mapped_active = self.selection.active.map(mapped);
+        let mut seen = HashSet::new();
+        let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
+        self.refresh_view();
+        self.wait_for_view();
+        let positions = self.visible_positions();
+        ids.retain(|id| positions.contains_key(id));
+        let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
+        self.selection = Selection::new(ids, active);
+        self.active_mask = None;
+        self.active_spot = None;
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo

@@ -1925,10 +1925,11 @@ impl Session {
             log::info!("split the line-separated keywords of {n} photo(s) into one keyword a line");
         }
         // not run through a command, so the sidecars are written here, as after a command
-        if self.xmp.auto_write && self.pending_log.len() > log_start {
-            if let Err(e) = self.auto_write_sidecars_since(log_start) {
-                log::warn!("split keywords XMP: {e}");
-            }
+        if self.xmp.auto_write
+            && self.pending_log.len() > log_start
+            && let Err(e) = self.auto_write_sidecars_since(log_start)
+        {
+            log::warn!("split keywords XMP: {e}");
         }
         n
     }

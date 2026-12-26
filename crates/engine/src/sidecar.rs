@@ -2200,7 +2200,7 @@ impl Session {
             .photo(id)
             .filter(|p| auto_xmp_photo(p))
             .ok_or_else(|| EngineError::Other("automatic XMP target is no longer eligible".into()))?;
-        let path = Path::new(file_path(p).expect("eligible file"));
+        let path = file_path(p).map(Path::new).ok_or_else(|| EngineError::Other("automatic XMP target has no original path".into()))?;
         let resolved = path.canonicalize().map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
         if quarantine_path(&resolved) {
             return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
@@ -2329,11 +2329,11 @@ impl Session {
             }
             match self.catalog.photo(id).filter(|p| auto_xmp_photo(p)).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
-                    if let Some(version) = self.catalog.xmp_pending(id) {
-                        if let Err(e) = self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version)) {
-                            log::warn!("retire unavailable XMP target: {e}");
-                            continue;
-                        }
+                    if let Some(version) = self.catalog.xmp_pending(id)
+                        && let Err(e) = self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version))
+                    {
+                        log::warn!("retire unavailable XMP target: {e}");
+                        continue;
                     }
                     self.unsaved_sidecars.remove(&id);
                 }

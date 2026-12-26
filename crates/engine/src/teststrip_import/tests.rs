@@ -113,6 +113,15 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
     let mut expected = preview.clone();
     expected["preview"] = json!(false);
     assert_eq!(applied, expected, "unchanged input must produce the same precise plan");
+    assert_imported_and_undo(&mut s, id, &applied, undo_len);
+    assert_eq!(std::fs::read(existing_sidecar).unwrap(), sentinel);
+    assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+    assert_eq!(std::fs::read(existing).unwrap(), existing_bytes);
+    assert_eq!(std::fs::read(new).unwrap(), new_bytes);
+    assert!(!dir.join("new.xmp").exists() && !dir.join("new.jpg.xmp").exists());
+}
+
+fn assert_imported_and_undo(s: &mut Session, id: PhotoId, applied: &Value, undo_len: usize) {
     assert_eq!(s.undo.len(), undo_len + 1);
     assert_eq!(s.catalog.len(), 2);
     let first = s.catalog.photo(id).unwrap();
@@ -137,11 +146,6 @@ fn preview_and_apply_preserve_current_decisions_skip_ai_and_undo_everything() {
     assert!(original.meta.confirmed_people.is_empty() && original.meta.keywords.is_empty());
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.catalog.len(), 2);
-    assert_eq!(std::fs::read(existing_sidecar).unwrap(), sentinel);
-    assert_eq!(std::fs::read(source).unwrap(), source_bytes);
-    assert_eq!(std::fs::read(existing).unwrap(), existing_bytes);
-    assert_eq!(std::fs::read(new).unwrap(), new_bytes);
-    assert!(!dir.join("new.xmp").exists() && !dir.join("new.jpg.xmp").exists());
 }
 
 #[test]
@@ -185,7 +189,7 @@ fn malformed_database_and_invalid_boolean_never_apply() {
 fn committed_legacy_wal_is_read_and_trailing_uncommitted_frame_is_not() {
     // Fixture pages and WAL checksum use SQLite file format §4.2.
     fn sum(bytes: &[u8], mut state: (u32, u32)) -> (u32, u32) {
-        for pair in bytes.chunks_exact(8) {
+        for pair in bytes.as_chunks::<8>().0 {
             state.0 = state.0.wrapping_add(u32::from_le_bytes(pair[..4].try_into().unwrap())).wrapping_add(state.1);
             state.1 = state.1.wrapping_add(u32::from_le_bytes(pair[4..].try_into().unwrap())).wrapping_add(state.0);
         }

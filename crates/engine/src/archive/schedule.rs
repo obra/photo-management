@@ -256,10 +256,10 @@ pub(super) fn finished(s: &mut Session, attempt: &Attempt, result: &Result<Value
 /// library-open hook starts a backup. The existing library lock and durable lease
 /// prevent two workers or an automatic copy to a different disk at the same path.
 pub fn tick(s: &mut Session) -> Option<Duration> {
-    if s.archive_backup.as_ref().is_some_and(|worker| worker.scheduled()) {
-        if let Err(e) = backup::backup_state(s, 0) {
-            log::warn!("scheduled catalog backup: {e}");
-        }
+    if s.archive_backup.as_ref().is_some_and(|worker| worker.scheduled())
+        && let Err(e) = backup::backup_state(s, 0)
+    {
+        log::warn!("scheduled catalog backup: {e}");
     }
     refresh(s);
     let config = s.archive_schedule.config.clone().filter(|c| c.enabled)?;

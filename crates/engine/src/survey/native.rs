@@ -444,7 +444,7 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
     let edited = !crate::import::has_import_look(&p);
     let jpeg = !edited && p.kind == MediaKind::Image && matches!(p.format.to_ascii_lowercase().as_str(), "jpg" | "jpeg");
     let embedded = if !edited && !crate::media::uses_infrared(&p, &p.develop) { s.scan_preview_of(&p) } else { None };
-    let target = w.edge.max(CULL_EDGE).min(8192);
+    let target = w.edge.clamp(CULL_EDGE, 8192);
     let mut render = s.render_job(w.id, target, target, false, true);
     if let Some(j) = render.as_mut() {
         j.cache = None;
