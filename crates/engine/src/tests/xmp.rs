@@ -3877,6 +3877,36 @@ fn repeated_outbox_staging_preserves_record_order_and_one_generation_per_photo()
     assert_eq!(s.catalog.photo(id).unwrap().rating, 5);
 }
 
+#[test]
+fn authoritative_read_retires_an_older_automatic_xmp_request() {
+    let src = crate::tests::TestDir::new("xmp-outbox-authoritative-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-authoritative-library");
+    let file = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    assert!(s.catalog.xmp_pending(id).is_some());
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, FOREIGN).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("<lc:settings>"));
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+}
+
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
 /// read-only) waits instead of being forgotten, and `library.retrySidecars` writes it once the folder takes writes
 /// again.
