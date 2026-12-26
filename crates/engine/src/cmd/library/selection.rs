@@ -390,10 +390,6 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"selected": n}))
 }
 
-pub(super) fn has_library(s: &Session) -> std::result::Result<(), String> {
-    if s.library.is_some() { Ok(()) } else { Err("no library is open (in-memory session)".into()) }
-}
-
 /// The regular album the library shows, if any (the one Custom Order sorts).
 pub(super) fn custom_album(s: &Session) -> Option<AlbumId> {
     s.custom_order_album()

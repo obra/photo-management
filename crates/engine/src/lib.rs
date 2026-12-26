@@ -4183,7 +4183,7 @@ impl Session {
         {
             return positions.clone();
         }
-        let positions = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
+        let positions: Arc<HashMap<PhotoId, usize>> = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
         self.gesture_members = Some((generation, positions.clone()));
         positions
     }

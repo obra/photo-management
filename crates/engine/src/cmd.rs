@@ -138,6 +138,10 @@ impl CommandSpec {
 pub fn always(_: &Session) -> std::result::Result<(), String> {
     Ok(())
 }
+/// Requires an open durable or store-backed library, not a bare in-memory session.
+pub fn has_library(s: &Session) -> std::result::Result<(), String> {
+    if s.library.is_some() { Ok(()) } else { Err("no library is open (in-memory session)".into()) }
+}
 pub fn has_active(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no photo selected".into())
 }
