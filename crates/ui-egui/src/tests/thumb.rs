@@ -296,4 +296,17 @@ fn grouped_thumbnail_and_exact_original_announce_their_own_flags() {
     assert!(!exact.contains(crate::i18n::tr(", this file picked")), "{exact}");
     let exact = crate::panels::grid::original_photo_spoken(&c, jpeg);
     assert!(exact.contains(crate::i18n::tr(", this file picked")) && exact.contains(crate::i18n::tr(", mixed decisions")), "{exact}");
+
+    // A real headless Grid draws the mixed-exposure marker inside its one cell.
+    // No separate companion thumbnail may appear.
+    let mut session = lightcraft_engine::Session::new();
+    session.catalog = c;
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    app.ui.view = ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.step();
+    let cell = widget(&h, "thumb:1").expect("one exposure cell");
+    let badge = widget(&h, "exposureBadgeMixed:1").expect("visible mixed decision badge");
+    assert!(cell.contains_rect(badge) && badge.is_positive(), "{cell:?} {badge:?}");
+    assert!(widget(&h, "thumb:2").is_none(), "companion is not a separate cell");
 }

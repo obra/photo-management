@@ -1140,12 +1140,30 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let auto = if stack.is_none() && onscreen { auto_stop_badge(app, ui, id, photo_rect) } else { None };
     if let Some(label) = exposure_label(&app.session.catalog, id).filter(|_| photo_rect.width() > 54.0 && photo_rect.height() > 25.0) {
         let t = Tokens::get(ui.ctx());
-        let label = if photo_rect.width() > 100.0 { label } else { "RAW+" };
-        let text = ui.painter().layout_no_wrap(label.into(), t.semibold(11.0), t.photo_mark);
-        let w = text.size().x + 10.0;
-        let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
-        ui.painter().rect_filled(mark, 4.0, t.shade(170));
-        ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
+        let mixed = exposure_mixed(&app.session.catalog, &photo);
+        let left = badge.as_ref().or(auto.as_ref()).map_or(photo_rect.left() + 5.0, |b| b.rect.right() + 5.0);
+        let available = photo_rect.right() - 5.0 - left;
+        // Pick the first label that fits beside the stack badge. The compact
+        // unequal sign is the visible counterpart of the mixed-decision tooltip.
+        let candidates = if mixed {
+            vec![format!("{label} · {}", crate::i18n::tr("Mixed")), format!("{label} ≠"), "RAW+≠".into(), "≠".into()]
+        } else {
+            vec![label.into(), "RAW+".into()]
+        };
+        if let Some(text) =
+            candidates.into_iter().map(|s| ui.painter().layout_no_wrap(s, t.semibold(11.0), t.photo_mark)).find(|g| g.size().x + 10.0 <= available)
+        {
+            let w = text.size().x + 10.0;
+            let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
+            ui.painter().rect_filled(mark, 4.0, t.shade(170));
+            ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
+            if let Some(resp) = &resp {
+                crate::widgets::register_geometry(ui.ctx(), format!("exposureBadge{}:{}", if mixed { "Mixed" } else { "" }, id.0), mark);
+                if mixed && ui.rect_contains_pointer(mark) {
+                    let _ = resp.clone().on_hover_text(format!("{label} · {}", crate::i18n::tr("Mixed decisions")));
+                }
+            }
+        }
     }
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge.or(auto));
@@ -1303,17 +1321,20 @@ pub(crate) fn original_photo_spoken(catalog: &lightcraft_catalog::Catalog, photo
     spoken_with_flag(catalog, photo, photo.flag, true)
 }
 
+fn exposure_mixed(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> bool {
+    let lead = catalog.shown_for(photo.id);
+    std::iter::once(lead)
+        .chain(catalog.companions(lead).iter().copied())
+        .filter_map(|id| catalog.photo(id))
+        .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
+}
+
 fn spoken_with_flag(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo, flag: lightcraft_catalog::Flag, exact: bool) -> String {
     let mut spoken = photo.file_name.clone();
-    let lead = catalog.shown_for(photo.id);
     let paired = exposure_label(catalog, photo.id).is_some();
     if paired {
         spoken.push_str(crate::i18n::tr(", one exposure with RAW and companion files"));
-        if std::iter::once(lead)
-            .chain(catalog.companions(lead).iter().copied())
-            .filter_map(|id| catalog.photo(id))
-            .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
-        {
+        if exposure_mixed(catalog, photo) {
             spoken.push_str(crate::i18n::tr(", mixed decisions"));
         }
     }
