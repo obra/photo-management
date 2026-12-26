@@ -14,7 +14,20 @@ fn has_run(s: &Session) -> std::result::Result<(), String> {
 
 /// UI callers echo both values returned by state. A reused photo id in
 /// another library/run is not the photo the user was looking at.
+/// A completed run can be retained for its receipt after changing the grouping
+/// preference, but its old stage/board commands must not mutate the new grouping.
+fn old_pair_mode(s: &Session) -> bool {
+    s.cull_run
+        .as_ref()
+        .and_then(|run| serde_json::from_str::<Value>(&run.source).ok())
+        .filter(Value::is_object)
+        .is_some_and(|source| source["pairMode"].as_bool().unwrap_or(false) != s.catalog.settings().pairs)
+}
+
 fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
+    if old_pair_mode(s) {
+        return Err(bad(command, "pairing changed; start a new Cull run"));
+    }
     if let Some(run) = p.get("run")
         && run.as_u64() != s.cull_run.as_ref().map(|cull| cull.serial)
     {
@@ -81,6 +94,9 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 fn state(s: &mut Session, p: &Value) -> Result<Value> {
+    if old_pair_mode(s) {
+        return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
+    }
     s.sync_cull();
     // A state query must not advertise a recommendation made before an edit/reload.
     if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
@@ -117,14 +133,18 @@ fn start(s: &mut Session, p: &Value) -> Result<Value> {
     let explicit = named || (!source_only && s.selection.ids.len() > 1);
     let ids = if explicit { s.gesture_targets(p)? } else { s.cull_source_ids() };
     let name = p.get("name").and_then(Value::as_str).unwrap_or("Cull run").to_owned();
-    let source = if explicit {
+    let mut source = if explicit {
         let mut keys: Vec<_> = ids.iter().map(|id| s.catalog.shown_for(*id).0).collect();
         keys.sort_unstable();
         keys.dedup();
-        json!({"selection":keys}).to_string()
+        json!({"selection":keys})
     } else {
-        json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow}).to_string()
+        json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
     };
+    if s.catalog.settings().pairs {
+        source["pairMode"] = json!(true);
+    }
+    let source = source.to_string();
     let restart = p.get("restart").and_then(Value::as_bool).unwrap_or(false);
     let observed = p.get("observedOnly").map(|v| v.as_bool().ok_or_else(|| bad("cull.start", "observedOnly must be true or false"))).transpose()?;
     s.start_cull_observed(&ids, name, source, restart, observed)?;

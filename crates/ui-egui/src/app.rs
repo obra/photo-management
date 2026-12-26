@@ -384,8 +384,9 @@ impl LightcraftApp {
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
+        let pairs_before = self.session.catalog.settings().pairs;
         let r = self.run_command(id, params);
-        if source_before != self.session.source {
+        if source_before != self.session.source || pairs_before != self.session.catalog.settings().pairs {
             crate::shell_nav::source_changed(self);
         }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)

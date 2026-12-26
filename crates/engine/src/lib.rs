@@ -1195,6 +1195,7 @@ impl Session {
                     | "library.filter"
                     | "library.sort"
                     | "library.waitView"
+                    | "library.pairs"
                     | "edit.undo"
                     | "edit.redo"
                     | "library.save"
@@ -1598,6 +1599,7 @@ impl Session {
         invalidate_reads: bool,
         preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {
+        let pairs_before = self.catalog.settings().pairs;
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
@@ -1625,6 +1627,11 @@ impl Session {
                 requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
+                Op::SetLibrarySettings { settings } if settings.pairs != pairs_before => {
+                    if self.cull_run.as_ref().is_some_and(|run| run.run().counts().to_go() > 0) {
+                        return Err(EngineError::Other("Finish the open Cull run before changing RAW+JPEG pairing, including undo or redo.".into()));
+                    }
+                }
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
                     // A change to file facts alone leaves the faces from the same bytes usable.
@@ -1752,6 +1759,23 @@ impl Session {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = (replaced, preserve_faces);
+        if self.catalog.settings().pairs != pairs_before {
+            // A setting can fold selected JPEGs out of the grid. Retain only the
+            // actual mapped leads still visible in this exact source and filter.
+            // Never widen to a different source or select an arbitrary new target.
+            let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
+            let mapped_active = self.selection.active.map(mapped);
+            let mut seen = HashSet::new();
+            let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
+            self.refresh_view();
+            self.wait_for_view();
+            let positions = self.visible_positions();
+            ids.retain(|id| positions.contains_key(id));
+            let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
+            self.selection = Selection::new(ids, active);
+            self.active_mask = None;
+            self.active_spot = None;
+        }
         Ok(applied?)
     }
 

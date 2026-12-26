@@ -32,3 +32,17 @@ fn source_account_key_tracks_survey_look_changes_without_catalog_edits() {
     s.catalog.remove_look_hash(id);
     assert_ne!(after, key());
 }
+
+#[test]
+fn settings_exposes_actual_pair_preference_and_click_changes_catalog() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1200.0, 950.0], 1.0);
+    h.app.run("app.settings", json!({})).unwrap();
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "general".into() });
+    let found = h.step_until(std::time::Duration::from_secs(2), |h| h.app.widgets.iter().any(|(id, _)| id == "check:settings.rawCompanions"));
+    assert!(found, "actual general settings checkbox is visible");
+    let result = h.request("ui.clickWidget", json!({"id":"check:settings.rawCompanions"}), std::time::Duration::from_secs(2));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(h.app.run("library.pairs", json!({})).unwrap()["on"], true);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!h.app.session.catalog.settings().pairs);
+}

@@ -997,6 +997,67 @@ fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() 
 }
 
 #[test]
+fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selection() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let dir = temp_dir("pair-setting");
+    let mut s = open(&dir, false);
+    let raw = PhotoId(9801);
+    let jpeg = PhotoId(9802);
+    let make = |id, name: &str, format, kind, rating| {
+        let mut photo = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        photo.kind = kind;
+        photo.rating = rating;
+        photo.captured = Some("2026-01-01T00:00:00".into());
+        photo
+    };
+    s.commit(
+        "Add fixture",
+        Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "same.NEF", "NEF", MediaKind::Raw, 2)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "same.JPG", "JPEG", MediaKind::Image, 4)) },
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(s.execute("library.pairs", &json!({})).unwrap()["on"], false);
+    assert!(s.execute("library.pairs", &json!({"on":"true"})).is_err());
+    s.selection = crate::Selection::new(vec![jpeg, raw], Some(jpeg));
+    s.set_async_views(true);
+    assert_eq!(s.execute("library.pairs", &json!({"on":true})).unwrap()["changed"], true);
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(s.selection.ids.as_slice(), &[raw]);
+    assert_eq!(s.selection.active, Some(raw));
+    assert_eq!(s.visible(), &[raw]);
+    assert!(!s.view_updating());
+    assert_eq!(s.execute("library.pairDifferences", &json!({})).unwrap(), json!([{"raw":raw.0,"companion":jpeg.0}]));
+    assert_eq!(s.execute("library.pairs", &json!({"on":true})).unwrap()["changed"], false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.catalog.settings().pairs);
+    assert_eq!(s.visible().len(), 2);
+    assert_eq!(s.selection.ids.as_slice(), &[raw]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.catalog.settings().pairs);
+    let flags = (s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating);
+    assert_eq!(flags, (2, 4));
+
+    // Mode cannot change while a frozen run still contains outstanding decisions,
+    // even through an undo or redo step.
+    s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert!(s.execute("library.pairs", &json!({"on":false})).is_err());
+    assert!(s.execute("edit.undo", &json!({})).is_err());
+    assert!(s.catalog.settings().pairs);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = open(&dir, false);
+    assert!(s.catalog.settings().pairs);
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), flags);
+    assert_eq!(s.execute("library.pairDifferences", &json!({})).unwrap(), json!([{"raw":raw.0,"companion":jpeg.0}]));
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
     use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
     let mut s = Session::with_demo();

@@ -5,13 +5,14 @@
 //! cargo run --release -p lightcraft-catalog --example archive_bench -- <new scratch dir> [photos=1000000] [own-wb] [queries]
 //! archive_bench <unused new path> [photos=1000000] mutations
 //! archive_bench <unused new path> [photos=1000000] cold-queries
+//! archive_bench <unused new path> [photos=1000000] pair-heavy
 //! archive_bench <scratch dir> open
 //! archive_bench <new scratch dir> legacy-create [photos=1000000]
 //! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
 //! The full benchmark creates a new scratch directory and removes it on completion; it refuses an existing directory.
-//! `queries`, `mutations` and `cold-queries` leave out saving and opening and do not touch the named directory. Prints one
+//! `queries`, `mutations`, `cold-queries` and `pair-heavy` leave out saving and opening and do not touch the named directory. Prints one
 //! `bench <name> <wall ms> <thread ms>` line per measurement and
 //! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
@@ -284,17 +285,25 @@ fn main() -> Res<()> {
     let mut only_queries = false;
     let mut mutation_breakdown = false;
     let mut cold = false;
+    let mut pair_heavy = false;
     for mode in args {
         match mode.as_str() {
             "own-wb" => own_wb = true,
             "queries" => only_queries = true,
             "mutations" => mutation_breakdown = true,
             "cold-queries" => cold = true,
+            "pair-heavy" => pair_heavy = true,
             _ => return Err(format!("unknown benchmark mode: {mode}").into()),
         }
     }
     if n == 0 {
         return Err("the benchmark requires at least one photo".into());
+    }
+    if pair_heavy {
+        if only_queries || mutation_breakdown || cold || own_wb || n > 1_000_000 || n % 20 != 0 || dir.exists() {
+            return Err("pair-heavy requires an unused path and a positive multiple of 20 photos up to 1000000, with no other mode".into());
+        }
+        return pair_heavy_bench(n);
     }
     if cold {
         if only_queries || mutation_breakdown || n > 1_000_000 || dir.exists() {
@@ -467,6 +476,186 @@ fn mutations(cat: &mut Catalog) -> Res<()> {
     assert_eq!(snapshot.photo(selected).ok_or("snapshot missing fixture")?.flag, old);
     once("mutation_large_album_snapshot_drop", || drop(snapshot));
     mem("mutation_end");
+    Ok(())
+}
+
+/// Six known RAW+JPEG pairs per twenty files (30% companions), plus same-stem
+/// negative controls. All paths are wholly synthetic; no file is read or written.
+/// Two files of one group may be a valid pair only when their metadata agrees.
+fn paired_fixture(n: u64) -> Res<Catalog> {
+    let mut cat = Catalog::new();
+    once("pair_fixture_generate_and_add", || -> Res<()> {
+        for group in 0..n / 20 {
+            for slot in 0..20 {
+                let id = PhotoId(group * 20 + slot + 1);
+                let exposure = if slot < 16 {
+                    slot / 2
+                } else if slot < 19 {
+                    8
+                } else {
+                    9
+                };
+                let raw = if slot < 16 { slot % 2 == 0 } else { slot < 18 };
+                let stem = format!("IMG_{:06}", group * 10 + exposure);
+                let stem = if slot % 2 == 1 { stem.to_lowercase() } else { stem };
+                let ext = if raw && slot == 17 {
+                    "DNG"
+                } else if raw {
+                    "NEF"
+                } else {
+                    "JPG"
+                };
+                let name = format!("{stem}.{ext}");
+                let shot = 1_704_067_200 + (group as i64 / 30) * 86_400 + 8 * 3600 + (group as i64 % 30) * 90 + exposure as i64 * 2;
+                let captured = lightcraft_catalog::dates::civil(shot + i64::from(slot == 13 && group % 2 == 0) * 10);
+                let date = lightcraft_catalog::dates::civil(shot);
+                let separate_folder = slot == 15 && group % 2 == 1;
+                let folder = if separate_folder { "Different card" } else { "Camera originals" };
+                let path = format!("/Synthetic/{folder}/{}/{name}", &date[..10]);
+                let cropped = slot == 15 && group % 2 == 0;
+                let (width, height) = if cropped {
+                    (4000, 4000)
+                } else if raw {
+                    (6000, 4000)
+                } else {
+                    (3000, 2000)
+                };
+                let mut p = Photo::new(id, Source::File { path }, &name, if raw { ext } else { "JPEG" }, width, height, "2026-01-01T00:00:00");
+                p.kind = if raw { MediaKind::Raw } else { MediaKind::Image };
+                p.captured = Some(captured);
+                let other_camera = slot == 13 && group % 2 == 1;
+                p.meta.camera = if other_camera { "Nikon Z6 II" } else { "Nikon Z6 III" }.into();
+                p.meta.serial_number = if other_camera { "1234568" } else { "1234567" }.into();
+                p.meta.lens = "NIKKOR Z 40mm f/2".into();
+                p.meta.focal_mm = Some(40.0);
+                p.meta.aperture = Some(2.8);
+                p.meta.shutter = "1/250".into();
+                p.meta.exposure_time = Some(0.004);
+                p.meta.iso = Some(100 << (group % 6));
+                p.file_size = if raw { 28_000_000 } else { 5_200_000 };
+                cat.apply(Op::AddPhoto { photo: Box::new(p) })?;
+            }
+        }
+        Ok(())
+    })?;
+    mem("pair_fixture_built");
+    Ok(cat)
+}
+
+fn verify_pair_fixture(cat: &Catalog) -> usize {
+    let mut found = 0usize;
+    for p in cat.photos() {
+        let slot = (p.id.0 - 1) % 20;
+        let want = (slot < 12 && slot % 2 == 1).then(|| PhotoId(p.id.0 - 1));
+        assert_eq!(cat.companion_of(p.id), want, "wrong companion relation for {:?}", p.id);
+        if want.is_some() {
+            found += 1;
+        }
+        if slot < 12 && slot % 2 == 0 {
+            assert_eq!(cat.companions(p.id), &[PhotoId(p.id.0 + 1)]);
+        } else {
+            assert!(cat.companions(p.id).is_empty());
+        }
+    }
+    found
+}
+
+fn pair_heavy_bench(n: u64) -> Res<()> {
+    let mut cat = paired_fixture(n)?;
+    let n = n as usize;
+    let expected = n / 20 * 6;
+    let shown = n - expected;
+    let all = Filter::default();
+    let both = Filter { text: "has:raw has:jpeg".into(), ..Default::default() };
+    let sort = Sort::default();
+    let pairs = |pairs| Op::SetLibrarySettings { settings: LibrarySettings { pairs, ..Default::default() } };
+    assert_eq!(cat.len(), n);
+    assert!(!cat.settings().pairs);
+    // A separate initially cold catalog shares the photos, never the newly built
+    // columns. Measure cold pairing before warm enablement, with no fixture repeat.
+    let mut cold = cat.clone();
+    cold.apply(pairs(true))?;
+    assert_eq!(once("pair_cold_paired_count", || cold.count(&all)), shown);
+    drop(cold);
+    assert_eq!(once("pair_cold_unpaired_count", || cat.count(&all)), n);
+    assert_eq!(time("pair_warm_unpaired_count", || cat.count(&all)), n);
+    once("pair_warm_enable", || cat.apply(pairs(true)))?;
+    mem("pair_enabled");
+    assert_eq!(time("pair_warm_paired_count", || cat.count(&all)), shown);
+    assert_eq!(time("pair_library_counts", || cat.library_counts()).total, shown);
+    let all_list = once("pair_all_listing_cold", || Listing::of(&cat, all.clone(), sort, false));
+    assert_eq!(all_list.photos().len(), shown);
+    assert_eq!(time("pair_all_query_warm", || cat.query(&all, &sort)), **all_list.photos());
+    assert_eq!(time("pair_has_raw_and_jpeg_query", || cat.query(&both, &sort)).len(), expected);
+    assert_eq!(time("pair_has_raw_and_jpeg_count", || cat.count(&both)), expected);
+    let found = once("pair_verify_every_relationship", || verify_pair_fixture(&cat));
+    assert_eq!(found, expected);
+    assert!(all_list.photos().iter().all(|id| cat.companion_of(*id).is_none()));
+    println!("size actual_pairs {found}");
+    println!("size standalone_files {}", n - found * 2);
+    println!("size shown_exposures {shown}");
+    assert!(cat.pairs_that_differ().is_empty());
+    pair_heavy_edits(&mut cat, n, shown, all_list)?;
+    once("pair_warm_disable", || cat.apply(pairs(false)))?;
+    assert_eq!(cat.count(&all), n);
+    assert_eq!(cat.companion_of(PhotoId(2)), None);
+    mem("pair_end");
+    Ok(())
+}
+
+fn pair_heavy_edits(cat: &mut Catalog, n: usize, shown: usize, mut all_list: Listing) -> Res<()> {
+    let all = Filter::default();
+    let picks = Filter { flag: Some(Flag::Pick), ..Default::default() };
+    let sort = Sort::default();
+    let mut pick_list = once("pair_pick_listing_cold", || Listing::of(cat, picks.clone(), sort, false));
+    assert!(pick_list.photos().is_empty());
+    let raw = PhotoId((n as u64 / 40) * 20 + 1);
+    let jpg = PhotoId(raw.0 + 1);
+    let pick_pair = Op::Batch { ops: [raw, jpg].map(|id| Op::SetFlag { id, flag: Flag::Pick }).into() };
+    let undo = once("pair_flag_two_files_apply", || cat.apply(pick_pair))?;
+    once("pair_flag_all_list_patch", || all_list.refresh(cat, None));
+    once("pair_flag_pick_list_patch", || pick_list.refresh(cat, None));
+    assert_eq!(pick_list.photos().as_slice(), &[raw]);
+    assert_eq!(cat.library_counts().picks, 1);
+    assert!(cat.pairs_that_differ().is_empty());
+    once("pair_flag_undo", || cat.apply(undo))?;
+    pick_list.refresh(cat, None);
+    all_list.refresh(cat, None);
+    assert!(pick_list.photos().is_empty());
+    assert_eq!(cat.library_counts().picks, 0);
+
+    // Real pair-aware batches explicitly apply both files; the catalog does not
+    // invent decisions for companion IDs. Hold a worker snapshot to expose COW.
+    let ids: Vec<_> = (0..n as u64 / 20).flat_map(|g| (0..6).map(move |i| PhotoId(g * 20 + i * 2 + 1))).take(150).collect();
+    let ops: Vec<_> = ids.iter().flat_map(|id| [*id, PhotoId(id.0 + 1)]).map(|id| Op::SetFlag { id, flag: Flag::Pick }).collect();
+    let files = ops.len();
+    let snapshot = cat.clone();
+    let undo = once(&format!("pair_batch_{files}_files_apply_with_snapshot"), || cat.apply(Op::Batch { ops }))?;
+    assert_eq!(snapshot.library_counts().picks, 0);
+    once(&format!("pair_batch_{files}_snapshot_drop"), || drop(snapshot));
+    once(&format!("pair_batch_{files}_all_list_patch"), || all_list.refresh(cat, None));
+    once(&format!("pair_batch_{files}_pick_list_patch"), || pick_list.refresh(cat, None));
+    assert_eq!(pick_list.photos().len(), ids.len());
+    assert_eq!(cat.library_counts().picks, ids.len());
+    assert_eq!(pick_list.photos().as_slice(), cat.query(&picks, &sort));
+    assert!(cat.pairs_that_differ().is_empty());
+    once("pair_batch_undo", || cat.apply(undo))?;
+    pick_list.refresh(cat, None);
+    all_list.refresh(cat, None);
+    assert!(pick_list.photos().is_empty());
+
+    let split =
+        Op::SetFile { id: raw, source: Source::File { path: "/Synthetic/Renamed/standalone.NEF".into() }, file_name: "standalone.NEF".into() };
+    let undo = once("pair_split_by_rename_apply", || cat.apply(split))?;
+    once("pair_split_listing_patch", || all_list.refresh(cat, None));
+    assert_eq!(cat.companion_of(jpg), None);
+    assert_eq!(all_list.photos().len(), shown + 1);
+    assert_eq!(all_list.photos().as_slice(), cat.query(&all, &sort));
+    once("pair_rejoin_undo_apply", || cat.apply(undo))?;
+    once("pair_rejoin_listing_patch", || all_list.refresh(cat, None));
+    assert_eq!(cat.companion_of(jpg), Some(raw));
+    assert_eq!(all_list.photos().len(), shown);
+    assert_eq!(all_list.photos().as_slice(), cat.query(&all, &sort));
     Ok(())
 }
 
