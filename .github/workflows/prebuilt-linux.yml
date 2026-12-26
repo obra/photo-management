@@ -91,7 +91,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$REAL_CARGO" check --locked -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft-mcp -p lightcraft-cli --all-targets
+          "$REAL_CARGO" check --locked -p lightcraft -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft-mcp -p lightcraft-cli --all-targets
       # Save only registry/git content (never Cargo credentials/config) plus bounded
       # compiler outputs from check, before the heavier code generation/linking step.
       - uses: actions/cache/save@v4
@@ -163,24 +163,67 @@ jobs:
           WRAPPER
           chmod 700 "$RUNNER_TEMP/cargo-locked"
           CARGO="$RUNNER_TEMP/cargo-locked" target/debug/xtask ci --build-tests "$bundle" --target x86_64-unknown-linux-gnu \
-            -p lightcraft-cli -p lightcraft-mcp -p lightcraft-ui-egui -p lightcraft-engine \
+            -p lightcraft -p lightcraft-cli -p lightcraft-mcp -p lightcraft-ui-egui -p lightcraft-engine \
             -p lightcraft-catalog -p lightcraft-preview -p lightcraft-cull -p lightcraft-reads
           mkdir -p "$bundle/runner"
           cp target/debug/xtask "$bundle/runner/xtask"
           test -s "$bundle/tests.json"
-          # An integration test must be able to launch the normal command-line executable.
-          python3 - "$bundle" <<'PY'
+          # A binary-only desktop package may have Cargo unit-test harnesses but
+          # no integration targets demanding the ordinary application executable.
+          # Only if Cargo did not emit that binary, explicitly build it using the
+          # same compiler, target and test profile. Record Cargo's actual emitted
+          # executable, not a guessed target directory or the unit-test harness.
+          if [ ! -x "$bundle/bin/teststrip" ]; then
+            df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+            "$REAL_CARGO" build --locked --profile test --target x86_64-unknown-linux-gnu \
+              -p lightcraft --bin teststrip --message-format=json-render-diagnostics > "$RUNNER_TEMP/desktop-build.jsonl"
+          fi
+          python3 - "$bundle" "$RUNNER_TEMP/desktop-build.jsonl" <<'PY'
           import json
           import os
           import pathlib
+          import shutil
           import sys
           bundle = pathlib.Path(sys.argv[1])
-          manifest = json.loads((bundle / "tests.json").read_text())
-          cli = bundle / "bin" / manifest["bins"]["teststrip-cli"]
-          if not cli.is_file() or not os.access(cli, os.X_OK):
-              raise SystemExit("teststrip-cli executable missing from prebuilt bundle")
-          print("Bundled", len(manifest["binaries"]), "test executables and CLI", cli.name)
+          path = bundle / "tests.json"
+          manifest = json.loads(path.read_text())
+          desktop_tests = [b for b in manifest["binaries"] if b["key"] == "lightcraft/bin/teststrip"]
+          if len(desktop_tests) != 1:
+              raise SystemExit("native desktop test harness missing or ambiguous")
+          harness = bundle / "bin" / desktop_tests[0]["exe"]
+          if not harness.is_file() or not os.access(harness, os.X_OK):
+              raise SystemExit("native desktop test harness is not executable")
+          if "teststrip" not in manifest["bins"]:
+              messages = pathlib.Path(sys.argv[2])
+              if not messages.is_file():
+                  raise SystemExit("no ordinary desktop executable in bundle or Cargo build output")
+              executables = set()
+              for line in messages.read_text().splitlines():
+                  msg = json.loads(line)
+                  target = msg.get("target", {})
+                  if (msg.get("reason") == "compiler-artifact"
+                      and target.get("name") == "teststrip"
+                      and "bin" in target.get("kind", [])
+                      and msg.get("profile", {}).get("test") is False
+                      and msg.get("executable")):
+                      executables.add(msg["executable"])
+              if len(executables) != 1:
+                  raise SystemExit("ordinary desktop executable missing or ambiguous in Cargo output")
+              native = pathlib.Path(executables.pop())
+              if native.name != "teststrip" or not native.is_file() or not os.access(native, os.X_OK):
+                  raise SystemExit("Cargo did not emit an executable desktop app")
+              shutil.copy2(native, bundle / "bin" / native.name)
+              manifest["bins"]["teststrip"] = native.name
+              path.write_text(json.dumps(manifest, indent=2) + "\n")
+          for name in ("teststrip-cli", "teststrip"):
+              filename = manifest["bins"][name]
+              exe = bundle / "bin" / filename
+              if pathlib.Path(filename).name != filename or filename != name or not exe.is_file() or not os.access(exe, os.X_OK):
+                  raise SystemExit(f"{name} ordinary executable missing from prebuilt bundle")
+          print("Bundled", len(manifest["binaries"]), "test executables plus native desktop and CLI")
           PY
+          du -sh "$bundle"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           {
             git rev-parse HEAD
             rustc -Vv
