@@ -46,6 +46,7 @@ jobs:
           test "$(uname -m)" = x86_64
           rustup toolchain install stable --profile minimal
           rustup target add --toolchain stable x86_64-unknown-linux-gnu
+          rustup component add --toolchain stable clippy
           real_cargo="$(rustup which --toolchain stable cargo)"
           real_rustc="$(rustup which --toolchain stable rustc)"
           real_rustdoc="$(rustup which --toolchain stable rustdoc)"
@@ -90,6 +91,11 @@ jobs:
         run: |
           set -euo pipefail
           "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog --all-targets
+      - name: Strict lint for exact catalog, engine, CLI and UI targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$REAL_CARGO" clippy --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine -p lightcraft-catalog --all-targets --keep-going -- -D warnings
       # Save only registry/git content (never Cargo credentials/config) plus bounded
       # compiler outputs from check, before the heavier code generation/linking step.
       - uses: actions/cache/save@v4
