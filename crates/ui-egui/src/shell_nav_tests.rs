@@ -32,6 +32,40 @@ fn lens_switch_keeps_source_filter_and_selection() {
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
 }
 
+/// The actual frame, not just declared slot sizes: all six live lens controls
+/// must fit above the grid and never cover one another at the supported widths.
+#[test]
+fn lens_group_stays_visible_and_clear_of_the_photo_canvas_at_desktop_widths() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0, 900.0], 1.0);
+    h.app.run("lens.grid", json!({})).unwrap();
+    let names = ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"];
+    let wait = std::time::Duration::from_secs(5);
+    for width in [1025.0, 1100.0, 1440.0] {
+        h.size = egui::vec2(width, 700.0);
+        assert!(h.step_until(wait, |h| names.iter().all(|name| h.app.widgets.iter().any(|(id, _)| id == *name))));
+        for _ in 0..3 {
+            h.step();
+        }
+        let canvas = h.app.canvas_rect.expect("actual grid canvas");
+        let rects: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let r = h.app.widgets.iter().find(|(id, _)| id == *name).unwrap().1;
+                assert!(
+                    r.is_positive() && r.left() >= 0.0 && r.right() <= width && r.bottom() <= canvas.top(),
+                    "{name}: {r:?}, canvas {canvas:?}, width {width}"
+                );
+                r
+            })
+            .collect();
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(!a.intersect(*b).is_positive(), "{a:?} overlaps {b:?} at width {width}");
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn source_account_key_tracks_survey_look_changes_without_catalog_edits() {

@@ -905,12 +905,12 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     let p = ui.painter();
     if pinned {
         p.rect_filled(r, 0.0, t.canvas);
-        p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, t.divider));
     }
+    p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
     let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Title), if hovered { t.text } else { t.text_label });
     let x = r.left() + 8.0;
     let gw = g.size().x;
-    p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
+    p.with_clip_rect(select.intersect(ui.clip_rect())).galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
     p.with_clip_rect(select.intersect(ui.clip_rect())).text(
         pos2(x + gw + 10.0, r.center().y),
         Align2::LEFT_CENTER,
@@ -942,9 +942,22 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids
     let label = crate::i18n::date_group_label(&run.key, false);
     let title = format!("{label} · {} shown in this section", run.count);
     let p = ui.painter();
-    p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &title, Tokens::role(ui, TypeRole::Label), t.text_label);
+    let cut = Rect::from_min_max(r.min, pos2((r.right() - 80.0).max(r.left()), r.bottom()));
+    p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
+    let date = p.layout_no_wrap(label.clone(), Tokens::role(ui, TypeRole::Title), t.text_label);
+    let x = r.left() + 8.0;
+    let w = date.size().x;
+    let h = date.size().y;
+    let clip = p.with_clip_rect(cut.intersect(ui.clip_rect()));
+    clip.galley(pos2(x, r.center().y - h / 2.0), date, t.text_label);
+    clip.text(
+        pos2(x + w + 10.0, r.center().y),
+        Align2::LEFT_CENTER,
+        format!("· {} shown in this section", run.count),
+        Tokens::role(ui, TypeRole::Caption),
+        t.text_dim,
+    );
     if host::live(ui) {
-        let cut = Rect::from_min_max(r.min, pos2((r.right() - 80.0).max(r.left()), r.bottom()));
         let owner = (app.session.library_generation(), generation, ids.first(), run.start);
         let resp = host::target(ui, ("section-date", owner), cut, host::Target::new(title));
         let action = Rect::from_min_max(pos2(cut.right(), r.top()), r.max);

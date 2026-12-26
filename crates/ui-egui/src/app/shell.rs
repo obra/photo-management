@@ -132,16 +132,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and lens")),
             |_| None,
             |ui, _cx, app| {
-                if craft::ui::runtime::measure::active(ui.ctx()) {
-                    return;
-                }
                 ui.set_style(host_style.clone());
                 crate::panels::topbar::show_below_title(app, ui);
-                crate::panels::library_problem::banner(app, ui);
+                crate::panels::library_problem::banner_in_shell(app, ui);
             },
         )
         .end(
-            Slot::new("lightcraft.tools").label(crate::i18n::tr("Tool strip")),
+            Slot::new("lightcraft.tools").visible(app.ui.view != crate::state::ViewMode::Cull).label(crate::i18n::tr("Tool strip")),
             |_| None,
             |ui, cx, app| {
                 if craft::ui::runtime::measure::active(ui.ctx()) {
@@ -286,12 +283,9 @@ mod intrinsic_shell_tests {
                         Slot::new("lightcraft.source-nav").size(SlotSize::Content),
                         |_| None,
                         |ui, _cx, app| {
-                            if craft::ui::runtime::measure::active(ui.ctx()) {
-                                return;
-                            }
                             ui.set_style(host_style.clone());
                             crate::panels::topbar::show_below_title(app, ui);
-                            crate::panels::library_problem::banner(app, ui);
+                            crate::panels::library_problem::banner_in_shell(app, ui);
                         },
                     )
                     .end(
