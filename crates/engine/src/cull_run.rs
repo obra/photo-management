@@ -99,10 +99,22 @@ impl CullRun {
         self.stack_updates.is_some_and(|(_, ready)| ready)
     }
 
-    fn sync_stack_updates(&mut self, catalog: &Catalog) {
-        // A timed sitting intentionally has a ranked partition, not normal
-        // capture order. Do not advertise a chronological reorder as analysis.
+    pub(crate) fn refresh_stacks_problem(&self) -> Option<&'static str> {
         if self.source.starts_with("sitting:") {
+            // Ranked/limited review order is intentional, not capture order.
+            Some("Timed sittings keep their selected stack order; start a new sitting instead")
+        } else if self.frozen.all().len() != self.run.stops().all().len() {
+            // Keep temporarily removed members in the frozen partition so
+            // Undo or Reopen can restore them rather than forgetting them.
+            Some("Some photos were removed from this run; restore them or start a new run before refreshing stacks")
+        } else {
+            None
+        }
+    }
+
+    fn sync_stack_updates(&mut self, catalog: &Catalog) {
+        if self.refresh_stacks_problem().is_some() {
+            self.stack_updates = None;
             return;
         }
         let generation = catalog.stops_generation();

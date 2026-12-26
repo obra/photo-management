@@ -489,8 +489,12 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 fn refresh_stacks(s: &mut Session, p: &Value) -> Result<Value> {
-    context(s, p, "cull.refreshStacks")?;
+    const C: &str = "cull.refreshStacks";
+    context(s, p, C)?;
     s.sync_cull();
+    if let Some(problem) = s.cull_run.as_ref().and_then(|run| run.refresh_stacks_problem()) {
+        return Err(bad(C, problem));
+    }
     s.refresh_cull_stacks();
     state(s, p)
 }

@@ -975,9 +975,10 @@ fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, prima
 }
 fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
     ui.menu_button(tr("More"), |ui| {
-        if release_pointer_focus(&ui.button(tr("Refresh stacks")))
-            .on_hover_text(tr("Update discovered stacks, keeping decisions and your place"))
-            .clicked()
+        if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready())
+            && release_pointer_focus(&ui.button(tr("Refresh stacks")))
+                .on_hover_text(tr("Update discovered stacks, keeping decisions and your place"))
+                .clicked()
         {
             action(app, "cull.refreshStacks", json!({}));
             ui.close();

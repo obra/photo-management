@@ -125,7 +125,7 @@ fn refreshing_during_temporary_removal_cannot_lose_a_frozen_member() {
     let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
     assert_eq!(refreshed["counts"]["photos"], 3);
     assert_eq!(refreshed["counts"]["picked"], 1);
-    assert_eq!(flag(&s,a), Flag::Pick);
+    assert_eq!(flag(&s, a), Flag::Pick);
     assert!(s.cull_run.as_ref().unwrap().run().stops().position(c.0).is_some());
 }
 
