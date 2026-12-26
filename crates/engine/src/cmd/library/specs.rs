@@ -793,10 +793,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("library.first", "First Photo", [], None, "{}", always, |s, _| select_end(s, false)),
         cmd!("library.last", "Last Photo", [], None, "{}", always, |s, _| select_end(s, true)),
         cmd!("library.nextUndecided", "Next Undecided", [], None, "{}", always, |s, _| {
-            step_matching(s, true, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+            step_matching(s, true, |s, id| s.catalog.photo(id).is_some() && s.catalog.exposure_flag(id) == Flag::None)
         }),
         cmd!("library.previousUndecided", "Previous Undecided", [], None, "{}", always, |s, _| {
-            step_matching(s, false, |s, id| s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None))
+            step_matching(s, false, |s, id| s.catalog.photo(id).is_some() && s.catalog.exposure_flag(id) == Flag::None)
         }),
         cmd!("library.nextStack", "Next Stack", [], None, "{}", always, |s, _| step_stop(s, true)),
         cmd!("library.previousStack", "Previous Stack", [], None, "{}", always, |s, _| step_stop(s, false)),

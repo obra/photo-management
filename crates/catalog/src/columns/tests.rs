@@ -598,7 +598,7 @@ fn asked(c: &Catalog, f: &Filter, sort: &Sort) -> Vec<PhotoId> {
             let at = |p: &Photo| order.iter().position(|id| *id == p.id);
             if sort.ascending { at(a).cmp(&at(b)) } else { at(b).cmp(&at(a)) }
         }
-        None => sort.order(a, b),
+        None => sort.order_in(a, b, c),
     });
     found.into_iter().map(|p| p.id).collect()
 }
@@ -652,7 +652,7 @@ pub(crate) fn assert_current(c: &Catalog) {
 fn counts_agree(c: &Catalog) -> std::result::Result<(), TestCaseError> {
     let library: Vec<&Photo> = c.photos().map(|p| &**p).filter(|p| p.in_library() && c.companion_of(p.id).is_none()).collect();
     let counted = c.library_counts();
-    let flagged = |flag| library.iter().filter(|p| p.flag == flag).count();
+    let flagged = |flag| library.iter().filter(|p| c.exposure_flag(p.id) == flag).count();
     prop_assert_eq!((counted.total, counted.picks, counted.rejects), (library.len(), flagged(Flag::Pick), flagged(Flag::Reject)));
     prop_assert_eq!(counted.deleted, c.photos().filter(|p| p.deleted && c.companion_of(p.id).is_none()).count());
 

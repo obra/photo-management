@@ -89,15 +89,21 @@ impl Catalog {
     }
 
     pub fn library_counts(&self) -> LibraryCounts {
-        let deleted = (tag::LIVE | tag::DELETED | tag::COMPANION, tag::LIVE | tag::DELETED);
-        let kinds = [(SHOWN, tag::LIVE), (SHOWN | tag::PICK, tag::LIVE | tag::PICK), (SHOWN | tag::REJECT, tag::LIVE | tag::REJECT), deleted];
-        // (one sum at a time over a short column: that many rows are counted at once)
-        let count = |(mask, want): (u32, u32)| {
-            let chunks = self.columns().chunks.iter();
-            chunks.map(|c| c.tags.iter().map(|t| u32::from(t & mask == want)).sum::<u32>() as usize).sum()
-        };
-        let [total, picks, rejects, deleted] = kinds.map(count);
-        LibraryCounts { total, picks, rejects, deleted }
+        let columns = self.columns();
+        let mut counts = LibraryCounts::default();
+        for (at, chunk) in columns.chunks.iter().enumerate() {
+            for (i, tags) in chunk.tags.iter().copied().enumerate() {
+                if in_library(tags) {
+                    counts.total += 1;
+                    let flag = if tags & tag::PAIR == 0 { tags & tag::FLAG } else { columns.exposure_flag_at(at * ROWS + i) };
+                    counts.picks += usize::from(flag == tag::PICK);
+                    counts.rejects += usize::from(flag == tag::REJECT);
+                } else if tags & (tag::LIVE | tag::DELETED | tag::COMPANION) == (tag::LIVE | tag::DELETED) {
+                    counts.deleted += 1;
+                }
+            }
+        }
+        counts
     }
 
     /// The cameras, lenses and films of the library's photos.

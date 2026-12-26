@@ -410,7 +410,8 @@ fn photo_tile(
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
-    if photo.flag == Flag::Reject {
+    let flag = app.session.catalog.exposure_flag(id);
+    if flag == Flag::Reject {
         p.rect_filled(display, 0.0, t.shade(110));
     }
     let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
@@ -477,7 +478,7 @@ fn photo_tile(
     }
     x += 5.0 * 13.0 + 4.0;
     let fr = Rect::from_min_size(pos2(x, cap.center().y - 7.0), vec2(14.0, 14.0));
-    match photo.flag {
+    match flag {
         Flag::Pick if fr.right() < cap.right() => paint(pt, fr, Icon::FlagPickFilled, t.pick),
         Flag::Reject if fr.right() < cap.right() => paint(pt, fr, Icon::FlagReject, t.reject),
         _ => {}

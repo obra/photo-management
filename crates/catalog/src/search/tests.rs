@@ -7,7 +7,7 @@ use super::*;
 use crate::columns::tests::{Dice, TOKENS, library};
 use crate::query::{search_tokens, token_matches};
 use crate::rules::set_now;
-use crate::{Album, AlbumId, Catalog, Filter, Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Sort, Source};
+use crate::{Album, AlbumId, Catalog, Filter, Flag, MediaKind, Op, Photo, PhotoId, Sort, Source};
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
@@ -17,8 +17,13 @@ proptest! {
     fn a_search_from_before_finds_the_same(seed in any::<u64>()) {
         let d = &mut Dice(seed);
         let mut c = library(d);
-        // (then there were no pairs)
-        c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: false, ..Default::default() } }).unwrap();
+        // The old grammar had no concept of companions. Make the fixture genuinely
+        // unpairable rather than turning linked actions off (which no longer ungroups it).
+        let companions: Vec<_> = c.photos().filter(|p| c.companion_of(p.id).is_some()).map(|p| (p.id, p.file_name.clone())).collect();
+        for (id, file_name) in companions {
+            c.apply(Op::SetFile { id, source: Source::File { path: format!("/isolated-legacy-grammar/{}/{file_name}", id.0) }, file_name }).unwrap();
+        }
+        prop_assert!(c.photos().all(|p| c.companion_of(p.id).is_none()));
         for _ in 0..20 {
             // ("no label" is something to ask for now)
             let text = (0..d.roll(4)).map(|_| d.text(TOKENS)).filter(|t| t != "color:none").collect::<Vec<_>>().join(" ");

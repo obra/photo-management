@@ -84,7 +84,7 @@ pub fn missing_key(field: &str) -> Option<&'static str> {
 
 /// A blank string (including a list of nothing but blank keywords) is as good as no value.
 /// Unknown fields never match, even under a negative comparison.
-pub(crate) fn missing_value(p: &Photo, field: &str) -> Option<bool> {
+pub(crate) fn missing_value(p: &Photo, cat: &Catalog, field: &str) -> Option<bool> {
     let m = &p.meta;
     Some(match field {
         "gps" => valid_gps(m.gps).is_none(),
@@ -96,7 +96,7 @@ pub(crate) fn missing_value(p: &Photo, field: &str) -> Option<bool> {
         "creator" => m.creator.trim().is_empty(),
         "copyright" => m.copyright.trim().is_empty(),
         "rating" => p.rating == 0,
-        "flag" => p.flag == crate::Flag::None,
+        "flag" => cat.exposure_flag_of(p) == crate::Flag::None,
         "label" => p.label.is_none(),
         _ => return None,
     })
@@ -1359,9 +1359,9 @@ impl Rule {
         let yes = |have: bool| bool_value(value).is_some_and(|b| have == b);
         match field {
             "rating" => num_op(op, Some(p.rating as f64), value),
-            "missing" => missing_value(p, &want).is_some_and(|missing| missing == (op == "is")),
+            "missing" => missing_value(p, cat, &want).is_some_and(|missing| missing == (op == "is")),
             "flag" => {
-                let f = flag_name(p.flag);
+                let f = flag_name(cat.exposure_flag_of(p));
                 (f == want || (want == "picked" && f == "pick") || (want == "rejected" && f == "reject")) == (op == "is")
             }
             "label" => {

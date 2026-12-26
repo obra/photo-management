@@ -271,7 +271,12 @@ fn mixed_companions_have_conservative_exposure_flags() {
     let f = |flag| Filter { flag: Some(flag), ..Default::default() };
     let sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
     let mut listing = Listing::of(&c, f(Flag::Pick), sort, false);
-    for (other, expected, search) in [(Flag::Pick, Flag::Pick, "picks"), (Flag::None, Flag::None, "undecided"), (Flag::Reject, Flag::Reject, "rejects"), (Flag::Pick, Flag::Pick, "picks")] {
+    for (other, expected, search) in [
+        (Flag::Pick, Flag::Pick, "picks"),
+        (Flag::None, Flag::None, "undecided"),
+        (Flag::Reject, Flag::Reject, "rejects"),
+        (Flag::Pick, Flag::Pick, "picks"),
+    ] {
         c.apply(Op::SetFlag { id: jpeg, flag: other }).unwrap();
         listing.refresh(&c, None);
         assert_eq!(c.exposure_flag(raw), expected);
@@ -288,7 +293,10 @@ fn mixed_companions_have_conservative_exposure_flags() {
         let counts = c.library_counts();
         assert_eq!((counts.total, counts.picks, counts.rejects), (1, usize::from(expected == Flag::Pick), usize::from(expected == Flag::Reject)));
         assert_eq!(c.count(&Filter { missing: Some("flag".into()), ..Default::default() }), usize::from(expected == Flag::None));
-        let rule = RuleSet { mode: crate::rules::Match::All, rules: vec![crate::rules::Rule::Field { field: "flag".into(), op: "is".into(), value: serde_json::json!("pick") }] };
+        let rule = RuleSet {
+            mode: crate::rules::Match::All,
+            rules: vec![crate::rules::Rule::Field { field: "flag".into(), op: "is".into(), value: serde_json::json!("pick") }],
+        };
         assert_eq!(c.count(&Filter { rule_set: Some(rule), ..Default::default() }), usize::from(expected == Flag::Pick));
     }
 }

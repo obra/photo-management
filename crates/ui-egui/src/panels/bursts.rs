@@ -261,7 +261,8 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         }
         None => r,
     };
-    if photo.flag == Flag::Reject {
+    let flag = app.session.catalog.exposure_flag(id);
+    if flag == Flag::Reject {
         p.rect_filled(shown, 0.0, t.shade(110));
     }
     let state = app.selection_state(id);
@@ -277,7 +278,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, t.on_accent);
         badge
     });
-    if photo.flag == Flag::Pick {
+    if flag == Flag::Pick {
         crate::icons::paint(
             p,
             Rect::from_min_size(pos2(r.right() - 16.0, r.bottom() - 16.0), vec2(13.0, 13.0)),

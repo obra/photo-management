@@ -1228,6 +1228,34 @@ fn source_account_separates_filtered_out_photos_and_decisions() {
 }
 
 #[test]
+fn source_account_tracks_hidden_companion_flags_and_keeps_file_decisions() {
+    use lightcraft_catalog::{Flag, MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let raw = PhotoId(1);
+    let jpeg = PhotoId(2);
+    let mut r = Photo::new(raw, Source::File { path: "/pair/test.NEF".into() }, "test.NEF", "NEF", 20, 20, "fixture");
+    r.kind = MediaKind::Raw;
+    r.flag = Flag::Reject;
+    let mut j = Photo::new(jpeg, Source::File { path: "/pair/test.JPG".into() }, "test.JPG", "JPEG", 20, 20, "fixture");
+    j.flag = Flag::Pick;
+    s.commit("fixture", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(r) }, Op::AddPhoto { photo: Box::new(j) }] }).unwrap();
+    assert!(!s.catalog.settings().pairs);
+    for (flag, expected, query) in [(Flag::Pick, [1, 0, 0], "pick"), (Flag::None, [0, 0, 1], "none"), (Flag::Reject, [0, 1, 0], "reject")] {
+        s.catalog.apply(Op::SetFlag { id: jpeg, flag }).unwrap();
+        let account = s.execute("library.account", &json!({})).unwrap();
+        assert_eq!(account["photos"], 1);
+        assert_eq!([account["picked"].as_u64().unwrap(), account["rejected"].as_u64().unwrap(), account["undecided"].as_u64().unwrap()], expected);
+        let found = s.execute("catalog.query", &json!({"filter":{"flag":query}})).unwrap();
+        assert_eq!(found["total"], 1);
+        assert_eq!(found["photos"][0]["id"], raw.0);
+        assert_eq!(found["photos"][0]["flag"], "reject");
+        assert_eq!(found["photos"][0]["exposureFlag"], query);
+        assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(s.catalog.photo(jpeg).unwrap().flag, flag);
+    }
+}
+
+#[test]
 fn navigation_invert_and_undecided_follow_visible_order() {
     use lightcraft_catalog::{Flag, Op};
     let mut s = Session::with_demo();

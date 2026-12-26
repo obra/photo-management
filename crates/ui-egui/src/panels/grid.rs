@@ -1179,8 +1179,8 @@ fn stop_facts(app: &mut LightcraftApp, id: PhotoId) -> Option<StopBadge> {
         return None;
     }
     let first = PhotoId(frames[0]);
-    let (picked, rejected) = frames.iter().filter_map(|id| cat.photo(PhotoId(*id))).fold((0, 0), |(p, r), ph| {
-        (p + usize::from(ph.flag == lightcraft_catalog::Flag::Pick), r + usize::from(ph.flag == lightcraft_catalog::Flag::Reject))
+    let (picked, rejected) = frames.iter().map(|id| cat.exposure_flag(PhotoId(*id))).fold((0, 0), |(p, r), flag| {
+        (p + usize::from(flag == lightcraft_catalog::Flag::Pick), r + usize::from(flag == lightcraft_catalog::Flag::Reject))
     });
     for (position, n) in frames.iter().enumerate() {
         cache.stop_badges.insert(PhotoId(*n), Some(StopBadge { first, position, total: frames.len(), picked, rejected }));
@@ -1310,7 +1310,7 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
     }
-    match photo.flag {
+    match catalog.exposure_flag(photo.id) {
         lightcraft_catalog::Flag::Pick => spoken.push_str(crate::i18n::tr(", picked")),
         lightcraft_catalog::Flag::Reject => spoken.push_str(crate::i18n::tr(", rejected")),
         lightcraft_catalog::Flag::None => {}

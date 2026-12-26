@@ -15,7 +15,7 @@ use crate::query::{Hay, contains_lowered, has_jpeg_format, has_person, in_folder
 use crate::rules::{Match, Rule, album_rule_id, missing_value};
 use crate::search::terms::{Clock, Has, Kind, Quantity, Span, TextOf, When, albums, can_be_of_a_companion, has_extension, has_heif_format};
 use crate::search::{Node, Term};
-use crate::{AlbumId, Catalog, Filter, Flag, MediaKind, Photo, RuleSet, Source};
+use crate::{AlbumId, Catalog, Filter, MediaKind, Photo, RuleSet, Source};
 
 /// A question to a photo.
 type Ask<'a> = Box<dyn Fn(&Photo) -> bool + 'a>;
@@ -33,6 +33,7 @@ enum Time {
 enum By {
     /// These tags.
     Tags(u32),
+    ExposureFlag,
     Gear,
     Keywords,
     /// The folder a file is in (rows with a file).
@@ -51,7 +52,7 @@ impl By {
     /// The tag of a row whose value doesn't say all there is to know.
     fn odd(self) -> u32 {
         match self {
-            By::Tags(_) | By::Stacked => 0,
+            By::Tags(_) | By::Stacked | By::ExposureFlag => 0,
             By::Gear | By::Keywords | By::Place | By::Files => tag::ODD_TEXT,
             By::Folder => tag::ODD_PATH,
             By::Day(time) => time.odd(),
@@ -62,6 +63,15 @@ impl By {
         let get = |column: &[u32]| column.get(i).copied().unwrap_or(0).into();
         match self {
             By::Tags(mask) => get(&chunk.tags) & u64::from(mask),
+            By::ExposureFlag => {
+                let tags = chunk.tags.get(i).copied().unwrap_or(0);
+                let flag = if tags & tag::PAIR == 0 {
+                    tags & tag::FLAG
+                } else {
+                    chunk.ids.get(i).and_then(|id| columns.row_of(*id)).map_or(0, |row| columns.exposure_flag_at(row))
+                };
+                u64::from(flag)
+            }
             By::Gear => get(&chunk.gear),
             By::Files => {
                 let row = chunk.ids.get(i).filter(|_| get(&chunk.tags) & u64::from(tag::PAIRED) != 0).and_then(|id| columns.row_of(*id));
@@ -293,7 +303,10 @@ impl<'a> Sieve<'a> {
         if f.rating_filters() {
             steps.push(same(By::Tags(tag::RATING), |p| f.rating_passes(p.rating)));
         }
-        steps.extend(f.flag.map(|flag| Step::Tagged(tag::FLAG, flag_tag(flag))));
+        if let Some(flag) = f.flag {
+            let cat = self.cat;
+            steps.push(same(By::ExposureFlag, move |p| cat.exposure_flag_of(p) == flag));
+        }
         steps.extend(f.label.map(|l| Step::Tagged(tag::LABEL, label_tag(Some(l)))));
         steps.extend(f.kind.map(kind));
         if f.jpeg_only {
@@ -305,7 +318,8 @@ impl<'a> Sieve<'a> {
             steps.push(same(By::Tags(tag::LABEL), |p| p.label.map_or(f.unlabeled, |l| f.labels.contains(&l))));
         }
         if !f.flags.is_empty() {
-            steps.push(same(By::Tags(tag::FLAG), |p| f.flags.contains(&p.flag)));
+            let cat = self.cat;
+            steps.push(same(By::ExposureFlag, move |p| f.flags.contains(&cat.exposure_flag_of(p))));
         }
         steps
     }
@@ -374,7 +388,8 @@ impl<'a> Sieve<'a> {
             steps.push(same(By::Keywords, |p| p.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k))));
         }
         if let Some(key) = &f.missing {
-            steps.push(missing(key, |p| missing_value(p, key) == Some(true)));
+            let cat = self.cat;
+            steps.push(missing(key, move |p| missing_value(p, cat, key) == Some(true)));
         }
         if let Some(name) = &f.person {
             steps.push(Step::Tagged(tag::PEOPLE, tag::PEOPLE));
@@ -431,7 +446,7 @@ impl<'a> Sieve<'a> {
         let ask = move |p: &Photo| rule.matches(p, cat);
         match field {
             "rating" => same(By::Tags(tag::RATING), ask),
-            "flag" => same(By::Tags(tag::FLAG), ask),
+            "flag" => same(By::ExposureFlag, ask),
             "label" => same(By::Tags(tag::LABEL), ask),
             // (a companion is always an image)
             "kind" => same(By::Tags(tag::KIND | tag::PAIRED), ask),
@@ -471,7 +486,7 @@ impl<'a> Sieve<'a> {
         };
         match term {
             Term::Word(word) => self.word_of_a_file(word, Box::new(ask)),
-            Term::Flag(_) => same(By::Tags(tag::FLAG), ask),
+            Term::Flag(_) => same(By::ExposureFlag, ask),
             Term::Label(_) => same(By::Tags(tag::LABEL), ask),
             Term::Copy(copy) => Step::Tagged(tag::COPY, if copy { tag::COPY } else { 0 }),
             Term::Kind(kinds) => Step::Any(cheapest_first(kinds.into_iter().map(|kind| self.kind(kind)).collect())),
@@ -770,17 +785,9 @@ fn missing<'a>(field: &str, ask: impl Fn(&Photo) -> bool + 'a) -> Step<'a> {
         "keywords" => same(By::Keywords, ask),
         "camera" | "lens" => same(By::Gear, ask),
         "rating" => same(By::Tags(tag::RATING), ask),
-        "flag" => same(By::Tags(tag::FLAG), ask),
+        "flag" => same(By::ExposureFlag, ask),
         "label" => same(By::Tags(tag::LABEL), ask),
         _ => every(ask),
-    }
-}
-
-fn flag_tag(flag: Flag) -> u32 {
-    match flag {
-        Flag::None => 0,
-        Flag::Pick => tag::PICK,
-        Flag::Reject => tag::REJECT,
     }
 }
 

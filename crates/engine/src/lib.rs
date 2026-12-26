@@ -4119,12 +4119,11 @@ impl Session {
                 && let Some(changed) = cat.photos_changed_since(account.revision, Aspects::FLAG)
             {
                 for id in changed {
-                    if let Some(old) = account.flags.get(&id).copied()
-                        && let Some(photo) = cat.photo(id)
-                    {
+                    if let Some(old) = account.flags.get(&id).copied() {
+                        let flag = cat.exposure_flag(id);
                         account.remove_flag(old);
-                        account.add_flag(photo.flag);
-                        account.flags.insert(id, photo.flag);
+                        account.add_flag(flag);
+                        account.flags.insert(id, flag);
                     }
                 }
                 account.revision = revision;
@@ -4144,10 +4143,11 @@ impl Session {
         let mut rejected = 0usize;
         let mut companions = 0usize;
         for id in &ids {
-            if let Some(p) = cat.photo(*id) {
-                flags.insert(*id, p.flag);
-                picked += usize::from(p.flag == Flag::Pick);
-                rejected += usize::from(p.flag == Flag::Reject);
+            if cat.photo(*id).is_some() {
+                let flag = cat.exposure_flag(*id);
+                flags.insert(*id, flag);
+                picked += usize::from(flag == Flag::Pick);
+                rejected += usize::from(flag == Flag::Reject);
             }
             if let Some(stop) = stops.stop_of(id.0) {
                 *stack_members.entry(stop).or_default() += 1;
