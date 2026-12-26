@@ -403,17 +403,43 @@ pub enum Streamed {
 
 /// List `root` and every folder below it, however many files there are, handing each folder over as soon as it is
 /// listed (parents before children, neighbours in name order), so that work on the first folder starts while the walk is
-/// still under way and nothing but the folders still to visit is held. `each` answers whether to go on.
+/// still under way. Only pending folders and the identities of visited exterior folders are retained. `each` answers whether to go on.
 ///
 /// It stays out of what `leave_out` names, hidden folders, the open library's own folders ([`keeps_out`]) and the caches
 /// of other libraries of this app. `root` itself is always listed. A link to a folder is followed when it leads out of
-/// `root`, once, so no loop is walked and no folder is handed over twice.
+/// `root`, once, so no loop is walked and no folder is handed over twice. The first alias in sorted depth-first order wins.
 pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &mut dyn FnMut(Streamed) -> bool) {
     let library = library.map(LibraryFolder::new);
-    let mut links = Links { root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()), followed: Vec::new() };
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Normal children of root need no identity lookup. For exterior subtrees,
+    // remember only the canonical paths actually visited, not aliases found
+    // in unordered directory listings. A later link may point to an ancestor
+    // of an earlier one, so reserving linked roots alone is insufficient.
+    let mut outside_seen = HashSet::new();
+    // Keep the existing exclusion of links inside an already chosen external
+    // tree, even where its normal traversal skips a hidden or excluded folder.
+    let mut outside_roots: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize, bool, Option<PathBuf>)> = vec![(root.to_path_buf(), 0, false, None)];
+    while let Some((dir, depth, is_link, inherited)) = stack.pop() {
         if library.as_ref().is_some_and(|l| l.keeps_out(&dir)) {
+            continue;
+        }
+        let outside = if is_link {
+            let Ok(target) = std::fs::canonicalize(&dir) else { continue };
+            // An alias for a normal subtree, or for an ancestor of the walk,
+            // must not introduce a second route through the selected root.
+            if target.starts_with(&canonical_root)
+                || canonical_root.starts_with(&target)
+                || outside_roots.iter().any(|known| target.starts_with(known))
+            {
+                continue;
+            }
+            outside_roots.push(target.clone());
+            Some(target)
+        } else {
+            inherited
+        };
+        if outside.as_ref().is_some_and(|target| !outside_seen.insert(target.clone())) {
             continue;
         }
         if depth > MAX_STREAM_DEPTH {
@@ -430,9 +456,14 @@ pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &
         let step = match std::fs::read_dir(&dir) {
             Ok(entries) => {
                 let mut listed = Listed { dir, modified, complete: true, ..Default::default() };
-                let Some(mut below) = list_folder(&mut listed, entries, leave_out, library.as_ref(), &mut links, each) else { return };
-                below.sort_unstable();
-                stack.extend(below.into_iter().rev().map(|d| (d, depth + 1)));
+                let Some(mut below) = list_folder(&mut listed, entries, leave_out, library.as_ref(), each) else { return };
+                below.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                stack.extend(below.into_iter().rev().map(|(path, link)| {
+                    // Ordinary children of an exterior directory inherit its
+                    // canonical spelling without more directory metadata I/O.
+                    let inherited = outside.as_ref().and_then(|parent| path.file_name().map(|name| parent.join(name)));
+                    (path, depth + 1, link, inherited)
+                }));
                 Streamed::Folder(listed)
             }
             Err(e) => Streamed::Unreadable(dir, e),
@@ -440,25 +471,6 @@ pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &
         if !each(step) {
             return;
         }
-    }
-}
-
-/// The folders [`stream`] reached through links.
-struct Links {
-    root: PathBuf,
-    followed: Vec<PathBuf>,
-}
-
-impl Links {
-    /// Whether the folder link at `path` leads somewhere the walk doesn't get to on its own.
-    fn follow(&mut self, path: &Path) -> bool {
-        let Ok(to) = std::fs::canonicalize(path) else { return false };
-        // (a link to a folder above the walk's own would walk it again under another name)
-        if to.starts_with(&self.root) || self.root.starts_with(&to) || self.followed.iter().any(|f| to.starts_with(f)) {
-            return false;
-        }
-        self.followed.push(to);
-        true
     }
 }
 
@@ -471,9 +483,8 @@ fn list_folder(
     entries: std::fs::ReadDir,
     leave_out: &LeaveOut,
     library: Option<&LibraryFolder<'_>>,
-    links: &mut Links,
     each: &mut dyn FnMut(Streamed) -> bool,
-) -> Option<Vec<PathBuf>> {
+) -> Option<Vec<(PathBuf, bool)>> {
     let mut folders = Vec::new();
     for (n, entry) in entries.enumerate() {
         if n > 0 && n.is_multiple_of(LISTING_STEP) && !each(Streamed::Listing(listed.dir.clone(), n)) {
@@ -498,15 +509,15 @@ fn list_folder(
             listed.hidden += 1;
         } else if !is_folder {
             listed.files.push(name);
-        } else if !is_link || links.follow(&path) {
-            folders.push(path);
+        } else {
+            folders.push((path, is_link));
         }
     }
     listed.files.sort_unstable();
     // another library of this app: its thumbnails and previews are not photos, what was copied into it is
     if listed.files.iter().any(|f| f.to_str().is_some_and(|f| f == lightcraft_catalog::journal::SNAPSHOT || f == lightcraft_catalog::journal::LOG)) {
         let cache = |f: &PathBuf| f.file_name().is_some_and(|n| n != "Originals" && crate::library::DATA_FOLDERS.iter().any(|d| n == *d));
-        listed.left_out.extend(folders.extract_if(.., |f| cache(f)));
+        listed.left_out.extend(folders.extract_if(.., |(f, _)| cache(f)).map(|(f, _)| f));
     }
     Some(folders)
 }
@@ -1393,7 +1404,7 @@ mod tests {
         std::fs::write(root.join("a/1.jpg"), "x").unwrap();
         std::fs::write(other.join("2.jpg"), "x").unwrap();
         for (to, at) in
-            [(&root, "a/up"), (&root.join("a"), "again"), (&other, "out"), (&other, "out again"), (&root.parent().unwrap().to_path_buf(), "above")]
+            [(&root, "a/up"), (&root.join("a"), "again"), (&other, "out again"), (&other, "out"), (&root.parent().unwrap().to_path_buf(), "above")]
         {
             std::os::unix::fs::symlink(to, root.join(at)).unwrap();
         }
@@ -1404,6 +1415,49 @@ mod tests {
             false
         });
         assert_eq!(seen, 1, "it ends when it is told to");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// A first alias to a child of an external folder does not preclude
+    /// other photos under a later alias of its parent, or list the child twice.
+    #[cfg(unix)]
+    #[test]
+    fn overlapping_external_links_visit_each_canonical_folder_in_sorted_depth_first_order() {
+        let (root, other) = (tmp("stream-overlap"), tmp("stream-overlap-other"));
+        std::fs::create_dir_all(other.join("target/sub")).unwrap();
+        std::fs::write(other.join("photo.jpg"), "parent").unwrap();
+        std::fs::write(other.join("target/sub/frame.jpg"), "child").unwrap();
+        std::os::unix::fs::symlink(&other, root.join("b-parent")).unwrap();
+        std::os::unix::fs::symlink(other.join("target"), root.join("a-child")).unwrap();
+        std::os::unix::fs::symlink(other.join("target"), root.join("c-again")).unwrap();
+        let (folders, files, _) = streamed(&root, &LeaveOut::default());
+        assert_eq!(folders, ["", "a-child", "a-child/sub", "b-parent"]);
+        assert_eq!(files, ["a-child/sub/frame.jpg", "b-parent/photo.jpg"]);
+        let mut seen = HashSet::new();
+        stream(&root, None, &LeaveOut::default(), &mut |step| {
+            if let Streamed::Folder(folder) = step {
+                assert!(seen.insert(std::fs::canonicalize(folder.dir).unwrap()), "same physical folder twice");
+            }
+            true
+        });
+        assert_eq!(seen.len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// A link must not make a hidden folder of an already chosen external
+    /// tree reachable through a second alias that the normal walk excludes.
+    #[cfg(unix)]
+    #[test]
+    fn external_tree_alias_does_not_reenter_excluded_descendant() {
+        let (root, other) = (tmp("stream-exclusion-link"), tmp("stream-exclusion-other"));
+        std::fs::create_dir_all(other.join(".hidden")).unwrap();
+        std::fs::write(other.join(".hidden/private.jpg"), "excluded").unwrap();
+        std::fs::write(other.join("visible.jpg"), "visible").unwrap();
+        std::os::unix::fs::symlink(other.join(".hidden"), root.join("z-second")).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("a-first")).unwrap();
+        assert_eq!(streamed(&root, &LeaveOut::default()).1, ["a-first/visible.jpg"]);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
