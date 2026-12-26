@@ -43,6 +43,26 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             crate::archive::cleanup::preview(s,ids)
         }),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        cmd!(query "archive.prepareCleanup", "Prepare Managed Quarantine", [], None, "{plan,confirm:true} → physically bound immutable plan; no file moves", native, |s,p| {
+            confirm(p,"archive.prepareCleanup")?;
+            crate::archive::cleanup::execution::prepare(s,string(p,"plan","archive.prepareCleanup")?)
+        }),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        cmd!(query "archive.cleanup", "Quarantine Rejected Managed Originals", [], None, "{plan,to:quarantine,confirm:true} → durable receipt; no permanent delete", native, |s,p| {
+            confirm(p,"archive.cleanup")?;
+            if string(p,"to","archive.cleanup")?!="quarantine" { return Err(bad("archive.cleanup","only managed quarantine is supported")); }
+            crate::archive::cleanup::execution::execute(s,string(p,"plan","archive.cleanup")?)
+        }),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        cmd!(query "archive.putBack", "Restore Quarantined Originals", [], None, "{receipt,confirm:true} → restore without overwriting", native, |s,p| {
+            confirm(p,"archive.putBack")?;
+            crate::archive::cleanup::execution::put_back(s,string(p,"receipt","archive.putBack")?)
+        }),
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        cmd!(query "archive.receipts", "List Archive Quarantine Receipts", [], None, "{} → durable receipts and observed locations", native, |s,_| {
+            crate::archive::cleanup::execution::receipts(s)
+        }),
         cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump|poll|cancel|history|prune, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592, waitMs?: 0..2000, runs?: [archived run ids]}", native, |s,p| {
             let action=optional(p,"action","archive.verify")?.unwrap_or("state");
             match action {

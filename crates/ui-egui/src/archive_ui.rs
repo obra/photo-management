@@ -41,6 +41,8 @@ mod native {
         Backups,
         Point,
         Pins,
+        CleanupPrepare,
+        CleanupReceipt,
     }
     #[derive(Clone, Copy)]
     enum JobKind {
@@ -102,6 +104,11 @@ mod native {
         pin: String,
         pin_confirm: bool,
         cleanup: Option<Value>,
+        prepared_cleanup: Option<Value>,
+        cleanup_confirm: bool,
+        receipts: Option<Value>,
+        receipt_id: String,
+        put_back_confirm: bool,
         pages: [usize; 6],
         error: Option<String>,
     }
@@ -143,6 +150,11 @@ mod native {
                 pin: String::new(),
                 pin_confirm: false,
                 cleanup: None,
+                prepared_cleanup: None,
+                cleanup_confirm: false,
+                receipts: None,
+                receipt_id: String::new(),
+                put_back_confirm: false,
                 pages: [0; 6],
                 error: None,
             }
@@ -327,7 +339,11 @@ mod native {
                         self.pair = Some(value);
                         self.pair_confirm = false;
                     }
-                    JobKind::Cleanup => self.cleanup = Some(value),
+                    JobKind::Cleanup => {
+                        self.cleanup = Some(value);
+                        self.prepared_cleanup = None;
+                        self.cleanup_confirm = false;
+                    }
                 },
                 Ok(Err(error)) if job.generation == app.session.library_generation() => self.error = Some(error),
                 Ok(_) => {}
@@ -405,6 +421,21 @@ mod native {
                         self.pin_confirm = false;
                     } else {
                         self.pins = Some(result);
+                    }
+                }
+                Slot::CleanupPrepare => {
+                    self.prepared_cleanup = Some(result);
+                    self.cleanup_confirm = false;
+                }
+                Slot::CleanupReceipt => {
+                    if command == "archive.receipts" {
+                        self.receipts = Some(result);
+                    } else {
+                        self.receipt_id = result["receipt"].as_str().unwrap_or_default().to_owned();
+                        self.receipts = Some(json!({"receipts":[result]}));
+                        self.prepared_cleanup = None;
+                        self.cleanup_confirm = false;
+                        self.put_back_confirm = false;
                     }
                 }
             }
@@ -832,8 +863,8 @@ mod native {
             action
         }
         fn cleanup(&mut self, ui: &mut egui::Ui, selected: &[u64]) -> Option<Action> {
-            ui.heading(tr("Rejected-photo cleanup preview"));
-            ui.label(tr("Preview only. No files are moved, flags changed or reclaimable bytes promised. Physical identity, last copies and companion resolution remain blockers."));
+            ui.heading(tr("Rejected-photo cleanup"));
+            ui.label(tr("Preview before preparing a managed-original quarantine. No permanent delete or space reclaimed. Rejected catalog records retain their original paths; put files back using the receipt."));
             let mut action = None;
             if button(ui, "archive:previewRejected", "Preview all rejected library photos", self.job.is_none()) {
                 action = Some(Action::Inventory(ArchiveInventoryRequest::CleanupPreview { ids: None }, JobKind::Cleanup));
@@ -854,7 +885,7 @@ mod native {
                     tr("Reclaimable bytes"),
                     bytes(report, "reclaimableBytes")
                 ));
-                ui.strong(tr("Execution unavailable"));
+                ui.strong(tr("Catalog preview only"));
                 let files = draft["files"].as_array().map(Vec::as_slice).unwrap_or_default();
                 ui.label(format!("{}: {}", tr("Distinct recorded paths in plan"), files.len()));
                 ui.small(format!("{}: archive-cleanup/{}.json", tr("Full immutable plan in library"), text(report, "plan")));
@@ -868,6 +899,56 @@ mod native {
                     for r in file["references"].as_array().into_iter().flatten() {
                         ui.label(format!("#{} · {} · {} {}", number(r, "id"), text(r, "flag"), number(r, "rating"), tr("stars")));
                     }
+                }
+                if cfg!(any(target_os = "linux", target_vendor = "apple"))
+                    && button(ui, "archive:prepareCleanup", "Inspect and prepare exact managed paths", self.job.is_none())
+                {
+                    action = Some(Action::Command("archive.prepareCleanup", json!({"plan":report["plan"],"confirm":true}), Slot::CleanupPrepare));
+                }
+            }
+            if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+                if let Some(prepared) = &self.prepared_cleanup {
+                    ui.separator();
+                    ui.strong(tr("Prepared quarantine"));
+                    ui.label(format!("{}: {}", tr("Destination"), text(prepared, "destination")));
+                    ui.label(format!("{}: {}", tr("Plan ID"), text(prepared, "plan")));
+                    ui.checkbox(&mut self.cleanup_confirm,tr("Move exactly the prepared rejected originals to quarantine. I understand original paths will be unavailable until restored."));
+                    if button(ui, "archive:executeCleanup", "Quarantine prepared originals", self.cleanup_confirm && self.job.is_none()) {
+                        action = Some(Action::Command(
+                            "archive.cleanup",
+                            json!({"plan":prepared["plan"],"to":"quarantine","confirm":true}),
+                            Slot::CleanupReceipt,
+                        ));
+                    }
+                }
+                ui.separator();
+                if button(ui, "archive:receipts", "Refresh quarantine receipts", self.job.is_none()) {
+                    action = Some(Action::Command("archive.receipts", json!({}), Slot::CleanupReceipt));
+                }
+                if let Some(report) = &self.receipts {
+                    for receipt in report["receipts"].as_array().into_iter().flatten().take(20) {
+                        ui.label(format!("{}: {}", tr("Receipt"), text(receipt, "receipt")));
+                        if let Some(error) = receipt["error"].as_str() {
+                            ui.label(error);
+                        }
+                        for file in receipt["files"].as_array().into_iter().flatten().take(128) {
+                            ui.label(format!("{}: {}", text(file, "status"), text(file, "source")));
+                        }
+                    }
+                }
+                let previous = self.receipt_id.clone();
+                entry(ui, "archive:receiptId", "Receipt ID to put back", &mut self.receipt_id);
+                if previous != self.receipt_id {
+                    self.put_back_confirm = false;
+                }
+                ui.checkbox(&mut self.put_back_confirm, tr("Put back this receipt without overwriting any existing file."));
+                if button(
+                    ui,
+                    "archive:putBack",
+                    "Put back quarantined originals",
+                    self.put_back_confirm && !self.receipt_id.trim().is_empty() && self.job.is_none(),
+                ) {
+                    action = Some(Action::Command("archive.putBack", json!({"receipt":self.receipt_id.trim(),"confirm":true}), Slot::CleanupReceipt));
                 }
             }
             action

@@ -12,6 +12,9 @@ use super::{
 };
 use crate::{EngineError, Result, Session, ingest};
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) mod execution;
+
 pub const DIRECTORY: &str = "archive-cleanup";
 
 #[derive(Debug, Serialize)]
