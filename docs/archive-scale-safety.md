@@ -164,3 +164,30 @@ is not a production Rust result; observed batch-normalized tail latency and real
 edited/preset and migration cases need further study. No production journal format
 changed. Do not choose a codec until a diverse corpus and durable format/version,
 compatibility and recovery tests establish a safe, measured gain.
+
+A follow-up stress panel transformed 2,400 of the captured synthetic AddPhoto bodies
+into six deliberately varied schema-shaped groups (400 each: JPEG default, RAW-shaped
+WB/lens, exposure/crop, creative preset, three history entries plus one version, and
+older process-26 dense settings). These are synthetic transforms, not real camera
+files or Rust-validated captures. All 50,400 Python typed semantic round trips across
+seven encodings passed; the tests included signed-zero preservation. The median
+encode/decode rates are again batch measurements, not native application timing.
+
+| Experimental encoding | Mean body bytes | Encode ops/s | Decode ops/s |
+|---|---:|---:|---:|
+| Plain JSON | 5,399 | 17,960 | 13,873 |
+| zlib 1 | 2,255 | 8,719 | 8,984 |
+| zlib 3 | 2,188 | 8,778 | 8,993 |
+| Top-level frozen template | 3,025 | 9,542 | 5,289 |
+| Nested patch | 2,312 | 6,971 | 5,235 |
+| Pick smaller nested or zlib 1 | 1,800 | 3,876 | 6,786 |
+| Heuristic hybrid (nested modern, zlib 3 dense/old) | 1,759 | 7,658 | 7,319 |
+
+The zlib-3 envelope reduced mean body size 59.5% across this deliberately artificial
+panel; hybrid saves a further 19.6% of those compressed bytes, with slower measured
+Python throughput and substantial frozen-schema/template complexity. Qualify the
+simpler self-contained zlib-3 encoding first against the real Rust journal, mixed
+legacy/new ops, bounded decompression and crash/compatibility fixtures. No on-disk
+encoding was changed. Any eventual codec requires its own format version after other
+currently planned archive safety format changes; do not reuse one version for two
+incompatible features.
