@@ -315,7 +315,13 @@ fn queue(s: &mut Session, mut w: Want, first: bool) {
     if w.edge <= THUMB_EDGE && s.survey.thumbs.peek(&w.id).is_some_and(|(pk, _)| *pk == k) {
         return;
     }
+    // A warm picture/read created while the detector was missing is not a completed face read.
+    // Once a detector is available, allow the same decision-sized work to upgrade those readings.
+    let needs_faces = w.edge > THUMB_EDGE
+        && s.survey.detector.is_some()
+        && s.survey.resources.as_ref().and_then(|r| r.store.get(w.id, k)).is_some_and(|e| e.faces == Faces::NotAnalyzed);
     if let Some((pk, pic)) = s.survey.pictures.peek(&w.id)
+        && !needs_faces
         && *pk == k
         && (pic.quality != Quality::StandIn
             && (pic.image.width.max(pic.image.height)

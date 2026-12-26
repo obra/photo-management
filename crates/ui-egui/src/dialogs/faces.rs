@@ -116,7 +116,7 @@ fn list_id() -> egui::Id {
 }
 
 /// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
-fn models(app: &mut LightcraftApp, ctx: &egui::Context) -> Value {
+pub(crate) fn models(app: &mut LightcraftApp, ctx: &egui::Context) -> Value {
     let now = app.tick_now();
     let epoch = app.caches.faces_epoch;
     if let Some((e, at, v)) = ctx.data(|d| d.get_temp::<(u64, f64, Value)>(list_id()))
