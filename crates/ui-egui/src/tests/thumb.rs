@@ -304,7 +304,7 @@ fn grouped_thumbnail_and_exact_original_announce_their_own_flags() {
     let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     app.ui.view = ViewMode::PhotoGrid;
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
-    h.step();
+    assert!(h.step_until(Duration::from_secs(5), |h| widget(h, "exposureBadgeMixed:1").is_some()), "mixed badge becomes visible");
     let cell = widget(&h, "thumb:1").expect("one exposure cell");
     let badge = widget(&h, "exposureBadgeMixed:1").expect("visible mixed decision badge");
     assert!(cell.contains_rect(badge) && badge.is_positive(), "{cell:?} {badge:?}");
