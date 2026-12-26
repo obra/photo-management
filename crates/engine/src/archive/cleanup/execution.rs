@@ -1,13 +1,14 @@
 //! Managed-original quarantine: exclusive rename on one filesystem, never delete or copy fallback.
 use super::{DIRECTORY, plan};
 use crate::{EngineError, Result, Session, ingest};
-use rustix::fs::{Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
+use rustix::fs::{Dir, Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -274,11 +275,17 @@ fn source(e: &Entry, exact: bool) -> Result<(File, File)> {
     }
     Ok((p, f))
 }
-fn siblings(path: &Path, selected: &BTreeSet<PathBuf>) -> Result<()> {
+fn siblings(parent: &File, path: &Path, selected: &BTreeSet<PathBuf>) -> Result<()> {
     let stem = path.file_stem().ok_or_else(|| err("no stem"))?.to_string_lossy().to_lowercase();
     let full = path.file_name().ok_or_else(|| err("no name"))?.to_string_lossy().to_lowercase();
-    for item in std::fs::read_dir(path.parent().ok_or_else(|| err("no parent"))?).map_err(err)? {
-        let item = item.map_err(err)?.path();
+    let path_parent = path.parent().ok_or_else(|| err("no parent"))?;
+    for item in Dir::read_from(parent).map_err(err)? {
+        let item = item.map_err(err)?;
+        let name = OsStr::from_bytes(item.file_name().to_bytes());
+        if name == "." || name == ".." {
+            continue;
+        }
+        let item = path_parent.join(name);
         if selected.contains(&item) {
             continue;
         }
@@ -392,7 +399,7 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
             return Err(err("empty, cross-filesystem or aliased original"));
         }
         check_references(f, &fact)?;
-        siblings(&path, &selected)?;
+        siblings(&parent, &path, &selected)?;
         entries.push(Entry { source: path, parent: parent_id, name, dest: format!("{i:04}-original"), fact });
     }
     at.check(s)?;
@@ -446,8 +453,8 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
     let selected = p.entries.iter().map(|e| e.source.clone()).collect();
     check_catalog_aliases(&s.catalog, &selected)?;
     for e in &p.entries {
-        source(e, true)?;
-        siblings(&e.source, &selected)?;
+        let (parent, _) = source(e, true)?;
+        siblings(&parent, &e.source, &selected)?;
     }
     at.check(s)?;
     let name = format!("{key}.quarantine");
@@ -465,7 +472,17 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
                 return Err(err("quarantine replaced"));
             }
             let (parent, fd) = source(e, true)?;
-            siblings(&e.source, &selected)?;
+            siblings(&parent, &e.source, &selected)?;
+            // A pathname replacement after the sibling scan must not claim an unrelated
+            // folder was checked. The actual rename remains descriptor relative.
+            at.check(s)?;
+            let (named_parent, named_file) = source(e, true)?;
+            if Identity::file(&named_parent)? != Identity::file(&parent)?
+                || Fact::of(&named_file)? != Fact::of(&fd)?
+                || Identity::file(&at.quarantine(key)?)? != r.quarantine_id
+            {
+                return Err(err("original path changed during preflight"));
+            }
             renameat_with(&parent, e.name.as_str(), &q, e.dest.as_str(), RenameFlags::NOREPLACE).map_err(err)?;
             let moved = regular(&q, &e.dest)?.ok_or_else(|| err("moved name absent"))?;
             if !Fact::of(&moved)?.after(&e.fact) || !Fact::of(&fd)?.after(&e.fact) {
@@ -504,7 +521,7 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
             if Identity::file(&at.quarantine(key)?)? != r.quarantine_id {
                 return Err(err("quarantine replaced"));
             }
-            let parent = parent(e)?;
+            let target_parent = parent(e)?;
             let Some(f) = regular(&q, &e.dest)? else {
                 source(e, false)?;
                 return Ok(());
@@ -514,9 +531,13 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
             if !current.after(&e.fact) || current != sealed {
                 return Err(err("quarantine file changed"));
             }
-            renameat_with(&q, e.dest.as_str(), &parent, e.name.as_str(), RenameFlags::NOREPLACE).map_err(err)?;
+            at.check(s)?;
+            if Identity::file(&parent(e)?)? != Identity::file(&target_parent)? || Identity::file(&at.quarantine(key)?)? != r.quarantine_id {
+                return Err(err("restoration location changed during preflight"));
+            }
+            renameat_with(&q, e.dest.as_str(), &target_parent, e.name.as_str(), RenameFlags::NOREPLACE).map_err(err)?;
             source(e, false)?;
-            parent.sync_all().map_err(err)?;
+            target_parent.sync_all().map_err(err)?;
             q.sync_all().map_err(err)?;
             Ok(())
         })();
@@ -594,12 +615,18 @@ pub(crate) fn receipts(s: &Session) -> Result<Value> {
     }
     let at = Opened::new(s)?;
     let mut rows = Vec::new();
-    for item in std::fs::read_dir(at.path.join(DIRECTORY)).map_err(err)? {
-        let name = item.map_err(err)?.file_name();
+    let mut names = Vec::new();
+    for item in Dir::read_from(&at.shelf).map_err(err)? {
+        let item = item.map_err(err)?;
+        let name = OsStr::from_bytes(item.file_name().to_bytes());
         let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".receipt.json")) else {
             continue;
         };
-        rows.push(at.receipt(key).map(|(r, q)| status(&at, &r.plan, &q)).unwrap_or_else(|e| json!({"receipt":key,"error":e.to_string()})));
+        names.push(key.to_owned());
+    }
+    names.sort_unstable();
+    for key in names {
+        rows.push(at.receipt(&key).map(|(r, q)| status(&at, &r.plan, &q)).unwrap_or_else(|e| json!({"receipt":key,"error":e.to_string()})));
     }
     at.check(s)?;
     Ok(json!({"receipts":rows}))
@@ -717,6 +744,22 @@ mod tests {
         assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
         assert!(path.is_file());
         assert!(alias.is_file());
+    }
+
+    #[test]
+    fn sibling_scan_uses_pinned_parent_not_replacement_path() {
+        let tmp = crate::trash::Scratch::claim("pinned-siblings");
+        let root = std::fs::canonicalize(&tmp.0).unwrap().join("originals");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("a.jpg");
+        std::fs::write(&path, b"fixture").unwrap();
+        std::fs::write(root.join("a.xmp"), b"fixture sidecar").unwrap();
+        let pinned = directory(&root).unwrap();
+        std::fs::rename(&root, tmp.0.join("displaced")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&path, b"different fixture").unwrap();
+        assert!(siblings(&pinned, &path, &BTreeSet::from([path.clone()])).is_err());
+        assert!(siblings(&directory(&root).unwrap(), &path, &BTreeSet::from([path.clone()])).is_ok());
     }
 
     #[test]

@@ -443,6 +443,12 @@ mod native {
         }
         fn command(&mut self, app: &mut LightcraftApp, id: &'static str, params: Value, slot: Slot) {
             self.error = None;
+            if id == "archive.cleanup" {
+                self.cleanup_confirm = false;
+            }
+            if id == "archive.putBack" {
+                self.put_back_confirm = false;
+            }
             if matches!(id, "library.previewPoint" | "library.verifyBackup") {
                 self.point_result = None;
                 self.restore_confirm = false;
@@ -942,13 +948,18 @@ mod native {
                     action = Some(Action::Command("archive.receipts", json!({}), Slot::CleanupReceipt));
                 }
                 if let Some(report) = &self.receipts {
-                    for receipt in report["receipts"].as_array().into_iter().flatten().take(20) {
+                    let receipts = report["receipts"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    if receipts.len() > 20 {
+                        ui.label(format!("{}: {} / {}", tr("Receipts displayed"), 20, receipts.len()));
+                    }
+                    for receipt in receipts.iter().take(20) {
                         ui.label(format!("{}: {}", tr("Receipt"), text(receipt, "receipt")));
                         if let Some(error) = receipt["error"].as_str() {
                             ui.label(error);
                         }
                         for file in receipt["files"].as_array().into_iter().flatten().take(128) {
                             ui.label(format!("{}: {}", text(file, "status"), text(file, "source")));
+                            ui.small(format!("{}: {}", tr("Quarantine recovery path"), text(file, "quarantine")));
                         }
                     }
                 }
