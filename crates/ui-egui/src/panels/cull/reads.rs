@@ -2,7 +2,7 @@
 //! aggregate quality scores; a calm empty state when a read is absent, not a wall of indicators.
 use super::Snapshot;
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
-use egui::{Align, Color32, Layout, Rect, RichText, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Rect, RichText, Stroke, Ui, pos2, vec2};
 use lightcraft_catalog::{ColorLabel, Flag, PhotoId};
 use lightcraft_reads::words::About;
 use lightcraft_reads::{Best, Cue, FaceCard, FrameVerdict, Gap, Level, Reason, Summary, Verdict, words};
@@ -108,12 +108,14 @@ fn indicator(t: Tokens, cue: Cue) -> Color32 {
 
 fn section(ui: &mut Ui, text: &str, right: Option<String>) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
+    // A nested right-to-left layout in a horizontal row can expand to the entire
+    // available width *after* the heading. On a right-anchored Panel egui clamps
+    // that overflow against the wrong edge, so the photo stage covers the rail.
+    // Keep both labels in one bounded, wrapping row instead.
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(tr(text)).small().strong().color(t.text_label));
         if let Some(right) = right {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(right).small().color(t.text_label));
-            });
+            ui.label(RichText::new(format!("· {right}")).small().color(t.text_label));
         }
     });
 }
@@ -384,11 +386,9 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let bg = faces.iter().filter(|&&i| is_background(face_cards.get(i))).count();
     let visible: Vec<_> = faces.into_iter().filter(|&i| app.cull_view.background_faces || !is_background(face_cards.get(i))).collect();
 
-    // The fixed-width parent panel never resizes to fit a face or a verdict. Scroll a long
-    // face list, leave space for the whole-photo section, and place it directly after a
-    // compact empty state for singles/non-person photos.
-    let total_h = ui.available_height();
-    let face_h = (total_h - 236.0).max(96.0);
+    // A single vertical scroll container owns the bounded inspection rail. Nested
+    // scroll areas/greedy rows must not ask the right-anchored panel for more width.
+    // The whole-photo section follows the cards and remains reachable by scrolling.
     egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
         exposure_files(app, ui, id);
         section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
@@ -419,12 +419,10 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             if let Some(summary) = summary.as_ref() {
                 // In a group portrait only the visible card crops request textures. The
                 // stored face list is bounded by the survey record; no new read is triggered.
-                egui::ScrollArea::vertical().id_salt("cull-faces").max_height(face_h).auto_shrink([false, true]).show(ui, |ui| {
-                    for &idx in &visible {
-                        face_card(app, ui, id, idx, summary, face_cards.get(idx));
-                        ui.add_space(4.0);
-                    }
-                });
+                for &idx in &visible {
+                    face_card(app, ui, id, idx, summary, face_cards.get(idx));
+                    ui.add_space(4.0);
+                }
             }
         }
         ui.add_space(12.0);
@@ -496,6 +494,43 @@ mod tests {
         assert!(list["models"].as_array().unwrap().iter().all(|m| m["installed"] == false));
         assert_eq!(list["enabled"], false);
         assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lightcraft_catalog::Flag::None);
+    }
+
+    #[test]
+    fn analyzed_face_cards_never_overlap_the_photo_stage() {
+        use crate::headless::Headless;
+        use crate::tests::fixtures::SyntheticLibrary;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let detector = models.join(lightcraft_faces::known::YUNET_ID);
+        std::fs::create_dir_all(&detector).unwrap();
+        std::fs::write(detector.join("model.onnx"), lightcraft_faces::synthetic::tiny_face_detector_model()).unwrap();
+        std::fs::write(detector.join("face-model.json"), b"{}").unwrap();
+        let lib = SyntheticLibrary::with_dimensions("cull-face-rail", 1, [384, 288]);
+        for [width, height] in [[1280.0, 850.0], [1600.0, 1000.0]] {
+            let mut app = lib.app();
+            app.session.face_models_dir = Some(models.clone());
+            let id = app.session.visible_cloned()[0];
+            app.session.execute("reads.scan", &json!({"ids":[id],"wait":true})).unwrap();
+            let read = app.session.execute("reads.of", &json!({"id":id})).unwrap();
+            assert_eq!(read["faces"], "analyzed");
+            assert_eq!(read["summary"]["faces"].as_array().unwrap().len(), 1);
+            let mut h = Headless::new(app, [width, height], 1.0);
+            let timeout = Duration::from_secs(20);
+            h.app.run("view.cull", json!({})).unwrap();
+            assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
+            assert!(h.step_until(timeout, |h| h.app.widgets.iter().any(|(id, r)| id == "cull:face:1" && r.is_positive())));
+            let stage = h.app.widgets.iter().find(|(id, _)| id == "cull:stage").unwrap().1;
+            let face = h.app.widgets.iter().find(|(id, _)| id == "cull:face:1").unwrap().1;
+            assert!(stage.right() <= width - 292.0, "the full rail is reserved: {stage:?}");
+            assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
+            assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
+            assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
+            assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
+        }
     }
 
     #[test]
