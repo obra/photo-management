@@ -17,7 +17,7 @@ teststrip-cli mcp --automation-read-root /path/to/input --automation-write-root 
 
 Both roots are opened and held as directory capabilities. The process uses built-in camera profiles and no external lens database (including inherited profile environment variables). Every component beneath a root is
 opened relative to that directory with no symbolic-link following. Read access is limited to
-regular files under the read root; output files must be new files within the existing write-root
+single-link regular files under the read root; output files must be new files within the existing write-root
 directory tree. Relative paths are relative to the relevant root. No copying/moving, sidecar
 touching, desktop/window connections, ingest, archive or arbitrary
 filesystem commands are available. Windows is refused until an equivalent capability boundary
@@ -41,7 +41,7 @@ stay in session memory by default, so they disappear when the client disconnects
 For persistent edits, supply an explicit absolute existing library directory reachable inside
 **both** roots, e.g. `--library /path/to/shared/catalog`. An empty directory creates a new
 catalog. An existing catalog must use the current format and have no unrepaired damage, and contain only absolute regular-file originals inside the read root
-(or synthetic demo scenes). Missing, linked, or out-of-root originals are refused before
+(or synthetic demo scenes). Missing, symbolic- or hard-linked, or out-of-root originals are refused before
 adoption. The catalog journal uses descriptor-relative, no-follow file operations, an
 exclusive native-compatible lock and synchronous writes, with a 512 MiB per-file limit.
 Catalog file links (including hard links) are refused. Native segmented catalogs use the pinned

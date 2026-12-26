@@ -293,6 +293,20 @@ mod tests {
     /// the same profile everywhere), but never fetches it by itself.
     #[test]
     fn a_headless_session_reads_the_downloaded_lens_database() {
+        // A confined MCP process permanently disables external lens profiles. Other
+        // tests construct that backend in this process, so test ordinary default
+        // behaviour in a fresh process, exactly as the two real CLI modes are run.
+        if std::env::var_os("TESTSTRIP_HEADLESS_LENS_CHILD").is_none() {
+            let _serial = crate::serial_sockets_and_children();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "headless::tests::a_headless_session_reads_the_downloaded_lens_database", "--nocapture"])
+                .env("TESTSTRIP_HEADLESS_LENS_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "child test did not run");
+            return;
+        }
         let h = Headless::default();
         assert_eq!(lightcraft_engine::lens_profiles::host_dir(), lightcraft_engine::lensfun_download::default_dir());
         assert!(!h.session.lens_auto_download, "selecting it is not permission to download it");
