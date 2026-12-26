@@ -5,10 +5,12 @@ a release, run on pushes, or upload data to a public file service. It runs only 
 private `obra/photo-management` repository, on manual workflow dispatch or when an
 authorized collaborator applies the `dot-build-binaries` label to a same-repository PR.
 The build checks out the exact PR head (or dispatch ref), has read-only repository
-permissions, uses no additional secrets, and keeps its Actions artifact for three days.
+permissions, uses no additional secrets, and keeps its Actions artifact for one day.
 Do not use this workflow on a public fork. It is opt-in, including for drafts.
 
-The Ubuntu 24.04 x86-64 job uses the repository's existing `xtask ci --build-tests`
+The Ubuntu 24.04 x86-64 job first runs locked `cargo check --all-targets` for engine, UI,
+MCP and CLI. A failed check stops before code generation/linking and no binary artifact is
+uploaded. After that check passes, it uses the repository's existing `xtask ci --build-tests`
 mechanism. Dev/test debug information is disabled to keep compile/link disk and memory
 costs down; the repository's normal test optimization settings remain in effect. It
 builds test targets for the CLI, MCP, UI, engine, catalog, preview, culling and reads
@@ -62,3 +64,6 @@ scenarios. Use a temporary config directory and explicit synthetic memory/librar
 arguments. Do not run a desktop configuration or library selected from the user's machine.
 This bundle is for functional testing; a release-profile performance benchmark or actual
 macOS/Windows and real-camera validation remains separate.
+
+This is a test-only workflow branch, not a product feature or a normal CI change. Remove
+or leave it out of the release integration unless separately reviewed and explicitly approved.

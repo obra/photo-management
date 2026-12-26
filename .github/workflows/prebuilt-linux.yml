@@ -53,6 +53,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Check source and test targets before compiling binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft-mcp -p lightcraft-cli --all-targets
+      # A source/type error must stop here. Only the successful check proceeds to expensive
+      # code generation/linking and a private artifact; the cache and build tree stay warm.
       - name: Build the project's existing relocatable test bundle
         shell: bash
         run: |
@@ -116,5 +123,5 @@ jobs:
           name: teststrip-prebuilt-linux-x86_64-${{ github.run_id }}
           path: ${{ runner.temp }}/teststrip-prebuilt-linux-x86_64.tar.gz
           compression-level: 0
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
