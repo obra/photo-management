@@ -2124,7 +2124,7 @@ fn imported_people_require_format_1002_before_appending() {
     drop(journal);
     let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!((report.upgraded_from, report.replayed), (Some(1001), 1));
-    assert_eq!(snapshot_version(&files), VERSION);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
     assert!(catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
     journal.append(&[op]).unwrap();
     drop(journal);
