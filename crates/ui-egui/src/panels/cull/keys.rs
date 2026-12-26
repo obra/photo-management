@@ -65,6 +65,7 @@ fn toggle(app: &mut LightcraftApp, id: &str) -> bool {
         }
         "cullView.hints" => {
             app.cull_view.hints = !app.cull_view.hints;
+            app.ui.settings.cull_key_hints = app.cull_view.hints;
         }
         "cullView.grid" => mode(app, Mode::Grid),
         "cullView.compare" => mode(app, Mode::Compare),
@@ -92,7 +93,7 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
         if let Some(scope) = match id {
             "cullView.rate1" => Some("picks"),
             "cullView.rate2" => Some("rejects"),
-            "cullView.rate3" => Some("undecided"),
+            "cullView.rate3" => Some("left"),
             "cullView.rate4" => Some("skipped"),
             "cullView.rate5" => Some("neverSeen"),
             _ => None,

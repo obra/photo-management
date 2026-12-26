@@ -460,3 +460,17 @@ fn board_manual_keeps_do_not_write_flags_before_commit() {
     assert_eq!(s.commits(), count);
     assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None; 3]);
 }
+
+#[test]
+fn end_card_left_scope_excludes_unseen_and_skipped() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    // a is seen but undecided; b is skipped; c is never seen.
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    call(&mut s, "cull.skip", json!({}));
+    let r = call(&mut s, "cull.scope", json!({"scope":"left","fromStart":true}));
+    assert_eq!(r["photo"], a.0);
+    assert_eq!(r["shown"], 2); // a and the stop skip landed on, d
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(b.0));
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(c.0));
+}

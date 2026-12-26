@@ -103,6 +103,10 @@ impl CullRun {
         }
     }
 
+    /// The frozen source identity, or an explicit selection/sitting name.
+    pub fn source_key(&self) -> &str {
+        &self.source
+    }
     pub fn plain(&self) -> bool {
         self.plain
     }

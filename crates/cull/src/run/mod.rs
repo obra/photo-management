@@ -37,6 +37,8 @@ pub enum Scope {
     #[default]
     All,
     Undecided,
+    /// Seen but neither flagged nor deliberately skipped (end-card bucket).
+    Left,
     Picks,
     Rejects,
     Skipped,
@@ -52,7 +54,7 @@ impl Scope {
             Scope::All => Scope::Undecided,
             Scope::Undecided => Scope::Picks,
             Scope::Picks => Scope::Rejects,
-            Scope::Rejects | Scope::Skipped | Scope::NeverSeen => Scope::All,
+            Scope::Rejects | Scope::Skipped | Scope::NeverSeen | Scope::Left => Scope::All,
         }
     }
 }
