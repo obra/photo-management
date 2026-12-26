@@ -166,8 +166,19 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
 
 pub fn preview(s: &mut Session, ids: Option<BTreeSet<PhotoId>>) -> Result<Value> {
     let imports = ingest::archive_marks(s);
-    let draft = plan(&s.catalog, ids, &imports)?;
     let mut store = locked_store(s)?;
+    preview_from(&mut store, &s.catalog, ids, &imports, s.library.as_ref().map(|l| l.journal().seq()))
+}
+
+pub(super) fn preview_from(
+    store: &mut FsStore,
+    catalog: &Catalog,
+    ids: Option<BTreeSet<PhotoId>>,
+    imports: &BTreeMap<u32, ingest::ArchiveMarks>,
+    seq: Option<u64>,
+) -> Result<Value> {
+    let draft = plan(catalog, ids, imports)?;
+    store.folder().check().map_err(|e| EngineError::Other(e.to_string()))?;
     store.create_folder(DIRECTORY).map_err(|e| EngineError::Other(e.to_string()))?;
     let at = store.dir().join(DIRECTORY);
     let info = std::fs::symlink_metadata(&at).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -176,7 +187,7 @@ pub fn preview(s: &mut Session, ids: Option<BTreeSet<PhotoId>>) -> Result<Value>
     }
     let mut plans = FsStore::open(at).map_err(|e| EngineError::Other(e.to_string()))?;
     let id = token();
-    let report = json!({"plan":id,"draft":draft,"catalogSequence":s.library.as_ref().map(|l|l.journal().seq()),"executable":false,"reclaimableBytes":null,"note":"Exact catalog path spellings, not physical file identity. No files moved and no catalog flags changed."});
+    let report = json!({"plan":id,"draft":draft,"catalogSequence":seq,"executable":false,"reclaimableBytes":null,"note":"Exact catalog path spellings, not physical file identity. No files moved and no catalog flags changed."});
     let bytes = serde_json::to_vec(&report).map_err(|e| EngineError::Other(e.to_string()))?;
     plans.write_new_with(&format!("{id}.json"), &mut |w| w.write_all(&bytes)).map_err(|e| EngineError::Other(e.to_string()))?;
     plans.sync().map_err(|e| EngineError::Other(e.to_string()))?;

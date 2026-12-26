@@ -256,6 +256,7 @@ pub(crate) fn prepare(app: &LightcraftApp, ui: &mut egui::Ui) {
 /// The width a dialog first takes (its content may be wider).
 fn dialog_width(dlg: &Dialog) -> f32 {
     match dlg {
+        Dialog::Archive => 760.0,
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
@@ -875,6 +876,7 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
 /// The title of a dialog.
 fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
     match dlg {
+        Dialog::Archive => "Archive",
         Dialog::TextPrompt { title, .. } => title.as_str(),
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
         Dialog::NewAlbum { .. } => "Create Album",
@@ -1064,7 +1066,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
         Dialog::RenamePerson { .. } => "Rename",
         // the dialogs that only show something, or a model file that can't be used
-        Dialog::About
+        Dialog::Archive
+        | Dialog::About
         | Dialog::Shortcuts
         | Dialog::Settings { .. }
         | Dialog::SystemInfo { .. }
@@ -2562,6 +2565,7 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
 /// by a dialog that is confirmed from its body (a text field's Return).
 fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_max: f32, confirm: &mut bool, close: &mut bool, dlg: &mut Dialog) {
     match dlg {
+        Dialog::Archive => crate::archive_ui::body(app, ui),
         Dialog::AutoStack { .. } => auto_stack_body(app, ui, t, dlg),
         Dialog::Cull { .. } => cull_body(app, ui, t, dlg),
         Dialog::WhatsNew => whats_new_body(ui, t, dlg),

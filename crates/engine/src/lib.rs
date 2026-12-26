@@ -23,6 +23,8 @@ pub mod aidefringe;
 pub mod apple_photos;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
+#[cfg(not(target_arch = "wasm32"))]
+pub use archive::inventory::{GroupBy as ArchiveStorageBy, InventoryRequest as ArchiveInventoryRequest};
 pub mod availability;
 pub mod camera_detail;
 pub(crate) mod camera_preview;

@@ -208,7 +208,8 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 pub(super) fn only_shows(dlg: &Dialog) -> bool {
     matches!(
         dlg,
-        Dialog::About
+        Dialog::Archive
+            | Dialog::About
             | Dialog::Shortcuts
             | Dialog::Settings { .. }
             | Dialog::SystemInfo { .. }

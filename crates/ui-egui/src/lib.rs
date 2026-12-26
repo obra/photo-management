@@ -8,6 +8,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+mod archive_ui;
 pub mod brush_live;
 pub mod bug_report;
 pub mod canvas_keys;
@@ -454,6 +455,7 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     pub(crate) import_shell: import_shell::State,
     pub(crate) shell_nav: shell_nav::State,
+    pub(crate) archive_ui: archive_ui::State,
     pub(crate) search_assist: search_assist::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,

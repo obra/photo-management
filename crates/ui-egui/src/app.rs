@@ -221,6 +221,7 @@ impl LightcraftApp {
             lightroom: None,
             import_shell: crate::import_shell::State::default(),
             shell_nav: crate::shell_nav::State::default(),
+            archive_ui: crate::archive_ui::State::default(),
             search_assist: crate::search_assist::State::default(),
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
