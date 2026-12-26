@@ -620,6 +620,7 @@ impl LightcraftApp {
             }
         }
         self.after_command(id, &params, &r);
+        crate::import_shell::command_completed(self, id);
         if r.is_ok()
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)

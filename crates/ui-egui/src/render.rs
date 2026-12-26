@@ -2122,8 +2122,9 @@ impl Renderer {
     }
 
     /// Follow the library to `catalog`'s revision. A failure stands while its photo is unchanged:
-    /// only the photos the ops since the last poll touched are tried again, and every photo when
-    /// the catalog can't say which. So faces found or metadata written for other photos don't
+    /// only the photos themselves touched since the last poll are tried again, and every photo when
+    /// their actual history is unknown. Album or stack membership and changes to matching alone
+    /// never retry a decoder. So faces found or metadata written for other photos don't
     /// send each undecodable file back to the decoder (issue #2682: 37 tries each in 154 s idle).
     /// A quick thumbnail's online-only failure that goes stale here is asked for again (its
     /// `quick_tried` mark is dropped), as the full-size slots are by `request_needed`.
@@ -2138,7 +2139,7 @@ impl Renderer {
             return;
         }
         let old = self.catalog_rev;
-        let touched = catalog.touched_since(old);
+        let touched = catalog.photos_touched_since(old);
         let missing = |id| photo_file_missing(catalog, files, id);
         let mut retry = Vec::new();
         for (slot, f) in self.failed.iter_mut() {

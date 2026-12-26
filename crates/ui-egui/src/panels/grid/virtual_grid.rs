@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(ids.len(), 5000);
         let last = *ids.last().unwrap();
         assert!(h.app.caches.grid_stats.photos_read < 5000, "initial geometry must be sectioned");
-        let r = h.request("ui.key", json!({"key":"end"}), t);
+        let r = h.request("ui.key", json!({"key":"End"}), t);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.step_until(t, |h| h.app.session.selection.active == Some(last) && cell(h, last).is_some()));
         let anchor = h.app.caches.grid.large.as_ref().unwrap().anchor.unwrap().0;
@@ -571,7 +571,8 @@ mod tests {
             h.step();
         }
         assert!(h.app.caches.grid_stats.cells_visited - visits < 1500);
-        h.request("ui.set", json!({"view":"detail","filmstrip":true}), t);
+        let r = h.request("ui.set", json!({"view":"detail","filmstrip":true}), t);
+        assert_eq!(r["ok"], true, "{r}");
         assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("film:{}", last.0))));
         let n = h.app.widgets.iter().filter(|(id, _)| id.strip_prefix("film:").is_some_and(|s| s.parse::<u64>().is_ok())).count();
         assert!(n < 100, "filmstrip visits only the viewport window, got {n}");
@@ -598,8 +599,11 @@ mod tests {
         }
         eprintln!("1M grid at rest: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / 30.0);
         let start = std::time::Instant::now();
-        h.request("ui.key", json!({"key":"end"}), t);
+        let last = *h.app.session.visible_shared().1.last().unwrap();
+        let r = h.request("ui.key", json!({"key":"End"}), t);
+        assert_eq!(r["ok"], true, "{r}");
         h.step();
+        assert_eq!(h.app.session.selection.active, Some(last));
         eprintln!("1M grid end jump: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
         let start = std::time::Instant::now();
         h.app.ui.thumb_size = 230.0;
@@ -607,8 +611,10 @@ mod tests {
         h.step();
         eprintln!("1M grid resize+zoom: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
         let start = std::time::Instant::now();
-        h.request("ui.key", json!({"key":"a","cmd":true}), t);
+        let r = h.request("ui.key", json!({"key":"A","cmd":true}), t);
+        assert_eq!(r["ok"], true, "{r}");
         h.step();
+        assert_eq!(h.app.session.selection.ids.len(), 1_000_000);
         eprintln!("1M grid select all: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
         let start = std::time::Instant::now();
         for _ in 0..10 {
@@ -617,8 +623,10 @@ mod tests {
         eprintln!("1M grid all selected: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / 10.0);
         let id = h.app.session.selection.active.unwrap();
         let start = std::time::Instant::now();
-        h.request("engine.execute", json!({"command":"photo.flag","params":{"ids":[id.0],"flag":"pick"}}), t);
+        let r = h.request("engine.execute", json!({"command":"photo.flag","params":{"ids":[id.0],"flag":"pick"}}), t);
+        assert_eq!(r["ok"], true, "{r}");
         h.step();
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lightcraft_catalog::Flag::Pick);
         eprintln!("1M grid flag one: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
     }
 }

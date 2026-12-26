@@ -7,7 +7,7 @@
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{RootEnv, Scale, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, set_input};
-use craft::ui::shell::{AppShell, ScreenMode, Slot};
+use craft::ui::shell::{AppShell, ScreenMode, Slot, SlotSize};
 use std::sync::{Arc, LazyLock};
 
 use super::LightcraftApp;
@@ -122,7 +122,22 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     return;
                 }
                 ui.set_style(host_style.clone());
-                crate::panels::topbar::show(app, ui);
+                crate::panels::topbar::show_title(app, ui);
+            },
+        )
+        // The title slot is exactly 42 points; source/lens controls, assistance
+        // and diagnostics wrap to their own height and reserve room for both
+        // rails and canvas. Measuring with the title's fixed rect clips them.
+        .top(
+            Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and lens")),
+            |_| None,
+            |ui, _cx, app| {
+                if craft::ui::runtime::measure::active(ui.ctx()) {
+                    return;
+                }
+                ui.set_style(host_style.clone());
+                crate::panels::topbar::show_below_title(app, ui);
+                crate::panels::library_problem::banner(app, ui);
             },
         )
         .end(
@@ -143,7 +158,6 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 return;
             }
             ui.set_style(host_style.clone());
-            crate::panels::library_problem::banner(app, ui);
             let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| {
                 if app.ui.view == crate::state::ViewMode::Cull {
@@ -265,7 +279,19 @@ mod intrinsic_shell_tests {
                                 return;
                             }
                             ui.set_style(host_style.clone());
-                            crate::panels::topbar::show(app, ui);
+                            crate::panels::topbar::show_title(app, ui);
+                        },
+                    )
+                    .top(
+                        Slot::new("lightcraft.source-nav").size(SlotSize::Content),
+                        |_| None,
+                        |ui, _cx, app| {
+                            if craft::ui::runtime::measure::active(ui.ctx()) {
+                                return;
+                            }
+                            ui.set_style(host_style.clone());
+                            crate::panels::topbar::show_below_title(app, ui);
+                            crate::panels::library_problem::banner(app, ui);
                         },
                     )
                     .end(

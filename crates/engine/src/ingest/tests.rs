@@ -406,6 +406,38 @@ fn a_view_is_not_worked_out_for_every_commit() {
     assert_eq!(s.visible().len(), 2000);
 }
 
+/// Exercise the production incremental Listing path, not just Arrivals in
+/// isolation: the first published view must start the coalescing interval.
+#[test]
+fn incremental_listing_publication_stamps_arrivals_and_foreign_edits_bypass_coalescing() {
+    let mut s = session(&Arc::new(Drives::tree("/a", 1, 2)));
+    assert!(s.visible().is_empty());
+    let arrive = |s: &mut Session, name: &str| {
+        let id = s.catalog.alloc_photo_id();
+        let photo = lightcraft_catalog::Photo::new(id, Source::File { path: format!("/a/{name}") }, name, "JPEG", 60, 40, "then");
+        let before = s.catalog.revision;
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        s.ingest.arrivals.note(before, s.catalog.revision);
+        id
+    };
+    let first = arrive(&mut s, "first.jpg");
+    assert_eq!(s.visible(), &[first]);
+    assert!(s.visible_listing.is_some(), "ordinary source uses incremental Listing");
+    assert!(s.ingest.arrivals.shown.is_some(), "actual publication starts the arrival timer");
+    let published = s.visible_key.as_ref().unwrap().0;
+    let views = s.view_followed + s.view_worked_out;
+    let second = arrive(&mut s, "second.jpg");
+    assert_eq!(s.visible(), &[first], "an immediately arriving photo waits for the next publication");
+    assert_eq!(s.visible_key.as_ref().unwrap().0, published);
+    assert_eq!(s.view_followed + s.view_worked_out, views);
+
+    // A non-import metadata edit cannot be deferred by an arrivals window.
+    s.apply_system(Op::SetFlag { id: first, flag: lightcraft_catalog::Flag::Pick }).unwrap();
+    assert_eq!(s.visible().len(), 2);
+    assert!(s.visible().contains(&second));
+    assert_eq!(s.visible_key.as_ref().unwrap().0, s.catalog.revision);
+}
+
 #[test]
 fn an_edit_among_arriving_photos_is_shown_at_once() {
     let mut a = Arrivals::default();

@@ -1201,6 +1201,9 @@ impl Session {
                     | "library.sort"
                     | "library.waitView"
                     | "library.pairs"
+                    | "ingest.pause"
+                    | "ingest.resume"
+                    | "ingest.cancel"
                     | "edit.undo"
                     | "edit.redo"
                     | "library.save"
@@ -3799,8 +3802,6 @@ impl Session {
             }
             self.publish_visible(Some(&visible), &key);
             self.visible_key = Some(key);
-            #[cfg(not(target_arch = "wasm32"))]
-            self.ingest.arrivals.show();
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());
             self.visible_stops_generation = f.search_reads_stops(&self.catalog).then(|| self.catalog.stops_generation());
         }
@@ -3810,6 +3811,12 @@ impl Session {
     /// Publish order and decoration generations independently. A Listing::Same requires no
     /// allocation or walk of the list. Layout reads date, dimensions, orientation, crop and stacks.
     fn publish_visible(&mut self, changed: Option<&[PhotoId]>, key: &(u64, String)) {
+        // Both an exact synchronous Listing and an accepted worker result are
+        // publications, just like the special-source/held view below. A
+        // pending request is not: only a published revision starts the
+        // arrival coalescing interval.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ingest.arrivals.show();
         let new_order = changed.is_some_and(|ids| self.visible_key.is_none() || self.visible_gen == 0 || ids != &*self.visible);
         if new_order {
             self.visible = changed.unwrap_or_default().into();

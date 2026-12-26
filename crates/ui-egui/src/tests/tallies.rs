@@ -170,9 +170,47 @@ fn a_rating_or_a_slider_keeps_every_tally_and_a_keyword_keeps_the_folders_and_da
     a.session.execute("photo.delete", &json!({})).unwrap();
     let gone = look(&mut a);
     assert!(!Arc::ptr_eq(&now.0, &gone.0) && !Arc::ptr_eq(&now.1, &gone.1) && !Arc::ptr_eq(&now.2, &gone.2));
-    // an album made (more than a photo's own change): nothing is assumed
+    // An album's membership changes the album's tally, not any tally of the
+    // photos themselves. Assert the real counts and the retained caches on both
+    // creation and a membership edit, rather than treating all group ops as
+    // unknown photo changes.
     let before = look(&mut a);
-    a.session.execute("album.create", &json!({"name": "Trip"})).unwrap();
+    let members: Vec<_> = a.session.visible_cloned().iter().copied().take(2).collect();
+    assert_eq!(members.len(), 2);
+    let created = a.session.execute("album.create", &json!({"name": "Trip", "ids": [members[0].0]})).unwrap();
+    let album = lightcraft_catalog::AlbumId(created["id"].as_u64().unwrap());
+    let kept = |before: &(Arc<_>, Arc<_>, Arc<_>, Arc<_>), after: &(Arc<_>, Arc<_>, Arc<_>, Arc<_>)| {
+        Arc::ptr_eq(&before.0, &after.0) && Arc::ptr_eq(&before.1, &after.1) && Arc::ptr_eq(&before.2, &after.2) && Arc::ptr_eq(&before.3, &after.3)
+    };
+    let counted = |a: &mut LightcraftApp, expected| {
+        let ctx = egui::Context::default();
+        let started = std::time::Instant::now();
+        loop {
+            let counts = a.caches.album_counts(&a.session.catalog, 0, "2026-09-30T12:00:00", &ctx);
+            if counts.get(&album) == Some(&expected) {
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "album count settled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(a.session.catalog.album_count(album), expected);
+    };
     let after = look(&mut a);
-    assert!(!Arc::ptr_eq(&before.0, &after.0));
+    assert!(kept(&before, &after), "an album creation keeps every photo tally");
+    assert_eq!(shown(&mut a), fresh(&a));
+    counted(&mut a, 1);
+    a.session.commit("Add to album", lightcraft_catalog::Op::SetAlbumPhotos { id: album, photos: members }).unwrap();
+    let expanded = look(&mut a);
+    assert!(kept(&after, &expanded), "an album membership edit keeps every photo tally");
+    assert_eq!(shown(&mut a), fresh(&a));
+    counted(&mut a, 2);
+
+    // A genuine folder record edit must rebuild the folder tree alone (and its
+    // displayed value must actually change), unlike a virtual album edit.
+    a.session.execute("folder.label", &json!({"path": "/pics/0", "label": "red"})).unwrap();
+    let labelled = look(&mut a);
+    assert!(!Arc::ptr_eq(&expanded.0, &labelled.0));
+    assert_ne!(expanded.0, labelled.0, "the folder label is in the tally");
+    assert!(Arc::ptr_eq(&expanded.1, &labelled.1) && Arc::ptr_eq(&expanded.2, &labelled.2) && Arc::ptr_eq(&expanded.3, &labelled.3));
+    assert_eq!(shown(&mut a), fresh(&a));
 }

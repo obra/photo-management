@@ -335,13 +335,26 @@ fn board_can_present_decided_context_in_undecided_scope() {
     call(&mut s, "cull.go", json!({"photo":ids[0].0}));
     await_pictures(&mut s, &ids);
     ack(&mut s, ids[0], &state);
-    call(&mut s, "cull.pick", json!({"photo":ids[0].0}));
+    // Observed runs require the same live run and library-generation tokens
+    // that the UI sends for a decision and a board presentation.
+    assert!(s.execute("cull.pick", &json!({"photo":ids[0].0})).is_err());
+    assert_eq!(flag(&s, ids[0]), Flag::None);
+    let pick = json!({"photo":ids[0].0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    call(&mut s, "cull.pick", pick);
+    assert_eq!(flag(&s, ids[0]), Flag::Pick);
     call(&mut s, "cull.scope", json!({"scope":"undecided"}));
-    call(&mut s, "cull.board", json!({"rows":1}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    assert_eq!(board["rows"][0]["frames"], json!(ids.map(|id| id.0)), "decided context remains in the row");
+    let count = s.commits();
     for id in ids {
         ack(&mut s, id, &state);
     }
-    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
+    assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":ids.map(|id|id.0)})).is_err());
+    let seen =
+        json!({"stop":0,"frames":ids.map(|id|id.0),"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    call(&mut s, "cull.boardSeen", seen);
+    assert_eq!(s.commits(), count, "presentation does not create a decision");
+    assert_eq!([flag(&s, ids[0]), flag(&s, ids[1]), flag(&s, ids[2])], [Flag::Pick, Flag::None, Flag::None]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

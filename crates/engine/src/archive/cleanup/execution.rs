@@ -630,7 +630,14 @@ pub(crate) fn guard_xmp_path(s: &Session, lexical: &Path, source_path: &Path) ->
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(err(e)),
             };
-            if (same_spelling || same_identity) && (regular(&q, &e.dest)?.is_some() || source(e, false).is_err()) {
+            let quarantined = regular(&q, &e.dest)?;
+            let quarantine_alias = quarantined
+                .as_ref()
+                .map(|f| f.metadata().map(|m| m.dev() == target.dev() && m.ino() == target.ino()))
+                .transpose()
+                .map_err(err)?
+                .unwrap_or(false);
+            if quarantine_alias || ((same_spelling || same_identity) && (quarantined.is_some() || source(e, false).is_err())) {
                 return Err(err(format!("automatic XMP blocked by cleanup receipt {key}; put back the exact original or review the receipt")));
             }
         }
@@ -771,6 +778,19 @@ mod tests {
         put_back(&mut s, &key).unwrap();
         assert!(path.is_file());
         guard_xmp_path(&s, &path, &path).unwrap();
+    }
+
+    #[test]
+    fn automatic_xmp_refuses_hardlink_to_quarantined_original() {
+        let (_tmp, mut s, path) = fixture();
+        let key = prepared(&mut s);
+        let moved = execute(&mut s, &key).unwrap();
+        let quarantined = PathBuf::from(moved["files"][0]["quarantine"].as_str().unwrap());
+        let hard_alias = path.with_file_name("hard-alias.jpg");
+        std::fs::hard_link(&quarantined, &hard_alias).unwrap();
+        assert!(guard_xmp_path(&s, &hard_alias, &hard_alias).is_err());
+        // Linking changes ctime of the sealed entry, so this deliberately hostile
+        // fixture must not then pretend it can be put back as a proven receipt.
     }
 
     #[test]

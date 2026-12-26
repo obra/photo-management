@@ -24,6 +24,13 @@ fn window_handle(ui: &mut egui::Ui, bar: Rect) {
 /// bar, sidebar and back/forward buttons, the centred search field, the filter button with its
 /// active count, and the right-side action icons.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    show_title(app, ui);
+    show_below_title(app, ui);
+}
+
+/// Only the fixed-height native title-bar content. The source/lens and search
+/// assistance rows wrap independently and must never be drawn in this slot.
+pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // room for the traffic lights; in full screen they are gone, and the sidebar button sits as far
     // from the left edge as the Help button from the right (12 margin + 4)
@@ -71,7 +78,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(slot) = slot {
         ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, t.chrome));
     }
+}
 
+/// Full-width, content-height controls beneath the native title bar. The
+/// framework shell reserves their measured extent before it places rails/body.
+pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
     crate::shell_nav::show(app, ui);
     crate::search_assist::show(app, ui);
 
