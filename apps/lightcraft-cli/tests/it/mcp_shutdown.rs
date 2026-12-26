@@ -1,12 +1,24 @@
 //! A broken protocol output must not require the client to close its input pipe.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 #[test]
 fn broken_stdout_exits_with_stdin_still_open() {
-    let mut child = Command::new(super::binary()).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let root = std::env::temp_dir().join(format!("teststrip-mcp-shutdown-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.to_str().unwrap();
+    let mut child = Command::new(super::binary())
+        .args(["mcp", "--automation-read-root", path, "--automation-write-root", path])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     drop(child.stdout.take());
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n{\"jsonrpc\":").unwrap();
@@ -18,6 +30,7 @@ fn broken_stdout_exits_with_stdin_still_open() {
     assert!(!status.success(), "broken protocol output must be reported: {stderr}");
     assert!(stderr.contains(concat!(lightcraft_engine::product::cli!(), ":")), "CLI must report the transport error: {stderr}");
     drop(input);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(super) fn wait_with_open_input(child: &mut std::process::Child) -> std::process::ExitStatus {

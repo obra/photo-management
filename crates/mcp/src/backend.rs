@@ -15,6 +15,16 @@ const MAX_REPLY: usize = 64 * 1024 * 1024;
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    /// A constrained backend can refuse unreviewed tool entry points before helper-level filesystem work.
+    fn allows_tool(&self, _name: &str) -> bool {
+        true
+    }
+    /// Replace a helper's advertised schema or description when this backend has a smaller surface.
+    fn describe_tool(&self, _tool: &mut Value) {}
+    /// A tool handled directly by a constrained backend, avoiding unconfined helper I/O.
+    fn constrained_tool(&mut self, _name: &str, _args: &Value) -> Option<crate::ToolResult> {
+        None
+    }
     /// Check and import on one engine. Backends that can switch engines or
     /// reconnect must keep both requests on the same connection.
     fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {

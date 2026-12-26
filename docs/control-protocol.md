@@ -406,7 +406,7 @@ its `-wal` / `-shm` / `.lock` files, it keeps the library open now and returns `
 `ui.dialog.confirm`) runs `file.importLightroom` with that catalog (no catalog found: it asks for one), which then
 asks where the catalog goes when `settings.lightroomImport` is `"ask"` (next section), and `button:dialogCancel` (`ui.dialog.cancel`) does nothing. A folder that is a LightCraft library (`catalog.snap` / `catalog.log`) always
 opens as one. With no library open (the library problem window) it is an error instead. The engine refuses the same
-places (`EngineError::LightroomCatalog`, so `teststrip-cli --library` and `mcp --library` too). `library.importLightroom
+places (`EngineError::LightroomCatalog`; also in the interactive CLI’s `--library` mode). `library.importLightroom
 {status: true}` reports the catalog's `path` after the task ends as well as while it runs.
 
 ### Import Lightroom Catalog: where the catalog goes
@@ -610,7 +610,7 @@ teststrip-cli run --connect 127.0.0.1:7980 library.state photo.inspect develop.c
 teststrip-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta=0.1 photo.inspect
 ```
 
-For MCP, use `teststrip-cli mcp --connect 127.0.0.1:7980`: `command_run` reaches the commands above,
+The public MCP CLI intentionally cannot connect to this unconstrained desktop protocol. Its confined mode has a smaller, allowlisted set of `command_run` operations; see [mcp.md](mcp.md). Internal protocol users can access the commands above,
 `list_controls` / `set_develop` provide slider helpers, and `resources/read` polls
 `lightcraft://library`, `lightcraft://photo/active`, `lightcraft://develop/active` and
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine

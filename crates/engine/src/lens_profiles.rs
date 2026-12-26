@@ -8,7 +8,7 @@
 //! [`lightcraft_develop::EmbeddedLens`] form (marked [`LensSource::Database`]), so "Enable Profile Corrections", its
 //! amount sliders, the GPU path and DNG export treat both alike. Without a database nothing changes.
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use lightcraft_develop::{EmbeddedLens, LensSource};
@@ -19,6 +19,16 @@ pub const ENV: &str = "LIGHTCRAFT_LENSFUN_DIR";
 
 /// The database folder a host set up ([`use_dir`]), read when `LIGHTCRAFT_LENSFUN_DIR` is not set.
 static HOST_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+/// A confined automation process may use embedded lens corrections but no external database.
+/// Set this before decoding workers start; it cannot be undone in this process.
+static BUNDLED_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Permanently disable all external lens databases in this process.
+pub fn disable_local_profiles() {
+    if !BUNDLED_ONLY.swap(true, Ordering::SeqCst) {
+        reload();
+    }
+}
 /// The loaded database and the folder it was read from (`None` inside: nothing usable there).
 static LOADED: RwLock<Option<(PathBuf, Option<Arc<LensDb>>)>> = RwLock::new(None);
 /// Bumped whenever the database in use changes ([`reload`]): photos looked up before may now find a profile.
@@ -49,6 +59,9 @@ pub fn replacements() -> u64 {
 
 /// The folder the host selected ([`use_dir`]), whatever `LIGHTCRAFT_LENSFUN_DIR` says.
 pub fn host_dir() -> Option<PathBuf> {
+    if BUNDLED_ONLY.load(Ordering::SeqCst) {
+        return None;
+    }
     HOST_DIR.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
@@ -73,6 +86,9 @@ pub fn dir() -> Option<PathBuf> {
 /// [`dir`], and whether it is the app's own downloaded folder (read only when whole, [`crate::lensfun_download::complete`])
 /// rather than the user's.
 fn source() -> Option<(PathBuf, bool)> {
+    if BUNDLED_ONLY.load(Ordering::SeqCst) {
+        return None;
+    }
     match std::env::var_os(ENV).filter(|v| !v.is_empty()) {
         Some(d) => Some((PathBuf::from(d), false)),
         None => HOST_DIR.read().unwrap_or_else(PoisonError::into_inner).clone().map(|d| (d, true)),

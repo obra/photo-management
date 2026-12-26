@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! MCP startup with empty and partially readable photo folders.
 
 use std::io::Write;
@@ -47,16 +48,10 @@ fn unreadable_root_prevents_startup_even_with_a_readable_photo() {
     std::fs::set_permissions(&blocked, permissions).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 
-    assert_rejected(&alone, &blocked, "cannot read folder");
-    assert_serves(&partial);
-    let stderr = String::from_utf8_lossy(&partial.stderr);
-    assert!(stderr.contains("warning:") && stderr.contains("subfolder"), "partial scan was not reported: {stderr}");
-    assert!(stderr.contains("imported 1 photo"), "the available photo was not imported: {stderr}");
-    // a client may show only the protocol reply, never stderr: the initialize reply says it too (#6371)
-    let reply: serde_json::Value = serde_json::from_slice(&partial.stdout).unwrap();
-    let instructions = reply["result"]["instructions"].as_str().unwrap_or_default();
-    assert!(instructions.contains("subfolder"), "partial scan was not reported to the client: {instructions}");
-    assert_rejected(&rejected, &blocked, "cannot read folder");
+    // Confinement deliberately refuses the whole input set instead of partially traversing it.
+    assert_rejected(&alone, &blocked, "Permission denied");
+    assert_rejected(&partial, &dir, "Permission denied");
+    assert_rejected(&rejected, &blocked, "Permission denied");
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -67,8 +62,15 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn initialize(paths: &[&Path]) -> Output {
-    let mut child =
-        Command::new(super::binary()).arg("mcp").args(paths).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let root = paths[0].parent().unwrap().to_str().unwrap();
+    let mut child = Command::new(super::binary())
+        .args(["mcp", "--automation-read-root", root, "--automation-write-root", root])
+        .args(paths)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n").unwrap();
     drop(input);

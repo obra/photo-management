@@ -6,172 +6,81 @@ stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are
 server lives in `crates/mcp` (`lightcraft-mcp`, layer L5) and is hand-written: no async runtime,
 no C dependencies.
 
-It runs in one of these modes:
+## Current automation boundary
 
-| Mode | Command | What it drives |
-|---|---|---|
-| **Headless** | `teststrip-cli mcp`, with `--demo`, `--library DIR` or FILES/FOLDERS as needed | An in-process engine `Session`. Develop, render and export without a window. |
-| **Connect** | `teststrip-cli mcp --connect [127.0.0.1:7980]` | A running desktop app started with `teststrip --control 7980`, through its loopback JSON-lines control channel ([control-protocol.md](control-protocol.md)). Use the same port in both. |
-
-Connect mode adds the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them.
-
-Options: `--library DIR` opens (or creates) a persistent Teststrip library — the same crash-safe
-format the desktop app uses (`Teststrip Library` in the Pictures folder by default there) — so ratings, edits and albums
-survive between sessions (with `--demo`, a new library is seeded with the demo photos). A library
-is open in one program at a time (`catalog.lock` in the library folder): while the desktop app has
-it open, `--library` on the same folder fails with "This library is already open in Teststrip
-(process N …)" — use connect mode to work with the running app instead;
-`--demo` starts the headless session with the procedurally generated demo library;
-`--command-tools` also lists one tool per command (see below; by default only the helper tools are
-listed, and `--compact`, which used to ask for that, is still accepted). In connect mode the server starts even when
-the app is not running yet and connects on the first call (and reconnects if the app restarts).
-With `--command-tools`, an initial `tools/list` while the app is offline contains only helper tools.
-The server does not poll while idle. After the app starts, request `tools/list` again to get the full list,
-or allow the next `tools/call` or `resources/read` request to trigger the connection check. A successful check after an incomplete list
-can send `notifications/tools/list_changed`, telling the client to refresh its list.
-A request is sent again (once) only when it never reached the app: it could not be sent, or the app's
-idle-close notice came back in its place (the app closed the idle connection without reading it; see
-[control-protocol.md](control-protocol.md)). If the connection drops after a request
-was sent but before its reply, the tool fails with "the outcome is unknown" and nothing is resent, so a
-command such as undo can't run twice: check the app's state before retrying. Replies must be
-newline-terminated, at most 64 MiB before the newline (including encoded previews/screenshots),
-and carry the request's integer `id`, a boolean `ok`, and either a `result` or a string `error`.
-A malformed, incomplete, oversized or mismatched reply also closes the connection and reports
-an unknown outcome without resending. An idless `ok: false` with a string `error` is preserved
-as a pre-dispatch refusal (for example, too many control connections); the next call reconnects.
-
-Logs go to stderr; stdout carries only protocol messages.
-
-## Agents in the open window
-
-An agent works in the open window only when you start the app with `teststrip --control 7980` and give the client
-`teststrip-cli mcp --connect 127.0.0.1:7980`. Settings › AI Agents says so too, and says when the window is open to
-agents. Teststrip writes no MCP client configuration itself: add the server to your client as below.
-
-LightCraft can also open its window to agents by itself, through a switch in another program (the ArtCraft Launcher).
-Teststrip doesn't follow that switch: consent given to LightCraft there is not consent for this app.
-
-## Wiring it into a client
-
-Build once: `cargo build --release -p lightcraft-cli` (binary: `target/release/teststrip-cli`).
-
-### Claude Code
+The public `teststrip-cli mcp` entry point is **confined and headless** on Unix (in memory by default).
+It refuses to start without both absolute, existing directories:
 
 ```sh
-# headless, with a folder of photos imported at start
-claude mcp add teststrip -- /path/to/photo-management/target/release/teststrip-cli mcp ~/Pictures/shoot
-
-# or: a desktop app started with `teststrip --control 7980`
-claude mcp add teststrip-app -- /path/to/photo-management/target/release/teststrip-cli mcp --connect 127.0.0.1:7980
+teststrip-cli mcp --automation-read-root /path/to/input --automation-write-root /path/to/output
 ```
 
-Or check a project-scoped `.mcp.json` into your repo:
+Both roots are opened and held as directory capabilities. The process uses built-in camera profiles and no external lens database (including inherited profile environment variables). Every component beneath a root is
+opened relative to that directory with no symbolic-link following. Read access is limited to
+regular files under the read root; output files must be new files within the existing write-root
+directory tree. Relative paths are relative to the relevant root. No copying/moving, sidecar
+touching, desktop/window connections, ingest, archive or arbitrary
+filesystem commands are available. Windows is refused until an equivalent capability boundary
+is available. Regular desktop and direct interactive CLI (including `run`) behavior is unchanged;
+do not use unrestricted control or interactive CLI as a substitute for the MCP boundary.
+
+Supported command IDs: `library.info`, `library.state`, `library.select`, `catalog.query`,
+`photo.inspect`, `develop.controls`, `develop.get`, `develop.set` (scalar controls),
+`crop.set`, `crop.reset`, `photo.rate`, `photo.flag`, `photo.label`,
+`library.import` (only `paths` and optional `mode:add`), `app.export` (one exact,
+new PNG/JPEG file, size/longEdge up to 4096, optional id and quality). Helper rendering returns
+PNG/JPEG bytes and can optionally save a new file to the write root.
+
+`agent_folders` reports the enforced roots; `tools/list` exposes only supported helpers and,
+with `--command-tools`, only the allowed command IDs. `command_run` and every nested step in
+`command_batch` enforce the same rules. Import walks at most 10,000 entries and 32 levels
+per call, refuses a symlink or unreadable input rather than following it, and reads ordinary
+media files up to 512 MiB. It does not read adjacent XMP sidecars or move originals. Edits
+stay in session memory by default, so they disappear when the client disconnects.
+
+For persistent edits, supply an explicit absolute existing library directory reachable inside
+**both** roots, e.g. `--library /path/to/shared/catalog`. An empty directory creates a new
+catalog. An existing catalog must use the current format and have no unrepaired damage, and contain only absolute regular-file originals inside the read root
+(or synthetic demo scenes). Missing, linked, or out-of-root originals are refused before
+adoption. The catalog journal uses descriptor-relative, no-follow file operations, an
+exclusive native-compatible lock and synchronous writes, with a 512 MiB per-file limit.
+Catalog file links (including hard links) are refused. Native segmented catalogs use the pinned
+`catalog.segments` folder and only generated segment/point filenames; immutable files are
+created exclusively, and the journal publishes a manifest after durable segment writes. No native preferences, user profiles,
+sidecars, previews or settings folders are read or updated; selection/settings are ephemeral.
+Do not use this mode to migrate or repair another catalog. No million-photo performance claim has been established for this constrained backend. It is
+not remote desktop control.
+
+For example, a client can launch with these literal arguments (replace the directories with
+your own):
 
 ```json
 {
   "mcpServers": {
     "teststrip": {
-      "command": "/path/to/photo-management/target/release/teststrip-cli",
-      "args": ["mcp"]
+      "command": "/path/to/target/release/teststrip-cli",
+      "args": ["mcp", "--automation-read-root", "/path/to/input", "--automation-write-root", "/path/to/output"]
     }
   }
 }
 ```
 
-### Codex
+### Before restoring desktop and full native automation
 
-Use the CLI and the app from the same build.
+The public CLI restriction is a temporary application-level boundary for trusted local root directories, not a general operating-system sandbox or a guarantee against hostile process races, privileged device creation, malicious mount changes, or the behavior of other applications. It is not a claim that feature parity is complete. Restoring live MCP and broader filesystem operations requires a capability-aware engine I/O layer covering
+catalog journals/segments, imported source paths, implicit XMP reads/writes, model/profile and
+cache paths, export naming and same-as-original destinations, merges, ingest, archive cleanup,
+trash, and every newly registered filesystem command. Check permission again at actual I/O and
+at each async worker, not only when parsing arguments. A persisted catalog can contain paths
+outside the negotiated roots; refuse those on every use and before exposing any file bytes. A
+remote desktop must bind roots to the authenticated automation session and refuse commands
+without that context. Until then, do not remove the CLI refusal or expose the internal generic
+backend to an MCP process.
 
-Register the CLI's stdio server with Codex using its **absolute** installed path:
-
-```sh
-# Headless: a persistent library whose edits survive MCP restarts.
-codex mcp add teststrip -- "/absolute/path/teststrip-cli" mcp --library "/absolute/path/library"
-
-# Live desktop on a loopback port: start the app first, on the matching port.
-"/absolute/path/Teststrip.app/Contents/MacOS/teststrip" --library "/absolute/path/library" --control 7980
-codex mcp add teststrip-app -- "/absolute/path/teststrip-cli" mcp --connect 127.0.0.1:7980
-```
-
-### Clients that start several connections
-
-Even a single desktop client can start a separate stdio server for each chat or a
-background discovery session. Each `mcp --library` process needs exclusive access.
-The first can hold the library even when you see no other chat. A second process
-returns an initialization error with the lock owner (program, process ID and
-computer when available) and exits. If the client shows only a failed handshake,
-check its server stderr log or the library's `catalog.lock.owner` for clues.
-Close the owning session normally. Do not delete the lock files.
-
-On a failed library open, the CLI writes the diagnostic to stderr and exits
-with status 1. For piped stdio it also makes a best-effort JSON-RPC error
-reply (code `-32000`) to the first complete `initialize` request with a
-string or integer ID, echoing that ID. Notifications, responses, null IDs and
-other methods do not get a startup reply. The CLI reads at most 1 MiB in
-total and waits up to two seconds for the newline-delimited request and
-the reply together. An incomplete request or a stalled pipe can leave the
-client with only the stderr diagnostic. These limits apply only to failed
-startup, not normal sessions.
-
-For concurrent connections, use the loopback example above. Open the intended
-library once in the desktop app with `--control 7980` and replace the headless
-registration with `mcp --connect 127.0.0.1:7980` for every connection. The desktop
-app owns the library and all clients share its state, including the selection.
-Check the active photo before editing.
-
-Choose one mode for a library: a headless server cannot open a library already locked by
-the desktop app. Connect mode edits the window's actual library and finds the app again after it restarts. An external library path keeps the catalog on that drive. Copy/move imports
-default to the library's `Originals/` folder; add-mode imports keep the originals at their
-existing paths. The library path does not relocate settings, logs or optional models (see
-the README's settings/log locations). Make sure an external drive is mounted before
-starting either process.
-
-Use `folder.scanChanges` with `{"path":"…","mode":"fast"}` to check names of
-known photos. The result counts originals with listed sidecars in `sidecars`.
-Fast skips checks for replaced originals and changed sidecar contents. It still
-probes new files for duplicates and moves, and verifies uncertain paths when a
-directory listing is inconclusive. Use `mode: "full"` (default) to check sizes
-and sidecar contents. Pass `scanned: true` to `folder.synchronize` to act on
-the reviewed scan. A different explicit mode requires a new scan, and
-`readMetadata: true` requires Full.
-
-Folder imports, Local browsing and Synchronize Folder scans skip the library's managed
-folders, including `Originals/`, `thumbs/` and links to files inside them. Photo folders
-beside the catalog remain browsable. Import still attempts explicitly selected files.
-
-`codex mcp list` confirms registration, not a successful tool call. After adding the server,
-restart the client's MCP connections and verify `doc_inspect` or `query_photos` against the
-expected library before editing. Configuration options are in the
-[Codex MCP documentation](https://developers.openai.com/codex/mcp/).
-
-### From an installed package
-
-The packages (`packaging/`) put `teststrip-cli` beside the desktop app, so no build is needed:
-
-| Install | CLI |
-|---|---|
-| Windows (MSI) | `%LOCALAPPDATA%\Programs\Teststrip\teststrip-cli.exe` by default (`C:\Program Files\Teststrip\teststrip-cli.exe` for an all-users install), not on `PATH` |
-| Linux (deb, rpm) | `/usr/bin/teststrip-cli` |
-| macOS | `Teststrip.app/Contents/MacOS/teststrip-cli` |
-
-### Other clients (Claude Desktop, Cursor, …)
-
-Every stdio MCP client takes the same shape: a `command` plus `args`. For example
-`claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "teststrip": {
-      "command": "/path/to/photo-management/target/release/teststrip-cli",
-      "args": ["mcp", "--demo"]
-    }
-  }
-}
-```
-
-During development you can also point the client at `cargo run --release -p lightcraft-cli -- mcp`
-(with `"cwd"` set to the repository), at the cost of a slower start.
+The rest of this document describes the shared engine and internal protocol, including
+capabilities not currently available through the public MCP entry point. A listed internal
+command or desktop mode is not an authorization to call it; the actual MCP tool list and
+errors are authoritative. Do not use older examples that omit the two root arguments.
 
 ## Shared core tools
 
