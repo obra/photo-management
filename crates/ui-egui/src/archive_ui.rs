@@ -226,6 +226,7 @@ mod native {
             "lastCopyUnknown" => tr("Last copy not verified"),
             "physicalIdentityUnverified" => tr("Physical file identity not verified"),
             "cleanupExecutionNotAvailable" => tr("Cleanup execution is unavailable"),
+            "cleanupPreparationRequired" => tr("Physical preparation is required before cleanup"),
             "otherCatalogReferences" => tr("Other catalog records reference this path"),
             "unselectedCompanions" => tr("Unselected RAW/JPEG companions"),
             "onlyKnownCatalogPathForNamedPerson" => tr("Only known catalog path for a named person"),
@@ -865,11 +866,20 @@ mod native {
         fn cleanup(&mut self, ui: &mut egui::Ui, selected: &[u64]) -> Option<Action> {
             ui.heading(tr("Rejected-photo cleanup"));
             ui.label(tr("Preview before preparing a managed-original quarantine. No permanent delete or space reclaimed. Rejected catalog records retain their original paths; put files back using the receipt."));
+            if !cfg!(target_os = "linux") {
+                ui.label(tr("Only catalog preview is available on this platform. Managed quarantine needs native filesystem qualification."));
+            } else {
+                ui.label(tr("Managed quarantine pilot: up to 128 selected paths and 4096 other resolvable catalog paths. Preparation and execution inspect file metadata to refuse aliases. Large or unavailable catalogs are refused."));
+            }
             let mut action = None;
             if button(ui, "archive:previewRejected", "Preview all rejected library photos", self.job.is_none()) {
+                self.prepared_cleanup = None;
+                self.cleanup_confirm = false;
                 action = Some(Action::Inventory(ArchiveInventoryRequest::CleanupPreview { ids: None }, JobKind::Cleanup));
             }
             if button(ui, "archive:previewSelected", "Preview selected rejected photos", !selected.is_empty() && self.job.is_none()) {
+                self.prepared_cleanup = None;
+                self.cleanup_confirm = false;
                 action = Some(Action::Inventory(
                     ArchiveInventoryRequest::CleanupPreview { ids: Some(selected.iter().copied().map(lightcraft_catalog::PhotoId).collect()) },
                     JobKind::Cleanup,
@@ -900,19 +910,25 @@ mod native {
                         ui.label(format!("#{} · {} · {} {}", number(r, "id"), text(r, "flag"), number(r, "rating"), tr("stars")));
                     }
                 }
-                if cfg!(any(target_os = "linux", target_vendor = "apple"))
-                    && button(ui, "archive:prepareCleanup", "Inspect and prepare exact managed paths", self.job.is_none())
+                if cfg!(target_os = "linux") && button(ui, "archive:prepareCleanup", "Inspect managed paths and catalog aliases", self.job.is_none())
                 {
+                    self.prepared_cleanup = None;
+                    self.cleanup_confirm = false;
                     action = Some(Action::Command("archive.prepareCleanup", json!({"plan":report["plan"],"confirm":true}), Slot::CleanupPrepare));
                 }
             }
-            if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+            if cfg!(target_os = "linux") {
                 if let Some(prepared) = &self.prepared_cleanup {
                     ui.separator();
                     ui.strong(tr("Prepared quarantine"));
                     ui.label(format!("{}: {}", tr("Destination"), text(prepared, "destination")));
                     ui.label(format!("{}: {}", tr("Plan ID"), text(prepared, "plan")));
-                    ui.checkbox(&mut self.cleanup_confirm,tr("Move exactly the prepared rejected originals to quarantine. I understand original paths will be unavailable until restored."));
+                    check(
+                        ui,
+                        "archive:cleanupConfirm",
+                        "Move exactly the prepared rejected originals to quarantine. I understand original paths will be unavailable until restored.",
+                        &mut self.cleanup_confirm,
+                    );
                     if button(ui, "archive:executeCleanup", "Quarantine prepared originals", self.cleanup_confirm && self.job.is_none()) {
                         action = Some(Action::Command(
                             "archive.cleanup",
@@ -941,7 +957,7 @@ mod native {
                 if previous != self.receipt_id {
                     self.put_back_confirm = false;
                 }
-                ui.checkbox(&mut self.put_back_confirm, tr("Put back this receipt without overwriting any existing file."));
+                check(ui, "archive:putBackConfirm", "Put back this receipt without overwriting any existing file.", &mut self.put_back_confirm);
                 if button(
                     ui,
                     "archive:putBack",
@@ -1078,6 +1094,67 @@ mod native {
             assert!(preview["reclaimableBytes"].is_null());
             assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().flag, Flag::Reject);
             assert!(!h.app.widgets.iter().any(|(id, _)| id == "archive:executeCleanup"));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn managed_quarantine_requires_visible_confirmation_after_preparation() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap().join("library");
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(&root, false).unwrap();
+            let path = root.join("Originals/a.jpg");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"synthetic cleanup bytes").unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let mut photo = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "a.jpg", "JPEG", 20, 20, "fixture");
+            photo.file_size = meta.len();
+            photo.modified = i64::try_from(meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).ok();
+            photo.flag = Flag::Reject;
+            session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            session.persist_if_dirty();
+            session.flush_log().unwrap();
+            let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1600.0, 1100.0], 1.0);
+            h.app.run("archive.open", json!({})).unwrap();
+            h.step();
+            h.step();
+            h.app.archive_ui.tab = Tab::Cleanup;
+            h.step();
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:previewRejected"}), Duration::from_secs(10))["ok"], true);
+            for _ in 0..200 {
+                h.step();
+                if h.app.archive_ui.cleanup.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(h.app.archive_ui.cleanup.is_some());
+            assert!(path.exists());
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:prepareCleanup"}), Duration::from_secs(10))["ok"], true);
+            h.step();
+            h.step();
+            assert!(h.app.archive_ui.prepared_cleanup.is_some(), "{:?}", h.app.archive_ui.error);
+            assert!(path.exists());
+            assert!(!h.app.archive_ui.cleanup_confirm);
+            // An attempted click while disabled cannot perform the move.
+            let _ = h.request("ui.clickWidget", json!({"id":"archive:executeCleanup"}), Duration::from_secs(10));
+            h.step();
+            assert!(path.exists());
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:cleanupConfirm"}), Duration::from_secs(10))["ok"], true);
+            h.step();
+            assert!(h.app.archive_ui.cleanup_confirm);
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:executeCleanup"}), Duration::from_secs(10))["ok"], true);
+            h.step();
+            assert!(!path.exists(), "{:?}", h.app.archive_ui.error);
+            assert!(!h.app.archive_ui.receipt_id.is_empty());
+            assert!(!h.app.archive_ui.put_back_confirm);
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:putBackConfirm"}), Duration::from_secs(10))["ok"], true);
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:putBack"}), Duration::from_secs(10))["ok"], true);
+            h.step();
+            assert_eq!(std::fs::read(path).unwrap(), b"synthetic cleanup bytes");
         }
     }
 }

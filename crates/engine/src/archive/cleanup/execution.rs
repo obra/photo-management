@@ -13,6 +13,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 const LIMIT: usize = 128;
+// This deliberately narrow qualification refuses a catalog whose other reference paths cannot
+// all be checked in a bounded explicit preflight. A final symlink can have a different basename.
+// Hardlink count alone does not detect aliases through symlinks (including from Local records).
+const ALIAS_LIMIT: usize = 4096;
 const MAX: u64 = 16 << 20;
 fn err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
@@ -172,6 +176,11 @@ impl Opened {
         {
             return Err(err("library or cleanup folder replaced"));
         }
+        let lock = s.library.as_ref().and_then(|l| l.lock.as_ref()).ok_or_else(|| err("native lock absent"))?;
+        let named = regular(&self.lib, lightcraft_catalog::lock::LOCK)?.ok_or_else(|| err("named lock absent"))?;
+        if !lock.matches_locked_file(&named) {
+            return Err(err("named lock no longer refers to held lock inode"));
+        }
         Ok(())
     }
     fn validate(&self, p: &Prepared, key: &str) -> Result<()> {
@@ -297,9 +306,51 @@ fn check_references(f: &Value, fact: &Fact) -> Result<()> {
     Ok(())
 }
 
+fn check_catalog_aliases(catalog: &lightcraft_catalog::Catalog, selected: &BTreeSet<PathBuf>) -> Result<()> {
+    let mut others = BTreeSet::new();
+    for p in catalog.photos() {
+        let lightcraft_catalog::Source::File { path } = &p.source else { continue };
+        let path = Path::new(path);
+        if !selected.contains(path) {
+            others.insert(path);
+            if others.len() > ALIAS_LIMIT {
+                return Err(err(
+                    "too many other catalog paths to qualify aliases; managed quarantine is limited to smaller fully inspectable catalogs",
+                ));
+            }
+        }
+    }
+    let mut identities = BTreeSet::new();
+    for path in selected {
+        let m = std::fs::symlink_metadata(path).map_err(err)?;
+        if !m.is_file() || m.nlink() != 1 {
+            return Err(err("selected original is no longer an unshared regular file"));
+        }
+        identities.insert((m.dev(), m.ino()));
+    }
+    for path in others {
+        // Refuse unknown/unavailable other references instead of assuming they are unrelated.
+        let resolved = std::fs::canonicalize(path).map_err(|e| err(format!("cannot resolve other catalog source {}: {e}", path.display())))?;
+        if selected.contains(&resolved) {
+            return Err(err(format!("another catalog source aliases a selected original: {}", path.display())));
+        }
+        let other = std::fs::metadata(&resolved).map_err(err)?;
+        if !other.is_file() {
+            return Err(err("another catalog source is not a regular file"));
+        }
+        // The OS can report distinct spellings for the same identity on case-insensitive and
+        // Unicode-normalizing volumes. Compare identities, not spelling alone.
+        if identities.contains(&(other.dev(), other.ino())) {
+            return Err(err(format!("another catalog source shares a selected file identity: {}", path.display())));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
-    ready(s)?;
     let at = Opened::new(s)?;
+    ready(s)?;
+    at.check(s)?;
     let preview = read(&at.shelf, &format!("{}.json", id(key)?))?;
     let seq = s.library.as_ref().unwrap().journal().seq();
     if preview["plan"] != key || preview["catalogSequence"].as_u64() != Some(seq) {
@@ -312,15 +363,6 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
     }
     let selected: BTreeSet<PathBuf> =
         files.iter().map(|f| f["path"].as_str().map(PathBuf::from).ok_or_else(|| err("bad path"))).collect::<Result<_>>()?;
-    let names: BTreeSet<_> = selected.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).collect();
-    for p in s.catalog.photos() {
-        if let lightcraft_catalog::Source::File { path } = &p.source {
-            let path = Path::new(path);
-            if !selected.contains(path) && path.file_name().is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase())) {
-                return Err(err("another catalog path may alias the selected original"));
-            }
-        }
-    }
     let shelf_id = Identity::file(&at.shelf)?;
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
@@ -349,6 +391,7 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
         entries.push(Entry { source: path, parent: parent_id, name, dest: format!("{i:04}-original"), fact });
     }
     at.check(s)?;
+    check_catalog_aliases(&s.catalog, &selected)?;
     let key = super::token();
     let p = Prepared { version: 1, id: key.clone(), library: at.path.clone(), library_id: Identity::file(&at.lib)?, shelf_id, draft, seq, entries };
     at.validate(&p, &key)?;
@@ -387,14 +430,16 @@ fn result_after(s: &Session, at: &Opened, r: &Receipt, q: &File, failure: Option
     report
 }
 pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
-    ready(s)?;
     let at = Opened::new(s)?;
+    ready(s)?;
+    at.check(s)?;
     let p = at.load(key)?;
     if p.seq != s.library.as_ref().unwrap().journal().seq() {
         return Err(err("prepared plan stale"));
     }
     draft_now(s, &p.draft)?;
     let selected = p.entries.iter().map(|e| e.source.clone()).collect();
+    check_catalog_aliases(&s.catalog, &selected)?;
     for e in &p.entries {
         source(e, true)?;
         siblings(&e.source, &selected)?;
@@ -439,8 +484,9 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
     Ok(result_after(s, &at, &r, &q, failure))
 }
 pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
-    ready(s)?;
     let at = Opened::new(s)?;
+    ready(s)?;
+    at.check(s)?;
     let (r, q) = at.receipt(key)?;
     let report = status(&at, &r.plan, &q);
     if report["files"].as_array().is_none_or(|rows| rows.iter().any(|r| r["status"] == "needsReview")) {
@@ -482,6 +528,12 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
     Ok(result_after(s, &at, &r, &q, failure))
 }
 pub(crate) fn receipts(s: &Session) -> Result<Value> {
+    let store = super::locked_store(s)?;
+    match std::fs::symlink_metadata(store.dir().join(DIRECTORY)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"receipts":[]})),
+        Err(e) => return Err(err(e)),
+        Ok(_) => (),
+    }
     let at = Opened::new(s)?;
     let mut rows = Vec::new();
     for item in std::fs::read_dir(at.path.join(DIRECTORY)).map_err(err)? {
@@ -521,6 +573,136 @@ mod tests {
     fn prepared(s: &mut Session) -> String {
         let preview = super::super::preview(s, None).unwrap();
         prepare(s, preview["plan"].as_str().unwrap()).unwrap()["plan"].as_str().unwrap().to_owned()
+    }
+
+    fn add(s: &mut Session, id: u64, path: &Path, format: &str, flag: Flag) {
+        let m = std::fs::metadata(path).unwrap();
+        let mut p = Photo::new(
+            PhotoId(id),
+            Source::File { path: path.to_string_lossy().into_owned() },
+            path.file_name().unwrap().to_str().unwrap(),
+            format,
+            20,
+            20,
+            "fixture",
+        );
+        if format == "DNG" {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        p.flag = flag;
+        p.file_size = m.len();
+        p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
+        s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+    }
+
+    #[test]
+    fn plan_refuses_changed_reject_and_unselected_companion() {
+        let (_tmp, mut s, path) = fixture();
+        let raw = path.with_extension("dng");
+        std::fs::write(&raw, b"synthetic raw").unwrap();
+        add(&mut s, 2, &raw, "DNG", Flag::Reject);
+        s.commit("pairs", Op::SetLibrarySettings { settings: lightcraft_catalog::LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        assert_eq!(s.catalog.companion_of(PhotoId(1)), Some(PhotoId(2)));
+        let one = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(2)]))).unwrap();
+        assert!(prepare(&mut s, one["plan"].as_str().unwrap()).is_err());
+        let key = prepared(&mut s);
+        s.commit("changed decision", Op::SetFlag { id: PhotoId(1), flag: Flag::Pick }).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        assert!(execute(&mut s, &key).is_err());
+        assert!(path.exists());
+        assert!(raw.exists());
+    }
+
+    #[test]
+    fn differently_named_symlink_alias_is_not_ignored() {
+        let (tmp, mut s, path) = fixture();
+        let alias = tmp.0.join("completely-different.jpg");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        add(&mut s, 2, &alias, "JPEG", Flag::Pick);
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(path.is_file());
+        assert!(alias.is_file());
+    }
+
+    #[test]
+    fn existing_quarantine_folder_and_replaced_shelf_never_overwritten() {
+        let (_tmp, mut s, path) = fixture();
+        let key = prepared(&mut s);
+        let at = Opened::new(&s).unwrap();
+        let q = at.path.join(DIRECTORY).join(format!("{key}.quarantine"));
+        std::fs::create_dir(&q).unwrap();
+        let marker = q.join("0000-original");
+        std::fs::write(&marker, b"not ours").unwrap();
+        assert!(execute(&mut s, &key).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"not ours");
+        assert!(path.exists());
+        let plan = at.load(&key).unwrap();
+        let displaced = at.path.join("displaced-cleanup");
+        std::fs::rename(at.path.join(DIRECTORY), &displaced).unwrap();
+        std::fs::create_dir(at.path.join(DIRECTORY)).unwrap();
+        let replacement = directory(&at.path.join(DIRECTORY)).unwrap();
+        publish(&replacement, &format!("{key}.prepared.json"), &plan).unwrap();
+        assert!(execute(&mut s, &key).is_err());
+        assert!(path.exists());
+        assert_eq!(std::fs::read(displaced.join(format!("{key}.quarantine")).join("0000-original")).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn replaced_named_lock_refuses_original_move() {
+        let (_tmp, mut s, path) = fixture();
+        let key = prepared(&mut s);
+        let root = s.library.as_ref().unwrap().dir.clone();
+        let lock = root.join(lightcraft_catalog::lock::LOCK);
+        std::fs::rename(&lock, root.join("displaced-lock")).unwrap();
+        std::fs::write(&lock, b"different inode").unwrap();
+        assert!(execute(&mut s, &key).is_err());
+        assert!(path.exists());
+        assert_eq!(std::fs::read(lock).unwrap(), b"different inode");
+    }
+
+    #[test]
+    fn partial_sealed_receipt_can_put_back_after_reopen() {
+        let (_tmp, mut s, path) = fixture();
+        let b = path.with_file_name("b.jpg");
+        std::fs::write(&b, b"other fixture").unwrap();
+        add(&mut s, 2, &b, "JPEG", Flag::Reject);
+        let key = prepared(&mut s);
+        let at = Opened::new(&s).unwrap();
+        let p = at.load(&key).unwrap();
+        mkdirat(&at.shelf, format!("{key}.quarantine").as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR).unwrap();
+        at.shelf.sync_all().unwrap();
+        let q = at.quarantine(&key).unwrap();
+        let r = Receipt { plan: p, quarantine_id: Identity::file(&q).unwrap() };
+        publish(&at.shelf, &format!("{key}.receipt.json"), &r).unwrap();
+        let e = &r.plan.entries[0];
+        let (parent, _) = source(e, true).unwrap();
+        renameat_with(&parent, e.name.as_str(), &q, e.dest.as_str(), RenameFlags::NOREPLACE).unwrap();
+        parent.sync_all().unwrap();
+        q.sync_all().unwrap();
+        let fd = regular(&q, &e.dest).unwrap().unwrap();
+        publish(&q, &format!("{}.moved.json", e.dest), &Fact::of(&fd).unwrap()).unwrap();
+        assert!(!path.exists());
+        assert!(b.exists());
+        let library = at.path.clone();
+        drop(s);
+        drop(q);
+        drop(at);
+        let mut s = Session::new().with_fs();
+        s.open_library(library, false).unwrap();
+        let r = receipts(&s).unwrap();
+        assert_eq!(r["receipts"][0]["files"][0]["status"], "quarantined");
+        assert_eq!(r["receipts"][0]["files"][1]["status"], "atOriginal");
+        let restored = put_back(&mut s, &key).unwrap();
+        assert_eq!(restored["files"][0]["status"], "atOriginal");
+        assert_eq!(restored["files"][1]["status"], "atOriginal");
+        assert_eq!(std::fs::read(path).unwrap(), b"disposable fixture, not a photo");
+        assert_eq!(std::fs::read(b).unwrap(), b"other fixture");
     }
     #[test]
     fn durable_receipt_and_collision_refusal_after_reopen() {

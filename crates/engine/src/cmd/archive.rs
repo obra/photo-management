@@ -43,23 +43,23 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             crate::archive::cleanup::preview(s,ids)
         }),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(target_os = "linux")]
         cmd!(query "archive.prepareCleanup", "Prepare Managed Quarantine", [], None, "{plan,confirm:true} → physically bound immutable plan; no file moves", native, |s,p| {
             confirm(p,"archive.prepareCleanup")?;
             crate::archive::cleanup::execution::prepare(s,string(p,"plan","archive.prepareCleanup")?)
         }),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(target_os = "linux")]
         cmd!(query "archive.cleanup", "Quarantine Rejected Managed Originals", [], None, "{plan,to:quarantine,confirm:true} → durable receipt; no permanent delete", native, |s,p| {
             confirm(p,"archive.cleanup")?;
             if string(p,"to","archive.cleanup")?!="quarantine" { return Err(bad("archive.cleanup","only managed quarantine is supported")); }
             crate::archive::cleanup::execution::execute(s,string(p,"plan","archive.cleanup")?)
         }),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(target_os = "linux")]
         cmd!(query "archive.putBack", "Restore Quarantined Originals", [], None, "{receipt,confirm:true} → restore without overwriting", native, |s,p| {
             confirm(p,"archive.putBack")?;
             crate::archive::cleanup::execution::put_back(s,string(p,"receipt","archive.putBack")?)
         }),
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        #[cfg(target_os = "linux")]
         cmd!(query "archive.receipts", "List Archive Quarantine Receipts", [], None, "{} → durable receipts and observed locations", native, |s,_| {
             crate::archive::cleanup::execution::receipts(s)
         }),
