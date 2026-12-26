@@ -3864,13 +3864,17 @@ fn repeated_outbox_staging_preserves_record_order_and_one_generation_per_photo()
     s.commit("detector", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
     s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Suppress).unwrap();
     assert_eq!(s.catalog.xmp_pending(id), Some(version), "background suppression does not cancel an older user retry");
+    s.commit("after detector", lightcraft_catalog::Op::SetRating { id, rating: 5 }).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    assert_eq!(version, 3, "the suppressed record is not retroactively mirrored");
     s.persist().unwrap();
     s.flush_log().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, false).unwrap();
     assert_eq!(s.catalog.xmp_pending(id), Some(version));
-    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5);
 }
 
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
