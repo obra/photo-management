@@ -20,7 +20,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 crc32fast = { workspace = true }
 log = { workspace = true }
-miniz_oxide = { workspace = true }
+# Segments of a saved library; the same pure-Rust deflate the image codecs use. MIT OR Apache-2.0, Zlib
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 chrono = { workspace = true }
 web-time = { workspace = true }
 

@@ -1,7 +1,7 @@
 //! Issue #2154: a snapshot keeps each distinct segmentation grid once (`Catalog.grids`) and the
 //! masks of the develop settings, versions, history steps and import look refer to it by index,
-//! so an unchanged mask no longer repeats with every history step. In-memory catalogs and log
-//! records always hold the grids inline; older catalogs (inline everywhere) load and are upgraded.
+//! so an unchanged mask no longer repeats with every history step. In-memory catalogs always hold
+//! the grids inline and a log record holds its own; older catalogs (inline everywhere) load and are upgraded.
 
 use std::sync::Arc;
 
@@ -136,10 +136,10 @@ fn v9_catalog_with_inline_grids_loads_and_is_upgraded() {
     assert!(rewritten.contains("\"grids\":["), "the shared table is in the file");
 }
 
-/// The op log is not deduplicated: every record keeps the grids inline (a log never carries the
-/// shared table), and replaying it rebuilds the same state.
+/// A log record stands on its own: it holds the grids its settings use, once however often it repeats them, and
+/// replaying the log rebuilds the same state.
 #[test]
-fn log_records_keep_their_grids_inline() {
+fn a_log_record_holds_each_of_its_grids_once() {
     let (live, ops, _, blob) = masked_catalog(2);
     let m = MemStore::new();
     let (mut j, _, _) = open(&m);
@@ -147,7 +147,7 @@ fn log_records_keep_their_grids_inline() {
     drop(j); // no snapshot: the log holds the whole state
     let log_bytes = m.get(LOG).unwrap();
     let log = std::str::from_utf8(&log_bytes).unwrap();
-    assert_eq!(log.match_indices(&blob).count(), 4, "two edits, SetDevelop + PushHistory each, inline");
+    assert_eq!(log.match_indices(&blob).count(), 2, "two edits, each a SetDevelop and a PushHistory of the same settings");
     let (_, loaded, report) = open(&m);
     assert_eq!(report.replayed, 3, "the photo and the two edits");
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());

@@ -115,10 +115,24 @@ a stack are in capture order even when the library is shown newest first.
 
 ### 4.4 Files on disk
 
-`catalog.snap` is a small manifest and the only commit point; photos are in compressed, immutable `segments/`; `catalog.log` holds what
-came after. Teststrip numbers its formats from 1001, so neither app can misread the other's library. Everything that can be measured or made again
+`catalog.snap` is a small manifest and the only commit point; photos are in compressed, immutable files in `catalog.segments/`; `catalog.log`
+holds what came after. A small library (up to 2,000 settings) stays in one `catalog.snap`. (The folder isn't named `segments`: LightCraft tells
+its own next layout by that name, and an upgrade that was cut short must leave a library it still opens.) Teststrip numbers its formats from 1001, so neither app can misread the other's library. Everything that can be measured or made again
 (previews, reads, look-alike hashes, checksums, the record of imports) is kept beside the catalog in files of its own, keyed by what
 the photo was when first seen (`Photo::quick_hash`, else `content_hash`), and never on the photo record.
+
+```rust
+impl Journal {
+    /// Refuses a damaged library (`CatalogError::Damaged` names the file and its photos) and writes nothing.
+    pub fn open_with(store, policy, progress: &Arc<LoadProgress>, resolve) -> Result<(Journal, Catalog, LoadReport)>;
+    /// Opens it all the same: a file that can't be read is replaced by the last whole one, `LoadReport::lost` says which.
+    pub fn open_mended(store, policy, progress, resolve) -> Result<(Journal, Catalog, LoadReport)>;
+    /// The library's earlier states, newest first; one of them to look at; the library put back to it.
+    pub fn points(store: &mut dyn Store) -> Result<Vec<Point>>;
+    pub fn open_point(store: &mut dyn Store, name: &str, progress) -> Result<Catalog>;
+    pub fn restore(&mut self, current: &Catalog, name: &str, progress) -> Result<Catalog>;
+}
+```
 
 ### 4.5 Preview packs
 

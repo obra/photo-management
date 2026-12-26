@@ -486,6 +486,8 @@ mod tests {
             ((0.5, 0.5), 0.0, Some((f64::NAN, 0.0))),
             ((f64::NAN, 0.5), 0.1, None),
             ((0.5, 0.5), f64::INFINITY, Some((1e30, -1e30))),
+            ((0.5, 0.5), f64::NAN, None),
+            ((0.5, 0.5), f64::NEG_INFINITY, None),
             ((0.05, 0.5), 0.2, Some((0.5, 0.0))),
         ];
         for ((p, size, off), mode) in hostile.into_iter().flat_map(|h| [SpotMode::Heal, SpotMode::Remove, SpotMode::Clone].map(|m| (h, m))) {
