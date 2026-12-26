@@ -40,12 +40,19 @@ stamp guard, and explicit hidden-source/refused stale gesture.
 ## Outstanding gates
 
 - The Wave 2 plan requires an ordered, retryable background XMP mirror with an
-  activity row and flush on quit. Stem ownership is indexed, but automatic
-  XMP writes are still synchronous and can block a key on a slow/offline
-  drive. They currently precede the enclosing command's catalog persist,
-  as in the inherited path. Do not claim the 5 ms key budget in this mode.
-  Any asynchronous replacement must prove ordering/coalescing against
-  rename, move, trash/put-back, undo, retry, explicit saves, and close.
+  activity row and flush on quit. The **isolated safety pilot** remains
+  synchronous: automatic XMP is off by default, and enabling it can block a
+  key on a slow/offline drive. The pilot records a versioned mirror intent in
+  the same catalog transaction as each eligible metadata record, makes the
+  catalog durable before writing XMP, and retains failed requests for reopen.
+  Receipts acknowledge only the exact generation; ordinary undo queues a new
+  generation instead of rewinding the outbox. A historical catalog restore
+  retires historical requests without reusing their generations. These
+  catalog-only regressions passed locally; integrated engine tests and the
+  5 ms key budget with auto-write on remain unverified. Do not describe this
+  pilot as asynchronous. Any background replacement must prove ordering and
+  fencing against rename, move, quarantine/put-back, undo, retry, explicit
+  saves, and close, including a blocked worker and a process crash.
 - The run writer sends updates through an unbounded channel. A blocked disk
   can retain a backlog; the 500 ms debounce is not a guarantee of a
   one-second recoverable cursor on a hung or full disk. Fault matrix and

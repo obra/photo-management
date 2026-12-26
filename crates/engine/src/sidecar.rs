@@ -1436,6 +1436,43 @@ fn stem_key_into(key: &mut String, original: &str) {
     }
 }
 
+/// Identify managed original paths by both their lexical and resolved forms.
+/// A path alias must not bypass a cleanup receipt check. The pilot accepts only
+/// canonical native managed paths, refusing ambiguous case or symlink spellings.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn managed_xmp_root(library: &Path, lexical: &Path, resolved: &Path) -> Result<Option<PathBuf>> {
+    fn within_folded(path: &Path, ancestor: &Path) -> bool {
+        let mut parts = path.components();
+        ancestor
+            .components()
+            .all(|a| parts.next().is_some_and(|b| a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())))
+    }
+    let canonical = std::fs::canonicalize(library).map_err(|e| EngineError::Other(e.to_string()))?;
+    let absolute = if library.is_absolute() {
+        library.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| EngineError::Other(e.to_string()))?.join(library)
+    };
+    let managed = canonical.join("Originals");
+    if !within_folded(lexical, &absolute.join("Originals")) && !within_folded(lexical, &managed) && !within_folded(resolved, &managed) {
+        return Ok(None);
+    }
+    if library != canonical || lexical != resolved || !resolved.starts_with(&managed) {
+        return Err(EngineError::Other(
+            "automatic XMP requires canonical managed original and library paths; review the cleanup receipt before relinking an alias".into(),
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn quarantine_path(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case("archive-cleanup")))
+}
+
+fn auto_xmp_photo(p: &Photo) -> bool {
+    !p.deleted && p.copy_of.is_none() && file_path(p).is_some_and(|path| Path::new(path).is_absolute() && !quarantine_path(Path::new(path)))
+}
+
 fn file_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
@@ -1576,6 +1613,23 @@ fn read_all(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// Queue user metadata, suppress new background-generated mirrors, or retire
+/// a prior request when an authoritative external read replaced its contents.
+#[derive(Clone, Copy)]
+pub(crate) enum AutoXmpMode {
+    Queue,
+    Suppress,
+    Retire,
+}
+
+pub(crate) fn op_has_xmp_intent(op: &Op) -> bool {
+    match op {
+        Op::SetXmpIntent { .. } => true,
+        Op::Batch { ops } => ops.iter().any(op_has_xmp_intent),
+        _ => false,
     }
 }
 
@@ -2035,20 +2089,99 @@ impl Session {
         Ok(Op::Batch { ops })
     }
 
-    /// Auto-write: sidecars for photos changed by `ops` (errors are logged, not returned).
-    pub(crate) fn auto_write_sidecars(&mut self, ops: &[Op]) {
-        let mut ids = Vec::new();
-        ops.iter().for_each(|o| op_photos(o, &mut ids));
-        self.auto_write_sidecar_ids(ids);
+    /// Record each successful pending metadata op and its automatic mirror intent in
+    /// the *same* journal record. Preserve the number/order of records: cull checkpoints
+    /// and existing recovery sequences name them. Do not add an intent inverse to user
+    /// undo; ordinary undo/redo changes metadata and queues a fresh generation here.
+    pub(crate) fn stage_auto_xmp_since(&mut self, log_start: usize, mode: AutoXmpMode) -> Result<Vec<PhotoId>> {
+        fn invalidated_targets(op: &Op, out: &mut std::collections::BTreeSet<PhotoId>) {
+            match op {
+                // A rename/move updates SetFile but keeps the same original. A relink,
+                // replacement, removal or trash event must not inherit an old request.
+                Op::Relink { id, .. } | Op::SetContent { id, .. } | Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } => {
+                    out.insert(*id);
+                }
+                Op::Batch { ops } => ops.iter().for_each(|op| invalidated_targets(op, out)),
+                _ => {}
+            }
+        }
+        let mut all = std::collections::BTreeSet::new();
+        let begin = log_start.max(self.xmp_log_staged).min(self.pending_log.len());
+        for index in begin..self.pending_log.len() {
+            // A failed append or a nested flush can expose an already-decorated
+            // record again. Its CAS was prepared at its original sequence;
+            // appending a newer generation to that old record breaks replay.
+            if op_has_xmp_intent(&self.pending_log[index]) {
+                self.xmp_log_staged = index + 1;
+                continue;
+            }
+            let mut ids = Vec::new();
+            op_photos(&self.pending_log[index], &mut ids);
+            let ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
+            let mut invalid = std::collections::BTreeSet::new();
+            invalidated_targets(&self.pending_log[index], &mut invalid);
+            let mut retired = invalid.clone();
+            let mut queued = Vec::new();
+            match mode {
+                AutoXmpMode::Retire => retired.extend(ids),
+                AutoXmpMode::Suppress => {}
+                AutoXmpMode::Queue => {
+                    queued.extend(ids.into_iter().filter(|id| !invalid.contains(id) && self.catalog.photo(*id).is_some_and(|p| auto_xmp_photo(p))))
+                }
+            }
+            let mut intents: Vec<_> = retired
+                .iter()
+                .filter_map(|id| self.catalog.xmp_pending(*id).map(|version| lightcraft_catalog::Catalog::ack_xmp(*id, version)))
+                .collect();
+            if self.library.is_some() {
+                for id in &queued {
+                    intents.push(self.catalog.queue_xmp(*id)?);
+                }
+            }
+            if !intents.is_empty() {
+                // Preparation can fail without touching either the catalog or log.
+                // Apply the outbox operations as one rollback-capable system batch.
+                self.catalog.apply(Op::Batch { ops: intents.clone() })?;
+                match &mut self.pending_log[index] {
+                    Op::Batch { ops } => ops.extend(intents),
+                    record => {
+                        let old = std::mem::replace(record, Op::Batch { ops: Vec::new() });
+                        intents.insert(0, old);
+                        *record = Op::Batch { ops: intents };
+                    }
+                }
+            }
+            for id in retired {
+                all.remove(&id);
+                self.unsaved_sidecars.remove(&id);
+            }
+            if self.library.is_some() {
+                self.unsaved_sidecars.extend(queued.iter().copied());
+            }
+            all.extend(queued);
+            self.xmp_log_staged = index + 1;
+        }
+        Ok(all.into_iter().collect())
     }
 
-    /// Gather changed IDs before the saves mutate retained physical repair queues.
-    pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) {
-        let mut ids = Vec::new();
-        if let Some(ops) = self.pending_log.get(log_start..) {
-            ops.iter().for_each(|o| op_photos(o, &mut ids));
-        }
+    pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) -> Result<()> {
+        let ids = self.stage_auto_xmp_since(log_start, AutoXmpMode::Queue)?;
         self.auto_write_sidecar_ids(ids);
+        Ok(())
+    }
+
+    /// Auto-write off is a durable cancellation, not a temporarily hidden retry list.
+    /// Retire before changing preferences so a crash cannot re-enable old requests.
+    pub(crate) fn retire_auto_xmp(&mut self) -> Result<()> {
+        let pending: Vec<_> = self.catalog.pending_xmp().collect();
+        if !pending.is_empty() {
+            let ops = pending.into_iter().map(|(id, version)| lightcraft_catalog::Catalog::ack_xmp(id, version)).collect();
+            self.apply_system(Op::Batch { ops })?;
+            self.persist()?;
+            self.flush_log()?;
+        }
+        self.unsaved_sidecars.clear();
+        Ok(())
     }
 
     /// Cancellation and an unchanged drag make no new log entry. The earlier
@@ -2059,7 +2192,88 @@ impl Session {
         }
     }
 
-    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+    /// A synchronous mirror resolves today's source and stem owner, never a queued old
+    /// pathname. The existing save machinery owns repair validation and atomic XML writes.
+    fn save_automatic_xmp(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+        let p = self
+            .catalog
+            .photo(id)
+            .filter(|p| auto_xmp_photo(p))
+            .ok_or_else(|| EngineError::Other("automatic XMP target is no longer eligible".into()))?;
+        let path = Path::new(file_path(p).expect("eligible file"));
+        let resolved = path.canonicalize().map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
+        if quarantine_path(&resolved) {
+            return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
+        }
+        #[cfg(target_os = "linux")]
+        crate::archive::cleanup::execution::guard_xmp_path(self, path, &resolved)?;
+        // A Linux pilot library may later be opened on another platform; only
+        // Linux can prove the receipt's native identity, so refuse such work there.
+        #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+        if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk)
+            && let Some(root) = managed_xmp_root(&lib.dir, path, &resolved)?
+        {
+            let shelf = root.join(crate::archive::cleanup::DIRECTORY);
+            match std::fs::symlink_metadata(&shelf) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(EngineError::Other(e.to_string())),
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                    for (i, entry) in std::fs::read_dir(&shelf).map_err(|e| EngineError::Other(e.to_string()))?.enumerate() {
+                        let name = entry.map_err(|e| EngineError::Other(e.to_string()))?.file_name();
+                        if i >= 4096 || name.to_string_lossy().ends_with(".receipt.json") {
+                            return Err(EngineError::Other("automatic XMP requires Linux cleanup receipt review for this managed library".into()));
+                        }
+                    }
+                }
+                Ok(_) => return Err(EngineError::Other("automatic XMP cannot qualify the cleanup folder".into())),
+            }
+        }
+        let facts = std::fs::metadata(&resolved).map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
+        let modified =
+            facts.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|t| i64::try_from(t.as_millis()).ok());
+        // Use already-known non-content file facts, without rereading or hashing
+        // the original. A replaced original must be reloaded/relinked explicitly.
+        if !facts.is_file() || (p.file_size != 0 && p.file_size != facts.len()) || p.modified.is_some_and(|known| modified != Some(known)) {
+            return Err(EngineError::Other(format!("{}: original file facts changed; reload or relink before mirroring XMP", path.display())));
+        }
+        let version = self.catalog.xmp_pending(id);
+        if self.library.is_some() && version.is_none() {
+            return Err(EngineError::Other("automatic XMP has no durable request for this photo".into()));
+        }
+        let saved = self.save_sidecar_with(id, owners)?;
+        if let Some(version) = version {
+            self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version))?;
+        }
+        Ok(saved)
+    }
+
+    /// Automatic mirroring must never publish a catalog edit that could disappear on a
+    /// crash. The native journal's append returns when the log worker accepts its bytes,
+    /// not when that worker has synced them. In-memory sessions have no durable catalog.
+    /// Until automatic XMP has its own fenced worker, this is a synchronous safety barrier.
+    fn durable_catalog_for_auto_xmp(&mut self) -> bool {
+        if self.library.is_none() {
+            return true;
+        }
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            log::warn!("auto-write XMP waiting for catalog: {e}");
+            return false;
+        }
+        if self.snapshot_holds_everything() {
+            return true;
+        }
+        match self.flush_log() {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("auto-write XMP waiting for catalog sync: {e}");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
         if let Some(drag) = &mut self.interaction {
@@ -2067,13 +2281,18 @@ impl Session {
             ids.retain(|id| *id != drag.photo);
             drag.deferred_sidecar |= ids.len() != before;
         }
+        ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| auto_xmp_photo(p)));
         if ids.is_empty() {
+            return;
+        }
+        if !self.durable_catalog_for_auto_xmp() {
+            self.unsaved_sidecars.extend(ids);
             return;
         }
         let owners = StemOwners::among(&self.catalog, &ids);
         for id in ids {
-            if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()) {
-                match self.save_sidecar_with(id, &owners) {
+            if self.catalog.photo(id).is_some_and(|p| auto_xmp_photo(p)) {
+                match self.save_automatic_xmp(id, &owners) {
                     Ok(_) => {
                         self.unsaved_sidecars.remove(&id);
                     }
@@ -2090,7 +2309,7 @@ impl Session {
 
     /// How many photos have an automatic sidecar write waiting (it failed: the folder offline, read-only or full).
     pub fn unsaved_sidecars(&self) -> usize {
-        self.unsaved_sidecars.len()
+        if self.xmp.auto_write { self.unsaved_sidecars.len() } else { 0 }
     }
 
     /// Write the waiting sidecars whose originals are reachable again (the availability cache answers without
@@ -2108,21 +2327,27 @@ impl Session {
             if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
                 continue;
             }
-            match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
+            match self.catalog.photo(id).filter(|p| auto_xmp_photo(p)).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
+                    if let Some(version) = self.catalog.xmp_pending(id) {
+                        if let Err(e) = self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version)) {
+                            log::warn!("retire unavailable XMP target: {e}");
+                            continue;
+                        }
+                    }
                     self.unsaved_sidecars.remove(&id);
                 }
                 Some(path) if self.media.availability.exists(&path) == Some(true) => ready.push(id),
                 Some(_) => {}
             }
         }
-        if ready.is_empty() {
+        if ready.is_empty() || !self.durable_catalog_for_auto_xmp() {
             return 0;
         }
         let owners = StemOwners::among(&self.catalog, &ready);
         let mut written = 0;
         for id in ready {
-            match self.save_sidecar_with(id, &owners) {
+            match self.save_automatic_xmp(id, &owners) {
                 Ok(_) => {
                     self.unsaved_sidecars.remove(&id);
                     written += 1;

@@ -3686,6 +3686,227 @@ fn lossy_dng_export_scales_and_shrinks() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo edit must not escape to XMP if its catalog record cannot be saved.
+/// Retry is also gated, even when the original and its folder stay reachable.
+#[test]
+fn automatic_xmp_waits_for_catalog_durability() {
+    use lightcraft_catalog::fault;
+    use std::sync::Arc;
+    let src = temp_dir("auto-catalog-first-src");
+    let lib = temp_dir("auto-catalog-first-lib");
+    let photo = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&photo, 4);
+    fault::write_on_caller(&lib, true);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [photo]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.flush_log().unwrap();
+    fault::install(&lib, Arc::new(|_| Err(std::io::Error::other("catalog unavailable (test)"))));
+    let id = only(&s);
+    let edit = s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4}));
+    assert!(matches!(edit, Err(crate::EngineError::NotSaved(_))), "{edit:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    assert!(!sidecar.exists(), "an unsaved edit must not be published in XMP");
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!sidecar.exists(), "retry must also wait for the catalog");
+    fault::remove(&lib);
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    assert_eq!(s.retry_unsaved_sidecars(), 1);
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("<xmp:Rating>4</xmp:Rating>"));
+    drop(s);
+    fault::write_on_caller(&lib, false);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A failed automatic mirror persists with the exact catalog decision. A later
+/// process can retry it; undo creates a newer intent rather than rewinding one.
+#[test]
+fn failed_automatic_xmp_reopens_and_mirrors_latest_committed_edit() {
+    let src = crate::tests::TestDir::new("xmp-outbox-reopen-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-reopen-library");
+    let file = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    let (id, latest);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*lib, false).unwrap();
+        s.execute("library.import", &json!({"paths": [file]})).unwrap();
+        id = only(&s);
+        assert!(s.catalog.xmp_pending(id).is_none());
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+        let first = s.catalog.xmp_pending(id).unwrap();
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+        let second = s.catalog.xmp_pending(id).unwrap();
+        assert!(second > first);
+        s.execute("edit.undo", &json!({})).unwrap();
+        latest = s.catalog.xmp_pending(id).unwrap();
+        assert!(latest > second);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 2);
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(latest));
+    assert_eq!(s.unsaved_sidecars(), 1);
+    std::fs::remove_dir(&sidecar).unwrap();
+    s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("<xmp:Rating>2</xmp:Rating>"));
+    s.close_library().unwrap();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+}
+
+#[test]
+fn disabled_auto_write_does_not_resurrect_an_old_retry() {
+    let src = crate::tests::TestDir::new("xmp-outbox-disable-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-disable-library");
+    let file = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 1})).unwrap();
+    assert!(s.catalog.xmp_pending(id).is_none());
+    assert!(!sidecar.exists());
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    assert!(s.catalog.xmp_pending(id).is_some());
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.close_library().unwrap();
+    std::fs::remove_dir(&sidecar).unwrap();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(s.catalog.xmp_pending(id).is_none());
+    assert!(!sidecar.exists());
+}
+
+#[test]
+fn failed_auto_xmp_refuses_replaced_bytes_and_relink_retires_request() {
+    use std::io::Write;
+    let src = crate::tests::TestDir::new("xmp-outbox-relink-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-relink-library");
+    let file = src.join("a.png");
+    let other = src.join("other.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    write_png(&other, 7);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"different file facts").unwrap();
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert!(!sidecar.exists());
+    s.execute("photo.relink", &json!({"id": id.0, "path": other})).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(!src.join("other.xmp").exists());
+}
+
+/// The same command record may be reconsidered after a failed append. It must
+/// not acquire a second CAS prepared after later pending records.
+#[test]
+fn repeated_outbox_staging_preserves_record_order_and_one_generation_per_photo() {
+    let src = crate::tests::TestDir::new("xmp-stage-source");
+    let lib = crate::tests::TestDir::new("xmp-stage-library");
+    let file = src.join("a.png");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    let start = s.pending_log.len();
+    s.commit(
+        "batch",
+        lightcraft_catalog::Op::Batch {
+            ops: vec![
+                lightcraft_catalog::Op::SetRating { id, rating: 2 },
+                lightcraft_catalog::Op::SetFlag { id, flag: Flag::Pick },
+                lightcraft_catalog::Op::SetRating { id, rating: 3 },
+            ],
+        },
+    )
+    .unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(1));
+    s.commit("another", lightcraft_catalog::Op::SetRating { id, rating: 4 }).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    assert_eq!(version, 2);
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert_eq!(s.pending_log.len(), start + 2);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "a suppressed detector update".into();
+    s.commit("detector", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Suppress).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version), "background suppression does not cancel an older user retry");
+    s.commit("after detector", lightcraft_catalog::Op::SetRating { id, rating: 5 }).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    assert_eq!(version, 3, "the suppressed record is not retroactively mirrored");
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5);
+}
+
+#[test]
+fn authoritative_read_retires_an_older_automatic_xmp_request() {
+    let src = crate::tests::TestDir::new("xmp-outbox-authoritative-source");
+    let lib = crate::tests::TestDir::new("xmp-outbox-authoritative-library");
+    let file = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    assert!(s.catalog.xmp_pending(id).is_some());
+    std::fs::remove_dir(&sidecar).unwrap();
+    std::fs::write(&sidecar, FOREIGN).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("<lc:settings>"));
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), None);
+    assert_eq!(s.unsaved_sidecars(), 0);
+}
+
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
 /// read-only) waits instead of being forgotten, and `library.retrySidecars` writes it once the folder takes writes
 /// again.

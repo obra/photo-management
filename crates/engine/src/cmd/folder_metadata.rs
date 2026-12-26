@@ -318,7 +318,11 @@ impl FolderMetadataJob {
                     }
                 }
                 if !ops.is_empty() {
+                    let log_start = s.pending_log.len();
                     s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
+                    if s.xmp.auto_write {
+                        s.stage_auto_xmp_since(log_start, crate::sidecar::AutoXmpMode::Retire)?;
+                    }
                     // the photos of this read that kept their own profile are said by the command that commits it
                     for id in kept {
                         s.note_kept_own_profile(id);

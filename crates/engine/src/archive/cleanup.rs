@@ -12,6 +12,9 @@ use super::{
 };
 use crate::{EngineError, Result, Session, ingest};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod execution;
+
 pub const DIRECTORY: &str = "archive-cleanup";
 
 #[derive(Debug, Serialize)]
@@ -29,6 +32,7 @@ struct Reference {
     companion_group: Vec<PhotoId>,
     size: u64,
     modified: Option<i64>,
+    xmp_pending: Option<u64>,
     content_hash: Option<String>,
     imported: String,
     root: Root,
@@ -104,6 +108,7 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
             companion_group,
             size: p.file_size,
             modified: p.modified,
+            xmp_pending: catalog.xmp_pending(p.id),
             content_hash: p.content_hash.clone(),
             imported: p.imported.clone(),
             root: root(p, imports),
@@ -124,7 +129,7 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
             let recorded_bytes = references.iter().map(|r| r.size).max().unwrap_or_default();
             // These are explicit blockers, not removal authorization. Raw/JPEG pairs, virtual copies,
             // case-folding aliases and hard links still require independently verified physical identity.
-            let mut warnings = vec!["lastCopyUnknown", "physicalIdentityUnverified", "cleanupExecutionNotAvailable"];
+            let mut warnings = vec!["lastCopyUnknown", "physicalIdentityUnverified", "cleanupPreparationRequired"];
             if !omitted_references.is_empty() {
                 warnings.push("otherCatalogReferences");
             }
@@ -136,6 +141,9 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
             }
             if references.iter().any(|r| r.rating > 0) {
                 warnings.push("rated");
+            }
+            if references.iter().any(|r| r.xmp_pending.is_some()) {
+                warnings.push("automaticXmpPending");
             }
             if references.iter().any(|r| r.edited) {
                 warnings.push("edited");
