@@ -740,7 +740,10 @@ pub(crate) fn content_facts_op(
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
-    (!same).then(|| Op::SetContent {
+    if same {
+        return None;
+    }
+    let content = Op::SetContent {
         id,
         width: info.width,
         height: info.height,
@@ -748,7 +751,24 @@ pub(crate) fn content_facts_op(
         content_hash: info.content_hash.clone(),
         preview_only: info.preview_only.clone(),
         preview_checked,
+    };
+    Some(match new_quick_hash(ph, info) {
+        Some(quick_hash) => {
+            Op::Batch { ops: vec![content, Op::SetFileFacts { id, modified: None, quick_hash, content_hash: info.content_hash.clone() }] }
+        }
+        None => content,
     })
+}
+
+/// The quick hash of a photo that has one, when its file holds other bytes than it did: what was made from the old ones
+/// ([`crate::media::content_key`]) must not stand for the new. `Some(None)`: only the middle of the file changed, which
+/// the quick hash does not see, so the photo goes by its full hash from here on.
+fn new_quick_hash(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Option<String>> {
+    let was = ph.quick_hash.as_ref()?;
+    match &info.quick_hash {
+        Some(now) if now != was => Some(Some(now.clone())),
+        _ => (ph.content_hash.is_some() && info.content_hash.is_some() && ph.content_hash != info.content_hash).then_some(None),
+    }
 }
 
 /// Fill empty camera fields. Only a current probe may replace the file's recipe.

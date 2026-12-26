@@ -218,8 +218,11 @@ pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> H
     k.finish()
 }
 
+/// What everything made from a photo's file (previews, reads, denoised results) is kept under. A photo added in place has a
+/// quick hash and goes by it for ever: when its file has been read whole and its full hash is known, what was made before
+/// is still found. A photo that came in another way goes by its full hash, as ever.
 pub fn content_key(p: &Photo) -> String {
-    match (&p.content_hash, &p.source) {
+    match (p.quick_hash.as_ref().or(p.content_hash.as_ref()), &p.source) {
         (Some(h), _) => h.clone(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
         (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
