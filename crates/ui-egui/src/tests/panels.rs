@@ -2228,11 +2228,13 @@ fn show_in_folders_opens_the_collapsed_stack_a_photo_is_hidden_in() {
     h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
     h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
     h.step();
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed));
+    assert_eq!(h.app.session.catalog.stack_of(b).and_then(|st| h.app.session.stack_collapsed(st.id)), Some(true));
     h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
     h.step();
     h.step();
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| !st.collapsed), "its stack opened");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(false), "its stack opened in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.active(), Some(b));
     assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
 }
@@ -2252,7 +2254,9 @@ fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     let steps = h.app.session.undo.len();
     let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
     assert!(e.contains("filter"), "{e}");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
     assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
     assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
@@ -2275,7 +2279,9 @@ fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
     h.step();
     assert_eq!(h.app.session.active(), Some(b));
     assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }
 
@@ -2324,7 +2330,9 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Location Filter") && toast.contains("None"), "the narrowing and what to do are said: {toast:?}");
     assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
     h.step();
     assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");

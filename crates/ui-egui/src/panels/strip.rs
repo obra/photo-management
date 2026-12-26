@@ -75,6 +75,11 @@ pub(crate) fn show_in_shell(app: &mut LightcraftApp, ui: &mut egui::Ui, rtl: boo
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    #[cfg(test)]
+    {
+        let host = ui.available_rect_before_wrap();
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique("test-tool-strip-host"), host));
+    }
     let t = Tokens::get(ui.ctx());
     egui::Panel::right("tool_strip").exact_size(t.strip_w).resizable(false).frame(panel_frame(&t)).show(ui, |ui| {
         crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Tool strip"));
@@ -425,8 +430,15 @@ mod tests {
                 // the strip's bottom as Presets starts below its top
                 assert!(before.iter().all(|b| b.2), "{case}: every button shows");
                 assert_eq!(before.iter().map(|b| b.1).collect::<Vec<_>>(), after.iter().map(|b| b.1).collect::<Vec<_>>(), "{case}: nothing scrolls");
-                let strip = h.view.ctx.content_rect(); // (the strip runs from under the top bar to the window's bottom)
-                let (top, bottom) = (presets.top() - Tokens::get(&h.view.ctx).top_bar_h, strip.bottom() - before[10].1.bottom());
+                // The intentional source/lens row is above the strip's actual host, not part of its inset.
+                let strip =
+                    h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("test-tool-strip-host"))).expect("the drawn tool strip host");
+                let viewport = h.view.ctx.content_rect();
+                assert_eq!(strip.bottom(), viewport.bottom());
+                assert!(strip.top() >= Tokens::get(&h.view.ctx).top_bar_h);
+                let lens = crate::control::widget_rect(&h.app, "lens:loupe").expect("source/lens chrome above rail");
+                assert!(lens.bottom() <= strip.top(), "source/lens row {lens:?} must not overlap strip {strip:?}");
+                let (top, bottom) = (presets.top() - strip.top(), strip.bottom() - before[10].1.bottom());
                 assert!((top - bottom).abs() < 0.5, "{case}: Presets starts {top} below the strip's top, Info ends {bottom} above its bottom");
             }
         }
