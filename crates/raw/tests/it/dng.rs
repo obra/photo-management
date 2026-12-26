@@ -109,10 +109,10 @@ fn writer_camera_identity_tags_roundtrip() {
         (Some("Eastman Kodak"), Some("Eastman DCS Pro"), "Eastman Kodak Eastman DCS Pro"),
         (Some(""), Some("EOS R6"), "EOS R6"),
         (Some("Canon"), Some(""), "Canon"),
-        (Some(""), Some(""), "LightCraft"),
+        (Some(""), Some(""), "Teststrip"),
         (None, Some("EOS R6"), "EOS R6"),
         (Some("Canon"), None, "Canon"),
-        (None, None, "LightCraft"),
+        (None, None, "Teststrip"),
     ];
     for (make, model, unique) in cases {
         let mut raw = synthetic(16, 16, Some(Cfa::bayer("RGGB").unwrap()), 1);
@@ -123,6 +123,7 @@ fn writer_camera_identity_tags_roundtrip() {
             let tiff = craft_tiff::Tiff::parse(&bytes).unwrap();
             let ifd = &tiff.ifds[0];
             assert_eq!(ifd.value(t::UNIQUE_CAMERA_MODEL), Some(&Value::Ascii(unique.into())), "{make:?} / {model:?}, {order:?}");
+            assert_eq!(ifd.value(t::SOFTWARE), Some(&Value::Ascii("Teststrip DNG 2".into())), "{order:?}");
             for (tag, original) in [(t::MAKE, make), (t::MODEL, model)] {
                 let expected = original.filter(|s| !s.is_empty()).map(|s| Value::Ascii(s.into()));
                 assert_eq!(ifd.value(tag), expected.as_ref(), "tag {tag}, {make:?} / {model:?}, {order:?}");
