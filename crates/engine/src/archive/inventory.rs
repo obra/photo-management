@@ -43,13 +43,15 @@ struct Counts {
 }
 
 #[derive(Default)]
-struct Group {
+struct Group<'catalog> {
     count: Counts,
-    paths: BTreeMap<String, u64>,
+    // These keys borrow exact paths from the immutable catalog for this report.
+    // Only the owned counts leave the accumulator.
+    paths: BTreeMap<&'catalog str, u64>,
 }
 
-impl Group {
-    fn add(&mut self, p: &Photo) {
+impl<'catalog> Group<'catalog> {
+    fn add(&mut self, p: &'catalog Photo) {
         let c = &mut self.count;
         c.photos += 1;
         c.virtual_copies += u64::from(p.copy_of.is_some());
@@ -60,7 +62,7 @@ impl Group {
         };
         c.logical_bytes = c.logical_bytes.saturating_add(p.file_size);
         // Exact spelling, never collapse case on a potentially case-sensitive disk.
-        self.paths.entry(path.clone()).and_modify(|size| *size = (*size).max(p.file_size)).or_insert(p.file_size);
+        self.paths.entry(path.as_str()).and_modify(|size| *size = (*size).max(p.file_size)).or_insert(p.file_size);
     }
 
     fn finish(mut self) -> Counts {
@@ -131,7 +133,7 @@ fn volumes_from(
             }
         }
     }
-    let mut groups = BTreeMap::<Root, Group>::new();
+    let mut groups = BTreeMap::<Root, Group<'_>>::new();
     for p in catalog.photos().filter(|p| !p.local) {
         groups.entry(root(p, imports)).or_default().add(p);
     }
@@ -252,7 +254,7 @@ fn storage_from(
     mark: &impl Fn(&Path) -> Option<String>,
 ) -> Value {
     let mut total = Group::default();
-    let mut groups = BTreeMap::<String, Group>::new();
+    let mut groups = BTreeMap::<String, Group<'_>>::new();
     let mut paths = BTreeMap::new();
     for p in catalog.photos().filter(|p| !p.local) {
         if inspect.is_some()
