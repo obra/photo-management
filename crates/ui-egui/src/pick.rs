@@ -522,6 +522,7 @@ mod tests {
         h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
         h.step();
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, copy), new);
         assert_eq!(source(&h.app, original), old);
@@ -541,11 +542,47 @@ mod tests {
         assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         h.request("ui.dialog.cancel", json!({}), SETTLE);
+
+        // The reviewed file may go away, or the original come back, while the dialog is up.
+        // Neither change is a catalog edit, so the engine must also recheck actual filesystem facts.
+        let elsewhere = dir.path().join("temporarily-away.png");
+        for destination_gone in [true, false] {
+            h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+            if destination_gone {
+                std::fs::rename(&new, &elsewhere).unwrap();
+            } else {
+                std::fs::copy(&new, &old).unwrap();
+            }
+            assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+            h.step();
+            assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
+            assert_eq!(source(&h.app, copy), old);
+            assert_eq!(source(&h.app, original), old);
+            assert_eq!(source(&h.app, independent), other);
+            h.request("ui.dialog.cancel", json!({}), SETTLE);
+            if destination_gone {
+                std::fs::rename(&elsewhere, &new).unwrap();
+            } else {
+                std::fs::remove_file(&old).unwrap();
+            }
+        }
+
         let pending = h.app.session.catalog.queue_xmp(lightcraft_catalog::PhotoId(copy)).unwrap();
         h.app.session.catalog.apply(pending).unwrap();
         h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
         h.step();
         assert!(h.painted_text().iter().any(|t| t.contains("Pending XMP write")));
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let pending_row = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label().is_some_and(|label| label.contains("same path")))
+            .unwrap()
+            .1
+            .clone();
+        assert!(pending_row.is_disabled(), "pending XMP record is disabled for assistive technology too");
         h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE);
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(source(&h.app, copy), old);

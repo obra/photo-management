@@ -88,7 +88,7 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, 
         ui.label(tr("The library changed. Start a fresh review."));
     }
     let count = selected.len();
-    ui.label(crate::i18n::tr_format!("{count} records selected", count = count));
+    ui.label(crate::i18n::tr_format!("{count} record{} selected", crate::i18n::plural_s(count), count = count));
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -118,7 +118,7 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, 
                 }
             }
             if real {
-                crate::widgets::register_response(format!("check:relinkGroup:{id}"), shown.response.rect, &shown.response);
+                crate::widgets::register_response(format!("check:relinkGroup:{id}"), shown.response.interact_rect, &shown.response);
             }
             if pending {
                 ui.label(tr("Pending XMP write — cannot relink this record."));
