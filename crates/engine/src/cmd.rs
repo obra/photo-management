@@ -59,8 +59,8 @@ pub mod reload;
 pub mod similar;
 mod slideshow;
 mod sync;
-mod trash;
 mod teststrip_import;
+mod trash;
 mod xmp;
 
 use serde::Serialize;
