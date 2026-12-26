@@ -299,6 +299,22 @@ mod tests {
         assert_eq!(read::<u64>(&actual).unwrap(), 42);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_never_waits_for_a_writer_when_opening_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("active.json");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            lightcraft_testkit::skip!(System, "no mkfifo");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read::<u64>(&fifo).is_err());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
     #[test]
     fn cursor_ahead_of_recovered_catalog_restarts_undecided() {
         use lightcraft_cull::run::Scope;
@@ -318,6 +334,8 @@ mod tests {
         assert!(checkpoint.position.near.is_empty());
         assert_eq!(checkpoint.position.scope, Scope::Undecided);
         assert_eq!(checkpoint.position.told, None);
+        assert!(checkpoint.position.skipped.contains(71));
+        assert!(checkpoint.position.seen.contains(71));
         assert_eq!(checkpoint.catalog_sequence, Some(11));
     }
 }
