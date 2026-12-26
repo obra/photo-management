@@ -2147,6 +2147,14 @@ impl Session {
         if quarantine_path(&resolved) {
             return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
         }
+        let facts = std::fs::metadata(&resolved).map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
+        let modified =
+            facts.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|t| i64::try_from(t.as_millis()).ok());
+        // Use already-known non-content file facts, without rereading or hashing
+        // the original. A replaced original must be reloaded/relinked explicitly.
+        if !facts.is_file() || (p.file_size != 0 && p.file_size != facts.len()) || p.modified.is_some_and(|known| modified != Some(known)) {
+            return Err(EngineError::Other(format!("{}: original file facts changed; reload or relink before mirroring XMP", path.display())));
+        }
         let version = self.catalog.xmp_pending(id);
         if self.library.is_some() && version.is_none() {
             return Err(EngineError::Other("automatic XMP has no durable request for this photo".into()));

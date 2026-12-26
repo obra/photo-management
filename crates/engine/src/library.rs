@@ -1479,6 +1479,14 @@ impl Session {
             return Ok(None);
         }
         self.retry_unsaved_sidecars();
+        // A retry may have appended receipts (and profile bookkeeping) since
+        // save_before_switch. Persist them before adoption clears the old log.
+        // If persistence fails, keep the old library open; its mirror request
+        // remains recoverable even if its sidecar write already succeeded.
+        if self.library.is_some() && !self.pending_log.is_empty() {
+            self.persist()?;
+            self.flush_log()?;
+        }
         if self.unsaved_sidecars.is_empty() {
             return Ok(None);
         }
