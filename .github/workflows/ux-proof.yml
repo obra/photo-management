@@ -1,6 +1,6 @@
 name: Private Linux UX proof binaries
 
-# Opt-in screenshot and targeted UI runtime verification, independent of the
+# Opt-in screenshot, targeted UI and engine runtime verification, independent of the
 # existing final integrated desktop/safety bundle. No release or public data.
 on:
   pull_request:
@@ -89,7 +89,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui --all-targets
+          "$REAL_CARGO" check --locked -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine --all-targets
       # Save only registry/git content (never Cargo credentials/config) plus bounded
       # compiler outputs from check, before the heavier code generation/linking step.
       - uses: actions/cache/save@v4
@@ -161,7 +161,7 @@ jobs:
           WRAPPER
           chmod 700 "$RUNNER_TEMP/cargo-locked"
           CARGO="$RUNNER_TEMP/cargo-locked" target/debug/xtask ci --build-tests "$bundle" --target x86_64-unknown-linux-gnu \
-            -p lightcraft-cli -p lightcraft-ui-egui
+            -p lightcraft-cli -p lightcraft-ui-egui -p lightcraft-engine
           mkdir -p "$bundle/runner"
           cp target/debug/xtask "$bundle/runner/xtask"
           test -s "$bundle/tests.json"
@@ -174,10 +174,10 @@ jobs:
           import sys
           bundle = pathlib.Path(sys.argv[1])
           manifest = json.loads((bundle / "tests.json").read_text())
-          expected_packages = {"lightcraft-cli", "lightcraft-ui-egui"}
+          expected_packages = {"lightcraft-cli", "lightcraft-ui-egui", "lightcraft-engine"}
           if set(manifest["test_targets"]) != expected_packages:
               raise SystemExit("unexpected package scope in UX proof manifest")
-          required = {"lightcraft-ui-egui/lib/lightcraft_ui_egui", "lightcraft-ui-egui/test/it"}
+          required = {"lightcraft-ui-egui/lib/lightcraft_ui_egui", "lightcraft-ui-egui/test/it", "lightcraft-engine/lib/lightcraft_engine"}
           by_key = {item["key"]: item["exe"] for item in manifest["binaries"]}
           names = [manifest["bins"]["teststrip-cli"]]
           for key in required:
@@ -188,7 +188,7 @@ jobs:
               executable = bundle / "bin" / name
               if pathlib.Path(name).name != name or not executable.is_file() or not os.access(executable, os.X_OK):
                   raise SystemExit(f"required UX proof executable missing: {name}")
-          print("Bundled", len(manifest["binaries"]), "CLI/UI test executables and ordinary CLI")
+          print("Bundled", len(manifest["binaries"]), "CLI/UI/engine test executables and ordinary CLI")
           PY
           du -sh "$bundle"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
