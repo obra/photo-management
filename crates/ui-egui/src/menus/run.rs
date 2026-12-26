@@ -1,3 +1,5 @@
+use lightcraft_engine::product;
+
 use super::files::{edit_in, open_log_folder, open_original_in, show_in_finder, show_in_folders};
 use super::ui_commands::{UI_COMMANDS, language_from_command};
 use super::{BeforeAfter, Dialog, LightcraftApp, PickRequest, Picked, RightPanel, Value, ViewMode, Zoom, json, thumb_size_view};
@@ -2311,7 +2313,6 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             app.ui.dialog = Some(Dialog::About);
             Ok(Value::Null)
         }
-        "app.checkForUpdates" => crate::updates_ui::check(app),
         "photo.editInPhotoCraft" => edit_in(app, ctx, p, true),
         "photo.editInExternal" => edit_in(app, ctx, p, false),
         "photo.openOriginalInExternal" => open_original_in(app, ctx, p),
@@ -2319,7 +2320,7 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             let (burst_gap, similarity) = app.ui.cull_burst.unwrap_or((10.0, 0.93));
             app.ui.dialog = Some(Dialog::Cull {
                 reject_below: 0.0,
-                pick_best: true,
+                pick_best: false,
                 stack_groups: app.ui.cull_stack,
                 burst_gap,
                 similarity,
@@ -2522,7 +2523,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => Some(x.to_string()),
                 None => {
-                    let name = format!("{}.lcpreset", group.as_deref().unwrap_or("LightCraft Presets"));
+                    let name = format!("{}.lcpreset", group.as_deref().unwrap_or(concat!(product::name!(), " Presets")));
                     let req = PickRequest::save(
                         export_presets_title(app, group.as_deref()),
                         crate::i18n::tr("LightCraft Preset"),
@@ -2565,10 +2566,7 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, ctx, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
         "app.openLogFolder" => open_log_folder(app),
-        "app.discord" | "app.website" | "app.github" | "app.artcraft" | "app.help" | "app.feedback" => {
-            let url = crate::links::url_of(id).unwrap_or(crate::links::WEBSITE);
-            crate::links::open(app, url)
-        }
+        "app.help" | "app.github" => crate::links::open(app, crate::links::url_of(id).unwrap_or(product::WEBSITE)),
         "app.exportPrevious" => match app.session.last_export.clone() {
             Some(prev) => export_previous(app, ctx, prev),
             None => Err("nothing exported yet — use Export…".into()),

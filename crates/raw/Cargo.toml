@@ -9,6 +9,7 @@ description = "LightCraft RAW decoding, demosaicing and DNG colour model (L1)"
 workspace = true
 
 [dependencies]
+lightcraft-product = { workspace = true }
 craft-tiff = { workspace = true }
 craft-raw = { workspace = true }
 craft-develop = { workspace = true }

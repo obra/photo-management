@@ -60,7 +60,6 @@ fn available(app: &LightcraftApp) -> bool {
         && app.recording_shortcut.is_none()
         && !crate::panels::notices::blocks_input(app)
         && !crate::panels::library_problem::blocks_dialog_input(app)
-        && !crate::updates_ui::blocks_input(app)
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
 }
 

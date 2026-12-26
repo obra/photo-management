@@ -9,7 +9,7 @@ prepare_fonts() {
   esac
 
   if [[ -z "${CRAFT_FONTS_DIR:-}" ]] && [[ ! -e "$font_dir" ]]; then
-    # Same revision as release.yml. Never update or reset an existing checkout.
+    # Same revision as packaging/windows/fonts.ps1. Never update or reset an existing checkout.
     local revision=b076417b5880bd4154bd22f00695b1d28c6bea83
     echo "==> downloading craft-fonts ($revision) to $font_dir"
     if ! git clone --no-checkout https://github.com/storytold/craft-fonts "$font_dir" ||

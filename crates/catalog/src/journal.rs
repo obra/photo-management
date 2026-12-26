@@ -165,6 +165,7 @@
 
 use crate::store::Store;
 use crate::{Catalog, CatalogError, Op, Result};
+use lightcraft_product::NAME;
 
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
@@ -871,9 +872,15 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32)>
     // the header first: a newer snapshot may not parse as this version's catalog
     let h: SnapHeader = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
     if h.format != FORMAT {
-        return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: not a LightCraft catalog (format {:?})", h.format)));
+        return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: not a {NAME} catalog (format {:?})", h.format)));
     }
     if !readable(h.version) {
+        if h.version < STOP_HINT_FORMAT_VERSION {
+            return Err(CatalogError::NewerUpstream(format!(
+                "{SNAPSHOT} is catalog format v{}; this version reads LightCraft's up to v{LIGHTCRAFT_VERSION}",
+                h.version
+            )));
+        }
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
@@ -1166,7 +1173,7 @@ impl Journal {
                 None => {
                     return Err(if let Upgrade::Repair { damaged_log } = how {
                         CatalogError::Io(format!(
-                            "LightCraft could not verify whether the upgrade from format v{from} was written: {e}. {}",
+                            "{NAME} could not verify whether the upgrade from format v{from} was written: {e}. {}",
                             recovery_files(damaged_log)
                         ))
                     } else {

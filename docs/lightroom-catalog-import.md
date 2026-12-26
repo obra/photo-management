@@ -48,8 +48,8 @@ A Lightroom Classic catalog backup is imported the same way, as the `.zip` Light
 Equivalent commands:
 
 ```text
-lightcraft-cli run --library "LightCraft Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
-lightcraft-cli run --library "LightCraft Library" library.importLightroom path="Lightroom Catalog.lrcat"
+teststrip-cli run --library "Teststrip Library" library.inspectLightroom path="Lightroom Catalog.lrcat"
+teststrip-cli run --library "Teststrip Library" library.importLightroom path="Lightroom Catalog.lrcat"
 ```
 
 The import itself (`library.importLightroom`, `lightcraft-cli run`) adds records to the currently open LightCraft

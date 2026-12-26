@@ -18,6 +18,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::product::NAME;
+
 use craft_zip::{SeekableArchive, SeekableLimits};
 
 /// The largest catalog a backup may unpack to: the SQLite reader's cap on a database file.
@@ -161,7 +163,7 @@ fn extract_inner(zip: &Path, root: &Path, cancel: &AtomicBool, mut on_chunk: imp
     let mut archive = open_archive(zip)?;
     let (index, entry_name, entry_size) = catalog_entry(&mut archive)?;
     if entry_size > MAX_CATALOG_BYTES {
-        return Err(format!("the catalog in this backup unpacks to {} GB, more than LightCraft reads", entry_size >> 30));
+        return Err(format!("the catalog in this backup unpacks to {} GB, more than {NAME} reads", entry_size >> 30));
     }
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
     check_space(root, entry_size, crate::disk_space::read(root).map(|space| space.available))?;
@@ -396,7 +398,7 @@ pub(crate) mod tests {
         z[at..at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
         std::fs::write(dir.join("x.zip"), &z).unwrap();
         let err = extract(&dir.join("x.zip"), &dir.join("tmp"), &AtomicBool::new(false)).unwrap_err();
-        assert!(err.contains("more than LightCraft reads"), "{err}");
+        assert!(err.contains(concat!("more than ", crate::product::name!(), " reads")), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

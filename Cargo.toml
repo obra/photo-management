@@ -45,8 +45,6 @@ craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc
 craft-media = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", default-features = false, features = ["isobmff", "matroska"] }
 craft-video = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["av1", "av1-large-encode", "threads"] }
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
-# craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456", features = ["ui"] }
 # HDR gain maps: ISO 21496-1 and hdrgm metadata, compute and apply (moved from crates/codecs; craft-libs#904).
 craft-gainmap = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 # PSD/PSB: the header, colour mode data and image resources (craft-libs#885).
@@ -60,6 +58,7 @@ jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
 lightcraft-denoise-core = { path = "crates/denoise-core" }
 lightcraft-denoise = { path = "crates/denoise", default-features = false }
 lightcraft-geom = { path = "crates/geom" }
+lightcraft-product = { path = "crates/product" }
 lightcraft-faces = { path = "crates/faces" }
 lightcraft-sysmem = { path = "crates/sysmem" }
 lightcraft-wincolor = { path = "crates/wincolor" }

@@ -34,7 +34,7 @@
       "tests_tally": 2,
       "tests_torn_append": 3
     },
-    "lightcraft-cli/bin/lightcraft-cli": {
+    "lightcraft-cli/bin/teststrip-cli": {
       "bench_cull": 3,
       "import_target_tests": 3,
       "launch_profile_tests": 3,
@@ -435,7 +435,6 @@
       "dialogs::rules_editor": 1,
       "dialogs::sam_model": 3,
       "dialogs::smart_rules_flow_tests": 1,
-      "dialogs::updates_ui": 3,
       "docking": 3,
       "headless::tests": 2,
       "i18n": 1,
@@ -624,7 +623,7 @@
     "lightcraft-wincolor/lib/lightcraft_wincolor": {
       "tests": 3
     },
-    "lightcraft/bin/lightcraft": {
+    "lightcraft/bin/teststrip": {
       "appearance": 3,
       "build_channel": 3,
       "build_flavor": 3,

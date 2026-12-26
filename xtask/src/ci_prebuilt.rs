@@ -2,8 +2,8 @@
 //! TRIPLE -p PKG...` builds the packages' test targets for `TRIPLE` and collects them in `DIR`, and
 //! `cargo xtask ci --shard K/N --prebuilt DIR -p PKG...` runs a shard from `DIR` without building.
 //!
-//! The Windows gate cross-compiles once on a Linux runner and its shards only run the result on
-//! Windows, so no shard spends time compiling there (`.github/workflows/windows-xwin-gate.yml`).
+//! A gate can cross-compile once on a Linux runner and have its shards only run the result on
+//! Windows, so that no shard spends time compiling there. No workflow of this repository does yet.
 //!
 //! `DIR/bin/` holds each test executable under cargo's own (hashed, so unique) file name, and
 //! `DIR/tests.json` lists them in `binaries`, with `manifest` relative to the workspace root

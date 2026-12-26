@@ -145,6 +145,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, dlg:
         let shown =
             Checkbox::new(Bind::bound(pick_best)).id_salt("cull-pick-best").label(crate::i18n::tr("Pick the sharpest photo of each burst")).show(ui);
         register(ui, "check:cullPick", &shown.response);
+        Text::new(crate::i18n::tr("Photos that already have a flag keep it.")).shade(Shade::Muted).show(ui);
         let shown = Checkbox::new(Bind::bound(stack_groups))
             .id_salt("cull-stack-groups")
             .label(crate::i18n::tr("Stack each burst, best photo on top"))

@@ -295,7 +295,7 @@ pub enum Launch {
     Ask,
 }
 
-/// What to open at launch: `--library` (`flag`), else `$LIGHTCRAFT_LIBRARY` (`env`), else with
+/// What to open at launch: `--library` (`flag`), else `$TESTSTRIP_LIBRARY` (`env`), else with
 /// *Ask me* the list, else the library last opened, else `default()` (the default location).
 /// `settings` is `None` without a settings file; `memory` (`--memory`) never asks.
 ///
@@ -329,7 +329,7 @@ pub fn launch_plan(
 /// After the launch opened the library `opened` (a folder on disk) from the default location, it
 /// becomes the library last opened, as Open Library makes one: the default location follows the
 /// desktop's Pictures folder, which can name another folder next time, and the photos and edits
-/// stay in this one (issue #6044). Nothing changes when `--library`, `$LIGHTCRAFT_LIBRARY` or the
+/// stay in this one (issue #6044). Nothing changes when `--library`, `$TESTSTRIP_LIBRARY` or the
 /// settings named the library.
 pub fn remember_default_library(settings: &mut AppSettings, launch: &Launch, opened: &str) {
     let from_default = matches!(launch, Launch::Open { dir: Some(_), alt_asks: true, remembered: false });

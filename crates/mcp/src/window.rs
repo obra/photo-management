@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use craft_automation::security::{self, LineRead, ProofRole};
+use lightcraft_engine::product::NAME;
 use serde_json::{Value, json};
 
 /// How long the connection may take: the server is on loopback.
@@ -31,18 +32,18 @@ impl WindowConnection {
     /// Connect to `addr` and sign in with `token`. A server that can't prove it holds the token is
     /// refused before anything derived from it is sent.
     pub fn sign_in(addr: SocketAddr, token: &str) -> Result<Self, String> {
-        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("LightCraft at {addr} is not reachable: {e}"))?;
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("{NAME} at {addr} is not reachable: {e}"))?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(CALL_TIMEOUT)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(security::IO_TIMEOUT)).map_err(|e| e.to_string())?;
         let mut conn = WindowConnection { stream: BufReader::new(stream), next_id: 0, broken: false };
-        let refused = |why: &str| format!("LightCraft at {addr} refused the agent sign-in: {why}");
+        let refused = |why: &str| format!("{NAME} at {addr} refused the agent sign-in: {why}");
         let client_nonce = security::generate_nonce().map_err(|e| e.to_string())?;
         let challenge = conn.round_trip(security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce})).map_err(|e| refused(&e))?;
         let server_nonce = challenge["serverNonce"].as_str().unwrap_or_default();
         let server_proof = challenge["serverProof"].as_str().unwrap_or_default();
         if !security::proof_matches(token, ProofRole::Server, &client_nonce, server_nonce, server_proof) {
-            return Err(format!("the program on {addr} did not prove it holds LightCraft's agent token; it is not LightCraft"));
+            return Err(format!("the program on {addr} did not prove it holds {NAME}'s agent token; it is not {NAME}"));
         }
         let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, server_nonce).map_err(|e| e.to_string())?;
         conn.round_trip(security::AUTH_METHOD, json!({"proof": proof})).map_err(|e| refused(&e))?;
@@ -65,7 +66,7 @@ impl WindowConnection {
     /// wrong call.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if self.broken {
-            return Err("the connection to LightCraft was lost".into());
+            return Err(concat!("the connection to ", lightcraft_engine::product::name!(), " was lost").into());
         }
         self.round_trip(crate::backend::desktop_method(method, &params), params)
     }
@@ -76,7 +77,7 @@ impl WindowConnection {
         let line = json!({"id": id, "method": method, "params": params}).to_string();
         if let Err(e) = writeln!(self.stream.get_mut(), "{line}").and_then(|()| self.stream.get_mut().flush()) {
             self.broken = true;
-            return Err(format!("couldn't send `{method}` to LightCraft: {e}"));
+            return Err(format!("couldn't send `{method}` to {NAME}: {e}"));
         }
         let mut text = String::new();
         loop {
@@ -84,20 +85,20 @@ impl WindowConnection {
                 Ok(LineRead::Line) => {}
                 Ok(LineRead::Eof) => {
                     self.broken = true;
-                    return Err(format!("LightCraft closed the connection before answering `{method}`; it may have run"));
+                    return Err(format!("{NAME} closed the connection before answering `{method}`; it may have run"));
                 }
                 Ok(LineRead::TooLong) => {
                     self.broken = true;
-                    return Err(format!("LightCraft's answer to `{method}` is longer than {MAX_REPLY} bytes"));
+                    return Err(format!("{NAME}'s answer to `{method}` is longer than {MAX_REPLY} bytes"));
                 }
                 Err(e) => {
                     self.broken = true;
-                    return Err(format!("no answer from LightCraft to `{method}`: {e}; it may have run"));
+                    return Err(format!("no answer from {NAME} to `{method}`: {e}; it may have run"));
                 }
             }
             let Ok(reply) = serde_json::from_str::<Value>(text.trim_end()) else {
                 self.broken = true;
-                return Err(format!("LightCraft's answer to `{method}` is not JSON"));
+                return Err(format!("{NAME}'s answer to `{method}` is not JSON"));
             };
             // a reply to an earlier call that gave up waiting, or the server's note before it closes
             if reply["id"] != json!(id) && !reply["id"].is_null() {
@@ -106,7 +107,7 @@ impl WindowConnection {
             return if reply["ok"] == json!(true) {
                 Ok(reply.get("result").cloned().unwrap_or(Value::Null))
             } else {
-                Err(reply["error"].as_str().unwrap_or("LightCraft refused the request").to_string())
+                Err(reply["error"].as_str().unwrap_or(concat!(lightcraft_engine::product::name!(), " refused the request")).to_string())
             };
         }
     }

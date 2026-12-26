@@ -5,7 +5,7 @@ function Initialize-CraftFonts([string] $WorkspaceRoot) {
   if (-not [IO.Path]::IsPathRooted($fontDir)) { $fontDir = Join-Path $WorkspaceRoot $fontDir }
 
   if (-not $env:CRAFT_FONTS_DIR -and -not (Test-Path -LiteralPath $fontDir)) {
-    # Same revision as release.yml and packaging/fonts.sh. Existing checkouts stay untouched.
+    # Same revision as packaging/fonts.sh. Existing checkouts stay untouched.
     $revision = 'b076417b5880bd4154bd22f00695b1d28c6bea83'
     Write-Output "==> downloading craft-fonts ($revision) to $fontDir"
     & git clone --no-checkout https://github.com/storytold/craft-fonts $fontDir

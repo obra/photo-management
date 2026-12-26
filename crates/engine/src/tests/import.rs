@@ -3495,10 +3495,30 @@ fn assisted_culling_groups_bursts_and_scores_focus() {
     let cut = (soft.sharpness + sharp.sharpness) / 2.0;
     s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": cut})).unwrap();
     assert_eq!(s.catalog.photo(by_name(&s, "c_softer.png")).unwrap().flag, lightcraft_catalog::Flag::Reject);
+    flags_a_person_set_survive_culling(&mut s, &ids);
     s.execute("library.filter", &json!({"ruleSet": {"rules": [{"field": "bestOfGroup", "op": "is", "value": true}]}})).unwrap();
     let vis = s.visible_cloned();
     assert!(vis.contains(&by_name(&s, "b_sharp.png")) && !vis.contains(&by_name(&s, "a_soft.png")) && vis.contains(&other));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whatever culling is asked to do, it writes no flag over one that is there, and none at all unless asked.
+fn flags_a_person_set_survive_culling(s: &mut Session, ids: &[u64]) {
+    use lightcraft_catalog::Flag;
+    let flags = |s: &Session| -> Vec<Flag> { ids.iter().map(|id| s.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().flag).collect() };
+    // every score is below 101 and one photo is the best of its burst, so each of these would be flagged otherwise
+    for (flag, other) in [("pick", "reject"), ("reject", "pick")] {
+        s.execute("photo.flag", &json!({"ids": ids, "flag": flag})).unwrap();
+        let before = flags(s);
+        let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 101.0, "pickBest": true})).unwrap();
+        assert_eq!(flags(s), before, "a {other} was written over a {flag}: {r}");
+        assert_eq!((&r["rejected"], &r["picked"]), (&json!(0), &json!(0)), "{r}");
+    }
+    s.execute("photo.flag", &json!({"ids": ids, "flag": "none"})).unwrap();
+    s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+    assert!(flags(s).iter().all(|f| *f == Flag::None), "culling flags nothing by itself");
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 101.0})).unwrap();
+    assert!(flags(s).iter().all(|f| *f == Flag::Reject), "asked to, it rejects what has no flag: {r}");
 }
 
 /// Assisted culling: a photo listed twice is analysed once and is not a burst with itself.

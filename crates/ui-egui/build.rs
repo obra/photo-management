@@ -11,6 +11,9 @@
 //! language has no arm for it, and a message no catalog has formats the English source through the
 //! macro's last arm. `i18n::tests::translation_gaps_report` lists the gaps per language.
 //!
+//! The catalogs are LightCraft's: a message is found by its text there, and what is formatted calls the app by
+//! its own name (`lightcraft_product::NAME`).
+//!
 //! It also bakes the contributor credits into the binary as static Rust tables (`$OUT_DIR/credits.rs`,
 //! included by `src/credits.rs`): commit stats from
 //! `contributors/contributors.json` and the names
@@ -75,16 +78,18 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
         "/// `build.rs` writes one arm per message from `locales/*-formats.json`.\n",
         "macro_rules! tr_format {\n",
     ));
+    let named = |text: &str| serde_json::to_string(&lightcraft_product::named(text));
     for english in all {
         let en = serde_json::to_string(english)?;
         source.push_str(&format!("    ({en} $(, $($args:tt)*)?) => {{\n        match $crate::i18n::language() {{\n"));
         for (_, variant, messages) in &catalogs {
             if let Some(translated) = messages.get(english) {
-                let translated = serde_json::to_string(translated)?;
+                let translated = named(translated)?;
                 source.push_str(&format!("            $crate::i18n::Locale::{variant} => format!({translated} $(, $($args)*)?),\n"));
             }
         }
-        source.push_str(&format!("            _ => format!({en} $(, $($args)*)?),\n        }}\n    }};\n"));
+        let shown = named(english)?;
+        source.push_str(&format!("            _ => format!({shown} $(, $($args)*)?),\n        }}\n    }};\n"));
     }
     source.push_str(concat!(
         "    ($english:literal $(, $($args:tt)*)?) => {\n",

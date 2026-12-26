@@ -1,4 +1,4 @@
-//! LightCraft-specific `craft-nightly` profile specification and extra security-fence roots.
+//! This app's `craft-nightly` profile specification and extra security-fence roots.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -6,13 +6,22 @@ use std::path::PathBuf;
 use craft_nightly::AppProfileSpec;
 use lightcraft_engine::config::PORTABLE_MARKERS;
 use lightcraft_engine::library::DEFAULT_NAME;
+use lightcraft_engine::product::{self, FOLDER_MACOS, ID, NAME, PROGRAM, UPSTREAM, UPSTREAM_LIBRARY};
 
-pub const APP_ID: &str = "lightcraft";
+pub const APP_ID: &str = PROGRAM;
+
+/// What names the settings folder or the library in the environment, under this app's name and LightCraft's.
+const PLACES_IN_ENV: [&str; 4] = ["TESTSTRIP_CONFIG_DIR", "TESTSTRIP_LIBRARY", "LIGHTCRAFT_CONFIG_DIR", "LIGHTCRAFT_LIBRARY"];
+/// The default libraries a Nightly profile must never open: this app's, and an installed LightCraft's.
+const LIBRARIES: [&str; 2] = [DEFAULT_NAME, UPSTREAM_LIBRARY];
 
 pub const PROFILE_FOLDERS: [&str; 9] =
     ["Library", "logs", "slideshow-templates", "lensfun", "models", "denoise-models", "defringe-models", "geonames", "camera-profiles"];
 
-/// Builds the `craft-nightly` isolation specification for LightCraft using the current process environment.
+#[cfg(target_os = "macos")]
+const BUNDLE: &str = concat!(product::name!(), ".app");
+
+/// Builds the `craft-nightly` isolation specification using the current process environment.
 pub fn app_profile_spec() -> AppProfileSpec {
     app_profile_spec_with(|key| std::env::var_os(key), lightcraft_engine::library::pictures_folder())
 }
@@ -22,12 +31,12 @@ pub fn app_profile_spec() -> AppProfileSpec {
 pub(crate) fn app_profile_spec_with(env: impl Fn(&str) -> Option<OsString>, pictures: Option<PathBuf>) -> AppProfileSpec {
     AppProfileSpec {
         app_id: APP_ID,
-        display_name: "LightCraft",
-        stable_dir_names: &["LightCraft", "lightcraft"],
-        stable_package_id: "ai.storyteller.lightcraft",
-        nightly_package_id: "ai.storyteller.lightcraft.nightly",
+        display_name: NAME,
+        stable_dir_names: &[NAME, PROGRAM, FOLDER_MACOS, UPSTREAM, "lightcraft"],
+        stable_package_id: ID,
+        nightly_package_id: concat!(product::id!(), ".nightly"),
         profile_root_env: None,
-        forbidden_env_vars: &["LIGHTCRAFT_CONFIG_DIR", "LIGHTCRAFT_LIBRARY"],
+        forbidden_env_vars: &PLACES_IN_ENV,
         portable_markers: &PORTABLE_MARKERS,
         folder_only_entries: &PROFILE_FOLDERS,
         extra_forbidden_roots: extra_forbidden_roots_with(&env, pictures),
@@ -48,30 +57,30 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>, pictures:
 
     #[cfg(target_os = "windows")]
     {
-        // The MSI's default per-machine folder (lightcraft.wxs); a per-user install goes under
+        // The MSI's default per-machine folder (teststrip.wxs); a per-user install goes under
         // Programs, and a custom folder is fenced by `craft-nightly` via the executable directory.
         if let Some(local) = non_empty_abs(env, "LOCALAPPDATA") {
-            roots.push(local.join("Programs").join("ArtCraft").join("LightCraft"));
+            roots.push(local.join("Programs").join(NAME));
         }
         for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(base) = non_empty_abs(env, key) {
-                roots.push(base.join("ArtCraft").join("LightCraft"));
+                roots.push(base.join(NAME));
             }
         }
         // (from HOME when USERPROFILE isn't set, as Stable finds it: `library::default_dir`)
         if let Some(home) = non_empty_abs(env, "USERPROFILE").or_else(|| non_empty_abs(env, "HOME")) {
-            roots.push(home.join("Pictures").join(DEFAULT_NAME));
+            roots.extend(LIBRARIES.map(|name| home.join("Pictures").join(name)));
         }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        roots.extend(["/usr/bin/lightcraft", "/usr/local/bin/lightcraft", "/opt/lightcraft"].map(PathBuf::from));
+        roots.extend(["/usr/bin", "/usr/local/bin", "/opt"].map(|dir| PathBuf::from(dir).join(PROGRAM)));
         if let Some(home) = non_empty_abs(env, "HOME") {
             // The stable Flatpak keeps its data in its own per-app folder.
-            roots.push(home.join(".var/app/ai.storyteller.lightcraft"));
-            // Stable's default library (`lightcraft_engine::library::default_dir`).
-            roots.push(home.join("Pictures").join(DEFAULT_NAME));
+            roots.push(home.join(".var/app").join(ID));
+            // Stable's default library, and LightCraft's (`lightcraft_engine::library::default_dir`).
+            roots.extend(LIBRARIES.map(|name| home.join("Pictures").join(name)));
         }
     }
 
@@ -79,19 +88,21 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>, pictures:
     {
         if let Some(home) = non_empty_abs(env, "HOME") {
             let library = home.join("Library");
-            roots.push(library.join("Preferences/ai.storyteller.lightcraft.plist"));
-            roots.push(library.join("Saved Application State/ai.storyteller.lightcraft.savedState"));
-            roots.push(home.join("Applications/LightCraft.app"));
-            roots.push(home.join("Pictures").join(DEFAULT_NAME));
+            roots.push(library.join(format!("Preferences/{ID}.plist")));
+            roots.push(library.join(format!("Saved Application State/{ID}.savedState")));
+            roots.push(home.join("Applications").join(BUNDLE));
+            roots.extend(LIBRARIES.map(|name| home.join("Pictures").join(name)));
         }
-        roots.push(PathBuf::from("/Applications/LightCraft.app"));
+        roots.push(PathBuf::from("/Applications").join(BUNDLE));
     }
 
     // Stable's default library in the desktop's Pictures folder too, when that is another folder
     // (translated or moved, issue #6044): the one in ~/Pictures above stays Stable's while it is there
     #[cfg(any(unix, target_os = "windows"))]
-    if let Some(library) = pictures.map(|p| p.join(DEFAULT_NAME)).filter(|l| l.is_absolute() && !roots.contains(l)) {
-        roots.push(library);
+    for library in LIBRARIES.iter().filter_map(|name| Some(pictures.as_ref()?.join(name))).filter(|l| l.is_absolute()) {
+        if !roots.contains(&library) {
+            roots.push(library);
+        }
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
@@ -135,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn app_profile_spec_preserves_lightcraft_isolation_contract() {
+    fn a_nightly_profile_is_fenced_off_from_this_app_and_from_lightcraft() {
         let mut env = BTreeMap::<String, OsString>::new();
         let fake_home = if cfg!(windows) { PathBuf::from(r"C:\Users\Skylar") } else { PathBuf::from("/home/skylar") };
         env.insert("HOME".into(), fake_home.clone().into_os_string());
@@ -145,45 +156,43 @@ mod tests {
 
         let translated = fake_home.join("Afbeeldingen");
         let spec = app_profile_spec_with(|key| env.get(key).cloned(), Some(translated.clone()));
-        assert_eq!(spec.app_id, "lightcraft");
-        assert_eq!(spec.display_name, "LightCraft");
-        assert_eq!(spec.stable_dir_names, &["LightCraft", "lightcraft"]);
-        assert_eq!(spec.stable_package_id, "ai.storyteller.lightcraft");
-        assert_eq!(spec.nightly_package_id, "ai.storyteller.lightcraft.nightly");
+        assert_ne!(spec.stable_package_id, spec.nightly_package_id);
         assert_eq!(spec.profile_root_env, None);
-        assert_eq!(spec.forbidden_env_vars, &["LIGHTCRAFT_CONFIG_DIR", "LIGHTCRAFT_LIBRARY"]);
-        assert_eq!(spec.portable_markers, &["portable.txt", "LightCraft.portable"]);
+        for name in [NAME, PROGRAM, FOLDER_MACOS, "LightCraft", "lightcraft"] {
+            assert!(spec.stable_dir_names.contains(&name), "{name}: a settings folder of ours or LightCraft's");
+        }
+        for name in ["TESTSTRIP_CONFIG_DIR", "TESTSTRIP_LIBRARY", "LIGHTCRAFT_CONFIG_DIR", "LIGHTCRAFT_LIBRARY"] {
+            assert!(spec.forbidden_env_vars.contains(&name), "{name}");
+        }
+        assert_eq!(spec.portable_markers, &PORTABLE_MARKERS);
         assert_eq!(spec.folder_only_entries, &PROFILE_FOLDERS);
-        assert!(
-            spec.extra_forbidden_roots.contains(&fake_home.join("Pictures").join("LightCraft Library")),
-            "stable default library must be fenced: {:?}",
-            spec.extra_forbidden_roots
-        );
-        assert!(
-            spec.extra_forbidden_roots.contains(&translated.join("LightCraft Library")),
-            "stable default library in a translated Pictures folder must be fenced: {:?}",
-            spec.extra_forbidden_roots
-        );
+        for pictures in [&fake_home.join("Pictures"), &translated] {
+            for name in LIBRARIES {
+                assert!(
+                    spec.extra_forbidden_roots.contains(&pictures.join(name)),
+                    "default libraries must be fenced, in a translated Pictures folder too: {:?}",
+                    spec.extra_forbidden_roots
+                );
+            }
+        }
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            assert!(spec.extra_forbidden_roots.contains(&fake_home.join(".var/app/ai.storyteller.lightcraft")));
-            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from("/opt/lightcraft")));
+            assert!(spec.extra_forbidden_roots.contains(&fake_home.join(".var/app").join(ID)));
+            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from("/opt").join(PROGRAM)));
         }
 
         #[cfg(target_os = "macos")]
         {
-            assert!(spec.extra_forbidden_roots.contains(&fake_home.join("Library/Preferences/ai.storyteller.lightcraft.plist")));
-            assert!(spec.extra_forbidden_roots.contains(&fake_home.join("Library/Saved Application State/ai.storyteller.lightcraft.savedState")));
-            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from("/Applications/LightCraft.app")));
+            assert!(spec.extra_forbidden_roots.contains(&fake_home.join(format!("Library/Preferences/{ID}.plist"))));
+            assert!(spec.extra_forbidden_roots.contains(&fake_home.join(format!("Library/Saved Application State/{ID}.savedState"))));
+            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from("/Applications").join(BUNDLE)));
         }
 
         #[cfg(target_os = "windows")]
         {
-            assert!(
-                spec.extra_forbidden_roots.contains(&fake_home.join("AppData").join("Local").join("Programs").join("ArtCraft").join("LightCraft"))
-            );
-            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from(r"C:\Program Files").join("ArtCraft").join("LightCraft")));
+            assert!(spec.extra_forbidden_roots.contains(&fake_home.join("AppData").join("Local").join("Programs").join(NAME)));
+            assert!(spec.extra_forbidden_roots.contains(&PathBuf::from(r"C:\Program Files").join(NAME)));
         }
     }
 
@@ -219,11 +228,11 @@ mod tests {
 
     #[test]
     fn validate_and_prepare_root_enforces_folder_only_and_extra_forbidden_roots() {
-        if std::env::var_os("LIGHTCRAFT_CONFIG_DIR").is_some() || std::env::var_os("LIGHTCRAFT_LIBRARY").is_some() {
+        if PLACES_IN_ENV.iter().any(|name| std::env::var_os(name).is_some()) {
             return;
         }
         let tmp = TempDir::new("validate");
-        let forbidden = tmp.0.join("Pictures").join("LightCraft Library");
+        let forbidden = tmp.0.join("Pictures").join(DEFAULT_NAME);
         let mut spec = app_profile_spec();
         spec.extra_forbidden_roots.push(forbidden.clone());
 

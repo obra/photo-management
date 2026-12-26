@@ -2343,7 +2343,7 @@ mod smart_provenance_tests {
                 ])
                 .env(CHILD, "1")
                 .env(crate::lens_profiles::ENV, &dir)
-                .env("LIGHTCRAFT_CONFIG_DIR", &dir)
+                .env("TESTSTRIP_CONFIG_DIR", &dir)
                 .output()
                 .unwrap();
             std::fs::remove_dir_all(dir).unwrap();

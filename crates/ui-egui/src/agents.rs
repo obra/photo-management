@@ -19,9 +19,6 @@ use serde_json::{Value, json};
 
 use crate::control::ControlRequest;
 
-/// The id the ArtCraft Launcher's app list names LightCraft by (its catalog id).
-pub const LAUNCHER_APP_ID: &str = "lightcraft";
-
 /// The agent link, the switch it follows, the agent settings and the requests of the server it runs.
 #[derive(Default)]
 pub struct Agents {
@@ -85,7 +82,9 @@ impl Agents {
     pub fn set_settings(&mut self, settings: AgentSettings) -> Result<(), String> {
         match &self.settings_dir {
             Some(dir) => agent_settings::save(dir, &settings).map_err(|e| format!("couldn't save the agent settings: {e}"))?,
-            None => return Err("couldn't save the agent settings: LightCraft has no settings folder".to_string()),
+            None => {
+                return Err(concat!("couldn't save the agent settings: ", lightcraft_engine::product::name!(), " has no settings folder").to_string());
+            }
         }
         self.settings = settings;
         Ok(())
@@ -201,7 +200,7 @@ mod tests {
         let _one = one_link_at_a_time();
         let dir = temp("switch");
         let ctx = egui::Context::default();
-        let link = AgentLink::new(Some(dir.clone()), "LightCraft test");
+        let link = AgentLink::new(Some(dir.clone()), concat!(lightcraft_engine::product::name!(), " test"));
         let mut agents = Agents::new(link, AgentSwitch::fixed(true, true), Some(dir.clone()));
         let port = start_link(&mut agents, &ctx);
         assert!(read_connection(&dir).unwrap().is_some_and(|c| c.port == port));
@@ -236,7 +235,11 @@ mod tests {
         let _one = one_link_at_a_time();
         let dir = temp("token");
         let ctx = egui::Context::default();
-        let mut agents = Agents::new(AgentLink::new(Some(dir.clone()), "LightCraft test"), AgentSwitch::fixed(true, true), Some(dir.clone()));
+        let mut agents = Agents::new(
+            AgentLink::new(Some(dir.clone()), concat!(lightcraft_engine::product::name!(), " test")),
+            AgentSwitch::fixed(true, true),
+            Some(dir.clone()),
+        );
         let port = start_link(&mut agents, &ctx);
         let wrong = "0".repeat(64);
         assert!(ControlClient::connect(([127, 0, 0, 1], port).into(), &wrong).is_err());
@@ -264,7 +267,11 @@ mod tests {
     #[test]
     fn without_the_flag_nothing_listens() {
         let dir = temp("no-flag");
-        let mut agents = Agents::new(AgentLink::new(Some(dir.clone()), "LightCraft test"), AgentSwitch::fixed(false, true), Some(dir.clone()));
+        let mut agents = Agents::new(
+            AgentLink::new(Some(dir.clone()), concat!(lightcraft_engine::product::name!(), " test")),
+            AgentSwitch::fixed(false, true),
+            Some(dir.clone()),
+        );
         agents.sync(&egui::Context::default());
         assert_eq!(agents.status().port, None);
         assert!(read_connection(&dir).unwrap().is_none());

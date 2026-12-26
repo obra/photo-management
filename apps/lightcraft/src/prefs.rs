@@ -1,4 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_engine::product::NAME;
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
@@ -294,7 +295,7 @@ impl PrefsWriter {
                     log::warn!("{e}");
                     app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
                         lightcraft_ui_egui::panels::notices::SETTINGS_NOT_SAVED,
-                        format!("{e}. LightCraft keeps trying."),
+                        format!("{e}. {NAME} keeps trying."),
                     ));
                 }
                 self.failing = true;

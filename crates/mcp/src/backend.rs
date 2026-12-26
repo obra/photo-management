@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use lightcraft_engine::product::{NAME, PROGRAM};
 use serde_json::{Value, json};
 
 /// Reply payloads include base64-encoded previews and screenshots, unlike the small requests.
@@ -31,10 +32,10 @@ pub trait Backend {
         !self.has_ui()
     }
     /// The `agent_folders` tool's answer: Settings › AI Agents' folders, else the default agent
-    /// folder `Documents/ArtCraft/Agents/LightCraft`.
+    /// folder `Documents/Teststrip/Agents`.
     #[cfg(not(target_arch = "wasm32"))]
     fn agent_folders(&self) -> Value {
-        let default = craft_control::agents::default_folder(crate::live::APP_NAME);
+        let default = lightcraft_engine::agent_settings::default_folder();
         crate::live::agent_folders(lightcraft_engine::config::config_dir().as_deref(), default.as_deref())
     }
 }
@@ -47,7 +48,7 @@ pub(crate) fn checked_import(option: &str, params: Value, mut call: impl FnMut(&
     let commands = call("engine.commands", json!({}))?;
     let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
     if !spec.is_some_and(|s| s.contains(&format!("{option}?:"))) {
-        return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
+        return Err(format!("The connected {NAME} does not advertise {option}. Update the app before importing."));
     }
     call("engine.execute", json!({"command":"library.import","params":params}))
 }
@@ -119,7 +120,7 @@ impl Remote {
 
     fn unknown_outcome(&self, method: &str, e: &std::io::Error) -> String {
         let addr = &self.addr;
-        format!("lost the LightCraft app at {addr} after sending `{method}` ({e}); the outcome is unknown and it was not resent, check the app")
+        format!("lost the {NAME} app at {addr} after sending `{method}` ({e}); the outcome is unknown and it was not resent, check the app")
     }
 }
 
@@ -217,12 +218,10 @@ impl Remote {
                         return Err(self.unknown_outcome(method, &e));
                     }
                     if !reconnect {
-                        return Err(format!(
-                            "The checked LightCraft connection closed before import ({e}). Retry the import to check the app again."
-                        ));
+                        return Err(format!("The checked {NAME} connection closed before import ({e}). Retry the import to check the app again."));
                     }
                     if resent {
-                        return Err(format!("LightCraft app at {} is not reachable: {e} (start it with `lightcraft --control PORT`)", self.addr));
+                        return Err(format!("{NAME} app at {} is not reachable: {e} (start it with `{PROGRAM} --control PORT`)", self.addr));
                     }
                     resent = true;
                     continue;

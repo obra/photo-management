@@ -69,7 +69,7 @@ fn confirm_buttons_name_their_action() {
         ("rename keyword onto an existing one", json!({"kind": "renameKeyword", "from": "a", "to": "taken"}), "Merge Keywords"),
         ("rename person", json!({"kind": "renamePerson", "from": "Ann", "to": "Anna", "merge": false}), "Rename"),
         ("merge keywords", json!({"kind": "mergeKeywords", "from": ["a"], "into": "b"}), "Merge Keywords"),
-        ("assisted culling", json!({"kind": "cull", "reject_below": 0.0, "pick_best": true, "burst_gap": 10.0, "similarity": 0.93}), "Cull"),
+        ("assisted culling", json!({"kind": "cull", "reject_below": 0.0, "pick_best": false, "burst_gap": 10.0, "similarity": 0.93}), "Cull"),
         ("new preset", json!({"kind": "createPreset", "name": "", "group": ""}), "Create"),
         ("copy settings", json!({"kind": "copySettings", "groups": []}), "Copy"),
         ("paste settings", json!({"kind": "pasteSettings", "groups": []}), "Paste"),

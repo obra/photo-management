@@ -9,6 +9,7 @@ description = "LightCraft segmentation: SAM 3 (Segment Anything with Concepts) i
 workspace = true
 
 [dependencies]
+lightcraft-product = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

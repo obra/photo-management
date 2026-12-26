@@ -8,6 +8,7 @@
 
 use egui::RichText;
 use lightcraft_engine::library::{LibraryWarning, LibraryWarningKind};
+use lightcraft_engine::product;
 
 use crate::theme::Tokens;
 use crate::widgets::WidgetHit;
@@ -30,7 +31,7 @@ pub const DRIVE_ALMOST_FULL: &str = "Drive almost full";
 /// Heading of a notice about the graphics processor or the window's graphics.
 pub const GRAPHICS_PROBLEM: &str = "Graphics problem";
 /// Heading of the notice that the last session ended without a clean exit.
-pub const CLOSED_UNEXPECTEDLY: &str = "LightCraft closed unexpectedly";
+pub const CLOSED_UNEXPECTEDLY: &str = concat!(lightcraft_engine::product::name!(), " closed unexpectedly");
 /// Heading of the notice that the session's exit could not be recorded.
 pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
 /// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
@@ -39,6 +40,9 @@ pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 /// Heading of a notice that a macOS setting outside LightCraft keeps a system menu row on, so the
 /// row can show twice in the menu bar.
 pub const SYSTEM_MENU_ROW_SHOWN: &str = "System menu row shown twice";
+
+/// Heading of the offer to open the library of the app this one is a fork of.
+pub const OTHER_LIBRARY: &str = "Another library found";
 
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +68,22 @@ impl Notice {
         };
         Self::new(heading, warning.text)
     }
+}
+
+/// First start beside LightCraft: say that its library (`product::other_library`) is there and put it in File ▸ Open
+/// Recent Library. Nothing opens it but the person, who is told what that means for LightCraft.
+pub fn offer_other_library(app: &mut LightcraftApp, found: &std::path::Path) {
+    let path = found.to_string_lossy();
+    crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &path);
+    app.notices.push(Notice::new(
+        OTHER_LIBRARY,
+        crate::i18n::tr_format!(
+            "There is a {other} library here: {path}\n\n{app} keeps a library of its own and has not changed that one. To work on it here instead, choose File › Open Recent Library. {app} then upgrades it, and {other} may no longer open it.",
+            other = product::UPSTREAM,
+            path = path,
+            app = product::NAME
+        ),
+    ));
 }
 
 /// Collect the library's warnings (each is shown once), the no-GPU notice once the GPU device has

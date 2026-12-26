@@ -180,7 +180,7 @@ fn the_welcome_tour_is_translated_in_every_catalog() {
 #[test]
 fn startup_failure_message_names_the_error_and_the_log() {
     let (title, text) = startup_failed_message("no adapter", Some("/home/a/.config/lightcraft/logs/lightcraft.log"));
-    assert_eq!(title, "LightCraft could not start");
+    assert_eq!(title, format!("{NAME} could not start"));
     assert!(text.contains("no adapter") && text.ends_with("lightcraft.log"), "{text}");
     assert!(!startup_failed_message("no adapter", None).1.contains("log file"));
 }
@@ -1181,7 +1181,7 @@ fn the_ui_works_without_craft_fonts() {
         // replacement-glyph face, which there is Hack, the face that draws Latin.)
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Name(crate::theme::FONT_SEMIBOLD.into())] {
             let font = egui::FontId::new(13.0, family);
-            assert!("LightCraft".chars().all(|ch| fonts.has_glyph(&font, ch)), "{font:?}");
+            assert!(NAME.chars().all(|ch| fonts.has_glyph(&font, ch)), "{font:?}");
         }
     });
     let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
@@ -1770,8 +1770,32 @@ fn perspective_labels_are_translated_in_every_shipped_locale() {
     }
 }
 
-/// The framework's own words read in LightCraft's language: its catalogs, as craft-i18n reads them, translate the
-/// framework's English text, and a word with `{app}` reads as LightCraft's catalogs write the app's name.
+/// Whatever the language, no text says "LightCraft" where it names the app: a message written with that name is one
+/// the catalogs know, so it is shown with the app's own name, and a message no catalog knows uses the constant.
+#[test]
+fn every_message_calls_the_app_by_its_own_name() {
+    let plain: std::collections::BTreeSet<&String> = Locale::ALL.iter().flat_map(|language| language.catalog().keys()).collect();
+    let formats: std::collections::BTreeSet<String> = Locale::ALL.iter().flat_map(|language| formats_catalog(language.code()).into_keys()).collect();
+    let unknown: Vec<String> = app_messages()
+        .into_iter()
+        .filter(|message| !plain.contains(message))
+        .chain(format_messages().into_iter().filter(|message| !formats.contains(message)))
+        .filter(|message| product::names_it(message))
+        .collect();
+    assert!(unknown.is_empty(), "name the app with `product::NAME` in these: {unknown:?}");
+    for language in Locale::ALL {
+        for key in &plain {
+            let shown = tr_in(*language, key);
+            assert!(!product::names_it(shown), "{}: {shown:?}", language.code());
+        }
+        assert!(tr_in(*language, "About LightCraft").contains(NAME), "{}", language.code());
+        // text made at run time is not a message: a folder of LightCraft's keeps its name
+        assert_eq!(tr_in(*language, "/photos/LightCraft Library"), "/photos/LightCraft Library");
+    }
+}
+
+/// The framework's own words read in the app's language: its catalogs, as craft-i18n reads them, translate the
+/// framework's English text, and a word with `{app}` reads as the app's catalogs write its name.
 #[test]
 fn framework_words_follow_the_language() {
     let i18n = framework_catalogs();
@@ -1779,8 +1803,8 @@ fn framework_words_follow_the_language() {
     for language in [Locale::De, Locale::Uk, Locale::Fi, Locale::It, Locale::Vi] {
         let lang = framework_lang(language).unwrap_or_else(|| panic!("{language:?} is offered"));
         let about = language.tr("About LightCraft");
-        assert_ne!(about, "About LightCraft", "{language:?} translates the About title");
-        assert_eq!(i18n.t(lang, "About {app}").replace("{app}", "LightCraft"), about);
+        assert_ne!(about, format!("About {NAME}"), "{language:?} translates the About title");
+        assert_eq!(i18n.t(lang, "About {app}").replace("{app}", NAME), about);
         assert_eq!(i18n.t(lang, "Settings"), language.tr("Settings"));
         assert_eq!(i18n.t(lang, "no catalog has this text"), "no catalog has this text");
         // one host per language: the framework sees the same generation every frame

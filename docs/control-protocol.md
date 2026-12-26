@@ -1,6 +1,6 @@
 # Control protocol
 
-`lightcraft --control 7980` (or `LIGHTCRAFT_CONTROL_PORT=7980`) starts a JSON-lines server on
+`teststrip --control 7980` (or `LIGHTCRAFT_CONTROL_PORT=7980`) starts a JSON-lines server on
 `127.0.0.1:7980` (loopback only). One request per line, one reply per line, in order:
 
 ```text
@@ -16,7 +16,7 @@ many-step drag on a slow frame is not cut off while an app that stops drawing st
 and the app never runs that request later, so a retry doesn't do it twice. This happens on
 Wayland when the window is on a hidden workspace or minimized: the compositor sends no frame
 callbacks, so the app's loop is paused. Keep the window on screen while you drive it, or use
-headless snapshots or `lightcraft-cli mcp` without `--connect`. A request that has already started
+headless snapshots or `teststrip-cli mcp` without `--connect`. A request that has already started
 (a long command blocks frames) still gets the full 60 s.
 
 Connections close after five minutes without incoming bytes while the server is waiting for
@@ -65,13 +65,13 @@ prompt that drops the host's answer still counts it as answered. Implementation:
 
 ## Agents in the open window
 
-Besides `--control`, the app serves the same methods to AI agents while it accepts agents in its window
-(Settings › AI Agents shows whether it does). That server is the framework's (`craft_automation::server`, run by
+Besides `--control`, the code can serve the same methods to AI agents in a window that accepts them. Nothing turns
+that on in this app: LightCraft's switch for it is in another program, and `apps/lightcraft/src/main.rs` keeps it off. That server is the framework's (`craft_automation::server`, run by
 `craft_automation::agents::AgentLink`; LightCraft's side is `crates/ui-egui/src/agents.rs`), not this one:
 
 - it listens on `127.0.0.1` on Settings › AI Agents › Control Port (0: any free port) and publishes the port, its
   process id and the token file in `agent-connection.json` in the settings folder;
-- every connection signs in first, with the token in `agent-control.token` (owner-only) or, as `lightcraft-cli mcp`
+- every connection signs in first, with the token in `agent-control.token` (owner-only) or, as `teststrip-cli mcp`
   does, with the challenge handshake (`auth.challenge`, then `auth {proof}`), in which the token never crosses
   the wire; a connection that doesn't sign in gets nothing run;
 - request lines are capped at 1 MiB and reply lines at 8 MiB;
@@ -83,7 +83,7 @@ agent server. `ui.inspect` reports the link under `agents`: `port`, `launchFlags
 
 ## Isolated automation profiles
 
-Set `LIGHTCRAFT_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
+Set `TESTSTRIP_CONFIG_DIR` to a fresh directory to isolate UI preferences, app logs, the emergency
 panic log, the GPU initialization marker, camera profiles and default model folders. The nonempty
 value is used as the complete settings directory. Unset retains the normal platform paths; an explicit
 empty value disables the settings directory, and with it the emergency panic log (panics then go to
@@ -91,9 +91,6 @@ standard error only).
 Explicit model-directory environment variables still take precedence over their defaults.
 Also pass `--library DIR` with a separate scratch library: the configuration override does not change
 the default photo-library location. Do not use `--memory` or `LIGHTCRAFT_NO_PREFS` when testing persistence.
-Pass `--no-update-check` as well: the startup check for a newer release (a request to GitHub) is skipped, so a
-throwaway run makes no network request at start, and a newer release can't open the update prompt, which takes the
-keyboard. Help ▸ Check for Updates… (`app.checkForUpdates`) still checks when asked.
 
 A native acceptance run must reject the stderr message `rendering headlessly`: `ui.screenshot`
 automatically uses the CPU fallback after two seconds without a presented frame. That fallback is useful
@@ -188,7 +185,7 @@ raws with colour matrices — in the file (DNG) or measured for the camera model
 reads the file's as-shot white; rendered files and raws without matrices use a relative scale
 whose 6500 K / 0 is the as-shot look (the Edit panel shows it as −100..+100). The stored `wb` of such a Kelvin raw
 says `"scale": "kelvin"`; a partial settings JSON given to `develop.merge`, to a preset's `wb`, or to
-`lightcraft-cli render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
+`teststrip-cli render --settings` and which sets `temp` / `tint` **without** `scale` keeps the relative meaning it
 always had (6500 = as shot) on every raw, so agents that mean Kelvin on a Kelvin raw pass `"scale": "kelvin"` or use
 `develop.set` / `develop.wb`. A partial that names only one of `temp` / `tint` is resolved against the photo
 (issue #2910): the photo's white balance is first brought onto the partial's scale with the photo's own as-shot
@@ -335,7 +332,7 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
-`lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
+`teststrip-cli run`, `teststrip-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
 `lastError`.
@@ -356,8 +353,8 @@ then are refused with a toast.
 
 With Settings ▸ General ▸ At launch set to Ask me (`ui.set {"settings": {"atLaunch": "ask"}}`; `"last"`, the
 default, opens the last library), or Alt/Option held during the first 2 s after the window appears, the desktop app
-shows a window listing the recent libraries (issue #1290). `--library` and `LIGHTCRAFT_LIBRARY` skip it, and so does
-`--memory`; `lightcraft-cli` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
+shows a window listing the recent libraries (issue #1290). `--library` and `TESTSTRIP_LIBRARY` skip it, and so does
+`--memory`; `teststrip-cli` never shows it. `ui.inspect` → `libraryProblem.chooser` is `{libraries: [{path,
 lastOpened, available, checking, reason}], selected, libraryOpen}` (else `null`; `libraryOpen: true` when it was opened
 over the last library with Alt). Each library is checked read-only on a worker thread of its own, never on the UI
 thread (the folder and its catalog file are looked at, never locked or written, so a library another program has
@@ -393,7 +390,7 @@ its `-wal` / `-shm` / `.lock` files, it keeps the library open now and returns `
 `ui.dialog.confirm`) runs `file.importLightroom` with that catalog (no catalog found: it asks for one), which then
 asks where the catalog goes when `settings.lightroomImport` is `"ask"` (next section), and `button:dialogCancel` (`ui.dialog.cancel`) does nothing. A folder that is a LightCraft library (`catalog.snap` / `catalog.log`) always
 opens as one. With no library open (the library problem window) it is an error instead. The engine refuses the same
-places (`EngineError::LightroomCatalog`, so `lightcraft-cli --library` and `mcp --library` too). `library.importLightroom
+places (`EngineError::LightroomCatalog`, so `teststrip-cli --library` and `mcp --library` too). `library.importLightroom
 {status: true}` reports the catalog's `path` after the task ends as well as while it runs.
 
 ### Import Lightroom Catalog: where the catalog goes
@@ -593,11 +590,11 @@ at each read, not every intermediate change.
 The same queries and edits are available through the connected CLI:
 
 ```sh
-lightcraft-cli run --connect 127.0.0.1:7980 library.state photo.inspect develop.controls section=light
-lightcraft-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta=0.1 photo.inspect
+teststrip-cli run --connect 127.0.0.1:7980 library.state photo.inspect develop.controls section=light
+teststrip-cli run --connect 127.0.0.1:7980 develop.adjust control=light.exposure delta=0.1 photo.inspect
 ```
 
-For MCP, use `lightcraft-cli mcp --connect 127.0.0.1:7980`: `command_run` reaches the commands above,
+For MCP, use `teststrip-cli mcp --connect 127.0.0.1:7980`: `command_run` reaches the commands above,
 `list_controls` / `set_develop` provide slider helpers, and `resources/read` polls
 `lightcraft://library`, `lightcraft://photo/active`, `lightcraft://develop/active` and
 `lightcraft://controls` ([mcp.md](mcp.md#resources)). Headless CLI/MCP mode owns a separate engine
@@ -639,15 +636,15 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
   per pixel. Transparent thumbnails and other CPU uploads share the original four-byte pixels.
   A capture expands only the thumbnails its meshes use and reads GPU-resident views on demand.
   The counter excludes temporary capture buffers and GPU storage.
-- **Without any app window:** `lightcraft-cli snapshot` runs a whole app session headlessly.
+- **Without any app window:** `teststrip-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
   or load a graphics driver. `LIGHTCRAFT_GPU=1` does not opt snapshots back into GPU rendering.
   This applies only to the snapshot session: even `--library DIR` leaves the desktop app's saved
   `ui.json` preferences untouched. It answers the same control requests (same handler) from a JSON-lines script:
 
 ```text
-lightcraft-cli snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
-lightcraft-cli snapshot --library DIR --script tour.jsonl -o shot.png
+teststrip-cli snapshot --demo -o grid.png --size 1600x1000 [--scale 2]
+teststrip-cli snapshot --library DIR --script tour.jsonl -o shot.png
 ```
 
 Headless screenshot dimensions must be finite and at least one logical point, with a finite,

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- A darkroom test strip: one small scene (sky, sun, two ridges) printed at five rising exposures.
+       Each band is drawn from its left edge to the end of the strip and the next one covers the rest, so no
+       seam shows between them; at 16 px a band is two whole pixels wide. -->
+  <rect width="512" height="512" rx="112" fill="#0e0e10"/>
+  <g id="exposure-1">
+    <rect x="96" y="64" width="320" height="384" fill="#3c3a39"/>
+    <path d="M96 448L96 275L141 302L192 264L230 294L320 202L384 279L416 256V448Z" fill="#262525"/>
+    <path d="M96 448L96 333L173 383L243 329L320 379L416 317V448Z" fill="#1b1a1a"/>
+  </g>
+  <g id="exposure-2">
+    <rect x="160" y="64" width="256" height="384" fill="#6b6865"/>
+    <circle cx="224" cy="179" r="44" fill="#d4d0c9"/>
+    <path d="M160 448L160 287.8L192 264L230 294L320 202L384 279L416 256V448Z" fill="#3d3b3a"/>
+    <path d="M160 448L160 374.6L173 383L243 329L320 379L416 317V448Z" fill="#242323"/>
+  </g>
+  <g id="exposure-3">
+    <rect x="224" y="64" width="192" height="384" fill="#a3a09a"/>
+    <path d="M224 135A44 44 0 0 1 224 223Z" fill="#f2ede4"/>
+    <path d="M224 448L224 289.3L230 294L320 202L384 279L416 256V448Z" fill="#5e5c59"/>
+    <path d="M224 448L224 343.7L243 329L320 379L416 317V448Z" fill="#323030"/>
+  </g>
+  <g id="exposure-4">
+    <rect x="288" y="64" width="128" height="384" fill="#d7d2cb"/>
+    <path d="M288 448L288 234.7L320 202L384 279L416 256V448Z" fill="#8d8985"/>
+    <path d="M288 448L288 358.2L320 379L416 317V448Z" fill="#484645"/>
+  </g>
+  <g id="exposure-5">
+    <rect x="352" y="64" width="64" height="384" fill="#f4efe6"/>
+    <path d="M352 448L352 240.5L384 279L416 256V448Z" fill="#d6d1ca"/>
+    <path d="M352 448L352 358.3L416 317V448Z" fill="#7f7d79"/>
+  </g>
+</svg>

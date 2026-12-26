@@ -3,6 +3,7 @@
 use super::PrintJob;
 use super::compose::{ImageSettings, PageStyle};
 use super::layout::{Guides, Layout};
+use crate::product::NAME;
 use serde::{Deserialize, Serialize};
 
 /// Layout, image settings, page, guides and job: the whole Print module state.
@@ -156,7 +157,7 @@ impl PrintTemplate {
         }
         match v.get("version").and_then(serde_json::Value::as_u64) {
             Some(1..=FILE_VERSION) => {}
-            Some(n) => return Err(format!("print template file version {n} is not one this version of LightCraft reads (1 to {FILE_VERSION})")),
+            Some(n) => return Err(format!("print template file version {n} is not one this version of {NAME} reads (1 to {FILE_VERSION})")),
             None => return Err("a print template file needs a `version` number".into()),
         }
         let name = clean_name(v.get("name").and_then(serde_json::Value::as_str).ok_or("a print template file needs a `name`")?)?;

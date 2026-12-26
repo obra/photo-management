@@ -114,8 +114,8 @@ Models whose downloads get the same name are downloaded one at a time: while one
 starting another in the same LightCraft session is refused. Separate sessions (the desktop app, the CLI and the MCP server
 running at once) do not know of each other's downloads, and nothing stops them from using the same file.
 
-The models folder is `<config>/models` (`%APPDATA%\LightCraft\models` on Windows, `~/Library/Application Support/LightCraft/models`
-on macOS, `~/.config/lightcraft/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
+The models folder is `<config>/models` (`%APPDATA%\Teststrip\models` on Windows, `~/Library/Application Support/org.teststrip.Teststrip/models`
+on macOS, `~/.config/teststrip/models` on Linux), or `$LIGHTCRAFT_FACE_MODELS`. The desktop app, the CLI and the MCP
 server share it.
 
 ## What is known about the models LightCraft recognises
