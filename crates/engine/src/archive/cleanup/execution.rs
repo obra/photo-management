@@ -752,6 +752,114 @@ mod tests {
         s.flush_log().unwrap();
     }
 
+    fn actual_copy_fixture(tag: &str) -> (crate::trash::Scratch, Session, PathBuf) {
+        let tmp = crate::trash::Scratch::claim(tag);
+        let folder = std::fs::canonicalize(&tmp.0).unwrap();
+        let root = folder.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(root.clone(), false).unwrap();
+        let source = folder.join("camera.png");
+        let im = lightcraft_raster::Rgba8 { width: 16, height: 16, data: vec![[40, 60, 140, 255]; 256] };
+        let mut bytes =
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&im), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        bytes.push(1);
+        std::fs::write(&source, bytes).unwrap();
+        let report = s.execute("library.import", &json!({"paths":[source],"mode":"copy","organize":"flat"})).unwrap();
+        let id = PhotoId(report["imported"][0].as_u64().unwrap());
+        assert_eq!(id, PhotoId(1));
+        let path = PathBuf::from(s.catalog.photo(id).unwrap().library_file().unwrap());
+        s.execute("photo.flag", &json!({"ids":[id.0],"flag":"reject"})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        (tmp, s, path)
+    }
+
+    #[test]
+    fn managed_copy_proof_is_minted_by_publication_and_survives_reopen_with_same_path_copies() {
+        let (_tmp, mut s, path) = actual_copy_fixture("archive-proof-copy");
+        let proof = s.catalog.photo(PhotoId(1)).unwrap().managed_copy.clone().expect("qualified actual managed Copy");
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[1]})).unwrap()["ids"][0].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(copy).unwrap().managed_copy, Some(proof.clone()));
+        s.execute("photo.flag", &json!({"ids":[copy.0],"flag":"reject"})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let root = path.parent().unwrap().parent().unwrap().to_path_buf();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy, Some(proof));
+        let key = prepared(&mut s);
+        execute(&mut s, &key).unwrap();
+        assert!(!path.exists());
+        put_back(&mut s, &key).unwrap();
+        assert!(path.exists());
+        // The receipt proves recovery, but no automatic fresh Copy publication was minted.
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn managed_copy_proof_refuses_different_path_and_same_path_replacement_with_matching_mtime_size() {
+        use std::io::{Seek, SeekFrom};
+        let (_tmp, mut s, old) = actual_copy_fixture("archive-proof-replace");
+        let metadata = std::fs::metadata(&old).unwrap();
+        let new = old.with_file_name("new.png");
+        std::fs::copy(&old, &new).unwrap();
+        let mut replacement = std::fs::OpenOptions::new().write(true).open(&new).unwrap();
+        replacement.seek(SeekFrom::End(-1)).unwrap();
+        replacement.write_all(&[2]).unwrap();
+        replacement.set_modified(metadata.modified().unwrap()).unwrap();
+        drop(replacement);
+        assert_eq!(std::fs::metadata(&new).unwrap().len(), metadata.len());
+        assert_eq!(std::fs::metadata(&new).unwrap().modified().unwrap(), metadata.modified().unwrap());
+        s.commit(
+            "test path mutation",
+            Op::Relink {
+                id: PhotoId(1),
+                source: Source::File { path: new.to_string_lossy().into_owned() },
+                file_name: "new.png".into(),
+                format: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let backup = old.with_file_name("retained-original.png");
+        std::fs::rename(&old, &backup).unwrap();
+        std::fs::rename(&new, &old).unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(old.exists() && backup.exists());
+    }
+
+    #[test]
+    fn legacy_general_file_facts_never_qualify_managed_quarantine() {
+        let tmp = crate::trash::Scratch::claim("archive-proof-legacy");
+        let root = std::fs::canonicalize(&tmp.0).unwrap().join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(root.clone(), false).unwrap();
+        let path = root.join("Originals").join("legacy.jpg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"disposable legacy fixture").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "legacy.jpg", "JPEG", 20, 20, "fixture");
+        p.flag = Flag::Reject;
+        p.file_size = m.len();
+        p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
+        s.commit("fixture legacy facts", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(path.exists());
+    }
+
     #[test]
     fn pending_xmp_blocks_quarantine_and_receipt_fences_automatic_mirror_until_put_back() {
         let (_tmp, mut s, path) = fixture();
