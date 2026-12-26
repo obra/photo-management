@@ -199,6 +199,7 @@ struct Snapshot {
     captured: Option<String>,
     bracket: bool,
     save_problem: Option<String>,
+    stack_updates_ready: bool,
 }
 #[derive(Clone)]
 struct Frame {
@@ -253,6 +254,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         captured: all.first().and_then(|id| app.session.catalog.photo(PhotoId(*id))).and_then(|p| p.captured.clone()),
         bracket: run.stops().why(stop as usize) == lightcraft_cull::stops::Why::Bracket,
         save_problem: cull.save_problem(),
+        stack_updates_ready: cull.stack_updates_ready(),
     })
 }
 pub(crate) fn target(app: &LightcraftApp) -> Option<Target> {
@@ -266,7 +268,10 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     let old = app.session.cull_run.as_ref().map(|r| r.serial);
     let mut params = if p.is_object() { p.clone() } else { json!({}) };
     params["observedOnly"] = json!(true);
-    let response = app.run("cull.start", params)?;
+    // Returning to Cull must show its explicit restart offer for a stale
+    // legacy grouping, rather than silently replacing the run or bouncing to Grid.
+    let stale = params["restart"] != true && app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog));
+    let response = if stale { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
     let serial = response["run"].as_u64().unwrap_or_default();
     let hints = app.ui.settings.cull_key_hints;
     app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
@@ -289,7 +294,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(r) => {
             app.cull_view.message = None;
-            if target(app) != before {
+            if target(app) != before || id == "cull.refreshStacks" {
                 app.cull_view.displayed_ready = false;
                 app.cull_view.displayed = None;
             }
@@ -330,14 +335,21 @@ fn source_mismatch(app: &LightcraftApp) -> bool {
     let Some(run) = app.session.cull_run.as_ref() else {
         return false;
     };
+    let s = &app.session;
+    if !run.pair_scope_matches(&s.catalog) {
+        return true;
+    }
     let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
-        return false;
+        return true;
     };
     if source.get("source").is_none() {
         return false;
     }
-    let s = &app.session;
-    source != json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
+    let mut current = json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow});
+    if s.catalog.settings().pairs {
+        current["pairMode"] = json!(true);
+    }
+    source != current
 }
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     if source_mismatch(app) {
@@ -443,7 +455,7 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
 
 pub(crate) fn commit_return(app: &mut LightcraftApp) {
     if source_mismatch(app) {
-        let _ = enter(app, &json!({"sourceOnly":true}));
+        let _ = enter(app, &json!({"sourceOnly":true,"restart":true}));
         return;
     }
     match app.cull_view.mode {
@@ -527,10 +539,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         app.cull_view.displayed_ready = false;
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            ui.heading(tr("Source or filters changed"));
+            let pairing_changed = app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog));
+            ui.heading(tr(if pairing_changed { "Exposure grouping changed" } else { "Source or filters changed" }));
             ui.label(tr("Start a run from the new source. Your previous decisions are kept."));
             if button(ui, "Cull this source", "Start a new run (Return)") {
-                let _ = enter(app, &json!({"sourceOnly":true}));
+                let _ = enter(app, &json!({"sourceOnly":true,"restart":true}));
             }
             if button(ui, "Back to grid", "Return to the library") {
                 app.cull_view.mode = Mode::Stage;
@@ -554,7 +567,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
-    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 46.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
+    let header_height = 46.0 + if s.save_problem.is_some() { 22.0 } else { 0.0 } + if s.stack_updates_ready { 36.0 } else { 0.0 };
+    egui::Panel::top("cull-header").exact_size(header_height).frame(frame).show(ui, |ui| header(app, ui, &s));
     if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
         match app.cull_view.mode {
             Mode::Start => start_card(app, ui, &s),
@@ -565,10 +579,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     } else if app.cull_view.mode == Mode::Board {
         board::show(app, ui);
     } else {
-        egui::Panel::bottom("cull-bottom")
-            .exact_size(if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 })
-            .frame(frame)
-            .show(ui, |ui| bottom(app, ui, &s));
+        let base_dock = if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 };
+        // Only a paired exposure adds a dock row. Budget its actual small-text
+        // height and the inter-row gap rather than clipping the progress/actions.
+        let companion_row = if companion_decisions(app, PhotoId(s.target.photo)).is_some() {
+            ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0
+        } else {
+            0.0
+        };
+        egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
         // windows, reducing the actual canvas to roughly half the window.
@@ -665,6 +684,14 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
         });
     });
+    if s.stack_updates_ready {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Stack updates ready")).color(selection_color(ui.ctx())).strong());
+            if control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false) {
+                action(app, "cull.refreshStacks", json!({}));
+            }
+        });
+    }
     if let Some(problem) = &s.save_problem {
         ui.add(egui::Label::new(RichText::new(problem).color(t.caution)).truncate()).on_hover_text(problem);
     }
@@ -964,6 +991,13 @@ fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, prima
 }
 fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
     ui.menu_button(tr("More"), |ui| {
+        if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready())
+            && release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
+                .clicked()
+        {
+            action(app, "cull.refreshStacks", json!({}));
+            ui.close();
+        }
         for (id, text) in [
             ("cullView.pick", "Pick"),
             ("cullView.reject", "Reject"),
@@ -1013,11 +1047,26 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
         }
     });
 }
+fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
+    let catalog = &app.session.catalog;
+    let companions = catalog.companions(id);
+    let raw = catalog.photo(id)?;
+    (!companions.is_empty())
+        .then(|| companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
+}
+
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 5.0;
     let roomy = ui.available_width() >= 1150.0;
     stop_strip(app, ui, s);
+    if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
+        let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
+        let response = ui
+            .label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label }))
+            .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
+        crate::widgets::register_response("cull:companions", response.rect, &response);
+    }
     ui.horizontal(|ui| {
         let keep = if s.bracket { "Keep bracket" } else { "Keep" };
         let armed = app.cull_view.armed == Some(s.target);

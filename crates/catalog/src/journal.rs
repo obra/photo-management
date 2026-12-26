@@ -1457,6 +1457,11 @@ impl Journal {
             }
         }
         if report.created {
+            // An explicit new-library policy, not the deserialization default:
+            // existing snapshots with omitted settings retain exact-file action scope.
+            let mut settings = *catalog.settings();
+            settings.pairs = true;
+            catalog.apply(Op::SetLibrarySettings { settings })?;
             // tiny: written directly, not counted as a compaction
             let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
             match j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {

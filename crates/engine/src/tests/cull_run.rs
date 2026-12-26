@@ -72,6 +72,114 @@ fn picks_and_rejects_are_synced_and_frozen_membership_does_not_include_new_photo
 }
 
 #[test]
+fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewriting_decisions() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    let initial = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(initial["counts"]["stops"], 3);
+    assert_eq!(initial["stackUpdatesReady"], false);
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let here = call(&mut s, "cull.state", json!({}))["photo"].clone();
+    let outside = add(&mut s, 4, "2026-05-01T10:00:12");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], false, "unrelated new photo does not stale the run");
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look), (c, look), (outside, look)]);
+    assert_eq!(s.catalog.stops().frames(0), &[a.0, b.0, c.0, outside.0]);
+    let survey = call(&mut s, "cull.survey", json!({"pause":true}));
+    assert_eq!(survey["stackUpdatesReady"], true, "the survey response exposes its own stack update check");
+    assert_eq!(survey["counts"]["stops"], 3, "no unsolicited scope change");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    let commits = s.commits();
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]}));
+    assert_eq!(refreshed["photo"], here, "keep the current photo");
+    assert_eq!(refreshed["counts"]["stops"], 1);
+    assert_eq!(refreshed["stackUpdatesReady"], false);
+    assert_eq!(refreshed["counts"]["photos"], 3, "never expand frozen membership");
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(s.commits(), commits, "no catalog edits");
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert_eq!(flag(&s, outside), Flag::None);
+    assert!(s.execute("cull.refreshStacks", &json!({"run":0})).is_err());
+}
+
+#[test]
+fn a_latched_update_that_returns_to_the_original_partition_is_a_safe_noop() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    s.catalog.remove_look_hash(b);
+    assert_eq!(s.catalog.stops().len(), 2);
+    let before = call(&mut s, "cull.state", json!({}));
+    // Do not scan the entire run for every new survey batch once we've
+    // announced an update. Revalidate the current partition when clicked.
+    assert_eq!(before["stackUpdatesReady"], true);
+    let commits = s.commits();
+    let after = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(after["stackUpdatesReady"], false);
+    assert_eq!(after["photo"], before["photo"]);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(s.commits(), commits);
+    assert_eq!(flag(&s, a), Flag::Pick);
+}
+
+#[test]
+fn a_measured_split_is_allowed_after_missing_fingerprints_become_available() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    let initial = call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+    assert_eq!(initial["why"], "lookAlike");
+    s.catalog.remove_look_hash(b);
+    assert_eq!(s.catalog.stops().len(), 2);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], false);
+    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
+    // The live partition can stay identical as a missing measurement becomes
+    // a real dissimilar measurement. Check the fingerprint revision too.
+    s.catalog.add_look_hashes(&[(b, !look)]);
+    assert_eq!(s.catalog.stops().len(), 2);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["counts"]["stops"], 2);
+    assert_eq!(refreshed["photo"], initial["photo"]);
+}
+
+#[test]
+fn refreshing_during_temporary_removal_cannot_lose_a_frozen_member() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    s.commit("remove temporarily", Op::RemovePhoto { id: c }).unwrap();
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 2);
+    assert_eq!(state["stackUpdatesReady"], false);
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("removed"), "{error}");
+    call(&mut s, "edit.undo", json!({}));
+    let restored = call(&mut s, "cull.state", json!({}));
+    assert_eq!(restored["counts"]["photos"], 3);
+    assert_eq!(restored["stackUpdatesReady"], true);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["counts"]["photos"], 3);
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert!(s.cull_run.as_ref().unwrap().run().stops().position(c.0).is_some());
+}
+
+#[test]
 fn a_scope_with_no_shown_frames_cannot_change_a_flag() {
     let (mut s, [a, b, c, d]) = fixture();
     call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
@@ -149,6 +257,56 @@ fn add_persisted(s: &mut Session, n: usize, when: &str) -> PhotoId {
     id
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refreshed_stacks_and_current_place_survive_reopen() {
+    let dir = super::TestDir::new("cull-refresh-reopen");
+    let root = &*dir;
+    let (a, b, c, d);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T10:00:04");
+        c = add_persisted(&mut s, 3, "2026-05-01T10:01:00");
+        d = add_persisted(&mut s, 4, "2026-05-01T10:01:04");
+        s.persist().unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+        call(&mut s, "cull.pick", json!({"photo":a.0}));
+        let look = 0xaaaa_aaaa_aaaa_aaaa;
+        s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+        let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+        assert_eq!(refreshed["photo"], b.0);
+        assert_eq!(refreshed["counts"]["stops"], 3);
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(root, false).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["photo"], b.0);
+    assert_eq!(state["counts"]["stops"], 3);
+    assert_eq!(state["stackUpdatesReady"], false, "cold fingerprints must not offer a false split");
+    assert_eq!(s.catalog.stops().len(), 4);
+    let commits = s.commits();
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Wait"), "{error}");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["stops"], 3);
+    assert_eq!(s.commits(), commits);
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look), (c, !look), (d, !look)]);
+    assert_eq!(s.catalog.stops().len(), 2);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["counts"]["stops"], 2);
+    assert_eq!(refreshed["photo"], b.0);
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(s.commits(), commits);
+    assert_eq!(state["counts"]["picked"], 1);
+    assert_eq!(flag(&s, a), Flag::Pick);
+    s.close_library().unwrap();
+}
+
 #[test]
 fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     let (mut s, [a, b, c, d]) = fixture();
@@ -157,7 +315,14 @@ fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     assert_eq!(summary["undecided"], 3);
     let result = call(&mut s, "backlog.sitting", json!({"minutes":1}));
     assert_eq!(result["sitting"]["photos"], 3);
-    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["stackUpdatesReady"], false);
+    let source: Value = serde_json::from_str(s.cull_run.as_ref().unwrap().source_key()).unwrap();
+    assert!(source["namedSource"].as_str().unwrap().starts_with("sitting:"));
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Timed sittings"), "{error}");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"], state["counts"]);
     assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
@@ -415,6 +580,45 @@ fn source_only_run_waits_for_pending_query_without_stale_flags() {
     assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
+#[test]
+fn stack_refresh_refuses_to_drop_a_jpeg_when_its_raw_companion_arrives_late() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let mut s = Session::new();
+    let jpeg = s.catalog.alloc_photo_id();
+    let raw = s.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, name, format, 6000, 4000, "2026-05-01T10:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image)) },
+            ],
+        })
+        .unwrap();
+    let started = call(&mut s, "cull.start", json!({"ids":[jpeg.0]}));
+    assert_eq!(started["photo"], jpeg.0);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "IMG_0001.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert!(s.catalog.photo(jpeg).unwrap().in_library());
+    assert!(s.catalog.stops().position(jpeg.0).is_none());
+    let commits = s.commits();
+    // Check the partition-level guard independently of any stale-source
+    // command guard, so a future internal caller also cannot drop a member.
+    let problem = s.refresh_cull_stacks().unwrap_err().to_string();
+    assert!(problem.contains("membership"), "{problem}");
+    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
+    let run = s.cull_run.as_ref().unwrap().run();
+    assert_eq!(run.staged(), Some(jpeg.0));
+    assert_eq!(run.stops().all(), &[jpeg.0]);
+    assert_eq!(s.commits(), commits);
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+}
+
 /// Both grid and run use the same exposure lead, preserving discrepant
 /// companion ratings on undo and mirroring an explicit cull decision once.
 #[test]
@@ -456,6 +660,190 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     assert_eq!(s.commits(), before + 1);
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+}
+
+#[test]
+fn unlinked_paired_exposures_are_left_open_by_implicit_stage_and_board_rejects() {
+    use lightcraft_catalog::MediaKind;
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert!(!s.catalog.settings().pairs);
+    assert_eq!(s.catalog.companion_of(b), Some(raw));
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(state["plan"]["rejected"], json!([c.0]));
+    assert_eq!(state["plan"]["leftOut"], json!([raw.0]));
+    let result = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(result["rejected"], json!([c.0]));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::None));
+    assert_eq!(result["counts"]["rejected"], 1);
+    call(&mut s, "edit.undo", json!({}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"restart":true}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    let frames = board["rows"][0]["frames"].clone();
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[a.0]}]}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Pick, Flag::Reject));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::None));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["rejected"], 1);
+}
+
+#[test]
+fn late_hidden_companion_pick_is_synced_and_not_rejected_by_sibling_commit() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    photo.kind = MediaKind::Raw;
+    photo.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(photo) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(b), Some(raw));
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["photo"], a.0);
+    // A file-level update (e.g. sidecar/replay) only names the hidden JPEG.
+    s.commit("External companion pick", Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["plan"]["alsoKept"], json!([raw.0]));
+    let result = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(result["rejected"], json!([c.0]));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::Pick));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::Pick));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(flag(&s, b), Flag::None);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 0);
+    call(&mut s, "edit.redo", json!({}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 1);
+
+    // Mixed Reject + None is undecided, not permission to overwrite either
+    // file on an implicit stage or board decision.
+    call(&mut s, "edit.undo", json!({}));
+    s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["plan"]["rejected"], json!([c.0]));
+    assert_eq!(state["plan"]["leftOut"], json!([raw.0]));
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
+    call(&mut s, "edit.undo", json!({}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"restart":true}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    let frames = board["rows"][0]["frames"].clone();
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    let outcome = call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[raw.0]}]}));
+    assert_eq!(outcome["leftAlone"], json!([0]));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[a.0]}]}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Pick, Flag::Reject));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn late_raw_cannot_expand_frozen_jpeg_scope_even_after_reopen() {
+    use lightcraft_catalog::MediaKind;
+    let dir = crate::tests_xmp::temp_dir("late-raw-cull");
+    let (jpeg, raw, serial);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        call(&mut s, "library.pairs", json!({"on":true}));
+        jpeg = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        let state = call(&mut s, "cull.start", json!({"sourceOnly":true}));
+        assert_eq!(state["photo"], jpeg.0);
+        serial = state["run"].clone();
+        raw = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0001.NEF".into() }, "IMG_0001.NEF", "NEF", 40, 30, "2026-05-01T10:00:00");
+        p.kind = MediaKind::Raw;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        s.commit("Import matching RAW", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+        assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+        assert!(s.execute("cull.commit", &json!({"run":serial,"photo":jpeg.0})).is_err());
+        assert!(s.execute("cull.reject", &json!({"run":serial,"photo":jpeg.0})).is_err());
+        assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+        assert!(s.execute("cull.start", &json!({"sourceOnly":true})).is_err());
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":serial,"photo":jpeg.0})).is_err());
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+    let fresh = call(&mut s, "cull.start", json!({"sourceOnly":true,"restart":true}));
+    assert_ne!(fresh["run"], serial);
+    assert_eq!(fresh["photo"], raw.0);
+    assert_eq!(fresh["counts"]["photos"], 1);
+    assert!(s.execute("cull.reject", &json!({"run":serial,"photo":jpeg.0})).is_err());
+    call(&mut s, "cull.commit", json!({"run":fresh["run"],"photo":raw.0}));
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::Pick, Flag::Pick));
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn late_jpeg_cannot_join_existing_frozen_raw_decision_scope() {
+    use lightcraft_catalog::MediaKind;
+    let mut s = Session::new();
+    call(&mut s, "library.pairs", json!({"on":true}));
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0001.NEF".into() }, "IMG_0001.NEF", "NEF", 40, 30, "2026-05-01T10:00:00");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:00".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let old = call(&mut s, "cull.start", json!({"ids":[raw.0]}));
+    let jpeg = add(&mut s, 1, "2026-05-01T10:00:00");
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":old["run"],"photo":raw.0})).is_err());
+    assert!(s.execute("cull.reject", &json!({"run":old["run"],"photo":raw.0})).is_err());
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+    let fresh = call(&mut s, "cull.start", json!({"ids":[raw.0],"restart":true}));
+    assert_eq!(fresh["counts"]["photos"], 1);
+    call(&mut s, "cull.reject", json!({"run":fresh["run"],"photo":raw.0}));
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::Reject, Flag::Reject));
+}
+
+#[test]
+fn sitting_and_legacy_named_runs_refuse_stale_pairing_commands() {
+    let (mut s, [a, _, _, _]) = fixture();
+    call(&mut s, "backlog.sitting", json!({"minutes":30.0}));
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["active"], true);
+    let serial = state["run"].clone();
+    call(&mut s, "library.pairs", json!({"on":true}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.reject", &json!({"run":serial})).is_err());
+    call(&mut s, "backlog.sitting", json!({"minutes":30.0}));
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["active"], true);
+    assert_ne!(state["run"], serial);
+    assert!(s.execute("cull.reject", &json!({"run":serial})).is_err());
+    // Previously saved named runs did not persist their pairing mode. Refuse
+    // mutations rather than guessing the membership's mode in either setting.
+    s.cull_run.as_mut().unwrap().source = "sitting:30".into();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.reject", &json!({})).is_err());
+    call(&mut s, "library.pairs", json!({"on":false}));
+    assert!(s.execute("cull.reject", &json!({})).is_err());
+    assert_eq!(flag(&s, a), Flag::None);
 }
 
 #[test]

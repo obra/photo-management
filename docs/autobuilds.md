@@ -30,6 +30,26 @@ may reject the bundle. Do not bypass security controls.
 Linux compatibility depends on the runner's glibc and installed runtime libraries; older
 Linux and macOS deployment minimum are unqualified.
 
+## First trial after extracting the archive
+
+From a terminal in the extracted platform folder, start a fresh in-memory session:
+
+```sh
+# macOS Apple silicon
+open -n "./Teststrip.app" --args --memory
+
+# Linux x86-64
+./teststrip --memory
+```
+
+Use the command for your platform rather than launching the app normally for the first trial.
+A normal launch can use the `TESTSTRIP_LIBRARY` environment setting or reopen the last library.
+The `--memory` option starts a nonpersistent catalog with procedural demo photos and avoids
+opening a previous catalog; do not pass personal files or folders. Quit to discard the session.
+If macOS blocks the ad-hoc-signed app, do not bypass OS security controls. These commands
+describe the intended launch; actual native graphical startup of the autobuild artifacts
+has not yet been tested.
+
 ## Trigger and resources
 
 The workflow runs on a push to main or manual Actions dispatch in this repository

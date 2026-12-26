@@ -157,6 +157,13 @@ impl Catalog {
         self.kept.stops.lock().look_revision
     }
 
+    /// Whether all supplied photographs have a currently loaded visual
+    /// fingerprint. An absent fingerprint is not evidence of dissimilarity.
+    pub fn has_look_hashes(&self, ids: impl IntoIterator<Item = PhotoId>) -> bool {
+        let state = self.kept.stops.lock();
+        ids.into_iter().all(|id| state.hashes.contains_key(&id))
+    }
+
     /// The stop of a photo in [`Catalog::stops`]; `None` for a photo the library doesn't show.
     pub fn stop_of(&self, id: PhotoId) -> Option<usize> {
         self.stops().stop_of(id.0)

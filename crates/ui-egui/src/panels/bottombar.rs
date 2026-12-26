@@ -134,8 +134,12 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let rating = active.as_ref().map(|p| p.rating).unwrap_or(0);
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
         let mut params = json!({"rating": r});
-        crate::panels::compare::target_active(app, &mut params);
-        let _ = app.run("photo.rate", params);
+        match crate::panels::compare::target_active(app, &mut params) {
+            Ok(()) => {
+                let _ = app.run("photo.rate", params);
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
     }
     pill_ui.add_space(6.0);
     let flag = active.as_ref().map(|p| p.flag).unwrap_or_default();
@@ -190,8 +194,12 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
             && crate::panels::compare::culling(app) == culling
         {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
-            crate::panels::compare::target_active(app, &mut params);
-            let _ = app.run("photo.flag", params);
+            match crate::panels::compare::target_active(app, &mut params) {
+                Ok(()) => {
+                    let _ = app.run("photo.flag", params);
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
         }
     }
     // copy / paste settings

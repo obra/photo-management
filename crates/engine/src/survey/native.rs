@@ -315,7 +315,13 @@ fn queue(s: &mut Session, mut w: Want, first: bool) {
     if w.edge <= THUMB_EDGE && s.survey.thumbs.peek(&w.id).is_some_and(|(pk, _)| *pk == k) {
         return;
     }
+    // A warm picture/read created while the detector was missing is not a completed face read.
+    // Once a detector is available, allow the same decision-sized work to upgrade those readings.
+    let needs_faces = w.edge > THUMB_EDGE
+        && s.survey.detector.is_some()
+        && s.survey.resources.as_ref().and_then(|r| r.store.get(w.id, k)).is_some_and(|e| e.faces == Faces::NotAnalyzed);
     if let Some((pk, pic)) = s.survey.pictures.peek(&w.id)
+        && !needs_faces
         && *pk == k
         && (pic.quality != Quality::StandIn
             && (pic.image.width.max(pic.image.height)
@@ -592,17 +598,25 @@ fn collect(s: &mut Session) {
                         s.survey.frames.insert(done.id, (done.key, frame), 2 << 20);
                     }
                 }
+                // A failed persistence attempt can leave the old NotAnalyzed entry in the
+                // store even with a valid, non-stand-in picture. Keep its bounded per-key
+                // cooldown: otherwise warm priority would repeat face detection every tick.
+                let incomplete_faces = product.error.is_some()
+                    && s.survey.detector.is_some()
+                    && s.survey.resources.as_ref().and_then(|r| r.store.get(done.id, done.key)).is_some_and(|e| e.faces == Faces::NotAnalyzed);
                 if let Some(error) = product.error {
                     if stand_in {
                         retry_offline(s, &error);
-                        s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
                         s.survey.failed += 1;
+                    }
+                    if stand_in || incomplete_faces {
+                        s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
                     }
                     s.survey.last_error = Some(error);
                 }
                 s.survey.completed += 1;
                 s.survey.decoded += u64::from(product.decoded);
-                if !stand_in {
+                if !stand_in && !incomplete_faces {
                     s.survey.errors.remove(&done.id);
                 }
                 if done.class == Class::Run {
@@ -677,10 +691,20 @@ impl Session {
         self.survey.shared_faces.insert(id, (key(p), faces), cost);
     }
 
+    /// The user has installed the detector. Recheck it on the next paced survey/cull
+    /// tick instead of retaining a cached "not installed" for the rest of the session.
+    pub(crate) fn survey_detector_installed(&mut self) {
+        self.survey.detector_checked = false;
+        self.survey.detector_error = None;
+    }
+
     pub fn survey_prioritize(&mut self, warm: &[PhotoId], visible: &[PhotoId]) {
         follow(self);
         if self.survey.resources.is_none() {
             return;
+        }
+        if !warm.is_empty() {
+            detector(self);
         }
         self.survey.warm = warm.iter().copied().take(MAX_QUEUED).collect();
         let new: HashSet<Hash128> = self.survey.warm.iter().filter_map(|id| self.catalog.photo(*id)).map(|p| cache_key(key(p), Kind::Cull)).collect();
@@ -1214,6 +1238,56 @@ mod tests {
         assert_eq!(s.survey_of(id)["status"], "measured");
         assert_eq!(s.survey.decoded, 1);
         s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_already_warm_whole_photo_read_gains_faces_after_a_detector_is_available() {
+        let dir = crate::tests_xmp::temp_dir("survey-face-upgrade");
+        let original = dir.join("original.jpg");
+        fixture(&original, 7);
+        let mut s = Session::new().with_fs();
+        let model_dir = dir.join("models");
+        s.face_models_dir = Some(model_dir.clone());
+        s.execute("library.import", &json!({"paths":[original],"mode":"add"})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let revision = s.catalog.revision;
+        s.survey_scan(Some(vec![id]), true).unwrap();
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        assert!(s.survey.pictures.peek(&id).is_some());
+        assert!(s.survey.frames.peek(&id).is_some());
+        assert_eq!(s.survey_of(id)["faces"], "notAnalyzed");
+        let home = model_dir.join(lightcraft_faces::known::YUNET_ID);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("model.onnx"), lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
+        std::fs::write(home.join("face-model.json"), b"{}").unwrap();
+        // The source stays available even if the derived store is temporarily offline.
+        // Preserve the warm whole-photo reading and retry after the normal cooldown,
+        // never burn a CPU core redoing detection on every render tick.
+        let connected = Arc::new(AtomicBool::new(false));
+        let gate = connected.clone();
+        s.survey.resources.as_ref().unwrap().store.set_gate(Arc::new(move || gate.load(Ordering::Acquire)));
+        s.survey_detector_installed();
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        assert_eq!(s.survey_of(id)["faces"], "notAnalyzed");
+        assert!(s.survey.errors.contains_key(&id));
+        let done = s.survey.completed;
+        for _ in 0..5 {
+            s.survey_prioritize(&[id], &[]);
+            assert!(s.survey.pending.is_empty());
+            s.survey_pump(false);
+        }
+        assert_eq!(s.survey.completed, done);
+        connected.store(true, Ordering::Release);
+        s.survey.errors.get_mut(&id).unwrap().2 = Instant::now() - std::time::Duration::from_secs(31);
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        assert_eq!(s.survey_of(id)["faces"], "analyzed");
+        assert!(!s.survey.errors.contains_key(&id));
+        assert_eq!(s.catalog.revision, revision);
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }

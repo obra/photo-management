@@ -431,7 +431,7 @@ impl Term {
                 let in_file = |p: &Photo| contains_lowered(&p.file_name, word) || contains_lowered(&p.format, word);
                 hay.contains(word) || (can_be_of_a_companion(word) && cat.any_file(p, in_file))
             }
-            Term::Flag(flags) => flags.contains(&p.flag),
+            Term::Flag(flags) => flags.contains(&cat.exposure_flag_of(p)),
             Term::Label(names) => labels(names, cat).contains(&p.label),
             Term::Kind(kinds) => kinds.iter().any(|kind| kind.is_of(p, cat)),
             Term::Edited(edited) => p.is_edited() == *edited,

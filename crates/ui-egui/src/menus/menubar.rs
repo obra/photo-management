@@ -1275,9 +1275,9 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
             | "photo.decreaseFlag"
     );
     if culling_cmd {
-        crate::panels::compare::target_active(app, &mut params);
+        crate::panels::compare::target_active(app, &mut params)?;
     }
-    if id == "photo.delete" && crate::menus::confirm_delete(app) {
+    if id == "photo.delete" && crate::menus::confirm_delete_for(app, &params) {
         return Ok(Value::Null);
     }
     // Open Recent Library: the window says which library is opening before it does (#2718)
@@ -1347,7 +1347,10 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 /// restore, a photo that can't be copied, a Locate Missing File… while another photo's file dialog is open): their
 /// refusal is shown instead of doing nothing.
 fn says_why_it_refused(id: &str) -> bool {
-    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "file.backupLibrary" | "file.restoreLibrary")
+    matches!(
+        id,
+        "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "photo.locateGroup" | "file.backupLibrary" | "file.restoreLibrary"
+    )
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].

@@ -39,9 +39,6 @@ fn agree(raw: &Photo, other: &Photo) -> bool {
 
 /// Each companion with its raw, found by comparing every photo with every other.
 fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
-    if !c.settings().pairs {
-        return BTreeMap::new();
-    }
     let tags = |p: &Photo| c.columns().tags_at(c.columns().row_of(p.id).unwrap());
     let key = |p: &Photo| {
         let Source::File { path } = &p.source else { return None };
@@ -135,9 +132,12 @@ fn a_raw_and_its_jpeg_are_one_photo() {
     let album = Filter { album: Some(AlbumId(1)), ..Default::default() };
     assert_eq!((c.query(&album, &by_hand), c.album_count(AlbumId(1))), (ids(&[4, 1, 3]), 3));
 
-    // turned off they are two
+    // Turning off linked gestures does not split the exposure in any browser or search.
     c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: false, ..Default::default() } }).unwrap();
-    assert_eq!((shown(&c, ""), c.companion_of(PhotoId(2))), (vec![1, 2, 3, 4], None));
+    assert!(!c.settings().pairs);
+    assert_eq!((shown(&c, ""), c.companion_of(PhotoId(2))), (vec![1, 3, 4], Some(PhotoId(1))));
+    assert_eq!(shown(&c, "dsc_1.jpg"), [1]);
+    assert_eq!((c.query(&album, &by_hand), c.album_count(AlbumId(1))), (ids(&[4, 1, 3]), 3));
 }
 
 /// A file is never hidden that could be a photo of its own.
@@ -154,6 +154,7 @@ fn what_is_not_of_one_press_is_not_a_pair() {
     assert_eq!(with(&|p| p.captured = Some("2016-05-14T10:00:07".into())), 2, "of another time");
     assert_eq!(with(&|p| (p.width, p.height) = (4000, 4000)), 2, "cropped");
     assert_eq!(with(&|p| p.format = "TIFF".into()), 2, "an export");
+    assert_eq!(with(&|p| p.format = "HEIF".into()), 1, "a camera HEIF companion");
     assert_eq!(with(&|p| p.source = Source::File { path: "/other/DSC_1.JPG".into() }), 2, "in another folder");
     assert_eq!(shown(&library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG"), file(3, "dsc_1.nef")]), "").len(), 3, "two raws of one name");
 }
@@ -172,13 +173,16 @@ fn a_list_follows_the_pairs() {
     assert_eq!(list.photos().len(), 40);
 }
 
-/// Until engine gestures carry companions, creating a library must not hide a JPEG.
+/// The old omitted gesture policy must not prevent visual exposure grouping.
 #[test]
-fn a_new_library_shows_both_files() {
+fn unconfigured_catalog_always_groups_exposures() {
     let mut c = Catalog::new();
     c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(file(1, "DSC_1.NEF")) }, Op::AddPhoto { photo: Box::new(file(2, "DSC_1.JPG")) }] })
         .unwrap();
-    assert_eq!(shown(&c, ""), vec![1, 2]);
+    assert!(!c.settings().pairs, "unconfigured catalogs preserve the old action scope");
+    assert_eq!(shown(&c, ""), vec![1]);
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    assert_eq!(c.photos().count(), 2, "both physical originals remain");
 }
 
 /// The independent oracle treats a missing year just like a missing capture time.
@@ -189,6 +193,26 @@ fn a_year_zero_alone_does_not_rule_out_a_pair() {
     let c = library(vec![raw, file(2, "DSC_1.JPG")]);
     pairs_agree(&c).unwrap();
     assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+}
+
+/// A brand-new journal defaults to grouped exposures, but the old omitted settings
+/// in an already existing catalog must still deserialize as off.
+#[test]
+fn only_new_journals_start_with_pairs_enabled() {
+    let store = MemStore::new();
+    let (journal, fresh, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert!(report.created && fresh.settings().pairs);
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(store)).unwrap();
+    assert!(!report.created && reopened.settings().pairs);
+
+    let mut legacy = MemStore::new();
+    let ordinary = Catalog::new();
+    let snapshot =
+        format!(r#"{{"format":"{}","version":{},"seq":0,"catalog":{}}}"#, crate::journal::FORMAT, crate::journal::VERSION, ordinary.to_snapshot());
+    Store::write_atomic(&mut legacy, "catalog.snap", snapshot.as_bytes()).unwrap();
+    let (_, reopened, report) = Journal::open(Box::new(legacy)).unwrap();
+    assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to widen gestures");
 }
 
 /// Both the journal replay and the compacted catalog must retain an explicit library choice.
@@ -230,4 +254,66 @@ fn a_companion_touch_also_names_its_shown_photo() {
     let before = c.revision;
     c.apply(Op::SetLensChecked { id: PhotoId(2), checked: "probe".into() }).unwrap();
     assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
+}
+
+/// The display flag describes an exposure, never overwrites an original.
+#[test]
+fn mixed_companions_have_conservative_exposure_flags() {
+    let raw = PhotoId(1);
+    let jpeg = PhotoId(2);
+    let mut c = Catalog::new();
+    let mut r = file(1, "same.NEF");
+    let mut j = file(2, "same.JPG");
+    r.flag = Flag::Reject;
+    j.flag = Flag::Pick;
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(r) }, Op::AddPhoto { photo: Box::new(j) }] }).unwrap();
+    assert!(!c.settings().pairs);
+    let f = |flag| Filter { flag: Some(flag), ..Default::default() };
+    let sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    let mut listing = Listing::of(&c, f(Flag::Pick), sort, false);
+    for (other, expected, search) in [
+        (Flag::Pick, Flag::Pick, "picks"),
+        (Flag::None, Flag::None, "undecided"),
+        (Flag::Reject, Flag::Reject, "rejects"),
+        (Flag::Pick, Flag::Pick, "picks"),
+    ] {
+        c.apply(Op::SetFlag { id: jpeg, flag: other }).unwrap();
+        listing.refresh(&c, None);
+        assert_eq!(c.exposure_flag(raw), expected);
+        assert_eq!(c.exposure_flag(jpeg), expected);
+        assert_eq!(c.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(c.photo(jpeg).unwrap().flag, other);
+        assert_eq!(shown(&c, search), vec![1]);
+        for flag in [Flag::Pick, Flag::None, Flag::Reject] {
+            let matches = if flag == expected { vec![raw] } else { vec![] };
+            assert_eq!(c.query(&f(flag), &sort), matches);
+            assert_eq!(c.count(&Filter { flags: vec![flag], ..Default::default() }), matches.len());
+        }
+        let expected_listing = if expected == Flag::Pick { vec![raw] } else { Vec::new() };
+        assert_eq!(listing.photos().as_slice(), expected_listing.as_slice());
+        let counts = c.library_counts();
+        assert_eq!((counts.total, counts.picks, counts.rejects), (1, usize::from(expected == Flag::Pick), usize::from(expected == Flag::Reject)));
+        assert_eq!(c.count(&Filter { missing: Some("flag".into()), ..Default::default() }), usize::from(expected == Flag::None));
+        let rule = RuleSet {
+            mode: crate::rules::Match::All,
+            rules: vec![crate::rules::Rule::Field { field: "flag".into(), op: "is".into(), value: serde_json::json!("pick") }],
+        };
+        assert_eq!(c.count(&Filter { rule_set: Some(rule), ..Default::default() }), usize::from(expected == Flag::Pick));
+    }
+}
+
+#[test]
+fn exposure_flag_order_follows_a_hidden_companion_edit() {
+    let mut c = library(vec![file(1, "z.NEF"), file(2, "z.JPG"), file(3, "a.NEF")]);
+    let sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    let f = Filter::default();
+    let mut list = Listing::of(&c, f.clone(), sort, false);
+    c.apply(Op::SetFlag { id: PhotoId(3), flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&f, &sort), vec![PhotoId(3), PhotoId(1)]);
+    list.refresh(&c, None);
+    assert_eq!(list.photos().as_slice(), &[PhotoId(3), PhotoId(1)]);
+    c.apply(Op::SetFlag { id: PhotoId(2), flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&f, &sort), vec![PhotoId(1), PhotoId(3)]);
+    list.refresh(&c, None);
+    assert_eq!(list.photos().as_slice(), &[PhotoId(1), PhotoId(3)]);
 }

@@ -47,24 +47,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     check(ui, "settings.autoAdvance", &mut app.ui.auto_advance, "Auto Advance: move to the next photo after rating or flagging");
     check(ui, "settings.confirmDelete", &mut app.ui.settings.confirm_delete, "Confirm before moving photos to Recently Deleted");
     check(ui, "settings.askBeforeMove", &mut app.ui.settings.ask_before_move, "Confirm before moving photos to another folder on disk");
-    let mut pairs = app.session.catalog.settings().pairs;
-    let unfinished = app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().to_go() > 0);
-    ui.add_enabled_ui(!unfinished, |ui| {
-        if check(ui, "settings.rawCompanions", &mut pairs, "Group camera RAW and JPEG/HEIF files as one exposure")
-            && library_launch_input(ui)
-            && let Err(error) = app.run("library.pairs", json!({"on":pairs}))
-        {
-            app.toast_error(ui.ctx(), error);
-        }
-    });
-    hint(
-        ui,
-        t,
-        "Applies to this library. The RAW is shown; ratings, flags and supported file gestures apply to its companions. Existing differences are preserved.",
-    );
-    if unfinished {
-        hint(ui, t, "Finish the open Cull run before changing this setting.");
-    }
+    pairing_preference(app, ui, t);
     heading(ui, t, "Dialogs");
     check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
     heading(ui, t, "External Editing");
@@ -390,4 +373,31 @@ pub(super) fn cameras(app: &LightcraftApp) -> Vec<String> {
     v.sort_by_key(|c| c.to_lowercase());
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     v
+}
+
+fn pairing_preference(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let mut pairs = app.session.catalog.settings().pairs;
+    if check(ui, "settings.rawCompanions", &mut pairs, "Apply supported decisions and file actions to all files of an exposure")
+        && library_launch_input(ui)
+    {
+        match app.run("library.pairs", json!({"on":pairs})) {
+            Err(error) => app.toast_error(ui.ctx(), error),
+            Ok(_) if pairs => {
+                let differences = app.session.catalog.pairs_that_differ().len();
+                app.toast(
+                    ui.ctx(),
+                    crate::i18n::tr_format!(
+                        "Linked file actions. {n} companions have different decisions. Previous decisions are kept; start a fresh Cull run.",
+                        n = differences
+                    ),
+                );
+            }
+            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("File actions unlinked. Previous decisions are kept; start a fresh Cull run.")),
+        }
+    }
+    hint(
+        ui,
+        t,
+        "Matching RAW and JPEG/HEIF are always shown as one exposure. This only changes action scope: when linked, supported ratings, flags and file gestures apply to all its files; when unlinked, they affect only the targeted file. Existing differences remain. Changing action scope requires a fresh Cull run.",
+    );
 }

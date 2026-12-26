@@ -16,7 +16,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::columns::{self, Chunk, Columns, ROWS, Row, TimeKey, facts, tag};
-use crate::{Catalog, Photo, PhotoId};
+use crate::{Catalog, Flag, Photo, PhotoId};
 
 const EMPTY: u32 = u32::MAX;
 
@@ -307,7 +307,7 @@ impl Columns {
         self.pairs = Some(pairs);
     }
 
-    /// Find the pairs among all photos. None may be paired ([`Columns::unpair`]).
+    /// Find the pairs among all photos when constructing the derived exposure index.
     pub(crate) fn pair(&mut self) {
         let mut pairs = Pairs::default();
         let at: Vec<usize> = (0..self.chunks.len()).collect();
@@ -340,16 +340,6 @@ impl Columns {
         self.pairs = Some(pairs);
     }
 
-    /// Every photo is one of its own.
-    pub(crate) fn unpair(&mut self) {
-        self.pairs = None;
-        for chunk in &mut self.chunks {
-            if chunk.tags.iter().any(|t| t & tag::PAIR != 0) {
-                Arc::make_mut(chunk).tags.iter_mut().for_each(|t| *t &= !tag::PAIR);
-            }
-        }
-    }
-
     /// The row of the photo that is shown for the one in `row`: its raw's, or its own.
     pub(crate) fn lead_of(&self, row: usize) -> usize {
         if self.tags_at(row) & tag::COMPANION == 0 { row } else { self.partner_at(row) }
@@ -357,6 +347,24 @@ impl Columns {
 
     pub(crate) fn partner_at(&self, row: usize) -> usize {
         self.chunks.get(row / ROWS).and_then(|c| c.partner.get(row % ROWS)).map_or(row, |partner| *partner as usize)
+    }
+
+    /// The flag bits of the exposure in this row, calculated from physical flags.
+    pub(crate) fn exposure_flag_at(&self, row: usize) -> u32 {
+        let lead = self.lead_of(row);
+        let own = self.tags_at(lead) & tag::FLAG;
+        if own == tag::PICK || self.tags_at(lead) & tag::PAIR != tag::PAIRED {
+            return own;
+        }
+        let mut all_rejected = own == tag::REJECT;
+        for (chunk, i) in self.companion_rows(lead) {
+            let flag = chunk.tags.get(i).copied().unwrap_or(0) & tag::FLAG;
+            if flag == tag::PICK {
+                return tag::PICK;
+            }
+            all_rejected &= flag == tag::REJECT;
+        }
+        if all_rejected { tag::REJECT } else { 0 }
     }
 
     /// The rows of the companions of the photo in `row`, each with its chunk and which row of that it is.
@@ -398,6 +406,30 @@ impl Catalog {
         columns.row_of(id).map_or(&[], |row| columns.companions_at(row))
     }
 
+    /// The read-only mark shown by an exposure, not permission to act on a file.
+    /// A pick on any member is preserved; only unanimous rejects count as rejected.
+    /// A missing id is undecided. For exact decisions, read the physical Photo.flag.
+    pub fn exposure_flag(&self, id: PhotoId) -> Flag {
+        self.photo(id).map_or(Flag::None, |p| self.exposure_flag_of(p))
+    }
+
+    /// Like exposure_flag, but honors the supplied photo's mark (also works
+    /// for an uncommitted standalone photo being tested by a rule).
+    pub(crate) fn exposure_flag_of(&self, p: &Photo) -> Flag {
+        let lead = self.shown_for(p.id);
+        let own = if lead == p.id { p.flag } else { self.photo(lead).map_or(Flag::None, |raw| raw.flag) };
+        let marks = std::iter::once(own)
+            .chain(self.companions(lead).iter().map(|id| if *id == p.id { p.flag } else { self.photo(*id).map_or(Flag::None, |other| other.flag) }));
+        let mut all_rejected = true;
+        for flag in marks {
+            if flag == Flag::Pick {
+                return Flag::Pick;
+            }
+            all_rejected &= flag == Flag::Reject;
+        }
+        if all_rejected { Flag::Reject } else { Flag::None }
+    }
+
     /// The photos of the library but for the companions: what it shows and counts.
     pub fn shown_photos(&self) -> impl Iterator<Item = &Arc<Photo>> {
         self.photos().filter(|p| p.in_library() && self.companion_of(p.id).is_none())
@@ -423,7 +455,7 @@ impl Catalog {
     }
 
     /// The pairs whose flag, rating or label is not the same on both files, as an older library may hold them: the raw,
-    /// and its companion. The raw's is what counts.
+    /// and its companion. Exact physical marks remain independent.
     pub fn pairs_that_differ(&self) -> Vec<(PhotoId, PhotoId)> {
         let columns = self.columns();
         let decided = tag::RATING | tag::FLAG | tag::LABEL;

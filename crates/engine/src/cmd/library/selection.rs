@@ -251,7 +251,7 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
         return ok();
     }
     let positions = s.visible_positions();
-    let cur = s.selection.active.and_then(|a| positions.get(&a).copied());
+    let cur = s.selection.active.and_then(|a| positions.get(&s.catalog.shown_for(a)).copied());
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
@@ -267,7 +267,7 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
 pub(super) fn step_matching(s: &mut Session, forward: bool, matches: impl Fn(&Session, PhotoId) -> bool) -> Result<Value> {
     let vis = s.visible_shared().1;
     let positions = s.visible_positions();
-    let current = s.selection.active.and_then(|a| positions.get(&a).copied());
+    let current = s.selection.active.and_then(|a| positions.get(&s.catalog.shown_for(a)).copied());
     let next = if forward {
         vis.iter().skip(current.map_or(0, |i| i + 1)).find(|id| matches(s, **id))
     } else {
@@ -285,7 +285,7 @@ pub(super) fn step_matching(s: &mut Session, forward: bool, matches: impl Fn(&Se
 
 pub(super) fn step_stop(s: &mut Session, forward: bool) -> Result<Value> {
     let stops = s.catalog.stops();
-    let current = s.selection.active.and_then(|id| stops.stop_of(id.0));
+    let current = s.selection.active.and_then(|id| stops.stop_of(s.catalog.shown_for(id).0));
     step_matching(s, forward, |_, id| current.is_none() || stops.stop_of(id.0) != current)
 }
 
@@ -368,8 +368,9 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     if flag.is_none() && rating.is_none() && label.is_none() {
         return Err(bad(C, "give flag, rating and/or label"));
     }
+    let visible = s.visible_shared().1;
     let matches = |ph: &lightcraft_catalog::Photo| {
-        flag.is_none_or(|f| ph.flag == f)
+        flag.is_none_or(|f| s.catalog.exposure_flag(ph.id) == f)
             && rating.is_none_or(|r| match op {
                 "eq" => ph.rating == r,
                 "lte" => ph.rating <= r,
@@ -379,7 +380,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.to_vec() } else { Vec::new() };
     let mut selected: HashSet<_> = ids.iter().copied().collect();
-    for &id in s.visible_shared().1.iter() {
+    for &id in visible.iter() {
         if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
             ids.push(id);
         }

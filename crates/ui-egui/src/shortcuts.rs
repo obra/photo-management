@@ -1306,7 +1306,10 @@ fn fixed_photo_keys(i: &egui::InputState, taken: &[(Modifiers, Key)], grid_navig
 /// shows no toast and changes nothing.
 fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advance: bool) {
     use crate::panels::compare;
-    compare::target_active(app, &mut params);
+    if let Err(e) = compare::target_active(app, &mut params) {
+        app.toast_error_now(e);
+        return;
+    }
     let was = app.session.active();
     let ok = app.run(id, params).is_ok();
     if ok && (advance || app.ui.auto_advance) {

@@ -12,6 +12,7 @@ mod files;
 mod run;
 mod ui_commands;
 
+pub(crate) use files::confirm_delete_for;
 pub use files::{confirm_delete, delete_in_album, reveal_label, reveal_path, show_in_folders_enabled};
 pub(crate) use run::{find_missing_for_control, find_missing_on_other_drives_for_control, profile_row_note, resize_brush};
 pub use run::{parse_rgb, run_ui_command};

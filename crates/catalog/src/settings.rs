@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LibrarySettings {
-    /// A raw and the JPEG or HEIF the camera wrote beside it are one photo ([`crate::pairs`]).
+    /// Link supported decisions and file gestures across an exposure.
+    /// The derived RAW companion index and presentation are always grouped ([`crate::pairs`]).
+    /// Retain the serialized field name for old catalogs and undo records.
     pub pairs: bool,
     /// The same camera pressed again within this many milliseconds is the same stack ([`crate::stops`]).
     pub stack_gap_ms: u32,
@@ -18,7 +20,7 @@ pub const MAX_STACK_GAP_MS: u32 = 60_000;
 
 impl Default for LibrarySettings {
     fn default() -> Self {
-        // Opt-in: keep existing catalog behavior until the person explicitly groups exposures.
+        // Legacy omission preserves exact-file action scope. A new journal links gestures explicitly.
         LibrarySettings { pairs: false, stack_gap_ms: u32::try_from(Rules::default().gap_ms).unwrap_or(MAX_STACK_GAP_MS) }
     }
 }

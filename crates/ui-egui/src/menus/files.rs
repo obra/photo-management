@@ -30,14 +30,36 @@ pub fn delete_in_album(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 /// of deleting; true when it did (the dialog's OK runs `photo.delete`). The dialog counts the
 /// selected photos that are not in Recently Deleted already, the ones that move.
 pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
+    confirm_delete_for(app, &json!({}))
+}
+
+pub fn confirm_delete_for(app: &mut LightcraftApp, params: &Value) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let count = app.session.selected().iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).count();
+    let resolved = app.inspected_gesture_params(params.clone());
+    let targets = match app.session.delete_gesture_targets(&resolved) {
+        Ok(targets) => targets,
+        Err(e) => {
+            // A transient refusal is not permission to fall through to a
+            // destructive command if the view settles before the next call.
+            app.toast_error_now(e.to_string());
+            return true;
+        }
+    };
+    let count = targets.len();
     if count == 0 {
-        return false;
+        // Nothing live was confirmed; do not let a later view refresh
+        // silently give this gesture a target.
+        return true;
     }
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count });
+    let named = ["id", "ids"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    app.ui.dialog = Some(Dialog::ConfirmDelete {
+        count,
+        ids: targets.into_iter().map(|id| id.0).collect(),
+        library: app.session.library_generation(),
+        params: named.then(|| params.clone()),
+    });
     true
 }
 
