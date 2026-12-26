@@ -598,17 +598,25 @@ fn collect(s: &mut Session) {
                         s.survey.frames.insert(done.id, (done.key, frame), 2 << 20);
                     }
                 }
+                // A failed persistence attempt can leave the old NotAnalyzed entry in the
+                // store even with a valid, non-stand-in picture. Keep its bounded per-key
+                // cooldown: otherwise warm priority would repeat face detection every tick.
+                let incomplete_faces = product.error.is_some()
+                    && s.survey.detector.is_some()
+                    && s.survey.resources.as_ref().and_then(|r| r.store.get(done.id, done.key)).is_some_and(|e| e.faces == Faces::NotAnalyzed);
                 if let Some(error) = product.error {
                     if stand_in {
                         retry_offline(s, &error);
-                        s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
                         s.survey.failed += 1;
+                    }
+                    if stand_in || incomplete_faces {
+                        s.survey.errors.insert(done.id, (done.key, error.clone(), Instant::now()));
                     }
                     s.survey.last_error = Some(error);
                 }
                 s.survey.completed += 1;
                 s.survey.decoded += u64::from(product.decoded);
-                if !stand_in {
+                if !stand_in && !incomplete_faces {
                     s.survey.errors.remove(&done.id);
                 }
                 if done.class == Class::Run {
