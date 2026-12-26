@@ -1160,7 +1160,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
             if let Some(resp) = &resp {
                 crate::widgets::register_geometry(ui.ctx(), format!("exposureBadge{}:{}", if mixed { "Mixed" } else { "" }, id.0), mark);
                 if mixed && ui.rect_contains_pointer(mark) {
-                    let _ = resp.clone().on_hover_text(format!("{label} · {}", crate::i18n::tr("Mixed decisions")));
+                    let _ = resp.response.clone().on_hover_text(format!("{label} · {}", crate::i18n::tr("Mixed decisions")));
                 }
             }
         }
