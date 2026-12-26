@@ -315,6 +315,18 @@ pub(crate) struct CopyOutput {
 }
 
 impl CopyOutput {
+    /// The precise mtime of the output this worker actually published, but only while its
+    /// original handle-derived stamp still describes the named destination. Metadata-only:
+    /// do not re-read or hash contents, accept a symlink, or bless a replacement at its path.
+    #[cfg(target_os = "linux")]
+    pub(super) fn recorded_millis(&self, path: &str, size: u64) -> Option<i64> {
+        let stamp = self.stamp?;
+        if stamp.len != size || !self.is_current(path, None) {
+            return None;
+        }
+        i64::try_from(stamp.modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
+    }
+
     pub(crate) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
         #[cfg(not(windows))]
         let _ = path;

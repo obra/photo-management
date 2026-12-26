@@ -309,6 +309,9 @@ fn check_references(f: &Value, fact: &Fact) -> Result<()> {
         if !r["xmpPending"].is_null() {
             return Err(err("automatic XMP request is pending; resolve the mirror before preparing quarantine"));
         }
+        if r["modified"].as_i64().is_none() {
+            return Err(err("precise recorded modification time is unavailable; this import is not qualified for managed quarantine"));
+        }
         if r["selected"] != true
             || r["flag"] != reject
             || r["size"].as_u64() != Some(fact.length)
