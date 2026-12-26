@@ -74,6 +74,11 @@ fn compare_and_survey_gestures_target_the_visible_exposure_not_its_hidden_origin
     assert_eq!((rate(&h, raw), rate(&h, jpeg)), (3, 4), "an explicitly named physical member stays exact");
     crate::panels::compare::swap(&mut h.app).unwrap();
     assert_eq!(h.app.session.active(), Some(raw));
+    // A matching RAW may arrive after Compare painted its JPEG. Until
+    // Compare paints the canonical pair, do not treat RAW as displayed.
+    h.app.ui.compare = Some((jpeg.0, other.0));
+    assert!(crate::menubar::run_item(&mut h.app, "photo.reject", json!({})).is_err());
+    assert_eq!((flag(&h, raw), flag(&h, jpeg)), (Flag::None, Flag::None));
     // Even a stale direct engine selection cannot rate/reject an exposure
     // outside the already displayed Compare pair.
     h.app.ui.compare = Some((other.0, second.0));
