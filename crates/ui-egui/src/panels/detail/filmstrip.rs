@@ -115,7 +115,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     }
     // the shared list, not a copy: a frame must not cost what the view holds (a library of millions)
     let (visible_gen, ids) = app.session.visible_shared();
-    let active = app.session.selection.active;
+    let active = app.session.selection.active.map(|id| app.session.catalog.shown_for(id));
     // the cells grow with the strip, so a taller strip shows bigger thumbnails (the usual height: 120)
     let cell_w = 120.0 * (r.height() / crate::state::FILM_HEIGHT_MIN).max(1.0);
     let ppp = ui.ctx().pixels_per_point();
@@ -191,13 +191,14 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             p.rect_filled(cr.shrink2(vec2(2.0, 1.0)), 4.0, crate::theme::label_background(base, label, selected));
             // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
             // hover, and the labels must not blink off there
-            let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
+            let exposure = crate::panels::grid::exposure_label(&app.session.catalog, *id);
+            let names = exposure.is_some() || app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                 let font = Tokens::role(ui, TypeRole::Caption);
                 // the format is laid out first, right-aligned; the name is cut to the width that remains, so the two
                 // never overlap in a cell of the usual width
-                let format = p.layout_no_wrap(ph.format.clone(), font.clone(), t.text_dim);
+                let format = p.layout_no_wrap(exposure.map_or_else(|| ph.format.clone(), str::to_owned), font.clone(), t.text_dim);
                 p.galley(pos2(cr.right() - 8.0 - format.size().x, cr.top() + 10.0 - format.size().y / 2.0), format.clone(), t.text_dim);
                 let room = (cr.width() - 16.0 - format.size().x - 6.0).max(0.0);
                 let shown =

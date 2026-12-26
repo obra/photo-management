@@ -63,8 +63,8 @@ struct TasteInput {
 pub(crate) fn mark(catalog: &Catalog, key: u64) -> Mark {
     // A hidden JPEG pick is still the photographer's pick: protect it from
     // an automatic rejection when keeping another frame. A group is rejected
-    // only when every member is rejected. Explicit decisions still apply to
-    // the exposure as a whole and can be undone to the independent old flags.
+    // only when every member is rejected. Explicit decisions obey the
+    // library's action scope and can be undone to the independent old flags.
     let lead = catalog.shown_for(PhotoId(key));
     let flags = std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).filter_map(|id| catalog.photo(id).map(|p| p.flag));
     let mut all_reject = true;
@@ -103,6 +103,9 @@ pub(crate) fn flag_ops(catalog: &Catalog, marks: impl IntoIterator<Item = (u64, 
 
 pub(crate) fn targets(catalog: &Catalog, key: u64) -> Vec<PhotoId> {
     let lead = catalog.shown_for(PhotoId(key));
+    if !catalog.settings().pairs {
+        return vec![lead];
+    }
     std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).collect()
 }
 
@@ -112,6 +115,12 @@ pub(crate) fn divergent_flags(catalog: &Catalog, key: u64) -> bool {
     let lead = catalog.shown_for(PhotoId(key));
     let Some(raw) = catalog.photo(lead) else { return false };
     catalog.companions(lead).iter().filter_map(|id| catalog.photo(*id)).any(|p| p.flag != raw.flag)
+}
+
+/// An unlinked paired exposure cannot be implicitly rejected: changing
+/// only the displayed RAW would not decide the exposure as a whole.
+pub(crate) fn may_implicitly_reject(catalog: &Catalog, key: u64) -> bool {
+    !divergent_flags(catalog, key) && (catalog.settings().pairs || catalog.companions(catalog.shown_for(PhotoId(key))).is_empty())
 }
 
 fn source_with_pair_mode(source: String, pairs: bool) -> String {
@@ -252,10 +261,12 @@ impl CullRun {
         if !self.pair_mode_matches(catalog.settings().pairs) {
             return false;
         }
-        if !catalog.settings().pairs {
-            return true;
+        // Old unpaired runs did not record companions. They are safe to
+        // resume only if none of their frozen files now belongs to a pair.
+        // Old linked runs with unknown membership remain fail-closed.
+        if self.pair_scope.is_none() && catalog.settings().pairs {
+            return false;
         }
-        let Some(scope) = &self.pair_scope else { return false };
         let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR).with(Aspects::META);
         if let Some((revision, matches)) = self.pair_scope_checked.get()
             && (revision == catalog.revision || catalog.photo_aspects_since(revision).is_some_and(|a| !a.any_of(topology)))
@@ -268,7 +279,7 @@ impl CullRun {
             if catalog.shown_for(id) != id {
                 return false;
             }
-            let expected = scope.get(&key).map_or(&[][..], Vec::as_slice);
+            let expected = self.pair_scope.as_ref().and_then(|scope| scope.get(&key)).map_or(&[][..], Vec::as_slice);
             let actual = catalog.companions(id);
             expected.len() == actual.len() && actual.iter().all(|id| expected.binary_search(&id.0).is_ok())
         });
@@ -281,16 +292,22 @@ impl CullRun {
         let mut plan = self.run.plan_commit()?;
         // The staged keep is explicit. Every other automatic pick/reject
         // leaves independent conflicting companion flags unchanged.
-        for keys in [&mut plan.exposures, &mut plan.reject] {
-            keys.retain(|key| {
-                if divergent_flags(catalog, *key) {
-                    plan.left_out.push(*key);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        plan.exposures.retain(|key| {
+            if divergent_flags(catalog, *key) {
+                plan.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        plan.reject.retain(|key| {
+            if !may_implicitly_reject(catalog, *key) {
+                plan.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
         Some(plan)
     }
 
@@ -316,7 +333,7 @@ impl CullRun {
             return;
         }
         let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR).with(Aspects::META);
-        let topology_changed = catalog.settings().pairs && catalog.photos_changed_since(self.revision, topology).is_none_or(|ids| !ids.is_empty());
+        let topology_changed = catalog.photos_changed_since(self.revision, topology).is_none_or(|ids| !ids.is_empty());
         let changed = if topology_changed { None } else { catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE)) };
         let keys: Vec<u64> = changed.map_or_else(
             || self.frozen.all().to_vec(),
@@ -464,6 +481,9 @@ impl Session {
     }
     pub fn start_cull_observed(&mut self, ids: &[PhotoId], name: String, source: String, restart: bool, observed_only: Option<bool>) -> Result<()> {
         let source = source_with_pair_mode(source, self.catalog.settings().pairs);
+        if !restart && self.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&self.catalog)) {
+            return Err(crate::EngineError::Other("Exposure membership or action scope changed; start a fresh Cull run".into()));
+        }
         if !restart
             && let Some(cull) = &mut self.cull_run
             && cull.source == source
@@ -493,6 +513,9 @@ impl Session {
         observed_only: Option<bool>,
     ) -> Result<()> {
         let source = source_with_pair_mode(source, self.catalog.settings().pairs);
+        if !restart && self.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&self.catalog)) {
+            return Err(crate::EngineError::Other("Exposure membership or action scope changed; start a fresh Cull run".into()));
+        }
         if !restart
             && let Some(cull) = &mut self.cull_run
             && cull.source == source
@@ -508,7 +531,7 @@ impl Session {
         self.flush_cull()?;
         let time = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |t| t.as_micros().min(u128::from(u64::MAX)) as u64);
         self.cull_serial = self.cull_serial.saturating_add(1).max(time);
-        let pair_scope = self.catalog.settings().pairs.then(|| capture_pair_scope(&self.catalog, &stops));
+        let pair_scope = Some(capture_pair_scope(&self.catalog, &stops));
         let mut run = CullRun {
             serial: self.cull_serial,
             name,
@@ -929,6 +952,37 @@ impl Session {
             moved
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn old_unlinked_scope_with_no_companion_can_resume_until_matching_raw_arrives() {
+    use lightcraft_catalog::{Flag, MediaKind, Photo, Source};
+    let mut s = Session::new();
+    let jpeg = PhotoId(1);
+    let raw = PhotoId(2);
+    let make = |id, name: &str, format, kind| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T00:00:00".into());
+        p
+    };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(make(jpeg, "OLD.JPG", "JPEG", MediaKind::Image)) }).unwrap();
+    let before = s.execute("cull.start", &serde_json::json!({"sourceOnly":true})).unwrap();
+    // Shipped OFF membership persisted no companion map. The source's
+    // action scope was also omitted; all frozen members then stood alone.
+    s.cull_run.as_mut().unwrap().pair_scope = None;
+    assert_eq!(s.execute("cull.state", &serde_json::json!({})).unwrap()["active"], true);
+    s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::Pick }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "OLD.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    assert_eq!(s.execute("cull.state", &serde_json::json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.start", &serde_json::json!({"sourceOnly":true})).is_err());
+    assert!(s.execute("cull.reject", &serde_json::json!({"run":before["run"],"photo":jpeg.0})).is_err());
+    let after = s.execute("cull.start", &serde_json::json!({"sourceOnly":true,"restart":true})).unwrap();
+    assert_ne!(before["run"], after["run"]);
+    assert_eq!(after["counts"]["photos"], 1);
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::None);
 }
 
 #[cfg(test)]

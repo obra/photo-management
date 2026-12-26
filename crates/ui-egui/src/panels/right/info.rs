@@ -348,8 +348,12 @@ fn rating_and_label(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &lightcraft_c
         ui.spacing_mut().item_spacing.x = gap.inline;
         if let Some(rating) = crate::rating::Rating::new("info", p.rating).show(ui) {
             let mut params = json!({"rating": rating});
-            crate::panels::compare::target_active(app, &mut params);
-            let _ = app.run("photo.rate", params);
+            match crate::panels::compare::target_active(app, &mut params) {
+                Ok(()) => {
+                    let _ = app.run("photo.rate", params);
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
         }
         let labels = lightcraft_catalog::ColorLabel::ALL;
         let width = side * labels.len() as f32 + gap.tight * labels.len().saturating_sub(1) as f32;
@@ -379,8 +383,12 @@ fn rating_and_label(app: &mut LightcraftApp, ui: &mut egui::Ui, p: &lightcraft_c
                 }
                 if resp.clicked() {
                     let mut params = json!({"label": if on { "none".to_string() } else { key }});
-                    crate::panels::compare::target_active(app, &mut params);
-                    let _ = app.run("photo.label", params);
+                    match crate::panels::compare::target_active(app, &mut params) {
+                        Ok(()) => {
+                            let _ = app.run("photo.label", params);
+                        }
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
                 }
             }
         });

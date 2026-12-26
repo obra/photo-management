@@ -30,6 +30,30 @@ pub fn culling(app: &LightcraftApp) -> bool {
     matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey)
 }
 
+/// A comparison/survey selection is a selection of displayed exposures.
+/// Move only companion aliases to their shown leads; keep unrelated selected
+/// photos in their original order. This is a command-path operation, never
+/// done while painting a comparison.
+pub(crate) fn canonicalize_exposure_selection(app: &mut LightcraftApp) -> Result<(), String> {
+    let selection = &app.session.selection;
+    let shown = |id| app.session.catalog.shown_for(id);
+    let active = selection.active.map(shown);
+    // The ordinary comparison contract remains unchanged without any alias.
+    if active == selection.active && selection.ids.iter().all(|&id| shown(id) == id) {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ids: Vec<_> = selection.ids.iter().copied().map(shown).filter(|&id| app.session.catalog.photo(id).is_some() && seen.insert(id)).collect();
+    if active != selection.active
+        && let Some(id) = active
+        && seen.insert(id)
+    {
+        ids.push(id);
+    }
+    let ids = ids.into_iter().map(|id| id.0).collect::<Vec<_>>();
+    app.session.execute("library.select", &json!({"ids":ids,"active":active.map(|id|id.0)})).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// The (select, candidate) pair, repaired or chosen if needed: the active photo against the next
 /// selected photo, else against its neighbour in the view.
 /// A photo that can be shown or pinned: in the catalog and not in Recently Deleted.
@@ -39,8 +63,9 @@ pub fn live(app: &LightcraftApp, id: PhotoId) -> bool {
 
 pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.compare {
-        let (a, b) = (PhotoId(a), PhotoId(b));
+        let (a, b) = (app.session.catalog.shown_for(PhotoId(a)), app.session.catalog.shown_for(PhotoId(b)));
         if a != b && live(app, a) && live(app, b) {
+            app.ui.compare = Some((a.0, b.0));
             return Some((a, b));
         }
     }
@@ -52,8 +77,8 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
 /// A pair for a new comparison, without opening it in the main view.
 pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
-    let sel = app.session.active().or(vis.first().copied())?;
-    let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
+    let sel = app.session.active().map(|id| app.session.catalog.shown_for(id)).or(vis.first().copied())?;
+    let cand = app.session.selection.ids.iter().copied().map(|id| app.session.catalog.shown_for(id)).find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
@@ -100,7 +125,7 @@ pub fn compare_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> 
 
 pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("nothing to compare")?;
-    let active = app.session.active().unwrap_or(b);
+    let active = app.session.active().map(|id| app.session.catalog.shown_for(id)).filter(|id| *id == a || *id == b).unwrap_or(b);
     select_pair(app, b, a, active, false)?;
     Ok(Value::Null)
 }
@@ -109,6 +134,7 @@ pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
 /// active (the one the Edit panel and the rating keys act on). A photo already on the other side
 /// swaps the two. The photo becomes the active one, so what is edited is always on screen.
 pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_selection: bool) -> Result<Value, String> {
+    let id = app.session.catalog.shown_for(id);
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -117,7 +143,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_
         Some("select") => true,
         Some("candidate") => false,
         Some(other) => return Err(format!("unknown side `{other}` (select or candidate)")),
-        None => app.session.active() == Some(sel),
+        None => app.session.active().map(|id| app.session.catalog.shown_for(id)) == Some(sel),
     };
     let (a, b) = match (to_select, id == sel, id == cand) {
         (true, _, true) | (false, true, _) => (cand, sel),
@@ -134,6 +160,8 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_
 /// grid, but the two photos shown stay selected and the active one stays active, so the photo the
 /// rating keys act on is still on screen (#744). A plain click is [`set_photo`].
 pub fn select_with_modifier(app: &mut LightcraftApp, id: PhotoId, range: bool) -> Result<Value, String> {
+    canonicalize_exposure_selection(app)?;
+    let id = app.session.catalog.shown_for(id);
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -170,7 +198,7 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     // are full instead of comparing every visible photo with every selection.
     let vis = app.session.visible_shared().1;
     let sel = &app.session.selection;
-    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().collect();
+    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().map(|id| app.session.catalog.shown_for(id)).collect();
     let mut photos = Vec::new();
     for &id in vis.iter() {
         if photos.len() == SURVEY_MAX || remaining.is_empty() {
@@ -182,9 +210,16 @@ pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
     }
     // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
     let slots = SURVEY_MAX - photos.len();
-    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    photos.extend(
+        sel.ids
+            .iter()
+            .copied()
+            .map(|id| app.session.catalog.shown_for(id))
+            .filter(|&id| remaining.remove(&id) && app.session.catalog.photo(id).is_some())
+            .take(slots),
+    );
     if photos.is_empty() {
-        photos.extend(app.session.active());
+        photos.extend(app.session.active().map(|id| app.session.catalog.shown_for(id)));
     }
     photos
 }
@@ -195,7 +230,7 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     if v.is_empty() {
         return Ok(Value::Null);
     }
-    let i = app.session.selection.active.and_then(|a| v.iter().position(|x| *x == a)).unwrap_or(0);
+    let i = app.session.selection.active.map(|id| app.session.catalog.shown_for(id)).and_then(|a| v.iter().position(|x| *x == a)).unwrap_or(0);
     let j = (i as isize + d).clamp(0, v.len() as isize - 1) as usize;
     app.session.selection.active = Some(v[j]);
     Ok(json!({"active": v[j].0}))
@@ -214,13 +249,41 @@ pub fn advance(app: &mut LightcraftApp, was: Option<PhotoId>) {
 }
 
 /// In the culling views, point a photo command at the active photo only (not the whole selection).
-pub fn target_active(app: &LightcraftApp, params: &mut Value) {
-    if culling(app)
-        && params.get("ids").is_none()
-        && let Some(a) = app.session.active()
+pub fn target_active(app: &mut LightcraftApp, params: &mut Value) -> Result<(), String> {
+    // An expressly named physical ID is not a comparison gesture.
+    if !culling(app)
+        || params.get("id").is_some_and(|v| !v.is_null())
+        || params.get("ids").is_some_and(|v| !v.is_null())
+        || (!params.is_object() && !params.is_null())
     {
-        params["ids"] = json!([a.0]);
+        return Ok(());
     }
+    canonicalize_exposure_selection(app)?;
+    let Some(active) = app.session.active() else {
+        return Err(crate::i18n::tr("Choose a displayed photo before deciding.").into());
+    };
+    let shown = if app.ui.view == ViewMode::Compare {
+        // Do not create a new, not-yet-painted pair just to accept a gesture.
+        app.ui.compare.is_some_and(|(a, b)| {
+            let (a, b) = (PhotoId(a), PhotoId(b));
+            a != b
+                && app.session.catalog.shown_for(a) == a
+                && app.session.catalog.shown_for(b) == b
+                && live(app, a)
+                && live(app, b)
+                && (active == a || active == b)
+        })
+    } else {
+        survey_photos(app).contains(&active)
+    };
+    if !shown {
+        return Err(crate::i18n::tr("Choose a displayed photo before deciding.").into());
+    }
+    if params.is_null() {
+        *params = json!({});
+    }
+    params["ids"] = json!([active.0]);
+    Ok(())
 }
 
 fn area_and_filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Rect {
@@ -401,7 +464,8 @@ fn photo_tile(
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
-    if photo.flag == Flag::Reject {
+    let flag = app.session.catalog.exposure_flag(id);
+    if flag == Flag::Reject {
         p.rect_filled(display, 0.0, t.shade(110));
     }
     let grid = app.ui.view == ViewMode::Survey && app.ui.composition_grid;
@@ -468,7 +532,7 @@ fn photo_tile(
     }
     x += 5.0 * 13.0 + 4.0;
     let fr = Rect::from_min_size(pos2(x, cap.center().y - 7.0), vec2(14.0, 14.0));
-    match photo.flag {
+    match flag {
         Flag::Pick if fr.right() < cap.right() => paint(pt, fr, Icon::FlagPickFilled, t.pick),
         Flag::Reject if fr.right() < cap.right() => paint(pt, fr, Icon::FlagReject, t.reject),
         _ => {}
@@ -616,7 +680,12 @@ fn slot_index(s: Slot) -> u8 {
 /// itself (a tile or its filmstrip thumbnail) when it is selected, as the keys judge the active photo; elsewhere the
 /// active photo.
 pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
-    if culling(app) && app.session.selection.contains(id) { Some(id) } else { app.session.active() }
+    if culling(app) {
+        let selected = app.session.selection.ids.iter().any(|&member| app.session.catalog.shown_for(member) == id);
+        if selected { Some(id) } else { app.session.active().map(|a| app.session.catalog.shown_for(a)) }
+    } else {
+        app.session.active()
+    }
 }
 
 /// Before a rating, flag or color label row of photo `id`'s menu runs in Compare or Survey, make `id` the active
@@ -628,7 +697,14 @@ pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
 /// judges the photo that was active before. Only ids still in the library are kept: `library.select` refuses the whole
 /// call for one that is gone (a selection can still hold the photos of an import that was undone).
 pub fn activate_for_menu(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> bool {
-    if !culling(app) || app.session.active() == Some(id) || !app.session.selection.contains(id) {
+    if !culling(app) {
+        return true;
+    }
+    if let Err(e) = canonicalize_exposure_selection(app) {
+        app.toast_error(ctx, e);
+        return false;
+    }
+    if app.session.active() == Some(id) || !app.session.selection.contains(id) {
         return true;
     }
     let ids: Vec<u64> = app.session.selection.ids.iter().filter(|p| app.session.catalog.photo(**p).is_some()).map(|p| p.0).collect();

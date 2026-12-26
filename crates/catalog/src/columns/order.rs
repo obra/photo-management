@@ -75,7 +75,7 @@ impl Catalog {
             let rows = if mostly_same {
                 // Then their names decide between most photos, and the order by name is one that is asked for too.
                 let named = self.order_of(kept, SortKey::FileName, 0);
-                let first = |row: usize| if by == SortKey::ImportDate { columns.imported_at(row) } else { rank(by, columns.tags_at(row)) };
+                let first = |row: usize| if by == SortKey::ImportDate { columns.imported_at(row) } else { rank(by, columns, row) };
                 let mut v: Vec<(u64, u32)> = named.iter().map(|row| (first(*row as usize), *row)).collect();
                 sort_by_key(&mut v, |(rank, _)| *rank);
                 v.into_iter().map(|(_, row)| row).collect()
@@ -112,10 +112,10 @@ impl Catalog {
         rows.retain(|row| !moved.has(*row as usize));
         let sort = Sort { key: order.by, ascending: true, seed: order.seed, ..Default::default() };
         let mut back: Vec<&Photo> = changed.iter().filter_map(|id| self.photo(*id)).map(|p| &**p).collect();
-        back.sort_by(|a, b| sort.order(a, b));
+        back.sort_by(|a, b| sort.order_in(a, b, self));
         let before = |row: &u32, p: &Photo| {
             let other = columns.id_at(*row as usize).and_then(|id| self.photo(id));
-            other.is_some_and(|other| sort.order(other, p).is_lt())
+            other.is_some_and(|other| sort.order_in(other, p, self).is_lt())
         };
         let items: Vec<(usize, u32)> = back
             .iter()
@@ -138,7 +138,7 @@ impl Catalog {
                 SortKey::CaptureDate | SortKey::Custom => of(&|row| columns.captured_at(row)),
                 SortKey::ImportDate => of(&|row| columns.imported_at(row)),
                 SortKey::FileName => of(&|row| (columns.name_at(row) >> 64) as u64),
-                SortKey::Rating | SortKey::Flag => of(&|row| rank(by, columns.tags_at(row))),
+                SortKey::Rating | SortKey::Flag => of(&|row| rank(by, columns, row)),
                 SortKey::Random => of(&|row| columns.id_at(row).map_or(0, |id| shuffle_rank(seed, id))),
                 SortKey::FileSize => Some(self.photos_at(&rows).iter().map(|p| p.map_or(0, |p| p.file_size)).collect()),
                 SortKey::EditDate => self
@@ -156,7 +156,7 @@ impl Catalog {
             // something doesn't fit a column: compared photo by photo
             let photos = self.photos_at(&rows);
             let mut v: Vec<(&Photo, u32)> = photos.into_iter().zip(rows).filter_map(|(p, row)| Some((p?, row))).collect();
-            v.sort_by(|(a, _), (b, _)| sort.order(a, b));
+            v.sort_by(|(a, _), (b, _)| sort.order_in(a, b, self));
             return v.into_iter().map(|(_, row)| row).collect();
         };
         let mut v: Vec<(u64, u32)> = first.into_iter().zip(rows).collect();
@@ -181,7 +181,7 @@ impl Catalog {
             // (of the same name, the row decides, but for photos of one capture time)
             if long || sort.key == SortKey::CaptureDate {
                 let mut photos: Vec<(&Photo, u32)> = same.iter().filter_map(|(_, row)| Some((self.photo_at(*row)?, *row))).collect();
-                photos.sort_by(|(a, _), (b, _)| cmp_name(&a.file_name, &b.file_name).then_with(|| sort.order(a, b)));
+                photos.sort_by(|(a, _), (b, _)| cmp_name(&a.file_name, &b.file_name).then_with(|| sort.order_in(a, b, self)));
                 for (to, (_, row)) in same.iter_mut().zip(photos) {
                     to.1 = row;
                 }
@@ -215,9 +215,13 @@ impl Catalog {
 }
 
 /// Where the rating, or the flag, of a photo with these tags puts it.
-fn rank(by: SortKey, tags: u32) -> u64 {
-    match tags & tag::FLAG {
-        _ if by == SortKey::Rating => u64::from(tags & tag::RATING),
+fn rank(by: SortKey, columns: &Columns, row: usize) -> u64 {
+    let tags = columns.tags_at(row);
+    if by == SortKey::Rating {
+        return u64::from(tags & tag::RATING);
+    }
+    let flag = if tags & tag::PAIR == tag::PAIRED { columns.exposure_flag_at(row) } else { tags & tag::FLAG };
+    match flag {
         tag::REJECT => 0,
         tag::PICK => 2,
         _ => 1,

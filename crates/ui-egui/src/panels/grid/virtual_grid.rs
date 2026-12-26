@@ -42,7 +42,8 @@ impl RailSummary {
                     let rank = app.session.visible_positions();
                     for id in changed {
                         if let Some(i) = rank.get(&id).copied().filter(|i| *i < self.scanned.len()) {
-                            let now = app.session.catalog.photo(id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None);
+                            let now =
+                                app.session.catalog.photo(id).is_some() && app.session.catalog.exposure_flag(id) == lightcraft_catalog::Flag::None;
                             if now != self.scanned[i] {
                                 let bin = self.bin(i);
                                 if now {
@@ -62,7 +63,8 @@ impl RailSummary {
         }
         let end = (self.scanned.len() + RAIL_SLICE).min(self.ids.len());
         for i in self.scanned.len()..end {
-            let no = app.session.catalog.photo(self.ids[i]).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None);
+            let no =
+                app.session.catalog.photo(self.ids[i]).is_some() && app.session.catalog.exposure_flag(self.ids[i]) == lightcraft_catalog::Flag::None;
             let b = self.bin(i);
             self.count[b] += 1;
             self.undecided[b] += usize::from(no);

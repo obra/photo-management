@@ -663,6 +663,35 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
 }
 
 #[test]
+fn unlinked_paired_exposures_are_left_open_by_implicit_stage_and_board_rejects() {
+    use lightcraft_catalog::MediaKind;
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert!(!s.catalog.settings().pairs);
+    assert_eq!(s.catalog.companion_of(b), Some(raw));
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(state["plan"]["rejected"], json!([c.0]));
+    assert_eq!(state["plan"]["leftOut"], json!([raw.0]));
+    let result = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(result["rejected"], json!([c.0]));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::None));
+    assert_eq!(result["counts"]["rejected"], 1);
+    call(&mut s, "edit.undo", json!({}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"restart":true}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    let frames = board["rows"][0]["frames"].clone();
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":frames}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[a.0]}]}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Pick, Flag::Reject));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::None));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["rejected"], 1);
+}
+
+#[test]
 fn late_hidden_companion_pick_is_synced_and_not_rejected_by_sibling_commit() {
     use lightcraft_catalog::{LibrarySettings, MediaKind};
     let (mut s, [a, b, c, _]) = fixture();

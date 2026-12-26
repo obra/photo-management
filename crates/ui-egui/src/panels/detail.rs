@@ -425,6 +425,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if camera_jpeg_shown(app, &photo, shown, drawn, camera_drawn == Some(true)) {
         camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
     }
+    if !fullscreen && app.inspected_exposure_member() == Some(id) {
+        info::inspected_exposure_badge(ui, canvas, &photo.format, app.session.catalog.settings().pairs);
+    }
     if let Some((bg, g)) = before_badge {
         paint_badge(&p, bg, g);
         register(ui, "canvas:beforeLabel", bg);
@@ -469,10 +472,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     loupe_context_menu(app, ui, &resp, id);
 }
 
-/// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
-/// just "Photo".
+/// Names the exact original in the loupe for screen readers (file, rating, flag, label), not just "Photo".
 fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft_catalog::Photo) {
-    crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::photo_spoken(&app.session.catalog, photo)));
+    crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::original_photo_spoken(&app.session.catalog, photo)));
 }
 
 /// The Lightroom-style crop's display transform, as `(on, pan, angle)`: the image turns with the

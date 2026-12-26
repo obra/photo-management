@@ -256,7 +256,11 @@ fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> 
     s.cull_refresh_recommendations(3);
     let cursor = s.cull_cursor();
     let changed = s.cull_flags([(key, mark)], label)?;
-    let movement = s.cull_run.as_mut().map(|r| r.run.decided(key, mark, true));
+    // An unlinked explicit decision changes only the physical RAW. A picked
+    // companion keeps the exposure picked; a still-open companion prevents
+    // the exposure from becoming rejected. The run never invents a mark.
+    let actual = cull_run::mark(&s.catalog, key);
+    let movement = s.cull_run.as_mut().map(|r| r.run.decided(key, actual, mark != Mark::None));
     s.remember_cull_cursor(cursor, changed);
     moved(s, movement)
 }
@@ -435,16 +439,22 @@ fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, commit: &mut 
     // Board choices may include proposals and bracket defaults. Keep mixed
     // files independent here; a deliberately staged decision can unify them.
     for row in &mut commit.rows {
-        for keys in [&mut row.pick, &mut row.reject] {
-            keys.retain(|key| {
-                if crate::cull_run::divergent_flags(catalog, *key) {
-                    row.left_out.push(*key);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        row.pick.retain(|key| {
+            if crate::cull_run::divergent_flags(catalog, *key) {
+                row.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        row.reject.retain(|key| {
+            if !crate::cull_run::may_implicitly_reject(catalog, *key) {
+                row.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
     }
     commit.rows.retain(|row| {
         // If the only proposed keep was a conflicting exposure, there is

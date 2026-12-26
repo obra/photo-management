@@ -495,17 +495,18 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     let p = clipped(ui, th);
     let rect = th.rect;
     // (a rejected photo is dimmed under its marks, not over them)
-    if photo.flag == Flag::Reject {
+    let flag = app.session.catalog.exposure_flag(photo.id);
+    if flag == Flag::Reject {
         p.rect_filled(rect, 0.0, t.shade(110));
     }
     if let Some(error) = &th.failure {
         failure_mark(app, ui, th, &t, error);
     }
     let bar = if th.marks {
-        marks_row(ui.ctx(), &p, &t, &m, th, false)
+        marks_row(ui.ctx(), &p, &t, &m, th, false, flag)
     } else if !th.surround && photo.label.is_some() {
         // the setting is about ratings and flags: where no tinted surround says the label, its dot stays
-        marks_row(ui.ctx(), &p, &t, &m, th, true)
+        marks_row(ui.ctx(), &p, &t, &m, th, true, flag)
     } else {
         None
     };
@@ -621,7 +622,7 @@ fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Op
 }
 
 /// Draws the marks row; returns the strip it covers, if it drew anything.
-fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thumb, only_label: bool) -> Option<Rect> {
+fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thumb, only_label: bool, flag: Flag) -> Option<Rect> {
     let (photo, rect) = (th.photo, th.rect);
     // (each mark drawn is registered as `badge:{name}:{id}`, in the filmstrip `film:badge:…`)
     let mark = |name: &str, at: Rect| {
@@ -632,9 +633,9 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     let marks = if only_label {
         Marks { label: true, ..Marks::default() }
     } else if th.extras {
-        Marks::of(photo)
+        Marks { flag: flag != Flag::None, ..Marks::of(photo) }
     } else {
-        Marks { rating: 0, edited: false, ..Marks::of(photo) }
+        Marks { rating: 0, edited: false, flag: flag != Flag::None, ..Marks::of(photo) }
     };
     let layout = bar_layout(rect.width(), marks, m, !th.surround);
     let bar = marks_extent(rect, marks, th.hot, only_label, !th.surround, m)?;
@@ -659,7 +660,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     }
     if layout.flag {
         let at = Rect::from_min_size(pos2(x + m.flag - m.flag_icon, y - m.flag_icon / 2.0), vec2(m.flag_icon, m.flag_icon));
-        match photo.flag {
+        match flag {
             Flag::Pick => paint(p, at, Icon::FlagPickFilled, t.pick),
             Flag::Reject => paint(p, at, Icon::FlagReject, t.photo_reject),
             Flag::None => {}

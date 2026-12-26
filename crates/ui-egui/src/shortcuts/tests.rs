@@ -545,14 +545,14 @@ fn delete_asks_to_delete_the_photo_when_no_tool_is_on_screen() {
             for key in [egui::Key::Delete, egui::Key::Backspace] {
                 let mut h = library_in(view, right);
                 press(&mut h, key);
-                assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "{view:?} with {right:?}, {key:?}");
+                assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "{view:?} with {right:?}, {key:?}");
             }
         }
     }
     let mut h = library_in(V::Detail, R::Masking);
     h.app.ui.fullscreen = true;
     press(&mut h, egui::Key::Delete);
-    assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }), "the full-screen preview shows no tool");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1, .. })), "the full-screen preview shows no tool");
 }
 
 /// With the tool on screen Delete still belongs to it: no mask, spot or guide is selected, so nothing happens.
