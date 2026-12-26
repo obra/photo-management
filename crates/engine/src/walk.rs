@@ -403,7 +403,7 @@ pub enum Streamed {
 
 /// List `root` and every folder below it, however many files there are, handing each folder over as soon as it is
 /// listed (parents before children, neighbours in name order), so that work on the first folder starts while the walk is
-/// still under way and nothing but the folders still to visit is held. `each` answers whether to go on.
+/// still under way. Only pending folders and the identities of visited exterior folders are retained. `each` answers whether to go on.
 ///
 /// It stays out of what `leave_out` names, hidden folders, the open library's own folders ([`keeps_out`]) and the caches
 /// of other libraries of this app. `root` itself is always listed. A link to a folder is followed when it leads out of
@@ -416,6 +416,9 @@ pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &
     // in unordered directory listings. A later link may point to an ancestor
     // of an earlier one, so reserving linked roots alone is insufficient.
     let mut outside_seen = HashSet::new();
+    // Keep the existing exclusion of links inside an already chosen external
+    // tree, even where its normal traversal skips a hidden or excluded folder.
+    let mut outside_roots: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<(PathBuf, usize, bool, Option<PathBuf>)> = vec![(root.to_path_buf(), 0, false, None)];
     while let Some((dir, depth, is_link, inherited)) = stack.pop() {
         if library.as_ref().is_some_and(|l| l.keeps_out(&dir)) {
@@ -425,9 +428,13 @@ pub fn stream(root: &Path, library: Option<&Path>, leave_out: &LeaveOut, each: &
             let Ok(target) = std::fs::canonicalize(&dir) else { continue };
             // An alias for a normal subtree, or for an ancestor of the walk,
             // must not introduce a second route through the selected root.
-            if target.starts_with(&canonical_root) || canonical_root.starts_with(&target) {
+            if target.starts_with(&canonical_root)
+                || canonical_root.starts_with(&target)
+                || outside_roots.iter().any(|known| target.starts_with(known))
+            {
                 continue;
             }
+            outside_roots.push(target.clone());
             Some(target)
         } else {
             inherited
@@ -1435,6 +1442,22 @@ mod tests {
             true
         });
         assert_eq!(seen.len(), 4);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    /// A link must not make a hidden folder of an already chosen external
+    /// tree reachable through a second alias that the normal walk excludes.
+    #[cfg(unix)]
+    #[test]
+    fn external_tree_alias_does_not_reenter_excluded_descendant() {
+        let (root, other) = (tmp("stream-exclusion-link"), tmp("stream-exclusion-other"));
+        std::fs::create_dir_all(other.join(".hidden")).unwrap();
+        std::fs::write(other.join(".hidden/private.jpg"), "excluded").unwrap();
+        std::fs::write(other.join("visible.jpg"), "visible").unwrap();
+        std::os::unix::fs::symlink(other.join(".hidden"), root.join("z-second")).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("a-first")).unwrap();
+        assert_eq!(streamed(&root, &LeaveOut::default()).1, ["a-first/visible.jpg"]);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other).unwrap();
     }
