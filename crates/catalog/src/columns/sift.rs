@@ -201,8 +201,7 @@ impl Step<'_> {
     fn cost(&self) -> u8 {
         match self {
             Step::Nothing | Step::Tagged(..) | Step::Marked(_) => 0,
-            Step::ExposureFlags(_) => 1,
-            Step::Of(_) | Step::Within(..) | Step::Number(..) => 1,
+            Step::ExposureFlags(_) | Step::Of(_) | Step::Within(..) | Step::Number(..) => 1,
             // (a smart album asks for a whole filter: after everything that costs less)
             Step::Album(held) => held.cost,
             Step::Same(..) => 2,
@@ -620,7 +619,7 @@ impl<'a> Sieve<'a> {
             Step::ExposureFlags(want) => {
                 let passes = |bits: u32| (*want & tag_flag_bit(bits)) != 0;
                 if chunk.tags.iter().all(|tags| tags & tag::PAIR == 0) {
-                    keep(mask, &chunk.tags, passes);
+                    keep(mask, &chunk.tags, |bits| passes(*bits));
                 } else {
                     retain(mask, |i| {
                         chunk

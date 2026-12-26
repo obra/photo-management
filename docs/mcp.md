@@ -258,6 +258,14 @@ from its raw data without a manual Reload. Headless sessions don't do this on th
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
 
+For a RAW with matching camera companion files, `catalog.query` lists the
+exposure once. Its `flag` is the physical lead file's stored flag and
+`exposureFlag` is the read-only display mark used by exposure filters (any
+Pick, unanimous Reject, otherwise None). Use `photo.inspect` on an exact
+physical ID for its actual decision. `catalog.stats` retains physical-record
+inventory counts; exposure totals and decision counts are in `library.account`.
+Neither an exposure flag nor its filter membership authorizes an archive move.
+
 ## Resources
 
 `resources/list` / `resources/read` serve JSON snapshots:

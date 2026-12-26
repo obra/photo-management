@@ -1295,13 +1295,23 @@ pub(crate) fn inspect_exposure_file(app: &mut LightcraftApp, ctx: &egui::Context
 /// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
 /// then rating / flag / label.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
+    spoken_with_flag(catalog, photo, catalog.exposure_flag(photo.id), false)
+}
+
+/// Detail shows an exact original; announce its physical marks, not the exposure's aggregate.
+pub(crate) fn original_photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
+    spoken_with_flag(catalog, photo, photo.flag, true)
+}
+
+fn spoken_with_flag(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo, flag: lightcraft_catalog::Flag, exact: bool) -> String {
     let mut spoken = photo.file_name.clone();
-    if exposure_label(catalog, photo.id).is_some() {
+    let lead = catalog.shown_for(photo.id);
+    let paired = exposure_label(catalog, photo.id).is_some();
+    if paired {
         spoken.push_str(crate::i18n::tr(", one exposure with RAW and companion files"));
-        if catalog
-            .companions(catalog.shown_for(photo.id))
-            .iter()
-            .filter_map(|id| catalog.photo(*id))
+        if std::iter::once(lead)
+            .chain(catalog.companions(lead).iter().copied())
+            .filter_map(|id| catalog.photo(id))
             .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
         {
             spoken.push_str(crate::i18n::tr(", mixed decisions"));
@@ -1310,10 +1320,13 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
     }
-    match catalog.exposure_flag(photo.id) {
-        lightcraft_catalog::Flag::Pick => spoken.push_str(crate::i18n::tr(", picked")),
-        lightcraft_catalog::Flag::Reject => spoken.push_str(crate::i18n::tr(", rejected")),
-        lightcraft_catalog::Flag::None => {}
+    match (flag, paired && exact) {
+        (lightcraft_catalog::Flag::Pick, true) => spoken.push_str(crate::i18n::tr(", this file picked")),
+        (lightcraft_catalog::Flag::Reject, true) => spoken.push_str(crate::i18n::tr(", this file rejected")),
+        (lightcraft_catalog::Flag::None, true) => spoken.push_str(crate::i18n::tr(", this file unflagged")),
+        (lightcraft_catalog::Flag::Pick, false) => spoken.push_str(crate::i18n::tr(", picked")),
+        (lightcraft_catalog::Flag::Reject, false) => spoken.push_str(crate::i18n::tr(", rejected")),
+        (lightcraft_catalog::Flag::None, false) => {}
     }
     if let Some(l) = photo.label {
         spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));

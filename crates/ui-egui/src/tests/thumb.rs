@@ -276,3 +276,24 @@ fn the_preview_pill_keeps_its_word_on_a_short_photo_with_no_marks() {
     let pill = widget(&h, &format!("badge:previewOnly:{}", id.0)).expect("the pill is drawn");
     assert!(pill.width() > 30.0, "its word is there, not the icon alone: {pill:?}");
 }
+
+#[test]
+fn grouped_thumbnail_and_exact_original_announce_their_own_flags() {
+    use lightcraft_catalog::{Catalog, Flag, MediaKind, Op, Photo, PhotoId, Source};
+    let mut c = Catalog::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "/fixture/pair.NEF".into() }, "pair.NEF", "NEF", 20, 20, "fixture");
+    raw.kind = MediaKind::Raw;
+    raw.flag = Flag::Reject;
+    let mut jpeg = Photo::new(PhotoId(2), Source::File { path: "/fixture/pair.JPG".into() }, "pair.JPG", "JPEG", 20, 20, "fixture");
+    jpeg.flag = Flag::Pick;
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(raw) }, Op::AddPhoto { photo: Box::new(jpeg) }] }).unwrap();
+    let raw = c.photo(PhotoId(1)).unwrap();
+    let jpeg = c.photo(PhotoId(2)).unwrap();
+    let grouped = crate::panels::grid::photo_spoken(&c, raw);
+    assert!(grouped.contains(crate::i18n::tr(", picked")) && grouped.contains(crate::i18n::tr(", mixed decisions")), "{grouped}");
+    let exact = crate::panels::grid::original_photo_spoken(&c, raw);
+    assert!(exact.contains(crate::i18n::tr(", this file rejected")), "{exact}");
+    assert!(!exact.contains(crate::i18n::tr(", this file picked")), "{exact}");
+    let exact = crate::panels::grid::original_photo_spoken(&c, jpeg);
+    assert!(exact.contains(crate::i18n::tr(", this file picked")) && exact.contains(crate::i18n::tr(", mixed decisions")), "{exact}");
+}
