@@ -1262,7 +1262,7 @@ impl Journal {
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
     ) -> Result<(Journal, Catalog, LoadReport)> {
-        Self::open_as(store, policy, progress, resolve, Vec::new(), true)
+        Self::open_as(store, policy, progress, resolve, Vec::new(), true, false)
     }
 
     /// Automatic native startup must not upgrade another application's library.
@@ -1270,8 +1270,9 @@ impl Journal {
         store: Box<dyn Store>,
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
+        existing_only: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
-        Self::open_as(store, SnapshotPolicy::default(), progress, resolve, Vec::new(), false)
+        Self::open_as(store, SnapshotPolicy::default(), progress, resolve, Vec::new(), false, existing_only)
     }
 
     /// Open a damaged library ([`CatalogError::Damaged`]) with what can be read of it. In the place of each file that is
@@ -1298,7 +1299,7 @@ impl Journal {
             Err(CatalogError::Damaged(_)) => segments::mend(store.as_mut(), snap.as_deref(), now())?,
             Err(e) => return Err(e),
         };
-        Self::open_as(store, policy, progress, resolve, lost, true)
+        Self::open_as(store, policy, progress, resolve, lost, true, false)
     }
 
     fn open_as(
@@ -1308,11 +1309,15 @@ impl Journal {
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
         lost: Vec<Lost>,
         allow_upstream: bool,
+        existing_only: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport { lost, ..Default::default() };
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
+        if existing_only && report.created {
+            return Err(CatalogError::Invalid("The remembered catalog is no longer present; no new library was created.".into()));
+        }
         report.kept_files = store.keeps_replaced_formats();
         let has_snapshot = snap.is_some();
         let (mut catalog, snapshot_version, mut j) = Self::at_snapshot(store, snap, log.as_deref(), progress, &mut report)?;
@@ -2334,7 +2339,7 @@ mod startup_tests {
         let mut writer = mem.clone();
         writer.write_atomic(SNAPSHOT, &serde_json::to_vec(&snap).unwrap()).unwrap();
         let no_model = || Err(CatalogError::Invalid("no model required".into()));
-        assert!(matches!(Journal::open_for_startup(Box::new(mem.clone()), &Arc::default(), no_model), Err(CatalogError::Invalid(_))));
+        assert!(matches!(Journal::open_for_startup(Box::new(mem.clone()), &Arc::default(), no_model, true), Err(CatalogError::Invalid(_))));
         // Explicit open succeeds; this also establishes our fixture really is a readable catalog.
         let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
         assert!(catalog.is_empty());

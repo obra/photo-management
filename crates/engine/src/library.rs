@@ -414,10 +414,10 @@ impl LibraryStores {
         self.read_as(models, progress, false)
     }
 
-    pub(crate) fn read_for_startup(self, models: Option<&Path>, progress: &Arc<LoadProgress>) -> Result<ReadLibrary> {
+    pub(crate) fn read_for_startup(self, models: Option<&Path>, progress: &Arc<LoadProgress>, existing_only: bool) -> Result<ReadLibrary> {
         let LibraryStores { dir, catalog, files, on_disk } = self;
         let pin = || crate::denoise::capture_legacy_pin(models).map_err(lightcraft_catalog::CatalogError::Io);
-        let (journal, catalog, report) = Journal::open_for_startup(catalog, progress, pin)?;
+        let (journal, catalog, report) = Journal::open_for_startup(catalog, progress, pin, existing_only)?;
         Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report })
     }
 

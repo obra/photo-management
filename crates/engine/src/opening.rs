@@ -86,7 +86,7 @@ impl Session {
             .spawn(move || {
                 let mut unopened = Session::new();
                 let LibraryPlace { stores, folder, lock, .. } = unopened.library_at_policy(&dir, existing_only)?;
-                Ok((stores.read_for_startup(models.as_deref(), &work_progress), folder, lock))
+                Ok((stores.read_for_startup(models.as_deref(), &work_progress, existing_only), folder, lock))
             })
             .map_err(|e| crate::EngineError::Other(format!("can't start opening the library: {e}")))?;
         Ok(LibraryOpening {

@@ -217,6 +217,9 @@ impl StartupLoad {
                     ui.spinner();
                     ui.label(tr("Connecting to library…"));
                 }
+                if self.opening.is_some() {
+                    ui.label(tr("Cancel leaves the library unopened here. Disk activity already underway may finish first."));
+                }
                 if ui.button(tr("Cancel")).clicked() {
                     self.cancelled = true;
                 }
