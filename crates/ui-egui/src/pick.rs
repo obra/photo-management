@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn shared_missing_file_review_scrolls_to_last_record_without_losing_footer() {
         let dir = tempfile::tempdir().unwrap();
-        let long = dir.path().join("長い写真フォルダー-".repeat(12)).join("旅行の写真-".repeat(12));
+        let long = dir.path().join("長い写真フォルダー-".repeat(7)).join("旅行の写真-".repeat(12));
         let old = picture_in(&long, 10);
         let new_dir = dir.path().join("移動した写真-".repeat(12)).join("アーカイブ-".repeat(12));
         std::fs::create_dir_all(&new_dir).unwrap();
