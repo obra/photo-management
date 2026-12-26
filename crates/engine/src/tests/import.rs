@@ -9351,7 +9351,7 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     write_png(&a, 10);
     write_png(&b, 20);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir.join("library"), false).unwrap();
+    s.open_library(dir.join("library"), false).unwrap();
     let ids = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
     let original = PhotoId(ids["imported"][0].as_u64().unwrap());
     let unrelated = PhotoId(ids["imported"][1].as_u64().unwrap());
