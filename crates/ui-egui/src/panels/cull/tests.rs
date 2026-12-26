@@ -411,5 +411,7 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
             assert!(rect.top() >= stage.bottom() && rect.bottom() <= height && rect.right() <= width, "{widget} {rect:?} in {width}×{height}");
         }
         assert!(h.app.cull_view.reads, "compact width must not turn off readings");
+        let text = h.painted_text();
+        assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
     }
 }
