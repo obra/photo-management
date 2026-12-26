@@ -415,3 +415,48 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
         assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
     }
 }
+
+#[test]
+fn common_camera_names_make_an_unambiguous_compact_range() {
+    assert_eq!(super::stack_name("DSC_0418.JPG", "DSC_0423.JPG"), "DSC_0418–0423.JPG");
+    assert_eq!(super::stack_name("DSC_0418.JPG", "DSC_0418.JPG"), "DSC_0418.JPG");
+    assert_eq!(super::stack_name("DSC_0418.JPG", "IMG_0423.JPG"), "DSC_0418.JPG – IMG_0423.JPG");
+    assert_eq!(super::stack_name("DSC_0418.DNG", "DSC_0423.JPG"), "DSC_0418.DNG – DSC_0423.JPG");
+    assert_eq!(super::stack_name("portrait.jpg", "landscape.jpg"), "portrait.jpg – landscape.jpg");
+}
+
+#[test]
+fn cull_selection_and_recommendation_colors_remain_readable_in_every_theme() {
+    use crate::{button::contrast, theme::{ThemeKind, Tokens}};
+    for kind in ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
+        let (selection, ink) = super::selection_colors(t, kind.is_dark());
+        assert!(contrast(selection, t.canvas) >= 3.0, "{kind:?}: selection on photo surround");
+        assert!(contrast(selection, t.cell_selected) >= 3.0, "{kind:?}: active stop border");
+        assert!(contrast(selection, t.chrome) >= 4.5, "{kind:?}: text accent on chrome");
+        assert!(contrast(ink, selection) >= 4.5, "{kind:?}: text on primary action");
+        assert!(contrast(t.photo_caution, t.photo_plate) >= 4.5, "{kind:?}: gold recommendation");
+    }
+}
+
+#[test]
+fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
+    let lib = SyntheticLibrary::with_photos("cull-six-rail", 6);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids": ids, "collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    let _task = h.app.session.activity.start("previews", "Building previews", lightcraft_engine::activity::Cancel::No);
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_rect(&h.app, "activity:dock").is_some()));
+    for _ in 0..4 {
+        h.step();
+    }
+    for id in &ids {
+        let widget = format!("cull:frame:{}", id.0);
+        let rect = crate::control::widget_rect(&h.app, &widget).expect("all six actual rail cards fit");
+        let hit = crate::control::widget_hit(&h.app, &widget).expect("card has a real response");
+        assert!(hit.interact_rect.height() >= rect.height() - 1.0, "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
+    }
+}
