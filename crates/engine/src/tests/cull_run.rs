@@ -459,6 +459,64 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
 }
 
 #[test]
+fn late_hidden_companion_pick_is_synced_and_not_rejected_by_sibling_commit() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    photo.kind = MediaKind::Raw;
+    photo.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog.apply(Op::Batch { ops: vec![
+        Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+        Op::AddPhoto { photo: Box::new(photo) },
+    ] }).unwrap();
+    assert_eq!(s.catalog.companion_of(b), Some(raw));
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["photo"], a.0);
+    // A file-level update (e.g. sidecar/replay) only names the hidden JPEG.
+    s.commit("External companion pick", Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["plan"]["alsoKept"], json!([raw.0]));
+    let result = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(result["rejected"], json!([c.0]));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::Pick));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+    assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::None, Flag::Pick));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(flag(&s, b), Flag::None);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 0);
+    call(&mut s, "edit.redo", json!({}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["picked"], 1);
+}
+
+#[test]
+fn sitting_and_legacy_named_runs_refuse_stale_pairing_commands() {
+    let (mut s, [a, _, _, _]) = fixture();
+    call(&mut s, "backlog.sitting", json!({"minutes":30.0}));
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["active"], true);
+    let serial = state["run"].clone();
+    call(&mut s, "library.pairs", json!({"on":true}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.reject", &json!({"run":serial})).is_err());
+    call(&mut s, "backlog.sitting", json!({"minutes":30.0}));
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["active"], true);
+    assert_ne!(state["run"], serial);
+    assert!(s.execute("cull.reject", &json!({"run":serial})).is_err());
+    // Previously saved named runs did not persist their pairing mode. Refuse
+    // mutations rather than guessing the membership's mode in either setting.
+    s.cull_run.as_mut().unwrap().source = "sitting:30".into();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.reject", &json!({})).is_err());
+    call(&mut s, "library.pairs", json!({"on":false}));
+    assert!(s.execute("cull.reject", &json!({})).is_err());
+    assert_eq!(flag(&s, a), Flag::None);
+}
+
+#[test]
 fn board_manual_keeps_do_not_write_flags_before_commit() {
     let (mut s, [a, b, c, d]) = fixture();
     call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
