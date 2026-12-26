@@ -87,7 +87,9 @@ fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewrit
     let look = 0xaaaa_aaaa_aaaa_aaaa;
     s.catalog.add_look_hashes(&[(a, look), (b, look), (c, look), (outside, look)]);
     assert_eq!(s.catalog.stops().frames(0), &[a.0, b.0, c.0, outside.0]);
-    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["stops"], 3, "no unsolicited scope change");
+    let survey = call(&mut s, "cull.survey", json!({"pause":true}));
+    assert_eq!(survey["stackUpdatesReady"], true, "the survey response exposes its own stack update check");
+    assert_eq!(survey["counts"]["stops"], 3, "no unsolicited scope change");
     assert_eq!(call(&mut s, "cull.state", json!({}))["stackUpdatesReady"], true);
     let commits = s.commits();
     let refreshed = call(&mut s, "cull.refreshStacks", json!({"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]}));

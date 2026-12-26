@@ -87,18 +87,26 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = p.get("stopsAhead").map(|v| v.as_u64().filter(|n| *n <= 4).ok_or_else(|| bad(C, "stopsAhead must be 0..4"))).transpose()?.unwrap_or(3)
         as usize;
     let (active, verdict) = s.cull_survey_tick(&visible, pause, ahead);
-    let mut result = state(s, p)?;
+    let mut result = state_after_stack_check(s, p, true)?;
     result["surveyActive"] = json!(active);
     result["comparing"] = json!(s.survey_comparing());
     result["verdict"] = json!(verdict);
     Ok(result)
 }
 fn state(s: &mut Session, p: &Value) -> Result<Value> {
+    state_after_stack_check(s, p, false)
+}
+
+fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -> Result<Value> {
     if old_pair_mode(s) {
         return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
     }
     s.sync_cull();
-    s.sync_cull_stack_updates(false);
+    // Survey already checked (or deliberately deferred) the source partition.
+    // Do not defeat the large-run throttle merely by serializing its result.
+    if !stack_check_done {
+        s.sync_cull_stack_updates(false);
+    }
     // A state query must not advertise a recommendation made before an edit/reload.
     if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
         s.cull_refresh_recommendations(2);
