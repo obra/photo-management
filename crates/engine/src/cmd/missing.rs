@@ -1281,7 +1281,7 @@ fn apply_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
     let path = plan.path.clone();
     let mut ops = Vec::new();
     for id in &ids {
-        let ph = s.catalog.photo(*id).expect("reviewed library record");
+        let ph = s.catalog.photo(*id).ok_or_else(|| bad(C, "reviewed library record disappeared"))?;
         ops.push(relink_op(*id, &path));
         // The person's choice identifies a location, not the bytes previously imported.
         // In particular, never let a different path inherit a qualified managed Copy stamp.
