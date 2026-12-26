@@ -127,7 +127,8 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     let r = h.request("ui.clickWidget", json!({"id": badge}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(SETTLE), "the expanded stack settles");
-    assert!(!h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "a click on the badge expands the stack");
+    assert_eq!(h.app.session.stack_collapsed(StackId(1)), Some(false), "a click on the badge expands the stack");
+    assert!(h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "saved default unchanged");
     assert!(h.app.session.visible_cloned().contains(&member));
     assert_eq!(h.app.session.selection.active, Some(loose), "the loupe keeps its photo");
     // a click of its own: one soon after the first is a double-click's second, which the badge ignores
@@ -137,7 +138,8 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     let r = h.request("ui.clickWidget", json!({"id": badge}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(SETTLE), "the collapsed stack settles");
-    assert!(h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "a second click collapses it");
+    assert_eq!(h.app.session.stack_collapsed(StackId(1)), Some(true), "a second click collapses it");
+    assert!(h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "saved default unchanged");
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 

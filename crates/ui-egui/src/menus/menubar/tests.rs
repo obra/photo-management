@@ -227,9 +227,14 @@ fn file_menu_starts_with_the_import_entry_points() {
         .collect();
     assert_eq!(labels[0], "Import Photos… [Cmd+Shift+I]");
     assert_eq!(labels[1..], ["Import from Folder…".to_string(), "Import from Device ▸".to_string()]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert!(matches!(&file[3], MenuNode::Item { id, label, .. } if id == "file.addInPlaceFolder" && label == "Add Folders in Place…"));
+        assert!(matches!(&file[4], MenuNode::Item { id, label, .. } if id == "file.addInPlaceFiles" && label == "Add Files in Place…"));
+    }
     let all: Vec<MenuNode> = bar.iter().flat_map(|(_, v)| v.clone()).collect();
-    let text = serde_json::to_string(&all).unwrap();
-    assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "no add-folder wording left in the menus");
+    let text = serde_json::to_string(&all).unwrap().replace("\"Add Folders in Place…\"", "");
+    assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "only explicit in-place add wording is permitted");
 }
 
 #[test]
@@ -1254,6 +1259,7 @@ fn edit_menu_places_the_select_and_paste_rows_with_their_kin() {
         nodes.iter().position(|n| matches!(n, MenuNode::Item { id: i, .. } if i == id)).unwrap_or_else(|| panic!("{id} is a top-level Edit row"))
     };
     assert_eq!(pos("library.selectOnlyActive"), pos("library.selectNone") + 1, "Select Only Active Photo follows Deselect All");
+    assert_eq!(pos("library.invertSelection"), pos("library.selectOnlyActive") + 1, "Invert Selection follows Select Only Active Photo");
     assert_eq!(pos("develop.pastePrevious"), pos("dialog.pasteSettings") + 1, "Paste Settings from Previous follows Paste Selected Settings…");
     assert!(pos("app.settings") > pos("library.selectOnlyActive"), "Settings… stays after them");
     let after = &nodes[pos("app.settings") + 1..];

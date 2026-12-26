@@ -191,7 +191,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             p.rect_filled(cr.shrink2(vec2(2.0, 1.0)), 4.0, crate::theme::label_background(base, label, selected));
             // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
             // hover, and the labels must not blink off there
-            let names = app.ui.settings.film_names || active_cell || resp.contains_pointer() || resp.has_focus();
+            let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
                 let font = Tokens::role(ui, TypeRole::Caption);
