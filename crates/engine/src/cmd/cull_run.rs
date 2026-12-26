@@ -487,6 +487,13 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
 }
+fn refresh_stacks(s: &mut Session, p: &Value) -> Result<Value> {
+    context(s, p, "cull.refreshStacks")?;
+    s.sync_cull();
+    s.refresh_cull_stacks();
+    state(s, p)
+}
+
 fn hint(s: &mut Session, p: &Value, hint: lightcraft_catalog::StopHint) -> Result<Value> {
     let id = staged(s, p, "cull stack")?;
     let id = lightcraft_catalog::PhotoId(id);
@@ -514,6 +521,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start)
         },
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(query "cull.refreshStacks","Refresh discovered stacks",[],None,"{} — update existing run stacks without changing flags or adding photos",has_run,refresh_stacks),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
         cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_stop)),

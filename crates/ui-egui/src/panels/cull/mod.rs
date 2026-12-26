@@ -289,7 +289,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(r) => {
             app.cull_view.message = None;
-            if target(app) != before {
+            if target(app) != before || id == "cull.refreshStacks" {
                 app.cull_view.displayed_ready = false;
                 app.cull_view.displayed = None;
             }
@@ -737,6 +737,9 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             if s.save_problem.is_none() {
                 ui.label(RichText::new(tr("Resuming the saved run")).color(t.text_dim).small());
             }
+            if control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false) {
+                action(app, "cull.refreshStacks", json!({}));
+            }
             if control(ui, "restart", tr("Start over"), "Freeze a fresh run of this source", false) {
                 let _ = enter(app, &json!({"restart":true}));
             }
@@ -964,6 +967,13 @@ fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, prima
 }
 fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
     ui.menu_button(tr("More"), |ui| {
+        if release_pointer_focus(&ui.button(tr("Refresh stacks")))
+            .on_hover_text(tr("Update discovered stacks, keeping decisions and your place"))
+            .clicked()
+        {
+            action(app, "cull.refreshStacks", json!({}));
+            ui.close();
+        }
         for (id, text) in [
             ("cullView.pick", "Pick"),
             ("cullView.reject", "Reject"),

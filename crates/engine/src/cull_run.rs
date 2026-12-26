@@ -609,6 +609,14 @@ impl Session {
         }
     }
 
+    /// Explicitly adopt newly discovered stack boundaries without touching any
+    /// catalog decisions or extending the current run's frozen source membership.
+    pub(crate) fn refresh_cull_stacks(&mut self) {
+        let Some(cull) = &mut self.cull_run else { return };
+        let after = Arc::new(self.catalog.stops().restrict_to(cull.frozen.all()));
+        cull.set_partition(after, &self.catalog);
+    }
+
     pub(crate) fn cull_restack(&mut self) {
         let Some(cull) = &mut self.cull_run else { return };
         let before = Arc::clone(&cull.frozen);
