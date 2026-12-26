@@ -2987,10 +2987,11 @@ fn a_tick_over_an_unchanged_view_neither_copies_nor_hashes_it() {
         s.prep_tick(mode, Some(ids[k % 3]), false);
     }
     assert_eq!((s.prep.signatures, s.visible_copies() - copies), (1, 0), "20 more frames: the same view is not hashed or copied again");
-    // an edit that leaves the same photos in view is one more look at it, and no other view
+    // With the same ordered view in Library scope, rating changes no preview job input.
     s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    assert_eq!(s.catalog.photo(ids[1]).unwrap().rating, 3);
     s.prep_tick(mode, Some(ids[2]), false);
-    assert_eq!(s.prep.signatures, 2);
+    assert_eq!((s.prep.signatures, s.visible_copies() - copies), (1, 0), "unchanged order needs no new signature or copy");
     assert!(!b.cancel.load(Ordering::Relaxed), "the same view: its build goes on");
     drop(hold);
     b.cancel.store(true, Ordering::Relaxed);
