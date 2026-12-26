@@ -563,6 +563,9 @@ pub fn history_label(source: &str, presets: &[lightcraft_develop::Preset]) -> St
 /// A library source's heading (All Photos, Recently Deleted…) in the UI language; an album's
 /// name is the user's and stays verbatim.
 pub fn source_label(source: lightcraft_engine::LibrarySource, catalog: &lightcraft_catalog::Catalog) -> String {
+    if let lightcraft_engine::LibrarySource::Import(id) = source {
+        return tr_format!("Import {id}", id = id);
+    }
     let label = source.label(catalog);
     if matches!(source, lightcraft_engine::LibrarySource::Album(id) if catalog.album(id).is_some()) { label } else { tr(&label).to_string() }
 }

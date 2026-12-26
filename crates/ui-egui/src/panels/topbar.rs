@@ -72,6 +72,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, t.chrome));
     }
 
+    crate::shell_nav::show(app, ui);
+    crate::search_assist::show(app, ui);
+
     // A typo must not be mistaken for an empty library. Parsing this short text alone
     // does not scan the catalog, so the diagnostic is safe to draw every frame.
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
@@ -172,6 +175,9 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
     // nothing else.
     let field = crate::text_field::id("field:search");
     let left_escape = !shown.escaped && crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field || rec.stop.root == field);
+    if shown.submitted {
+        crate::search_assist::remember(app);
+    }
     if shown.escaped || shown.submitted || left_escape {
         crate::text_field::blur(ui.ctx(), "field:search");
     }

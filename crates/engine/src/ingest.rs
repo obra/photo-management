@@ -379,6 +379,52 @@ pub fn report(s: &mut Session, id: u32, format: Format) -> Result<Value> {
     Ok(report::write(&account, summary, format))
 }
 
+/// Read history off the owner thread; a running import contributes only its
+/// current in-memory summary, not a scan or a clone of its full ledger.
+pub fn sessions_job(s: &mut Session) -> impl FnOnce() -> Vec<Value> + Send + use<> {
+    follow_library(s);
+    let shelf = s.ingest.shelf.clone();
+    let active = s.ingest.run.as_ref().map(|r| (r.id, r.account().summary()));
+    move || {
+        shelf
+            .ids()
+            .into_iter()
+            .rev()
+            .filter_map(|id| {
+                if let Some((running, summary)) = &active
+                    && *running == id
+                {
+                    return Some(summary.clone());
+                }
+                let account = shelf.open(id).ok()?.account;
+                let mut out = account.summary();
+                if account.status == Status::Running {
+                    out["status"] = json!(Status::Interrupted);
+                }
+                Some(out)
+            })
+            .collect()
+    }
+}
+
+/// Read a completed/interrupted receipt off the owner thread. The active
+/// import's progress is provided by state; do not clone its unbounded account.
+pub fn receipt_job(s: &mut Session, id: u32) -> Result<impl FnOnce() -> Result<Value> + Send + use<>> {
+    follow_library(s);
+    if s.ingest.run.as_ref().is_some_and(|r| r.id == id) {
+        return Err(EngineError::Other("the import is still running; its receipt is available when it stops".into()));
+    }
+    let shelf = s.ingest.shelf.clone();
+    Ok(move || {
+        let account = shelf.open(id).map_err(no_record)?.account;
+        let mut summary = account.summary();
+        if account.status == Status::Running {
+            summary["status"] = json!(Status::Interrupted);
+        }
+        Ok(report::write(&account, summary, Format::default()))
+    })
+}
+
 #[cfg(test)]
 impl Session {
     /// Read from `disk` in place of the computer's, waiting `patience` for a drive that is silent.

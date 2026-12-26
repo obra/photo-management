@@ -129,6 +129,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let mut matched = 0usize;
     let mut other = false;
     let mut faces = 0usize;
+    let mut tags = 0usize;
     let mut ops = Vec::new();
     let ids: Vec<_> = s.catalog.photos().filter(|ph| ph.in_library()).map(|ph| ph.id).collect();
     for id in ids {
@@ -149,10 +150,26 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
                 other = true;
             }
         }
-        if indexes.is_empty() {
+        let mut tag_indexes = Vec::new();
+        for (i, tag) in ph.meta.confirmed_people.iter().enumerate() {
+            let key = tag.name.trim().to_lowercase();
+            if key == from_key {
+                matched += 1;
+                if tag.name != to {
+                    tag_indexes.push(i);
+                }
+            } else if key == to_key {
+                other = true;
+            }
+        }
+        if indexes.is_empty() && tag_indexes.is_empty() {
             continue;
         }
         let mut meta = ph.meta.clone();
+        for i in tag_indexes {
+            meta.confirmed_people[i].name = to.clone();
+            tags += 1;
+        }
         for i in indexes {
             if let Some(region) = meta.regions.get_mut(i) {
                 region.name = Some(to.clone());
@@ -164,7 +181,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     if matched == 0 {
         return Err(bad(C, format!("no person named {from}")));
     }
-    if faces == 0 {
+    if faces == 0 && tags == 0 {
         return Err(bad(C, format!("{to} is already their name")));
     }
     if other && !merge {
@@ -181,7 +198,11 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     {
         f.person = Some(to.clone());
     }
-    Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
+    let mut result = json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other});
+    if tags > 0 {
+        result["confirmedPhotoNames"] = json!(tags);
+    }
+    Ok(result)
 }
 
 /// Most faces `faces.unnamed` lists.
@@ -278,7 +299,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let mut name_only_photos = 0;
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+        let before = total;
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
                 continue;
@@ -291,6 +314,14 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
                 confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
             }
         }
+        if total == before
+            && let Some(tag) = ph.meta.confirmed_people.iter().find(|tag| tag.name.trim().to_lowercase() == key)
+        {
+            if total == 0 && name_only_photos == 0 {
+                shown = tag.name.trim().to_owned();
+            }
+            name_only_photos += 1;
+        }
     }
     let similar = if total > 0 {
         imp::similar(s, &key, limit, budget)
@@ -298,7 +329,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "nameOnlyPhotos": name_only_photos, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 

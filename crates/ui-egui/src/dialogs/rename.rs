@@ -155,6 +155,7 @@ pub(crate) fn rename_preview(
 
 pub(super) struct PersonRenamePlan {
     pub(super) faces: usize,
+    pub(super) tags: usize,
     pub(super) needs_merge: bool,
     /// Why Rename stays disabled. `None` when the typed name can be applied.
     pub(super) block: Option<&'static str>,
@@ -164,15 +165,21 @@ pub(super) struct PersonRenamePlan {
 pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, to: &str) -> PersonRenamePlan {
     let to_trim = to.trim();
     if to_trim.is_empty() {
-        return PersonRenamePlan { faces: 0, needs_merge: false, block: Some("Type a name") };
+        return PersonRenamePlan { faces: 0, tags: 0, needs_merge: false, block: Some("Type a name") };
     }
     if to_trim.chars().count() > 200 || to_trim.chars().any(char::is_control) {
-        return PersonRenamePlan { faces: 0, needs_merge: false, block: Some("A name is at most 200 characters, without control characters") };
+        return PersonRenamePlan {
+            faces: 0,
+            tags: 0,
+            needs_merge: false,
+            block: Some("A name is at most 200 characters, without control characters"),
+        };
     }
     let from_key = from.trim().to_lowercase();
     let to_key = to_trim.to_lowercase();
     let mut matched = 0usize;
     let mut faces = 0usize;
+    let mut tags = 0usize;
     let mut needs_merge = false;
     if !from_key.is_empty() {
         for photo in cat.photos().filter(|p| p.in_library()) {
@@ -188,17 +195,28 @@ pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, 
                     needs_merge = true;
                 }
             }
+            for tag in &photo.meta.confirmed_people {
+                let key = tag.name.trim().to_lowercase();
+                if key == from_key {
+                    matched += 1;
+                    if tag.name != to_trim {
+                        tags += 1;
+                    }
+                } else if key == to_key {
+                    needs_merge = true;
+                }
+            }
         }
     }
     let block = if matched == 0 {
         Some("No person by that name")
-    } else if faces == 0 {
+    } else if faces == 0 && tags == 0 {
         Some("That is already their name")
     } else {
         None
     };
     // a case-only change is the same person, not a merge
-    PersonRenamePlan { faces, needs_merge: needs_merge && from_key != to_key, block }
+    PersonRenamePlan { faces, tags, needs_merge: needs_merge && from_key != to_key, block }
 }
 
 /// The body of the Rename dialog.
@@ -359,6 +377,14 @@ pub(super) fn rename_person_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: 
     }
     if let Some(why) = plan.block {
         ui.label(egui::RichText::new(crate::i18n::tr(why)).color(t.caution));
+    } else if plan.tags > 0 {
+        ui.label(
+            egui::RichText::new(crate::i18n::tr_format!(
+                "Renames {} confirmed names across the library. The files are not changed.",
+                plan.faces + plan.tags
+            ))
+            .color(t.text_dim),
+        );
     } else {
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!(

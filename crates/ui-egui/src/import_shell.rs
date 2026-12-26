@@ -1,0 +1,605 @@
+//! Nonmodal import activity and earlier Teststrip migration. The engine owns
+//! every import, count, refusal and mutation; ledger and legacy reads are jobs.
+use crate::pick::{PickRequest, Picked};
+use crate::{
+    LightcraftApp,
+    i18n::{tr, tr_format},
+};
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub open: bool,
+    generation: Option<u64>,
+    state: Value,
+    last_notified: Option<(u64, String)>,
+    history: Vec<Value>,
+    history_loaded: bool,
+    receipt: Option<Value>,
+    message: Option<String>,
+    legacy: Option<Legacy>,
+    #[cfg(not(target_arch = "wasm32"))]
+    legacy_job: Option<LegacyJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    history_job: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
+}
+#[derive(Clone)]
+struct Legacy {
+    path: String,
+    update: bool,
+    report: Value,
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct LegacyJob {
+    path: String,
+    update: bool,
+    expected: Option<Value>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<lightcraft_engine::teststrip_import::PreparedImport, String>>,
+    _guard: lightcraft_engine::activity::TaskGuard,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for LegacyJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl State {
+    pub(crate) fn legacy_running(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.legacy_job.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}
+fn error(app: &mut LightcraftApp, error: String) {
+    app.import_shell.open = true;
+    app.import_shell.message = Some(error);
+}
+fn paths(p: &Value) -> Result<Option<Vec<String>>, String> {
+    if let Some(v) = p.get("paths") {
+        let a = v.as_array().ok_or_else(|| "paths must be a list".to_string())?;
+        return a
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| "each path must be text".to_string()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some);
+    }
+    p.get("path").map(|v| v.as_str().map(|p| vec![p.to_owned()]).ok_or_else(|| "path must be text".to_string())).transpose()
+}
+pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if !matches!(id, "file.addInPlaceFolder" | "file.addInPlaceFiles" | "file.importTeststrip" | "view.importActivity") {
+        return None;
+    }
+    if cfg!(target_arch = "wasm32") {
+        return Some(Err("Importing photos in place and older catalogs requires the desktop app".into()));
+    }
+    if id == "view.importActivity" {
+        sync_generation(app);
+        app.import_shell.open = true;
+        refresh_history(app, None);
+        return Some(Ok(json!({"open":true})));
+    }
+    sync_generation(app);
+    let legacy = id == "file.importTeststrip";
+    let folder = id == "file.addInPlaceFolder";
+    let paths = match paths(p) {
+        Err(e) => return Some(Err(e)),
+        Ok(Some(paths)) => paths,
+        Ok(None) => {
+            let request = if folder {
+                PickRequest::folder(tr("Add folders in place…"))
+            } else if legacy {
+                PickRequest::file(tr("Choose an earlier Teststrip catalog"), tr("SQLite catalog"), &["sqlite", "sqlite3", "db"])
+            } else {
+                PickRequest::files(Some(tr("Add files in place…").into()), tr("Photos"), lightcraft_engine::import::EXTENSIONS)
+            };
+            match crate::pick::ask(app, id, p, if folder { "path" } else { "paths" }, request, |s| {
+                if folder { s.pick_folder.as_mut().map(|f| f().into_iter().collect()) } else { s.pick_files.as_mut().map(|f| f()) }
+            }) {
+                Picked::Now(paths) => paths,
+                Picked::Later => return Some(Ok(Value::Null)),
+                Picked::Failed(e) => return Some(Err(e)),
+                Picked::Unavailable => return Some(Err("No file picker is available; supply an absolute path".into())),
+            }
+        }
+    };
+    if paths.is_empty() {
+        return Some(Ok(Value::Null));
+    }
+    if paths.iter().any(|p| !std::path::Path::new(p).is_absolute()) {
+        return Some(Err("Choose absolute file or folder paths".into()));
+    }
+    if legacy {
+        if paths.len() != 1 {
+            return Some(Err("Choose one earlier Teststrip catalog".into()));
+        }
+        app.import_shell.open = true;
+        return Some(start_legacy(app, paths[0].clone(), false, None).map(|_| json!({"preview":true,"running":true})));
+    }
+    let result = app.session.execute("ingest.start", &json!({"paths":paths})).map_err(|e| e.to_string());
+    if let Ok(state) = &result {
+        app.import_shell.open = true;
+        app.import_shell.state = state.clone();
+        app.import_shell.message = None;
+    }
+    Some(result)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn start_legacy(app: &mut LightcraftApp, path: String, update: bool, expected: Option<Value>) -> Result<(), String> {
+    use lightcraft_engine::{activity::Cancel, teststrip_import};
+    use std::sync::{Arc, atomic::AtomicBool, mpsc};
+    if app.import_shell.legacy_running() {
+        return Err("Wait for the catalog preview to finish, or cancel it".into());
+    }
+    let prepare = teststrip_import::prepare_job(&app.session, path.clone().into(), update, 0, 200);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let (tx, rx) = mpsc::channel();
+    let repaint = app.tasks.repaint.clone();
+    let guard = app.session.activity.start("oldlib", "Reading earlier Teststrip catalog", Cancel::Flag(cancel.clone()));
+    std::thread::Builder::new()
+        .name("old-teststrip-preview".into())
+        .spawn(move || {
+            let result = prepare(&flag).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    app.import_shell.legacy_job = Some(LegacyJob { path, update, expected, cancel, rx, _guard: guard });
+    app.import_shell.message = None;
+    Ok(())
+}
+#[cfg(target_arch = "wasm32")]
+fn start_legacy(_: &mut LightcraftApp, _: String, _: bool, _: Option<Value>) -> Result<(), String> {
+    Err("Earlier catalogs require the desktop app".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn refresh_history(app: &mut LightcraftApp, id: Option<u32>) {
+    if app.import_shell.history_job.is_some() {
+        return;
+    }
+    let job: Box<dyn FnOnce() -> Result<Value, String> + Send> = match id {
+        Some(id) => match lightcraft_engine::ingest::receipt_job(&mut app.session, id) {
+            Ok(job) => Box::new(move || job().map(|v| json!({"receipt":v})).map_err(|e| e.to_string())),
+            Err(e) => {
+                error(app, e.to_string());
+                return;
+            }
+        },
+        None => {
+            let job = lightcraft_engine::ingest::sessions_job(&mut app.session);
+            Box::new(move || Ok(json!({"sessions":job()})))
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let repaint = app.tasks.repaint.clone();
+    if let Err(e) = std::thread::Builder::new().name("import-receipt".into()).spawn(move || {
+        let _ = tx.send(job());
+        if let Some(ctx) = repaint {
+            ctx.request_repaint();
+        }
+    }) {
+        error(app, e.to_string());
+        return;
+    }
+    app.import_shell.history_job = Some(rx);
+}
+#[cfg(target_arch = "wasm32")]
+fn refresh_history(_: &mut LightcraftApp, _: Option<u32>) {}
+
+fn sync_generation(app: &mut LightcraftApp) {
+    let generation = app.session.library_generation();
+    if app.import_shell.generation.is_some_and(|g| g != generation) {
+        app.import_shell = State { generation: Some(generation), ..Default::default() };
+    } else {
+        app.import_shell.generation = Some(generation);
+    }
+}
+
+pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value) {
+    let old_generation = app.import_shell.generation;
+    sync_generation(app);
+    if old_generation != app.import_shell.generation {
+        app.import_shell.last_notified = state["last"]["id"].as_u64().map(|id| (id, state["last"]["status"].as_str().unwrap_or("").to_owned()));
+    }
+    // A retry may finish with the same receipt ID and status. Observe it
+    // running first so the completion is announced again, once.
+    if state["active"] == true && state["id"].as_u64().is_some_and(|id| app.import_shell.last_notified.as_ref().is_some_and(|(last, _)| *last == id))
+    {
+        app.import_shell.last_notified = None;
+    }
+    if state["active"] != true
+        && let Some(id) = state["last"]["id"].as_u64()
+    {
+        let status = state["last"]["status"].as_str().unwrap_or("").to_owned();
+        let key = (id, status.clone());
+        if app.import_shell.last_notified.as_ref() != Some(&key) {
+            app.import_shell.last_notified = Some(key);
+            if app.import_shell.history_loaded {
+                refresh_history(app, None);
+            }
+            app.toast(
+                ctx,
+                tr_format!(
+                    "Import {status}: {added} added, {refused} refused",
+                    status = tr(&status),
+                    added = count(&state["last"], "added"),
+                    refused = count(&state["last"], "refused")
+                ),
+            );
+        }
+    }
+    app.import_shell.state = state;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+    use std::sync::{atomic::Ordering, mpsc::TryRecvError};
+    // Switching the library invalidates the displayed receipt and every pending job.
+    sync_generation(app);
+    if let Some(job) = app.import_shell.legacy_job.take() {
+        match job.rx.try_recv() {
+            Ok(Ok(prepared)) if !job.cancel.load(Ordering::Relaxed) => {
+                let report = prepared.report().clone();
+                let applying = job.expected.as_ref() == Some(&report);
+                if applying {
+                    match lightcraft_engine::teststrip_import::apply_prepared(&mut app.session, prepared) {
+                        Ok(report) => {
+                            app.toast(
+                                ctx,
+                                tr_format!(
+                                    "Earlier Teststrip: {added} added, {changed} updated. Undo is available.",
+                                    added = count(&report, "added"),
+                                    changed = count(&report, "changed")
+                                ),
+                            );
+                            app.import_shell.legacy = Some(Legacy { path: job.path.clone(), update: job.update, report });
+                        }
+                        Err(e) => error(app, e.to_string()),
+                    }
+                } else {
+                    if job.expected.is_some() {
+                        app.import_shell.message = Some(tr("The preview changed. Review these results before applying.").into());
+                    }
+                    app.import_shell.legacy = Some(Legacy { path: job.path.clone(), update: job.update, report });
+                }
+            }
+            Ok(Err(e)) if !job.cancel.load(Ordering::Relaxed) => error(app, e),
+            Ok(_) => {
+                app.import_shell.message = Some(tr("Preview cancelled").into());
+            }
+            Err(TryRecvError::Empty) => {
+                app.import_shell.legacy_job = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => error(app, "Catalog preview stopped unexpectedly".into()),
+        }
+    }
+    if let Some(rx) = app.import_shell.history_job.take() {
+        match rx.try_recv() {
+            Ok(Ok(v)) => {
+                if let Some(s) = v["sessions"].as_array() {
+                    app.import_shell.history = s.clone();
+                    app.import_shell.history_loaded = true;
+                }
+                if v.get("receipt").is_some() {
+                    app.import_shell.receipt = Some(v["receipt"].clone());
+                }
+            }
+            Ok(Err(e)) => {
+                app.import_shell.history_loaded = true;
+                error(app, e);
+            }
+            Err(TryRecvError::Empty) => {
+                app.import_shell.history_job = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.import_shell.history_loaded = true;
+                error(app, "Import history could not be read".into());
+            }
+        }
+    }
+}
+#[cfg(target_arch = "wasm32")]
+fn poll(_: &mut LightcraftApp, _: &egui::Context) {}
+
+fn count(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
+    let shown = Button::new(tr(label)).id_salt(id).tooltip(tr(tip)).show(ui);
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        crate::widgets::register_response(format!("importShell:{id}"), shown.response.rect, &shown.response);
+        shown.clicked()
+    } else {
+        false
+    }
+}
+fn summary(ui: &mut egui::Ui, v: &Value) {
+    ui.label(tr_format!(
+        "{found} found  •  {added} added  •  {here} already here  •  {refused} refused",
+        found = count(v, "found"),
+        added = count(v, "added"),
+        here = count(v, "here"),
+        refused = count(v, "refused")
+    ));
+    if count(v, "waiting") > 0 {
+        ui.label(tr_format!("{waiting} waiting", waiting = count(v, "waiting")));
+    }
+    if count(v, "unreadableFolders") > 0 {
+        ui.label(tr_format!("{n} folders could not be read", n = count(v, "unreadableFolders")));
+    }
+}
+enum Action {
+    Command(&'static str, Value),
+    History(Option<u32>),
+    Legacy(String, bool, Option<Value>),
+    CancelLegacy,
+}
+pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    poll(app, ctx);
+    if !app.import_shell.open {
+        return;
+    }
+    let mut action = None;
+    let mut open = true;
+    let state = &app.import_shell;
+    let t = crate::theme::Tokens::get(ctx);
+    egui::Window::new(tr("Import activity"))
+        .id(egui::Id::new("import-shell"))
+        .open(&mut open)
+        .default_width(600.0)
+        .max_width(760.0)
+        .max_height((ctx.content_rect().height() - 80.0).max(240.0))
+        .vscroll(true)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, "addFolders", "Add folders in place…", "Add all photos under a folder without moving or copying") {
+                    action = Some(Action::Command("file.addInPlaceFolder", json!({})));
+                }
+                if button(ui, "addFiles", "Add files in place…", "Add selected original files where they are") {
+                    action = Some(Action::Command("file.addInPlaceFiles", json!({})));
+                }
+                if button(ui, "legacy", "Earlier Teststrip…", "Choose a catalog and preview confirmed decisions before importing") {
+                    action = Some(Action::Command("file.importTeststrip", json!({})));
+                }
+            });
+            if let Some(message) = &state.message {
+                ui.colored_label(t.caution, message);
+            }
+            ui.separator();
+            let now = &state.state;
+            if now["active"] == true {
+                ui.heading(if now["status"] == "paused" { tr("Paused") } else { tr("Adding photos in place") });
+                summary(ui, now);
+                if let Some(speed) = now["perSecond"].as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+                    ui.label(tr_format!("{speed:.1} photos/second", speed = speed));
+                }
+                if let Some(secs) = now["secondsLeft"].as_u64() {
+                    ui.label(tr_format!("About {secs} seconds left", secs = secs));
+                } else if now["walking"] == true {
+                    ui.label(tr("Still looking through folders. Total not known yet."));
+                }
+                if let Some(drives) = now["drives"].as_array() {
+                    for d in drives.iter().take(32) {
+                        ui.label(tr_format!(
+                            "{name}: {waiting} waiting, {reading} reading",
+                            name = d["name"].as_str().unwrap_or(""),
+                            waiting = count(d, "waiting"),
+                            reading = count(d, "reading")
+                        ));
+                        if let Some(stuck) = d["stuck"].as_array() {
+                            for file in stuck.iter().take(10) {
+                                ui.colored_label(t.caution, tr_format!("Waiting on {path}", path = file["path"].as_str().unwrap_or("")));
+                            }
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if now["status"] == "paused" {
+                        if button(ui, "resume", "Resume", "Continue reading the paused import") {
+                            action = Some(Action::Command("ingest.resume", json!({})));
+                        }
+                    } else if button(ui, "pause", "Pause", "Pause reading; photos already added stay in the library") {
+                        action = Some(Action::Command("ingest.pause", json!({})));
+                    }
+                    if button(ui, "cancel", "Cancel import", "Stop this import; arrivals stay, Undo removes them") {
+                        action = Some(Action::Command("ingest.cancel", json!({})));
+                    }
+                });
+            } else if let Some(last) = now.get("last") {
+                ui.heading(tr("Last import"));
+                summary(ui, last);
+                ui.label(tr_format!("Status: {status}", status = tr(last["status"].as_str().unwrap_or(""))));
+                let id = count(last, "id");
+                if last["status"] == "finished"
+                    && count(last, "added") > 0
+                    && button(ui, "cullLast", "Cull this import", "Open the photos added by this import in the Cull lens")
+                {
+                    action = Some(Action::Command("lens.cullImport", json!({"id":id})));
+                }
+                if button(ui, "lastReceipt", "View receipt", "See paths and reasons for refused files") {
+                    action = Some(Action::History(u32::try_from(id).ok()));
+                }
+            } else {
+                ui.label(tr("No import is running. Add photos in place or choose an earlier catalog."));
+            }
+            if let Some(queued) = now["next"].as_array().filter(|a| !a.is_empty()) {
+                ui.label(tr_format!("{n} imports queued", n = queued.len()));
+            }
+            ui.separator();
+            if state.legacy_running() {
+                ui.heading(tr("Reading earlier Teststrip catalog"));
+                ui.label(tr("The old database and original files are read only."));
+                if button(ui, "cancelLegacy", "Cancel preview", "Discard the preview without adding photos") {
+                    action = Some(Action::CancelLegacy);
+                }
+            } else if let Some(legacy) = &state.legacy {
+                let v = &legacy.report;
+                ui.heading(if v["preview"] == true { tr("Preview earlier Teststrip decisions") } else { tr("Earlier Teststrip imported") });
+                ui.label(&legacy.path);
+                ui.label(tr_format!(
+                    "{added} added, {changed} updated, {preserved} preserved, {missing} missing, {failed} refused",
+                    added = count(v, "added"),
+                    changed = count(v, "changed"),
+                    preserved = count(v, "preserved"),
+                    missing = count(v, "missing"),
+                    failed = count(v, "failed")
+                ));
+                ui.label(tr_format!(
+                    "{albums} albums and {batches} import batches",
+                    albums = count(v, "albums"),
+                    batches = count(v, "importBatches")
+                ));
+                if v["preview"] == true {
+                    ui.label(tr(if legacy.update {
+                        "Older confirmed decisions may replace current ones."
+                    } else {
+                        "Current decisions are preserved. Only unset fields are filled."
+                    }));
+                    if button(
+                        ui,
+                        "legacyToggle",
+                        if legacy.update { "Keep current decisions" } else { "Preview replacing current decisions" },
+                        "Recalculate the preview with this choice",
+                    ) {
+                        action = Some(Action::Legacy(legacy.path.clone(), !legacy.update, None));
+                    }
+                    if let Some(details) = v["details"].as_array() {
+                        for d in details.iter().take(200) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(d["action"].as_str().unwrap_or(""));
+                                ui.label(d["path"].as_str().or_else(|| d["name"].as_str()).unwrap_or(""));
+                                if let Some(reason) = d["reason"].as_str() {
+                                    ui.colored_label(t.caution, reason);
+                                }
+                            });
+                        }
+                    }
+                    if count(v, "detailsCount") > 200 {
+                        ui.label(tr("Showing the first 200 report entries; totals include all records."));
+                    }
+                    if button(ui, "applyLegacy", "Apply preview", "Re-read and apply only if the preview still matches; one undo step") {
+                        action = Some(Action::Legacy(legacy.path.clone(), legacy.update, Some(v.clone())));
+                    }
+                } else {
+                    ui.label(tr("Use Edit > Undo to take back this import. The old catalog and original files were not written."));
+                }
+                if let Some(warnings) = v["warnings"].as_array() {
+                    for w in warnings.iter().take(100) {
+                        ui.colored_label(t.caution, w.as_str().unwrap_or(""));
+                    }
+                }
+            }
+            ui.separator();
+            ui.heading(tr("Import history"));
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.history_job.is_some() {
+                ui.label(tr("Reading import receipts…"));
+            }
+            if button(ui, "history", "Refresh history", "Read saved import receipts") {
+                action = Some(Action::History(None));
+            }
+            for row in state.history.iter().take(100) {
+                let id = count(row, "id");
+                ui.group(|ui| {
+                    ui.label(tr_format!("Import {id}: {status}", id = id, status = tr(row["status"].as_str().unwrap_or(""))));
+                    summary(ui, row);
+                    ui.horizontal_wrapped(|ui| {
+                        if row["canResume"] == true && button(ui, &format!("resume:{id}"), "Resume", "Continue this interrupted import") {
+                            action = Some(Action::Command("ingest.resume", json!({"id":id})));
+                        }
+                        if row["status"] == "finished"
+                            && (count(row, "refused") > 0 || count(row, "unreadableFolders") > 0)
+                            && button(ui, &format!("retry:{id}"), "Retry refused", "Retry only refused files and folders")
+                        {
+                            action = Some(Action::Command("ingest.retry", json!({"id":id})));
+                        }
+                        if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
+                            action = Some(Action::History(u32::try_from(id).ok()));
+                        }
+                    });
+                });
+            }
+            if let Some(receipt) = &state.receipt {
+                ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
+                summary(ui, receipt);
+                for key in ["refusedFiles", "unreadable"] {
+                    if let Some(items) = receipt[key].as_array() {
+                        for item in items.iter().take(200) {
+                            ui.colored_label(
+                                t.caution,
+                                tr_format!(
+                                    "{path}: {why}",
+                                    path = item["path"].as_str().unwrap_or(""),
+                                    why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
+                                ),
+                            );
+                        }
+                        if items.len() > 200 {
+                            ui.label(tr_format!("{n} more entries in the engine receipt", n = items.len() - 200));
+                        }
+                    }
+                }
+            }
+        });
+    app.import_shell.open = open;
+    match action {
+        Some(Action::Command(id, p)) => match app.run(id, p) {
+            Ok(_) => {}
+            Err(e) => error(app, e),
+        },
+        Some(Action::History(id)) => refresh_history(app, id),
+        Some(Action::Legacy(path, update, expected)) => {
+            if let Err(e) = start_legacy(app, path, update, expected) {
+                error(app, e);
+            }
+        }
+        Some(Action::CancelLegacy) =>
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(job) = &app.import_shell.legacy_job {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        None => {}
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "import_shell_tests.rs"]
+mod tests;
+
+pub(crate) fn source_ids(app: &LightcraftApp) -> Vec<u32> {
+    let state = &app.import_shell;
+    let mut ids: Vec<_> = state.history.iter().filter_map(|v| v["id"].as_u64().and_then(|id| u32::try_from(id).ok())).collect();
+    for v in [&state.state, &state.state["last"]] {
+        if let Some(id) = v["id"].as_u64().and_then(|id| u32::try_from(id).ok())
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids
+}
+pub(crate) fn request_source_history(app: &mut LightcraftApp) {
+    if !app.import_shell.history_loaded {
+        refresh_history(app, None);
+    }
+}
+
+pub(crate) fn source_history_loaded(app: &LightcraftApp) -> bool {
+    app.import_shell.history_loaded
+}

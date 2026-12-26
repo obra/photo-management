@@ -158,7 +158,7 @@ fn snap_at(version: u32, base: &Catalog, extra: &str) -> Vec<u8> {
 }
 
 /// The readable stamps the layout tests run at: this build's and an older one.
-const READABLE: [u32; 2] = [VERSION, crate::journal::LIGHTCRAFT_VERSION];
+const READABLE: [u32; 3] = [VERSION, 1001, crate::journal::LIGHTCRAFT_VERSION];
 
 /// A snapshot at a readable stamp with a top-level key this format never writes (a fork that kept
 /// its photos elsewhere) is refused untouched, not loaded as a catalog without them and then saved
@@ -825,7 +825,7 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 1001;
+    const NEWEST_FIELDS: u32 = 1002;
     let newest = since(&Op::SetStopHint { id: PhotoId(1), hint: crate::StopHint::Break });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -2102,4 +2102,33 @@ fn new_search_syntax_waits_for_a_teststrip_snapshot() {
         let set = Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(Filter { text: text.into(), ..Default::default() }) };
         assert_eq!(journal.append(&[set]).is_ok(), allowed, "{text}");
     }
+}
+
+/// Confirmed names are persisted only after upgrading an older snapshot; a
+/// failed upgrade must not append a record an older Teststrip silently ignores.
+#[test]
+fn imported_people_require_format_1002_before_appending() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1001, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    meta.confirmed_people.push(crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() });
+    let op = Op::SetMeta { id, meta: Box::new(meta) };
+    assert!(journal.append(std::slice::from_ref(&op)).is_err());
+    let rated = Op::SetRating { id, rating: 4 };
+    assert!(journal.append(&[rated]).is_ok());
+    drop(journal);
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(1001), 1));
+    assert_eq!(snapshot_version(&files), 1002);
+    assert!(catalog.photo(id).unwrap().meta.confirmed_people.is_empty());
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = catalog.photo(id).unwrap();
+    assert_eq!(photo.rating, 4);
+    assert_eq!(photo.meta.confirmed_people, vec![crate::ConfirmedPerson { name: "Ada".into(), source_id: "old-ada".into() }]);
 }

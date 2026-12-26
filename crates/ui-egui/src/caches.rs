@@ -5,6 +5,7 @@ use super::{Caches, album_picker, i18n, panels};
 pub struct LibraryCounts {
     pub total: usize,
     pub picks: usize,
+    pub rejects: usize,
     pub deleted: usize,
 }
 
@@ -695,6 +696,8 @@ impl Caches {
                 c.total += 1;
                 if p.flag == lightcraft_catalog::Flag::Pick {
                     c.picks += 1;
+                } else if p.flag == lightcraft_catalog::Flag::Reject {
+                    c.rejects += 1;
                 }
             } else if p.deleted {
                 c.deleted += 1;

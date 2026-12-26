@@ -757,6 +757,9 @@ impl Catalog {
     pub fn next_photo_id(&self) -> PhotoId {
         PhotoId(self.next_photo.max(1))
     }
+    pub fn next_album_id(&self) -> AlbumId {
+        AlbumId(self.next_album.max(1))
+    }
     pub fn alloc_album_id(&mut self) -> AlbumId {
         let id = AlbumId(self.next_album.max(1));
         self.next_album = id.0.saturating_add(1);

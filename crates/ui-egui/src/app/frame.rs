@@ -796,6 +796,7 @@ impl LightcraftApp {
         export_task::poll(self, &ctx);
         slideshow_export::poll(self, &ctx);
         panels::activity::show(self, &ctx);
+        crate::import_shell::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
         // (each ends its drag when the button is up, which an offscreen frame's pointer never is)

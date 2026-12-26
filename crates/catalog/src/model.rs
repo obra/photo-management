@@ -166,6 +166,15 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     .filter(|v: &f64| v.is_finite() && *v > 0.0)
 }
 
+/// A confirmed person label imported without a face rectangle. The source ID
+/// distinguishes the original record even where this application's name-based
+/// People view combines people with the same name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedPerson {
+    pub name: String,
+    pub source_id: String,
+}
+
 /// Descriptive + capture metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -250,6 +259,9 @@ pub struct Meta {
     /// Left out of the catalog JSON when empty (most photos), so older catalogs read unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<lightcraft_meta::Region>,
+    /// Confirmed names without face geometry, imported from an older catalog.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_people: Vec<ConfirmedPerson>,
     /// Where the camera focused (read from the file's maker notes at import or Reload from Disk; Sony
     /// bodies whose files have been checked), on the upright (EXIF-oriented) photo. Read-only: never
     /// written to XMP. Left out of the catalog JSON when unknown, so older catalogs read unchanged.
@@ -812,6 +824,12 @@ impl Photo {
         for r in self.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
             let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
             if !out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+                out.push(name);
+            }
+        }
+        for person in &self.meta.confirmed_people {
+            let name = person.name.trim();
+            if !name.is_empty() && !out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
                 out.push(name);
             }
         }

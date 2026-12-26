@@ -109,6 +109,8 @@ pub mod smart;
 pub mod survey;
 pub mod sync;
 mod sync_same;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod teststrip_import;
 pub mod text;
 pub mod tracklog;
 pub mod trash;
@@ -3521,7 +3523,7 @@ impl Session {
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
-        let asks = matches!(self.source, LibrarySource::Picks)
+        let asks = matches!(self.source, LibrarySource::Picks | LibrarySource::Rejects | LibrarySource::NotCulled)
             || matches!(self.source, LibrarySource::Album(a) if self.catalog.album(a).is_some_and(|al| al.is_smart()));
         let rules = match self.source {
             LibrarySource::Album(a) if asks => self.catalog.album(a).map(|al| format!("{:?}", al.smart)).unwrap_or_default(),

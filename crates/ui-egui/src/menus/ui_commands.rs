@@ -59,6 +59,12 @@ pub fn language_from_command(id: &str) -> Option<crate::i18n::Locale> {
 }
 
 pub const UI_COMMANDS: &[UiCommand] = &[
+    ("lens.cull", "Cull Lens", Some("Cmd+1"), "View"),
+    ("lens.grid", "Grid Lens", Some("Cmd+2"), "View"),
+    ("lens.loupe", "Loupe Lens", Some("Cmd+3"), "View"),
+    ("lens.compare", "Compare Lens", Some("Cmd+4"), "View"),
+    ("lens.map", "Map Lens", Some("Cmd+5"), "View"),
+    ("lens.people", "People Lens", Some("Cmd+6"), "View"),
     ("ui.dock", "Arrange Panel", None, ""),
     ("ui.dock.reset", "Reset Panel Layout", None, "Window"),
     ("view.photoGrid", "Photo Grid", None, "View"),
@@ -226,12 +232,12 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // band?: red…magenta}: opens it in the Edit panel (the sliders are the mixer.* controls)
     ("view.colorMixer", "Color Mixer Layout", None, ""),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
-    ("section.light", "Light", Some("Cmd+1"), "Window>Edit Sections"),
-    ("section.color", "Color", Some("Cmd+2"), "Window>Edit Sections"),
-    ("section.effects", "Effects", Some("Cmd+3"), "Window>Edit Sections"),
-    ("section.detail", "Detail", Some("Cmd+4"), "Window>Edit Sections"),
-    ("section.optics", "Optics", Some("Cmd+5"), "Window>Edit Sections"),
-    ("section.lensBlur", "Lens Blur", Some("Cmd+6"), "Window>Edit Sections"),
+    ("section.light", "Light", Some("Cmd+Shift+1"), "Window>Edit Sections"),
+    ("section.color", "Color", Some("Cmd+Shift+2"), "Window>Edit Sections"),
+    ("section.effects", "Effects", Some("Cmd+Shift+3"), "Window>Edit Sections"),
+    ("section.detail", "Detail", Some("Cmd+Shift+4"), "Window>Edit Sections"),
+    ("section.optics", "Optics", Some("Cmd+Shift+5"), "Window>Edit Sections"),
+    ("section.lensBlur", "Lens Blur", Some("Cmd+Shift+6"), "Window>Edit Sections"),
     ("section.calibration", "Calibration", None, ""),
     ("section.channelMixer", "Channel Mixer", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
@@ -304,6 +310,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("merge.hdrPanoramaLast", "HDR Panorama with Last Settings", None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", Some("Cmd+Shift+I"), "File"),
     ("file.addFolder", "Import from Folder…", None, "File"),
+    ("file.addInPlaceFolder", "Add Folders in Place…", None, "File"),
+    ("file.addInPlaceFiles", "Add Files in Place…", None, "File"),
+    ("file.importTeststrip", "Import Earlier Teststrip Library…", None, "File"),
+    ("view.importActivity", "Import Activity…", None, "File"),
     // {path?, into?: open | new, name?, location?, fileTypes?}: asks where the catalog goes unless `into` (or
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),

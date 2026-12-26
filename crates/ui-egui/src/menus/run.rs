@@ -610,6 +610,12 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id.starts_with("cullView.") {
         return Some(crate::panels::cull::run_view_key(app, id));
     }
+    if let Some(result) = crate::shell_nav::command(app, id, p) {
+        return Some(result);
+    }
+    if let Some(result) = crate::import_shell::command(app, id, p) {
+        return Some(result);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }

@@ -219,6 +219,9 @@ impl LightcraftApp {
             sync_owns_changes: false,
             sync_run: None,
             lightroom: None,
+            import_shell: crate::import_shell::State::default(),
+            shell_nav: crate::shell_nav::State::default(),
+            search_assist: crate::search_assist::State::default(),
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
             other_drives_waiting_in: 0,
@@ -379,7 +382,11 @@ impl LightcraftApp {
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
+        let source_before = self.session.source;
         let r = self.run_command(id, params);
+        if source_before != self.session.source {
+            crate::shell_nav::source_changed(self);
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();

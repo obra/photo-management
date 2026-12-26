@@ -60,6 +60,7 @@ pub mod similar;
 mod slideshow;
 mod sync;
 mod trash;
+mod teststrip_import;
 mod xmp;
 
 use serde::Serialize;
@@ -243,6 +244,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(reads::specs());
         v.extend(ingest::specs());
+        v.extend(teststrip_import::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v
