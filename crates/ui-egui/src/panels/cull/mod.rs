@@ -288,6 +288,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
     let before = target(app);
     match app.run(id, p) {
         Ok(r) => {
+            app.cull_view.message = None;
             if target(app) != before {
                 app.cull_view.displayed_ready = false;
                 app.cull_view.displayed = None;
@@ -553,7 +554,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
-    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 44.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
+    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 46.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
     if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
         match app.cull_view.mode {
             Mode::Start => start_card(app, ui, &s),
@@ -625,7 +626,7 @@ fn keyed(app: &LightcraftApp, text: &str, id: &str) -> String {
 }
 fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal_centered(|ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         if control(ui, "back", "‹", "Back to grid (Esc)", false) {
             app.cull_view.mode = Mode::Stage;
             back(app);
@@ -712,7 +713,9 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             commit_return(app);
         }
         if app.cull_view.resumed {
-            ui.label(RichText::new(tr("Your decisions and place are saved.")).color(t.text_dim).small());
+            if s.save_problem.is_none() {
+                ui.label(RichText::new(tr("Resuming the saved run")).color(t.text_dim).small());
+            }
             if control(ui, "restart", tr("Start over"), "Freeze a fresh run of this source", false) {
                 let _ = enter(app, &json!({"restart":true}));
             }
@@ -875,7 +878,7 @@ fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 pictures::stop_tile(app, ui, rect, id.map(PhotoId), stop + 1, n, stop == current);
                 crate::widgets::announce_cell(&resp, format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")), stop == current);
                 crate::widgets::register_response(format!("cull:stop:{}", stop + 1), rect, &resp);
-                if release_pointer_focus(&resp).clicked() {
+                if release_pointer_focus(&resp.on_hover_text(format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")))).clicked() {
                     action(app, "cull.go", json!({"stop":stop}));
                 }
             }
@@ -911,7 +914,7 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
             ("cullView.auto", "Auto-advance"),
             ("cullView.hints", "Key hints"),
         ] {
-            if ui.button(keyed(app, text, id)).clicked() {
+            if release_pointer_focus(&ui.button(keyed(app, text, id))).clicked() {
                 let _ = keys::run(app, id);
                 ui.close();
             }
@@ -920,7 +923,7 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
         ui.label(tr("Rating"));
         ui.horizontal_wrapped(|ui| {
             for n in 0..=5 {
-                if ui.button(format!("{n}★")).clicked() {
+                if release_pointer_focus(&ui.button(format!("{n}★"))).clicked() {
                     let _ = keys::run(app, &format!("cullView.rate{n}"));
                     ui.close();
                 }
@@ -935,7 +938,7 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
             ("cullView.purple", "Purple"),
             ("cullView.clearLabel", "Clear label"),
         ] {
-            if ui.button(keyed(app, text, id)).clicked() {
+            if release_pointer_focus(&ui.button(keyed(app, text, id))).clicked() {
                 let _ = keys::run(app, id);
                 ui.close();
             }
