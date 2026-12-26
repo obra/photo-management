@@ -1255,10 +1255,30 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("model.onnx"), lightcraft_faces::synthetic::tiny_detector_model()).unwrap();
         std::fs::write(home.join("face-model.json"), b"{}").unwrap();
+        // The source stays available even if the derived store is temporarily offline.
+        // Preserve the warm whole-photo reading and retry after the normal cooldown,
+        // never burn a CPU core redoing detection on every render tick.
+        let connected = Arc::new(AtomicBool::new(false));
+        let gate = connected.clone();
+        s.survey.resources.as_ref().unwrap().store.set_gate(Arc::new(move || gate.load(Ordering::Acquire)));
         s.survey_detector_installed();
         s.survey_prioritize(&[id], &[]);
         finish(&mut s);
+        assert_eq!(s.survey_of(id)["faces"], "notAnalyzed");
+        assert!(s.survey.errors.contains_key(&id));
+        let done = s.survey.completed;
+        for _ in 0..5 {
+            s.survey_prioritize(&[id], &[]);
+            assert!(s.survey.pending.is_empty());
+            s.survey_pump(false);
+        }
+        assert_eq!(s.survey.completed, done);
+        connected.store(true, Ordering::Release);
+        s.survey.errors.get_mut(&id).unwrap().2 = Instant::now() - std::time::Duration::from_secs(31);
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
         assert_eq!(s.survey_of(id)["faces"], "analyzed");
+        assert!(!s.survey.errors.contains_key(&id));
         assert_eq!(s.catalog.revision, revision);
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
