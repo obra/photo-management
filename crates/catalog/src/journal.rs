@@ -115,6 +115,7 @@
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 1001 | Teststrip’s first: stack starts, source file facts and imports; large libraries in segments, album deltas, shared log settings, and library settings | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record, `Op::SetLibrarySettings`, `Catalog.settings` |
 //! | 1002 | confirmed named people imported without face geometry | `Meta.confirmed_people` |
+//! | 1003 | durable automatic XMP outbox and generation acknowledgements | `Catalog.xmp_intents`, `Op::SetXmpIntent` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -214,7 +215,8 @@ const STOP_HINT_FORMAT_VERSION: u32 = 1001;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 const CONFIRMED_PEOPLE_FORMAT_VERSION: u32 = 1002;
-pub const VERSION: u32 = CONFIRMED_PEOPLE_FORMAT_VERSION;
+const XMP_OUTBOX_FORMAT_VERSION: u32 = 1003;
+pub const VERSION: u32 = XMP_OUTBOX_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -1813,9 +1815,11 @@ impl Journal {
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
         let people = behind < CONFIRMED_PEOPLE_FORMAT_VERSION;
+        let xmp_outbox = behind < XMP_OUTBOX_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetXmpIntent { .. } if xmp_outbox => return true,
                 Op::AddPhoto { photo } if people && !photo.meta.confirmed_people.is_empty() => return true,
                 Op::SetMeta { meta, .. } if people && !meta.confirmed_people.is_empty() => return true,
                 Op::SetDngOrigin { .. } if origin => return true,
@@ -1845,7 +1849,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes or infrared settings"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings or automatic XMP intents"
             )));
         }
         let t0 = web_time::Instant::now();

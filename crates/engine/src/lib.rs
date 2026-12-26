@@ -425,6 +425,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetBrowsed { .. }
             | Op::SetKeyword { .. }
             | Op::SetFolderRecord { .. }
+            | Op::SetXmpIntent { .. }
             | Op::SetLibrarySettings { .. } => {}
         }
     }

@@ -382,6 +382,7 @@ impl Op {
             | Op::SetKeyword { .. }
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. }
+            | Op::SetXmpIntent { .. }
             | Op::SetLibrarySettings { .. } => {}
         }
     }
