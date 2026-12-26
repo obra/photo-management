@@ -374,12 +374,17 @@ fn a_background_reload_writes_the_sidecar_with_auto_write_on() {
     assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, Some((41.0, 2.0)));
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "the sidecar was not written");
     assert!(app.session.catalog.xmp_pending(id).is_none(), "successful mirror is acknowledged");
+    // Start without a packet to prove a fresh mirror. Undoing GPS discovery does not acquire
+    // ownership of another application's existing GPS properties or authorize their removal.
+    std::fs::remove_file(&sidecar).unwrap();
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, None);
     assert!(!std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "undo mirrors the restored metadata");
+    assert!(app.session.catalog.xmp_pending(id).is_none(), "undo mirror is acknowledged");
     app.run("edit.redo", json!({})).unwrap();
     assert_eq!(app.session.catalog.photo(id).unwrap().meta.gps, Some((41.0, 2.0)));
     assert!(std::fs::read_to_string(&sidecar).unwrap().contains("GPSLatitude"), "redo mirrors the reapplied metadata");
+    assert!(app.session.catalog.xmp_pending(id).is_none(), "redo mirror is acknowledged");
 }
 
 /// Bad `ids` are refused naming the command once, as the engine's own reply does (`wait: true`).
