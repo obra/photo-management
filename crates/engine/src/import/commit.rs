@@ -1313,15 +1313,19 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// so the log is flushed first.
 fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
-    let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
+    let auto = if s.xmp.auto_write { s.stage_auto_xmp_since(log0, false) } else { Ok(Vec::new()) };
     let before = s.pending_log.len();
-    if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
-        for (p, _) in placed {
-            let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
-            report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
+    let auto = auto.and_then(|ids| s.persist().and_then(|()| s.flush_log()).map(|()| ids));
+    let auto = match auto {
+        Ok(ids) => ids,
+        Err(e) => {
+            for (p, _) in placed {
+                let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
+                report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
+            }
+            return;
         }
-        return;
-    }
+    };
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
@@ -1354,7 +1358,7 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
         report.kept.extend(crate::import_move::finish_sidecars(p, backup.as_deref()).into_iter().map(|(path, reason)| Kept { path, reason }));
     }
     if s.pending_log.len() < before && !auto.is_empty() {
-        s.auto_write_sidecars(&auto);
+        s.auto_write_sidecar_ids(auto);
     }
 }
 

@@ -1384,8 +1384,11 @@ impl Session {
         let log_start = if sequence(self) == before { log_start } else { 0 };
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
-            if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
-                self.auto_write_sidecars_since(log_start);
+            if r.is_ok() && self.xmp.auto_write && self.pending_log.len() > log_start {
+                let mirrored = if skip { self.stage_auto_xmp_since(log_start, true).map(|_| ()) } else { self.auto_write_sidecars_since(log_start) };
+                if let Err(e) = mirrored {
+                    r = Err(e);
+                }
             }
         }
         if self.depth == 0 {

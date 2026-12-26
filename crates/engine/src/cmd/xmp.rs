@@ -91,6 +91,9 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
             other => return Err(bad(C, format!("unknown regionFrame `{other}` (detect|stored)"))),
         };
     }
+    if next.auto_write != s.xmp.auto_write {
+        s.retire_auto_xmp()?;
+    }
     s.xmp = next;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         s.save_prefs()?;

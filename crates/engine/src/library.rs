@@ -1482,10 +1482,12 @@ impl Session {
         if self.unsaved_sidecars.is_empty() {
             return Ok(None);
         }
-        self.unsaved_sidecars.clear();
+        // A persistent library's intents remain in its catalog for reopen. Clear
+        // the process-local index only after adoption succeeds, when the new
+        // catalog and preferences rebuild it.
         Ok(Some(LibraryWarning {
             kind: LibraryWarningKind::Sidecars,
-            text: "Some XMP sidecars in the previous library could not be written. Reopen that library and use Save Metadata to File when the folder is writable.".into(),
+            text: "Some XMP sidecars in the previous library could not be written. Reopen that library to retry when the folder is writable.".into(),
         }))
     }
 
@@ -1653,6 +1655,9 @@ impl Session {
         // preferences
         let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
         self.xmp = prefs.xmp;
+        // Rebuild the library-local retry queue only from this catalog's durable intents.
+        // A disabled preference never dispatches older work.
+        self.unsaved_sidecars = if self.xmp.auto_write { self.catalog.pending_xmp().map(|(id, _)| id).collect() } else { Default::default() };
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
@@ -1911,7 +1916,9 @@ impl Session {
         }
         // not run through a command, so the sidecars are written here, as after a command
         if self.xmp.auto_write && self.pending_log.len() > log_start {
-            self.auto_write_sidecars_since(log_start);
+            if let Err(e) = self.auto_write_sidecars_since(log_start) {
+                log::warn!("split keywords XMP: {e}");
+            }
         }
         n
     }
