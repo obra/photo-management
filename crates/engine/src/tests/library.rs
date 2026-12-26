@@ -1070,6 +1070,34 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
 }
 
 #[test]
+fn grouped_cull_protects_existing_companion_picks() {
+    use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_cull::run::Mark;
+    let mut s = Session::new();
+    let raw = PhotoId(9901);
+    let jpeg = PhotoId(9902);
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p = Photo::new(id, Source::File { path: format!("/pairs/{name}") }, name, format, 6000, 4000, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.flag = flag;
+        p
+    };
+    s.catalog.apply(Op::Batch { ops: vec![
+        Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+        Op::AddPhoto { photo: Box::new(make(raw, "name.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+        Op::AddPhoto { photo: Box::new(make(jpeg, "name.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+    ] }).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::Pick);
+    assert_eq!(s.catalog.photo(raw).unwrap().flag, Flag::Reject, "grouping never writes the flags");
+    assert_eq!(s.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+    s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::None }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::None, "one undecided file is not a rejected exposure");
+    s.catalog.apply(Op::SetFlag { id: jpeg, flag: Flag::Reject }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), Mark::Reject);
+}
+
+#[test]
 fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
     use lightcraft_catalog::{Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
     let mut s = Session::with_demo();
