@@ -210,3 +210,14 @@ fn library_settings_survive_replay_and_snapshot() {
     let (_, c, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!(*c.settings(), settings);
 }
+
+/// A file-side touch still names the shown lead as well as its actual file ID,
+/// even when the operation does not carry a tally aspect.
+#[test]
+fn a_companion_touch_also_names_its_shown_photo() {
+    let mut c = library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG")]);
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    let before = c.revision;
+    c.apply(Op::SetLensChecked { id: PhotoId(2), checked: "probe".into() }).unwrap();
+    assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
+}

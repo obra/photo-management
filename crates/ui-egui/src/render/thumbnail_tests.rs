@@ -440,11 +440,18 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     catalog.apply(Op::SetAlbumPhotos { id: album, photos: vec![p.id] }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(!r.request_needed(slot, 77, 10), "album membership does not change pixels");
+    let stack = catalog.alloc_stack_id();
+    catalog.apply(Op::AddStack { stack: lightcraft_catalog::Stack { id: stack, photos: vec![p.id, other], collapsed: true } }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.request_needed(slot, 77, 10), "stack membership does not change pixels");
     catalog.apply(Op::SetLabelName { label: lightcraft_catalog::ColorLabel::Blue, name: Some("Sky".into()) }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(!r.request_needed(slot, 77, 10), "broad matching changes do not change photos");
     // A change to the photo is still a retry even when it carries no tally
     // aspect, as with bookkeeping or a decode probe.
+    catalog.apply(Op::SetLensChecked { id: other, checked: "other probe".into() }).unwrap();
+    r.follow_catalog(&catalog, &files);
+    assert!(!r.request_needed(slot, 77, 10), "another photo's bookkeeping retries nothing");
     catalog.apply(Op::SetLensChecked { id: p.id, checked: "probe".into() }).unwrap();
     r.follow_catalog(&catalog, &files);
     assert!(r.request_needed(slot, 77, 10), "the failed photo itself was touched");
