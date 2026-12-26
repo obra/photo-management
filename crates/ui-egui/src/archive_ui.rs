@@ -158,12 +158,13 @@ mod native {
         }
     }
     fn button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
-        let shown = ui.add_enabled_ui(enabled, |ui| Button::new(tr(label)).id_salt(id).variant(craft::theme::Variant::SECONDARY).show(ui)).inner;
+        let shown =
+            ui.add_enabled_ui(enabled, |ui| Button::new(tr(label).to_owned()).id_salt(id).variant(craft::theme::Variant::SECONDARY).show(ui)).inner;
         register(ui, id, &shown.response);
         enabled && !measuring(ui) && shown.clicked()
     }
     fn tab_button(ui: &mut egui::Ui, id: &str, label: &str, selected: bool) -> bool {
-        let shown = Button::new(tr(label))
+        let shown = Button::new(tr(label).to_owned())
             .id_salt(id)
             .variant(if selected { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY })
             .show(ui);
@@ -173,7 +174,7 @@ mod native {
     fn entry(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String) -> bool {
         ui.horizontal(|ui| {
             let name = ui.label(tr(label));
-            let response = ui.add(egui::TextEdit::singleline(value).id(egui::Id::new(id)).desired_width(320.0)).labelled_by(name.id);
+            let response = ui.add(egui::TextEdit::singleline(value).id(egui::Id::unique(id)).desired_width(320.0)).labelled_by(name.id);
             register(ui, id, &response);
             response.changed() && !measuring(ui)
         })
