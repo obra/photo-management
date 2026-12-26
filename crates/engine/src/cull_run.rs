@@ -24,6 +24,7 @@ pub struct CullRun {
     frozen: Arc<Stops>,
     /// Live catalog partition generation last compared to this run.
     stack_updates: Option<(u64, bool)>,
+    stack_updates_checked: Option<web_time::Instant>,
     pub(crate) revision: u64,
     pub(crate) plain: bool,
     pub(crate) source: String,
@@ -112,24 +113,38 @@ impl CullRun {
         }
     }
 
-    fn sync_stack_updates(&mut self, catalog: &Catalog) {
+    /// Returns whether a large-run check is pending and should trigger another
+    /// UI repaint. Once an update is announced, latch it until explicit
+    /// refresh rather than repeatedly walking the source during survey.
+    fn sync_stack_updates(&mut self, catalog: &Catalog, defer_large: bool) -> bool {
         if self.refresh_stacks_problem().is_some() {
             self.stack_updates = None;
-            return;
+            self.stack_updates_checked = None;
+            return false;
+        }
+        if self.stack_updates_ready() {
+            return false;
         }
         let generation = catalog.stops_generation();
         if self.stack_updates.is_some_and(|(known, _)| known == generation) {
-            return;
+            return false;
+        }
+        // Catalog generation changes can arrive in bursts while measurements
+        // finish. Coalesce large archive checks instead of re-sorting the
+        // selected membership on each frame; the pending repaint ensures
+        // the final batch is checked even if the survey has just finished.
+        if defer_large
+            && self.frozen.all().len() >= 100_000
+            && self.stack_updates_checked.is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(2))
+        {
+            return true;
         }
         // Compare only members of this frozen source, not global stack totals.
-        // A generation change elsewhere must not prompt an unnecessary refresh.
         let live = catalog.stops().restrict_to(self.frozen.all());
-        let current = self.run.stops();
-        let changed = live.len() != current.len()
-            || live.all() != current.all()
-            || (0..live.len())
-                .any(|i| live.frames(i) != current.frames(i) || live.why(i) != current.why(i) || live.left_out(i).ne(current.left_out(i)));
+        let changed = !same_partition(&live, self.run.stops());
         self.stack_updates = Some((generation, changed));
+        self.stack_updates_checked = Some(web_time::Instant::now());
+        false
     }
 
     pub fn save_problem(&self) -> Option<String> {
@@ -165,6 +180,7 @@ impl CullRun {
         self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
         self.frozen = stops;
         self.stack_updates = None;
+        self.stack_updates_checked = None;
         self.board = None;
         self.taste_input = None;
         self.presented.clear();
@@ -206,6 +222,12 @@ impl CullRun {
     }
 }
 
+fn same_partition(a: &Stops, b: &Stops) -> bool {
+    a.len() == b.len()
+        && a.all() == b.all()
+        && (0..a.len()).all(|i| a.frames(i) == b.frames(i) && a.why(i) == b.why(i) && a.left_out(i).eq(b.left_out(i)))
+}
+
 fn comparable(v: &Verdict, n: usize) -> Option<(Option<usize>, Vec<usize>)> {
     match (&v.best, v.reason) {
         (Best::Clear(i), Reason::Sharper { .. } | Reason::OthersHaveIssues { .. }) if *i < n => Some((Some(*i), vec![*i])),
@@ -229,10 +251,8 @@ impl Session {
 
     /// Check after survey results arrive; unchanged catalog generations never
     /// rebuild the source subset on every repaint.
-    pub(crate) fn sync_cull_stack_updates(&mut self) {
-        if let Some(cull) = &mut self.cull_run {
-            cull.sync_stack_updates(&self.catalog);
-        }
+    pub(crate) fn sync_cull_stack_updates(&mut self, defer_large: bool) -> bool {
+        self.cull_run.as_mut().is_some_and(|cull| cull.sync_stack_updates(&self.catalog, defer_large))
     }
 
     pub(crate) fn cull_cursor(&self) -> Option<(u64, Option<u64>)> {
@@ -330,6 +350,7 @@ impl Session {
             source,
             frozen: Arc::new(stops.clone()),
             stack_updates: Some((self.catalog.stops_generation(), false)),
+            stack_updates_checked: Some(web_time::Instant::now()),
             run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
             revision: self.catalog.revision,
             plain: false,
@@ -413,6 +434,7 @@ impl Session {
             run,
             frozen,
             stack_updates: None,
+            stack_updates_checked: None,
             revision: self.catalog.revision,
             plain,
             writer,
@@ -618,9 +640,9 @@ impl Session {
         let warm = self.cull_warm(stops_ahead.min(4));
         self.survey_prioritize(&warm, visible);
         let active = self.survey_pump(pause);
-        self.sync_cull_stack_updates();
+        let pending_stacks = self.sync_cull_stack_updates(true);
         let verdict = if pause { None } else { self.cull_refresh_recommendations(stops_ahead) };
-        (active || self.survey_comparing(), verdict)
+        (active || pending_stacks || self.survey_comparing(), verdict)
     }
 
     pub(crate) fn cull_lesson(&self, plan: &Commit, observed: bool) -> Option<Lesson> {
@@ -665,8 +687,14 @@ impl Session {
     /// catalog decisions or extending the current run's frozen source membership.
     pub(crate) fn refresh_cull_stacks(&mut self) {
         let Some(cull) = &mut self.cull_run else { return };
-        let after = Arc::new(self.catalog.stops().restrict_to(cull.frozen.all()));
-        cull.set_partition(after, &self.catalog);
+        // Revalidate an announced update at click time: the live grouping
+        // might have returned to the frozen partition in a later survey batch.
+        let after = self.catalog.stops().restrict_to(cull.frozen.all());
+        if !same_partition(&after, cull.run.stops()) {
+            cull.set_partition(Arc::new(after), &self.catalog);
+        }
+        cull.stack_updates = Some((self.catalog.stops_generation(), false));
+        cull.stack_updates_checked = Some(web_time::Instant::now());
     }
 
     pub(crate) fn cull_restack(&mut self) {
