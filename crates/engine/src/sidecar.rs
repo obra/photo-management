@@ -2181,7 +2181,9 @@ impl Session {
         // A Linux pilot library may later be opened on another platform; only
         // Linux can prove the receipt's native identity, so refuse such work there.
         #[cfg(not(target_os = "linux"))]
-        if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk && resolved.starts_with(l.dir.join("Originals"))) {
+        if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk)
+            && resolved.starts_with(std::fs::canonicalize(&lib.dir).map_err(|e| EngineError::Other(e.to_string()))?.join("Originals"))
+        {
             let shelf = lib.dir.join(crate::archive::cleanup::DIRECTORY);
             match std::fs::symlink_metadata(&shelf) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

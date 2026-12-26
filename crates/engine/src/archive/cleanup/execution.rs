@@ -561,15 +561,36 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
 /// the pilot does not guess whether it is safe to retire such evidence.
 pub(crate) fn guard_xmp_path(s: &Session, source_path: &Path) -> Result<()> {
     let Some(lib) = s.library.as_ref().filter(|l| l.on_disk) else { return Ok(()) };
-    if !source_path.starts_with(lib.dir.join("Originals")) {
+    let canonical = std::fs::canonicalize(&lib.dir).map_err(err)?;
+    if !source_path.starts_with(canonical.join("Originals")) {
         return Ok(());
     }
-    match std::fs::symlink_metadata(lib.dir.join(DIRECTORY)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let store = super::locked_store(s)?;
+    let named_lib = directory(&canonical)?;
+    let lock = lib.lock.as_ref().ok_or_else(|| err("native lock absent"))?;
+    let check_named = || -> Result<()> {
+        store.folder().check().map_err(err)?;
+        let pinned = named_lib.metadata().map_err(err)?;
+        let current = directory(&canonical)?.metadata().map_err(err)?;
+        let named = regular(&named_lib, lightcraft_catalog::lock::LOCK)?.ok_or_else(|| err("named lock absent"))?;
+        if pinned.dev() != current.dev() || pinned.ino() != current.ino() || !lock.matches_locked_file(&named) {
+            return Err(err("library or named lock changed during XMP receipt check"));
+        }
+        Ok(())
+    };
+    check_named()?;
+    // Anchor even the absence check to the held library directory; a replaced
+    // pathname or an unexpected link at the shelf is not permission to write.
+    let shelf = match openat(&named_lib, DIRECTORY, flags(), Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => {
+            check_named()?;
+            return Ok(());
+        }
         Err(e) => return Err(err(e)),
-        Ok(_) => (),
-    }
-    let at = Opened::new(s)?;
+    };
+    let at = Opened { path: canonical, lib: named_lib, shelf };
+    at.check(s)?;
     let mut entries = rustix::fs::Dir::read_from(&at.shelf).map_err(err)?;
     let (mut names, mut receipts, mut bytes) = (0usize, 0usize, 0u64);
     while let Some(entry) = entries.read() {
