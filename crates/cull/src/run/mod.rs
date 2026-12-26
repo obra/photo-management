@@ -18,7 +18,7 @@ use crate::backlog::Work;
 use crate::stops::{Stops, Why};
 pub use arm::{Arm, Press};
 use ledger::{Classes, Ledger, State};
-pub use saved::Saved;
+pub use saved::{Saved, StateChange};
 
 /// The person's decision about a photo, and nothing else's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,6 +37,8 @@ pub enum Scope {
     #[default]
     All,
     Undecided,
+    /// Seen but neither flagged nor deliberately skipped (end-card bucket).
+    Left,
     Picks,
     Rejects,
     Skipped,
@@ -52,7 +54,7 @@ impl Scope {
             Scope::All => Scope::Undecided,
             Scope::Undecided => Scope::Picks,
             Scope::Picks => Scope::Rejects,
-            Scope::Rejects | Scope::Skipped | Scope::NeverSeen => Scope::All,
+            Scope::Rejects | Scope::Skipped | Scope::NeverSeen | Scope::Left => Scope::All,
         }
     }
 }
@@ -160,19 +162,28 @@ pub struct Run {
     scope: Scope,
     auto_advance: bool,
     land_on_best: bool,
+    /// Legacy headless runs observe a stage immediately. Renderer-driven runs acknowledge real presentation instead.
+    observed_only: bool,
     /// The recommended frame of the stops that have one.
     best: HashMap<u32, u32>,
     /// How many photos were left, all of them skipped, when the person was told that everything else is decided.
     told: Option<usize>,
     /// The stops with something undecided, by size.
     work: Work,
+    /// Recently changed run-only facts, drained by a persistence caller.
+    changed: std::collections::BTreeSet<Key>,
 }
 
 impl Run {
     /// A run from its first stop, with auto-advance and landing on the recommended frame.
     pub fn new(stops: Stops, marks: impl Fn(Key) -> Mark) -> Run {
+        Self::new_observed(stops, marks, false)
+    }
+    /// A renderer-driven run leaves staged photos unseen until they are acknowledged.
+    pub fn new_observed(stops: Stops, marks: impl Fn(Key) -> Mark, observed_only: bool) -> Run {
         let states = stops.all().iter().map(|key| State::default().marked(marks(*key))).collect();
         let mut run = Run::with_states(stops, states);
+        run.observed_only = observed_only;
         if let Some(pos) = run.landing(0) {
             run.stage(pos);
         }
@@ -195,9 +206,11 @@ impl Run {
             scope: Scope::All,
             auto_advance: true,
             land_on_best: true,
+            observed_only: false,
             best: HashMap::new(),
             told: None,
             work,
+            changed: Default::default(),
         };
         run.told = run.only_skipped_left();
         run
@@ -209,6 +222,23 @@ impl Run {
 
     pub fn place(&self) -> Place {
         self.place
+    }
+
+    /// True when only explicit renderer acknowledgments mark visited photos seen.
+    pub fn observed_only(&self) -> bool {
+        self.observed_only
+    }
+    /// Changes future navigation semantics; already observed photos retain their history.
+    pub fn set_observed_only(&mut self, on: bool) {
+        self.observed_only = on;
+    }
+    /// A frontend confirmed it actually showed this frame.
+    pub fn acknowledge(&mut self, key: Key) -> bool {
+        let Some(pos) = self.stops.position(key).filter(|pos| self.ledger.is(*pos, self.shown_classes())) else {
+            return false;
+        };
+        self.saw(pos);
+        true
     }
 
     /// The photo on the stage; `None` only when the run has no photos.
@@ -343,7 +373,7 @@ impl Run {
             for pos in 0..self.stops.photos() {
                 let state = self.ledger.state(pos);
                 if state.has(State::FRESH) {
-                    self.ledger.set(pos, state.with(State::FRESH, false));
+                    self.set_state(pos, state.with(State::FRESH, false));
                 }
             }
         }
@@ -376,6 +406,11 @@ impl Run {
         };
     }
 
+    /// Plain culling uses no machine guidance, including where a stop is entered.
+    pub fn clear_best(&mut self) {
+        self.best.clear();
+    }
+
     pub fn best(&self, stop: u32) -> Option<Key> {
         self.stops.frames(stop as usize).get(*self.best.get(&stop)? as usize).copied()
     }
@@ -396,18 +431,30 @@ impl Run {
         self.landing(self.stops.stop_at(self.ledger.previous(to, self.shown_classes())?))
     }
 
-    /// Puts a photo on the stage, which is seeing it.
+    /// Puts a photo on the stage; a renderer-driven run observes it only after acknowledgment.
     fn stage(&mut self, pos: usize) -> Moved {
+        if pos >= self.stops.photos() {
+            return Moved::Edge;
+        }
         let stop = self.stops.stop_at(pos);
         self.place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
-        self.saw(pos);
+        if !self.observed_only {
+            self.saw(pos);
+        }
         self.here()
+    }
+
+    fn set_state(&mut self, pos: usize, state: State) {
+        if self.ledger.state(pos) != state {
+            self.changed.insert(self.stops.all()[pos]);
+            self.ledger.set(pos, state);
+        }
     }
 
     fn saw(&mut self, pos: usize) {
         let state = self.ledger.state(pos);
         if !state.has(State::SEEN) {
-            self.ledger.set(pos, state.with(State::SEEN, true).with(State::FRESH, self.scope == Scope::NeverSeen));
+            self.set_state(pos, state.with(State::SEEN, true).with(State::FRESH, self.scope == Scope::NeverSeen));
         }
     }
 
@@ -464,10 +511,14 @@ impl Run {
     /// Goes on without deciding: an undecided photo is noted as skipped, then the next frame of the stack, then the next
     /// stop. Skipping the last one that was open is an end like deciding it.
     pub fn skip(&mut self) -> Moved {
-        let Some(pos) = self.pos() else { return Moved::Edge };
+        let Some(pos) = self.pos() else {
+            return Moved::Edge;
+        };
+        // An intentional Skip is a deliberate visit, not a decision-quality acknowledgment.
+        self.saw(pos);
         let state = self.ledger.state(pos);
         if state.mark() == Mark::None {
-            self.ledger.set(pos, state.with(State::SKIPPED, true));
+            self.set_state(pos, state.with(State::SKIPPED, true));
             if self.has_run_out() {
                 return Moved::Finished;
             }
@@ -580,7 +631,7 @@ impl Run {
             By::Stage if mark != Mark::None => old.marked_on_board(Mark::None),
             _ => old,
         };
-        self.ledger.set(pos, new.marked(mark));
+        self.set_state(pos, new.marked(mark));
         let (was_open, is_open) = (old.mark() == Mark::None, mark == Mark::None);
         if is_open {
             self.told = None;
@@ -626,25 +677,35 @@ impl Run {
     /// What to have ready, nearest need first: the photo on the stage, the rest of its stack forward then backward, where
     /// the next `stops_ahead` stops are entered, where the one before is, and the other frames of the next stop.
     pub fn warm(&self, stops_ahead: usize) -> Vec<Key> {
-        let Some(pos) = self.pos() else { return Vec::new() };
+        self.warm_bounded(stops_ahead, usize::MAX)
+    }
+
+    /// Same walking priority as warm, without allocating a whole exceptionally long burst.
+    pub fn warm_bounded(&self, stops_ahead: usize, limit: usize) -> Vec<Key> {
+        let Some(pos) = self.pos().filter(|_| limit > 0) else { return Vec::new() };
         let shown = self.shown_classes();
         let range = self.stops.range(self.place.stop as usize);
         let in_scope = |pos: &usize| self.ledger.is(*pos, shown);
         let mut warm = vec![pos];
-        warm.extend((pos + 1..range.end).filter(in_scope));
-        warm.extend((range.start..pos).rev().filter(in_scope));
+        warm.extend((pos + 1..range.end).filter(in_scope).take(limit.saturating_sub(warm.len())));
+        warm.extend((range.start..pos).rev().filter(in_scope).take(limit.saturating_sub(warm.len())));
         let mut next = None;
         let mut from = range.end;
         for _ in 0..stops_ahead {
+            if warm.len() >= limit {
+                break;
+            }
             let Some(landing) = self.landing_from(from) else { break };
             warm.push(landing);
             let stop = self.stops.range(self.stops.stop_at(landing));
             from = stop.end;
             next.get_or_insert((landing, stop));
         }
-        warm.extend(self.landing_before(range.start));
+        if warm.len() < limit {
+            warm.extend(self.landing_before(range.start));
+        }
         if let Some((landing, stop)) = next {
-            warm.extend(stop.filter(|pos| *pos != landing).filter(in_scope));
+            warm.extend(stop.filter(|pos| *pos != landing).filter(in_scope).take(limit.saturating_sub(warm.len())));
         }
         warm.into_iter().map(|pos| self.stops.all()[pos]).collect()
     }

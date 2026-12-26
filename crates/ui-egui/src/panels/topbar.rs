@@ -24,6 +24,13 @@ fn window_handle(ui: &mut egui::Ui, bar: Rect) {
 /// bar, sidebar and back/forward buttons, the centred search field, the filter button with its
 /// active count, and the right-side action icons.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    show_title(app, ui);
+    egui::Panel::top("legacy-source-and-lens").frame(egui::Frame::NONE).show(ui, |ui| show_below_title(app, ui));
+}
+
+/// Only the fixed-height native title-bar content. The source/lens and search
+/// assistance rows wrap independently and must never be drawn in this slot.
+pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // room for the traffic lights; in full screen they are gone, and the sidebar button sits as far
     // from the left edge as the Help button from the right (12 margin + 4)
@@ -71,19 +78,25 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(slot) = slot {
         ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, t.chrome));
     }
+}
+
+/// Full-width, content-height controls beneath the native title bar. The
+/// framework shell reserves their measured extent before it places rails/body.
+pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    crate::shell_nav::show(app, ui);
+    crate::search_assist::show(app, ui);
 
     // A typo must not be mistaken for an empty library. Parsing this short text alone
     // does not scan the catalog, so the diagnostic is safe to draw every frame.
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
         let problem = search_problem_in_words(problem);
         let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
-        egui::Panel::top("search-problem")
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.chrome)
-                    .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::theme::Space::S4.px() as i8)),
-            )
+        egui::Frame::NONE
+            .fill(t.chrome)
+            .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::theme::Space::S4.px() as i8))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 let r = ui.add(
                     egui::Label::new(egui::RichText::new(message).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text))
                         .wrap()
@@ -172,6 +185,9 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
     // nothing else.
     let field = crate::text_field::id("field:search");
     let left_escape = !shown.escaped && crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field || rec.stop.root == field);
+    if shown.submitted {
+        crate::search_assist::remember(app);
+    }
     if shown.escaped || shown.submitted || left_escape {
         crate::text_field::blur(ui.ctx(), "field:search");
     }

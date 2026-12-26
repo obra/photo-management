@@ -42,7 +42,7 @@ struct AppliedPreset {
 
 impl AppliedPreset {
     fn new(session: &lightcraft_engine::Session, id: String, amount: f64) -> Self {
-        Self { id, amount, selected: session.selection.ids.clone(), active: session.active(), commits: session.commits() }
+        Self { id, amount, selected: session.selection.ids.to_vec(), active: session.active(), commits: session.commits() }
     }
 
     fn is_current(&self, session: &lightcraft_engine::Session) -> bool {
@@ -678,7 +678,7 @@ mod tests {
         let mut h = panel_harness(600.0);
         let active = h.state().session.active().unwrap();
         let selected = h.state_mut().session.visible().iter().copied().find(|id| *id != active).unwrap();
-        h.state_mut().session.selection.ids = vec![selected];
+        h.state_mut().session.selection.ids = vec![selected].into();
         let before = h.state().session.develop_of(active).unwrap();
         let row = first_row(&h);
         pointer(&mut h, &row, egui::PointerButton::Primary);

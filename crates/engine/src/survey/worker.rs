@@ -1,0 +1,446 @@
+use super::{CULL_EDGE, CullPicture, Quality, THUMB_EDGE, cache_key};
+use crate::media::{PreviewLoader, RenderJob, fit_for_display};
+use crate::reads::{Entry, FaceBox, Faces, Store};
+use lightcraft_catalog::{PhotoId, Source as Origin};
+use lightcraft_faces::yunet::{Detector, Face, Options};
+use lightcraft_preview::{
+    Hash128, decode_jpeg, encode_jpeg,
+    pack::{Class, Kind, PackStore},
+};
+use lightcraft_raster::Rgba8;
+use lightcraft_reads::{FaceIn, Frame, Input, Rect, Source};
+use std::io::Read;
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(super) struct Job {
+    pub id: PhotoId,
+    pub key: Hash128,
+    pub retired: Arc<AtomicBool>,
+    pub target: usize,
+    pub thumb_only: bool,
+    pub original_edge: usize,
+    pub class: Class,
+    pub origin: Origin,
+    pub expected_size: u64,
+    pub modified: Option<i64>,
+    pub jpeg: bool,
+    pub embedded: Option<(String, PreviewLoader)>,
+    pub render: Option<RenderJob>,
+    pub old: Vec<(Arc<lightcraft_preview::PreviewCache>, Hash128)>,
+    pub detector: Option<Arc<Detector>>,
+    pub detected: Option<Vec<Face>>,
+    pub focus: Option<Rect>,
+    pub bias: Option<i8>,
+    pub store: Arc<Store>,
+    pub pack: Option<Arc<PackStore>>,
+    pub keep_cull: bool,
+}
+
+pub(super) struct Product {
+    pub picture: CullPicture,
+    pub thumb: Arc<Rgba8>,
+    pub frame: Option<Arc<Frame>>,
+    pub error: Option<String>,
+    pub decoded: bool,
+}
+
+const MAX_JPEG_BYTES: u64 = 128 << 20;
+
+fn file_stamp(path: &str) -> Option<(u64, Option<i64>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|t| i64::try_from(t.as_millis()).ok());
+    Some((meta.len(), modified))
+}
+
+fn decode_file(path: &str, edge: usize) -> Option<Rgba8> {
+    let mut file = crate::read_file::open_regular(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_JPEG_BYTES {
+        return None;
+    }
+    let gate = crate::memory::work_gate();
+    let _permit = gate.acquire((len as usize).saturating_mul(3).saturating_add(64 << 20));
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.by_ref().take(MAX_JPEG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != len {
+        return None;
+    }
+    let edge = edge.min(u32::MAX as usize) as u32;
+    if let Ok(Some((img, orientation))) = lightcraft_codecs::decode_jpeg_srgb8_fit(&bytes, edge, edge) {
+        return Some(img.oriented(lightcraft_geom::Orientation::from_exif(orientation)));
+    }
+    let d = lightcraft_codecs::decode(&bytes, lightcraft_codecs::DecodeOptions::fit(edge, edge)).ok()?;
+    Some(d.to_srgb8().oriented(lightcraft_geom::Orientation::from_exif(d.orientation)))
+}
+
+fn read_pack(pack: &PackStore, kind: Kind, key: Hash128) -> Option<Rgba8> {
+    let picture = pack.get(kind, key)?;
+    let img = decode_jpeg(picture.bytes())?;
+    (img.width == picture.width as usize && img.height == picture.height as usize).then_some(img)
+}
+
+fn put_pack_bytes(pack: &PackStore, kind: Kind, key: Hash128, size: (u32, u32), bytes: &[u8], class: Class) -> Result<(), String> {
+    // Insert below Run, then promote. PackStore permits eviction of equal classes on put;
+    // no new run picture may make an already pinned run picture go away.
+    let insert = if class == Class::Run { Class::Keep } else { class };
+    pack.put(kind, key, size, bytes, insert).map_err(|e| e.to_string())?;
+    if class == Class::Run {
+        pack.set_class(kind, &[key], Class::Run);
+    }
+    Ok(())
+}
+fn write_pack(pack: &PackStore, kind: Kind, key: Hash128, image: &Rgba8, class: Class) -> Result<(), String> {
+    let bytes = encode_jpeg(image).ok_or_else(|| "preview could not be encoded".to_owned())?;
+    put_pack_bytes(pack, kind, key, (image.width as u32, image.height as u32), &bytes, class)
+}
+
+fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
+    if source == Source::Unknown {
+        Quality::StandIn
+    } else if native > 0 && edge >= native && source != Source::Preview {
+        Quality::Full
+    } else if edge >= THUMB_EDGE && edge >= if native == 0 { 1600 } else { native.min(1600) } {
+        Quality::Decision
+    } else if native > 0 && edge >= native {
+        Quality::Decision
+    } else {
+        Quality::StandIn
+    }
+}
+
+fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
+    let target = job.target.max(CULL_EDGE);
+    // The store's cull preview is keyed by the exact source/settings. No original read.
+    if target <= CULL_EDGE
+        && let (Some(pack), Some(entry)) = (&job.pack, job.store.get(job.id, job.key))
+        && let Some(img) = read_pack(pack, Kind::Cull, cache_key(job.key, Kind::Cull))
+    {
+        return Ok((img, entry.source, false));
+    }
+    // Never download a cloud placeholder for an automatic scan.
+    let path = if let Origin::File { path } = &job.origin { Some(path.as_str()) } else { None };
+    let mut before = None;
+    if let Some(path) = path {
+        if crate::cloud_files::path_is_placeholder(Path::new(path)) {
+            return Err("original is online only".into());
+        }
+        let stat = file_stamp(path).ok_or_else(|| "original is unavailable".to_owned())?;
+        if job.expected_size > 0 && stat.0 != job.expected_size || job.modified.is_some() && stat.1 != job.modified {
+            return Err("the original changed; reload it before reading".into());
+        }
+        before = Some(stat);
+    }
+    let mut embedded_fallback = None;
+    let direct = if let (true, Some(path)) = (job.jpeg, path) { decode_file(path, target).map(|img| (img, Source::File)) } else { None };
+    let direct = direct.or_else(|| {
+        let (path, loader) = job.embedded.as_ref()?;
+        let img = loader(path, target)?;
+        if img.width.max(img.height)
+            >= target.min(if job.original_edge == 0 { target } else { job.original_edge }).min(if target > CULL_EDGE { target } else { 1600 })
+        {
+            Some((img, Source::Preview))
+        } else {
+            embedded_fallback = Some(img);
+            None
+        }
+    });
+    let (image, source) = if let Some(direct) = direct {
+        direct
+    } else if let Some(job) = job.render.take() {
+        match job.run().rendered {
+            Ok(result) => (result.image, Source::Render),
+            Err(err) => match embedded_fallback {
+                Some(img) => (img, Source::Preview),
+                None => return Err(err),
+            },
+        }
+    } else {
+        (embedded_fallback.ok_or_else(|| "no picture is available".to_owned())?, Source::Preview)
+    };
+    if let (Some(path), Some(before)) = (path, before)
+        && file_stamp(path) != Some(before)
+    {
+        return Err("the original changed while being read".into());
+    }
+    Ok((image, source, true))
+}
+
+fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry) {
+    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let detection = job
+        .detected
+        .clone()
+        .map(Ok)
+        .or_else(|| job.detector.as_ref().map(|d| d.detect(&rgb, img.width, img.height, &Options { score: 0.5, ..Options::default() })));
+    let (status, boxes) = match detection {
+        Some(result) => match result {
+            Ok(f) => (
+                Faces::Analyzed,
+                f.into_iter().map(|f| FaceBox { rect: [f.x0, f.y0, f.x1, f.y1], landmarks: f.landmarks, score: f.score }).collect::<Vec<_>>(),
+            ),
+            Err(_) => (Faces::Failed, vec![]),
+        },
+        None => (Faces::NotAnalyzed, vec![]),
+    };
+    let faces = boxes
+        .iter()
+        .filter(|f| f.score >= crate::faces_worker::REGION_SCORE)
+        .map(|f| FaceIn { rect: Rect::new(f.rect[0], f.rect[1], f.rect[2], f.rect[3]), landmarks: Some(f.landmarks), who: None })
+        .collect::<Vec<_>>();
+    let frame = Arc::new(lightcraft_reads::measure(&Input {
+        rgb: &rgb,
+        width: img.width,
+        height: img.height,
+        faces: &faces,
+        focus_point: job.focus,
+        source,
+        bias_thirds: job.bias,
+    }));
+    let entry = Entry { key: job.key, source, faces: status, boxes, summary: frame.summary().clone() };
+    (frame, entry)
+}
+
+pub(super) fn run(mut job: Job) -> Result<Product, String> {
+    crate::memory::in_background(|| {
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
+        if job.thumb_only {
+            let thumb =
+                job.pack.as_ref().and_then(|p| read_pack(p, Kind::Thumb, cache_key(job.key, Kind::Thumb))).or_else(|| {
+                    job.old.iter().find_map(|(cache, k)| cache.get_read_only(*k)).map(|img| fit_for_display(&img, THUMB_EDGE, THUMB_EDGE))
+                });
+            if let Some(thumb) = thumb {
+                let thumb = Arc::new(thumb);
+                return Ok(Product {
+                    picture: CullPicture {
+                        image: thumb.clone(),
+                        quality: Quality::StandIn,
+                        source: Source::Unknown,
+                        stamp: super::presentation_stamp(job.key, Quality::StandIn),
+                    },
+                    thumb,
+                    frame: None,
+                    error: None,
+                    decoded: false,
+                });
+            }
+        }
+        let mut unavailable = None;
+        let (image, source, decoded) = match choose_image(&mut job) {
+            Ok(p) => p,
+            Err(e) => {
+                let kept = job.pack.as_ref().and_then(|pack| {
+                    read_pack(pack, Kind::Cull, cache_key(job.key, Kind::Cull))
+                        .or_else(|| read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)))
+                });
+                if let Some(thumb) = kept {
+                    unavailable = Some(e);
+                    (thumb, Source::Unknown, false)
+                } else if let Some(old) = job.old.iter().find_map(|(cache, k)| cache.get_read_only(*k)) {
+                    unavailable = Some(e);
+                    (fit_for_display(&old, THUMB_EDGE, THUMB_EDGE), Source::Unknown, false)
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
+        if image.width == 0 || image.height == 0 || image.data.is_empty() {
+            return Err("no picture pixels".into());
+        }
+        let gate = crate::memory::work_gate();
+        let _permit = gate.acquire(image.data.len().saturating_mul(28).saturating_add(96 << 20));
+        let quality = picture_quality(image.width.max(image.height), job.original_edge, source);
+        let mut cull = if image.width.max(image.height) > CULL_EDGE { fit_for_display(&image, CULL_EDGE, CULL_EDGE) } else { image.clone() };
+        let mut measured_source = source;
+        let existing = job.store.get(job.id, job.key);
+        // Use the same canonical JPEG pixels for reads before and after a restart, including
+        // photos whose first read came from a source and others whose cull was already kept.
+        let mut cull_bytes = None;
+        if quality != Quality::StandIn && decoded {
+            let kept = job
+                .pack
+                .as_ref()
+                .zip(existing.as_ref())
+                .and_then(|(p, e)| read_pack(p, Kind::Cull, cache_key(job.key, Kind::Cull)).map(|c| (c, e.source)));
+            if let Some((kept, src)) = kept {
+                cull = kept;
+                measured_source = src;
+            } else if let Some(bytes) = encode_jpeg(&cull)
+                && let Some(canonical) = decode_jpeg(&bytes)
+            {
+                cull = canonical;
+                cull_bytes = Some(bytes);
+            }
+        }
+        let thumb = if let Some(pack) = &job.pack { read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)) } else { None }
+            .unwrap_or_else(|| if cull.width.max(cull.height) > THUMB_EDGE { fit_for_display(&cull, THUMB_EDGE, THUMB_EDGE) } else { cull.clone() });
+        let mut error = unavailable;
+        if job.retired.load(Ordering::Acquire) {
+            return Err("survey library closed".into());
+        }
+        if let Some(pack) = &job.pack {
+            pack.resume();
+            let thumb_key = cache_key(job.key, Kind::Thumb);
+            if source != Source::Unknown && !pack.contains(Kind::Thumb, thumb_key) {
+                error = write_pack(pack, Kind::Thumb, thumb_key, &thumb, job.class).err();
+            }
+            let cull_key = cache_key(job.key, Kind::Cull);
+            if job.keep_cull && quality != Quality::StandIn && !pack.contains(Kind::Cull, cull_key) {
+                error = if let Some(bytes) = &cull_bytes {
+                    put_pack_bytes(pack, Kind::Cull, cull_key, (cull.width as u32, cull.height as u32), bytes, job.class).err().or(error)
+                } else {
+                    write_pack(pack, Kind::Cull, cull_key, &cull, job.class).err().or(error)
+                };
+            }
+            let _ = pack.tidy(1 << 20);
+        }
+        let need_measure = !job.store.forgotten(job.id) && quality != Quality::StandIn;
+        let frame = if need_measure
+            && (existing.is_none()
+                || job.class == Class::Run
+                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
+        {
+            let (frame, entry) = measure_picture(&job, &cull, measured_source);
+            if job.retired.load(Ordering::Acquire) {
+                return Err("survey library closed".into());
+            }
+            if (existing.is_none()
+                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
+                && let Err(e) = job.store.put(job.id, entry)
+            {
+                error = Some(e.to_string());
+            }
+            Some(frame)
+        } else {
+            None
+        };
+        let image = if image.width.max(image.height) <= CULL_EDGE && quality != Quality::StandIn { cull } else { image };
+        Ok(Product {
+            picture: CullPicture { image: Arc::new(image), quality, source, stamp: super::presentation_stamp(job.key, quality) },
+            thumb: Arc::new(thumb),
+            frame,
+            error,
+            decoded,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lightcraft_preview::pack::Options as PackOptions;
+    fn img() -> Rgba8 {
+        let (width, height) = (1728, 1152);
+        let data = (0..width * height)
+            .map(|i| {
+                let x = i % width;
+                let y = i / width;
+                [(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8, 255]
+            })
+            .collect();
+        Rgba8 { width, height, data }
+    }
+    fn job(path: &Path, pack: Arc<PackStore>, store: Arc<Store>, jpeg: bool) -> Job {
+        let path = path.to_string_lossy().into_owned();
+        let size = file_stamp(&path).map_or(0, |s| s.0);
+        Job {
+            id: PhotoId(1),
+            key: Hash128(91),
+            retired: Arc::new(AtomicBool::new(false)),
+            target: CULL_EDGE,
+            thumb_only: false,
+            original_edge: 1728,
+            class: Class::Run,
+            origin: Origin::File { path: path.clone() },
+            expected_size: size,
+            modified: None,
+            jpeg,
+            embedded: (!jpeg).then(|| (path, crate::files::fs_preview_loader())),
+            render: None,
+            old: vec![],
+            detector: None,
+            detected: None,
+            focus: None,
+            bias: None,
+            store,
+            pack: Some(pack),
+            keep_cull: true,
+        }
+    }
+    #[test]
+    fn a_tight_pack_refuses_new_run_picture_instead_of_evicting_pinned_one() {
+        let dir = crate::tests_xmp::temp_dir("survey-pin-budget");
+        let mut options = PackOptions::default();
+        options.culls.budget = 4096;
+        let pack = PackStore::open(&dir, &options).unwrap();
+        let bytes = vec![0u8; 1024];
+        let mut kept = Vec::new();
+        for id in 0..8 {
+            let key = Hash128(id);
+            match put_pack_bytes(&pack, Kind::Cull, key, (1, 1), &bytes, Class::Run) {
+                Ok(()) => kept.push(key),
+                Err(_) => break,
+            }
+        }
+        assert!(!kept.is_empty() && kept.len() < 8);
+        for key in kept {
+            assert!(pack.contains(Kind::Cull, key));
+        }
+        drop(pack);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn actual_jpeg_and_raw_embedded_preview_make_packs_reopen_without_original() {
+        let jpg = encode_jpeg(&img()).unwrap();
+        for jpeg in [true, false] {
+            let dir = crate::tests_xmp::temp_dir(if jpeg { "survey-jpeg" } else { "survey-raw" });
+            let path = dir.join(if jpeg { "sample.jpg" } else { "sample.raf" });
+            if jpeg {
+                std::fs::write(&path, &jpg).unwrap();
+            } else {
+                let mut raw = vec![0u8; 160];
+                raw[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+                raw[84..88].copy_from_slice(&160u32.to_be_bytes());
+                raw[88..92].copy_from_slice(&(jpg.len() as u32).to_be_bytes());
+                raw.extend(&jpg);
+                raw.extend(std::iter::repeat_n(0x33, 1 << 20));
+                std::fs::write(&path, &raw).unwrap();
+            }
+            let pack = Arc::new(PackStore::open(&dir.join("packs"), &PackOptions::default()).unwrap());
+            let store = Arc::new(Store::open(&dir.join("reads"), true).unwrap());
+            let start = std::time::Instant::now();
+            let product = run(job(&path, pack.clone(), store.clone(), jpeg)).unwrap();
+            assert!(product.decoded);
+            assert_eq!(product.picture.source, if jpeg { Source::File } else { Source::Preview });
+            assert_eq!(product.picture.quality, if jpeg { Quality::Full } else { Quality::Decision });
+            assert_eq!(product.thumb.width, THUMB_EDGE);
+            assert!(product.frame.is_some());
+            assert_eq!(store.get(PhotoId(1), Hash128(91)).unwrap().faces, Faces::NotAnalyzed);
+            assert!(product.error.is_none(), "{:?}", product.error);
+            eprintln!("survey {} first decode {:?}", if jpeg { "JPEG" } else { "embedded RAW" }, start.elapsed());
+            drop(pack);
+            drop(store);
+            std::fs::remove_file(&path).unwrap();
+            let pack = Arc::new(PackStore::open(&dir.join("packs"), &PackOptions::default()).unwrap());
+            let store = Arc::new(Store::open(&dir.join("reads"), true).unwrap());
+            let start = std::time::Instant::now();
+            let product = run(job(&path, pack.clone(), store.clone(), jpeg)).unwrap();
+            assert!(!product.decoded, "kept cull opens even when original absent");
+            assert!(product.error.is_none(), "{:?}", product.error);
+            eprintln!("survey {} warm pack {:?}", if jpeg { "JPEG" } else { "embedded RAW" }, start.elapsed());
+            store.forget(PhotoId(1)).unwrap();
+            assert!(store.get(PhotoId(1), Hash128(91)).is_none());
+            drop(pack);
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}

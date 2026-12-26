@@ -6050,6 +6050,7 @@ dependencies = [
  "lightcraft-engine",
  "lightcraft-raster",
  "log",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
 ]
@@ -6229,6 +6230,7 @@ version = "0.24.0"
 name = "lightcraft-ui-egui"
 version = "0.24.0"
 dependencies = [
+ "chrono",
  "craft",
  "craft-fonts-build",
  "egui",
@@ -6237,6 +6239,7 @@ dependencies = [
  "lightcraft-catalog",
  "lightcraft-codecs",
  "lightcraft-color",
+ "lightcraft-cull",
  "lightcraft-denoise",
  "lightcraft-develop",
  "lightcraft-engine",
@@ -6250,6 +6253,7 @@ dependencies = [
  "lightcraft-product",
  "lightcraft-raster",
  "lightcraft-raw",
+ "lightcraft-reads",
  "lightcraft-slideshow",
  "lightcraft-testkit",
  "log",

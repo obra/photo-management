@@ -3688,7 +3688,7 @@ fn assisted_culling_stacks_each_burst_best_on_top() {
     // a photo named twice is measured and stacked once
     let mut twice = ids.clone();
     twice.push(sharp.0);
-    s.selection = crate::Selection { ids: vec![soft, sharp, softer, other], active: Some(soft) };
+    s.selection = crate::Selection { ids: vec![soft, sharp, softer, other].into(), active: Some(soft) };
     let r = s.execute("photo.analyze", &json!({"ids": twice, "stackGroups": true})).unwrap();
     assert_eq!((r["stacks"].clone(), r["groups"].clone()), (json!(1), json!(1)), "{r}");
     // the active photo went into the collapsed stack: its top takes over, the loose photo stays selected

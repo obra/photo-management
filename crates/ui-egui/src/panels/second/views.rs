@@ -158,7 +158,7 @@ enum Painted {
 fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog::Photo, cell: Rect, slot: Option<Slot>) -> Painted {
     let id = photo.id;
     let t = Tokens::get(ui.ctx());
-    let state = app.session.selection.state_of(id);
+    let state = app.selection_state(id);
     let gap = compare::survey::GAP.min(cell.width().min(cell.height()) * 0.1);
     let mut image = cell.shrink(gap);
     let caption = ui.painter().layout_no_wrap(photo.file_name.clone(), Tokens::role(ui, TypeRole::Label), t.text);

@@ -238,13 +238,15 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
     if super::detail::host::live(ui) {
         crate::widgets::register_response(format!("person:{}", person.name), r, &resp);
     }
-    let view = app.session.face_view(person.photo, person.face);
     let p = ui.painter();
     p.rect_filled(face, 3.0, t.canvas);
-    if let Some(job) = app.session.face_job(person.photo, view, (edge * ppp).ceil() as usize)
-        && let Some(tex) = app.renderer.variant(job)
-    {
-        p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    if let Some(bounds) = person.face {
+        let view = app.session.face_view(person.photo, bounds);
+        if let Some(job) = app.session.face_job(person.photo, view, (edge * ppp).ceil() as usize)
+            && let Some(tex) = app.renderer.variant(job)
+        {
+            p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
     }
     // how many photos they are in, on the picture
     let g = p.layout_no_wrap(badge_count(person.count), Tokens::role(ui, TypeRole::Caption), t.photo_mark);

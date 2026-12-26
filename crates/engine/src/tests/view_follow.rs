@@ -394,32 +394,27 @@ fn a_view_that_asks_about_the_last_days_follows_the_clock_too() {
 }
 
 #[test]
-fn an_edit_to_many_photos_or_to_more_than_photos_is_worked_out_whole() {
+fn unrelated_edits_do_not_rebuild_the_visible_order_even_in_large_batches() {
     let (mut s, ids, album, smart) = library(600);
     s.execute("library.sort", &json!({"key": "random", "seed": 3})).unwrap();
-    let _ = s.visible_cloned();
+    let (generation, before) = s.visible_shared();
     let (followed, whole) = (s.view_followed, s.view_worked_out);
-    // one photo rated: followed
     s.execute("library.select", &json!({"ids": [ids[5].0]})).unwrap();
     s.execute("photo.rate", &json!({"rating": 1})).unwrap();
     let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 1, whole));
-    // five hundred photos rated at once: worked out from every photo
+    // Ratings do not affect this sort, even for five hundred edits.
     s.execute("library.select", &json!({"ids": ids.iter().take(500).map(|id| id.0).collect::<Vec<_>>()})).unwrap();
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 1, whole + 1));
-    // a photo put in an album: that photo is asked again, and no other
+    // Albums unrelated to All Photos do not affect its order either.
     s.execute("album.addPhotos", &json!({"id": album, "ids": [ids[1].0]})).unwrap();
-    assert_eq!(s.visible_cloned(), s.visible_in_full());
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 1));
-    // a smart album's rules changed: what that does to which view is not asked photo by photo
+    let _ = s.visible_cloned();
     s.execute("album.setRules", &json!({"id": smart, "rules": {"rating": 4}})).unwrap();
-    let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 2));
-    // nothing changed: neither
-    let _ = s.visible_cloned();
-    assert_eq!((s.view_followed, s.view_worked_out), (followed + 2, whole + 2));
+    let (after_generation, after) = s.visible_shared();
+    assert_eq!(s.visible_cloned(), s.visible_in_full());
+    assert_eq!(after_generation, generation);
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+    assert_eq!((s.view_followed, s.view_worked_out), (followed + 4, whole));
 }
 
 /// A keyword created in the keyword list, inside another and given to the selected photo at once, changes no photo
@@ -560,4 +555,27 @@ fn a_burst_search_updates_when_lookalike_reads_arrive() {
     s.catalog.add_look_hashes(&[(ids[0], 0xaaaa_aaaa_aaaa_aaaa), (ids[1], 0xaaaa_aaaa_aaaa_aaaa)]);
     assert_eq!(s.catalog.revision, revision);
     assert_eq!(s.visible().len(), 2);
+}
+
+/// A decoration-only edit neither copies the visible order nor advances its generation.
+#[test]
+fn a_rating_in_capture_order_keeps_the_visible_order_generation() {
+    let (mut s, _, ids) = relative_clock_session(&["2026-10-23T12:00:00", "2026-10-23T12:01:00"]);
+    let (before_generation, before) = s.visible_shared();
+    s.catalog.apply(Op::SetRating { id: ids[0], rating: 4 }).unwrap();
+    let (after_generation, after) = s.visible_shared();
+    assert_eq!(before_generation, after_generation);
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+}
+
+/// A narrow rule must still update even if the underlying sort did not move.
+#[test]
+fn a_hidden_change_recomputes_a_narrow_view_without_reordering_the_base() {
+    let (mut s, _, ids) = relative_clock_session(&["2026-10-23T12:00:00", "2026-10-23T12:01:00"]);
+    s.narrow = Some(serde_json::from_value(json!({"rules":[{"field":"rating","op":"gte","value":4}]})).unwrap());
+    assert!(s.visible().is_empty());
+    let generation = s.visible_base_shared().0;
+    s.catalog.apply(Op::SetRating { id: ids[0], rating: 4 }).unwrap();
+    assert_eq!(s.visible(), &[ids[0]]);
+    assert_eq!(s.visible_base_shared().0, generation);
 }

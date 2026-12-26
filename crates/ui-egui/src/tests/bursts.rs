@@ -120,7 +120,7 @@ fn bursts_show_their_pick_first() {
 #[test]
 fn a_burst_hidden_in_another_bursts_stack_is_listed() {
     let (mut h, [a, _, _, d, e, _]) = app();
-    h.app.session.selection.ids = vec![a, d, e];
+    h.app.session.selection.ids = vec![a, d, e].into();
     h.app.session.selection.active = Some(a);
     h.app.session.execute("stack.group", &json!({"collapsed": true})).unwrap();
     for _ in 0..4 {

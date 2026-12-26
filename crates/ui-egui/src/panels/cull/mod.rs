@@ -1,0 +1,1107 @@
+//! Dedicated culling workstation. The engine owns the frozen run and every
+//! decision; this view owns only display, focus, zoom and the pending Return.
+use egui::{RichText, Ui, vec2};
+use lightcraft_catalog::PhotoId;
+use lightcraft_cull::run::{Counts, Mark, Position, Scope};
+use lightcraft_reads::Verdict;
+use serde_json::{Value, json};
+
+use crate::{LightcraftApp, i18n::tr, state::ViewMode, theme::Tokens};
+
+mod board;
+mod calendar;
+mod keys;
+mod pictures;
+mod reads;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use keys::{default_key as scoped_default, handle_keys, run as run_view_key};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    Start,
+    Stage,
+    Grid,
+    Compare,
+    AB,
+    Board,
+    Backlog,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    generation: u64,
+    run: u64,
+    photo: u64,
+}
+impl Target {
+    fn params(self) -> Value {
+        json!({"run":self.run,"libraryGeneration":self.generation,"photo":self.photo,"requireDecisionQuality":true})
+    }
+}
+
+/// Observations from one drawn body. The host completion queue accepts
+/// this only after that egui pass survives layout discard, and applies it
+/// before reading input for the next frame.
+#[derive(Default)]
+pub(crate) struct Presentation {
+    context: Option<Target>,
+    shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
+    stage: Option<(Target, bool)>,
+    board_rows: Vec<(u32, Vec<u64>)>,
+}
+
+pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
+    let ready = std::mem::take(&mut app.cull_view.presentation);
+    if app.ui.view != ViewMode::Cull
+        || app.ui.dialog.is_some()
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+    {
+        Presentation::default()
+    } else {
+        ready
+    }
+}
+
+pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p: Presentation, hidden: bool) {
+    let Some(context) = p.context else {
+        return;
+    };
+    let valid = app.ui.view == ViewMode::Cull
+        && !hidden
+        && app.session.library_generation() == context.generation
+        && app.session.cull_run.as_ref().is_some_and(|r| r.serial == context.run)
+        && app.ui.dialog.is_none()
+        && !source_mismatch(app);
+    if !valid {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        return;
+    }
+    for (id, stamp) in p.shown {
+        if !app.session.cull_seen_decision(id) {
+            let _ =
+                app.run("cull.presented", json!({"run":context.run,"libraryGeneration":context.generation,"photo":id.0,"stamp":stamp.to_string()}));
+        }
+    }
+    for (stop, frames) in p.board_rows {
+        if frames.iter().all(|id| app.session.cull_seen_decision(PhotoId(*id))) {
+            let params = json!({"run":context.run,"libraryGeneration":context.generation,"stop":stop,"frames":frames,"requireDecisionQuality":true});
+            if let Ok(r) = app.run("cull.boardSeen", params) {
+                app.cull_view.board = r;
+            }
+        }
+    }
+    if let Some((staged, ready)) = p.stage {
+        let current = target(app);
+        let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo));
+        app.cull_view.displayed = (current == Some(staged)).then_some(staged);
+        app.cull_view.displayed_ready = ready;
+        if let Some(current) = current {
+            if app.cull_view.take_armed(current, ready) {
+                command(app, "cull.commit", current.params());
+                ctx.request_repaint();
+            }
+        } else {
+            app.cull_view.armed = None;
+        }
+    }
+}
+/// View-only state, not part of a library or undo history.
+pub(crate) struct State {
+    pub(crate) mode: Mode,
+    pub(crate) armed: Option<Target>,
+    displayed: Option<Target>,
+    displayed_ready: bool,
+    presentation: Presentation,
+    generation: u64,
+    serial: u64,
+    resumed: bool,
+    reads: bool,
+    background_faces: bool,
+    hints: bool,
+    details: bool,
+    zoom: bool,
+    center: egui::Pos2,
+    face: usize,
+    champion: Option<u64>,
+    verdict: Option<Verdict>,
+    textures: pictures::Cache,
+    message: Option<String>,
+    board: Value,
+    board_cursor: (usize, usize),
+    backlog: Value,
+    calendar: calendar::Calendar,
+    busy: bool,
+    rail_photo: Option<u64>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Start,
+            armed: None,
+            displayed: None,
+            displayed_ready: false,
+            presentation: Presentation::default(),
+            generation: 0,
+            serial: 0,
+            resumed: false,
+            reads: true,
+            background_faces: false,
+            hints: true,
+            details: false,
+            zoom: false,
+            center: egui::pos2(0.5, 0.5),
+            face: 0,
+            champion: None,
+            verdict: None,
+            textures: Default::default(),
+            message: None,
+            board: Value::Null,
+            board_cursor: (0, 0),
+            backlog: Value::Null,
+            calendar: calendar::Calendar::default(),
+            busy: false,
+            rail_photo: None,
+        }
+    }
+}
+impl State {
+    fn take_armed(&mut self, target: Target, ready: bool) -> bool {
+        if self.armed != Some(target) {
+            self.armed = None;
+            return false;
+        }
+        if ready {
+            self.armed = None;
+        }
+        ready
+    }
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    target: Target,
+    name: String,
+    pos: Position,
+    counts: Counts,
+    shown: usize,
+    scope: Scope,
+    auto: bool,
+    land: bool,
+    frames: Vec<Frame>,
+    hidden: usize,
+    frame_name: String,
+    captured: Option<String>,
+    bracket: bool,
+    save_problem: Option<String>,
+}
+#[derive(Clone)]
+struct Frame {
+    id: u64,
+    name: String,
+    mark: Mark,
+    stars: u8,
+    skipped: bool,
+    best: bool,
+    index: usize,
+}
+
+fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
+    let cull = app.session.cull_run.as_ref()?;
+    let run = cull.run();
+    let pos = run.position();
+    let stop = run.place().stop;
+    let all = run.stops().frames(stop as usize);
+    let best = run.best(stop);
+    let frames = all
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| run.shows(**id))
+        .filter_map(|(index, &id)| {
+            let p = app.session.catalog.photo(PhotoId(id))?;
+            Some(Frame {
+                id,
+                name: p.file_name.clone(),
+                mark: run.mark(id).unwrap_or_default(),
+                stars: p.rating,
+                skipped: run.is_skipped(id),
+                best: best == Some(id),
+                index,
+            })
+        })
+        .collect::<Vec<_>>();
+    let photo = cull.staged().unwrap_or(0);
+    let frame_name = app.session.catalog.photo(PhotoId(photo)).map_or_else(String::new, |p| p.file_name.clone());
+    let hidden = all.len().saturating_sub(frames.len()) + run.stops().left_out(stop as usize).count();
+    Some(Snapshot {
+        target: Target { generation: app.session.library_generation(), run: cull.serial, photo },
+        name: cull.name.clone(),
+        pos,
+        counts: *run.counts(),
+        shown: run.shown(),
+        scope: run.scope(),
+        auto: run.auto_advance(),
+        land: run.land_on_best(),
+        frames,
+        hidden,
+        frame_name,
+        captured: all.first().and_then(|id| app.session.catalog.photo(PhotoId(*id))).and_then(|p| p.captured.clone()),
+        bracket: run.stops().why(stop as usize) == lightcraft_cull::stops::Why::Bracket,
+        save_problem: cull.save_problem(),
+    })
+}
+pub(crate) fn target(app: &LightcraftApp) -> Option<Target> {
+    let cull = app.session.cull_run.as_ref()?;
+    Some(Target { generation: app.session.library_generation(), run: cull.serial, photo: cull.staged()? })
+}
+
+pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    // Starting from an existing open source may resume its place. A restart is
+    // explicit, not implied by merely returning to the lens.
+    let old = app.session.cull_run.as_ref().map(|r| r.serial);
+    let mut params = if p.is_object() { p.clone() } else { json!({}) };
+    params["observedOnly"] = json!(true);
+    let response = app.run("cull.start", params)?;
+    let serial = response["run"].as_u64().unwrap_or_default();
+    let hints = app.ui.settings.cull_key_hints;
+    app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
+    app.ui.view = ViewMode::Cull;
+    app.ui.fullscreen = false;
+    app.ui.tool.clear();
+    Ok(response)
+}
+
+fn contextual(app: &LightcraftApp, mut p: Value) -> Value {
+    if let Some(cull) = &app.session.cull_run {
+        p["run"] = json!(cull.serial);
+        p["libraryGeneration"] = json!(app.session.library_generation());
+    }
+    p
+}
+fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
+    app.cull_view.armed = None;
+    let before = target(app);
+    match app.run(id, p) {
+        Ok(r) => {
+            app.cull_view.message = None;
+            if target(app) != before {
+                app.cull_view.displayed_ready = false;
+                app.cull_view.displayed = None;
+            }
+            if r["moved"] == "finished" {
+                app.cull_view.mode = Mode::End;
+            }
+            if r["moved"] == "edge" {
+                app.cull_view.message = Some(tr("No more photos this way").into());
+            }
+            if id == "cull.commit" || id == "cull.keep" {
+                let rejected = r["rejected"].as_array().map_or(0, Vec::len);
+                let also = r["alsoKept"].as_array().map_or(0, Vec::len);
+                let exposures = r["exposures"].as_array().map_or(0, Vec::len);
+                let out = r["leftOut"].as_array().map_or(0, Vec::len);
+                app.cull_view.message = Some(format!(
+                    "{} {} · {} {} · {} {} · {} {}",
+                    tr("Kept"),
+                    1 + exposures,
+                    tr("Rejected"),
+                    rejected,
+                    tr("Already picked"),
+                    also,
+                    tr("Left alone"),
+                    out
+                ));
+            }
+            Some(r)
+        }
+        Err(e) => {
+            app.cull_view.message = Some(e);
+            None
+        }
+    }
+}
+/// A change to the source/filter is not a change to a frozen run. Refuse
+/// decisions until the person explicitly starts a run from the new source.
+fn source_mismatch(app: &LightcraftApp) -> bool {
+    let Some(run) = app.session.cull_run.as_ref() else {
+        return false;
+    };
+    let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
+        return false;
+    };
+    if source.get("source").is_none() {
+        return false;
+    }
+    let s = &app.session;
+    source != json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
+}
+pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
+    if source_mismatch(app) {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
+        return;
+    }
+    if let Some(t) = target(app) {
+        if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") {
+            p["photo"] = json!(t.photo);
+            p["requireDecisionQuality"] = json!(true);
+            if !app.cull_view.displayed_ready || app.cull_view.displayed != Some(t) || !app.session.cull_seen_decision(PhotoId(t.photo)) {
+                if id == "cull.commit" {
+                    app.cull_view.armed = Some(t);
+                    app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
+                } else {
+                    app.cull_view.armed = None;
+                    app.cull_view.message = Some(tr("Wait for the picture before deciding").into());
+                }
+                return;
+            }
+        }
+    }
+    let p = contextual(app, p);
+    command(app, id, p);
+}
+/// Menu flag/rating/label commands must target the displayed cull photo,
+/// not the library's intentionally unchanged selection.
+pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    use lightcraft_catalog::{ColorLabel, Flag};
+    if app.ui.view != ViewMode::Cull || p.get("ids").is_some() || p.get("id").is_some() {
+        return None;
+    }
+    if id == "edit.undo" {
+        return Some(run_view_key(app, "cullView.undo"));
+    }
+    if !matches!(
+        id,
+        "photo.pick"
+            | "photo.reject"
+            | "photo.unflag"
+            | "photo.flag"
+            | "photo.cycleFlag"
+            | "photo.increaseFlag"
+            | "photo.decreaseFlag"
+            | "photo.rate"
+            | "photo.label"
+            | "photo.clearLabel"
+    ) {
+        return None;
+    }
+    let Some(target) = target(app) else {
+        return Some(Err(tr("No shown photo is staged").into()));
+    };
+    if source_mismatch(app)
+        || !matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB)
+        || app.cull_view.displayed != Some(target)
+        || !app.cull_view.displayed_ready
+        || !app.session.cull_seen_decision(PhotoId(target.photo))
+    {
+        return Some(Err(tr("Wait for the picture before deciding").into()));
+    }
+    let Some(photo) = app.session.catalog.photo(PhotoId(target.photo)) else {
+        return Some(Err(tr("No shown photo is staged").into()));
+    };
+    let current = photo.flag;
+    let label = photo.label;
+    let flag = match id {
+        "photo.pick" => Some(Flag::Pick),
+        "photo.reject" => Some(Flag::Reject),
+        "photo.unflag" => Some(Flag::None),
+        "photo.flag" => p.get("flag").and_then(Value::as_str).and_then(Flag::parse),
+        "photo.cycleFlag" => Some(match current {
+            Flag::None => Flag::Pick,
+            Flag::Pick => Flag::Reject,
+            Flag::Reject => Flag::None,
+        }),
+        "photo.increaseFlag" => Some(if current == Flag::Reject { Flag::None } else { Flag::Pick }),
+        "photo.decreaseFlag" => Some(if current == Flag::Pick { Flag::None } else { Flag::Reject }),
+        _ => None,
+    };
+    let mut params = target.params();
+    let cmd = if let Some(flag) = flag {
+        match flag {
+            Flag::Pick => "cull.pick",
+            Flag::Reject => "cull.reject",
+            Flag::None => "cull.clear",
+        }
+    } else if id == "photo.rate" {
+        params["rating"] = p.get("rating").cloned().unwrap_or(Value::Null);
+        "cull.rate"
+    } else if id == "photo.label" || id == "photo.clearLabel" {
+        let requested = p.get("label").cloned().unwrap_or(Value::Null);
+        let toggled = p.get("toggle").and_then(Value::as_bool) == Some(true) && requested.as_str().and_then(ColorLabel::parse) == label;
+        params["label"] = if toggled || id == "photo.clearLabel" { Value::Null } else { requested };
+        "cull.label"
+    } else {
+        return Some(Err(tr("Unknown flag").into()));
+    };
+    Some(command(app, cmd, params).ok_or_else(|| app.cull_view.message.clone().unwrap_or_else(|| tr("Decision not made").into())))
+}
+
+pub(crate) fn commit_return(app: &mut LightcraftApp) {
+    if source_mismatch(app) {
+        let _ = enter(app, &json!({"sourceOnly":true}));
+        return;
+    }
+    match app.cull_view.mode {
+        Mode::Start => {
+            app.cull_view.mode = Mode::Stage;
+            app.cull_view.message = None;
+        }
+        Mode::Board => board::commit(app),
+        Mode::Backlog => {
+            if let Some(day) = app.cull_view.calendar.chosen_day() {
+                board::day(app, &day);
+            } else {
+                board::start_sitting(app);
+            }
+        }
+        Mode::End => {
+            app.cull_view.mode = Mode::Stage;
+            action(app, "cull.scope", json!({"scope":"undecided","fromStart":true}));
+        }
+        _ => action(app, "cull.commit", json!({})),
+    }
+}
+pub(crate) fn back(app: &mut LightcraftApp) {
+    app.cull_view.armed = None;
+    if matches!(app.cull_view.mode, Mode::Stage | Mode::Start | Mode::End | Mode::Backlog) {
+        app.ui.view = app.ui.grid();
+        app.cull_view.textures.clear();
+    } else {
+        app.cull_view.mode = Mode::Stage;
+    }
+}
+pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
+    app.cull_view.armed = None;
+    app.cull_view.mode = if app.cull_view.mode == mode { Mode::Stage } else { mode };
+    app.cull_view.displayed_ready = false;
+    app.cull_view.displayed = None;
+    if app.cull_view.mode == Mode::Board {
+        board::open(app, None);
+    }
+    if app.cull_view.mode == Mode::Backlog {
+        board::backlog(app);
+    }
+    if app.cull_view.mode == Mode::AB {
+        app.cull_view.champion = target(app).map(|t| t.photo);
+    }
+}
+pub(crate) fn busy(app: &LightcraftApp) -> bool {
+    app.ui.view == ViewMode::Cull && (app.cull_view.busy || app.cull_view.textures.waiting)
+}
+
+/// A bounded strip centered at the current stop, independent of total library size.
+fn strip_window(current: usize, len: usize, width: f32) -> std::ops::Range<usize> {
+    let slots = (((width - 100.0).max(0.0) / 124.0).floor() as usize).clamp(1, 24).min(len);
+    let from = current.saturating_sub(slots / 2).min(len.saturating_sub(slots));
+    from..from + slots
+}
+
+pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
+    if app.session.cull_run.is_none() {
+        ui.vertical_centered(|ui| {
+            ui.heading(tr("Cull this source"));
+            if button(ui, "Start culling", "Make a run from the selected source") {
+                if let Err(e) = enter(app, &json!({"sourceOnly":true})) {
+                    app.cull_view.message = Some(e);
+                }
+            }
+            if let Some(e) = &app.cull_view.message {
+                ui.label(e);
+            }
+        });
+        return;
+    }
+    // A local view must not reuse textures or a pending gesture after changing libraries.
+    let Some(initial) = snapshot(app) else { return };
+    if app.cull_view.serial != initial.target.run || app.cull_view.generation != initial.target.generation {
+        let hints = app.cull_view.hints;
+        app.cull_view = State { serial: initial.target.run, generation: initial.target.generation, hints, ..Default::default() };
+    }
+    if source_mismatch(app) {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.heading(tr("Source or filters changed"));
+            ui.label(tr("Start a run from the new source. Your previous decisions are kept."));
+            if button(ui, "Cull this source", "Start a new run (Return)") {
+                let _ = enter(app, &json!({"sourceOnly":true}));
+            }
+            if button(ui, "Back to grid", "Return to the library") {
+                app.cull_view.mode = Mode::Stage;
+                back(app);
+            }
+        });
+        return;
+    }
+    app.cull_view.textures.begin();
+    let visible = initial.frames.iter().map(|f| PhotoId(f.id)).take(128).collect::<Vec<_>>();
+    let (busy, verdict) = app.session.cull_survey_tick(&visible, false, 3);
+    app.cull_view.busy = busy;
+    app.cull_view.verdict = verdict;
+    if busy || app.cull_view.armed.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    }
+    let Some(s) = snapshot(app) else { return };
+    app.cull_view.presentation = Presentation { context: Some(s.target), ..Default::default() };
+    if s.target.photo != 0 && matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
+        pictures::warm_stage_texture(app, ui.ctx(), PhotoId(s.target.photo));
+    }
+    let t = Tokens::get(ui.ctx());
+    let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
+    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 46.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
+    if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
+        match app.cull_view.mode {
+            Mode::Start => start_card(app, ui, &s),
+            Mode::End => end_card(app, ui, &s),
+            Mode::Backlog => board::show_backlog(app, ui),
+            _ => {}
+        }
+    } else if app.cull_view.mode == Mode::Board {
+        board::show(app, ui);
+    } else {
+        egui::Panel::bottom("cull-bottom")
+            .exact_size(if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 })
+            .frame(frame)
+            .show(ui, |ui| bottom(app, ui, &s));
+        // Keep both inspection rails while leaving the photograph dominant.
+        // The original threshold kept the wide rails on 1025/1100px desktop
+        // windows, reducing the actual canvas to roughly half the window.
+        let compact = ui.available_width() < 1200.0;
+        let rail_width = if compact { 140.0 } else { 184.0 };
+        let read_width = if compact { 220.0 } else { 292.0 };
+        egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
+        if app.cull_view.reads && ui.available_width() > read_width + 300.0 {
+            egui::Panel::right("cull-reads").exact_size(read_width).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| pictures::stage(app, ui, &s));
+    }
+    app.cull_view.textures.finish();
+    app.renderer.evict_thumbs(&Default::default());
+}
+
+fn release_pointer_focus(response: &egui::Response) -> &egui::Response {
+    if response.clicked() && !crate::panels::scroll_focus::focus_by_keys(&response.ctx) {
+        response.ctx.memory_mut(|m| m.surrender_focus(response.id));
+    }
+    response
+}
+fn button(ui: &mut Ui, text: &str, tip: &str) -> bool {
+    let response = ui.add_sized([text.chars().count() as f32 * 7.5 + 20.0, 28.0], egui::Button::new(tr(text))).on_hover_text(tr(tip));
+    release_pointer_focus(&response).clicked()
+}
+/// Culling's quiet teal accent derives from the existing green and blue
+/// theme roles. Light chrome needs a deeper mix; dark chrome uses the
+/// existing photo-mark colors. The surrounding application's palette is
+/// unchanged, and the contrast contract is exercised for all four themes.
+fn selection_colors(t: Tokens, dark: bool) -> (egui::Color32, egui::Color32) {
+    if dark { (t.photo_include.lerp_to_gamma(t.photo_accent, 0.5), t.photo_shade) } else { (t.plot_green.lerp_to_gamma(t.accent, 0.5), t.on_accent) }
+}
+fn selection_color(ctx: &egui::Context) -> egui::Color32 {
+    selection_colors(Tokens::get(ctx), ctx.global_style().visuals.dark_mode).0
+}
+
+/// Quiet, keyboard-aware controls. Register the real response so pointer
+/// automation and accessibility use the same target as a human click.
+fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let (fill, ink, stroke) = if primary {
+        let (selection, ink) = selection_colors(t, ui.visuals().dark_mode);
+        (selection, ink, egui::Stroke::NONE)
+    } else {
+        (t.cell, t.text, egui::Stroke::new(1.0, t.divider))
+    };
+    let button = egui::Button::new(RichText::new(text).size(13.0).color(ink).strong())
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(6.0)
+        .min_size(vec2(if primary { 122.0 } else { 36.0 }, 30.0));
+    let response = ui.add(button).on_hover_text(tr(tip));
+    crate::widgets::register_response(format!("cull:{id}"), response.rect, &response);
+    release_pointer_focus(&response).clicked()
+}
+fn shortcut(app: &LightcraftApp, id: &str) -> String {
+    let key = crate::shortcuts::binding(&app.ui.settings.keymap, id, keys::default_key(id)).unwrap_or("");
+    match key {
+        "Enter" => "↵",
+        "Space" => "Space",
+        "Backspace" => "⌫",
+        "Escape" => "Esc",
+        "Left" => "←",
+        "Right" => "→",
+        "Up" => "↑",
+        "Down" => "↓",
+        other => other,
+    }
+    .to_owned()
+}
+fn keyed(app: &LightcraftApp, text: &str, id: &str) -> String {
+    let key = shortcut(app, id);
+    if key.is_empty() { tr(text).to_owned() } else { format!("{}  {}", tr(text), key) }
+}
+fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if control(ui, "back", "‹", "Back to grid (Esc)", false) {
+            app.cull_view.mode = Mode::Stage;
+            back(app);
+        }
+        ui.label(RichText::new(tr("CULL")).color(selection_color(ui.ctx())).small().strong());
+        let width = (ui.available_width() - 312.0).max(50.0);
+        ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&s.name).size(14.0).strong()).truncate()).on_hover_text(&s.name);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if control(ui, "backlog", tr("Backlog"), "Open backlog", false) {
+                mode(app, Mode::Backlog);
+            }
+            if control(ui, "board", tr("Board"), "Review board (R)", false) {
+                mode(app, Mode::Board);
+            }
+            let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
+            ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
+        });
+    });
+    if let Some(problem) = &s.save_problem {
+        ui.add(egui::Label::new(RichText::new(problem).color(t.caution)).truncate()).on_hover_text(problem);
+    }
+}
+
+/// A centered surface with enough room for keyboard and pointer actions,
+/// independent of viewport width. On shorter windows the card scrolls.
+fn card(ui: &mut Ui, max_width: f32, height: f32, contents: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(((ui.available_height() - height) / 2.0).max(16.0));
+        ui.vertical_centered(|ui| {
+            let width = (ui.available_width() - 32.0).clamp(160.0, max_width);
+            ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                egui::Frame::NONE
+                    .fill(t.chrome)
+                    .stroke(egui::Stroke::new(1.0, t.divider))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 50.0).max(110.0));
+                        ui.vertical_centered(contents);
+                    });
+            });
+        });
+    });
+}
+fn metric(ui: &mut Ui, number: usize, label: &str, color: egui::Color32) {
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(number.to_string()).size(30.0).strong().color(color));
+        ui.label(RichText::new(tr(label)).size(12.0).color(Tokens::get(ui.ctx()).text_label));
+    });
+}
+fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    card(ui, 580.0, 380.0, |ui| {
+        ui.label(RichText::new(tr("YOUR NEXT SITTING")).small().strong().color(selection_color(ui.ctx())));
+        ui.label(RichText::new(tr("Ready to cull")).size(30.0).strong());
+        ui.label(RichText::new(&s.name).color(t.text_label).size(14.0));
+        ui.add_space(16.0);
+        ui.columns(3, |cols| {
+            metric(&mut cols[0], s.counts.photos, "Photos", t.text);
+            metric(&mut cols[1], s.pos.stacks, "Stacks", t.text);
+            let selection = selection_color(cols[2].ctx());
+            metric(&mut cols[2], s.counts.to_go(), "To decide", selection);
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(RichText::new(tr("What to show")).strong());
+        scope_controls(app, ui, s);
+        ui.add_space(8.0);
+        let mut auto = s.auto;
+        if release_pointer_focus(&ui.checkbox(&mut auto, tr("Auto-advance"))).changed() {
+            action(app, "cull.option", json!({"autoAdvance":auto}));
+        }
+        let mut land = s.land;
+        if release_pointer_focus(&ui.checkbox(&mut land, tr("Land on the recommended frame"))).changed() {
+            action(app, "cull.option", json!({"landOnBest":land}));
+        }
+        let mut plain = app.session.cull_run.as_ref().is_some_and(|r| r.plain());
+        if release_pointer_focus(&ui.checkbox(&mut plain, tr("Plain culling (no recommendations)"))).changed() {
+            action(app, "cull.option", json!({"plain":plain}));
+        }
+        ui.add_space(12.0);
+        let label = if app.cull_view.resumed { "Resume culling" } else { "Start culling" };
+        if control(ui, "start", &keyed(app, label, "cullView.start"), "Start culling (Return)", true) {
+            commit_return(app);
+        }
+        if app.cull_view.resumed {
+            if s.save_problem.is_none() {
+                ui.label(RichText::new(tr("Resuming the saved run")).color(t.text_dim).small());
+            }
+            if control(ui, "restart", tr("Start over"), "Freeze a fresh run of this source", false) {
+                let _ = enter(app, &json!({"restart":true}));
+            }
+        }
+    });
+}
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::All => "Everything",
+        Scope::Undecided => "Undecided",
+        Scope::Left => "Left undecided",
+        Scope::Picks => "Picks",
+        Scope::Rejects => "Rejects",
+        Scope::Skipped => "Skipped",
+        Scope::NeverSeen => "Never seen",
+    }
+}
+fn scope_controls(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    ui.horizontal_wrapped(|ui| {
+        for scope in [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects] {
+            if release_pointer_focus(&ui.selectable_label(s.scope == scope, tr(scope_name(scope)))).clicked() {
+                action(app, "cull.scope", json!({"scope":scope}));
+            }
+        }
+    });
+}
+fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    card(ui, 620.0, 350.0, |ui| {
+        ui.label(RichText::new(tr("SITTING COMPLETE")).small().strong().color(selection_color(ui.ctx())));
+        ui.label(RichText::new(tr("Run complete")).size(30.0).strong());
+        ui.label(RichText::new(format!("{} {}", s.counts.photos, tr("photos in this run"))).color(t.text_label));
+        ui.add_space(16.0);
+        ui.columns(3, |cols| {
+            let picked = if cols[0].visuals().dark_mode { t.photo_include } else { t.plot_green };
+            metric(&mut cols[0], s.counts.picked, "Picked", picked);
+            metric(&mut cols[1], s.counts.rejected, "Rejected", t.reject);
+            metric(&mut cols[2], s.counts.to_go(), "Remaining", t.text);
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(RichText::new(tr("Review decisions")).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (scope, n, key) in [
+                (Scope::Picks, s.counts.picked, "1"),
+                (Scope::Rejects, s.counts.rejected, "2"),
+                (Scope::Left, s.counts.undecided, "3"),
+                (Scope::Skipped, s.counts.skipped, "4"),
+                (Scope::NeverSeen, s.counts.never_seen, "5"),
+            ] {
+                if n > 0 && control(ui, &format!("review-{key}"), &format!("{n} {}  {key}", tr(scope_name(scope))), "Review these photos", false) {
+                    app.cull_view.mode = Mode::Stage;
+                    action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
+                }
+            }
+        });
+        ui.add_space(16.0);
+        if control(
+            ui,
+            "continue",
+            tr(if s.counts.to_go() > 0 { "Continue undecided" } else { "Back to library" }),
+            "Continue or return to library",
+            true,
+        ) {
+            if s.counts.to_go() > 0 {
+                commit_return(app);
+            } else {
+                back(app);
+            }
+        }
+        if control(ui, "next-sitting", tr("Choose next sitting"), "Open backlog", false) {
+            mode(app, Mode::Backlog);
+        }
+        if s.counts.to_go() > 0 && control(ui, "end-back", tr("Back to grid"), "Return to library", false) {
+            back(app);
+        }
+    });
+}
+fn stack_name(first: &str, last: &str) -> String {
+    if first == last {
+        return first.to_owned();
+    }
+    fn numbered(name: &str) -> Option<(&str, &str, &str)> {
+        let (stem, ext) = name.rsplit_once('.')?;
+        let n = stem.as_bytes().iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        let (prefix, digits) = stem.split_at(stem.len() - n);
+        (!prefix.is_empty()).then_some((prefix, digits, ext))
+    }
+    if let (Some((a, x, ext)), Some((b, y, other_ext))) = (numbered(first), numbered(last))
+        && a == b
+        && ext == other_ext
+        && x.len() == y.len()
+    {
+        format!("{a}{x}–{y}.{ext}")
+    } else {
+        format!("{first} – {last}")
+    }
+}
+fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(tr("CURRENT STACK")).color(t.text_label).small().strong());
+    if let (Some(first), Some(last)) = (s.frames.first(), s.frames.last()) {
+        let name = stack_name(&first.name, &last.name);
+        let full = if first.id == last.id { first.name.clone() } else { format!("{} – {}", first.name, last.name) };
+        ui.add(egui::Label::new(RichText::new(&name).size(12.0).strong()).truncate()).on_hover_text(full);
+    }
+    let time = s.captured.as_deref().and_then(|time| time.get(11..16)).unwrap_or("");
+    ui.label(RichText::new(format!("{} {} · {} {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"), time)).size(11.0).color(t.text_dim));
+    if s.bracket {
+        ui.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    }
+    ui.add_space(5.0);
+    if s.frames.is_empty() {
+        ui.label(tr("No shown photos in this stack"));
+        return;
+    }
+    let width = ui.available_width().max(1.0);
+    let natural = (width * 0.67).clamp(76.0, 116.0);
+    let spacing = 5.0;
+    ui.spacing_mut().item_spacing.y = spacing;
+    // A normal short burst remains unclipped when the whole set fits at a
+    // useful contact-sheet size. Long bursts retain legible previews.
+    let n = s.frames.len();
+    let available = ui.available_height();
+    let fit = ((available - spacing * n.saturating_sub(1) as f32 - 4.0) / n as f32).floor();
+    let height = if n <= 6 && fit >= 74.0 { natural.min(fit) } else { natural };
+    let overflow = n as f32 * height + spacing * n.saturating_sub(1) as f32 > available;
+    if overflow {
+        ui.label(RichText::new(format!("{} {n} {}", tr("Scroll for all"), tr("frames"))).size(11.0).color(t.text_label));
+    }
+    let mut scroll = egui::ScrollArea::vertical().id_salt("cull-rail-scroll").auto_shrink([false, false]);
+    if overflow {
+        scroll = scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+    }
+    // Center the current frame when walking by keys, but don't fight a user's
+    // own scroll while the staged photo is unchanged.
+    if app.cull_view.rail_photo != Some(s.target.photo) {
+        app.cull_view.rail_photo = Some(s.target.photo);
+        if let Some(index) = s.frames.iter().position(|f| f.id == s.target.photo) {
+            let row_height = height + ui.spacing().item_spacing.y;
+            scroll = scroll.vertical_scroll_offset((index as f32 * row_height - ui.available_height() * 0.4).max(0.0));
+        }
+    }
+    scroll.show_rows(ui, height, s.frames.len(), |ui, range| {
+        for frame in &s.frames[range] {
+            let selected = frame.id == s.target.photo;
+            let standing = app
+                .cull_view
+                .verdict
+                .as_ref()
+                .filter(|v| {
+                    use lightcraft_reads::Reason;
+                    !v.early
+                        && !s.bracket
+                        && matches!(
+                            v.reason,
+                            Reason::Sharper { .. } | Reason::OthersHaveIssues { .. } | Reason::TooClose { .. } | Reason::FocusMoved { .. }
+                        )
+                })
+                .and_then(|v| v.frames.get(frame.index))
+                .and_then(|f| f.standing)
+                .filter(|v| v.is_finite());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
+            pictures::rail_tile(app, ui, rect, frame, selected, standing);
+            let decision = match frame.mark {
+                Mark::Pick => tr("Picked"),
+                Mark::Reject => tr("Rejected"),
+                Mark::None if frame.skipped => tr("Skipped"),
+                Mark::None => tr("Undecided"),
+            };
+            let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
+            if frame.best {
+                spoken.push_str(&format!(" · {}", tr("Recommended")));
+            }
+            if frame.stars > 0 {
+                spoken.push_str(&format!(" · {} {}", frame.stars, tr("stars")));
+            }
+            crate::widgets::announce_cell(&resp, &spoken, selected);
+            crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
+            if release_pointer_focus(&resp.on_hover_text(spoken)).clicked() {
+                action(app, "cull.go", json!({"photo":frame.id}));
+            }
+        }
+    });
+}
+fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let current = s.pos.stop.saturating_sub(1);
+    let stops = strip_window(current, s.pos.stops, ui.available_width());
+    ui.horizontal(|ui| {
+        if control(ui, "previous-stop", "‹", "Previous stop (Left)", false) {
+            action(app, "cull.previousStop", json!({}));
+        }
+        for stop in stops {
+            // Bound the preview search, never request a photo merely because
+            // it is a hidden member of this frozen run.
+            let item = app.session.cull_run.as_ref().map(|c| {
+                let run = c.run();
+                let frames = run.stops().frames(stop);
+                let id = run.best(stop as u32).filter(|id| run.shows(*id)).or_else(|| frames.iter().copied().take(128).find(|id| run.shows(*id)));
+                (id, frames.len())
+            });
+            if let Some((id, n)) = item {
+                let (rect, resp) = ui.allocate_exact_size(vec2(116.0, 44.0), egui::Sense::click());
+                pictures::stop_tile(app, ui, rect, id.map(PhotoId), stop + 1, n, stop == current);
+                crate::widgets::announce_cell(&resp, format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")), stop == current);
+                crate::widgets::register_response(format!("cull:stop:{}", stop + 1), rect, &resp);
+                if release_pointer_focus(&resp.on_hover_text(format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")))).clicked() {
+                    action(app, "cull.go", json!({"stop":stop}));
+                }
+            }
+        }
+        if control(ui, "next-stop", "›", "Next stop (Right)", false) {
+            action(app, "cull.nextStop", json!({}));
+        }
+    });
+}
+fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, primary: bool) {
+    let label = keyed(app, text, id);
+    if control(ui, id.trim_start_matches("cullView."), &label, text, primary) {
+        let _ = keys::run(app, id);
+    }
+}
+fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
+    ui.menu_button(tr("More"), |ui| {
+        for (id, text) in [
+            ("cullView.pick", "Pick"),
+            ("cullView.reject", "Reject"),
+            ("cullView.clear", "Clear flag"),
+            ("cullView.grid", "Stack grid"),
+            ("cullView.compare", "Compare"),
+            ("cullView.ab", "Side by side"),
+            ("cullView.left", "Keep left"),
+            ("cullView.right", "Keep right"),
+            ("cullView.zoom", "Toggle zoom"),
+            ("cullView.nextFace", "Next face"),
+            ("cullView.details", "Photo details"),
+            ("cullView.reads", "Reads panel"),
+            ("cullView.backgroundFaces", "Background faces"),
+            ("cullView.scope", "Change scope"),
+            ("cullView.auto", "Auto-advance"),
+            ("cullView.hints", "Key hints"),
+        ] {
+            if release_pointer_focus(&ui.button(keyed(app, text, id))).clicked() {
+                let _ = keys::run(app, id);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(tr("Rating"));
+        ui.horizontal_wrapped(|ui| {
+            for n in 0..=5 {
+                if release_pointer_focus(&ui.button(format!("{n}★"))).clicked() {
+                    let _ = keys::run(app, &format!("cullView.rate{n}"));
+                    ui.close();
+                }
+            }
+        });
+        ui.label(tr("Colour label"));
+        for (id, text) in [
+            ("cullView.red", "Red"),
+            ("cullView.yellow", "Yellow"),
+            ("cullView.green", "Green"),
+            ("cullView.blue", "Blue"),
+            ("cullView.purple", "Purple"),
+            ("cullView.clearLabel", "Clear label"),
+        ] {
+            if release_pointer_focus(&ui.button(keyed(app, text, id))).clicked() {
+                let _ = keys::run(app, id);
+                ui.close();
+            }
+        }
+    });
+}
+fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let roomy = ui.available_width() >= 1150.0;
+    stop_strip(app, ui, s);
+    ui.horizontal(|ui| {
+        let keep = if s.bracket { "Keep bracket" } else { "Keep" };
+        let armed = app.cull_view.armed == Some(s.target);
+        let label = if armed { tr("Waiting for image").to_owned() } else { keyed(app, keep, "cullView.start") };
+        let tip = if s.bracket {
+            "Keep shown undecided bracket exposures; advance (Return)"
+        } else {
+            "Keep this, reject shown undecided siblings; advance (Return)"
+        };
+        if control(ui, "keep", &label, tip, true) {
+            commit_return(app);
+        }
+        key_control(app, ui, "cullView.skip", "Skip", false);
+        if ui.available_width() > 430.0 {
+            ui.separator();
+            key_control(app, ui, "cullView.pick", "Pick", false);
+            key_control(app, ui, "cullView.reject", "Reject", false);
+            key_control(app, ui, "cullView.clear", "Clear", false);
+            key_control(app, ui, "cullView.compare", "Compare", false);
+            let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
+            key_control(app, ui, "cullView.zoom", zoom, false);
+        }
+        actions_menu(app, ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            key_control(app, ui, "cullView.undo", "Undo", false);
+            if roomy {
+                if let Some(status) = app.cull_view.message.as_deref() {
+                    ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
+                }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        let done = s.counts.picked + s.counts.rejected;
+        let p = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
+        let pos = format!(
+            "{} / {}   ·   {} {} / {}   ·   {} {} / {}",
+            s.pos.photo,
+            s.pos.photos,
+            tr("Stop"),
+            s.pos.stop,
+            s.pos.stops,
+            tr("Frame"),
+            s.pos.frame,
+            s.pos.frames
+        );
+        ui.label(RichText::new(pos).size(12.0).strong());
+        let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(selection_color(ui.ctx()));
+        ui.add(progress);
+        ui.label(RichText::new(format!("{done}/{} {}", s.counts.photos, tr("decided"))).small().color(t.text_label));
+        if ui.available_width() > 200.0 {
+            let label = keyed(app, scope_name(s.scope), "cullView.scope");
+            if control(ui, "scope", &label, "Change what is shown (S)", false) {
+                action(app, "cull.scope", json!({}));
+            }
+            let label = keyed(app, if s.auto { "Auto on" } else { "Auto off" }, "cullView.auto");
+            if control(ui, "auto", &label, "Toggle auto-advance (A)", false) {
+                action(app, "cull.option", json!({"autoAdvance":!s.auto}));
+            }
+        }
+        ui.add(egui::Label::new(RichText::new(&s.frame_name).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&s.frame_name);
+    });
+    if let Some(status) = app.cull_view.message.as_deref().filter(|_| !roomy) {
+        ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
+    } else if app.cull_view.hints {
+        ui.horizontal(|ui| {
+            for (id, label) in [
+                ("cullView.previousStop", "Previous"),
+                ("cullView.nextStop", "Next stop"),
+                ("cullView.previousFrame", "Up"),
+                ("cullView.nextFrame", "Down"),
+                ("cullView.grid", "Stack grid"),
+                ("cullView.ab", "Side by side"),
+                ("cullView.reads", "Reads"),
+                ("cullView.hints", "Keys"),
+            ] {
+                let key = shortcut(app, id);
+                if !key.is_empty() && ui.available_width() > 64.0 {
+                    let r = ui.add(egui::Button::new(RichText::new(format!("{key}  {}", tr(label))).size(11.0).color(t.text_label)).frame(false));
+                    if release_pointer_focus(&r).clicked() {
+                        let _ = keys::run(app, id);
+                    }
+                }
+            }
+        });
+    }
+}

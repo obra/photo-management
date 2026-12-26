@@ -1710,6 +1710,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             }
             crate::state::ViewMode::People => crate::panels::people::show(app, ui),
             crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
+            crate::state::ViewMode::Cull => crate::panels::cull::show(app, ui),
         });
     }
     // no map drawn for two frames: the tile service stops fetching (only what is in view)

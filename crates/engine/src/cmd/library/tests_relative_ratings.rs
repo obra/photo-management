@@ -54,7 +54,7 @@ fn bounds_active_fallback_explicit_targets_and_errors_preserve_history() {
     assert_eq!(s.execute("photo.decreaseRating", &json!({"ids": [1]})).unwrap()["changed"], 0);
     assert_eq!(s.execute("photo.increaseRating", &json!({"ids": [3]})).unwrap()["changed"], 0);
     assert!(s.undo.is_empty());
-    s.selection = Selection { ids: vec![], active: Some(PhotoId(2)) };
+    s.selection = Selection { ids: vec![].into(), active: Some(PhotoId(2)) };
     assert_eq!(s.execute("photo.increaseRating", &json!({})).unwrap()["changed"], 1);
     assert_eq!(ratings(&s).unwrap(), [0, 3, 5, 1]);
     assert_eq!(s.execute("photo.decreaseRating", &json!({"ids": [4]})).unwrap()["changed"], 1);

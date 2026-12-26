@@ -53,7 +53,7 @@ pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use commit::photo_in_place;
+pub use commit::photo_in_place;
 pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;

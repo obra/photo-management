@@ -16,6 +16,9 @@ pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
         return;
     }
     let active = app.session.execute("ingest.pump", &json!({"budgetMs": 8})).is_ok_and(|v| v["active"] == true);
+    if let Ok(state) = app.session.execute("ingest.state", &json!({})) {
+        crate::import_shell::observe(app, ctx, state);
+    }
     app.caches.ingest_next_pump = now + if active { BUSY_SECS } else { IDLE_SECS };
     if active {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));

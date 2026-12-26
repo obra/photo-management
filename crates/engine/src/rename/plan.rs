@@ -21,6 +21,94 @@ pub fn rename_photos(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> Vec<
         .collect()
 }
 
+/// One rename number per exposure, preserving the lead's stem for every companion.
+/// Virtual copies share their master's physical file.
+pub fn rename_groups(cat: &lightcraft_catalog::Catalog, ids: &[PhotoId]) -> Vec<Vec<std::sync::Arc<Photo>>> {
+    if !cat.settings().pairs {
+        return rename_photos(cat, ids).into_iter().map(|p| vec![p]).collect();
+    }
+    let mut seen = HashSet::new();
+    let mut groups = Vec::new();
+    for id in ids {
+        let Some(p) = cat.photo(*id) else { continue };
+        let lead = cat.shown_for(p.copy_of.unwrap_or(*id));
+        if !seen.insert(lead) {
+            continue;
+        }
+        let ids: Vec<_> = std::iter::once(lead).chain(cat.companions(lead).iter().copied()).collect();
+        let group = rename_photos(cat, &ids);
+        if !group.is_empty() {
+            groups.push(group);
+        }
+    }
+    groups
+}
+
+/// Worker-safe grouped rename preview, with one sequence number and collision suffix per exposure.
+pub fn plan_rename_groups(groups: &[Vec<std::sync::Arc<Photo>>], template: &str, start: usize, exists: &dyn Fn(&str) -> bool) -> Vec<RenamePlan> {
+    plan_rename_groups_core(groups, template, start, &|p| exists(&p.to_string_lossy()), &|a, b| RealFs.same_file(a, b))
+}
+
+fn plan_rename_groups_core(
+    groups: &[Vec<std::sync::Arc<Photo>>],
+    template: &str,
+    start: usize,
+    exists: &dyn Fn(&Path) -> bool,
+    same_file: &dyn Fn(&Path, &Path) -> bool,
+) -> Vec<RenamePlan> {
+    // Common case retains the original planner and its claimed-prefix optimisation.
+    if groups.iter().all(|g| g.len() == 1) {
+        let photos: Vec<_> = groups.iter().filter_map(|g| g.first().cloned()).collect();
+        return plan_rename_core(&photos, template, start, exists, same_file);
+    }
+    let mut taken = HashSet::new();
+    let mut out = Vec::new();
+    for (i, group) in groups.iter().enumerate() {
+        let Some(lead) = group.first() else { continue };
+        let want = expand(template, lead, start.saturating_add(i));
+        let (stem, _) = split_ext(&want);
+        for suffix in 0.. {
+            let stem = if suffix == 0 { stem.to_string() } else { format!("{stem}-{suffix}") };
+            let mut plans = Vec::new();
+            let mut keys = HashSet::new();
+            let mut clash = false;
+            for p in group {
+                let (_, ext) = split_ext(&p.file_name);
+                let to = if ext.is_empty() { stem.clone() } else { format!("{stem}.{ext}") };
+                let (from_path, to_path, key) = match &p.source {
+                    Source::File { path } => {
+                        let target = Path::new(path).parent().unwrap_or_else(|| Path::new("")).join(&to);
+                        let key = folded_path(&target.to_string_lossy());
+                        let from = Path::new(path);
+                        let same = from == target || (key == folded_path(path) && exists(&target) && same_file(from, &target));
+                        if !same && exists(&target) {
+                            clash = true;
+                        }
+                        (Some(path.clone()), Some(target.to_string_lossy().into_owned()), key)
+                    }
+                    Source::Demo { .. } => (None, None, format!("demo:{}", to.to_lowercase())),
+                };
+                // A pair can contain multiple same-extension files on a case-sensitive volume.
+                // No suffix can resolve a folded self-collision. Keep the complete proposed
+                // group so the common apply path can reject it without moving a file.
+                if !keys.insert(key.clone()) {
+                    out.extend(plans);
+                    out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path });
+                    return out;
+                }
+                clash |= taken.contains(&key);
+                plans.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path });
+            }
+            if !clash {
+                taken.extend(keys);
+                out.extend(plans);
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// [`Session::plan_rename`] for [`rename_photos`], with the "is this name taken on disk?" check
 /// supplied: the Rename dialog plans its preview on a worker thread (a check can block on a slow
 /// drive). Whether a case-only change names this very file is decided on the disk.
@@ -114,7 +202,7 @@ impl Session {
 
     /// [`Session::plan_rename`] on the file system `fs`.
     pub(crate) fn plan_rename_with(&self, fs: &dyn MoveFs, ids: &[PhotoId], template: &str, start: usize) -> Vec<RenamePlan> {
-        plan_rename_core(&rename_photos(&self.catalog, ids), template, start, &|p| fs.exists(p), &|a, b| fs.same_file(a, b))
+        plan_rename_groups_core(&rename_groups(&self.catalog, ids), template, start, &|p| fs.exists(p), &|a, b| fs.same_file(a, b))
     }
 
     /// Carry out `plans`: move the files (rolled back on failure), then commit one undoable op
@@ -196,6 +284,34 @@ impl Session {
                     || !matches!(self.catalog.photo(PhotoId(plan.id)).map(|p| &p.source), Some(Source::File { path }) if path == from))
             {
                 return Err(EngineError::Other(format!("The rename plan for {from} is no longer valid. Plan the rename again.")));
+            }
+        }
+        if self.catalog.settings().pairs {
+            let by_path: HashMap<_, _> = plans.iter().filter_map(|p| p.from_path.as_deref().map(|from| (from, p))).collect();
+            let target_key = |path: &str| {
+                let path = Path::new(path);
+                path.parent().map(|p| p.join(path.file_stem().unwrap_or_default())).map(|p| folded_path(&p.to_string_lossy()))
+            };
+            let mut destinations = HashSet::new();
+            for plan in plans {
+                if let Some(to) = plan.to_path.as_deref()
+                    && !destinations.insert(folded_path(to))
+                {
+                    return Err(EngineError::Other("Two selected files would have the same destination; nothing moved.".into()));
+                }
+                let Some(photo) = self.catalog.photo(PhotoId(plan.id)) else { continue };
+                let lead = self.catalog.shown_for(photo.copy_of.unwrap_or(photo.id));
+                let companions = self.catalog.companions(lead);
+                if companions.is_empty() {
+                    continue;
+                }
+                for id in std::iter::once(lead).chain(companions.iter().copied()) {
+                    let Some(Source::File { path }) = self.catalog.photo(id).map(|p| &p.source) else { continue };
+                    let other = by_path.get(path.as_str()).and_then(|p| p.to_path.as_deref()).unwrap_or(path);
+                    if plan.to_path.as_deref().and_then(target_key) != target_key(other) {
+                        return Err(EngineError::Other("The file plan would split an exposure's RAW and companion; nothing moved.".into()));
+                    }
+                }
             }
         }
         // A partly completed rename can already have the requested photo name. Repair

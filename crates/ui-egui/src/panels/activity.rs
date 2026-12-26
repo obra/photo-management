@@ -161,10 +161,115 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// A reserved strip below the Cull workspace, rather than a floating card on
+/// the photo, source heading or controls. The short status is always visible;
+/// opening details reserves additional height and leaves the canvas unobscured.
+pub(crate) fn cull_dock(app: &mut LightcraftApp, ui: &mut egui::Ui, interactive: bool) {
+    if measuring(ui) {
+        return;
+    }
+    let all: Vec<_> = app.session.activity.list().into_iter().filter(|task| !task.waiting).collect();
+    if !all.is_empty() {
+        ui.ctx().request_repaint_after(BACKGROUND_REFRESH);
+    }
+    let tasks: Vec<_> = all.iter().filter(|task| task.age_ms >= SHOW_AFTER_MS).collect();
+    let import = crate::import_shell::dock_status(app);
+    if tasks.is_empty() {
+        app.activity_expanded = false;
+        if import.is_none() {
+            return;
+        }
+    }
+    let t = Tokens::get(ui.ctx());
+    let expanded = app.activity_expanded && !tasks.is_empty();
+    // The photo and the Cull footer keep their own allocated geometry. Even
+    // an expanded long queue may use only a bounded section of the window.
+    let detailed_h = if expanded { (ui.available_height() * 0.28).clamp(64.0, 184.0) } else { 0.0 };
+    let mut toggle = false;
+    let mut inspect_import = false;
+    let mut cancel_id = None;
+    let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(Margin::symmetric(12, 3));
+    let shown = egui::Panel::bottom("cull-activity-dock").exact_size(28.0 + detailed_h).frame(frame).show(ui, |ui| {
+        crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, tr("Background activity"));
+        let top = ui.max_rect().top();
+        ui.painter().line_segment([pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right(), top)], Stroke::new(1.0, t.divider));
+        ui.add_enabled_ui(interactive, |ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 22.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let compact = ui.available_width() < 460.0;
+                if !tasks.is_empty() {
+                    let text = if expanded { tr("Close activity").to_owned() } else { tr_format!("Activity ({n})", n = tasks.len()) };
+                    toggle |= more_control_with_hover(ui, &t, &text).0;
+                }
+                if let Some(status) = &import {
+                    let label =
+                        if compact { tr(if status.attention { "Import needs attention" } else { "Import" }).to_owned() } else { status.text.clone() };
+                    let shown =
+                        Link::new(label).role(TypeRole::Caption).id(egui::Id::unique("cull-import-activity")).enabled(ui.is_enabled()).show(ui);
+                    crate::widgets::register_response("activity:import", shown.response.rect, &shown.response);
+                    inspect_import = shown.clicked();
+                    if status.attention && !compact && status.text != tr("Import needs attention") {
+                        ui.label(RichText::new(tr("Needs attention")).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution));
+                    }
+                }
+                if !compact && let Some(task) = tasks.iter().find(|task| task.kind != "ingest").or_else(|| tasks.first()) {
+                    // Unknown totals are kept indeterminate, never implied percentage.
+                    let line = if task.cancelling { tr("Stopping…").to_owned() } else { count_text(task) };
+                    let text = if line.is_empty() { tr(&task.label).to_owned() } else { format!("{} · {line}", tr(&task.label)) };
+                    let room = ui.available_width();
+                    if room > 164.0 {
+                        bar(ui, task, 86.0);
+                    }
+                    ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate());
+                }
+            });
+            if expanded {
+                ui.separator();
+                let width = ui.available_width().clamp(40.0, 520.0);
+                egui::ScrollArea::vertical().max_height(detailed_h - 12.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for task in &tasks {
+                        if row_with_hover(ui, &t, task, width).0 {
+                            cancel_id = Some(task.id);
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        });
+    });
+    register(ui, "activity:dock", shown.response.rect);
+    if interactive && toggle {
+        app.activity_expanded = !app.activity_expanded;
+        ui.ctx().request_repaint();
+    }
+    if interactive && inspect_import {
+        if let Err(e) = app.run("view.importActivity", json!({})) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+    if interactive && let Some(id) = cancel_id {
+        cancel(app, id);
+    }
+}
+
 /// ✕ on task `id`'s row. The task may have just finished or stopped being cancellable: nothing to tell the user then,
 /// so the command goes to the engine directly (`LightcraftApp::run` would put its error in the status bar).
 pub(crate) fn cancel(app: &mut LightcraftApp, id: u64) {
-    let _ = app.session.execute("activity.cancel", &json!({"id": id}));
+    match app.session.execute("activity.cancel", &json!({"id": id})) {
+        Ok(value) => {
+            if let Some(warnings) = value["warnings"].as_array() {
+                let message = warnings.iter().filter_map(|warning| warning.as_str()).map(tr).collect::<Vec<_>>().join(" ");
+                if !message.is_empty() {
+                    app.toast_error_now(message);
+                }
+            }
+        }
+        Err(error) if app.session.activity.list().iter().any(|task| task.id == id && task.cancellable && !task.cancelling) => {
+            app.toast_error_now(error.to_string());
+        }
+        // A finished or newly noncancellable job has already gone away.
+        Err(_) => {}
+    }
 }
 
 /// One task: name and ✕, the bar, the detail line. Returns `(cancel_clicked, cross_hovered)`.

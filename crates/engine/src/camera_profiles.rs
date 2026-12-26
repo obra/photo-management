@@ -17,6 +17,7 @@ use lightcraft_raw::profile::HsvTable;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use web_time::Instant;
@@ -95,8 +96,20 @@ impl CameraProfile {
 /// LightCraft's configuration folder (settings, GPU marker, camera profiles); one helper for the app.
 pub use crate::config::config_dir;
 
+/// A confined automation process uses only profiles embedded in the binary. This is irreversible
+/// for the process and must be selected before starting any decoding workers.
+static BUNDLED_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Permanently restrict camera profile lookup to built-in profiles in this process.
+pub fn disable_local_profiles() {
+    BUNDLED_ONLY.store(true, Ordering::SeqCst);
+}
+
 /// Where camera profiles are read from and written to.
 pub fn dir() -> Option<PathBuf> {
+    if BUNDLED_ONLY.load(Ordering::SeqCst) {
+        return None;
+    }
     std::env::var_os("LIGHTCRAFT_CAMERA_PROFILES").map(PathBuf::from).or_else(|| config_dir().map(|d| d.join("camera-profiles")))
 }
 

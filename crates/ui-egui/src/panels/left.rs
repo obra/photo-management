@@ -80,6 +80,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         sidebar_title(app, ui);
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
+        let rejects=counts.rejects;
         egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
@@ -99,8 +100,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let (missing, kde_mount) = missing_count(app, ui);
             let mut sources = vec![
                 SideRow::new("all", "image", crate::i18n::tr("All Photos")).count(Some(total)),
-                SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
+                SideRow::new("notCulled", "image", crate::i18n::tr("Not culled yet")).count(Some(total.saturating_sub(picks+rejects))),
                 SideRow::new("picks", "flag", crate::i18n::tr("Picks")).count(Some(picks)),
+                SideRow::new("rejects", "flag", crate::i18n::tr("Rejects")).count(Some(rejects)),
+                SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recently Added")),
             ];
             if missing > 0 || src == LibrarySource::Missing {
                 sources.push(SideRow::new("missing", "folder", crate::i18n::tr("Missing Photos")).count(Some(missing)));
@@ -110,6 +113,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 LibrarySource::All => Some("all"),
                 LibrarySource::RecentlyAdded => Some("recentlyAdded"),
                 LibrarySource::Picks => Some("picks"),
+                LibrarySource::Rejects => Some("rejects"),
+                LibrarySource::NotCulled => Some("notCulled"),
                 LibrarySource::Missing => Some("missing"),
                 LibrarySource::RecentlyDeleted => Some("recentlyDeleted"),
                 _ => None,
@@ -124,6 +129,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let _ = app.run("library.source", json!({"kind": kind}));
                 }
             }
+            import_source_rows(app, ui);
             if src == LibrarySource::Missing && missing > 0 && kde_mount {
                 ui.scope(|ui| {
                     ui.set_max_width(viewport.width());
@@ -545,4 +551,34 @@ pub(crate) fn folder_branch_command(
             None => crate::i18n::tr("focused item has no subfolders").to_string(),
         }),
     }
+}
+
+/// A receipt is a real import number, not a guessed date. The count in a
+/// receipt is historical, not the live source count, so these rows show no
+/// misleading badges. Opening the section requests history on a worker.
+fn import_source_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    egui::CollapsingHeader::new(crate::i18n::tr("Imports")).id_salt("shell-import-sources").default_open(false).show(ui, |ui| {
+        crate::import_shell::request_source_history(app);
+        let ids = crate::import_shell::source_ids(app);
+        let chosen = if let LibrarySource::Import(id) = app.session.source { Some(format!("import:{id}")) } else { None };
+        let rows = ids.iter().map(|id| SideRow::new(format!("import:{id}"), "clock", crate::i18n::tr_format!("Import {id}", id = id))).collect();
+        let out = side_list(ui, SideSpec::new("import-sources", crate::i18n::tr("Imports"), false).flat().selected(chosen.as_deref()), rows);
+        for event in out.events {
+            if let SideEvent::Activate(key) = event
+                && let Some(id) = key.strip_prefix("import:").and_then(|v| v.parse::<u32>().ok())
+            {
+                let _ = app.run("library.source", json!({"kind":"import","id":id}));
+            }
+        }
+        if ids.is_empty() {
+            ui.label(crate::i18n::tr(if crate::import_shell::source_history_loaded(app) {
+                "No import receipts found."
+            } else {
+                "Reading import receipts…"
+            }));
+        }
+    });
 }

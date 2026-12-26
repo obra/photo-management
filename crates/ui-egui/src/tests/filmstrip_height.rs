@@ -89,13 +89,13 @@ fn dragging_the_filmstrips_top_edge_makes_it_and_its_thumbnails_bigger() {
 #[test]
 fn the_filmstrips_whole_top_edge_resizes_it() {
     let mut h = loupe();
-    let selection = (h.app.session.selection.ids.clone(), h.app.session.selection.active);
+    let selection = (h.app.session.selection.ids.to_vec(), h.app.session.selection.active);
     let r = h.request("ui.dragWidget", json!({"id": "filmstripResize", "fy": 0.9, "dx": 0.0, "dy": -100.0, "steps": 10}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.ui.film_height > FILM_HEIGHT_MIN, "the strip grew: {}", h.app.ui.film_height);
     // a photo dragged from the cell underneath would have replaced the selection with itself
-    assert_eq!((h.app.session.selection.ids.clone(), h.app.session.selection.active), selection, "no photo was dragged or selected");
+    assert_eq!((h.app.session.selection.ids.to_vec(), h.app.session.selection.active), selection, "no photo was dragged or selected");
     assert_eq!(h.app.ui.dragging_photos, None, "no photo is being carried");
 }
 
@@ -256,7 +256,7 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     let grip = egui::Id::unique("filmstripResize");
     // the edge is a Tab stop: Shift+Tab from the first thumbnail reaches it
     let first = h.app.session.visible_cloned()[0];
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", first.0))));
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", h.app.session.library_generation(), first.0))));
     h.settle(SETTLE);
     key(&mut h, "Tab", true);
     assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the top edge takes the focus");

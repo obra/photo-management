@@ -53,7 +53,7 @@ impl Fixture {
             session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
             ids.push(id);
         }
-        session.selection.ids = ids.clone();
+        session.selection.ids = ids.clone().into();
         session.selection.active = Some(ids[0]);
         session.auto_sync = sync;
         let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });

@@ -16,13 +16,9 @@ const PAGE: &str = "integrations";
 /// How an AI app reaches this one: two programs it starts itself, with no switch to set here.
 #[cfg(not(target_arch = "wasm32"))]
 const AGENTS_HINT: &str = concat!(
-    "AI apps that speak MCP work with a library without a window: have them start ",
+    "AI apps that speak MCP can use an in-memory, confined session: start ",
     product::cli!(),
-    " mcp. To let one work in the open window, start ",
-    product::name!(),
-    " with --control 7980 and give the AI app ",
-    product::cli!(),
-    " mcp --connect 7980."
+    " mcp --automation-read-root DIR --automation-write-root DIR. Desktop windows and persistent libraries are not available to MCP until their file access is confined."
 );
 
 #[cfg(not(target_arch = "wasm32"))]

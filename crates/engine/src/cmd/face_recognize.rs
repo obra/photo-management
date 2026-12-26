@@ -129,6 +129,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     let mut matched = 0usize;
     let mut other = false;
     let mut faces = 0usize;
+    let mut tags = 0usize;
     let mut ops = Vec::new();
     let ids: Vec<_> = s.catalog.photos().filter(|ph| ph.in_library()).map(|ph| ph.id).collect();
     for id in ids {
@@ -149,10 +150,26 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
                 other = true;
             }
         }
-        if indexes.is_empty() {
+        let mut tag_indexes = Vec::new();
+        for (i, tag) in ph.meta.confirmed_people.iter().enumerate() {
+            let key = tag.name.trim().to_lowercase();
+            if key == from_key {
+                matched += 1;
+                if tag.name != to {
+                    tag_indexes.push(i);
+                }
+            } else if key == to_key {
+                other = true;
+            }
+        }
+        if indexes.is_empty() && tag_indexes.is_empty() {
             continue;
         }
         let mut meta = ph.meta.clone();
+        for i in tag_indexes {
+            meta.confirmed_people[i].name = to.clone();
+            tags += 1;
+        }
         for i in indexes {
             if let Some(region) = meta.regions.get_mut(i) {
                 region.name = Some(to.clone());
@@ -164,7 +181,7 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     if matched == 0 {
         return Err(bad(C, format!("no person named {from}")));
     }
-    if faces == 0 {
+    if faces == 0 && tags == 0 {
         return Err(bad(C, format!("{to} is already their name")));
     }
     if other && !merge {
@@ -181,7 +198,11 @@ fn rename_person(s: &mut Session, p: &Value) -> Result<Value> {
     {
         f.person = Some(to.clone());
     }
-    Ok(json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other}))
+    let mut result = json!({"faces": faces, "photos": photos, "from": from, "to": to, "merged": other});
+    if tags > 0 {
+        result["confirmedPhotoNames"] = json!(tags);
+    }
+    Ok(result)
 }
 
 /// Most faces `faces.unnamed` lists.
@@ -278,7 +299,9 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
+    let mut name_only_photos = 0;
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+        let before = total;
         for (index, r) in ph.meta.regions.iter().enumerate() {
             let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
                 continue;
@@ -291,6 +314,14 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
                 confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
             }
         }
+        if total == before
+            && let Some(tag) = ph.meta.confirmed_people.iter().find(|tag| tag.name.trim().to_lowercase() == key)
+        {
+            if total == 0 && name_only_photos == 0 {
+                shown = tag.name.trim().to_owned();
+            }
+            name_only_photos += 1;
+        }
     }
     let similar = if total > 0 {
         imp::similar(s, &key, limit, budget)
@@ -298,7 +329,7 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
         Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        json!({"name": shown, "total": total, "nameOnlyPhotos": name_only_photos, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -412,7 +443,23 @@ mod imp {
         }
         let job = s.preview_job(id, EDGE, EDGE, false, &DevelopSettings::default())?;
         let preview = s.scan_preview_of(&photo);
-        Some(Prepared { tag, epoch: s.faces.epoch, id, content: crate::media::content_key(&photo), job, preview, todo, detect, detector })
+        let share = crate::import::has_import_look(&photo);
+        let (detected, kept) =
+            if detector.is_some() && share { s.survey_faces_for_people(id).map_or((None, None), |(f, img)| (Some(f), img)) } else { (None, None) };
+        Some(Prepared {
+            tag,
+            epoch: s.faces.epoch,
+            id,
+            content: crate::media::content_key(&photo),
+            job,
+            preview,
+            todo,
+            detect,
+            detector,
+            detected,
+            kept,
+            share,
+        })
     }
 
     /// The faces the detector found in a photo that had none become its face regions: unnamed, marked as detected (so a
@@ -446,12 +493,15 @@ mod imp {
 
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
-    fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
+    fn ingest(s: &mut Session, mut d: Done) -> (usize, usize) {
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
         if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
             return (0, 0);
+        }
+        if let Some(faces) = d.survey_faces.take() {
+            s.survey_share_people_faces(d.id, faces);
         }
         if d.detect_wanted {
             match &d.found {
@@ -770,6 +820,10 @@ mod imp {
         let visible = std::mem::replace(&mut s.media.availability, prefetch);
         while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
+            if s.survey_people_should_wait(id) {
+                s.faces.queue.push(id);
+                break;
+            }
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
                 s.faces.in_flight.insert(id);
@@ -1061,7 +1115,7 @@ mod imp {
 
         fn finished(s: &Session, id: PhotoId, found: Option<Vec<Rect>>, results: Vec<(Rect, Option<Vec<f32>>, Rect)>) -> Done {
             let content = s.catalog.photo(id).map(|p| crate::media::content_key(p)).unwrap_or_default();
-            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found }
+            Done { tag: s.faces.index.tag.clone(), epoch: s.faces.epoch, id, content, results, detect_wanted: true, found, survey_faces: None }
         }
 
         #[test]

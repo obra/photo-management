@@ -90,7 +90,7 @@ fn filmstrip_labels_show_on_hover_and_keyboard_focus_without_moving_the_picture(
     h.step();
     h.step();
     assert!(!labels(&h, hovered), "labels go when the pointer leaves");
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", focused.0))));
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", h.app.session.library_generation(), focused.0))));
     h.step();
     h.step();
     assert!(labels(&h, focused), "labels on the cell with the keyboard focus");
@@ -98,7 +98,7 @@ fn filmstrip_labels_show_on_hover_and_keyboard_focus_without_moving_the_picture(
     assert_eq!(picture(&h, focused), rest_f, "the picture does not move for the focus either");
 
     // a saved `"filmNames": true` keeps them on every cell at rest
-    h.view.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("film", focused.0))));
+    h.view.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("film", h.app.session.library_generation(), focused.0))));
     let saved: crate::state::AppSettings = serde_json::from_value(json!({"filmNames": true})).unwrap();
     h.app.ui.settings.film_names = saved.film_names;
     h.step();

@@ -203,7 +203,7 @@ fn external_sort_popup_actions_dispatch_exactly_once_with_deterministic_state() 
                 let mut f = Frames::new(true, true, scale);
                 let (mut oracle, removed) = fixture(true, true);
                 let before = f.app.session.visible_cloned();
-                let selection = f.app.session.selection.ids.clone();
+                let selection = f.app.session.selection.ids.to_vec();
                 let active = f.app.session.active();
                 let seed = f.app.session.sort.seed;
                 oracle.run(command, json!({})).unwrap();

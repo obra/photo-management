@@ -60,8 +60,8 @@ impl Session {
             if album != shown {
                 return None;
             }
-            let visible: HashSet<_> = self.visible().iter().copied().collect();
-            retain_visible(&mut selection, &visible);
+            let visible = self.visible_positions();
+            retain_visible(&mut selection, |id| visible.contains_key(id));
             if selection.active.is_some() {
                 self.selection = selection;
             }
@@ -75,9 +75,9 @@ impl Session {
     }
 }
 
-fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
-    selection.ids.retain(|id| visible.contains(id));
-    selection.active = selection.active.filter(|id| visible.contains(id)).or_else(|| selection.ids.first().copied());
+fn retain_visible(selection: &mut Selection, visible: impl Fn(&PhotoId) -> bool) {
+    selection.ids.retain(&visible);
+    selection.active = selection.active.filter(visible).or_else(|| selection.ids.first().copied());
 }
 
 /// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
@@ -86,13 +86,13 @@ fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
 pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let visible = s.visible_shared().1;
-    let remaining: HashSet<_> = visible.iter().copied().collect();
-    retain_visible(&mut s.selection, &remaining);
+    let remaining = s.visible_positions();
+    retain_visible(&mut s.selection, |id| remaining.contains_key(id));
     if s.selection.active.is_none()
         && let Some(at) = at
     {
         // Keep culling near the deleted photo: next visible survivor, or the previous one at the end.
-        let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains(id));
+        let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains_key(id));
         // A collapsed stack may reveal a member absent from the old order.
         s.selection = neighbour.or_else(|| visible.first()).copied().map(Selection::single).unwrap_or_default();
     }
@@ -161,7 +161,7 @@ pub(super) fn mark_deleted(s: &mut Session, ids: &[PhotoId], label: &str) -> Res
 
 /// Apply one op per target as a single undo step.
 pub(super) fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> Option<Op>) -> Result<Value> {
-    let targets = s.targets(p)?;
+    let targets = s.gesture_files(p)?;
     let ops: Vec<Op> = targets.iter().filter_map(|id| f(*id)).collect();
     let n = ops.len();
     if n > 0 {
@@ -170,14 +170,17 @@ pub(super) fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(Ph
     Ok(json!({"changed": n}))
 }
 
-/// Adjust each target's own rating; unchanged bounds do not create an undo step.
+/// Adjust the exposure lead's rating and mirror it onto companions; unchanged bounds do not create an undo step.
 pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in s.targets(p)? {
-        let old = s.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?.rating;
+    for lead in s.gesture_leads(p)? {
+        let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.rating;
         let rating = (i16::from(old) + i16::from(delta)).clamp(0, 5) as u8;
-        if rating != old {
-            ops.push(Op::SetRating { id, rating });
+        let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
+        for id in std::iter::once(lead).chain(companions.iter().copied()) {
+            if s.catalog.photo(id).is_some_and(|p| p.rating != rating) {
+                ops.push(Op::SetRating { id, rating });
+            }
         }
     }
     let n = ops.len();
@@ -187,15 +190,18 @@ pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) 
     Ok(json!({"changed": n}))
 }
 
-/// Move each target's own flag by `step`: cycling wraps unflagged -> pick -> reject -> unflagged,
+/// Move each exposure lead's flag and mirror it onto companions by `step`: cycling wraps unflagged -> pick -> reject -> unflagged,
 /// raising/lowering clamps on reject < unflagged < pick. Unchanged photos make no history step.
 pub(super) fn change_flag(s: &mut Session, p: &Value, label: &str, step: impl Fn(Flag) -> Flag) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in s.targets(p)? {
-        let old = s.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?.flag;
+    for lead in s.gesture_leads(p)? {
+        let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.flag;
         let flag = step(old);
-        if flag != old {
-            ops.push(Op::SetFlag { id, flag });
+        let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
+        for id in std::iter::once(lead).chain(companions.iter().copied()) {
+            if s.catalog.photo(id).is_some_and(|p| p.flag != flag) {
+                ops.push(Op::SetFlag { id, flag });
+            }
         }
     }
     let n = ops.len();
@@ -214,14 +220,14 @@ pub(super) fn cull(s: &mut Session, p: &Value, edit: impl FnOnce(&mut Session) -
     let named = [p.get("ids"), p.get("id")].into_iter().any(|t| t.is_some_and(|t| !t.is_null()));
     // the view as it was, then an open drag ends first, as its own undo step (the selection may
     // move on; the drag itself can take the photo out of the view)
-    let before = (!named).then(|| s.visible_shared().1);
+    let before = (!named).then(|| (s.visible_shared().1, s.visible_positions()));
     if !named {
         s.end_interaction()?;
     }
     let active = s.selection.active;
     let v = edit(s)?;
-    if let Some(before) = before
-        && active.is_some_and(|a| before.contains(&a) && !s.visible().contains(&a))
+    if let Some((before, positions)) = before
+        && active.is_some_and(|a| positions.contains_key(&a) && !s.visible_positions().contains_key(&a))
     {
         select_after_deletion(s, &before);
         s.active_mask = None;
@@ -244,7 +250,8 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     if vis.is_empty() {
         return ok();
     }
-    let cur = s.selection.active.and_then(|a| vis.iter().position(|x| *x == a));
+    let positions = s.visible_positions();
+    let cur = s.selection.active.and_then(|a| positions.get(&a).copied());
     let next = match cur {
         Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
         None => 0,
@@ -254,6 +261,42 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     s.active_mask = None;
     s.active_spot = None;
     Ok(json!({"active": vis[next].0}))
+}
+
+/// Navigate forward/backward to the first photo matching a condition in the visible order.
+pub(super) fn step_matching(s: &mut Session, forward: bool, matches: impl Fn(&Session, PhotoId) -> bool) -> Result<Value> {
+    let vis = s.visible_shared().1;
+    let positions = s.visible_positions();
+    let current = s.selection.active.and_then(|a| positions.get(&a).copied());
+    let next = if forward {
+        vis.iter().skip(current.map_or(0, |i| i + 1)).find(|id| matches(s, **id))
+    } else {
+        vis[..current.unwrap_or(vis.len())].iter().rev().find(|id| matches(s, **id))
+    };
+    let Some(&id) = next else {
+        return Ok(json!({"active": s.selection.active.map(|id| id.0), "found": false}));
+    };
+    s.end_interaction()?;
+    s.selection = Selection::single(id);
+    s.active_mask = None;
+    s.active_spot = None;
+    Ok(json!({"active": id.0, "found": true}))
+}
+
+pub(super) fn step_stop(s: &mut Session, forward: bool) -> Result<Value> {
+    let stops = s.catalog.stops();
+    let current = s.selection.active.and_then(|id| stops.stop_of(id.0));
+    step_matching(s, forward, |_, id| current.is_none() || stops.stop_of(id.0) != current)
+}
+
+pub(super) fn select_end(s: &mut Session, last: bool) -> Result<Value> {
+    let vis = s.visible_shared().1;
+    let Some(&id) = (if last { vis.last() } else { vis.first() }) else { return ok() };
+    s.end_interaction()?;
+    s.selection = Selection::single(id);
+    s.active_mask = None;
+    s.active_spot = None;
+    Ok(json!({"active": id.0}))
 }
 
 /// `library.up` / `library.down`: how many photos to move (at least 1, capped so hostile input
@@ -334,7 +377,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             })
             && label.is_none_or(|l| ph.label == l)
     };
-    let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
+    let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.to_vec() } else { Vec::new() };
     let mut selected: HashSet<_> = ids.iter().copied().collect();
     for &id in s.visible_shared().1.iter() {
         if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && selected.insert(id) {
@@ -343,12 +386,8 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active = s.selection.active.filter(|a| selected.contains(a)).or(ids.first().copied());
     let n = ids.len();
-    s.selection = Selection { ids, active };
+    s.selection = Selection { ids: ids.into(), active };
     Ok(json!({"selected": n}))
-}
-
-pub(super) fn has_library(s: &Session) -> std::result::Result<(), String> {
-    if s.library.is_some() { Ok(()) } else { Err("no library is open (in-memory session)".into()) }
 }
 
 /// The regular album the library shows, if any (the one Custom Order sorts).
@@ -460,7 +499,7 @@ pub(super) fn move_before(s: &mut Session, a: AlbumId, moved: &[PhotoId], before
     // and `before` means before that photo, as the command says)
     let inside = before.is_some_and(|b| {
         custom_album(s) == Some(a)
-            && s.catalog.stack_of(b).is_some_and(|st| !st.collapsed)
+            && s.catalog.stack_of(b).is_some_and(|st| !s.stack_collapsed(st.id).unwrap_or(st.collapsed))
             && shown.iter().find(|x| unit(**x) == unit(b)).is_some_and(|first| *first != b)
     });
     let before = before.and_then(|b| {

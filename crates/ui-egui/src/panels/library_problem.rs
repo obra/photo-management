@@ -1299,7 +1299,12 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
         |ui| {
             ui.label(RichText::new(crate::i18n::tr("Choose the library to open.")).color(t.text_label));
             if chooser.libraries.is_empty() {
-                let r = ui.label(RichText::new(crate::i18n::tr("No recent libraries. Open one from a folder, or make a new one.")).color(t.text_dim));
+                let r = ui.label(
+                    RichText::new(crate::i18n::tr(
+                        "No recent libraries. Open an existing catalog, or create a new catalog and then choose where your photos live.",
+                    ))
+                    .color(t.text_dim),
+                );
                 register(ui, "indicator:noRecentLibraries", r.rect);
             }
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1433,27 +1438,33 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !app.library_problem.as_ref().is_some_and(|p| p.dismissed) {
         return;
     }
+    egui::Panel::top("library-problem-banner").frame(egui::Frame::NONE).show(ui, |ui| banner_in_shell(app, ui));
+}
+
+/// Flow participation inside the SDK's content-sized chrome slot. The legacy
+/// path wraps it in a panel, so both paths share one live interaction contract.
+pub(crate) fn banner_in_shell(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if !app.library_problem.as_ref().is_some_and(|p| p.dismissed) {
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let mut reopen = false;
-    egui::Panel::top("library-problem-banner")
-        .exact_size(30.0)
-        .frame(egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                let r = ui.label(
-                    RichText::new(crate::i18n::tr("Temporary session — your library isn't open, and nothing you do here is saved."))
-                        .font(Tokens::role(ui, TypeRole::BodyStrong))
-                        .color(t.canvas),
-                );
-                register(ui, "indicator:temporarySession", r.rect);
-                let b =
-                    Button::new(crate::i18n::tr("Open Library…").to_owned()).id_salt("libraryReopen").size(craft::theme::ControlSize::Sm).show(ui);
-                if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-                    crate::widgets::register_response("button:libraryReopen", b.response.rect, &b.response);
-                    reopen = b.clicked() || crate::widgets::same_pass_click(&b.response);
-                }
-            });
+    egui::Frame::NONE.fill(t.caution).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 3)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let r = ui.label(
+                RichText::new(crate::i18n::tr("Temporary session — your library isn't open, and nothing you do here is saved."))
+                    .font(Tokens::role(ui, TypeRole::BodyStrong))
+                    .color(t.canvas),
+            );
+            register(ui, "indicator:temporarySession", r.rect);
+            let b = Button::new(crate::i18n::tr("Open Library…").to_owned()).id_salt("libraryReopen").size(craft::theme::ControlSize::Sm).show(ui);
+            if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                crate::widgets::register_response("button:libraryReopen", b.response.rect, &b.response);
+                reopen = b.clicked() || crate::widgets::same_pass_click(&b.response);
+            }
         });
+    });
     if reopen && let Some(p) = app.library_problem.as_mut() {
         p.dismissed = false;
         // The banner was drawn before the window; reopening it here would otherwise settle in this

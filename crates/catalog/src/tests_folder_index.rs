@@ -113,3 +113,27 @@ fn a_file_name_is_cut_at_either_separator() {
     assert_eq!(file_name_index_key("/"), None);
     assert_eq!(file_name_index_key("/a/.."), None);
 }
+
+#[test]
+fn sidecar_stem_index_is_kept_after_moves_undo_and_case_or_separator_changes() {
+    let mut c = Catalog::new();
+    let raw = add(&mut c, "C:\\Photo\\IMG_1.DNG");
+    let jpeg = add(&mut c, "c:/photo/img_1.JPG");
+    let unrelated = add(&mut c, "c:/other/img_1.JPG");
+    let stem = sidecar_stem_key("C:/PHOTO/IMG_1.DNG");
+    let other = sidecar_stem_key("c:/other/img_1.jpg");
+    let ids = |c: &Catalog, key: &str| {
+        let mut ids = c.photos_with_sidecar_stem(key).to_vec();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(ids(&c, &stem), [raw, jpeg]);
+    assert_eq!(ids(&c, &other), [unrelated]);
+    let inverse =
+        c.apply(Op::SetFile { id: jpeg, file_name: "img_1.JPG".into(), source: Source::File { path: "c:/other/img_1.JPG".into() } }).unwrap();
+    assert_eq!(ids(&c, &stem), [raw]);
+    assert_eq!(ids(&c, &other), [jpeg, unrelated]);
+    c.apply(inverse).unwrap();
+    assert_eq!(ids(&c, &stem), [raw, jpeg]);
+    assert_eq!(ids(&c, &other), [unrelated]);
+}

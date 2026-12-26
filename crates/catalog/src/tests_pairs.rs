@@ -48,8 +48,8 @@ fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
         let (stem, _) = p.file_name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty())?;
         let dir = &path[..=path.rfind(['/', '\\'])?];
         // (a path or a name that isn't what it looks like is left alone)
-        (p.copy_of.is_none() && !p.deleted && tags(p) & (tag::ODD_PATH | tag::ODD_TEXT) == 0)
-            .then(|| (crate::query::folder_key(dir), stem.to_lowercase(), p.local))
+        (p.copy_of.is_none() && tags(p) & (tag::ODD_PATH | tag::ODD_TEXT) == 0)
+            .then(|| (crate::query::folder_key(dir), stem.to_lowercase(), p.local, p.deleted))
     };
     let mut names: BTreeMap<_, Vec<&Photo>> = BTreeMap::new();
     for p in c.photos() {
@@ -209,6 +209,16 @@ fn library_settings_survive_replay_and_snapshot() {
 
     let (_, c, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!(*c.settings(), settings);
+}
+
+/// Recently Deleted counts and lists one tombstone per exposure, just as All Photos does.
+#[test]
+fn pair_tombstones_stay_together() {
+    let mut c = library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG")]);
+    c.apply(Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(1), deleted: true }, Op::SetDeleted { id: PhotoId(2), deleted: true }] }).unwrap();
+    pairs_agree(&c).unwrap();
+    assert_eq!(c.library_counts().deleted, 1);
+    assert_eq!(c.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()), vec![PhotoId(1)]);
 }
 
 /// A file-side touch still names the shown lead as well as its actual file ID,

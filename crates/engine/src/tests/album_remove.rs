@@ -288,7 +288,7 @@ fn redoing_album_removal_finishes_auto_sync_on_the_original_selection() {
     s.selection = Selection::single(a);
     s.execute("album.removePhotos", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
-    s.selection = Selection { ids: vec![a, b], active: Some(a) };
+    s.selection = Selection { ids: vec![a, b].into(), active: Some(a) };
     s.auto_sync = true;
     let exposure = |s: &Session, id| s.develop_of(id).unwrap().light.exposure;
     let original = exposure(&s, b);

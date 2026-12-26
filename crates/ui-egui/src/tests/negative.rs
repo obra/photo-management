@@ -725,7 +725,7 @@ fn converting_named_photos_with_no_active_photo_runs_in_the_background() {
     use crate::negative_task::CONVERT_LABEL;
     let mut app = bare();
     let ids = small_frames(&mut app, 3);
-    app.session.selection = lightcraft_engine::Selection { ids: Vec::new(), active: None };
+    app.session.selection = lightcraft_engine::Selection { ids: Vec::new().into(), active: None };
     assert!(app.session.active().is_none());
     let reply = app.run("develop.negative", json!({"photos": ids})).unwrap();
     assert_eq!(reply["pending"], true, "{reply}");

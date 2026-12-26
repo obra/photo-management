@@ -59,6 +59,7 @@ pub fn find_bindable(id: &str) -> Option<&'static Bindable> {
 /// shortcut yields to a saved entry that gives its key to another known command other than its
 /// contextual partner.
 pub fn binding<'a>(keymap: &'a Keymap, id: &str, default: Option<&'a str>) -> Option<&'a str> {
+    let default = default.or_else(|| crate::panels::cull::scoped_default(id));
     match keymap.get(id) {
         Some(sc) if sc.is_empty() => None,
         Some(sc) if saved_key(sc, default).is_some() => Some(sc.as_str()),
@@ -79,14 +80,20 @@ fn saved_key(sc: &str, default: Option<&str>) -> Option<(Modifiers, Key)> {
 /// partner.
 fn assigned_elsewhere(keymap: &Keymap, id: &str, sc: &str) -> bool {
     let Some(key) = parse(sc) else { return false };
-    saved_keys(keymap)
-        .any(|(other, k)| other != id && same_key(k, key) && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == other) || (*y == id && *x == other)))
+    saved_keys(keymap).any(|(other, k)| {
+        other != id
+            && same_scope(id, other)
+            && same_key(k, key)
+            && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == other) || (*y == id && *x == other))
+    })
 }
 
 /// The keys the keymap gives to known commands, with each command's id. Entries for commands this
 /// build doesn't know, entries that don't parse and entries that take a reserved key are ignored.
 pub(crate) fn saved_keys(keymap: &Keymap) -> impl Iterator<Item = (&str, (Modifiers, Key))> {
-    keymap.iter().filter_map(|(id, sc)| Some((id.as_str(), saved_key(sc, find_bindable(id)?.default)?)))
+    keymap
+        .iter()
+        .filter_map(|(id, sc)| Some((id.as_str(), saved_key(sc, find_bindable(id)?.default.or_else(|| crate::panels::cull::scoped_default(id)))?)))
 }
 
 /// The effective shortcut of command `id` (`None` for unknown commands).
@@ -125,12 +132,19 @@ fn same_key(a: (Modifiers, Key), b: (Modifiers, Key)) -> bool {
     a == b || (control_is_cmd() && fold(a) == fold(b))
 }
 
+fn cull_scope(id: &str) -> bool {
+    id.starts_with("cullView.")
+}
+fn same_scope(a: &str, b: &str) -> bool {
+    cull_scope(a) == cull_scope(b)
+}
+
 /// Commands other than `id` whose shortcut is the key `sc` (contextual partners excepted).
 pub fn conflicts(keymap: &Keymap, id: &str, sc: &str) -> Vec<&'static str> {
     let Some(key) = parse(sc) else { return vec![] };
     bindable()
         .iter()
-        .filter(|b| b.id != id && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == b.id) || (*y == id && *x == b.id)))
+        .filter(|b| b.id != id && same_scope(id, b.id) && !CONTEXTUAL.iter().any(|(x, y)| (*x == id && *y == b.id) || (*y == id && *x == b.id)))
         .filter(|b| binding(keymap, b.id, b.default).and_then(parse).is_some_and(|k| same_key(k, key)))
         .map(|b| b.id)
         .collect()
@@ -162,7 +176,7 @@ pub fn assign(keymap: &mut Keymap, id: &str, sc: Option<&str>) -> Result<Vec<&'s
 
 /// Store `sc` for `id`, dropping the entry when it equals the declared shortcut.
 fn set(keymap: &mut Keymap, id: &str, sc: Option<&str>) {
-    let default = find_bindable(id).and_then(|b| b.default);
+    let default = find_bindable(id).and_then(|b| b.default).or_else(|| crate::panels::cull::scoped_default(id));
     let same = match (sc, default) {
         (None, None) => true,
         (Some(a), Some(b)) => parse(a) == parse(b),
@@ -178,7 +192,7 @@ fn set(keymap: &mut Keymap, id: &str, sc: Option<&str>) {
 /// Restore the declared shortcut of `id`, taking it away from a command the user gave it to.
 pub fn reset(keymap: &mut Keymap, id: &str) -> Result<Vec<&'static str>, String> {
     let b = find_bindable(id).ok_or_else(|| format!("unknown command: {id}"))?;
-    assign(keymap, id, b.default)
+    assign(keymap, id, b.default.or_else(|| crate::panels::cull::scoped_default(id)))
 }
 
 /// `app.setShortcut {id, shortcut?, reset?}`: `shortcut` null or `""` removes it.
@@ -377,6 +391,7 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
                             "'" => Some(Key::Quote),
                             "," => Some(Key::Comma),
                             "." => Some(Key::Period),
+                            "?" => Some(Key::Questionmark),
                             _ => None,
                         })
                         .filter(|k| !is_modifier(*k))?,
@@ -568,7 +583,7 @@ fn is_symbol(k: Key) -> bool {
 /// Whether a command has the plain key `k` as its shortcut or as an alias.
 fn claimed(keymap: &Keymap, k: Key) -> bool {
     let plain = (Modifiers::NONE, k);
-    bindable().iter().any(|b| binding(keymap, b.id, b.default).and_then(parse) == Some(plain))
+    bindable().iter().filter(|b| !cull_scope(b.id)).any(|b| binding(keymap, b.id, b.default).and_then(parse) == Some(plain))
         || ALIASES.iter().any(|(sc, ..)| parse(sc) == Some(plain))
 }
 
@@ -598,7 +613,7 @@ fn digit_by_place(i: &egui::InputState, keymap: &Keymap, b: &Bindable, sc: &str,
 }
 
 /// Whether a key press of `key` (on the physical key `physical`) with `modifiers` is the chord `m` + `k`.
-fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifiers, k: Key) -> bool {
+pub(crate) fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifiers, k: Key) -> bool {
     // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
     // "Delete" (⌫ = Backspace) also matches forward-delete
     // and a Ctrl+Cmd binding (⌃⌘F) wants both keys; on macOS ⌃⌘F is not ⌘F with Control held (there
@@ -623,7 +638,10 @@ fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifie
 pub(crate) fn bound(app: &LightcraftApp, mods: Modifiers, key: Key) -> bool {
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let keymap = &app.ui.settings.keymap;
-    let assigned = bindable().iter().filter_map(|b| binding(keymap, b.id, b.default));
+    let assigned = bindable()
+        .iter()
+        .filter(|b| !cull_scope(b.id) || app.ui.view == crate::state::ViewMode::Cull)
+        .filter_map(|b| binding(keymap, b.id, b.default));
     let aliases = ALIASES.iter().map(|(sc, _, _)| *sc);
     assigned.chain(aliases).any(|sc| !native(sc) && parse(sc).is_some_and(|(m, k)| key_matches(key, Some(key), mods, m, k)))
 }
@@ -651,12 +669,12 @@ fn grid_key_command(keymap: &Keymap, grid: bool, map: bool, fullscreen: bool, id
         (_, "view.zoomOut", (m, Key::Minus)) if map && m == Modifiers::COMMAND && !fullscreen => "map.zoomOut",
         (_, "view.zoomFit", (m, Key::Num0)) if map && m == Modifiers::COMMAND && !fullscreen => "map.fit",
         (_, "panel.editKeywords", (m, Key::K)) if map && m == Modifiers::COMMAND | Modifiers::SHIFT && !fullscreen => "map.legend",
-        (_, "section.light", (m, Key::Num1)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style1",
-        (_, "section.color", (m, Key::Num2)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style2",
-        (_, "section.effects", (m, Key::Num3)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style3",
-        (_, "section.detail", (m, Key::Num4)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style4",
-        (_, "section.optics", (m, Key::Num5)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style5",
-        (_, "section.lensBlur", (m, Key::Num6)) if map && m == Modifiers::COMMAND && !fullscreen => "map.style6",
+        (_, "section.light", (m, Key::Num1)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style1",
+        (_, "section.color", (m, Key::Num2)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style2",
+        (_, "section.effects", (m, Key::Num3)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style3",
+        (_, "section.detail", (m, Key::Num4)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style4",
+        (_, "section.optics", (m, Key::Num5)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style5",
+        (_, "section.lensBlur", (m, Key::Num6)) if map && m == (Modifiers::COMMAND | Modifiers::SHIFT) && !fullscreen => "map.style6",
         (true, "brush.smaller", (m, Key::OpenBracket)) if m == Modifiers::NONE => "photo.decreaseRating",
         (true, "brush.larger", (m, Key::CloseBracket)) if m == Modifiers::NONE => "photo.increaseRating",
         (true, "view.showOriginal", (m, Key::Backslash)) if m == Modifiers::NONE && !fullscreen => "view.filterBar",
@@ -976,6 +994,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
     }
+    // Cull's scoped layer owns decisions, not the ordinary grid/develop commands.
+    if crate::panels::cull::handle_keys(app, ctx) {
+        return;
+    }
     // don't steal keys from text fields or from the keymap editor recording a shortcut
     if keyboard_owned(app, ctx) || app.recording_shortcut.is_some() || app.ui.name_edit.is_some() {
         return;
@@ -1181,7 +1203,7 @@ fn pressed_in(
     // covers the grid: a key must not move the selection onto photos nobody can see.
     let grid_navigation = grid && !app.ui.fullscreen;
     // keys the user gave to a known command: the fixed bindings below (aliases, ratings) yield to them
-    let taken: Vec<(Modifiers, Key)> = saved_keys(keymap).map(|(_, k)| k).collect();
+    let taken: Vec<(Modifiers, Key)> = saved_keys(keymap).filter(|(id, _)| !cull_scope(id)).map(|(_, k)| k).collect();
     {
         // Enter opens the active grid photo; widgets, popups and custom bindings keep the key.
         if grid
@@ -1195,7 +1217,7 @@ fn pressed_in(
         }
         // a held Space repeats: it toggles the zoom (or takes the hand) once per press
         let space_repeat = !i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
-        for b in bindable() {
+        for b in bindable().iter().filter(|b| !cull_scope(b.id)) {
             if let Some(sc) = binding(keymap, b.id, b.default)
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
@@ -1441,13 +1463,18 @@ fn fire_grid_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
         cull(app, "photo.flag", json!({"flag": "pick"}), true);
     } else if f == "view.softProof" && library_grid(app) {
         // S in a grid: expand / collapse the stack (Lightroom's Library binding)
-        let _ = app.run("stack.toggle", json!({}));
+        if let Some(id) = app.session.active() {
+            crate::panels::grid::toggle_stack(app, ctx, id);
+        }
     } else if matches!(f, "grid:pageUp" | "grid:pageDown") {
         let step = if f == "grid:pageUp" { -1.0_f32 } else { 1.0 };
         ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(egui::Id::unique("grid-page-scroll")).push(step));
     } else if f == "grid:first" || f == "grid:last" {
+        if over_slider(app, ctx) {
+            return true;
+        }
         // Home / End in a grid: make the first / last photo of the view the active, selected one
-        let vis = app.session.visible_cloned();
+        let vis = app.session.visible_shared().1;
         let edge = if f == "grid:first" { vis.first() } else { vis.last() };
         if let Some(id) = edge {
             let _ = app.run("library.select", json!({"ids": [id.0], "active": id.0}));
@@ -1664,6 +1691,9 @@ fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, ro
 /// Whether the pointer is over a slider: there the arrows nudge it (`widgets::slider` takes the key), in
 /// the grids and in Survey and Compare alike.
 fn over_slider(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    if ctx.memory(|m| m.focused().is_some_and(|id| id == egui::Id::unique("grid-time-rail") || id == egui::Id::unique("film-f64-scrollbar"))) {
+        return true;
+    }
     ctx.pointer_hover_pos().is_some_and(|p| app.widgets.iter().any(|(id, r)| id.starts_with("slider:") && r.contains(p)))
 }
 

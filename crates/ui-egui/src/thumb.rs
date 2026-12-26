@@ -690,7 +690,7 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     // a corner badge: the surface's own size, as its height and inset are, however big the marks row is drawn
     let m = th.surface.metrics();
     let st = app.session.catalog.stack(sid)?;
-    let (n, collapsed) = (st.photos.len(), st.collapsed);
+    let (n, collapsed) = (st.photos.len(), app.session.stack_collapsed(sid).unwrap_or(st.collapsed));
     let id = th.photo.id;
     let p = clipped(ui, th);
     let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), t.photo_mark);

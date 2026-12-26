@@ -1769,7 +1769,7 @@ fn applied_preset_is_not_marked_on_an_active_photo_outside_the_selection() {
     h.settle(SETTLE);
     let a = h.app.session.active().unwrap();
     let b = h.app.session.visible_cloned().into_iter().find(|id| *id != a).unwrap();
-    h.app.session.selection.ids = vec![b];
+    h.app.session.selection.ids = vec![b].into();
     h.app.session.selection.active = Some(a);
     let before = h.app.session.develop_of(a).unwrap();
     let r = h.request("ui.clickWidget", json!({"id": "preset:lc.warm-glow"}), t);

@@ -1,0 +1,525 @@
+use super::{Mode, State};
+use crate::headless::Headless;
+use crate::tests::fixtures::SyntheticLibrary;
+use lightcraft_catalog::Flag;
+use serde_json::json;
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn key(h: &mut Headless, key: &str) {
+    let r = h.request("ui.key", json!({"key":key}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
+fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
+    // An absent original cannot acquire a decision-quality image, even if the
+    // machine has had time to try. No shortcut must touch a flag here.
+    let lib = SyntheticLibrary::with_photos("cull-arm", 2);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    assert_eq!(h.app.cull_view.mode, Mode::Start);
+    key(&mut h, "Enter");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    key(&mut h, "Enter");
+    assert!(h.app.cull_view.armed.is_some());
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    key(&mut h, "Right");
+    assert!(crate::menubar::run_item(&mut h.app, "photo.pick", json!({})).is_err());
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn an_armed_return_belongs_to_the_exact_library_run_and_photo() {
+    let mut state = State::default();
+    let a = super::Target { generation: 1, run: 2, photo: 3 };
+    state.armed = Some(a);
+    assert!(!state.take_armed(super::Target { generation: 2, ..a }, true));
+    assert!(state.armed.is_none());
+    state.armed = Some(a);
+    assert!(!state.take_armed(a, false));
+    assert_eq!(state.armed, Some(a));
+    assert!(state.take_armed(a, true));
+    assert!(state.armed.is_none());
+}
+
+#[test]
+fn virtual_strip_window_stays_bounded_at_a_million_stops() {
+    let range = super::strip_window(300_000, 1_000_000, 850.0);
+    assert!(range.contains(&300_000));
+    assert!(range.len() <= 24, "{range:?}");
+    let end = super::strip_window(999_999, 1_000_000, 850.0);
+    assert_eq!(end.end, 1_000_000);
+    assert!(end.contains(&999_999));
+}
+
+#[test]
+fn board_contact_sheets_do_not_expand_to_scroll_viewport() {
+    // The geometry must come from genuine laid-out board rows, not a pure
+    // size estimate. Six three-frame fixture stacks fit on a real board page.
+    let lib = SyntheticLibrary::with_photos("cull-board-row-height", 18);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for group in ids.chunks(3) {
+        app.run("stack.group", json!({"ids":group,"top":group[0],"collapsed":false})).unwrap();
+    }
+    // Geometry is independent of decode success. Keep every fixture unread so
+    // the test also checks that a visible placeholder cannot acknowledge a row.
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Six contact sheets"})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    for _ in 0..4 {
+        h.step();
+    }
+    let row_tops = |h: &Headless| {
+        let rows = h.app.cull_view.board["rows"].as_array().expect("real board rows");
+        assert_eq!(rows.len(), 6);
+        rows.iter()
+            .filter_map(|row| {
+                let stop = row["stop"].as_u64().unwrap();
+                let frames = row["frames"].as_array().unwrap();
+                assert_eq!(frames.len(), 3);
+                let rects: Vec<_> = frames
+                    .iter()
+                    .filter_map(|id| {
+                        h.app.widgets.iter().find(|(name, _)| name == &format!("cull:board:{stop}:{}", id.as_u64().unwrap())).map(|(_, r)| *r)
+                    })
+                    .collect();
+                if rects.len() != frames.len()
+                    || !rects.iter().all(|r| r.is_positive() && r.top() >= 0.0 && r.bottom() <= h.size.y && r.left() >= 0.0 && r.right() <= h.size.x)
+                {
+                    return None;
+                }
+                Some(rects[0].top())
+            })
+            .collect::<Vec<_>>()
+    };
+    let tops = row_tops(&h);
+    assert!(tops.len() >= 2, "at 1440×900 at least two complete rows must be visible: {tops:?}");
+    assert!((80.0..=300.0).contains(&(tops[1] - tops[0])), "row spacing must follow contact-sheet content rather than viewport height: {tops:?}");
+    h.size = egui::vec2(1100.0, 700.0);
+    for _ in 0..4 {
+        h.step();
+    }
+    let compact = row_tops(&h);
+    assert!(!compact.is_empty(), "compact window must show a genuine contact sheet");
+    assert!(compact.windows(2).all(|pair| pair[1] - pair[0] <= 300.0), "compact rows must not grow to viewport height: {compact:?}");
+    assert!(h.app.cull_view.board["rows"].as_array().unwrap().iter().all(|row| row["onScreen"] == false));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn a_real_rendered_photo_can_be_kept_and_the_decision_undone() {
+    let lib = SyntheticLibrary::new("cull-rendered");
+    let mut h = Headless::new(lib.on_disk_app(), [1100.0, 700.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    let id = h.app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    let start = std::time::Instant::now();
+    while !h.app.session.cull_seen_decision(lightcraft_catalog::PhotoId(id)) && start.elapsed() < Duration::from_secs(30) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.session.cull_seen_decision(lightcraft_catalog::PhotoId(id)));
+    key(&mut h, "Enter");
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::Pick);
+    key(&mut h, "Backspace");
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
+}
+
+#[test]
+fn cull_bindings_do_not_steal_library_shortcuts() {
+    let mut map = crate::shortcuts::Keymap::default();
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.pick"), Some("P"));
+    crate::shortcuts::assign(&mut map, "cullView.pick", Some("X")).unwrap();
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "photo.reject"), Some("X"));
+    assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.reject"), None);
+}
+
+#[test]
+fn changing_filter_does_not_decide_in_the_old_frozen_run() {
+    let lib = SyntheticLibrary::new("cull-filter-guard");
+    let mut app = lib.app();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    let id = app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    app.cull_view.mode = Mode::Stage;
+    let target = super::target(&app).unwrap();
+    app.cull_view.armed = Some(target);
+    app.run("library.filter", json!({"rating":5})).unwrap();
+    assert!(super::source_mismatch(&app));
+    super::action(&mut app, "cull.reject", json!({}));
+    assert!(app.cull_view.armed.is_none());
+    assert_eq!(app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
+}
+
+// Private, opt-in proof-shoot harness. Inputs are copied into a disposable
+// library; the reference shoot itself is never opened for mutation.
+#[derive(Clone)]
+struct Truth {
+    stop: usize,
+    bracket: bool,
+    best: bool,
+}
+fn proof_shot(h: &mut Headless, name: &str) {
+    let Some(dir) = std::env::var_os("LC_SHOTS_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let img = h.paint();
+    let rgba = lightcraft_raster::Rgba8 { width: img.size[0], height: img.size[1], data: img.pixels.iter().map(|p| p.to_array()).collect() };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&rgba), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+    eprintln!("SHOT {name} {}x{}", rgba.width, rgba.height);
+}
+fn wait_for_stage(h: &mut Headless, id: u64) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        h.step();
+        if h.app.cull_view.displayed_ready && h.app.session.cull_seen_decision(lightcraft_catalog::PhotoId(id)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+#[test]
+#[ignore = "private opt-in proof shoot, set TESTSTRIP_PROOF_SHOOT to shoot folder and LC_SHOTS_DIR to a private output folder"]
+fn proof_shoot_keyboard_walk_and_screenshots() {
+    let shoot = std::path::PathBuf::from(std::env::var_os("TESTSTRIP_PROOF_SHOOT").expect("set TESTSTRIP_PROOF_SHOOT"));
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    let csv = std::fs::read_to_string(shoot.join("truth.csv")).unwrap();
+    let mut truth = std::collections::BTreeMap::new();
+    let mut paths = Vec::new();
+    for row in csv.lines().skip(1) {
+        let fields: Vec<_> = row.split(',').collect();
+        assert!(fields.len() >= 7, "invalid proof ledger row");
+        let name = fields[0];
+        assert_eq!(std::path::Path::new(name).file_name().and_then(|p| p.to_str()), Some(name));
+        let path = copy.join(name);
+        std::fs::copy(shoot.join("DCIM/100TEST").join(name), &path).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+        truth.insert(name.to_owned(), Truth { stop: fields[1].parse().unwrap(), bracket: fields[4] == "bracket", best: fields[5] == "best" });
+    }
+    assert!(!paths.is_empty());
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(temp.path().join("library"), false).unwrap();
+    session.execute("library.import", &json!({"paths":paths})).unwrap();
+    let app = crate::LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"sourceOnly":true,"name":"Proof shoot"})).unwrap();
+    let counts = h.app.session.cull_run.as_ref().unwrap().run().counts();
+    let expected_stops = truth.values().map(|t| t.stop).collect::<std::collections::BTreeSet<_>>().len();
+    assert_eq!(counts.photos, truth.len());
+    assert_eq!(counts.stops, expected_stops, "the proof shoot must preserve its authored stop partition");
+    proof_shot(&mut h, "cull-01-start-1440");
+    key(&mut h, "Enter");
+    let first = h.app.session.cull_run.as_ref().unwrap().staged().unwrap();
+    assert!(wait_for_stage(&mut h, first), "first decision image never loaded");
+    proof_shot(&mut h, "cull-02-stage-1440");
+    key(&mut h, "C");
+    proof_shot(&mut h, "cull-03-compare-1440");
+    key(&mut h, "Escape");
+    key(&mut h, "R");
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    proof_shot(&mut h, "cull-04-board-1440");
+    key(&mut h, "Escape");
+    h.size = egui::vec2(1100.0, 700.0);
+    h.pixels_per_point = 2.0;
+    assert!(wait_for_stage(&mut h, first));
+    proof_shot(&mut h, "cull-05-stage-1100-scale2");
+    let mut walked = 0;
+    let mut recommended = 0;
+    let mut matched = 0;
+    loop {
+        let (stop, frames, staged, best) = {
+            let c = h.app.session.cull_run.as_ref().unwrap();
+            if c.run().counts().to_go() == 0 {
+                break;
+            }
+            let stop = c.run().place().stop;
+            (stop, c.run().stops().frames(stop as usize).to_vec(), c.staged().unwrap(), c.run().best(stop))
+        };
+        walked += 1;
+        assert!(walked <= expected_stops + 1, "run failed to advance");
+        let names: Vec<_> =
+            frames.iter().map(|&id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().file_name.clone()).collect();
+        let group = truth[&names[0]].stop;
+        assert!(names.iter().all(|name| truth[name].stop == group), "stop {stop} mixed unrelated authored groups: {names:?}");
+        let bracket = truth[&names[0]].bracket;
+        if let Some(best) = best {
+            if names.iter().any(|name| truth[name].best) {
+                recommended += 1;
+                if frames.iter().position(|id| *id == best).is_some_and(|i| truth[&names[i]].best) {
+                    matched += 1;
+                }
+            }
+        }
+        let goal = names.iter().position(|name| truth[name].best).unwrap_or(0);
+        let current = frames.iter().position(|id| *id == staged).unwrap();
+        for _ in current..goal {
+            key(&mut h, "Down");
+        }
+        for _ in goal..current {
+            key(&mut h, "Up");
+        }
+        let keep = frames[goal];
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(keep));
+        assert!(wait_for_stage(&mut h, keep), "decision-quality image unavailable for {}", names[goal]);
+        key(&mut h, "Enter");
+        for (i, &id) in frames.iter().enumerate() {
+            let expected = if bracket || i == goal { Flag::Pick } else { Flag::Reject };
+            assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, expected, "{} {}", names[i], group);
+        }
+        if walked == 1 {
+            key(&mut h, "Backspace");
+            assert!(frames.iter().all(|&id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag == Flag::None));
+            assert!(wait_for_stage(&mut h, keep));
+            key(&mut h, "Enter");
+        }
+    }
+    let counts = h.app.session.cull_run.as_ref().unwrap().run().counts();
+    assert_eq!(counts.to_go(), 0);
+    eprintln!(
+        "PROOF stops={walked} picked={} rejected={} clear_recommendations_on_truth_groups={recommended} matching={matched}",
+        counts.picked, counts.rejected
+    );
+    proof_shot(&mut h, "cull-06-end-1100-scale2");
+    super::mode(&mut h.app, Mode::Backlog);
+    proof_shot(&mut h, "cull-07-backlog-1100-scale2");
+    h.app.session.close_library().unwrap();
+}
+
+/// The photo stage owns the middle: the actual accessible primary controls
+/// live beneath it, remain clickable at compact width and don't bypass the
+/// engine's observation guard.
+#[test]
+fn pointer_keep_and_skip_live_in_the_dock_below_the_photo() {
+    let lib = SyntheticLibrary::with_photos("cull-darkroom-dock", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1024.0, 720.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    for _ in 0..4 {
+        h.step();
+    }
+    let stage = h.app.canvas_rect.expect("Cull photo stage");
+    for id in ["cull:keep", "cull:skip", "cull:previous-stop", "cull:next-stop"] {
+        let rect = h.app.widgets.iter().find(|(name, _)| name == id).expect("real dock control").1;
+        assert!(rect.is_positive() && rect.top() >= stage.bottom() && rect.bottom() <= 720.0, "{id} {rect:?} stage {stage:?}");
+    }
+    let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.cull_view.armed.is_some(), "unread Keep must arm rather than decide");
+    let r = h.request("ui.clickWidget", json!({"id":"cull:skip"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.cull_view.armed.is_none(), "Skip disarms a pending Keep");
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+/// Read the same native AccessKit tree the framework exposes to screen
+/// readers, not the automation rectangle registry or the painted text.
+fn access_node(h: &Headless, widget: &str) -> (egui::accesskit::NodeId, egui::accesskit::Node) {
+    let hit = crate::control::widget_hit(&h.app, widget).expect("widget has a real egui response");
+    let id = hit.id.accesskit_id();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is enabled");
+    let node = tree.update().nodes.iter().find(|(key, _)| *key == id).expect("real response is in the AccessKit tree").1.clone();
+    (id, node)
+}
+
+fn access_text(h: &Headless, text: &str) {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is enabled");
+    assert!(tree.update().nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(text))), "screen reader lacks {text:?}");
+}
+
+fn access_action(h: &mut Headless, action: egui::accesskit::Action, target_node: egui::accesskit::NodeId) {
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node,
+        data: None,
+    }));
+    h.step();
+}
+
+#[test]
+fn cull_accesskit_controls_and_decided_context_are_real_and_safe() {
+    use egui::accesskit::{Action, Role};
+    // A real five-photo stack, with four photos in the frozen run and an
+    // excluded sibling. Two prior decisions must remain recognizable as such.
+    let lib = SyntheticLibrary::with_photos("cull-accesskit", 5);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids, "top":ids[0], "collapsed":false})).unwrap();
+    app.run("photo.pick", json!({"ids":[ids[0]]})).unwrap();
+    app.run("photo.reject", json!({"ids":[ids[1]]})).unwrap();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap(); // deliberately unread, no fabricated observation
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":&ids[..4],"name":"Accessible proof run"})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[2]}));
+    for _ in 0..4 {
+        h.step();
+    }
+    access_text(&h, "Accessible proof run");
+    access_text(&h, "4 shown · 0 hidden");
+    access_text(&h, "4 shown · 1 hidden"); // the excluded sibling is disclosed by the rail
+
+    let (_, board) = access_node(&h, "cull:board");
+    assert_eq!(board.role(), Role::Button);
+    assert!(board.label().is_some_and(|s| s.contains("Board")));
+    for (id, expected, selected) in [(ids[0], "Picked", false), (ids[1], "Rejected", false), (ids[2], "Undecided", true)] {
+        let (_, node) = access_node(&h, &format!("cull:frame:{}", id.0));
+        let file = &h.app.session.catalog.photo(id).unwrap().file_name;
+        assert_eq!(node.role(), Role::ListItem);
+        assert_eq!(node.is_selected(), Some(selected));
+        assert!(node.label().is_some_and(|s| s.contains(file) && s.contains(expected)), "{node:?}");
+    }
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", ids[4].0)).is_none());
+
+    // The actual screen-reader focus and click target, not a direct command.
+    let (keep_id, keep) = access_node(&h, "cull:keep");
+    assert_eq!(keep.role(), Role::Button);
+    assert!(keep.label().is_some_and(|s| s.starts_with("Keep")));
+    assert!(keep.supports_action(Action::Focus) && keep.supports_action(Action::Click));
+    access_action(&mut h, Action::Focus, keep_id);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, keep_id, "native focus is on the real Keep control");
+    access_action(&mut h, Action::Click, keep_id);
+    assert!(h.app.cull_view.armed.is_some());
+    let (skip_id, skip) = access_node(&h, "cull:skip");
+    assert_eq!(skip.role(), Role::Button);
+    assert!(skip.label().is_some_and(|s| s.starts_with("Skip")));
+    access_action(&mut h, Action::Focus, skip_id);
+    access_action(&mut h, Action::Click, skip_id);
+    assert!(h.app.cull_view.armed.is_none());
+
+    // Decided context is still present in the board under undecided scope.
+    // No unread row can be committed, and the hidden sibling has no target.
+    super::action(&mut h.app, "cull.scope", json!({"scope":"undecided","fromStart":true}));
+    key(&mut h, "R");
+    for _ in 0..4 {
+        h.step();
+    }
+    access_text(&h, "2 shown · 2 hidden");
+    access_text(&h, "Review board controls");
+    access_text(&h, "1 hidden · left alone");
+    let rows = h.app.cull_view.board["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let stop = rows[0]["stop"].as_u64().unwrap();
+    for (id, expected, selected) in [(ids[0], "Already picked · protected", true), (ids[1], "Rejected", false), (ids[3], "Undecided", false)] {
+        let (_, node) = access_node(&h, &format!("cull:board:{stop}:{}", id.0));
+        let file = &h.app.session.catalog.photo(id).unwrap().file_name;
+        assert_eq!(node.role(), Role::ListItem);
+        assert_eq!(node.is_selected(), Some(selected));
+        assert!(node.label().is_some_and(|s| s.contains(file) && s.contains(expected)), "{node:?}");
+    }
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{stop}:{}", ids[4].0)).is_none());
+    let (_, commit) = access_node(&h, "cull:board:commit");
+    assert_eq!(commit.role(), Role::Button);
+    assert!(commit.is_disabled(), "unread board row cannot commit");
+    assert_eq!(
+        ids.iter().map(|id| h.app.session.catalog.photo(*id).unwrap().flag).collect::<Vec<_>>(),
+        vec![Flag::Pick, Flag::Reject, Flag::None, Flag::None, Flag::None]
+    );
+}
+
+/// Check the actual reserved canvas, not the ratio of a letterboxed picture.
+/// Both side panels remain available at the accepted desktop widths.
+#[test]
+fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
+    let lib = SyntheticLibrary::new("cull-compact-layout");
+    let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    for (width, height, fraction) in [(1440.0, 900.0, 0.60), (1100.0, 700.0, 0.55), (1025.0, 700.0, 0.55)] {
+        h.size = egui::vec2(width, height);
+        for _ in 0..4 {
+            h.step();
+        }
+        let stage = h.app.canvas_rect.expect("Cull stage is laid out");
+        assert!(stage.width() >= width * fraction, "stage {stage:?} in {width}×{height}");
+        for widget in ["cull:keep", "cull:skip", "cull:next-stop"] {
+            let rect = crate::control::widget_rect(&h.app, widget).expect("the actual dock control exists");
+            assert!(rect.top() >= stage.bottom() && rect.bottom() <= height && rect.right() <= width, "{widget} {rect:?} in {width}×{height}");
+        }
+        assert!(h.app.cull_view.reads, "compact width must not turn off readings");
+        let text = h.painted_text();
+        assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
+    }
+}
+
+#[test]
+fn common_camera_names_make_an_unambiguous_compact_range() {
+    assert_eq!(super::stack_name("DSC_0418.JPG", "DSC_0423.JPG"), "DSC_0418–0423.JPG");
+    assert_eq!(super::stack_name("DSC_0418.JPG", "DSC_0418.JPG"), "DSC_0418.JPG");
+    assert_eq!(super::stack_name("DSC_0418.JPG", "IMG_0423.JPG"), "DSC_0418.JPG – IMG_0423.JPG");
+    assert_eq!(super::stack_name("DSC_0418.DNG", "DSC_0423.JPG"), "DSC_0418.DNG – DSC_0423.JPG");
+    assert_eq!(super::stack_name("portrait.jpg", "landscape.jpg"), "portrait.jpg – landscape.jpg");
+}
+
+#[test]
+fn cull_selection_and_recommendation_colors_remain_readable_in_every_theme() {
+    use crate::{
+        button::contrast,
+        theme::{ThemeKind, Tokens},
+    };
+    for kind in ThemeKind::ALL {
+        let t = Tokens::for_kind(kind);
+        let (selection, ink) = super::selection_colors(t, kind.is_dark());
+        assert!(contrast(selection, t.canvas) >= 3.0, "{kind:?}: selection on photo surround");
+        assert!(contrast(selection, t.cell_selected) >= 3.0, "{kind:?}: active stop border");
+        assert!(contrast(selection, t.chrome) >= 4.5, "{kind:?}: text accent on chrome");
+        assert!(contrast(ink, selection) >= 4.5, "{kind:?}: text on primary action");
+        assert!(contrast(t.photo_caution, t.photo_plate) >= 4.5, "{kind:?}: gold recommendation");
+    }
+}
+
+#[test]
+fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
+    let lib = SyntheticLibrary::with_photos("cull-six-rail", 6);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids": ids, "collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    let _task = h.app.session.activity.start("previews", "Building previews", lightcraft_engine::activity::Cancel::No);
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_rect(&h.app, "activity:dock").is_some()));
+    for _ in 0..4 {
+        h.step();
+    }
+    for id in &ids {
+        let widget = format!("cull:frame:{}", id.0);
+        let rect = crate::control::widget_rect(&h.app, &widget).expect("all six actual rail cards fit");
+        let hit = crate::control::widget_hit(&h.app, &widget).expect("card has a real response");
+        assert!(hit.interact_rect.height() >= rect.height() - 1.0, "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
+    }
+}

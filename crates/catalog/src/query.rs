@@ -24,6 +24,11 @@ pub struct Filter {
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
     /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
+    /// A view-only import source constraint. This is an independent predicate,
+    /// never interpolated into the user's forgiving search grammar and never
+    /// written into an older format's saved Filter.
+    #[serde(skip)]
+    pub source_import: Option<u32>,
     pub rating: u8,
     pub rating_op: RatingOp,
     pub flag: Option<Flag>,
@@ -529,7 +534,11 @@ impl Filter {
 
     /// What [`Filter::text`] asks for.
     pub(crate) fn search(&self) -> crate::search::Node {
-        crate::search::Search::parse(&self.text).asked()
+        let asked = crate::search::Search::parse(&self.text).asked();
+        match self.source_import {
+            Some(id) => crate::search::Node::All(vec![asked, crate::search::Search::parse(&format!("import:{id}")).asked()]),
+            None => asked,
+        }
     }
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
@@ -868,6 +877,22 @@ impl Catalog {
                 }
             }
         }
+        self.order_rows(filter, sort, rows)
+    }
+
+    /// Cancellable query over a worker's immutable snapshot. Check between
+    /// filtering chunks and on each side of sorting; no partial answer is published.
+    pub(crate) fn query_while(&self, filter: &Filter, sort: &Sort, cancelled: &dyn Fn() -> bool) -> Option<Vec<PhotoId>> {
+        let rows = self.sift_while(filter, cancelled)?;
+        if cancelled() {
+            return None;
+        }
+        let ids = self.order_rows(filter, sort, rows);
+        (!cancelled()).then_some(ids)
+    }
+
+    fn order_rows(&self, filter: &Filter, sort: &Sort, mut rows: crate::columns::Rows) -> Vec<PhotoId> {
+        let columns = self.columns();
         if let Some(album) = self.custom_order(filter, sort) {
             let mut ids: Vec<PhotoId> = self.all_shown_for(self.album_photo_order(album));
             ids.retain(|id| columns.row_of(*id).is_some_and(|row| rows.take(row)));
@@ -1006,19 +1031,35 @@ impl Catalog {
         };
         for p in found.iter().filter(named).filter_map(|row| self.photo_in(row)) {
             let mut seen: Vec<String> = Vec::new();
+            for tag in &p.meta.confirmed_people {
+                let name = tag.name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let key = name.to_lowercase();
+                let (person, best) =
+                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_owned(), count: 0, photo: p.id, face: None }, -1.0));
+                if !seen.contains(&key) {
+                    person.count += 1;
+                    seen.push(key);
+                }
+                if *best < 0.0 && p.id < person.photo {
+                    person.photo = p.id;
+                }
+            }
             for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                 let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
                 let key = name.to_lowercase();
                 // the face's size in pixels of the photo
                 let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
                 let (person, best) =
-                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
+                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: Some(r.rect) }, area));
                 if !seen.contains(&key) {
                     person.count += 1;
                     seen.push(key);
                 }
                 if area > *best || (area == *best && p.id < person.photo) {
-                    (person.photo, person.face, *best) = (p.id, r.rect, area);
+                    (person.photo, person.face, *best) = (p.id, Some(r.rect), area);
                 }
             }
         }
@@ -1036,7 +1077,8 @@ pub struct Person {
     pub count: usize,
     /// The photo with their largest face, and that face (normalized, in the photo's upright frame).
     pub photo: PhotoId,
-    pub face: lightcraft_meta::Rect,
+    /// None for an imported confirmed name without face geometry.
+    pub face: Option<lightcraft_meta::Rect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

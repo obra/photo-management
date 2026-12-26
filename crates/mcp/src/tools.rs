@@ -629,7 +629,9 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
             Err(e) => unlisted = Some(e),
         }
     }
+    v.retain(|t| t["name"].as_str().is_some_and(|name| backend.allows_tool(name)));
     for t in &mut v {
+        backend.describe_tool(t);
         if t.get("annotations").is_some() {
             continue;
         }
@@ -872,6 +874,12 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let args = if args.is_null() { &json!({}) } else { args };
     if !args.is_object() {
         return ToolResult::error("tool arguments must be an object");
+    }
+    if !b.allows_tool(name) {
+        return ToolResult::error(format!("tool {name} is not available in confined automation"));
+    }
+    if let Some(result) = b.constrained_tool(name, args) {
+        return result;
     }
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {

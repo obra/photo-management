@@ -249,3 +249,27 @@ fn named_search_respects_the_smart_album_loop_guard() {
     assert!(c.query(&filter, &Sort::default()).is_empty());
     assert!(Listing::of(&c, filter, Sort::default(), false).photos().is_empty());
 }
+
+#[test]
+fn worker_listing_cancellation_never_publishes_partial_rows() {
+    let c = roll(8_300);
+    let checked = std::cell::Cell::new(0);
+    let cancelled = || {
+        checked.set(checked.get() + 1);
+        checked.get() > 2
+    };
+    assert!(Listing::of_while(&c, Filter::default(), Sort::default(), true, &cancelled).is_none());
+    let list = Listing::of_while(&c, Filter::default(), Sort::default(), true, &|| false).unwrap();
+    assert_eq!(list.photos().as_slice(), c.arrange_stacks(&c.query(&Filter::default(), &Sort::default())));
+}
+
+/// A view-only predicate must not disappear after a smart album is saved/replayed.
+#[test]
+fn a_transient_import_constraint_cannot_be_persisted_as_an_album_rule() {
+    let mut c = roll(2);
+    let id = AlbumId(1);
+    let rules = Filter { source_import: Some(7), ..Default::default() };
+    let album = crate::Album { smart: Some(Box::new(rules)), ..crate::Album::new(id, "Transient") };
+    assert!(c.apply(Op::AddAlbum { album }).is_err());
+    assert!(c.album(id).is_none());
+}

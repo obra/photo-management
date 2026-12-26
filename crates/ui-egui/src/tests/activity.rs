@@ -63,6 +63,56 @@ fn click(h: &mut Headless, id: &str) {
     }
 }
 
+/// Cull receives a real dock in the workspace allocation, not a draggable
+/// overlay over the photo or the source heading. Its disclosed details also
+/// reserve space and use the normal cancel command.
+#[test]
+fn cull_activity_docks_below_stage_and_explicit_details_cancel_actual_task() {
+    let fixture = crate::tests::fixtures::SyntheticLibrary::new("cull-activity-dock");
+    let mut h = Headless::new(fixture.app(), [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), T)["ok"], true);
+    let guard = h.app.session.activity.start("export", "Exporting fixture", Cancel::Yes);
+    guard.progress(3, 10);
+    assert!(h.step_until(T, |h| has(h, "activity:dock") && has(h, "activity:more") && has(h, "cull:stage")));
+    let clear_stage = |h: &Headless| {
+        let dock = rect(h, "activity:dock");
+        let stage = rect(h, "cull:stage");
+        assert!(dock.top() >= stage.bottom() - 1.0, "reserved dock {dock:?} must not cover stage {stage:?}");
+        assert!(!has(h, "activity:handle"), "Cull never draws the floating stack");
+    };
+    clear_stage(&h);
+    assert!(rect(&h, "activity:dock").height() <= 32.0);
+    assert_eq!(rows(&h), 0, "details are not opened over the photo by default");
+    click(&mut h, "activity:more");
+    let cancel_id = format!("activity:cancel:{}", guard.id());
+    assert!(h.step_until(T, |h| has(h, &cancel_id) && has(h, "cull:stage")));
+    clear_stage(&h);
+    assert!(rect(&h, "activity:dock").height() > 32.0);
+    click(&mut h, &cancel_id);
+    assert!(guard.is_cancelled(), "the real activity command cancelled its exact task");
+}
+
+#[test]
+fn culling_keeps_paused_import_in_dock_until_person_opens_details() {
+    let fixture = crate::tests::fixtures::SyntheticLibrary::new("cull-activity-import-stage");
+    let incoming = crate::tests::fixtures::SyntheticLibrary::with_dimensions("cull-activity-import-folder", 2, [65, 49]);
+    let mut h = Headless::new(fixture.app(), [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), T)["ok"], true);
+    h.app.run("file.addInPlaceFolder", json!({"path":incoming.paths()[0].parent().unwrap()})).unwrap();
+    h.app.run("ingest.pause", json!({})).unwrap();
+    // Keep the real paused run between host polls while its affordance is measured.
+    h.app.caches.ingest_next_pump = f64::MAX;
+    assert!(h.step_until(T, |h| has(h, "activity:import") && has(h, "cull:stage")));
+    assert!(!h.app.import_shell.open && !has(&h, "importShell:resume"));
+    assert_eq!(h.app.session.execute("ingest.state", &json!({})).unwrap()["status"], "paused");
+    click(&mut h, "activity:import");
+    assert!(h.step_until(T, |h| h.app.import_shell.open && has(h, "importShell:resume") && has(h, "importShell:cancel")));
+    click(&mut h, "importShell:cancel");
+    assert_eq!(h.app.session.execute("ingest.state", &json!({})).unwrap()["last"]["status"], "cancelled");
+}
+
 #[test]
 fn task_transitions_wake_an_idle_window_but_progress_does_not() {
     let h = activity_only();

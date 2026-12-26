@@ -2214,7 +2214,7 @@ fn show_in_folders_makes_the_photo_right_clicked_the_active_one() {
     h.step();
     assert_eq!(h.app.session.library_folder.as_deref(), Some("/pics/trip"));
     assert_eq!(h.app.session.active(), Some(b), "the photo right-clicked, not the one active before");
-    let mut sel = h.app.session.selection.ids.clone();
+    let mut sel = h.app.session.selection.ids.to_vec();
     sel.sort();
     assert_eq!(sel, vec![a, b], "the selected photos of this folder stay selected");
 }
@@ -3817,7 +3817,7 @@ fn new_album_can_leave_the_selected_photos_out() {
     confirm(&mut h);
 
     // nothing selected: no option, an empty album
-    h.app.session.selection = lightcraft_engine::Selection { ids: vec![], active: None };
+    h.app.session.selection = lightcraft_engine::Selection { ids: vec![].into(), active: None };
     create(&mut h, "dialog.newAlbum", "Nothing");
     assert!(!has(&h, "check:albumIncludeSelected"), "no selection, no option");
     confirm(&mut h);

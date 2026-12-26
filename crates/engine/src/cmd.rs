@@ -6,12 +6,16 @@
 
 mod activity;
 mod aidefringe;
+#[cfg(not(target_arch = "wasm32"))]
+mod archive;
+mod backlog;
 mod before;
 pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
 pub mod crop_aspects;
 mod cull;
+mod cull_run;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
@@ -42,6 +46,7 @@ mod merge;
 pub mod metadata;
 pub mod missing;
 pub mod negative;
+mod reads;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
 mod prefs;
@@ -56,6 +61,7 @@ pub mod reload;
 pub mod similar;
 mod slideshow;
 mod sync;
+mod teststrip_import;
 mod trash;
 mod xmp;
 
@@ -132,6 +138,10 @@ impl CommandSpec {
 pub fn always(_: &Session) -> std::result::Result<(), String> {
     Ok(())
 }
+/// Requires an open durable or store-backed library, not a bare in-memory session.
+pub fn has_library(s: &Session) -> std::result::Result<(), String> {
+    if s.library.is_some() { Ok(()) } else { Err("no library is open (in-memory session)".into()) }
+}
 pub fn has_active(s: &Session) -> std::result::Result<(), String> {
     s.active().map(|_| ()).ok_or_else(|| "no photo selected".into())
 }
@@ -149,7 +159,16 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
 /// the commands add it.
 pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.selected_with_stacks().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
+    // Enabled is asked repeatedly by menus. Do not materialize a million selected
+    // photos (or their stacks) merely to discover that one is an album member.
+    let usable = |id: &lightcraft_catalog::PhotoId| {
+        s.catalog.photo(*id).is_some_and(|p| !p.local)
+            || s.catalog.stack_of(*id).is_some_and(|st| {
+                s.stack_collapsed(st.id).unwrap_or(st.collapsed) && st.photos.iter().any(|id| s.catalog.photo(*id).is_some_and(|p| !p.local))
+            })
+    };
+    let allowed = if s.selection.ids.is_empty() { s.selection.active.iter().any(usable) } else { s.selection.ids.iter().any(usable) };
+    if allowed { Ok(()) } else { Err(LOCAL_ONLY.into()) }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";
@@ -183,6 +202,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(library::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(archive::specs());
         v.extend(develop::specs());
         v.extend(negative::specs());
         v.extend(color::specs());
@@ -198,6 +219,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(dcp_profiles::specs());
         v.extend(mask_effects::specs());
         v.extend(cull::specs());
+        v.extend(cull_run::specs());
+        v.extend(backlog::specs());
         v.extend(convert::specs());
         v.extend(convert::edit_specs());
         v.extend(merge::specs());
@@ -227,7 +250,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(reads::specs());
         v.extend(ingest::specs());
+        v.extend(teststrip_import::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v

@@ -11,7 +11,7 @@ use proptest::prelude::{Just, Strategy, any, prop, prop_oneof};
 
 use crate::library::Choice;
 
-pub const SCOPES: [Scope; 6] = [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects, Scope::Skipped, Scope::NeverSeen];
+pub const SCOPES: [Scope; 7] = [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects, Scope::Skipped, Scope::NeverSeen, Scope::Left];
 
 /// Something that happens to a run. Photos and stops are given as numbers that are brought into range.
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +134,7 @@ impl Model {
         match scope {
             Scope::All => true,
             Scope::Undecided => self.is_open(key),
+            Scope::Left => self.is_open(key) && self.seen.contains(&key) && !self.skipped.contains(&key),
             Scope::Picks => self.marks[&key] == Mark::Pick,
             Scope::Rejects => self.marks[&key] == Mark::Reject,
             Scope::Skipped => self.is_open(key) && self.seen.contains(&key) && self.skipped.contains(&key),
@@ -577,6 +578,9 @@ impl Both {
         assert_eq!(*run.counts(), model.counts(), "{after:?}");
         assert_eq!(run.plan_commit(), model.plan_commit(), "{after:?}");
         assert_eq!((run.warm(3), run.warm(0)), (model.warm(3), model.warm(0)), "{after:?}");
+        for limit in [0, 1, 7] {
+            assert_eq!(run.warm_bounded(3, limit), model.warm(3).into_iter().take(limit).collect::<Vec<_>>(), "{after:?}");
+        }
         for key in model.photos() {
             let known = (model.marks[&key], model.seen.contains(&key), model.is_open(key) && model.skipped.contains(&key), model.shows(key));
             assert_eq!((run.mark(key).unwrap(), run.is_seen(key), run.is_skipped(key), run.shows(key)), known, "{key} after {after:?}");

@@ -38,6 +38,9 @@ struct State {
     hashed: Vec<PhotoId>,
     /// Counts up whenever the stops come out differently.
     generation: u64,
+    /// Cheap input epoch for a detached consumer that must not compute the
+    /// whole stop partition on the UI thread.
+    look_revision: u64,
 }
 
 #[derive(Clone)]
@@ -148,6 +151,12 @@ impl Catalog {
         self.stops_now().1
     }
 
+    /// Changes when survey look-alike input changes, independently of catalog
+    /// revision. Reading this does not work out or rebuild the stop partition.
+    pub fn look_hash_revision(&self) -> u64 {
+        self.kept.stops.lock().look_revision
+    }
+
     /// The stop of a photo in [`Catalog::stops`]; `None` for a photo the library doesn't show.
     pub fn stop_of(&self, id: PhotoId) -> Option<usize> {
         self.stops().stop_of(id.0)
@@ -157,7 +166,11 @@ impl Catalog {
     /// ([`lightcraft_cull::stops::looks_alike`]). Replaces all there were; [`Catalog::add_look_hashes`] adds some.
     pub fn set_look_hashes(&self, hashes: Arc<HashMap<PhotoId, u64>>) {
         let mut state = self.kept.stops.lock();
-        if state.made.is_some() && !Arc::ptr_eq(&state.hashes, &hashes) {
+        if Arc::ptr_eq(&state.hashes, &hashes) {
+            return;
+        }
+        state.look_revision = state.look_revision.wrapping_add(1);
+        if state.made.is_some() {
             let old = state.hashes.clone();
             let gone = old.keys().filter(|id| !hashes.contains_key(id));
             let new = hashes.iter().filter(|(id, hash)| old.get(id) != Some(hash)).map(|(id, _)| id);
@@ -172,7 +185,27 @@ impl Catalog {
         let state = &mut *state;
         let known = Arc::make_mut(&mut state.hashes);
         let made = state.made.is_some();
-        state.hashed.extend(hashes.iter().filter(|(id, hash)| known.insert(*id, *hash) != Some(*hash) && made).map(|(id, _)| *id));
+        let mut changed = false;
+        for (id, hash) in hashes {
+            if known.insert(*id, *hash) != Some(*hash) {
+                changed = true;
+                if made {
+                    state.hashed.push(*id);
+                }
+            }
+        }
+        if changed {
+            state.look_revision = state.look_revision.wrapping_add(1);
+        }
+    }
+
+    /// Drop a derived fingerprint without changing the catalog or history.
+    pub fn remove_look_hash(&self, id: PhotoId) {
+        let mut state = self.kept.stops.lock();
+        if Arc::make_mut(&mut state.hashes).remove(&id).is_some() {
+            state.hashed.push(id);
+            state.look_revision = state.look_revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn stops_now(&self) -> (Arc<Stops>, u64) {

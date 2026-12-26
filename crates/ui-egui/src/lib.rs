@@ -8,6 +8,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+mod archive_ui;
 pub mod brush_live;
 pub mod bug_report;
 pub mod canvas_keys;
@@ -27,6 +28,7 @@ mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+mod import_shell;
 mod ingest;
 pub mod lens_db;
 pub mod library_open;
@@ -43,6 +45,8 @@ pub mod recheck;
 pub mod region;
 pub mod reload;
 pub mod render;
+mod search_assist;
+mod shell_nav;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod softpaint;
@@ -157,6 +161,7 @@ pub struct LightcraftApp {
     pub caches: Caches,
     pub session: Session,
     pub ui: UiState,
+    pub(crate) cull_view: panels::cull::State,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,
@@ -246,7 +251,7 @@ pub struct LightcraftApp {
     accesskit_language: Option<String>,
     /// The selection last seen ([`LightcraftApp::selection_changes`]) and how many times it was
     /// seen to differ from the one before.
-    selection_seen: (u64, u64),
+    selection_seen: (lightcraft_engine::SelectionIds, Option<lightcraft_catalog::PhotoId>, u64),
     /// When playback was auto-paused because the window became hidden (`None`: it is running, or
     /// the user paused it). On unhide the pause is lifted and the slide keeps its remaining time.
     slideshow_hidden_at: Option<f64>,
@@ -448,6 +453,10 @@ pub struct LightcraftApp {
     pub sync_run: Option<sync::SyncRun>,
     /// A Lightroom catalog inspect/import in progress.
     pub lightroom: Option<lightroom_import::LightroomTask>,
+    pub(crate) import_shell: import_shell::State,
+    pub(crate) shell_nav: shell_nav::State,
+    pub(crate) archive_ui: archive_ui::State,
+    pub(crate) search_assist: search_assist::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
     /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
@@ -736,6 +745,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    menu_deleted: std::cell::Cell<Option<(u64, u64, u64, Option<lightcraft_catalog::PhotoId>, bool)>>,
     album_sidebar: panels::left::AlbumSidebar,
     crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,

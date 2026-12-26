@@ -171,6 +171,10 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "file.addPhotos",
             "file.addFolder",
+            "file.addInPlaceFolder",
+            "file.addInPlaceFiles",
+            "view.importActivity",
+            "file.importTeststrip",
             "@Import from Device",
             "file.importLightroom",
             "---",
@@ -235,11 +239,20 @@ const LAYOUT: &[(&str, &[&str])] = &[
     (
         "View",
         &[
+            "lens.cull",
+            "lens.grid",
+            "lens.loupe",
+            "lens.compare",
+            "lens.map",
+            "lens.people",
+            "archive.open",
+            "---",
             "view.photoGrid",
             "view.squareGrid",
             "view.detail",
             "view.compare",
             "view.survey",
+            "view.cull",
             "view.reference",
             "view.people",
             "---",
@@ -479,7 +492,22 @@ const HIDDEN: &[&str] = &[
 /// The selection includes a photo in Recently Deleted.
 pub(crate) fn selection_deleted(app: &LightcraftApp) -> bool {
     let s = &app.session;
-    s.selection.ids.iter().copied().chain(s.selection.active).any(|id| s.catalog.photo(id).is_some_and(|p| p.deleted))
+    let lib = s.library_generation();
+    let rev = s.catalog.revision;
+    let sel = s.selection.ids.generation();
+    let active = s.selection.active;
+    if let Some((l, r, g, a, answer)) = app.caches.menu_deleted.get()
+        && l == lib
+        && g == sel
+        && a == active
+        && (r == rev || s.catalog.aspects_since(r).is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::PRESENCE)))
+    {
+        app.caches.menu_deleted.set(Some((lib, rev, sel, active, answer)));
+        return answer;
+    }
+    let answer = s.selection.ids.iter().copied().chain(active).any(|id| s.catalog.photo(id).is_some_and(|p| p.deleted));
+    app.caches.menu_deleted.set(Some((lib, rev, sel, active, answer)));
+    answer
 }
 
 /// Items only some hosts have are left out of the others' menus (the web build's library backup);
@@ -488,6 +516,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
         "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
+        "file.addInPlaceFolder" | "file.addInPlaceFiles" | "file.importTeststrip" | "view.importActivity" => !cfg!(target_arch = "wasm32"),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
@@ -578,6 +607,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.compare" => Some(u.view == ViewMode::Compare),
         "compare.topBottom" => Some(u.compare_top_bottom),
         "view.survey" => Some(u.view == ViewMode::Survey),
+        "view.cull" => Some(u.view == ViewMode::Cull),
         "view.people" => Some(u.view == ViewMode::People),
         "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
         "map.navigator" => Some(u.map.navigator_open),
@@ -1234,6 +1264,9 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
+    if let Some(r) = crate::panels::cull::menu_decision(app, id, &params) {
+        return r;
+    }
     let culling_cmd = matches!(
         id,
         "photo.rate"

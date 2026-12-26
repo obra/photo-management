@@ -308,6 +308,12 @@ impl LightcraftApp {
             ctx.request_repaint();
         }
         self.session.persist_if_dirty();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.headless_host
+            && let Some(after) = self.session.poll_catalog_backup_schedule()
+        {
+            ctx.request_repaint_after(after);
+        }
         self.expire_gestures();
         #[cfg(not(target_arch = "wasm32"))]
         self.reclaim_cold_caches_when_hidden(ctx);
@@ -560,6 +566,7 @@ impl LightcraftApp {
             text_pass: ctx.cumulative_pass_nr(),
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
+            cull: panels::cull::capture_presentation(self),
             library: panels::library_problem::capture_completion(self),
             client_edits: false,
             client_pastes: 0,
@@ -582,6 +589,7 @@ impl LightcraftApp {
         self.loupe_timing.end_frame(body.ui_time);
         // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
         self.renderer.frame_drawn();
+        panels::cull::apply_presentation(self, ctx, body.cull, body.hidden);
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
         self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
@@ -676,6 +684,7 @@ impl LightcraftApp {
 
     /// Presentation only: the window's panels, dialogs and overlays.
     pub(super) fn draw_window(&mut self, ui: &mut egui::Ui) {
+        self.selection_changes();
         let ctx = ui.ctx().clone();
         let t0 = monotonic_ms();
         panels::notices::begin_draw(self);
@@ -792,7 +801,10 @@ impl LightcraftApp {
         }
         export_task::poll(self, &ctx);
         slideshow_export::poll(self, &ctx);
-        panels::activity::show(self, &ctx);
+        if self.ui.view != crate::state::ViewMode::Cull {
+            panels::activity::show(self, &ctx);
+        }
+        crate::import_shell::show(self, &ctx);
         export_task::poll_photos(self, &ctx);
         pick::poll(self, &ctx);
         // (each ends its drag when the button is up, which an offscreen frame's pointer never is)

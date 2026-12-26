@@ -114,6 +114,8 @@
 //! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
 //! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
 //! | 1001 | Teststrip’s first: stack starts, source file facts and imports; large libraries in segments, album deltas, shared log settings, and library settings | `Op::SetStopHint`, `Op::SetFileFacts`, `Photo.modified`, `Photo.quick_hash`, `Photo.ingest`, `Photo.stop_hint`, `Op::ChangeAlbumPhotos`, `catalog.segments/` with the manifest in `catalog.snap`, the settings table of a log record, `Op::SetLibrarySettings`, `Catalog.settings` |
+//! | 1002 | confirmed named people imported without face geometry | `Meta.confirmed_people` |
+//! | 1003 | durable automatic XMP outbox and generation acknowledgements | `Catalog.xmp_intents`, `Op::SetXmpIntent` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -212,7 +214,9 @@ const INFRARED_FORMAT_VERSION: u32 = 30;
 const STOP_HINT_FORMAT_VERSION: u32 = 1001;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = STOP_HINT_FORMAT_VERSION;
+const CONFIRMED_PEOPLE_FORMAT_VERSION: u32 = 1002;
+const XMP_OUTBOX_FORMAT_VERSION: u32 = 1003;
+pub const VERSION: u32 = XMP_OUTBOX_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -787,6 +791,48 @@ fn now() -> i64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+/// A pinned immutable source snapshot. It contains no live Catalog or Journal and
+/// is safe to hand to one background worker while the session appends and compacts.
+/// The caller must retain the source's exclusive native lock; the worker must also
+/// acquire and retain the destination lock. If abandoned, the source pin stays on
+/// disk rather than risking deleting segments that might still be read.
+pub struct PreparedBackup {
+    source: Box<dyn Store>,
+    snapshot: Vec<u8>,
+    pin: String,
+    seq: u64,
+    photos: u64,
+}
+
+impl PreparedBackup {
+    /// Copy to a distinct, exclusively locked destination. A completed or failed copy
+    /// has no further source reads, so its pin can be removed. Lost/failed pin cleanup
+    /// does not invalidate a published backup and is reported separately in the log.
+    pub fn copy_to(mut self, target: &mut dyn Store) -> Result<crate::BackupReport> {
+        let mut result = segments::copy_backup(self.source.as_mut(), target, &self.snapshot, self.seq, self.photos, now());
+        let released = self.release_pin();
+        if let Ok(report) = &mut result {
+            report.source_pin_release_uncertain = !released;
+        }
+        result
+    }
+
+    /// The worker could not even open its destination. No read is in flight, so
+    /// it can explicitly retire its source pin (plain Drop intentionally cannot).
+    pub fn discard(mut self) {
+        let _ = self.release_pin();
+    }
+
+    fn release_pin(&mut self) -> bool {
+        if let Err(e) = self.source.remove(&self.pin).and_then(|()| self.source.sync_folder(segments::FOLDER)) {
+            log::warn!("catalog: backup source pin retained or not synced: {e}");
+            false
+        } else {
+            true
+        }
+    }
+}
+
 /// Write the state after op `seq`. Fills in the serialise / write+sync times and the size.
 /// `hold` is a point that must stay whatever its age.
 fn write_snapshot(store: &mut dyn Store, seq: u64, draft: Draft, hold: &str) -> std::result::Result<Snapshot, segments::Failed> {
@@ -1218,7 +1264,17 @@ impl Journal {
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
     ) -> Result<(Journal, Catalog, LoadReport)> {
-        Self::open_as(store, policy, progress, resolve, Vec::new())
+        Self::open_as(store, policy, progress, resolve, Vec::new(), true, false)
+    }
+
+    /// Automatic native startup must not upgrade another application's library.
+    pub fn open_for_startup(
+        store: Box<dyn Store>,
+        progress: &Arc<LoadProgress>,
+        resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
+        existing_only: bool,
+    ) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_as(store, SnapshotPolicy::default(), progress, resolve, Vec::new(), false, existing_only)
     }
 
     /// Open a damaged library ([`CatalogError::Damaged`]) with what can be read of it. In the place of each file that is
@@ -1245,7 +1301,7 @@ impl Journal {
             Err(CatalogError::Damaged(_)) => segments::mend(store.as_mut(), snap.as_deref(), now())?,
             Err(e) => return Err(e),
         };
-        Self::open_as(store, policy, progress, resolve, lost)
+        Self::open_as(store, policy, progress, resolve, lost, true, false)
     }
 
     fn open_as(
@@ -1254,14 +1310,22 @@ impl Journal {
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
         lost: Vec<Lost>,
+        allow_upstream: bool,
+        existing_only: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport { lost, ..Default::default() };
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
+        if existing_only && report.created {
+            return Err(CatalogError::Invalid("The remembered catalog is no longer present; no new library was created.".into()));
+        }
         report.kept_files = store.keeps_replaced_formats();
         let has_snapshot = snap.is_some();
         let (mut catalog, snapshot_version, mut j) = Self::at_snapshot(store, snap, log.as_deref(), progress, &mut report)?;
+        if !allow_upstream && !report.created && snapshot_version.is_none_or(|version| version < STOP_HINT_FORMAT_VERSION) {
+            return Err(CatalogError::Invalid("This older library needs an explicit Open Library choice before it can be upgraded.".into()));
+        }
         if j.store.appends_in_place() {
             j.policy = policy;
         }
@@ -1750,9 +1814,14 @@ impl Journal {
         let film = behind < FILM_FORMAT_VERSION;
         let recipe = behind < FUJI_RECIPE_FORMAT_VERSION;
         let infrared = behind < INFRARED_FORMAT_VERSION;
+        let people = behind < CONFIRMED_PEOPLE_FORMAT_VERSION;
+        let xmp_outbox = behind < XMP_OUTBOX_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetXmpIntent { .. } if xmp_outbox => return true,
+                Op::AddPhoto { photo } if people && !photo.meta.confirmed_people.is_empty() => return true,
+                Op::SetMeta { meta, .. } if people && !meta.confirmed_people.is_empty() => return true,
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
@@ -1780,7 +1849,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes or infrared settings"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings or automatic XMP intents"
             )));
         }
         let t0 = web_time::Instant::now();
@@ -2037,6 +2106,79 @@ impl Journal {
         read_point(store, name, progress).map(|(catalog, _)| catalog)
     }
 
+    /// List earlier states in this journal's own store.
+    pub fn earlier_points(&mut self) -> Result<Vec<Point>> {
+        Self::points(self.store.as_mut())
+    }
+
+    /// Preview a point without writing to the library.
+    pub fn preview_point(&mut self, name: &str, progress: &Arc<LoadProgress>) -> Result<Catalog> {
+        Self::open_point(self.store.as_mut(), name, progress)
+    }
+
+    /// Prepare a durable, immutable source for a background catalog backup. The caller
+    /// must hold the native source library lock until the returned worker finishes, even
+    /// if the session opens a different library. A durable pin additionally protects the
+    /// point from this session's own subsequent compactions. Abandoned pins are retained
+    /// conservatively; they must not be silently reclaimed after a crash.
+    pub fn prepare_backup(&mut self, current: &Catalog, progress: &Arc<LoadProgress>) -> Result<PreparedBackup> {
+        if !self.store.supports_folders() {
+            return Err(CatalogError::Invalid("a background backup needs a folder store".into()));
+        }
+        let source = self.store.background_writer().ok_or_else(|| CatalogError::Invalid("this store cannot be read by a backup worker".into()))?;
+        self.snapshot(current)?;
+        self.flush()?;
+        let text = self.store.read(SNAPSHOT).map_err(io)?.ok_or_else(|| CatalogError::Io("snapshot missing".into()))?;
+        let loaded = read_snapshot(self.store.as_mut(), &text, progress)?;
+        if loaded.version != VERSION || loaded.file.seq != self.seq || loaded.file.catalog.len() != current.len() {
+            return Err(CatalogError::Corrupt("the source snapshot is not the current catalog".into()));
+        }
+        drop(loaded);
+        let photos = current.len() as u64;
+        let point = segments::set_aside(self.store.as_mut(), &text, self.seq, self.saved.is_none().then_some(photos), now()).map_err(io)?;
+        let pin = segments::pin_backup(self.store.as_mut(), &point).map_err(io)?;
+        Ok(PreparedBackup { source, snapshot: text, pin, seq: self.seq, photos })
+    }
+
+    /// Retained source pins explain why normal segment reclamation may be blocked.
+    pub fn backup_pins(&mut self) -> Result<Vec<crate::BackupPin>> {
+        segments::backup_pins(self.store.as_mut()).map_err(io)
+    }
+
+    /// Explicit recovery only under exclusive native lock, with no live prepared
+    /// backup worker. Removing a pin never immediately removes the retained point.
+    pub fn release_backup_pin(&mut self, name: &str) -> Result<()> {
+        self.wait()?;
+        segments::release_backup_pin(self.store.as_mut(), name).map_err(io)
+    }
+
+    /// Back up this catalog to an independent folder store. Both stores must be locked by the
+    /// caller. Commit the source snapshot before copying, and validate it before publishing a point.
+    pub fn backup_to(&mut self, current: &Catalog, target: &mut dyn Store, progress: &Arc<LoadProgress>) -> Result<crate::BackupReport> {
+        if !target.supports_folders() {
+            return Err(CatalogError::Invalid("the backup needs a folder store".into()));
+        }
+        self.snapshot(current)?;
+        self.flush()?;
+        let text = self.store.read(SNAPSHOT).map_err(io)?.ok_or_else(|| CatalogError::Io("snapshot missing".into()))?;
+        let loaded = read_snapshot(self.store.as_mut(), &text, progress)?;
+        if loaded.version != VERSION || loaded.file.seq != self.seq || loaded.file.catalog.len() != current.len() {
+            return Err(CatalogError::Corrupt("the source snapshot is not the current catalog".into()));
+        }
+        drop(loaded);
+        segments::copy_backup(self.store.as_mut(), target, &text, self.seq, current.len() as u64, now())
+    }
+
+    /// Put the library back to an already verified catalog from another store. The old local
+    /// state is kept first. No segment from the other store is referenced by the new snapshot.
+    pub fn restore_catalog(&mut self, current: &Catalog, mut catalog: Catalog) -> Result<Catalog> {
+        self.wait()?;
+        catalog.retire_xmp_for_restore(current);
+        let now = self.set_aside(current)?;
+        self.put_back(&catalog, None, now)?;
+        Ok(catalog)
+    }
+
     /// Put the library back to a point: returns the catalog as it was then, which takes the place of `current` (the
     /// catalog as it is, with every appended op). It is another catalog: whatever was worked out from `current`, and the
     /// changes that could be undone in it, are of no use with it. The library as it is now becomes a point first, kept for
@@ -2046,7 +2188,8 @@ impl Journal {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
-        let (catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
+        let (mut catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
+        catalog.retire_xmp_for_restore(current);
         self.hold = name.to_string();
         let restored = self.set_aside(current).and_then(|text| self.put_back(&catalog, saved, text));
         self.hold.clear();
@@ -2057,10 +2200,8 @@ impl Journal {
     fn set_aside(&mut self, current: &Catalog) -> Result<Vec<u8>> {
         self.snapshot(current)?;
         let text = self.store.read(SNAPSHOT).map_err(io)?.unwrap_or_default();
-        if !current.is_empty() {
-            let whole = self.saved.is_none().then_some(current.photos.len() as u64);
-            segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
-        }
+        let whole = self.saved.is_none().then_some(current.photos.len() as u64);
+        segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
         Ok(text)
     }
 
@@ -2187,6 +2328,27 @@ impl Drop for Journal {
         {
             log::error!("catalog: background snapshot failed: {}", e.error);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::MemStore;
+
+    #[test]
+    fn automatic_startup_refuses_upstream_snapshot_but_explicit_open_accepts_it() {
+        let mem = MemStore::default();
+        let snap = serde_json::json!({
+            "format": FORMAT, "version": LIGHTCRAFT_VERSION, "seq": 0, "catalog": Catalog::new(),
+        });
+        let mut writer = mem.clone();
+        writer.write_atomic(SNAPSHOT, &serde_json::to_vec(&snap).unwrap()).unwrap();
+        let no_model = || Err(CatalogError::Invalid("no model required".into()));
+        assert!(matches!(Journal::open_for_startup(Box::new(mem.clone()), &Arc::default(), no_model, true), Err(CatalogError::Invalid(_))));
+        // Explicit open succeeds; this also establishes our fixture really is a readable catalog.
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert!(catalog.is_empty());
     }
 }
 

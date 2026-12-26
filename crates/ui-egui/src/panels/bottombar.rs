@@ -23,6 +23,7 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
+    ("cull", Icon::Survey, ViewMode::Cull, "Cull these (Cmd+R)"),
     ("people", Icon::Subject, ViewMode::People, "People"),
     ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
 ];
@@ -58,7 +59,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     second_window_button(app, ui);
                     // Keep the rating/flag pill and its gap beside the full view/sort row;
                     // otherwise the compact View menu preserves those culling controls.
-                    if ui.available_width() >= 291.0 + 12.0 + PILL_W {
+                    if ui.available_width() >= 323.0 + 12.0 + PILL_W {
                         for &(id, icon, mode, tip) in VIEW_MODES {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
                                 let _ = app.run(&format!("view.{id}"), json!({}));
@@ -141,7 +142,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     for (id, icon, f) in [("unflag", Icon::Circle, Flag::None), ("pick", Icon::FlagPick, Flag::Pick), ("reject", Icon::FlagReject, Flag::Reject)] {
         let generation = app.session.library_generation();
         let active = app.session.active();
-        let selection = app.session.selected();
+        let selection = app.session.selection.ids.generation();
         let culling = crate::panels::compare::culling(app);
         let owner = egui::Id::unique(("lc-bottom-flag", id, generation, active, &selection, culling));
         // Keep the original allocation slot; the flag's sensing belongs to the framework button.
@@ -185,7 +186,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
             && shown.clicked()
             && app.session.library_generation() == generation
             && app.session.active() == active
-            && app.session.selected() == selection
+            && app.session.selection.ids.generation() == selection
             && crate::panels::compare::culling(app) == culling
         {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
@@ -209,7 +210,7 @@ fn settings_transfer_owner(app: &LightcraftApp) -> egui::Id {
         "lc-bottom-settings-transfer",
         app.session.library_generation(),
         app.session.active(),
-        app.session.selected(),
+        app.session.selection.ids.generation(),
         crate::panels::compare::culling(app),
         &app.session.clipboard,
         &app.session.copy_groups,

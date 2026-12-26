@@ -534,7 +534,8 @@ pub(super) fn quick_develop(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize
     // Hash the target context once per draw, not once per arrow. Ordinary edits and
     // Undo/Redo keep it stable; library/active/selection/view handoffs get a new owner.
     let mut context = std::collections::hash_map::DefaultHasher::new();
-    (app.session.library_generation(), std::mem::discriminant(&app.ui.view), app.session.active(), &app.session.selection.ids).hash(&mut context);
+    (app.session.library_generation(), std::mem::discriminant(&app.ui.view), app.session.active(), app.session.selection.ids.generation())
+        .hash(&mut context);
     let owner = context.finish();
     let t = Tokens::get(ui.ctx());
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;

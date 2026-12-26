@@ -22,6 +22,8 @@ pub struct Saved {
     pub scope: Scope,
     pub auto_advance: bool,
     pub land_on_best: bool,
+    /// Whether staging is only navigation, with seen state acknowledged by the renderer.
+    pub observed_only: bool,
     /// The person has been told that everything is decided but this many photos, which they skipped.
     pub told: Option<usize>,
     pub seen: Keys,
@@ -43,6 +45,7 @@ impl Default for Saved {
             scope: Scope::All,
             auto_advance: true,
             land_on_best: true,
+            observed_only: false,
             told: None,
             seen: nothing(),
             skipped: nothing(),
@@ -52,12 +55,19 @@ impl Default for Saved {
     }
 }
 
+/// One small change to run-only state (not a catalog flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateChange {
+    pub key: Key,
+    pub seen: bool,
+    pub skipped: bool,
+    pub fresh: bool,
+    pub on_board: bool,
+}
+
 impl Run {
-    pub fn save(&self) -> Saved {
-        let those = |is: &dyn Fn(&State) -> bool| {
-            let states = self.stops.all().iter().zip(self.ledger.states());
-            states.filter(|(_, state)| is(state)).map(|(key, _)| *key).collect()
-        };
+    /// A small snapshot of navigation/settings, excluding per-photo sets.
+    pub fn save_position(&self) -> Saved {
         let at_ms = match self.stops.when(self.place.stop as usize) {
             Some(When::At(at)) => Some(at),
             _ => None,
@@ -69,11 +79,42 @@ impl Run {
             scope: self.scope,
             auto_advance: self.auto_advance,
             land_on_best: self.land_on_best,
+            observed_only: self.observed_only,
             told: self.told,
+            ..Saved::default()
+        }
+    }
+
+    /// Only photos whose run-only state changed since the last drain. The writer can
+    /// maintain a compact set off the calling thread; catalog marks are never copied.
+    pub fn drain_state_changes(&mut self) -> Vec<StateChange> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .filter_map(|key| {
+                let pos = self.stops.position(key)?;
+                let state = self.ledger.state(pos);
+                Some(StateChange {
+                    key,
+                    seen: state.has(State::SEEN),
+                    skipped: state.has(State::SKIPPED),
+                    fresh: state.has(State::FRESH),
+                    on_board: state.decided_on_board(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn save(&self) -> Saved {
+        let those = |is: &dyn Fn(&State) -> bool| {
+            let states = self.stops.all().iter().zip(self.ledger.states());
+            states.filter(|(_, state)| is(state)).map(|(key, _)| *key).collect()
+        };
+        Saved {
             seen: those(&|state| state.has(State::SEEN)),
             skipped: those(&|state| state.has(State::SKIPPED)),
             fresh: those(&|state| state.has(State::FRESH)),
             on_board: those(&|state| state.decided_on_board()),
+            ..self.save_position()
         }
     }
 
@@ -91,6 +132,7 @@ impl Run {
         run.scope = saved.scope;
         run.auto_advance = saved.auto_advance;
         run.land_on_best = saved.land_on_best;
+        run.observed_only = saved.observed_only;
         run.told = saved.told.filter(|_| run.only_skipped_left().is_some());
         let known = saved.photo.iter().chain(&saved.near).find_map(|key| run.stops.position(*key));
         let place = known.or_else(|| run.nearest_in_time(saved.at_ms?)).unwrap_or(0);
@@ -101,6 +143,10 @@ impl Run {
     /// Back to the photo that was on the stage, whether it is shown or not. What stands in for it has to be shown, if
     /// anything is: nobody asked for a hidden one.
     fn come_back(&mut self, was: Option<Key>, place: usize) {
+        // Restoring or dropping the last photo leaves no place to stage.
+        if self.stops.is_empty() {
+            return;
+        }
         let is_same = was.is_some() && self.stops.all().get(place).copied() == was;
         let stays = is_same || self.ledger.is(place, self.shown_classes());
         let place = if stays { place } else { self.shown_near(self.stops.stop_at(place)).unwrap_or(place) };
@@ -145,8 +191,10 @@ impl Run {
         run.scope = self.scope;
         run.auto_advance = self.auto_advance;
         run.land_on_best = self.land_on_best;
+        run.observed_only = self.observed_only;
         run.told = self.told.filter(|_| run.only_skipped_left().is_some());
         run.come_back(self.staged(), place);
+        run.changed.append(&mut self.changed);
         *self = run;
     }
 }

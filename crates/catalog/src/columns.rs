@@ -707,7 +707,7 @@ impl Columns {
         // photos a library lost their place; not in a library whose ids are far apart
         let filled = usize::try_from(span).unwrap_or(usize::MAX) <= cat.photos.len().saturating_mul(2).saturating_add(ROWS);
         let mut slots: Vec<(PhotoId, Option<&Photo>)> = Vec::with_capacity(cat.photos.len());
-        for (id, p) in &cat.photos {
+        for (id, p) in cat.photos.iter() {
             while filled && slots.last().is_some_and(|(last, _)| last.0 + 1 < id.0) {
                 let next = slots.last().map_or(id.0, |(last, _)| last.0 + 1);
                 slots.push((PhotoId(next), None));
@@ -1058,7 +1058,7 @@ impl Kept {
 
     /// Bring the rows of the photos an op touched up to date with `photos`. Gives the photos that are paired otherwise now;
     /// `None` when that is not known, as the columns have to be made anew.
-    pub(crate) fn settle(&mut self, photos: &std::collections::BTreeMap<PhotoId, Arc<Photo>>) -> Option<Vec<PhotoId>> {
+    pub(crate) fn settle(&mut self, photos: &crate::photo_map::PhotoMap) -> Option<Vec<PhotoId>> {
         let mut paired = Vec::new();
         for id in std::mem::take(&mut self.stale) {
             let columns = self.columns.get_mut()?;

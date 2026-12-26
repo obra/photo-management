@@ -643,7 +643,7 @@ fn a_clusters_hover_card_steps_through_its_photos() {
     let (mut h, ids) = demo();
     h.app.run("photo.setGps", json!({"ids": &ids[..3], "lat": 46.2, "lon": 6.15})).unwrap();
     view(&mut h, 46.2, 6.15, 8.0);
-    let selected = h.app.session.selection.ids.clone();
+    let selected = h.app.session.selection.ids.to_vec();
     let pin = xy(&pin_of(&state(&mut h), ids[0]));
     h.app.synthetic.push(egui::Event::PointerMoved(pin));
     frames(&mut h, 3);

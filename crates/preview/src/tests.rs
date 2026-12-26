@@ -1161,3 +1161,28 @@ fn a_gate_that_closes_during_the_takeover_stops_it() {
     assert!(d.needs_tidying() && !dir.join("CACHEDIR.TAG").exists(), "not finished, so not marked as done");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_survey_can_read_legacy_thumbs_without_migration_or_cleanup() {
+    let dir = temp_dir("survey-read-only");
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    let good = Hash128(1);
+    let bad = Hash128(2);
+    let legacy = |key: Hash128| {
+        let hex = key.to_string();
+        dir.join(&hex[..2]).join(format!("{hex}.jpg"))
+    };
+    let good_path = legacy(good);
+    let bad_path = legacy(bad);
+    std::fs::create_dir_all(good_path.parent().unwrap()).unwrap();
+    std::fs::write(&good_path, encode_jpeg(&gradient(64, 32, 1)).unwrap()).unwrap();
+    std::fs::write(&bad_path, b"broken fixture").unwrap();
+    assert_eq!(cache.get_read_only(good).map(|p| (p.width, p.height)), Some((64, 32)));
+    assert!(cache.get_read_only(bad).is_none());
+    assert!(good_path.exists() && bad_path.exists());
+    assert!(!good_path.with_extension("lcthumb").exists());
+    assert!(!bad_path.with_extension("lcthumb").exists());
+    cache.retire();
+    assert!(cache.get_read_only(good).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -529,3 +529,179 @@ fn segmented_library_settings_survive_snapshot_and_reopen() {
     assert_eq!(*back.settings(), settings);
     assert_eq!(back.len(), 3);
 }
+
+#[test]
+fn a_backup_reuses_verified_segments_and_retains_the_earlier_point() {
+    let source = drive();
+    let mut backup = drive();
+    let (mut j, mut c, _) = open(&source);
+    change(&mut j, &mut c, spread(3));
+    let first = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    assert_eq!(first.photos, 3);
+    assert!(first.copied_segments >= 3);
+    assert_eq!(first.reused_segments, 0);
+    change(&mut j, &mut c, vec![Op::SetRating { id: PhotoId(1), rating: 4 }]);
+    let second = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    assert!(second.reused_segments >= 2);
+    let earlier = Journal::open_point(&mut backup, &first.point, &Arc::default()).unwrap();
+    let latest = Journal::open_point(&mut backup, &second.point, &Arc::default()).unwrap();
+    assert_eq!(earlier.photo(PhotoId(1)).unwrap().rating, 0);
+    assert_eq!(latest.photo(PhotoId(1)).unwrap().rating, 4);
+
+    let dst = drive();
+    let (mut target, empty, _) = open(&dst);
+    let restored = target.restore_catalog(&empty, latest).unwrap();
+    assert_eq!(restored.photo(PhotoId(1)).unwrap().rating, 4);
+    let kept = target.earlier_points().unwrap().into_iter().find(|p| p.kept).unwrap();
+    assert_eq!(kept.photos, 0, "even an empty pre-restore catalog is retained");
+    let undone = target.restore(&restored, &kept.name, &Arc::default()).unwrap();
+    assert!(undone.is_empty());
+}
+
+#[test]
+fn a_conflicting_backup_segment_is_refused_and_not_overwritten() {
+    let source = drive();
+    let mut backup = drive();
+    let (mut j, mut c, _) = open(&source);
+    change(&mut j, &mut c, spread(3));
+    let _ = j.backup_to(&c, &mut backup, &Arc::default()).unwrap();
+    let file = segment_files(&backup).into_iter().find(|n| n.contains("000000-")).unwrap();
+    backup.set(&file, b"do not overwrite".to_vec());
+    let points = Journal::points(&mut backup).unwrap().len();
+    assert!(j.backup_to(&c, &mut backup, &Arc::default()).is_err());
+    assert_eq!(Journal::points(&mut backup).unwrap().len(), points);
+    assert_eq!(backup.read(&file).unwrap().unwrap(), b"do not overwrite");
+}
+
+/// One replay record contains both the metadata edit and its desired XMP mirror.
+/// Coalescing changes the version; neither losing a receipt nor an obsolete
+/// completion can discard newer work. Compaction preserves the acknowledgement
+/// tombstone so a later edit never reuses the old version.
+#[test]
+fn xmp_intent_survives_replay_compaction_and_stale_ack() {
+    for files in [MemStore::new(), drive()] {
+        let (mut j, mut c, _) = open(&files);
+        let id = PhotoId(1);
+        change(&mut j, &mut c, vec![add(photo(id.0))]);
+        let first = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 2 }, first] }]);
+        assert_eq!(j.log_records(), 2);
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.photo(id).unwrap().rating, 2);
+        let v1 = c.xmp_pending(id).unwrap();
+        let next = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, next] }]);
+        let v2 = c.xmp_pending(id).unwrap();
+        assert!(v2 > v1);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v1)]);
+        assert_eq!(c.xmp_pending(id), Some(v2));
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.xmp_pending(id), Some(v2));
+        assert_eq!(c.photo(id).unwrap().rating, 4);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v2)]);
+        assert_eq!(c.xmp_pending(id), None);
+        j.snapshot(&c).unwrap();
+        drop(j);
+        let (mut j, mut c, _) = open(&files);
+        assert_eq!(c.xmp_pending(id), None);
+        let next = c.queue_xmp(id).unwrap();
+        change(&mut j, &mut c, vec![next]);
+        let v3 = c.xmp_pending(id).unwrap();
+        assert!(v3 > v2);
+        change(&mut j, &mut c, vec![Catalog::ack_xmp(id, v2)]);
+        assert_eq!(c.xmp_pending(id), Some(v3));
+    }
+}
+
+#[test]
+fn failed_metadata_batch_rolls_back_xmp_intent() {
+    let mut c = Catalog::new();
+    let id = PhotoId(1);
+    c.apply(add(photo(id.0))).unwrap();
+    let before = c.to_snapshot();
+    let queued = c.queue_xmp(id).unwrap();
+    let failed = c.apply(Op::Batch { ops: vec![queued, Op::SetRating { id, rating: 6 }] });
+    assert!(failed.is_err());
+    assert_eq!(c.xmp_pending(id), None);
+    assert_eq!(c.to_snapshot(), before);
+}
+
+/// User history contains only metadata. Its inverse cannot rewind an already
+/// published intent, so late receipts remain stale across ordinary undo/redo.
+#[test]
+fn xmp_generations_are_not_user_undo_history() {
+    let mut c = Catalog::new();
+    let id = PhotoId(1);
+    c.apply(add(photo(id.0))).unwrap();
+    let queued = c.queue_xmp(id).unwrap();
+    assert!(c.apply_new(Op::Batch { ops: vec![Op::SetRating { id, rating: 2 }, queued.clone()] }).is_err());
+    assert_eq!(c.photo(id).unwrap().rating, 0);
+    assert_eq!(c.xmp_pending(id), None);
+    let undo = c.apply_new(Op::SetRating { id, rating: 2 }).unwrap();
+    c.apply(queued).unwrap();
+    let v1 = c.xmp_pending(id).unwrap();
+    let redo = c.apply(undo).unwrap();
+    let new_intent = c.queue_xmp(id).unwrap();
+    c.apply(new_intent).unwrap();
+    let v2 = c.xmp_pending(id).unwrap();
+    assert!(v2 > v1);
+    c.apply(Catalog::ack_xmp(id, v1)).unwrap();
+    assert_eq!(c.xmp_pending(id), Some(v2));
+    assert_eq!(c.photo(id).unwrap().rating, 0);
+    c.apply(redo).unwrap();
+    let new_intent = c.queue_xmp(id).unwrap();
+    c.apply(new_intent).unwrap();
+    let v3 = c.xmp_pending(id).unwrap();
+    assert!(v3 > v2);
+    c.apply(Catalog::ack_xmp(id, v2)).unwrap();
+    assert_eq!(c.xmp_pending(id), Some(v3));
+    assert_eq!(c.photo(id).unwrap().rating, 2);
+}
+
+/// An obsolete prepared queue operation is not an acknowledgement. If it
+/// cannot advance the generation, the enclosing metadata transaction fails
+/// and rolls back rather than changing metadata with no matching new intent.
+#[test]
+fn stale_xmp_queue_refuses_whole_metadata_transaction() {
+    let mut c = Catalog::new();
+    let id = PhotoId(1);
+    c.apply(add(photo(id.0))).unwrap();
+    let old = c.queue_xmp(id).unwrap();
+    c.apply(old.clone()).unwrap();
+    let current = c.xmp_pending(id);
+    assert!(c.apply(Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, old] }).is_err());
+    assert_eq!(c.photo(id).unwrap().rating, 0);
+    assert_eq!(c.xmp_pending(id), current);
+}
+
+/// Restoring an earlier catalog changes catalog metadata, not originals.
+/// Old automatic-write requests cannot be resurrected or reuse a newer receipt.
+#[test]
+fn restoring_a_point_retires_historical_xmp_requests_without_generation_reuse() {
+    let files = drive();
+    let (mut j, mut c, _) = open(&files);
+    let id = PhotoId(1);
+    change(&mut j, &mut c, vec![add(photo(id.0))]);
+    let first = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 2 }, first] }]);
+    j.snapshot(&c).unwrap();
+    let point = j.earlier_points().unwrap().first().unwrap().name.clone();
+    let second = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, second] }]);
+    let latest = c.xmp_pending(id).unwrap();
+    let restored = j.restore(&c, &point, &Arc::default()).unwrap();
+    assert_eq!(restored.photo(id).unwrap().rating, 2);
+    assert_eq!(restored.xmp_pending(id), None);
+    drop(j);
+    let (mut j, mut c, _) = open(&files);
+    assert_eq!(c.xmp_pending(id), None);
+    let next = c.queue_xmp(id).unwrap();
+    change(&mut j, &mut c, vec![next]);
+    let new = c.xmp_pending(id).unwrap();
+    assert!(new > latest);
+    change(&mut j, &mut c, vec![Catalog::ack_xmp(id, latest)]);
+    assert_eq!(c.xmp_pending(id), Some(new));
+}

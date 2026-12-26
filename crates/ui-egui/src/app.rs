@@ -84,9 +84,11 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        session.set_async_views(true);
         Self {
             session,
             ui: UiState::default(),
+            cull_view: Default::default(),
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),
@@ -129,7 +131,7 @@ impl LightcraftApp {
             max_texture_side: MAX_TEXTURE_SIDE,
             clock: AppClock::new(),
             accesskit_language: None,
-            selection_seen: (0, 0),
+            selection_seen: (Default::default(), None, 0),
             slideshow_hidden_at: None,
             slideshow_auto_paused: false,
             dropped_files: vec![],
@@ -217,6 +219,10 @@ impl LightcraftApp {
             sync_owns_changes: false,
             sync_run: None,
             lightroom: None,
+            import_shell: crate::import_shell::State::default(),
+            shell_nav: crate::shell_nav::State::default(),
+            archive_ui: crate::archive_ui::State::default(),
+            search_assist: crate::search_assist::State::default(),
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
             other_drives_waiting_in: 0,
@@ -377,7 +383,12 @@ impl LightcraftApp {
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
+        let source_before = self.session.source;
+        let pairs_before = self.session.catalog.settings().pairs;
         let r = self.run_command(id, params);
+        if source_before != self.session.source || pairs_before != self.session.catalog.settings().pairs {
+            crate::shell_nav::source_changed(self);
+        }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -427,11 +438,22 @@ impl LightcraftApp {
     /// back as two. Each command and each finished UI pass looks at the selection.
     pub(crate) fn selection_changes(&mut self) -> u64 {
         let s = &self.session.selection;
-        let key = if s.ids.is_empty() { crate::key_of(s.active.as_slice()) } else { crate::key_of(s.ids.as_slice()) };
-        if key != self.selection_seen.0 {
-            self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
+        let fallback = if s.ids.is_empty() { s.active } else { None };
+        if s.ids.generation() != self.selection_seen.0.generation() || fallback != self.selection_seen.1 {
+            let old = if self.selection_seen.0.is_empty() { self.selection_seen.1.as_slice() } else { self.selection_seen.0.as_slice() };
+            let current = if s.ids.is_empty() { fallback.as_slice() } else { s.ids.as_slice() };
+            if old != current {
+                self.selection_seen.2 = self.selection_seen.2.wrapping_add(1);
+            }
+            self.selection_seen.0 = s.ids.clone();
+            self.selection_seen.1 = fallback;
         }
-        self.selection_seen.1
+        self.selection_seen.2
+    }
+
+    /// A cell's selection state now uses the engine's ordered-set lookup.
+    pub(crate) fn selection_state(&self, id: lightcraft_catalog::PhotoId) -> lightcraft_engine::SelectionState {
+        self.session.selection.state_of(id)
     }
 
     // Two commands between frames can remove a face and put an identical
@@ -598,6 +620,7 @@ impl LightcraftApp {
             }
         }
         self.after_command(id, &params, &r);
+        crate::import_shell::command_completed(self, id);
         if r.is_ok()
             && let Some(targets) = cull_targets
             && let Some((text, color)) = cull_toast::feedback(self, id, &params, &targets)

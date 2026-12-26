@@ -219,6 +219,16 @@ impl DiskCache {
         }
     }
 
+    /// Inspect a legacy cache entry without migration, touching access dates, or removing damaged entries.
+    pub fn get_read_only(&self, key: Hash128) -> Option<Rgba8> {
+        let p = self.path(key);
+        if !p.parent().is_some_and(is_real_dir) {
+            return None;
+        }
+        let entry = read_regular(&p).or_else(|_| read_regular(&self.named(key, OLD_EXT))).ok()?;
+        decode_jpeg(&entry.bytes)
+    }
+
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
         let Some((p, Entry { file, bytes })) = self.read(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);

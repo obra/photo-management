@@ -88,6 +88,8 @@ pub(crate) struct Ingest {
     pub arrivals: Arrivals,
     disk: Arc<dyn disk::Disk>,
     patience: lanes::Patience,
+    /// Finished ingest root hints are stable until that import is retried or a library changes.
+    archive_roots: std::collections::BTreeMap<u32, ArchiveMarks>,
 }
 
 impl Default for Ingest {
@@ -101,6 +103,7 @@ impl Default for Ingest {
             arrivals: Arrivals::default(),
             disk: Arc::new(disk::Files::default()),
             patience: lanes::Patience::default(),
+            archive_roots: Default::default(),
         }
     }
 }
@@ -117,6 +120,7 @@ fn follow_library(s: &mut Session) {
     s.ingest.next.clear();
     s.ingest.last = None;
     s.ingest.arrivals.end();
+    s.ingest.archive_roots.clear();
 }
 
 /// A library was opened.
@@ -173,6 +177,7 @@ fn begin(s: &mut Session, ledger: Ledger, again: bool) -> Result<()> {
         return Err(EngineError::Other("this import record predates durable drive identities; choose its folders again instead of resuming".into()));
     }
     let id = ledger.account.asked.id;
+    s.ingest.archive_roots.remove(&id);
     let setup = Setup { disk: Arc::clone(&s.ingest.disk), patience: s.ingest.patience, again };
     undo::begin(s, id)?;
     s.ingest.run = Some(Run::begin(s, ledger, setup)?);
@@ -347,6 +352,59 @@ pub fn state(s: &mut Session) -> Value {
     out
 }
 
+/// Read-only archive identity hints, scoped to the import that produced a photo.
+#[derive(Clone)]
+pub(crate) struct ArchiveMarks {
+    pub stamp: String,
+    pub roots: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks(s: &mut Session) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    let ids: std::collections::BTreeSet<_> = s.catalog.photos().filter_map(|p| p.ingest).collect();
+    archive_marks_for(s, ids)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks_for(s: &mut Session, ids: std::collections::BTreeSet<u32>) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    follow_library(s);
+    ids.into_iter()
+        .filter_map(|id| {
+            if let Some(run) = s.ingest.run.as_ref().filter(|r| r.id == id) {
+                let account = run.account();
+                return Some((id, ArchiveMarks { stamp: account.asked.stamp.clone(), roots: account.roots.clone() }));
+            }
+            if let Some(cached) = s.ingest.archive_roots.get(&id) {
+                return Some((id, cached.clone()));
+            }
+            let a = account(s, id).ok()?;
+            let mark = ArchiveMarks { stamp: a.asked.stamp, roots: a.roots };
+            if a.status == Status::Finished || a.status == Status::Undone {
+                s.ingest.archive_roots.insert(id, mark.clone());
+            }
+            Some((id, mark))
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_disk(s: &Session) -> Arc<dyn disk::Disk> {
+    Arc::clone(&s.ingest.disk)
+}
+
+/// Read persisted root marks from a captured native library on an inventory worker.
+/// No mutable Session, catalog, or import ledger is handed to the worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn archive_marks_on_disk(dir: &std::path::Path, ids: std::collections::BTreeSet<u32>) -> std::collections::BTreeMap<u32, ArchiveMarks> {
+    let shelf = Shelf::of(Some(dir));
+    ids.into_iter()
+        .filter_map(|id| {
+            let ledger = shelf.open(id).ok()?;
+            Some((id, ArchiveMarks { stamp: ledger.account.asked.stamp, roots: ledger.account.roots }))
+        })
+        .collect()
+}
+
 /// Every import of the library, the latest first.
 pub fn sessions(s: &mut Session) -> Vec<Value> {
     follow_library(s);
@@ -377,6 +435,52 @@ pub fn report(s: &mut Session, id: u32, format: Format) -> Result<Value> {
     let account = account(s, id)?;
     let summary = summary(s, &account);
     Ok(report::write(&account, summary, format))
+}
+
+/// Read history off the owner thread; a running import contributes only its
+/// current in-memory summary, not a scan or a clone of its full ledger.
+pub fn sessions_job(s: &mut Session) -> impl FnOnce() -> Vec<Value> + Send + use<> {
+    follow_library(s);
+    let shelf = s.ingest.shelf.clone();
+    let active = s.ingest.run.as_ref().map(|r| (r.id, r.account().summary()));
+    move || {
+        shelf
+            .ids()
+            .into_iter()
+            .rev()
+            .filter_map(|id| {
+                if let Some((running, summary)) = &active
+                    && *running == id
+                {
+                    return Some(summary.clone());
+                }
+                let account = shelf.open(id).ok()?.account;
+                let mut out = account.summary();
+                if account.status == Status::Running {
+                    out["status"] = json!(Status::Interrupted);
+                }
+                Some(out)
+            })
+            .collect()
+    }
+}
+
+/// Read a completed/interrupted receipt off the owner thread. The active
+/// import's progress is provided by state; do not clone its unbounded account.
+pub fn receipt_job(s: &mut Session, id: u32) -> Result<impl FnOnce() -> Result<Value> + Send + use<>> {
+    follow_library(s);
+    if s.ingest.run.as_ref().is_some_and(|r| r.id == id) {
+        return Err(EngineError::Other("the import is still running; its receipt is available when it stops".into()));
+    }
+    let shelf = s.ingest.shelf.clone();
+    Ok(move || {
+        let account = shelf.open(id).map_err(no_record)?.account;
+        let mut summary = account.summary();
+        if account.status == Status::Running {
+            summary["status"] = json!(Status::Interrupted);
+        }
+        Ok(report::write(&account, summary, Format::default()))
+    })
 }
 
 #[cfg(test)]

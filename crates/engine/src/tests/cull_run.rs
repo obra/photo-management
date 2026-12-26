@@ -1,0 +1,554 @@
+//! Registered culling commands: only explicit decisions affect the catalog.
+use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
+use serde_json::{Value, json};
+
+use crate::Session;
+
+fn add(s: &mut Session, n: usize, when: &str) -> PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let name = format!("IMG_{n:04}.jpg");
+    let mut photo = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, &name, "JPEG", 40, 30, when);
+    photo.captured = Some(when.into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+fn fixture() -> (Session, [PhotoId; 4]) {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:01");
+    let c = add(&mut s, 3, "2026-05-01T10:00:02");
+    let d = add(&mut s, 4, "2026-05-01T11:00:00");
+    assert_eq!(s.catalog.stops().frames(0), &[a.0, b.0, c.0]);
+    (s, [a, b, c, d])
+}
+
+fn call(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+}
+
+fn flag(s: &Session, id: PhotoId) -> Flag {
+    s.catalog.photo(id).unwrap().flag
+}
+
+#[test]
+fn return_keeps_the_seen_frame_and_only_rejects_visible_undecided_siblings() {
+    let (mut s, [a, b, c, d]) = fixture();
+    s.catalog.apply(Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,d.0]}));
+    assert_eq!(state["photo"], a.0);
+    let count = s.commits();
+    assert!(s.execute("cull.commit", &json!({"photo":c.0})).is_err());
+    assert_eq!(s.commits(), count);
+    let result = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(result["photo"], d.0);
+    assert_eq!(result["kept"], a.0);
+    assert_eq!(result["leftOut"], json!([c.0]));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::Pick, Flag::Pick, Flag::None, Flag::None]);
+    assert_eq!(s.commits(), count + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(flag(&s, a), Flag::None);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], a.0);
+    call(&mut s, "edit.redo", json!({}));
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], d.0);
+}
+
+#[test]
+fn picks_and_rejects_are_synced_and_frozen_membership_does_not_include_new_photos() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let later = add(&mut s, 5, "2026-05-01T11:00:01");
+    s.commit("elsewhere", Op::SetFlag { id: b, flag: Flag::Reject }).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["counts"]["photos"], 4);
+    assert_eq!(state["counts"]["rejected"], 1);
+    let r = call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!(r["rejected"], json!([c.0]));
+    assert_eq!(flag(&s, b), Flag::Reject);
+    assert_eq!(flag(&s, c), Flag::Reject);
+    assert_eq!(flag(&s, later), Flag::None);
+    assert_eq!(s.catalog.photo(d).unwrap().flag, Flag::None);
+}
+
+#[test]
+fn a_scope_with_no_shown_frames_cannot_change_a_flag() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let state = call(&mut s, "cull.scope", json!({"scope":"picks"}));
+    assert_eq!(state["photo"], Value::Null);
+    let commits = s.commits();
+    assert!(s.execute("cull.commit", &json!({"photo":a.0})).is_err());
+    assert!(s.execute("cull.reject", &json!({})).is_err());
+    assert_eq!(s.commits(), commits);
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+#[test]
+fn review_board_only_commits_rows_that_are_fully_seen_and_current() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let board = call(&mut s, "cull.board", json!({"rows":2}));
+    assert_eq!(board["rows"][0]["frames"], json!([a.0, b.0, c.0]));
+    let choose = json!({"rows":[{"stop":0,"keep":[a.0]}]});
+    assert!(s.execute("cull.boardCommit", &choose).is_err());
+    assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":[a.0,b.0]})).is_err());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":[a.0,b.0,c.0]}));
+    s.commit("elsewhere", Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    assert!(s.execute("cull.boardCommit", &choose).is_err());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":[a.0,b.0,c.0]}));
+    let before = s.commits();
+    call(&mut s, "cull.boardCommit", choose);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::Pick, Flag::Pick, Flag::Reject, Flag::None]);
+    assert_eq!(s.commits(), before + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None, Flag::Pick, Flag::None]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_run_resumes_its_frozen_stops_and_place_after_reopening() {
+    let root = std::env::temp_dir().join(format!("teststrip-cull-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (a, b, c, d);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&root, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T10:00:01");
+        c = add_persisted(&mut s, 3, "2026-05-01T10:00:02");
+        d = add_persisted(&mut s, 4, "2026-05-01T11:00:00");
+        s.persist().unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+        call(&mut s, "cull.skip", json!({}));
+        call(&mut s, "cull.commit", json!({"photo":b.0}));
+        // Outside edit changes partition but must not reshape the active run.
+        s.commit("split elsewhere", Op::SetStopHint { id: c, hint: lightcraft_catalog::StopHint::Break }).unwrap();
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&root, false).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["photo"], d.0);
+    assert_eq!(state["counts"]["photos"], 4);
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0, b.0, c.0]);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::Reject, Flag::Pick, Flag::Reject]);
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn add_persisted(s: &mut Session, n: usize, when: &str) -> PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let name = format!("IMG_{n:04}.jpg");
+    let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, &name, "JPEG", 40, 30, when);
+    p.captured = Some(when.into());
+    s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+#[test]
+fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
+    let (mut s, [a, b, c, d]) = fixture();
+    s.commit("pick elsewhere", Op::SetFlag { id: d, flag: Flag::Pick }).unwrap();
+    let summary = call(&mut s, "backlog.summary", json!({}));
+    assert_eq!(summary["undecided"], 3);
+    let result = call(&mut s, "backlog.sitting", json!({"minutes":1}));
+    assert_eq!(result["sitting"]["photos"], 3);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+#[test]
+fn undoing_a_deleted_member_restores_it_but_never_admits_a_new_photo() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    s.commit("remove elsewhere", Op::RemovePhoto { id: b }).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 3);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["photos"], 4);
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0, b.0, c.0]);
+}
+
+#[test]
+fn a_hand_split_is_part_of_the_undo_gesture() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    call(&mut s, "cull.splitStack", json!({"photo":b.0}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0, b.0, c.0]);
+    call(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &[a.0]);
+}
+
+#[test]
+fn a_stale_run_token_cannot_decide_even_the_same_photo_id() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let old = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let new = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"restart":true}));
+    assert_ne!(old["run"], new["run"]);
+    let params = json!({"run":old["run"],"photo":a.0});
+    assert!(s.execute("cull.commit", &params).is_err());
+    assert_eq!(flag(&s, a), Flag::None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn survey_fixture(tag: &str) -> (Session, [PhotoId; 3], std::path::PathBuf) {
+    let dir = crate::tests_xmp::temp_dir(tag);
+    let mut s = Session::new().with_fs();
+    let (w, h) = (1728, 1152);
+    let sharp = lightcraft_scenes::render_srgb_linear(lightcraft_scenes::Kind::MistyForest, 17, w, h);
+    let ids = std::array::from_fn(|i| {
+        let img = match i {
+            0 => sharp.clone(),
+            1 => lightcraft_raster::blur::gaussian(&sharp, 5.0),
+            _ => lightcraft_raster::blur::gaussian(&sharp, 9.0),
+        }
+        .to_srgb8();
+        let name = format!("IMG_{i:04}.jpg");
+        let path = dir.join(&name);
+        std::fs::write(&path, lightcraft_preview::encode_jpeg(&img).unwrap()).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let time = format!("2026-05-01T10:00:0{i}");
+        let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, &name, "JPEG", w as u32, h as u32, &time);
+        p.captured = Some(time);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    });
+    assert_eq!(s.catalog.stops().frames(0), &ids.map(|id| id.0));
+    (s, ids, dir)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn await_pictures(s: &mut Session, ids: &[PhotoId]) {
+    let start = std::time::Instant::now();
+    loop {
+        s.cull_survey_tick(&[], false, 3);
+        if ids.iter().all(|&id| s.cull_picture(id, 2048).is_some_and(|pic| pic.quality != crate::survey::Quality::StandIn)) && !s.survey_comparing() {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 90, "survey did not deliver the required decision-quality pictures");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn ack(s: &mut Session, id: PhotoId, state: &Value) {
+    let stamp = s.cull_picture(id, 2048).unwrap().stamp.to_string();
+    call(s, "cull.presented", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":id.0,"stamp":stamp}));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-present");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
+    assert_eq!(state["observedOnly"], true);
+    assert_eq!(state["counts"]["neverSeen"], 3);
+    let first = PhotoId(state["photo"].as_u64().unwrap());
+    let gate = json!({"photo":first.0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    let before = s.commits();
+    assert!(s.execute("cull.commit", &gate).is_err());
+    assert_eq!(s.commits(), before);
+    await_pictures(&mut s, &ids);
+    assert!(ids.iter().all(|&id| s.cull_traits(id).is_some()));
+    assert!(ids.iter().all(|&id| !s.cull_run.as_ref().unwrap().run().is_seen(id.0)), "prefetch and recommendations are not presentation");
+    let survey = call(&mut s, "cull.survey", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"]}));
+    let verdict: lightcraft_reads::Verdict = serde_json::from_value(survey["verdict"].clone()).unwrap();
+    if let lightcraft_reads::Best::Clear(i) = verdict.best {
+        if matches!(verdict.reason, lightcraft_reads::Reason::Sharper { .. } | lightcraft_reads::Reason::OthersHaveIssues { .. }) {
+            assert_eq!(survey["recommended"], ids[i].0);
+        }
+    } else {
+        assert!(survey["recommended"].is_null());
+    }
+    assert_eq!(s.commits(), before, "warming, judging and recommendations write no user decisions");
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    let stamp = s.cull_picture(first, 2048).unwrap().stamp.to_string();
+    let wrong = json!({"run":0,"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":stamp});
+    assert!(s.execute("cull.presented", &wrong).is_err());
+    let invalid =
+        json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":"00000000000000000000000000000000"});
+    assert!(s.execute("cull.presented", &invalid).is_err());
+    let thumb = s.cull_picture(first, 256).unwrap();
+    assert_eq!(thumb.quality, crate::survey::Quality::StandIn);
+    let stand_in = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":thumb.stamp.to_string()});
+    assert!(
+        s.execute("cull.presented", &stand_in).is_err(),
+        "a stand-in cannot be confirmed merely because a decision image later entered the cache"
+    );
+    ack(&mut s, first, &state);
+    assert!(s.cull_seen_decision(first));
+    assert!(s.cull_run.as_ref().unwrap().run().is_seen(first.0));
+    let mut settings = s.catalog.photo(first).unwrap().develop.clone();
+    std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
+    s.commit("Edit before deciding", Op::SetDevelop { id: first, settings, label: "Rotate".into(), edited: Some("2026-05-01T10:01:00".into()) })
+        .unwrap();
+    assert!(!s.cull_seen_decision(first));
+    let stale = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":first.0,"stamp":stamp});
+    assert!(s.execute("cull.presented", &stale).is_err());
+    let edited = s.commits();
+    assert!(s.execute("cull.commit", &gate).is_err());
+    assert_eq!(s.commits(), edited);
+    await_pictures(&mut s, &ids);
+    ack(&mut s, first, &state);
+    call(&mut s, "cull.commit", gate);
+    assert_eq!(flag(&s, first), Flag::Pick);
+    assert_eq!(s.commits(), edited + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_quality_requires_every_frame_and_rechecks_an_edited_frame() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-board");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
+    await_pictures(&mut s, &ids);
+    call(&mut s, "cull.board", json!({"rows":1}));
+    let row =
+        json!({"stop":0,"frames":ids.map(|id|id.0),"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    ack(&mut s, ids[0], &state);
+    assert!(s.execute("cull.boardSeen", &row).is_err());
+    ack(&mut s, ids[1], &state);
+    ack(&mut s, ids[2], &state);
+    call(&mut s, "cull.boardSeen", row);
+    let mut settings = s.catalog.photo(ids[1]).unwrap().develop.clone();
+    std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
+    s.commit("Edited board", Op::SetDevelop { id: ids[1], settings, label: "Rotate".into(), edited: None }).unwrap();
+    let count = s.commits();
+    let choice = json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    assert!(s.execute("cull.boardCommit", &choice).is_err());
+    assert_eq!(s.commits(), count);
+    assert!(ids.iter().all(|&id| flag(&s, id) == Flag::None));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_can_present_decided_context_in_undecided_scope() {
+    let (mut s, ids, dir) = survey_fixture("cull-survey-board-context");
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"observedOnly":true}));
+    call(&mut s, "cull.go", json!({"photo":ids[0].0}));
+    await_pictures(&mut s, &ids);
+    ack(&mut s, ids[0], &state);
+    // Observed runs require the same live run and library-generation tokens
+    // that the UI sends for a decision and a board presentation.
+    assert!(s.execute("cull.pick", &json!({"photo":ids[0].0})).is_err());
+    assert_eq!(flag(&s, ids[0]), Flag::None);
+    let pick = json!({"photo":ids[0].0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    call(&mut s, "cull.pick", pick);
+    assert_eq!(flag(&s, ids[0]), Flag::Pick);
+    call(&mut s, "cull.scope", json!({"scope":"undecided"}));
+    let board = call(&mut s, "cull.board", json!({"rows":1}));
+    assert_eq!(board["rows"][0]["frames"], json!(ids.map(|id| id.0)), "decided context remains in the row");
+    let count = s.commits();
+    for id in ids {
+        ack(&mut s, id, &state);
+    }
+    assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":ids.map(|id|id.0)})).is_err());
+    let seen =
+        json!({"stop":0,"frames":ids.map(|id|id.0),"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
+    call(&mut s, "cull.boardSeen", seen);
+    assert_eq!(s.commits(), count, "presentation does not create a decision");
+    assert_eq!([flag(&s, ids[0]), flag(&s, ids[1]), flag(&s, ids[2])], [Flag::Pick, Flag::None, Flag::None]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The source lens freezes all filtered frames before folding; a retained
+/// selection cannot add a hidden frame or silently narrow a source-only run.
+#[test]
+fn source_only_run_includes_matching_folded_frames_not_hidden_selection() {
+    let (mut s, [a, b, c, d]) = fixture();
+    for id in [a, b, d] {
+        s.catalog.apply(Op::SetRating { id, rating: 5 }).unwrap();
+    }
+    call(&mut s, "library.filter", json!({"rating":5,"wait":true}));
+    call(&mut s, "library.stopCollapsed", json!({"id":a.0,"collapsed":true}));
+    assert_eq!(s.visible().len(), 2);
+    s.selection = crate::Selection::new(vec![a, c], Some(a));
+    assert!(s.execute("cull.start", &json!({"sourceOnly":true,"ids":[c.0]})).is_err());
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"sourceOnly":true,"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["photo"], a.0);
+    assert_eq!(s.commits(), before);
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+    let account = call(&mut s, "library.account", json!({}));
+    assert_eq!(account["hiddenByFilters"], 1);
+    assert_eq!(account["skippedInRun"], 0);
+    call(&mut s, "cull.skip", json!({}));
+    // Skip changes no catalog revision; the account's cached counts must still
+    // reflect the live run cursor rather than a cached skipped value.
+    assert_eq!(call(&mut s, "library.account", json!({}))["skippedInRun"], 1);
+    assert_eq!(s.commits(), before);
+    let result = call(&mut s, "cull.commit", json!({"photo":b.0}));
+    assert_eq!(result["leftOut"], json!([c.0]));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::Reject, Flag::Pick, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+/// The same implicit source can be changing on a worker. A stale grid gesture
+/// must not act on its retained selection, while the explicitly requested run
+/// waits for the new source to settle before freezing any member.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn source_only_run_waits_for_pending_query_without_stale_flags() {
+    let (mut s, [a, b, c, d]) = fixture();
+    s.catalog.apply(Op::SetRating { id: d, rating: 5 }).unwrap();
+    s.selection = crate::Selection::single(a);
+    assert_eq!(s.visible().len(), 4);
+    s.async_view_min = 1;
+    s.set_async_views(true);
+    let pending = call(&mut s, "library.filter", json!({"rating":5,"wait":false}));
+    assert_eq!(pending["updating"], true);
+    assert_eq!(pending["count"], 4);
+    assert!(s.execute("photo.reject", &json!({})).is_err());
+    let state = call(&mut s, "cull.start", json!({"sourceOnly":true,"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(state["photo"], d.0);
+    assert!(!s.view_updating());
+    assert!([a, b, c, d].iter().all(|&id| flag(&s, id) == Flag::None));
+}
+
+/// Both grid and run use the same exposure lead, preserving discrepant
+/// companion ratings on undo and mirroring an explicit cull decision once.
+#[test]
+fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let mut s = Session::new();
+    let raw = s.catalog.alloc_photo_id();
+    let jpeg = s.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, rating| {
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, name, format, 6000, 4000, "2026-05-01T10:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        p.rating = rating;
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "IMG_0001.NEF", "NEF", MediaKind::Raw, 2)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "IMG_0001.JPG", "JPEG", MediaKind::Image, 4)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(s.visible(), &[raw]);
+    s.selection = crate::Selection::new(vec![raw, jpeg], Some(raw));
+    call(&mut s, "photo.rate", json!({"rating":3}));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(s.commits(), before);
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    call(&mut s, "cull.commit", json!({"photo":raw.0}));
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::Pick, Flag::Pick));
+    assert_eq!(s.commits(), before + 1);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+}
+
+#[test]
+fn board_manual_keeps_do_not_write_flags_before_commit() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    call(&mut s, "cull.board", json!({}));
+    let count = s.commits();
+    let r = call(&mut s, "cull.boardKeepOnly", json!({"photo":b.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0]));
+    assert_eq!(r["rows"][0]["chosen"], true);
+    let r = call(&mut s, "cull.boardToggle", json!({"photo":c.0}));
+    assert_eq!(r["rows"][0]["keep"], json!([b.0, c.0]));
+    assert!(s.execute("cull.boardToggle", &json!({"photo":d.0})).is_err());
+    assert_eq!(s.commits(), count);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None; 3]);
+}
+
+#[test]
+fn end_card_left_scope_excludes_unseen_and_skipped() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    // a is seen but undecided; b is skipped; d is never seen.
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    call(&mut s, "cull.skip", json!({}));
+    let r = call(&mut s, "cull.scope", json!({"scope":"left","fromStart":true}));
+    assert_eq!(r["photo"], a.0);
+    assert_eq!(r["shown"], 2); // a and the frame skip landed on, c
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(b.0));
+    assert!(s.cull_run.as_ref().unwrap().run().shows(c.0));
+    assert!(!s.cull_run.as_ref().unwrap().run().shows(d.0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_checkpoint_ahead_of_the_catalog_revisits_open_photos_without_inventing_flags() {
+    let dir = crate::tests::TestDir::new("cull-ahead-of-catalog");
+    let (a, b, serial);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T11:00:00");
+        s.persist().unwrap();
+        let start = call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+        serial = start["run"].as_u64().unwrap();
+        call(&mut s, "cull.skip", json!({}));
+        assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], b.0);
+        s.close_library().unwrap();
+    }
+    // A genuine no-flag skip leaves the cursor advanced, and is durable on its own.
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        let current = call(&mut s, "cull.state", json!({}));
+        assert_eq!(current["photo"], b.0);
+        assert_eq!(current["counts"]["skipped"], 1);
+        s.close_library().unwrap();
+    }
+    // Emulate a run checkpoint from a journal sequence not present after recovery.
+    let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["catalog_sequence"] = json!(u64::MAX);
+    lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let recovered = call(&mut s, "cull.state", json!({}));
+    assert_eq!(recovered["scope"], "undecided");
+    assert_eq!(recovered["counts"]["skipped"], 1, "the intentional skip remains recorded");
+    assert_eq!(recovered["photo"], a.0, "revisit the open membership from the start");
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None; 2]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unsavable_cull_place_does_not_prevent_the_catalog_from_saving() {
+    let dir = crate::tests::TestDir::new("cull-place-unsavable");
+    let a;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        s.persist().unwrap();
+        // Deliberately make optional cull metadata unwritable, not the catalog.
+        std::fs::write(dir.join("cull-runs"), "not a directory").unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0]}));
+        s.commit("pick", Op::SetFlag { id: a, flag: Flag::Pick }).unwrap();
+        assert!(s.close_library().is_err(), "the optional place failure is still reported");
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(flag(&s, a), Flag::Pick, "catalog decisions survived the run-only writer failure");
+    assert!(s.cull_run.is_none(), "a damaged optional run must not prevent the library reopening");
+    s.close_library().unwrap();
+}

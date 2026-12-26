@@ -59,6 +59,12 @@ pub fn no_photos_body(keymap: &Keymap, mac: bool) -> String {
 }
 
 const IMPORT_PHOTOS: EmptyAction = EmptyAction { command: "file.addPhotos", label: "Import Photos…", widget: "button:emptyImportPhotos" };
+const ADD_IN_PLACE: EmptyAction =
+    EmptyAction { command: "file.addInPlaceFolder", label: "Add Folders in Place…", widget: "button:emptyAddInPlace" };
+const OLD_TESTSTRIP: EmptyAction =
+    EmptyAction { command: "file.importTeststrip", label: "Import Earlier Teststrip Library…", widget: "button:emptyOldTeststrip" };
+const OPEN_LIBRARY: EmptyAction = EmptyAction { command: "app.openLibrary", label: "Open an Existing Library…", widget: "button:emptyOpenLibrary" };
+const IMPORT_CARD: EmptyAction = EmptyAction { command: "file.addFromDevice", label: "Import from a Card…", widget: "button:emptyImportCard" };
 const IMPORT_LIGHTROOM: EmptyAction =
     EmptyAction { command: "file.importLightroom", label: "Import Lightroom Catalog…", widget: "button:emptyImportLightroom" };
 
@@ -66,14 +72,18 @@ const IMPORT_LIGHTROOM: EmptyAction =
 /// menu item does; a refusal shows as a toast.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // the browser build can't read a Lightroom catalog from disk: only offer what works there
-    let actions: &[EmptyAction] = if cfg!(target_arch = "wasm32") { &[IMPORT_PHOTOS] } else { &[IMPORT_PHOTOS, IMPORT_LIGHTROOM] };
+    let actions: &[EmptyAction] = if cfg!(target_arch = "wasm32") {
+        &[IMPORT_PHOTOS]
+    } else {
+        &[ADD_IN_PLACE, IMPORT_CARD, OPEN_LIBRARY, OLD_TESTSTRIP, IMPORT_PHOTOS, IMPORT_LIGHTROOM]
+    };
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let hint = hint(&app.ui.settings.keymap, mac);
     let clicked = super::empty_state(
         ui,
         rect,
-        "Your library is empty",
-        "Photos you import show up here. Nothing is copied or moved unless you choose to.",
+        "Where are your photos?",
+        "Add folders where they are, import files from a card, or bring over an earlier catalog. Nothing is copied or moved unless you choose to.",
         actions,
         Some(&hint),
     );
