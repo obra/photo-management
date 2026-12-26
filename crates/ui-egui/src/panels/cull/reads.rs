@@ -108,10 +108,8 @@ fn indicator(t: Tokens, cue: Cue) -> Color32 {
 
 fn section(ui: &mut Ui, text: &str, right: Option<String>) {
     let t = Tokens::get(ui.ctx());
-    // A nested right-to-left layout in a horizontal row can expand to the entire
-    // available width *after* the heading. On a right-anchored Panel egui clamps
-    // that overflow against the wrong edge, so the photo stage covers the rail.
-    // Keep both labels in one bounded, wrapping row instead.
+    // Keep both heading labels in a wrapping row, without a greedy nested
+    // right-to-left layout that may enlarge the inspector's measured content.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(tr(text)).small().strong().color(t.text_label));
         if let Some(right) = right {
@@ -369,6 +367,17 @@ fn exposure_files(app: &LightcraftApp, ui: &mut Ui, id: PhotoId) {
 }
 
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    // egui's exact-size right panel has already reserved the inspector width and
+    // cross-axis height. A child layout may need more space (face cards, translated
+    // labels, or scrollbars), but it must not inflate the parent's measured frame:
+    // that would move the right panel's inner edge and let CentralPanel cover it.
+    let bounds = ui.available_rect_before_wrap();
+    let mut content = ui.new_child(egui::UiBuilder::new().id_salt("cull-reads-content").max_rect(bounds));
+    content.shrink_clip_rect(bounds);
+    show_content(app, &mut content, s);
+}
+
+fn show_content(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let id = PhotoId(s.target.photo);
     let read = app.run("reads.of", json!({"id":id.0})).unwrap_or_default();
     let summary = serde_json::from_value::<Summary>(read["summary"].clone()).ok();
