@@ -24,7 +24,9 @@ choose its recent run on main, and download the Linux x86-64 or macOS Apple sili
 No Intel Mac or Windows autobuilds are offered; source build support is unchanged.
 Extract the downloaded artifact ZIP, then the inner platform archive. These seven-day builds are experimental,
 not officially signed/notarized releases or installers. See [autobuilds](docs/autobuilds.md) for available
-platforms, font/HEIF limitations and how to try a disposable library safely.
+platforms, font/HEIF limitations and how to try a disposable library safely. For a first trial, from the extracted folder use
+`open -n "./Teststrip.app" --args --memory` on macOS or `./teststrip --memory` on Linux; a
+normal launch could open a previous catalog. Do not bypass OS security controls.
 
 ## Where it comes from
 
