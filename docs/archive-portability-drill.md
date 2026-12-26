@@ -53,3 +53,28 @@ With a distinct RAW+JPEG fixture and no unfinished Cull run, query `library.pair
 Release evidence: per-step command reports, semantic truth/disposition ledger, exact versions, screenshots of real imported/relocated fixtures and external-app observations (or explicit unrun labels). A fresh-restore pass proves recovery of the tested catalog fields only. An external interchange claim requires passing both directions on the stated versions; any missing leg remains an open post-alpha gate.
 
 Existing implementation references: [Lightroom catalog import](lightroom-catalog-import.md), [earlier Teststrip import](teststrip-import.md), [XMP sidecars](xmp-interop.md), [archive backup and identity limits](archive-next.md).
+
+## Executed disposable seed: 26 December 2026
+
+The private alpha's exact native CLI completed the reproducible
+`tools/portability_drill.py` seed twice, including the portable invocation below.
+Each run recorded 64/64 exact semantic assertions across 10 successful CLI batches.
+Two authored JPEGs and a virtual copy survive catalog-only backup, independent
+fresh-profile restore with all three original paths unavailable, explicit relinking,
+undo/redo and reopen. Field-level evidence includes distinct flags, ratings, labels,
+Unicode title and caption, hierarchical keywords, GPS, album membership, virtual copy
+identity, pairing setting and differing native exposure adjustments. Parent-only
+relink does not silently update a separately stored copy; the final explicit relink
+of that copy resolves the last missing reference. The script writes an explicit XMP
+packet for one 0-star picked fixture, independently parses rating=0, pick=1 and good=True,
+then reads it in a fresh Teststrip catalog and recovers the same decision.
+
+```sh
+python tools/portability_drill.py --cli /path/to/teststrip-cli --out /path/to/new-disposable-drill
+```
+
+This requires Python and Pillow, does not fetch data, and writes only new disposable
+fixtures, catalog/profile directories, and command and disposition logs. It proves
+this narrow seed, not external Lightroom/Swift semantics, complete original/sidecar
+backup, rendered develop equivalence, custom album order, real multi-drive recovery
+or all conflicts. The full matrix above remains the broader qualification plan.

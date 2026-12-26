@@ -143,3 +143,24 @@ A pre-presentation integration catalog benchmark executable ran on the Dot's Lin
 A separate 20,000-photo fixture sampled 100 actual AddPhoto log records during incremental import: average 3463.68 bytes per record, with the `develop` field taking about 2640 bytes (76.2%), meta 262 bytes and source 136 bytes. An analytical zlib level-1 + base64 envelope size estimate (90 bytes allowance for record metadata) averaged 1965.2 bytes, about 43.3% smaller, on an additional 100 synthetic records. No persistent encoding, schema, file, or recovery behavior was changed in this probe.
 
 Next controlled experiment: journal-only, self-contained compressed records using a versioned, bounded representation of the existing complete serialized op. Preserve every sequence number, newline boundary, existing record CRC, durable append and retry semantics. Keep old plaintext decoder and writer when a legacy format cannot be upgraded; a new encoding requires a durable new catalog format (after v1003) before the first such record, so old programs explicitly refuse rather than silently skip it. Reject unknown codec, excess decompressed size, truncated/overlong payload and invalid decoded op; do not conflate an unknown future op with a torn final append. Compare mixed real-shaped RAW/JPEG/default/custom develop data plus edited/legacy settings; report encode/decode CPU, actual writes, bounded replay and crash-tail safety before enabling. Avoid global DevelopSettings default elision because process defaults/version semantics and cached-preview keys must remain stable. A later versioned, immutable default template or fixed dictionary could be tested separately, without depending on an evolving runtime default or previous record. No new content digest is required.
+
+A second bounded 20,000-photo synthetic capture retained 5,834 actual AddPhoto bodies
+across sequence positions 1–17,708 (1.72 s capture; 20.14 MB retained).
+Three Python passes per codec, 250-record batches, all 17,502 semantic fixture
+round trips per encoding passed (70,008 total). Mean body bytes and median encode/decode
+throughput, excluding outer journal sequence/CRC:
+
+| Encoding (experimental, not persisted) | Bytes | Encode ops/s | Decode ops/s |
+|---|---:|---:|---:|
+| Plain JSON | 3,432 | 32,439 | 22,027 |
+| zlib level 1 envelope | 1,916 | 14,152 | 14,762 |
+| zlib level 3 envelope | 1,885 | 13,653 | 14,180 |
+| Frozen develop template reference, amortized template | 854 | 13,176 | 75,926 |
+
+The latter's observed 75.1% body-size saving is compelling, but all captured fixtures
+shared one synthetic default develop template. The implementation must not depend on
+the current runtime defaults or silently substitute a different edit. Python throughput
+is not a production Rust result; observed batch-normalized tail latency and real camera,
+edited/preset and migration cases need further study. No production journal format
+changed. Do not choose a codec until a diverse corpus and durable format/version,
+compatibility and recovery tests establish a safe, measured gain.
