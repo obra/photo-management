@@ -491,6 +491,7 @@ mod tests {
             Ok(rx)
         }));
         let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        h.view.ctx.enable_accesskit();
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "source:missing")));
         assert_eq!(h.request("ui.clickWidget", json!({"id":"source:missing"}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
@@ -506,6 +507,14 @@ mod tests {
         assert_eq!(source(&h.app, copy), old);
         assert!(!h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{independent}")));
         assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
+        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
+        assert!(h.view.ctx.content_rect().contains_rect(dialog), "review stays within compact viewport");
+        let tree = h.view.accesskit.as_ref().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label().is_some_and(|label| label.contains("same path")))
+        );
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false, "zero selections cannot apply");
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, copy), old);
