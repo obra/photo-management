@@ -1199,11 +1199,12 @@ fn preview_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let destination = lightcraft_sysmem::quiet_drive_errors(|| crate::import::copy_path_stamp(path))
         .ok_or_else(|| bad(C, "destination is not a regular file with qualified metadata (symlinks are refused)"))?;
-    let ids = s
-        .catalog
-        .bounded_exact_library_path(old_path, GROUP_RELINK_SCAN_LIMIT, GROUP_RELINK_LIMIT)
-        .filter(|ids| !ids.is_empty())
-        .ok_or_else(|| bad(C, "no matching records or the catalog/folder review bound is exceeded; use explicit single-photo relink"))?;
+    let ids = s.catalog.bounded_exact_library_path(old_path, GROUP_RELINK_SCAN_LIMIT, GROUP_RELINK_LIMIT).ok_or_else(|| {
+        bad(C, "grouped review is unavailable for a large cold catalog, oversized folder, or more than 128 records; use Locate Photo (photo.relink) for each intended record")
+    })?;
+    if ids.is_empty() {
+        return Err(bad(C, "no in-library records match the exact old path; use the recorded path from Missing Photos"));
+    }
     let records: Vec<_> = ids
         .iter()
         .filter_map(|id| s.catalog.photo(*id))
