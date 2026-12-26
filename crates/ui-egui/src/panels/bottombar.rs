@@ -142,7 +142,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     for (id, icon, f) in [("unflag", Icon::Circle, Flag::None), ("pick", Icon::FlagPick, Flag::Pick), ("reject", Icon::FlagReject, Flag::Reject)] {
         let generation = app.session.library_generation();
         let active = app.session.active();
-        let selection = app.session.selected();
+        let selection = app.session.selection.ids.generation();
         let culling = crate::panels::compare::culling(app);
         let owner = egui::Id::unique(("lc-bottom-flag", id, generation, active, &selection, culling));
         // Keep the original allocation slot; the flag's sensing belongs to the framework button.
@@ -186,7 +186,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
             && shown.clicked()
             && app.session.library_generation() == generation
             && app.session.active() == active
-            && app.session.selected() == selection
+            && app.session.selection.ids.generation() == selection
             && crate::panels::compare::culling(app) == culling
         {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
@@ -210,7 +210,7 @@ fn settings_transfer_owner(app: &LightcraftApp) -> egui::Id {
         "lc-bottom-settings-transfer",
         app.session.library_generation(),
         app.session.active(),
-        app.session.selected(),
+        app.session.selection.ids.generation(),
         crate::panels::compare::culling(app),
         &app.session.clipboard,
         &app.session.copy_groups,

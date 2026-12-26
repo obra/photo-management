@@ -737,6 +737,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    menu_deleted: std::cell::Cell<Option<(u64, u64, u64, Option<lightcraft_catalog::PhotoId>, bool)>>,
     album_sidebar: panels::left::AlbumSidebar,
     crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,

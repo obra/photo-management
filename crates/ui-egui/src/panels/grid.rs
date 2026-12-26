@@ -8,6 +8,8 @@ mod folder_header_flow_tests;
 mod folder_header_sdk_flow_tests;
 #[cfg(test)]
 mod header_tests;
+mod virtual_grid;
+mod virtual_layout;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -96,6 +98,10 @@ pub struct GridCache {
     local: Option<(u64, usize)>,
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
+    large: Option<virtual_grid::VirtualGrid>,
+    selection_size: Option<(u64, u64, u64, u64, usize)>,
+    stop_badges: HashMap<PhotoId, Option<StopBadge>>,
+    stop_badge_key: Option<(u64, u64, u64)>,
 }
 
 /// What the grid read of each photo of a list, position by position: its own date group (a
@@ -314,6 +320,37 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
+    let selection_size = if sel_n > 0 {
+        let cat = &app.session.catalog;
+        let generation = app.session.selection.ids.generation();
+        let library = app.session.library_generation();
+        let rev = cat.revision;
+        let cached = app.caches.grid.selection_size.filter(|(l, g, r, _, _)| {
+            *l == library
+                && *g == generation
+                && (*r == rev
+                    || cat
+                        .aspects_since(*r)
+                        .is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::FILE.with(lightcraft_catalog::Aspects::PRESENCE))))
+        });
+        let (bytes, unknown) = cached.map(|(_, _, _, b, u)| (b, u)).unwrap_or_else(|| {
+            app.session.selection.ids.iter().fold((0u64, 0usize), |(b, u), id| {
+                let n = cat.photo(*id).map_or(0, |p| p.file_size);
+                (b.saturating_add(n), u + usize::from(n == 0))
+            })
+        });
+        app.caches.grid.selection_size = Some((library, generation, rev, bytes, unknown));
+        let size = if bytes >= 1 << 30 {
+            format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+        } else if bytes >= 1 << 20 {
+            format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
+        } else {
+            format!("{bytes} B")
+        };
+        if unknown > 0 { format!("{size} known ({unknown} sizes unknown)") } else { size }
+    } else {
+        String::new()
+    };
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     let total = app.session.source_total();
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
@@ -321,7 +358,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         crate::i18n::tr_format!("{counted} · Updating…", counted = counted)
     } else if sel_n > 0 {
-        crate::i18n::tr_format!("{sel_n} selected · {counted}", counted = counted, sel_n = sel_n)
+        format!("{sel_n} selected · {selection_size} · {counted}")
     } else {
         counted
     };
@@ -385,6 +422,16 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let by = resolve_group(app.session.sort.group, target);
     // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
     let group_key = app.session.source.group_key(app.session.view_sort().key);
+    // The ordinary layout is useful for small collections and preserves their exact row
+    // packing. Larger lists never allocate absolute f32 rectangles or rebuild every cell
+    // on a resize: their section geometry is refined around the viewport.
+    if ids.len() > 4096 {
+        let mut large = app.caches.grid.large.take().unwrap_or_default();
+        large.show(app, ui, generation, ids, square, target, group_key, by, &pages);
+        app.caches.grid.large = Some(large);
+        return;
+    }
+    app.caches.grid.large = None;
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
@@ -672,7 +719,10 @@ pub struct GridLayout {
 /// centre is nearest horizontally (justified rows don't line up in columns). None in the first /
 /// last row or for an index outside the layout.
 pub fn vertical_neighbor(lay: &GridLayout, i: usize, down: bool) -> Option<usize> {
-    let row = lay.rows.iter().position(|r| (r.start..r.end).contains(&i))?;
+    let row = lay.rows.partition_point(|r| r.end <= i);
+    if !lay.rows.get(row).is_some_and(|r| (r.start..r.end).contains(&i)) {
+        return None;
+    }
     let next = if down { row.checked_add(1)? } else { row.checked_sub(1)? };
     let target = lay.rows.get(next)?;
     let x = lay.cells.get(i)?.center().x;
@@ -688,7 +738,12 @@ pub fn row_distance(app: &mut LightcraftApp, down: bool) -> Option<u64> {
     }
     let active = app.session.selection.active?;
     let (generation, ids) = app.session.visible_layout_shared();
-    let i = ids.iter().position(|x| *x == active)?;
+    let i = if ids.len() > 4096 {
+        let i = app.session.visible_positions().get(&active).copied()?;
+        return app.caches.grid.large.as_ref()?.row_distance(generation, i, down);
+    } else {
+        ids.iter().position(|x| *x == active)?
+    };
     let (key, lay) = app.caches.grid.layout.as_ref()?;
     if key.0.0 != generation {
         return None;
@@ -819,7 +874,10 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     let n = run.count;
     let count = crate::i18n::tr_format!("· {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
-    let resp = host::live(ui).then(|| host::target(ui, ("group-header", run.start, pinned), r, host::Target::new(format!("{label} {count}"))));
+    let action = Rect::from_min_max(pos2((r.right() - 66.0).max(r.left()), r.top()), r.max);
+    let select = Rect::from_min_max(r.min, pos2(action.left(), r.bottom()));
+    let resp = host::live(ui).then(|| host::target(ui, ("group-header", run.start, pinned), select, host::Target::new(format!("{label} {count}"))));
+    let cull = host::live(ui).then(|| host::target(ui, ("group-cull", run.start, pinned), action, host::Target::new("Cull this group")));
     if !pinned && let Some(resp) = &resp {
         crate::widgets::register_response(format!("group:{}", if run.key.is_empty() { "unknown" } else { &run.key }), r, resp);
     }
@@ -833,12 +891,53 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     let x = r.left() + 8.0;
     let gw = g.size().x;
     p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
-    p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, Tokens::role(ui, TypeRole::Label), t.text_dim);
-    if resp.is_some_and(|resp| resp.clicked()) {
+    p.with_clip_rect(select.intersect(ui.clip_rect())).text(
+        pos2(x + gw + 10.0, r.center().y),
+        Align2::LEFT_CENTER,
+        count,
+        Tokens::role(ui, TypeRole::Label),
+        t.text_dim,
+    );
+    p.text(action.center(), Align2::CENTER_CENTER, "Cull", Tokens::role(ui, TypeRole::Label), t.accent);
+    if cull.is_some_and(|resp| resp.clicked()) {
+        let group = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
+        if !group.is_empty() {
+            let _ = app.run("view.cull", json!({"ids":group,"name":crate::i18n::date_group_label(&run.key,false)}));
+        }
+    } else if resp.is_some_and(|resp| resp.clicked()) {
         let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
         let m = ui.input(|i| i.modifiers);
         let mode = if m.command || m.shift { "add" } else { "replace" };
         let _ = app.run("library.select", json!({"ids": group, "mode": mode}));
+    }
+}
+
+/// A large-grid section is only part of a date run. Never caption a partial count as
+/// the whole day. This selects or culls the section's displayed photos, not hidden members.
+fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let label = crate::i18n::date_group_label(&run.key, false);
+    let title = format!("{label} · {} shown in this section", run.count);
+    let p = ui.painter();
+    p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &title, Tokens::role(ui, TypeRole::Label), t.text_label);
+    if host::live(ui) {
+        let cut = Rect::from_min_max(r.min, pos2((r.right() - 80.0).max(r.left()), r.bottom()));
+        let resp = host::target(ui, ("section-date", ids.first(), run.start), cut, host::Target::new(title));
+        let action = Rect::from_min_max(pos2(cut.right(), r.top()), r.max);
+        let cull = host::target(ui, ("section-cull", ids.first(), run.start), action, host::Target::new("Cull these photos"));
+        ui.painter().text(action.center(), Align2::CENTER_CENTER, "Cull", Tokens::role(ui, TypeRole::Label), t.accent);
+        if resp.clicked() || cull.clicked() {
+            let photos: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|id| id.0).collect();
+            if cull.clicked() {
+                let eligible = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
+                if !eligible.is_empty() {
+                    let _ = app.run("view.cull", json!({"ids":eligible,"name":label}));
+                }
+            } else {
+                let mode = if ui.input(|i| i.modifiers.command || i.modifiers.shift) { "add" } else { "replace" };
+                let _ = app.run("library.select", json!({"ids":photos,"mode":mode}));
+            }
+        }
     }
 }
 
@@ -996,15 +1095,133 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         surround: square,
     };
     let badge = crate::thumb::overlay(app, ui, &overlay);
-    if let Some(resp) = &resp {
-        cell_interaction(app, ui, resp, id, &photo, badge);
+    let auto = if stack.is_none() && onscreen { auto_stop_badge(app, ui, id, photo_rect) } else { None };
+    if app.session.catalog.settings().pairs && !app.session.catalog.companions(id).is_empty() && photo_rect.width() > 100.0 {
+        let t = Tokens::get(ui.ctx());
+        let label = "RAW + JPEG";
+        let mark = Rect::from_min_size(pos2(photo_rect.right() - 78.0, photo_rect.top() + 5.0), vec2(73.0, 20.0));
+        ui.painter().rect_filled(mark, 4.0, t.shade(170));
+        ui.painter().text(mark.center(), Align2::CENTER_CENTER, label, t.semibold(11.0), t.photo_mark);
     }
+    if let Some(resp) = &resp {
+        cell_interaction(app, ui, resp, id, &photo, badge.or(auto));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StopBadge {
+    first: PhotoId,
+    position: usize,
+    total: usize,
+    picked: usize,
+    rejected: usize,
+}
+
+fn stop_facts(app: &mut LightcraftApp, id: PhotoId) -> Option<StopBadge> {
+    let cat = &app.session.catalog;
+    let key = (app.session.library_generation(), cat.revision, cat.stops_generation());
+    let cache = &mut app.caches.grid;
+    if cache.stop_badge_key != Some(key) || cache.stop_badges.len() > 4096 {
+        cache.stop_badges.clear();
+        cache.stop_badge_key = Some(key);
+    }
+    if let Some(a) = cache.stop_badges.get(&id) {
+        return *a;
+    }
+    let stops = cat.stops();
+    let frames = stops.stop_of(id.0).map(|i| stops.frames(i)).unwrap_or(&[]);
+    if frames.len() < 2 {
+        cache.stop_badges.insert(id, None);
+        return None;
+    }
+    let first = PhotoId(frames[0]);
+    let (picked, rejected) = frames.iter().filter_map(|id| cat.photo(PhotoId(*id))).fold((0, 0), |(p, r), ph| {
+        (p + usize::from(ph.flag == lightcraft_catalog::Flag::Pick), r + usize::from(ph.flag == lightcraft_catalog::Flag::Reject))
+    });
+    for (position, n) in frames.iter().enumerate() {
+        cache.stop_badges.insert(PhotoId(*n), Some(StopBadge { first, position, total: frames.len(), picked, rejected }));
+    }
+    cache.stop_badges.get(&id).copied().flatten()
+}
+
+/// Explicit stack/day action: add source-eligible frames, never broaden a filter by using
+/// a collapsed visual cell as permission to cull its hidden members.
+fn eligible_stop_frames(app: &LightcraftApp, ids: &[PhotoId]) -> Vec<u64> {
+    let stops = app.session.catalog.stops();
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for id in ids {
+        let frames = stops.stop_of(id.0).map(|n| stops.frames(n)).unwrap_or(std::slice::from_ref(&id.0));
+        for frame in frames {
+            if seen.insert(*frame) && app.session.view_matches(PhotoId(*frame)) {
+                result.push(*frame);
+            }
+        }
+    }
+    result
+}
+
+fn auto_stop_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, rect: Rect) -> Option<egui::Response> {
+    let facts = stop_facts(app, id)?;
+    let collapsed = app.session.stop_collapsed(id);
+    if rect.width() < 28.0 || rect.height() < 24.0 {
+        return None;
+    }
+    let t = Tokens::get(ui.ctx());
+    let text = if collapsed { format!("{}", facts.total) } else { format!("{}/{}", facts.position + 1, facts.total) };
+    let p = ui.painter_at(rect);
+    let galley = p.layout_no_wrap(text, t.semibold(12.0), t.photo_mark);
+    let w = (galley.size().x + 14.0).max(26.0).min(rect.width() - 4.0);
+    let badge = Rect::from_min_size(rect.min + vec2(2.0, 2.0), vec2(w, 24.0f32.min(rect.height() - 4.0)));
+    // A subtle deck edge and frame position, with words (not tint alone) for the decision count.
+    if collapsed {
+        p.line_segment([pos2(rect.right() - 3.0, rect.top() + 5.0), pos2(rect.right() - 3.0, rect.bottom() - 3.0)], Stroke::new(1.5, t.text_dim));
+    } else {
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.accent));
+    }
+    p.rect_filled(badge, 5.0, t.shade(170));
+    p.galley(badge.center() - galley.size() / 2.0, galley, t.photo_mark);
+    let verb = if collapsed { "Expand stack" } else { "Collapse stack" };
+    let decision = if facts.picked + facts.rejected == 0 {
+        "none decided".to_owned()
+    } else {
+        format!("{} kept, {} rejected of {}", facts.picked, facts.rejected, facts.total)
+    };
+    let resp = ui.interact(badge, egui::Id::unique(("automatic-stop", id.0)), Sense::click());
+    crate::widgets::announce(&resp, format!("{verb}, {} frames, {decision}", facts.total));
+    crate::widgets::register(ui, format!("thumb:stop:{}", id.0), badge);
+    if resp.clicked() && !resp.double_clicked() {
+        toggle_stack(app, ui.ctx(), id);
+    }
+    if resp.hovered() {
+        // Scrub the stack only in the tooltip; never change the selected photo or scroll.
+        let stops = app.session.catalog.stops();
+        let frames = stops.stop_of(facts.first.0).map(|n| stops.frames(n)).unwrap_or(&[]);
+        let fraction = ui.ctx().pointer_hover_pos().map_or(0.0, |q| ((q.x - badge.left()) / badge.width()).clamp(0.0, 0.9999));
+        let frame = frames.get((fraction * frames.len() as f32) as usize).copied().map(PhotoId);
+        let thumb = frame.filter(|id| app.session.view_matches(*id)).and_then(|id| {
+            request_thumb(app, id, 256, 6);
+            app.renderer.thumb(id).map(|tex| (tex.id(), tex.size))
+        });
+        return Some(resp.on_hover_ui(|ui| {
+            ui.label(format!("{} frames · {decision}", facts.total));
+            ui.label(format!("{verb} (S). Move across to preview."));
+            if let Some((tex, [w, h])) = thumb {
+                let scale = 140.0 / w.max(h).max(1) as f32;
+                ui.add(egui::Image::new((tex, vec2(w as f32 * scale, h as f32 * scale))));
+            }
+        }));
+    }
+    Some(resp)
 }
 
 /// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
 /// then rating / flag / label.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
+    if catalog.settings().pairs && !catalog.companions(photo.id).is_empty() {
+        spoken.push_str(", paired RAW and JPEG");
+    }
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
     }
@@ -1577,7 +1794,15 @@ pub fn label_param(l: Option<ColorLabel>) -> String {
 /// A click on a stack badge (grid or filmstrip): expand / collapse that photo's stack, selected or
 /// not. The selection stays as it is (Compare keeps its pair).
 pub fn toggle_stack(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
-    if let Err(e) = app.run("stack.toggle", json!({"ids": [id.0]})) {
+    let result = if app.session.catalog.stack_of(id).is_some() {
+        app.run("stack.toggle", json!({"ids":[id.0]}))
+    } else if app.session.catalog.stop_of(id).is_some() {
+        let collapsed = !app.session.stop_collapsed(id);
+        app.run("library.stopCollapsed", json!({"id":id.0,"collapsed":collapsed}))
+    } else {
+        return;
+    };
+    if let Err(e) = result {
         app.toast(ctx, e);
     }
 }
@@ -1695,6 +1920,12 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     context_menu_rate(app, ui, id);
     context_menu_albums(app, ui, id);
     context_menu_file_actions(app, ui);
+    if app.session.catalog.stop_of(id).is_some_and(|n| app.session.catalog.stops().frames(n).len() > 1) && Row::new("Cull this stack").show(ui) {
+        let frames = eligible_stop_frames(app, &[id]);
+        if !frames.is_empty() {
+            let _ = app.run("view.cull", json!({"ids":frames,"name":"Stack"}));
+        }
+    }
     context_menu_stack_and_edits(app, ui, id);
     context_menu_locate_and_export(app, ui, id);
     context_menu_delete(app, ui);
