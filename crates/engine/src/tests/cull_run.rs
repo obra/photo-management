@@ -176,6 +176,38 @@ fn add_persisted(s: &mut Session, n: usize, when: &str) -> PhotoId {
     id
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refreshed_stacks_and_current_place_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (a, b);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        b = add_persisted(&mut s, 2, "2026-05-01T10:00:04");
+        s.persist().unwrap();
+        call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+        call(&mut s, "cull.pick", json!({"photo":a.0}));
+        let look = 0xaaaa_aaaa_aaaa_aaaa;
+        s.catalog.add_look_hashes(&[(a, look), (b, look)]);
+        let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+        assert_eq!(refreshed["photo"], b.0);
+        assert_eq!(refreshed["counts"]["stops"], 1);
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(root, false).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["photo"], b.0);
+    assert_eq!(state["counts"]["stops"], 1);
+    assert_eq!(state["counts"]["picked"], 1);
+    assert_eq!(flag(&s, a), Flag::Pick);
+    s.close_library().unwrap();
+}
+
 #[test]
 fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     let (mut s, [a, b, c, d]) = fixture();
