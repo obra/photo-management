@@ -146,20 +146,25 @@ fn picks_and_the_filter_bar_hold_too_and_an_album_lets_go_of_what_is_taken_out_o
     // the filter bar over an album: a rating under the filter's stays, a photo taken out of the album goes
     let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
     let ids: Vec<u64> = all.iter().take(5).map(|p| p.0).collect();
-    s.execute("library.select", &json!({"ids": ids})).unwrap();
-    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    // Still in Picks: rating a selection implicitly must NOT rate hidden photos.
+    // Construct the album fixture with explicitly named IDs instead, so all
+    // five begin above the filter threshold regardless of the current lens.
+    let rated = s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    assert_eq!(rated["changed"], 5);
+    assert!(ids.iter().all(|id| s.catalog.photo(PhotoId(*id)).unwrap().rating == 4));
     s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
     s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
     s.execute("library.filter", &json!({"rating": 3})).unwrap();
     let shown = s.visible_cloned();
     assert_eq!(shown.len(), 5);
+    assert!(ids.iter().all(|id| shown.contains(&PhotoId(*id))), "only the five album members");
     s.execute("library.select", &json!({"ids": [shown[0].0]})).unwrap();
     s.execute("photo.rate", &json!({"rating": 1})).unwrap();
-    assert_eq!(s.visible_cloned().len(), 5, "rated under the filter: held");
+    assert_eq!(s.catalog.photo(shown[0]).unwrap().rating, 1);
+    assert_eq!(s.visible_cloned(), shown, "rated under the filter: held in its place");
     s.execute("album.removePhotos", &json!({"id": album, "ids": [shown[0].0, shown[1].0]})).unwrap();
     let left = s.visible_cloned();
-    assert!(!left.contains(&shown[0]) && !left.contains(&shown[1]), "out of the album is out of the view: {left:?}");
-    assert_eq!(left.len(), 3);
+    assert_eq!(left, shown[2..], "out of the album is out of the view; the others keep their places");
     assert_eq!(s.source, LibrarySource::Album(lightcraft_catalog::AlbumId(album)));
 }
 
