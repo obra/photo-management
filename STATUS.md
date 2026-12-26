@@ -1,6 +1,6 @@
 # Teststrip: status and handover
 
-*As of 25 December 2026 (evening). Work has resumed; foundation #1 is verified and integrated.*
+*As of 25 December 2026 (evening). All six original foundation pull requests are integrated. Engine and interface validation continues.*
 
 Teststrip is a photo manager for a lifetime of pictures: a million raws and JPEGs, many of them shot in bursts, most of them never culled.
 (Culling is choosing the frames to keep and rejecting the rest.)
@@ -10,9 +10,9 @@ of bursts, speed at a million photos, and safety for the files themselves.
 
 **Where it stands, in short**
 
-- `main` contains the LightCraft import, Teststrip design, culling logic and preview packs. The five remaining foundation pull requests are still open pending the combined gate.
-- All five remaining foundation branches have received review fixes. The integrated catalog gate passed on Linux; the full combined [CI run](https://github.com/obra/photo-management/actions/runs/51867666221) is still running.
-- Engine and interface implementation is underway on the private integration branch `dot/stage-wave3-next`. The app itself is not yet verified; the temporary validation PRs are not product merges.
+- `main` contains the full LightCraft history plus all six reviewed Foundation PRs, ordered merge commits and integration/regression fixes.
+- The [combined foundation CI](https://github.com/obra/photo-management/actions/runs/51867666221) passed lint and two test shards; five failures in the other two shards were investigated and fixed. Every failed case now passes in the [first](https://github.com/obra/photo-management/actions/runs/51877298224) and [second](https://github.com/obra/photo-management/actions/runs/51879354737) exact Linux regression checks. The repaired catalog suite passed 667 tests with three ignored and strict Clippy. This is a combined full run plus targeted repair verification, not a fresh green all-shards run on the repaired commit. A new main CI run follows the merge.
+- Engine and interface work is on the private `dot/stage-final-integration` and `dot/stage-ux-integration` branches. A baseline real headless build passed 47 acceptance assertions; it also exposed seven additional engine/UI regression failures that received fixes. Native revalidation and the redesigned culling interface's actual visual proof are in progress. Temporary validation PRs #7 and #8 are not product merges.
 
 New here? Read this page, then go to [Start from zero](#start-from-zero).
 
@@ -21,11 +21,11 @@ New here? Read this page, then go to [Start from zero](#start-from-zero).
 | What | Where | State |
 |---|---|---|
 | The main line: LightCraft, the design, culling logic, preview storage | [#1](https://github.com/obra/photo-management/pull/1), `main` | Merged with full ancestry; [Linux lint and all four test shards passed](https://github.com/obra/photo-management/actions/runs/51861382341) |
-| Name, icon, folders, packages | [#2](https://github.com/obra/photo-management/pull/2), `paused/brand` | Review fixes pushed; combined CI pending |
-| Catalog storage | [#3](https://github.com/obra/photo-management/pull/3), `paused/store` | Review fixes and focused catalog tests passed; combined CI pending |
-| Search, lists, stacks, raw+JPEG pairs | [#4](https://github.com/obra/photo-management/pull/4), `paused/query` | Review fixes, randomized smart-album regression and catalog gate passed; combined CI pending |
-| Adding whole drives | [#5](https://github.com/obra/photo-management/pull/5), `paused/ingest` | Review fixes and focused ingest tests passed; combined CI pending |
-| Measuring focus, shake, light and faces | [#6](https://github.com/obra/photo-management/pull/6), `paused/reads` | Native focused tests passed; combined CI pending |
+| Name, icon, folders, packages | [#2](https://github.com/obra/photo-management/pull/2), `main` | Merged; settings isolation and DNG identity regression verified |
+| Catalog storage | [#3](https://github.com/obra/photo-management/pull/3), `main` | Merged; storage and exclusive-lock review fixes, catalog tests passed |
+| Search, lists, stacks, raw+JPEG pairs | [#4](https://github.com/obra/photo-management/pull/4), `main` | Merged; smart-album, tally and photo-retry regressions pass |
+| Adding whole drives | [#5](https://github.com/obra/photo-management/pull/5), `main` | Merged; ingest review fixes, exact deterministic walk regressions pass |
+| Measuring focus, shake, light and faces | [#6](https://github.com/obra/photo-management/pull/6), `main` | Merged; native focused tests pass; real-world measurement validation still required |
 | Plans, research, audits, measurements | [`paused/notes`](https://github.com/obra/photo-management/tree/paused/notes) | Reference only, never merged |
 
 The document that rules them all is
@@ -42,18 +42,16 @@ need more than 20 GB). On Linux the window also needs a few system libraries. On
 
 ```sh
 git clone https://github.com/obra/photo-management && cd photo-management
-git switch main                         # foundations are being merged here
+git switch main                         # integrated foundations
 cargo run --release -p lightcraft -- --memory   # demo photos, saves nothing
 ```
 
-> **Keep `--memory` if LightCraft is installed on your computer.** Until #2 is merged the app uses LightCraft's settings, and without that option it opens
-> LightCraft's own library and upgrades it. LightCraft can then no longer open it (a backup of the old catalog is kept beside it). Also decline any update it
-> offers: that would be LightCraft's own release.
+> **Use `--memory` or a disposable, explicitly named library while testing.** Teststrip now has its own settings and ignores LightCraft's configuration and library environment overrides. It can still upgrade a library you explicitly open. Do not open your only archive for testing.
 
 To keep a library of your own, give it its own folders (without `--no-demo` it starts filled with demo photos):
 
 ```sh
-LIGHTCRAFT_CONFIG_DIR=~/teststrip-try/settings cargo run --release -p lightcraft -- --no-demo --library ~/teststrip-try/library
+TESTSTRIP_CONFIG_DIR=~/teststrip-try/settings cargo run --release -p lightcraft -- --no-demo --library ~/teststrip-try/library
 ```
 
 The first build takes about 20 minutes on four cores, and the command-line tool below about as long again, because the two share little. After that only
@@ -79,8 +77,7 @@ python3 tools/make_shoot.py my-shoot one.jpg two.jpg three.jpg
 3. [`AGENTS.md`](https://github.com/obra/photo-management/blob/claude/lucid-cray-w0bqot/AGENTS.md): the code rules, for people as much as for AI agents. Its last section says how
    the crates are layered and which checks to run.
 4. For the part you pick up: its task in [`plan/`](https://github.com/obra/photo-management/tree/paused/notes/plan) and its audit in
-   [`reports/`](https://github.com/obra/photo-management/tree/paused/notes/reports) (`<part>-stopped.md`). The audit lists the known defects and the next steps. The engine and
-   interface parts have no audit, because nobody has started them; read the reports of the parts they build on.
+   [`reports/`](https://github.com/obra/photo-management/tree/paused/notes/reports) (`<part>-stopped.md`). These document the original paused state, not necessarily today's defects; read the current validation notes and tests in the engine/interface integration branches too.
 5. As you need them: the maps of LightCraft's code in [`research/`](https://github.com/obra/photo-management/tree/paused/notes/research). They save days of reading.
 
 ### 3. Do, in this order
@@ -88,14 +85,8 @@ python3 tools/make_shoot.py my-shoot one.jpg two.jpg three.jpg
 1. **Get #1 through CI and merge it. Done.** The lint fixes and all four Linux test shards passed. The true merge commit preserves LightCraft's full history.
    - To start CI for later drafts, mark the pull request ready, or add the `ci` label. Do one of the two. **A new push does not start CI again**:
      remove the label and add it again. Each full start runs five jobs, which can take well over an hour on small runners.
-2. **Finish and merge the five foundation parts**, one at a time: #2, #3, #4, #5. #6 can go in at any point before `survey` needs it, since nothing
-   conflicts with it. Each pull request has a checklist, and each still needs a review. After each merge, bring `main` into the next branch. (Some audits suggest
-   another order; this one replaces it.) In #3, opening libraries in the background and the commands for earlier states can wait for `shell` and `archive`.
-3. **Build the engine**, then **the interface**, then **prove it**. Work is underway on `dot/stage-wave3-next`, with source-only and tested components clearly distinguished. See [What is planned](#what-is-planned).
-
-The best first task for a newcomer is **#2**: the open items are small, and it teaches you the layout of the code. The review is its largest item, and someone
-else should do it. Its questions for the owner need not hold it up. Until there is an answer, stop using `LIGHTCRAFT_LIBRARY` (one line in `library_override()`), which is
-the safe choice, and leave the rest as it is.
+2. **Finish and merge the five foundation parts. Done.** Ordered true merge commits retain each original PR's ancestry and the repaired combined tree.
+3. **Build the engine**, then **the interface**, then **prove it**. Active private branches `dot/stage-final-integration` and `dot/stage-ux-integration` have actual source checks, cloud tests and UI redesign work. Keep safety pilot features and the UX candidate out of `main` until native runtime and real screenshot validation pass. See [What is planned](#what-is-planned).
 
 ### 4. Traps when merging the five
 
@@ -116,18 +107,17 @@ They conflict in only a few files, but some mistakes compile and do harm:
 
 ```sh
 rustup target add wasm32-unknown-unknown                       # once
-cargo xtask ci --quick --base origin/claude/lucid-cray-w0bqot   # formatting, lints and tests of the packages you changed
+cargo xtask ci --quick                         # formatting, lints and tests of the packages you changed
 cargo xtask ci                                                  # everything
 ```
 
-Once #1 is merged, leave out `--base`. Any change to `Cargo.toml` or `Cargo.lock` makes `--quick` test everything too; #2 and #3 have one.
+Any change to `Cargo.toml` or `Cargo.lock` makes `--quick` test everything too.
 
 About 9,000 of LightCraft's 12,000 tests were run on its unchanged code (engine, interface, app, command line, MCP), and all passed. The others, among
 them catalog, raw, pipeline and GPU, were not. If one of those fails, see whether it also fails at `a85e76c7e`, the LightCraft import, before you look for
 your own mistake.
 
-To measure speed at a million photos (needs about 6 GB of memory and 7 GB of disk). **It deletes the folder you name, before and after**, so name one that
-does not exist yet, on a real disk (some systems keep `/tmp` in memory):
+To measure speed at a million photos (needs about 6 GB of memory and 7 GB of disk), name a new disposable folder on a real disk. The repaired benchmark refuses an existing destination and removes its own scratch library on completion:
 
 ```sh
 cargo run --release -p lightcraft-catalog --example archive_bench -- ~/teststrip-bench 1000000
@@ -146,7 +136,7 @@ cargo run --release -p lightcraft-catalog --example archive_bench -- ~/teststrip
   while writing, without losing a picture. Opens in about 0.1 seconds.
 - **Tools.** The million-photo benchmark, the burst-shoot maker, and one plain CI workflow.
 
-**Written, not ready** (#2 to #6): see the table above and each pull request.
+**Foundations #2 to #6 integrated**, with resolved review and CI defects: see the table above. App-level engine and UX are still on validation branches.
 
 **Speed at 1,000,000 photos** (4 cores, made-up library)
 
@@ -158,9 +148,7 @@ cargo run --release -p lightcraft-catalog --example archive_bench -- ~/teststrip
 | List everything by date | 1,017 ms | 4 ms | 60 ms | #4 |
 | Flag a photo and update the list | 319 ms | 0.7 to 3 ms | 5 ms | #4 |
 
-These are catalog measurements on separate branches, not the app. The very first list after opening is slower, about half a second, because it
-prepares the fast lists. The #4 numbers are from before stacks and raw+JPEG pairs were added to that branch, so measure them again. The app does not
-use the fast lists yet.
+These are historical catalog measurements on separate branches, not the app. Later integrated candidate measurements on the Dot's Linux computer (also synthetic, not main or real archive guarantees): fresh library reopen 0.82 s, 69 bytes/photo on disk, warmed date query 1.8 ms, one flag-list patch 0.36 ms. Subsequent block-level snapshot ownership reduced the first write with a held background snapshot from 49.1 to 0.29 ms; one million-file pair-heavy benchmark found 300,000 expected companions and a 300-file flag batch took 1.39 ms. A pre-UX actual headless candidate passed 47 workflow assertions, with three cold preview trials 332–585 ms and median decision-quality walking about 20 ms on a deliberately synthetic JPEG shoot. These are controlled measurements, not general or native startup guarantees.
 
 ## What is planned
 
@@ -195,8 +183,7 @@ edits; off by default), every rating or flag searches the whole library (`run`);
 1. **Should HEIC photos open by default?** #5 turns it on. LightCraft left it off because of patents.
 2. **What should "camera shake" mean?** The rework in #6 never calls missed focus "shake", but names real shake less often.
 3. **What if the camera's focus point is known, but each frame is sharp somewhere else?** #6 now calls it a tie.
-4. **Should Teststrip use LightCraft's `LIGHTCRAFT_LIBRARY` setting?** #2 does. It then upgrades that library, and LightCraft can no longer open it
-   (a backup of the old file is kept). Until you decide, the answer is no.
+4. **Should Teststrip use LightCraft's `LIGHTCRAFT_LIBRARY` setting?** Resolved safely: no. The integrated foundation ignores the upstream variable; use `TESTSTRIP_LIBRARY` for explicit Teststrip overrides.
 5. **Should "Edit in PhotoCraft" stay?** It hands a photo to an editor by LightCraft's makers.
 6. **How should a slow time-lapse be culled?** Frames more than two seconds apart each count as a stop of their own, so a time-lapse of 50,000 frames
    means 50,000 stops. Once `survey` can compare pictures, they could become one stack.
@@ -217,9 +204,7 @@ edits of up to 4,096 photos; the photos themselves are not touched.
 
 ## How the work was done
 
-One AI agent (Claude Code) led, working for Jesse ([@obra](https://github.com/obra)). For each part, one agent builds it in its own branch from a written task. Then a second one, which has not
-seen the work, tries to break it and fixes what it finds. Only the culling logic and the preview storage went through both steps before the pause. The plan
-files are those tasks, and they work just as well for a person.
+The initial work was led by Claude Code for Jesse ([@obra](https://github.com/obra)). On Dec 25, work resumed with Dot subagents, independent reviews, isolated worktrees, synthetic/open test data, Linux CI and actual cloud tests. The original paused plan files remain useful as historical task descriptions.
 
 To carry on the same way, open Claude Code in a clone of this repository and say: *"Read STATUS.md and carry on from 'Do, in this order'."* The original
 scripts are in [`plan/scripts/`](https://github.com/obra/photo-management/tree/paused/notes/plan/scripts), but they contain paths from a machine that is gone, so use them as text.
