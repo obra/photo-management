@@ -115,6 +115,18 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
+/// A recorded Copy timestamp qualifies its original catalog path, not another location.
+/// An existing probe/search can retain or refresh content keys under its own rules, but
+/// it cannot transfer that managed-path qualification. Only actual qualified import can mint it.
+fn retire_relinked_copy_time(ph: &Photo, path: &str) -> Option<Op> {
+    (ph.modified.is_some() && matches!(&ph.source, Source::File { path: old } if old != path)).then(|| Op::SetFileFacts {
+        id: ph.id,
+        modified: None,
+        quick_hash: ph.quick_hash.clone(),
+        content_hash: ph.content_hash.clone(),
+    })
+}
+
 /// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
 /// catalog already has one (which may be the person's correction).
 fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a str {
@@ -241,6 +253,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it, and so does its film recipe
     let mut ops = vec![relink_op(id, &abs)];
+    ops.extend(retire_relinked_copy_time(ph, &abs));
     let probed =
         s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
@@ -1120,6 +1133,9 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         let mut ops: Vec<Op> = Vec::new();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
+            if let Some(ph) = s.catalog.photo(f.id) {
+                ops.extend(retire_relinked_copy_time(ph, &f.to));
+            }
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
