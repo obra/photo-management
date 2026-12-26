@@ -116,7 +116,7 @@ fn list_id() -> egui::Id {
 }
 
 /// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
-fn models(app: &mut LightcraftApp, ctx: &egui::Context) -> Value {
+pub(crate) fn models(app: &mut LightcraftApp, ctx: &egui::Context) -> Value {
     let now = app.tick_now();
     let epoch = app.caches.faces_epoch;
     if let Some((e, at, v)) = ctx.data(|d| d.get_temp::<(u64, f64, Value)>(list_id()))
@@ -345,7 +345,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         model_row(app, ui, t, m, downloads.iter().find(|d| d["id"] == m["id"]), runtime);
     }
     if !all.iter().any(|m| m["role"] == "detector" && m["installed"] == true) {
-        hint(ui, t, "Detect Faces (Photo menu) needs it: a small one-time download.");
+        hint(ui, t, "Cull face readings and Detect Faces (Photo menu) need this one-time download. Recognition is not required.");
     }
     heading(ui, t, "Recognition models");
     for m in all.iter().filter(|m| m["role"] == "embedder") {
@@ -363,10 +363,6 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // what is wrong with the user's own catalog (catalog.json in the models folder), if anything
     for e in list["catalog"]["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3) {
         ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
-    }
-    if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
-        ui.add_space(gap.row);
-        hint(ui, t, &format!("Faces are found by {} ({}, included).", d["name"].as_str().unwrap_or("the detector"), mb(d["sizeBytes"].as_u64())));
     }
 }
 

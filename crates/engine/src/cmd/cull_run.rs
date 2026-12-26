@@ -17,16 +17,12 @@ fn has_run(s: &Session) -> std::result::Result<(), String> {
 /// A completed run can be retained for its receipt after changing the grouping
 /// preference, but its old stage/board commands must not mutate the new grouping.
 fn old_pair_mode(s: &Session) -> bool {
-    s.cull_run
-        .as_ref()
-        .and_then(|run| serde_json::from_str::<Value>(&run.source).ok())
-        .filter(Value::is_object)
-        .is_some_and(|source| source["pairMode"].as_bool().unwrap_or(false) != s.catalog.settings().pairs)
+    s.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&s.catalog))
 }
 
 fn context(s: &Session, p: &Value, command: &str) -> Result<()> {
     if old_pair_mode(s) {
-        return Err(bad(command, "pairing changed; start a new Cull run"));
+        return Err(bad(command, "exposure grouping changed or is unknown; start a new Cull run"));
     }
     if let Some(run) = p.get("run")
         && run.as_u64() != s.cull_run.as_ref().map(|cull| cull.serial)
@@ -87,17 +83,26 @@ fn survey(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = p.get("stopsAhead").map(|v| v.as_u64().filter(|n| *n <= 4).ok_or_else(|| bad(C, "stopsAhead must be 0..4"))).transpose()?.unwrap_or(3)
         as usize;
     let (active, verdict) = s.cull_survey_tick(&visible, pause, ahead);
-    let mut result = state(s, p)?;
+    let mut result = state_after_stack_check(s, p, true)?;
     result["surveyActive"] = json!(active);
     result["comparing"] = json!(s.survey_comparing());
     result["verdict"] = json!(verdict);
     Ok(result)
 }
 fn state(s: &mut Session, p: &Value) -> Result<Value> {
+    state_after_stack_check(s, p, false)
+}
+
+fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -> Result<Value> {
     if old_pair_mode(s) {
-        return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
+        return Ok(json!({"active":false,"reason":"Exposure grouping changed or is unknown; start a new Cull run"}));
     }
     s.sync_cull();
+    // Survey already checked (or deliberately deferred) the source partition.
+    // Do not defeat the large-run throttle merely by serializing its result.
+    if !stack_check_done {
+        s.sync_cull_stack_updates(false);
+    }
     // A state query must not advertise a recommendation made before an edit/reload.
     if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
         s.cull_refresh_recommendations(2);
@@ -113,13 +118,13 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"decisionSeen":s.cull_seen_decision(PhotoId(*key)),"skipped":run.is_skipped(*key)}))
         .collect();
     let verdict = s.cull_cached_verdict();
-    let plan = cull.plan().map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
+    let plan = cull.plan(&s.catalog).map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
     Ok(
         json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
     )
 }
 
@@ -185,12 +190,12 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     s.end_interaction()?;
     require_picture(s, p, chosen, C)?;
     s.cull_refresh_recommendations(3);
-    let plan = s.cull_run.as_ref().and_then(|r| r.plan()).ok_or_else(|| bad(C, "nothing to commit"))?;
+    let plan = s.cull_run.as_ref().and_then(|r| r.plan(&s.catalog)).ok_or_else(|| bad(C, "nothing to commit"))?;
     let cursor = s.cull_cursor();
     let lesson = s.cull_lesson(&plan, observed);
     let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
     let changed = s.cull_flags(plan.marks(), "Commit stack")?;
-    let movement = s.cull_run.as_mut().map(|r| r.run.committed());
+    let movement = s.cull_run.as_mut().map(|r| r.run.committed_plan(&plan));
     if changed {
         s.cull_paced(plan.stop, movement == Some(Moved::Finished), frames);
     }
@@ -426,6 +431,34 @@ fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     board.on_screen(&mut cull.run, stop);
     board_state(cull)
 }
+fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, commit: &mut lightcraft_cull::board::PageCommit) {
+    // Board choices may include proposals and bracket defaults. Keep mixed
+    // files independent here; a deliberately staged decision can unify them.
+    for row in &mut commit.rows {
+        for keys in [&mut row.pick, &mut row.reject] {
+            keys.retain(|key| {
+                if crate::cull_run::divergent_flags(catalog, *key) {
+                    row.left_out.push(*key);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    commit.rows.retain(|row| {
+        // If the only proposed keep was a conflicting exposure, there is
+        // no confirmed keep to justify rejecting anything else in this row.
+        if row.pick.is_empty() && row.also_kept.is_empty() {
+            commit.left_alone.push(row.stop);
+            false
+        } else {
+            true
+        }
+    });
+    let changes: std::collections::HashSet<_> = commit.marks().map(|(key, _)| key).collect();
+    commit.before.retain(|(key, _)| changes.contains(key));
+}
 fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     context(s, p, "cull.board_commit")?;
     use lightcraft_cull::board::{Choice, plan};
@@ -474,7 +507,8 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         choices.push(Choice { stop: row.stop, keep: row.keep });
     }
-    let commit = plan(&cull.run, &choices);
+    let mut commit = plan(&cull.run, &choices);
+    protect_board_companions(&s.catalog, &mut commit);
     let changed = s.cull_flags(commit.marks(), "Commit review board")?;
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.boardCommit", "board closed")) };
     if let Some(board) = &mut cull.board {
@@ -487,6 +521,17 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
 }
+fn refresh_stacks(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.refreshStacks";
+    context(s, p, C)?;
+    s.sync_cull();
+    if let Some(problem) = s.cull_run.as_ref().and_then(|run| run.refresh_stacks_problem()) {
+        return Err(bad(C, problem));
+    }
+    s.refresh_cull_stacks()?;
+    state(s, p)
+}
+
 fn hint(s: &mut Session, p: &Value, hint: lightcraft_catalog::StopHint) -> Result<Value> {
     let id = staged(s, p, "cull stack")?;
     let id = lightcraft_catalog::PhotoId(id);
@@ -514,6 +559,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start)
         },
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(query "cull.refreshStacks","Refresh discovered stacks",[],None,"{} — update existing run stacks without changing flags or adding photos",has_run,refresh_stacks),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),
         cmd!(query "cull.nextStop","Next stop",[],None,"{}",has_run,|s,p|navigation(s,p,Run::next_stop)),

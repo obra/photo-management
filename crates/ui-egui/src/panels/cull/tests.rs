@@ -37,6 +37,39 @@ fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
 }
 
 #[test]
+fn new_stack_affordance_is_visible_in_stage_and_refresh_keeps_place_and_flags() {
+    let lib = SyntheticLibrary::with_photos("cull-refresh-visible", 3);
+    let app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1024.0, 720.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    h.app.session.catalog.apply(lightcraft_catalog::Op::SetFlag { id: ids[0], flag: Flag::Pick }).unwrap();
+    key(&mut h, "Right");
+    h.step();
+    let here = h.app.session.cull_run.as_ref().unwrap().staged();
+    let visible = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "cull:refresh-stacks").map(|(_, r)| *r);
+    assert!(visible(&h).is_none());
+    h.app.session.catalog.add_look_hashes(&ids.iter().map(|&id| (id, 0xaaaa_aaaa_aaaa_aaaa)).collect::<Vec<_>>());
+    h.step();
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().counts().stops, 3);
+    let button = visible(&h).expect("new stack updates have a visible action without opening More");
+    assert!(button.is_positive() && button.bottom() < h.app.canvas_rect.unwrap().top() && button.right() < h.size.x);
+    let r = h.request("ui.clickWidget", json!({"id":"cull:refresh-stacks"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(run.staged(), here);
+    assert_eq!(run.run().counts().stops, 1);
+    assert_eq!(h.app.session.catalog.photo(ids[0]).unwrap().flag, Flag::Pick);
+    assert!(visible(&h).is_none(), "refresh clears the update notice");
+}
+
+#[test]
 fn an_armed_return_belongs_to_the_exact_library_run_and_photo() {
     let mut state = State::default();
     let a = super::Target { generation: 1, run: 2, photo: 3 };
@@ -146,6 +179,54 @@ fn cull_bindings_do_not_steal_library_shortcuts() {
     crate::shortcuts::assign(&mut map, "cullView.pick", Some("X")).unwrap();
     assert_eq!(crate::shortcuts::shortcut_of(&map, "photo.reject"), Some("X"));
     assert_eq!(crate::shortcuts::shortcut_of(&map, "cullView.reject"), None);
+}
+
+#[test]
+fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
+    let lib = SyntheticLibrary::new("cull-pair-mode");
+    let mut app = lib.app();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(!super::source_mismatch(&app), "paired mode is part of the source identity");
+    app.run("library.pairs", json!({"on":false})).unwrap();
+    assert!(super::source_mismatch(&app));
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(!super::source_mismatch(&app));
+}
+
+#[test]
+fn late_companion_requires_explicit_fresh_cull_and_preserves_decisions() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-late-pair");
+    let mut app = lib.app();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p
+    };
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(make(raw, "LATE.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    let serial = app.session.cull_run.as_ref().unwrap().serial;
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(make(jpeg, "LATE.JPG", "JPEG", MediaKind::Image)) }).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(super::source_mismatch(&h.app));
+    assert!(h.painted_text().iter().any(|s| s.contains("Exposure grouping changed")));
+    super::action(&mut h.app, "cull.reject", json!({}));
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    key(&mut h, "Enter");
+    assert_ne!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert!(!super::source_mismatch(&h.app));
+    assert!([raw, jpeg].iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
 
 #[test]
@@ -473,6 +554,57 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
         assert!(h.app.cull_view.reads, "compact width must not turn off readings");
         let text = h.painted_text();
         assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
+    }
+}
+
+#[test]
+fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-compact-paired");
+    let mut app = lib.app();
+    let unpaired = app.session.visible_cloned()[0];
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p.flag = flag;
+        p
+    };
+    app.session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.app.run("view.cull", json!({"ids":[raw.0,jpeg.0,unpaired.0]})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
+    for (reads, hints) in [(true, false), (true, true), (false, false), (false, true)] {
+        h.app.cull_view.reads = reads;
+        h.app.cull_view.hints = hints;
+        for _ in 0..4 {
+            h.step();
+        }
+        let stage = h.app.canvas_rect.expect("Cull stage is laid out");
+        assert!(stage.width() >= 1025.0 * 0.55, "stage {stage:?}");
+        assert!(h.painted_text().iter().any(|s| s.contains("Mixed decisions")));
+        for widget in ["cull:companions", "cull:keep", "cull:undo", "cull:scope"] {
+            let rect = crate::control::widget_rect(&h.app, widget).unwrap_or_else(|| panic!("missing {widget}"));
+            let hit = crate::control::widget_hit(&h.app, widget).unwrap_or_else(|| panic!("missing hit {widget}"));
+            assert!(rect.is_positive() && rect.top() >= stage.bottom() && rect.bottom() <= 700.0 && rect.right() <= 1025.0, "{widget}: {rect:?}");
+            assert!(hit.interact_rect.contains_rect(rect), "{widget} clipped: {:?} vs {rect:?}", hit.interact_rect);
+        }
     }
 }
 

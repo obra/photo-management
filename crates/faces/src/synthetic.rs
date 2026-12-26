@@ -241,6 +241,17 @@ pub fn positional_embedder_model(dim: u64) -> Vec<u8> {
 
 /// A small YuNet-shaped stand-in that reports no faces, independent of the real downloaded model.
 pub fn tiny_detector_model() -> Vec<u8> {
+    tiny_detector_model_with_region(false)
+}
+
+/// A deterministic detector-shaped fixture with one synthetic face region and landmarks.
+/// Tests of the face-reading UI only: this model has no learned behavior and reports the
+/// same box on every image. Never installed or presented as a real face detector.
+pub fn tiny_face_detector_model() -> Vec<u8> {
+    tiny_detector_model_with_region(true)
+}
+
+fn tiny_detector_model_with_region(region: bool) -> Vec<u8> {
     let mut graph = Vec::new();
     len_field(11, &value_info_bytes("input", 1, &[Ok(1), Ok(3), Ok(64), Ok(64)]), &mut graph);
     for stride in [8u64, 16, 32] {
@@ -248,7 +259,16 @@ pub fn tiny_detector_model() -> Vec<u8> {
         for (kind, components) in [("cls", 1u64), ("obj", 1), ("bbox", 4), ("kps", 10)] {
             let name = format!("{kind}_{stride}");
             let weight = format!("weight_{name}");
-            let values = vec![0.0; (cells * components) as usize];
+            let mut values = vec![0.0; (cells * components) as usize];
+            if region && stride == 8 {
+                let i = 28; // row 3, column 4 of the 8×8 grid
+                match kind {
+                    "cls" | "obj" => values[i] = 1.0,
+                    "bbox" => values[i * 4..i * 4 + 4].copy_from_slice(&[0.0, 0.0, 1.1, 1.1]),
+                    "kps" => values[i * 10..i * 10 + 10].copy_from_slice(&[-0.6, -0.4, 0.6, -0.4, 0.0, 0.0, -0.5, 0.6, 0.5, 0.6]),
+                    _ => {}
+                }
+            }
             len_field(5, &float_tensor_bytes(&weight, &[1, cells, components], &values), &mut graph);
             len_field(1, &node_bytes("Identity", &[&weight], &name, &[]), &mut graph);
             len_field(12, &value_info_bytes(&name, 1, &[Ok(1), Ok(cells), Ok(components)]), &mut graph);

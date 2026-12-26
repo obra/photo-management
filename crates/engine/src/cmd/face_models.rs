@@ -322,6 +322,10 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     if selected {
         s.faces.model_changed();
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if m.role == Role::Detector && m.id == known::YUNET_ID {
+        s.survey_detector_installed();
+    }
     Ok(json!({"installed": row(s, &m, true, selected, &accepted), "active": {"embedder": now.embedder, "enabled": now.enabled}}))
 }
 

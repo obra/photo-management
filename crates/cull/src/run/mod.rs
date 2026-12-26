@@ -563,6 +563,12 @@ impl Run {
     /// The planned commit has been carried out: takes it over and goes to the next stop.
     pub fn committed(&mut self) -> Moved {
         let Some(commit) = self.plan_commit() else { return Moved::Edge };
+        self.committed_plan(&commit)
+    }
+
+    /// Apply exactly the decision plan approved by the engine, which may
+    /// have left out automatic decisions on conflicting companion files.
+    pub fn committed_plan(&mut self, commit: &Commit) -> Moved {
         for (key, mark) in commit.marks() {
             self.set_mark(key, mark, By::Stage);
         }
