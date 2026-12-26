@@ -369,7 +369,7 @@ pub(super) fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "give flag, rating and/or label"));
     }
     let matches = |ph: &lightcraft_catalog::Photo| {
-        flag.is_none_or(|f| ph.flag == f)
+        flag.is_none_or(|f| s.catalog.exposure_flag(ph.id) == f)
             && rating.is_none_or(|r| match op {
                 "eq" => ph.rating == r,
                 "lte" => ph.rating <= r,

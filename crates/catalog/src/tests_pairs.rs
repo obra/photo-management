@@ -255,3 +255,64 @@ fn a_companion_touch_also_names_its_shown_photo() {
     c.apply(Op::SetLensChecked { id: PhotoId(2), checked: "probe".into() }).unwrap();
     assert_eq!(c.photos_touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
 }
+
+/// The display flag describes an exposure, never overwrites an original.
+#[test]
+fn mixed_companions_have_conservative_exposure_flags() {
+    let raw = PhotoId(1);
+    let jpeg = PhotoId(2);
+    let mut c = Catalog::new();
+    let mut r = file(1, "same.NEF");
+    let mut j = file(2, "same.JPG");
+    r.flag = Flag::Reject;
+    j.flag = Flag::Pick;
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(r) }, Op::AddPhoto { photo: Box::new(j) }] }).unwrap();
+    assert!(!c.settings().pairs);
+    let f = |flag| Filter { flag: Some(flag), ..Default::default() };
+    let sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    let mut listing = Listing::of(&c, f(Flag::Pick), sort, false);
+    for (other, expected, search) in [
+        (Flag::Pick, Flag::Pick, "picks"),
+        (Flag::None, Flag::None, "undecided"),
+        (Flag::Reject, Flag::Reject, "rejects"),
+        (Flag::Pick, Flag::Pick, "picks"),
+    ] {
+        c.apply(Op::SetFlag { id: jpeg, flag: other }).unwrap();
+        listing.refresh(&c, None);
+        assert_eq!(c.exposure_flag(raw), expected);
+        assert_eq!(c.exposure_flag(jpeg), expected);
+        assert_eq!(c.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(c.photo(jpeg).unwrap().flag, other);
+        assert_eq!(shown(&c, search), vec![1]);
+        for flag in [Flag::Pick, Flag::None, Flag::Reject] {
+            let matches = if flag == expected { vec![raw] } else { vec![] };
+            assert_eq!(c.query(&f(flag), &sort), matches);
+            assert_eq!(c.count(&Filter { flags: vec![flag], ..Default::default() }), matches.len());
+        }
+        assert_eq!(listing.photos().as_slice(), if expected == Flag::Pick { &[raw][..] } else { &[] });
+        let counts = c.library_counts();
+        assert_eq!((counts.total, counts.picks, counts.rejects), (1, usize::from(expected == Flag::Pick), usize::from(expected == Flag::Reject)));
+        assert_eq!(c.count(&Filter { missing: Some("flag".into()), ..Default::default() }), usize::from(expected == Flag::None));
+        let rule = RuleSet {
+            mode: crate::rules::Match::All,
+            rules: vec![crate::rules::Rule::Field { field: "flag".into(), op: "is".into(), value: serde_json::json!("pick") }],
+        };
+        assert_eq!(c.count(&Filter { rule_set: Some(rule), ..Default::default() }), usize::from(expected == Flag::Pick));
+    }
+}
+
+#[test]
+fn exposure_flag_order_follows_a_hidden_companion_edit() {
+    let mut c = library(vec![file(1, "z.NEF"), file(2, "z.JPG"), file(3, "a.NEF")]);
+    let sort = Sort { key: SortKey::Flag, ascending: false, ..Default::default() };
+    let f = Filter::default();
+    let mut list = Listing::of(&c, f.clone(), sort, false);
+    c.apply(Op::SetFlag { id: PhotoId(3), flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&f, &sort), vec![PhotoId(3), PhotoId(1)]);
+    list.refresh(&c, None);
+    assert_eq!(list.photos().as_slice(), &[PhotoId(3), PhotoId(1)]);
+    c.apply(Op::SetFlag { id: PhotoId(2), flag: Flag::Pick }).unwrap();
+    assert_eq!(c.query(&f, &sort), vec![PhotoId(1), PhotoId(3)]);
+    list.refresh(&c, None);
+    assert_eq!(list.photos().as_slice(), &[PhotoId(1), PhotoId(3)]);
+}

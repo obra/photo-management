@@ -276,3 +276,37 @@ fn the_preview_pill_keeps_its_word_on_a_short_photo_with_no_marks() {
     let pill = widget(&h, &format!("badge:previewOnly:{}", id.0)).expect("the pill is drawn");
     assert!(pill.width() > 30.0, "its word is there, not the icon alone: {pill:?}");
 }
+
+#[test]
+fn grouped_thumbnail_and_exact_original_announce_their_own_flags() {
+    use lightcraft_catalog::{Catalog, Flag, MediaKind, Op, Photo, PhotoId, Source};
+    let mut c = Catalog::new();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "/fixture/pair.NEF".into() }, "pair.NEF", "NEF", 20, 20, "fixture");
+    raw.kind = MediaKind::Raw;
+    raw.flag = Flag::Reject;
+    let mut jpeg = Photo::new(PhotoId(2), Source::File { path: "/fixture/pair.JPG".into() }, "pair.JPG", "JPEG", 20, 20, "fixture");
+    jpeg.flag = Flag::Pick;
+    c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(raw) }, Op::AddPhoto { photo: Box::new(jpeg) }] }).unwrap();
+    let raw = c.photo(PhotoId(1)).unwrap();
+    let jpeg = c.photo(PhotoId(2)).unwrap();
+    let grouped = crate::panels::grid::photo_spoken(&c, raw);
+    assert!(grouped.contains(crate::i18n::tr(", picked")) && grouped.contains(crate::i18n::tr(", mixed decisions")), "{grouped}");
+    let exact = crate::panels::grid::original_photo_spoken(&c, raw);
+    assert!(exact.contains(crate::i18n::tr(", this file rejected")), "{exact}");
+    assert!(!exact.contains(crate::i18n::tr(", this file picked")), "{exact}");
+    let exact = crate::panels::grid::original_photo_spoken(&c, jpeg);
+    assert!(exact.contains(crate::i18n::tr(", this file picked")) && exact.contains(crate::i18n::tr(", mixed decisions")), "{exact}");
+
+    // A real headless Grid draws the mixed-exposure marker inside its one cell.
+    // No separate companion thumbnail may appear.
+    let mut session = lightcraft_engine::Session::new();
+    session.catalog = c;
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    app.ui.view = ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.step();
+    let cell = widget(&h, "thumb:1").expect("one exposure cell");
+    let badge = widget(&h, "exposureBadgeMixed:1").expect("visible mixed decision badge");
+    assert!(cell.contains_rect(badge) && badge.is_positive(), "{cell:?} {badge:?}");
+    assert!(widget(&h, "thumb:2").is_none(), "companion is not a separate cell");
+}

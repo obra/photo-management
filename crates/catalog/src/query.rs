@@ -137,7 +137,24 @@ pub struct Sort {
 }
 
 impl Sort {
-    /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
+    /// Order the catalog's exposure rows by their displayed marks. The hidden
+    /// companion's physical mark remains its own for the internal all-row order.
+    pub(crate) fn order_in(&self, a: &Photo, b: &Photo, cat: &Catalog) -> std::cmp::Ordering {
+        if self.key != SortKey::Flag {
+            return self.order(a, b);
+        }
+        let mark = |p: &Photo| if cat.companion_of(p.id).is_some() { p.flag } else { cat.exposure_flag_of(p) };
+        let o = flag_rank(mark(a)).cmp(&flag_rank(mark(b)));
+        if o == Equal {
+            Sort { key: SortKey::FileName, ..*self }.order(a, b)
+        } else if self.ascending {
+            o
+        } else {
+            o.reverse()
+        }
+    }
+
+    /// Which of two physical photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {
             // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
@@ -631,7 +648,7 @@ impl Filter {
         if self.rating_filters() && !self.rating_passes(p.rating) {
             return false;
         }
-        if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) {
+        if self.flag.is_some_and(|f| f != cat.exposure_flag_of(p)) || self.label.is_some_and(|l| Some(l) != p.label) {
             return false;
         }
         if self.kind.is_some_and(|k| !cat.any_file(p, |f| f.kind == k)) || (self.jpeg_only && !cat.any_file(p, is_jpeg)) {
@@ -651,7 +668,7 @@ impl Filter {
         if (!self.labels.is_empty() || self.unlabeled) && !p.label.map_or(self.unlabeled, |l| self.labels.contains(&l)) {
             return false;
         }
-        if !self.flags.is_empty() && !self.flags.contains(&p.flag) {
+        if !self.flags.is_empty() && !self.flags.contains(&cat.exposure_flag_of(p)) {
             return false;
         }
         if self.only_none {
@@ -703,7 +720,7 @@ impl Filter {
             return false;
         }
         if let Some(key) = &self.missing
-            && crate::rules::missing_value(p, key) != Some(true)
+            && crate::rules::missing_value(p, cat, key) != Some(true)
         {
             return false;
         }

@@ -210,6 +210,22 @@ mod tests {
     use super::*;
     use lightcraft_catalog::{Op, Photo};
     #[test]
+    fn cleanup_eligibility_is_exact_even_when_the_display_exposure_is_picked() {
+        use lightcraft_catalog::MediaKind;
+        let mut c = Catalog::new();
+        let mut r = Photo::new(PhotoId(1), Source::File { path: "/fixture/pair.NEF".into() }, "pair.NEF", "NEF", 20, 20, "fixture");
+        r.kind = MediaKind::Raw;
+        r.flag = Flag::Reject;
+        let mut j = Photo::new(PhotoId(2), Source::File { path: "/fixture/pair.JPG".into() }, "pair.JPG", "JPEG", 20, 20, "fixture");
+        j.flag = Flag::Pick;
+        c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(r) }, Op::AddPhoto { photo: Box::new(j) }] }).unwrap();
+        assert_eq!(c.exposure_flag(PhotoId(1)), Flag::Pick);
+        assert_eq!(plan(&c, None, &BTreeMap::new()).unwrap().ids, BTreeSet::from([PhotoId(1)]));
+        assert!(plan(&c, Some(BTreeSet::from([PhotoId(2)])), &BTreeMap::new()).is_err());
+        assert_eq!(c.photo(PhotoId(1)).unwrap().flag, Flag::Reject);
+        assert_eq!(c.photo(PhotoId(2)).unwrap().flag, Flag::Pick);
+    }
+    #[test]
     fn preview_does_not_expand_selected_records_or_ignore_shared_paths() {
         let mut c = Catalog::new();
         let mut p = Photo::new(PhotoId(1), Source::File { path: "/fixture/a.jpg".into() }, "a.jpg", "JPEG", 20, 20, "fixture");

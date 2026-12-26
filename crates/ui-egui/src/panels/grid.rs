@@ -1140,12 +1140,30 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let auto = if stack.is_none() && onscreen { auto_stop_badge(app, ui, id, photo_rect) } else { None };
     if let Some(label) = exposure_label(&app.session.catalog, id).filter(|_| photo_rect.width() > 54.0 && photo_rect.height() > 25.0) {
         let t = Tokens::get(ui.ctx());
-        let label = if photo_rect.width() > 100.0 { label } else { "RAW+" };
-        let text = ui.painter().layout_no_wrap(label.into(), t.semibold(11.0), t.photo_mark);
-        let w = text.size().x + 10.0;
-        let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
-        ui.painter().rect_filled(mark, 4.0, t.shade(170));
-        ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
+        let mixed = exposure_mixed(&app.session.catalog, &photo);
+        let left = badge.as_ref().or(auto.as_ref()).map_or(photo_rect.left() + 5.0, |b| b.rect.right() + 5.0);
+        let available = photo_rect.right() - 5.0 - left;
+        // Pick the first label that fits beside the stack badge. The compact
+        // unequal sign is the visible counterpart of the mixed-decision tooltip.
+        let candidates = if mixed {
+            vec![format!("{label} · {}", crate::i18n::tr("Mixed")), format!("{label} ≠"), "RAW+≠".into(), "≠".into()]
+        } else {
+            vec![label.into(), "RAW+".into()]
+        };
+        if let Some(text) =
+            candidates.into_iter().map(|s| ui.painter().layout_no_wrap(s, t.semibold(11.0), t.photo_mark)).find(|g| g.size().x + 10.0 <= available)
+        {
+            let w = text.size().x + 10.0;
+            let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
+            ui.painter().rect_filled(mark, 4.0, t.shade(170));
+            ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
+            if let Some(resp) = &resp {
+                crate::widgets::register_geometry(ui.ctx(), format!("exposureBadge{}:{}", if mixed { "Mixed" } else { "" }, id.0), mark);
+                if mixed && ui.rect_contains_pointer(mark) {
+                    let _ = resp.clone().on_hover_text(format!("{label} · {}", crate::i18n::tr("Mixed decisions")));
+                }
+            }
+        }
     }
     if let Some(resp) = &resp {
         cell_interaction(app, ui, resp, id, &photo, badge.or(auto));
@@ -1179,8 +1197,8 @@ fn stop_facts(app: &mut LightcraftApp, id: PhotoId) -> Option<StopBadge> {
         return None;
     }
     let first = PhotoId(frames[0]);
-    let (picked, rejected) = frames.iter().filter_map(|id| cat.photo(PhotoId(*id))).fold((0, 0), |(p, r), ph| {
-        (p + usize::from(ph.flag == lightcraft_catalog::Flag::Pick), r + usize::from(ph.flag == lightcraft_catalog::Flag::Reject))
+    let (picked, rejected) = frames.iter().map(|id| cat.exposure_flag(PhotoId(*id))).fold((0, 0), |(p, r), flag| {
+        (p + usize::from(flag == lightcraft_catalog::Flag::Pick), r + usize::from(flag == lightcraft_catalog::Flag::Reject))
     });
     for (position, n) in frames.iter().enumerate() {
         cache.stop_badges.insert(PhotoId(*n), Some(StopBadge { first, position, total: frames.len(), picked, rejected }));
@@ -1299,25 +1317,41 @@ pub(crate) fn inspect_exposure_file(app: &mut LightcraftApp, ctx: &egui::Context
 /// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
 /// then rating / flag / label.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
+    spoken_with_flag(catalog, photo, catalog.exposure_flag(photo.id), false)
+}
+
+/// Detail shows an exact original; announce its physical marks, not the exposure's aggregate.
+pub(crate) fn original_photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
+    spoken_with_flag(catalog, photo, photo.flag, true)
+}
+
+fn exposure_mixed(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> bool {
+    let lead = catalog.shown_for(photo.id);
+    std::iter::once(lead)
+        .chain(catalog.companions(lead).iter().copied())
+        .filter_map(|id| catalog.photo(id))
+        .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
+}
+
+fn spoken_with_flag(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo, flag: lightcraft_catalog::Flag, exact: bool) -> String {
     let mut spoken = photo.file_name.clone();
-    if exposure_label(catalog, photo.id).is_some() {
+    let paired = exposure_label(catalog, photo.id).is_some();
+    if paired {
         spoken.push_str(crate::i18n::tr(", one exposure with RAW and companion files"));
-        if catalog
-            .companions(catalog.shown_for(photo.id))
-            .iter()
-            .filter_map(|id| catalog.photo(*id))
-            .any(|p| (p.flag, p.rating, p.label) != (photo.flag, photo.rating, photo.label))
-        {
+        if exposure_mixed(catalog, photo) {
             spoken.push_str(crate::i18n::tr(", mixed decisions"));
         }
     }
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
     }
-    match photo.flag {
-        lightcraft_catalog::Flag::Pick => spoken.push_str(crate::i18n::tr(", picked")),
-        lightcraft_catalog::Flag::Reject => spoken.push_str(crate::i18n::tr(", rejected")),
-        lightcraft_catalog::Flag::None => {}
+    match (flag, paired && exact) {
+        (lightcraft_catalog::Flag::Pick, true) => spoken.push_str(crate::i18n::tr(", this file picked")),
+        (lightcraft_catalog::Flag::Reject, true) => spoken.push_str(crate::i18n::tr(", this file rejected")),
+        (lightcraft_catalog::Flag::None, true) => spoken.push_str(crate::i18n::tr(", this file unflagged")),
+        (lightcraft_catalog::Flag::Pick, false) => spoken.push_str(crate::i18n::tr(", picked")),
+        (lightcraft_catalog::Flag::Reject, false) => spoken.push_str(crate::i18n::tr(", rejected")),
+        (lightcraft_catalog::Flag::None, false) => {}
     }
     if let Some(l) = photo.label {
         spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));

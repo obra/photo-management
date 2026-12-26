@@ -237,7 +237,7 @@ impl<'a> Order<'a> {
     }
 
     fn cmp(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
-        let Some(rank) = &self.rank else { return self.sort.order(a, b) };
+        let Some(rank) = &self.rank else { return self.sort.order_in(a, b, self.cat) };
         let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
         let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
         if self.sort.ascending { o } else { o.reverse() }

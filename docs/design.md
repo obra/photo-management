@@ -81,7 +81,7 @@ cameras agree when both are known, are one photo. The raw leads; the JPEG is its
 counts, with an explicit file list and an individual Detail inspection route. The saved `pairs` setting is a separate
 action policy: new journals link supported flags, ratings, labels and file gestures across the exposure; old journals with
 the policy off retain the original exact-file action scope. Changing the policy never separates the visible exposure or
-rewrites prior decisions. Mixed file decisions remain inspectable; implicit Cull proposals leave conflicting flags alone.
+rewrites prior decisions. Mixed file decisions remain inspectable; implicit Cull proposals leave conflicting flags alone. Exposure lists, their counts, and display marks show Pick if any member is picked, Reject only if every member is rejected, and Open otherwise. Physical flag values and exact-file archive eligibility remain independent.
 A frozen run records exact exposure membership and action policy, and an older or changed scope must be restarted explicitly
 when the membership cannot be proved unchanged. "JPEG" and "raw" in a search look at the companions too: a pair is both.
 An edited export (a TIFF, or a JPEG whose capture time or pixel shape differs) is never a companion.
