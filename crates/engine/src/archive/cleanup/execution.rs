@@ -598,6 +598,37 @@ mod tests {
     }
 
     #[test]
+    fn pending_xmp_blocks_quarantine_and_receipt_fences_automatic_mirror_until_put_back() {
+        let (_tmp, mut s, path) = fixture();
+        let id = PhotoId(1);
+        let intent = s.catalog.queue_xmp(id).unwrap();
+        s.apply_system(intent).unwrap();
+        s.persist().unwrap();
+        s.flush_log().unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert_eq!(preview["draft"]["files"][0]["references"][0]["xmpPending"], 1);
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(path.is_file());
+        let version = s.catalog.xmp_pending(id).unwrap();
+        s.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version)).unwrap();
+        s.persist().unwrap();
+        s.flush_log().unwrap();
+        let key = prepared(&mut s);
+        guard_xmp_path(&s, &path).unwrap();
+        execute(&mut s, &key).unwrap();
+        assert!(!path.exists());
+        assert!(guard_xmp_path(&s, &path).is_err());
+        // An unrelated replacement at the original spelling must not receive XMP
+        // merely because the filename is reachable again.
+        std::fs::write(&path, b"different synthetic original").unwrap();
+        assert!(guard_xmp_path(&s, &path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        put_back(&mut s, &key).unwrap();
+        assert!(path.is_file());
+        guard_xmp_path(&s, &path).unwrap();
+    }
+
+    #[test]
     fn plan_refuses_changed_reject_and_unselected_companion() {
         let (_tmp, mut s, path) = fixture();
         let raw = path.with_extension("dng");
