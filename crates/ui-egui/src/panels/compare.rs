@@ -265,8 +265,13 @@ pub fn target_active(app: &mut LightcraftApp, params: &mut Value) -> Result<(), 
     let shown = if app.ui.view == ViewMode::Compare {
         // Do not create a new, not-yet-painted pair just to accept a gesture.
         app.ui.compare.is_some_and(|(a, b)| {
-            let (a, b) = (app.session.catalog.shown_for(PhotoId(a)), app.session.catalog.shown_for(PhotoId(b)));
-            a != b && live(app, a) && live(app, b) && (active == a || active == b)
+            let (a, b) = (PhotoId(a), PhotoId(b));
+            a != b
+                && app.session.catalog.shown_for(a) == a
+                && app.session.catalog.shown_for(b) == b
+                && live(app, a)
+                && live(app, b)
+                && (active == a || active == b)
         })
     } else {
         survey_photos(app).contains(&active)
