@@ -20,7 +20,8 @@ also a command there.
 ## Experimental autobuilds
 
 After a native build succeeds, [open the autobuild workflow](https://github.com/obra/photo-management/actions/workflows/autobuild.yml),
-choose its recent run on main, and download your platform's archive under **Artifacts** (sign in to GitHub).
+choose its recent run on main, and download the Linux x86-64 or macOS Apple silicon archive under **Artifacts** (sign in to GitHub).
+No Intel Mac or Windows autobuilds are offered; source build support is unchanged.
 Extract the downloaded artifact ZIP, then the inner platform archive. These seven-day builds are experimental,
 not officially signed/notarized releases or installers. See [autobuilds](docs/autobuilds.md) for available
 platforms, font/HEIF limitations and how to try a disposable library safely.
