@@ -199,6 +199,7 @@ struct Snapshot {
     captured: Option<String>,
     bracket: bool,
     save_problem: Option<String>,
+    stack_updates_ready: bool,
 }
 #[derive(Clone)]
 struct Frame {
@@ -253,6 +254,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         captured: all.first().and_then(|id| app.session.catalog.photo(PhotoId(*id))).and_then(|p| p.captured.clone()),
         bracket: run.stops().why(stop as usize) == lightcraft_cull::stops::Why::Bracket,
         save_problem: cull.save_problem(),
+        stack_updates_ready: cull.stack_updates_ready(),
     })
 }
 pub(crate) fn target(app: &LightcraftApp) -> Option<Target> {
@@ -554,7 +556,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
-    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 46.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
+    let header_height = 46.0 + if s.save_problem.is_some() { 22.0 } else { 0.0 } + if s.stack_updates_ready { 36.0 } else { 0.0 };
+    egui::Panel::top("cull-header").exact_size(header_height).frame(frame).show(ui, |ui| header(app, ui, &s));
     if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
         match app.cull_view.mode {
             Mode::Start => start_card(app, ui, &s),
@@ -665,6 +668,14 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
         });
     });
+    if s.stack_updates_ready {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Stack updates ready")).color(selection_color(ui.ctx())).strong());
+            if control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false) {
+                action(app, "cull.refreshStacks", json!({}));
+            }
+        });
+    }
     if let Some(problem) = &s.save_problem {
         ui.add(egui::Label::new(RichText::new(problem).color(t.caution)).truncate()).on_hover_text(problem);
     }
@@ -736,9 +747,6 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         if app.cull_view.resumed {
             if s.save_problem.is_none() {
                 ui.label(RichText::new(tr("Resuming the saved run")).color(t.text_dim).small());
-            }
-            if control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false) {
-                action(app, "cull.refreshStacks", json!({}));
             }
             if control(ui, "restart", tr("Start over"), "Freeze a fresh run of this source", false) {
                 let _ = enter(app, &json!({"restart":true}));

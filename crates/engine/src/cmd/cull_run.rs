@@ -98,6 +98,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"active":false,"reason":"Pairing changed; start a new Cull run"}));
     }
     s.sync_cull();
+    s.sync_cull_stack_updates();
     // A state query must not advertise a recommendation made before an edit/reload.
     if p.get("pause").and_then(Value::as_bool) != Some(true) && s.cull_run.as_ref().is_some_and(|r| r.run.best(r.run.place().stop).is_some()) {
         s.cull_refresh_recommendations(2);
@@ -119,7 +120,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
     )
 }
 

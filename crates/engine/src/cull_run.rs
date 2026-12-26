@@ -22,6 +22,8 @@ pub struct CullRun {
     pub name: String,
     pub(crate) run: Run,
     frozen: Arc<Stops>,
+    /// Live catalog partition generation last compared to this run.
+    stack_updates: Option<(u64, bool)>,
     pub(crate) revision: u64,
     pub(crate) plain: bool,
     pub(crate) source: String,
@@ -92,6 +94,35 @@ impl CullRun {
         &self.run
     }
 
+    /// The catalog has stack updates for this particular frozen source.
+    pub fn stack_updates_ready(&self) -> bool {
+        self.stack_updates.is_some_and(|(_, ready)| ready)
+    }
+
+    fn sync_stack_updates(&mut self, catalog: &Catalog) {
+        // A timed sitting intentionally has a ranked partition, not normal
+        // capture order. Do not advertise a chronological reorder as analysis.
+        if self.source.starts_with("sitting:") {
+            return;
+        }
+        let generation = catalog.stops_generation();
+        if self.stack_updates.is_some_and(|(known, _)| known == generation) {
+            return;
+        }
+        // Compare only members of this frozen source, not global stack totals.
+        // A generation change elsewhere must not prompt an unnecessary refresh.
+        let live = catalog.stops().restrict_to(self.frozen.all());
+        let current = self.run.stops();
+        let changed = live.len() != current.len()
+            || live.all() != current.all()
+            || (0..live.len()).any(|i| {
+                live.frames(i) != current.frames(i)
+                    || live.why(i) != current.why(i)
+                    || live.left_out(i).ne(current.left_out(i))
+            });
+        self.stack_updates = Some((generation, changed));
+    }
+
     pub fn save_problem(&self) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -124,6 +155,7 @@ impl CullRun {
         self.run.restack((*stops).clone());
         self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
         self.frozen = stops;
+        self.stack_updates = None;
         self.board = None;
         self.taste_input = None;
         self.presented.clear();
@@ -183,6 +215,14 @@ impl Session {
     pub(crate) fn sync_cull(&mut self) {
         if let Some(run) = &mut self.cull_run {
             run.sync(&self.catalog);
+        }
+    }
+
+    /// Check after survey results arrive; unchanged catalog generations never
+    /// rebuild the source subset on every repaint.
+    pub(crate) fn sync_cull_stack_updates(&mut self) {
+        if let Some(cull) = &mut self.cull_run {
+            cull.sync_stack_updates(&self.catalog);
         }
     }
 
@@ -280,6 +320,7 @@ impl Session {
             name,
             source,
             frozen: Arc::new(stops.clone()),
+            stack_updates: Some((self.catalog.stops_generation(), false)),
             run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
             revision: self.catalog.revision,
             plain: false,
@@ -362,6 +403,7 @@ impl Session {
             source,
             run,
             frozen,
+            stack_updates: None,
             revision: self.catalog.revision,
             plain,
             writer,
@@ -567,6 +609,7 @@ impl Session {
         let warm = self.cull_warm(stops_ahead.min(4));
         self.survey_prioritize(&warm, visible);
         let active = self.survey_pump(pause);
+        self.sync_cull_stack_updates();
         let verdict = if pause { None } else { self.cull_refresh_recommendations(stops_ahead) };
         (active || self.survey_comparing(), verdict)
     }
