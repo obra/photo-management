@@ -47,6 +47,24 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     check(ui, "settings.autoAdvance", &mut app.ui.auto_advance, "Auto Advance: move to the next photo after rating or flagging");
     check(ui, "settings.confirmDelete", &mut app.ui.settings.confirm_delete, "Confirm before moving photos to Recently Deleted");
     check(ui, "settings.askBeforeMove", &mut app.ui.settings.ask_before_move, "Confirm before moving photos to another folder on disk");
+    let mut pairs = app.session.catalog.settings().pairs;
+    let unfinished = app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().to_go() > 0);
+    ui.add_enabled_ui(!unfinished, |ui| {
+        if check(ui, "settings.rawCompanions", &mut pairs, "Group camera RAW and JPEG/HEIF files as one exposure")
+            && library_launch_input(ui)
+            && let Err(error) = app.run("library.pairs", json!({"on":pairs}))
+        {
+            app.toast_error(ui.ctx(), error);
+        }
+    });
+    hint(
+        ui,
+        t,
+        "Applies to this library. The RAW is shown; ratings, flags and supported file gestures apply to its companions. Existing differences are preserved.",
+    );
+    if unfinished {
+        hint(ui, t, "Finish the open Cull run before changing this setting.");
+    }
     heading(ui, t, "Dialogs");
     check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
     heading(ui, t, "External Editing");

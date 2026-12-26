@@ -18,7 +18,7 @@ pub const MAX_STACK_GAP_MS: u32 = 60_000;
 
 impl Default for LibrarySettings {
     fn default() -> Self {
-        // The engine does not yet carry the companion through a culling or file gesture.
+        // Opt-in: keep existing catalog behavior until the person explicitly groups exposures.
         LibrarySettings { pairs: false, stack_gap_ms: u32::try_from(Rules::default().gap_ms).unwrap_or(MAX_STACK_GAP_MS) }
     }
 }

@@ -2,9 +2,9 @@ use super::filters::{covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
 use super::import::{import_batch_done, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets,
-    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
-    select_end, set_custom_order, shown_order, step, step_matching, step_stop, strs,
+    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, in_custom_album,
+    mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by, select_end,
+    set_custom_order, shown_order, step, step_matching, step_stop, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -281,6 +281,25 @@ pub fn specs() -> Vec<CommandSpec> {
             account["skippedInRun"] = json!(s.cull_skipped());
             Ok(account)
         }),
+        cmd!(
+            "library.pairs",
+            "RAW and Companion Pairing",
+            [],
+            None,
+            "{on?: bool} → {on, changed}; omit on to read the current catalog setting. Explicitly group camera RAW+JPEG/HEIF exposures; decisions and file gestures then apply to the pair. Existing decisions stay as recorded. Undoable.",
+            always,
+            |s, p| {
+                let mut settings = *s.catalog.settings();
+                let Some(on) = p.get("on") else { return Ok(json!({"on":settings.pairs,"changed":false})) };
+                let on = on.as_bool().ok_or_else(|| bad("library.pairs", "on must be a boolean"))?;
+                let changed = on != settings.pairs;
+                if changed {
+                    settings.pairs = on;
+                    s.commit(if on { "Group RAW and Companions" } else { "Separate RAW and Companions" }, Op::SetLibrarySettings { settings })?;
+                }
+                Ok(json!({"on":on,"changed":changed}))
+            }
+        ),
         cmd!(read "library.pairDifferences", "RAW and Companion Decision Differences", [], None,
             "{} → [{raw, companion}] — paired files with a different flag, rating or color label; no decisions changed",
             always, |s, _| Ok(json!(s.catalog.pairs_that_differ().into_iter().map(|(raw, companion)| json!({"raw": raw.0, "companion": companion.0})).collect::<Vec<_>>()))),
