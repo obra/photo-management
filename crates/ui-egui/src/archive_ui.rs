@@ -102,6 +102,7 @@ mod native {
         pin: String,
         pin_confirm: bool,
         cleanup: Option<Value>,
+        pages: [usize; 6],
         error: Option<String>,
     }
 
@@ -142,6 +143,7 @@ mod native {
                 pin: String::new(),
                 pin_confirm: false,
                 cleanup: None,
+                pages: [0; 6],
                 error: None,
             }
         }
@@ -271,6 +273,23 @@ mod native {
             tr("Recently deleted records"),
             number(v, "recentlyDeleted")
         ));
+    }
+    fn page(ui: &mut egui::Ui, id: &str, total: usize, at: &mut usize) -> std::ops::Range<usize> {
+        const PER: usize = 40;
+        let last = total.saturating_sub(1) / PER;
+        *at = (*at).min(last);
+        ui.horizontal(|ui| {
+            if button(ui, &format!("{id}:previous"), "Previous page", *at > 0) {
+                *at = at.saturating_sub(1);
+            }
+            let start = *at * PER;
+            ui.label(format!("{}–{} / {total}", if total == 0 { 0 } else { start + 1 }, (start + PER).min(total)));
+            if button(ui, &format!("{id}:next"), "Next page", *at < last) {
+                *at += 1;
+            }
+        });
+        let start = *at * PER;
+        start..(start + PER).min(total)
     }
     fn stale(ui: &mut egui::Ui, report: &Inventory, revision: u64) {
         if report.revision != revision {
@@ -422,7 +441,8 @@ mod native {
             }
             if let Some(report) = &self.drives {
                 stale(ui, report, revision);
-                for row in report.value["volumes"].as_array().into_iter().flatten().take(200) {
+                let rows = report.value["volumes"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for row in &rows[page(ui, "archive:drivesPage", rows.len(), &mut self.pages[0])] {
                     ui.separator();
                     ui.strong(text(row, "root"));
                     ui.label(drive_status(row["status"].as_str().unwrap_or_default()));
@@ -497,7 +517,7 @@ mod native {
                         ));
                         ui.label(format!(
                             "{}: {} · {}: {}",
-                            tr("Reported allocated blocks"),
+                            tr("Filesystem-reported allocated bytes"),
                             bytes(o, "reportedAllocatedBytes"),
                             tr("Distinct observed inodes"),
                             number(o, "uniqueInodes")
@@ -509,7 +529,8 @@ mod native {
                         ui.label(tr("Metadata allocation inspection is unavailable on this platform."));
                     }
                 }
-                for row in report.value["groups"].as_array().into_iter().flatten().take(200) {
+                let rows = report.value["groups"].as_array().map(Vec::as_slice).unwrap_or_default();
+                for row in &rows[page(ui, "archive:storagePage", rows.len(), &mut self.pages[1])] {
                     ui.separator();
                     ui.strong(text(row, "key"));
                     counts(ui, &row["counts"]);
@@ -567,6 +588,13 @@ mod native {
                         ui.label(format!("{}: {}", outcome_label(name), n));
                     }
                 }
+                if let Some(rows) = self.health.as_ref().and_then(|v| v["observations"].as_array()) {
+                    ui.separator();
+                    ui.strong(tr("Latest completed batch"));
+                    for row in rows {
+                        ui.label(format!("{} · {}", text(&row["fact"], "path"), outcome_label(row["outcome"].as_str().unwrap_or_default())));
+                    }
+                }
             } else {
                 ui.label(tr("No active verification checkpoint loaded."));
             }
@@ -582,12 +610,16 @@ mod native {
             if let Some(report) = &self.duplicates {
                 let groups = report["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
                 ui.label(format!("{}: {}", tr("Unconfirmed candidate groups"), groups.len()));
-                for group in groups.iter().take(100) {
+                for group in &groups[page(ui, "archive:duplicatesPage", groups.len(), &mut self.pages[2])] {
                     ui.separator();
                     ui.strong(tr("Unconfirmed checksum candidate"));
                     if let Some(paths) = group["paths"].as_object() {
-                        for (path, id) in paths {
+                        ui.small(format!("{}: {}", tr("Candidate paths"), paths.len()));
+                        for (path, id) in paths.iter().take(100) {
                             ui.label(format!("#{id} · {path}"));
+                        }
+                        if paths.len() > 100 {
+                            ui.small(tr("Showing first 100 paths in this group. Full candidate report remains available from archive.duplicates."));
                         }
                     }
                 }
@@ -735,7 +767,13 @@ mod native {
             for (external, report) in [(false, self.earlier.as_ref()), (true, self.backups.as_ref())] {
                 if let Some(report) = report {
                     ui.strong(if external { tr("Backup folder points") } else { tr("Current library points") });
-                    for row in report.as_array().into_iter().flatten().take(50) {
+                    let rows = report.as_array().map(Vec::as_slice).unwrap_or_default();
+                    for row in &rows[page(
+                        ui,
+                        if external { "archive:backupPointsPage" } else { "archive:earlierPointsPage" },
+                        rows.len(),
+                        &mut self.pages[if external { 4 } else { 3 }],
+                    )] {
                         let name = row["name"].as_str().unwrap_or_default();
                         let response = ui.selectable_label(
                             self.point == name && self.point_external == external,
@@ -818,7 +856,8 @@ mod native {
                 ui.strong(tr("Execution unavailable"));
                 let files = draft["files"].as_array().map(Vec::as_slice).unwrap_or_default();
                 ui.label(format!("{}: {}", tr("Distinct recorded paths in plan"), files.len()));
-                for file in files.iter().take(200) {
+                ui.small(format!("{}: archive-cleanup/{}.json", tr("Full immutable plan in library"), text(report, "plan")));
+                for file in &files[page(ui, "archive:cleanupPage", files.len(), &mut self.pages[5])] {
                     ui.separator();
                     ui.strong(text(file, "path"));
                     ui.label(format!("{}: {}", tr("Recorded bytes"), bytes(file, "recordedBytes")));
