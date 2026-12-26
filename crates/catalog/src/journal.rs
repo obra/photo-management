@@ -1262,7 +1262,16 @@ impl Journal {
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
     ) -> Result<(Journal, Catalog, LoadReport)> {
-        Self::open_as(store, policy, progress, resolve, Vec::new())
+        Self::open_as(store, policy, progress, resolve, Vec::new(), true)
+    }
+
+    /// Automatic native startup must not upgrade another application's library.
+    pub fn open_for_startup(
+        store: Box<dyn Store>,
+        progress: &Arc<LoadProgress>,
+        resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
+    ) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_as(store, SnapshotPolicy::default(), progress, resolve, Vec::new(), false)
     }
 
     /// Open a damaged library ([`CatalogError::Damaged`]) with what can be read of it. In the place of each file that is
@@ -1289,7 +1298,7 @@ impl Journal {
             Err(CatalogError::Damaged(_)) => segments::mend(store.as_mut(), snap.as_deref(), now())?,
             Err(e) => return Err(e),
         };
-        Self::open_as(store, policy, progress, resolve, lost)
+        Self::open_as(store, policy, progress, resolve, lost, true)
     }
 
     fn open_as(
@@ -1298,6 +1307,7 @@ impl Journal {
         progress: &Arc<LoadProgress>,
         resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
         lost: Vec<Lost>,
+        allow_upstream: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport { lost, ..Default::default() };
         let snap = store.read(SNAPSHOT).map_err(io)?;
@@ -1306,6 +1316,9 @@ impl Journal {
         report.kept_files = store.keeps_replaced_formats();
         let has_snapshot = snap.is_some();
         let (mut catalog, snapshot_version, mut j) = Self::at_snapshot(store, snap, log.as_deref(), progress, &mut report)?;
+        if !allow_upstream && !report.created && snapshot_version.is_none_or(|version| version < STOP_HINT_FORMAT_VERSION) {
+            return Err(CatalogError::Invalid("This older library needs an explicit Open Library choice before it can be upgraded.".into()));
+        }
         if j.store.appends_in_place() {
             j.policy = policy;
         }
@@ -2304,6 +2317,27 @@ impl Drop for Journal {
         {
             log::error!("catalog: background snapshot failed: {}", e.error);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::MemStore;
+
+    #[test]
+    fn automatic_startup_refuses_upstream_snapshot_but_explicit_open_accepts_it() {
+        let mem = MemStore::default();
+        let snap = serde_json::json!({
+            "format": FORMAT, "version": LIGHTCRAFT_VERSION, "seq": 0, "catalog": Catalog::new(),
+        });
+        let mut writer = mem.clone();
+        writer.write_atomic(SNAPSHOT, &serde_json::to_vec(&snap).unwrap()).unwrap();
+        let no_model = || Err(CatalogError::Invalid("no model required".into()));
+        assert!(matches!(Journal::open_for_startup(Box::new(mem.clone()), &Arc::default(), no_model), Err(CatalogError::Invalid(_))));
+        // Explicit open succeeds; this also establishes our fixture really is a readable catalog.
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert!(catalog.is_empty());
     }
 }
 
