@@ -136,7 +136,18 @@ impl Root {
             return Err("automation folder scan reached its limit".into());
         }
         *budget -= 1;
-        if let Ok(dir) = self.directory(parts) {
+        // Classify the entry without following links before opening it. In particular,
+        // an unreadable directory must report its failed directory open, not silently
+        // fall through to a regular-file check and lose the actual permission error.
+        let is_dir = if let Some((name, parent)) = parts.split_last() {
+            let parent = self.directory(parent)?;
+            let info = fs::statat(&parent, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
+            FileType::from_raw_mode(info.st_mode) == FileType::Directory
+        } else {
+            true
+        };
+        if is_dir {
+            let dir = self.directory(parts)?;
             let mut names = Vec::new();
             let mut entries = Dir::read_from(&dir).map_err(error)?;
             while let Some(entry) = entries.read() {

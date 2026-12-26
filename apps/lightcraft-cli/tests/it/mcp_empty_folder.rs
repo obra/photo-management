@@ -9,8 +9,8 @@ use std::process::{Command, Output, Stdio};
 fn empty_folder_still_serves() {
     let dir = folder("mcp-empty-folder");
     let out = initialize(&[&dir]);
-    std::fs::remove_dir_all(dir).unwrap();
     assert_serves(&out);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -19,8 +19,8 @@ fn truncated_folder_scan_with_no_photos_prevents_startup() {
     let deep = (0..lightcraft_engine::walk::MAX_DEPTH).fold(dir.clone(), |path, _| path.join("d"));
     std::fs::create_dir_all(&deep).unwrap();
     let out = initialize(&[&dir]);
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_rejected(&out, &dir, "folder scan reached its limit");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -34,6 +34,7 @@ fn unreadable_root_prevents_startup_even_with_a_readable_photo() {
     let permissions = blocked.metadata().unwrap().permissions();
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read_dir(&blocked).is_ok() {
+        std::fs::set_permissions(&blocked, permissions).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         lightcraft_testkit::skip!(System, "the test user can list a folder with no permissions");
         return;
@@ -45,13 +46,14 @@ fn unreadable_root_prevents_startup_even_with_a_readable_photo() {
     let alone = initialize(&[&blocked]);
     let partial = initialize(&[&dir]);
     let rejected = initialize(&[&photo, &blocked]);
+    // Restore permissions before assertions so a failing test does not strand an
+    // inaccessible directory, but retain the actual fixture until all outputs are checked.
     std::fs::set_permissions(&blocked, permissions).unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
-
     // Confinement deliberately refuses the whole input set instead of partially traversing it.
     assert_rejected(&alone, &blocked, "Permission denied");
     assert_rejected(&partial, &dir, "Permission denied");
     assert_rejected(&rejected, &blocked, "Permission denied");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn folder(name: &str) -> PathBuf {
