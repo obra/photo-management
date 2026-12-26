@@ -1849,7 +1849,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes or infrared settings"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings or automatic XMP intents"
             )));
         }
         let t0 = web_time::Instant::now();

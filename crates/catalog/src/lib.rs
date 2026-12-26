@@ -372,7 +372,6 @@ pub enum Op {
     SetLibrarySettings {
         settings: LibrarySettings,
     },
-    /// Several ops as one step (undo applies the inverses in reverse).
     /// Catalog-local compare-and-set of automatic XMP's desired mirror state.
     /// Engine-internal: never an independent user undo step. An obsolete receipt
     /// is a no-op and cannot acknowledge a later edit.
@@ -381,6 +380,7 @@ pub enum Op {
         expected: Option<XmpIntent>,
         value: Option<XmpIntent>,
     },
+    /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
     },
@@ -400,7 +400,7 @@ pub struct Catalog {
     albums: BTreeMap<AlbumId, Album>,
     next_photo: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    xmp_intents: BTreeMap<PhotoId, XmpIntent>,
+    xmp_intents: Arc<BTreeMap<PhotoId, XmpIntent>>,
     next_album: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stacks: BTreeMap<StackId, Stack>,
@@ -1890,8 +1890,8 @@ impl Catalog {
                 let actual = self.xmp_intents.get(&id).copied();
                 if actual == expected {
                     match value {
-                        Some(value) => self.xmp_intents.insert(id, value),
-                        None => self.xmp_intents.remove(&id),
+                        Some(value) => Arc::make_mut(&mut self.xmp_intents).insert(id, value),
+                        None => Arc::make_mut(&mut self.xmp_intents).remove(&id),
                     };
                     Op::SetXmpIntent { id, expected: value, value: actual }
                 } else {
