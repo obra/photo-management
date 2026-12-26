@@ -492,11 +492,23 @@ mod tests {
         }));
         let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
         h.view.ctx.enable_accesskit();
+        // The photo-first shell can start with no sidebar; show the real Grid and Library panel.
+        assert_eq!(h.request("ui.set", json!({"view":"photoGrid","leftPanel":true}), SETTLE)["ok"], true);
+        assert!(h.settle_with_file_checks(SETTLE));
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "source:missing")));
         assert_eq!(h.request("ui.clickWidget", json!({"id":"source:missing"}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("thumb:{original}"),"button":"right"}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:contextRelinkGroup")));
+        let menu_row = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "button:contextRelinkGroup").unwrap().1;
+        let screen = h.view.ctx.content_rect();
+        // On a compact viewport, the existing context menu scrolls to its later rows.
+        if !screen.contains_rect(menu_row(&h)) {
+            let x = menu_row(&h).center().x;
+            h.request("ui.move", json!({"x":x,"y":screen.bottom()-100.0}), SETTLE);
+            h.request("ui.scroll", json!({"dy":-500.0}), SETTLE);
+            assert!(h.step_until(SETTLE, |h| screen.contains_rect(menu_row(h))));
+        }
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:contextRelinkGroup"}), SETTLE)["ok"], true);
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
         h.app.session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
@@ -605,7 +617,9 @@ mod tests {
         let app = LightcraftApp::new(session, Default::default());
         let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
         h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
-        h.step();
+        // Measure only the completed modal pass, not its first sizing/layout frame.
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:dialogOk")));
+        assert!(h.settle(SETTLE));
         let Some(Dialog::RelinkGroup { review, .. }) = &h.app.ui.dialog else { panic!("relink review missing") };
         let records = review["records"].as_array().unwrap();
         assert_eq!(records.len(), 128);
