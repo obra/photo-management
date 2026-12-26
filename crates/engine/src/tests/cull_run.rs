@@ -520,6 +520,74 @@ fn late_hidden_companion_pick_is_synced_and_not_rejected_by_sibling_commit() {
     assert_eq!((flag(&s, raw), flag(&s, b)), (Flag::Reject, Flag::None));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn late_raw_cannot_expand_frozen_jpeg_scope_even_after_reopen() {
+    use lightcraft_catalog::MediaKind;
+    let dir = crate::tests_xmp::temp_dir("late-raw-cull");
+    let (jpeg, raw, serial);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        call(&mut s, "library.pairs", json!({"on":true}));
+        jpeg = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+        let state = call(&mut s, "cull.start", json!({"sourceOnly":true}));
+        assert_eq!(state["photo"], jpeg.0);
+        serial = state["run"].clone();
+        raw = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0001.NEF".into() }, "IMG_0001.NEF", "NEF", 40, 30, "2026-05-01T10:00:00");
+        p.kind = MediaKind::Raw;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        s.commit("Import matching RAW", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+        assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+        assert!(s.execute("cull.commit", &json!({"run":serial,"photo":jpeg.0})).is_err());
+        assert!(s.execute("cull.reject", &json!({"run":serial,"photo":jpeg.0})).is_err());
+        assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+        assert!(s.execute("cull.start", &json!({"sourceOnly":true})).is_err());
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":serial,"photo":jpeg.0})).is_err());
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+    let fresh = call(&mut s, "cull.start", json!({"sourceOnly":true,"restart":true}));
+    assert_ne!(fresh["run"], serial);
+    assert_eq!(fresh["photo"], raw.0);
+    assert_eq!(fresh["counts"]["photos"], 1);
+    assert!(s.execute("cull.reject", &json!({"run":serial,"photo":jpeg.0})).is_err());
+    call(&mut s, "cull.commit", json!({"run":fresh["run"],"photo":raw.0}));
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::Pick, Flag::Pick));
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn late_jpeg_cannot_join_existing_frozen_raw_decision_scope() {
+    use lightcraft_catalog::MediaKind;
+    let mut s = Session::new();
+    call(&mut s, "library.pairs", json!({"on":true}));
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0001.NEF".into() }, "IMG_0001.NEF", "NEF", 40, 30, "2026-05-01T10:00:00");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:00".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let old = call(&mut s, "cull.start", json!({"ids":[raw.0]}));
+    let jpeg = add(&mut s, 1, "2026-05-01T10:00:00");
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":old["run"],"photo":raw.0})).is_err());
+    assert!(s.execute("cull.reject", &json!({"run":old["run"],"photo":raw.0})).is_err());
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::None, Flag::None));
+    let fresh = call(&mut s, "cull.start", json!({"ids":[raw.0],"restart":true}));
+    assert_eq!(fresh["counts"]["photos"], 1);
+    call(&mut s, "cull.reject", json!({"run":fresh["run"],"photo":raw.0}));
+    assert_eq!((flag(&s, jpeg), flag(&s, raw)), (Flag::Reject, Flag::Reject));
+}
+
 #[test]
 fn sitting_and_legacy_named_runs_refuse_stale_pairing_commands() {
     let (mut s, [a, _, _, _]) = fixture();
