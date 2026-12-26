@@ -383,6 +383,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_clear_comparable_verdict_gets_a_best_badge() {
+        let absent = Cue::none(Gap::NoRead);
+        let frame = FrameVerdict { standing: None, issues: vec![], region: None, focus: absent, motion: absent, light: absent, faces: vec![] };
+        let mut v = Verdict {
+            best: Best::Clear(1),
+            reason: Reason::Sharper { percent: None, over: 1 },
+            frames: vec![frame.clone(), frame],
+            people: vec![],
+            early: true,
+        };
+        assert_eq!(clear_best(&v), Some(1));
+        v.best = Best::Tied(vec![1, 0]);
+        assert_eq!(clear_best(&v), None);
+        v.best = Best::Clear(1);
+        for reason in [
+            Reason::Bracket,
+            Reason::OnlyOneRead,
+            Reason::NoDetail,
+            Reason::TooClose { tied: 2 },
+            Reason::NotAlike { tied: 0 },
+            Reason::FocusMoved { tied: 2 },
+        ] {
+            v.reason = reason;
+            assert_eq!(clear_best(&v), None);
+        }
+        v.reason = Reason::Sharper { percent: None, over: 1 };
+        v.best = Best::Clear(2);
+        assert_eq!(clear_best(&v), None);
+    }
+
+    #[test]
     fn compact_badges_do_not_turn_ambiguous_eyes_into_a_definite_claim() {
         assert_eq!(compact_cue(About::Eyes, Cue::is(Level::Poor)), "May be closed");
         assert_eq!(compact_cue(About::Eyes, Cue::none(Gap::SameInAll)), "Looks the same");
