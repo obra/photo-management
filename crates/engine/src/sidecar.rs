@@ -2059,6 +2059,32 @@ impl Session {
         }
     }
 
+    /// Automatic mirroring must never publish a catalog edit that could disappear on a
+    /// crash. The native journal's append returns when the log worker accepts its bytes,
+    /// not when that worker has synced them. In-memory sessions have no durable catalog.
+    /// Until automatic XMP has its own fenced worker, this is a synchronous safety barrier.
+    fn durable_catalog_for_auto_xmp(&mut self) -> bool {
+        if self.library.is_none() {
+            return true;
+        }
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            log::warn!("auto-write XMP waiting for catalog: {e}");
+            return false;
+        }
+        if self.snapshot_holds_everything() {
+            return true;
+        }
+        match self.flush_log() {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("auto-write XMP waiting for catalog sync: {e}");
+                false
+            }
+        }
+    }
+
     fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
         // Only the dragged photo holds a live preview. Other photos need their sidecars
         // now, before the catalog save clears the command's ops.
@@ -2067,7 +2093,12 @@ impl Session {
             ids.retain(|id| *id != drag.photo);
             drag.deferred_sidecar |= ids.len() != before;
         }
+        ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none()));
         if ids.is_empty() {
+            return;
+        }
+        if !self.durable_catalog_for_auto_xmp() {
+            self.unsaved_sidecars.extend(ids);
             return;
         }
         let owners = StemOwners::among(&self.catalog, &ids);
@@ -2116,7 +2147,7 @@ impl Session {
                 Some(_) => {}
             }
         }
-        if ready.is_empty() {
+        if ready.is_empty() || !self.durable_catalog_for_auto_xmp() {
             return 0;
         }
         let owners = StemOwners::among(&self.catalog, &ready);
