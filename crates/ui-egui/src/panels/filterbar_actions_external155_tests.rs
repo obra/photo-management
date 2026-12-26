@@ -58,6 +58,25 @@ fn pointer(h: &mut Headless, widget: &str, before_release: impl Fn(&Headless)) {
 }
 
 #[test]
+fn asynchronous_search_answers_do_not_move_filter_controls() {
+    for width in [1100.0, 1900.0] {
+        let mut h = fixture(width);
+        h.app.ui.search = "fixture".into();
+        h.step();
+        h.step();
+        let targets = [SAVE, CLEAR, "dropdown:filter-kind"];
+        let rects = |h: &Headless| targets.map(|id| h.app.widgets.iter().find(|(w, _)| w == id).expect("real filter target").1);
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == "search:remove:0"), "worker answer starts pending");
+        let pending = rects(&h);
+        assert!(
+            h.step_until(std::time::Duration::from_secs(20), |h| h.app.widgets.iter().any(|(w, _)| w == "search:remove:0")),
+            "real search explanation arrives"
+        );
+        assert_eq!(rects(&h), pending, "the worker cannot move a click target at width {width}");
+    }
+}
+
+#[test]
 fn filterbar_actions_external155_default_disabled_pointer_actions_are_noops() {
     for width in [1100.0, 1900.0] {
         let mut h = fixture(width);
