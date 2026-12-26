@@ -902,6 +902,37 @@ mod tests {
     }
 
     #[test]
+    fn managed_copy_proof_survives_segmented_snapshot_and_prepares_only_in_fresh_session() {
+        let (tmp, mut s, path) = actual_copy_fixture("archive-segmented-publication");
+        let camera = tmp.0.join("camera.png");
+        let proof = s.catalog.photo(PhotoId(1)).unwrap().managed_copy.clone().expect("actual Copy publication");
+        let ops = (2..=2002)
+            .map(|id| {
+                let photo = Photo::new(PhotoId(id), Source::Demo { scene: 1 }, &format!("fixture-{id}.png"), "PNG", 16, 16, "fixture");
+                Op::AddPhoto { photo: Box::new(photo) }
+            })
+            .collect();
+        s.commit("synthetic catalog records", Op::Batch { ops }).unwrap();
+        s.compact_library().unwrap();
+        let root = path.parent().unwrap().parent().unwrap().to_path_buf();
+        let snap: Value = serde_json::from_slice(&std::fs::read(root.join("catalog.snap")).unwrap()).unwrap();
+        assert_eq!(snap["version"], 1004);
+        assert_eq!(snap["photos"], 2002);
+        assert!(snap["files"].as_array().is_some_and(|files| !files.is_empty()), "a segmented manifest");
+        let old = super::super::preview(&mut s, Some(&BTreeSet::from([PhotoId(1)]))).unwrap()["plan"].as_str().unwrap().to_owned();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        assert_eq!(s.catalog.len(), 2002);
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy, Some(proof));
+        assert!(prepare(&mut s, &old).is_err(), "a preview from the closed session is not a live authorization");
+        assert!(path.exists() && camera.exists());
+        let fresh = super::super::preview(&mut s, Some(&BTreeSet::from([PhotoId(1)]))).unwrap();
+        assert!(prepare(&mut s, fresh["plan"].as_str().unwrap()).is_ok(), "fresh, durable path-bound proof can prepare");
+        assert!(path.exists() && camera.exists(), "preparation never moves either file");
+    }
+
+    #[test]
     fn managed_copy_proof_refuses_different_path_and_same_path_replacement_with_matching_mtime_size() {
         use std::io::{Seek, SeekFrom};
         let (_tmp, mut s, old) = actual_copy_fixture("archive-proof-replace");
