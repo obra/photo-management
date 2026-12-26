@@ -66,9 +66,12 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
 /// ops that built it (each step is one `SetDevelop` + one `PushHistory`, as the engine commits
 /// an edit) and the shared grid's bytes.
 fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
+    masked_catalog_from(Catalog::new(), steps)
+}
+
+fn masked_catalog_from(mut c: Catalog, steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
     let seg = SegMask::from_logits(64, &vec![0.5f32; 64 * 64]);
     let blob = seg.data.to_string();
-    let mut c = Catalog::new();
     let id = c.alloc_photo_id();
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) };
     c.apply(add.clone()).unwrap();
@@ -140,11 +143,11 @@ fn v9_catalog_with_inline_grids_loads_and_is_upgraded() {
 /// replaying the log rebuilds the same state.
 #[test]
 fn a_log_record_holds_each_of_its_grids_once() {
-    let (live, ops, _, blob) = masked_catalog(2);
     let m = MemStore::new();
-    let (mut j, _, _) = open(&m);
+    let (mut j, empty, _) = open(&m);
+    let (live, ops, _, blob) = masked_catalog_from(empty, 2);
     j.append(&ops).unwrap();
-    drop(j); // no snapshot: the log holds the whole state
+    drop(j); // no compaction: the log holds every photo and its edits
     let log_bytes = m.get(LOG).unwrap();
     let log = std::str::from_utf8(&log_bytes).unwrap();
     assert_eq!(log.match_indices(&blob).count(), 2, "two edits, each a SetDevelop and a PushHistory of the same settings");

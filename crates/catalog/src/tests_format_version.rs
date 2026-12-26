@@ -1282,6 +1282,57 @@ impl Store for Refusing {
     }
 }
 
+/// The new library's linked action policy becomes effective only when its initial
+/// snapshot is durable. A log-only library preserves the old exact-file default.
+#[test]
+fn a_failed_new_snapshot_keeps_exact_file_action_scope_after_replay() {
+    let m = MemStore::new();
+    let store = Refusing { files: m.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert!(report.created);
+    assert!(!catalog.settings().pairs, "do not widen gestures using an unsaved policy");
+    assert!(m.get(SNAPSHOT).is_none());
+    let add = photo(&mut catalog);
+    catalog.apply(add.clone()).unwrap();
+    journal.append(&[add]).unwrap();
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(m)).unwrap();
+    assert!(!report.created);
+    assert!(!reopened.settings().pairs);
+    assert_eq!(reopened.to_snapshot(), catalog.to_snapshot());
+}
+
+/// A dropped write acknowledgement can mean that the policy reached the store.
+/// Do not allow a session with a guessed, potentially different action scope.
+#[test]
+fn a_new_snapshot_with_uncertain_acknowledgement_refuses_the_open() {
+    struct Landed(MemStore);
+    impl Store for Landed {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.0.write_atomic(name, data)?;
+            Err(std::io::Error::other("acknowledgement lost"))
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.0.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.0.truncate(name, len)
+        }
+        fn describe(&self) -> String {
+            "landed".into()
+        }
+    }
+    let m = MemStore::new();
+    assert!(Journal::open(Box::new(Landed(m.clone()))).is_err());
+    assert!(m.get(LOG).is_none(), "the refused open added no log records");
+    let (_, reopened, report) = Journal::open(Box::new(m)).unwrap();
+    assert!(!report.created);
+    assert!(reopened.settings().pairs, "a normal reopen reads the recorded policy");
+}
+
 /// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
 fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
     match version {
