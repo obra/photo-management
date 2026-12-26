@@ -239,6 +239,18 @@ fn account(app: &mut LightcraftApp, _: &egui::Context) {
 /// Draw the lens/source row into its parent's ordinary layout. A nested
 /// Panel::top does not contribute its height to the SDK's Stack and previously
 /// left every lens clipped out of the actual window.
+/// A stable-height, horizontally scrollable region for asynchronous chrome. Long translations
+/// or newly arrived results must not move the filter bar under a pointer.
+pub(crate) fn fixed_chrome_row(ui: &mut egui::Ui, id: &str, width: f32, draw: impl FnOnce(&mut egui::Ui)) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(1.0), 34.0), egui::Sense::hover());
+    let builder = egui::UiBuilder::new().scope_id(ui.scope_id().with(id)).max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min));
+    let mut child = ui.new_child(builder);
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, false]).max_height(rect.height()).show(&mut child, |ui| {
+        ui.horizontal(|ui| draw(ui));
+    });
+}
+
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         account(app, ui.ctx());
@@ -284,69 +296,78 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 action = Some(("archive.open", json!({})));
             }
             ui.separator();
-            if let Some(v) = &displayed {
-                let n = |key: &str| v[key].as_u64().unwrap_or(0);
-                let details = tr_format!(
-                    "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
-                    photos = n("photos"),
-                    stacks = n("stacks"),
-                    picks = n("picked"),
-                    rejects = n("rejected")
-                );
-                let compact = if width < 1240.0 { tr_format!("{n} photos", n = n("photos")) } else { details.clone() };
-                let mut tooltip = details;
-                if n("companionsFolded") > 0 {
-                    tooltip.push_str(&format!(
-                        "
-{}",
-                        tr_format!("{n} companions folded", n = n("companionsFolded"))
-                    ));
-                }
-                if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
-                    tooltip.push_str(&format!(
-                        "
-{}",
-                        tr_format!("{n} skipped in the open run", n = skipped)
-                    ));
-                }
-                ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text_label))
-                    .on_hover_text(tooltip);
-                if n("hiddenByFilters") > 0 {
-                    let label = tr_format!("{n} hidden", n = n("hiddenByFilters"));
-                    if button(ui, "account.hidden", &label, tr("Clear filters to show the entire source"), false) {
-                        action = Some(("library.clearFilter", json!({})));
-                    }
-                }
-                // Cull owns its current run, progress, and scope. Don't pile on
-                // a second run-entry call while someone is already deciding.
-                if n("undecided") > 0 && app.ui.view != ViewMode::Cull {
-                    let label = tr_format!("{n} undecided", n = n("undecided"));
-                    if button(ui, "account.cull", &label, tr("Cull the visible undecided results"), false) {
-                        let ids: Vec<_> = app
-                            .session
-                            .cull_source_ids()
-                            .into_iter()
-                            .filter(|id| app.session.catalog.photo(*id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None))
-                            .map(|id| id.0)
-                            .collect();
-                        if ids.is_empty() {
-                            app.toast(ui.ctx(), tr("No undecided photos are visible; clear filters to see them"));
-                        } else {
-                            action = Some(("lens.cull", json!({"ids":ids})));
-                        }
-                    }
-                }
-            } else if let Some(error) = &app.shell_nav.error {
-                ui.label(egui::RichText::new(tr("Source totals unavailable")).color(t.text_dim)).on_hover_text(error);
-            } else {
-                ui.label(egui::RichText::new(tr("Counting this source…")).color(t.text_dim));
+            if ui.available_rect_before_wrap().width() < 180.0 {
+                ui.end_row();
             }
+            let room = (ui.available_rect_before_wrap().width() - 1.0).max(1.0);
+            fixed_chrome_row(ui, "source-account-row", room, |ui| draw_account(app, ui, displayed.as_ref(), width, &mut action));
         });
     });
     if let Some((id, p)) = action
         && let Err(e) = app.run(id, p)
     {
         app.toast_error(ui.ctx(), e);
+    }
+}
+
+fn draw_account(app: &mut LightcraftApp, ui: &mut egui::Ui, displayed: Option<&Value>, width: f32, action: &mut Option<(&'static str, Value)>) {
+    let t = crate::theme::Tokens::get(ui.ctx());
+    if let Some(v) = displayed {
+        let n = |key: &str| v[key].as_u64().unwrap_or(0);
+        let details = tr_format!(
+            "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
+            photos = n("photos"),
+            stacks = n("stacks"),
+            picks = n("picked"),
+            rejects = n("rejected")
+        );
+        let compact = if width < 1240.0 { tr_format!("{n} photos", n = n("photos")) } else { details.clone() };
+        let mut tooltip = details;
+        if n("companionsFolded") > 0 {
+            tooltip.push_str(&format!(
+                "
+{}",
+                tr_format!("{n} companions folded", n = n("companionsFolded"))
+            ));
+        }
+        if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
+            tooltip.push_str(&format!(
+                "
+{}",
+                tr_format!("{n} skipped in the open run", n = skipped)
+            ));
+        }
+        ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text_label))
+            .on_hover_text(tooltip);
+        if n("hiddenByFilters") > 0 {
+            let label = tr_format!("{n} hidden", n = n("hiddenByFilters"));
+            if button(ui, "account.hidden", &label, tr("Clear filters to show the entire source"), false) {
+                *action = Some(("library.clearFilter", json!({})));
+            }
+        }
+        // Cull owns its current run, progress, and scope. Don't pile on
+        // a second run-entry call while someone is already deciding.
+        if n("undecided") > 0 && app.ui.view != ViewMode::Cull {
+            let label = tr_format!("{n} undecided", n = n("undecided"));
+            if button(ui, "account.cull", &label, tr("Cull the visible undecided results"), false) {
+                let ids: Vec<_> = app
+                    .session
+                    .cull_source_ids()
+                    .into_iter()
+                    .filter(|id| app.session.catalog.photo(*id).is_some_and(|p| p.flag == lightcraft_catalog::Flag::None))
+                    .map(|id| id.0)
+                    .collect();
+                if ids.is_empty() {
+                    app.toast(ui.ctx(), tr("No undecided photos are visible; clear filters to see them"));
+                } else {
+                    *action = Some(("lens.cull", json!({"ids":ids})));
+                }
+            }
+        }
+    } else if let Some(error) = &app.shell_nav.error {
+        ui.label(egui::RichText::new(tr("Source totals unavailable")).color(t.text_dim)).on_hover_text(error);
+    } else {
+        ui.label(egui::RichText::new(tr("Counting this source…")).color(t.text_dim));
     }
 }
 
