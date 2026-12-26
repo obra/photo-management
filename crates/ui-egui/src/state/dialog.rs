@@ -485,6 +485,9 @@ pub enum Dialog {
         ids: Vec<u64>,
         #[serde(default)]
         library: u64,
+        /// An explicit caller's requested IDs; an implicit gesture is re-resolved.
+        #[serde(default)]
+        params: Option<serde_json::Value>,
     },
     /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
     EmptyRecentlyDeleted {

@@ -162,6 +162,8 @@ pub struct LightcraftApp {
     pub session: Session,
     pub ui: UiState,
     pub(crate) cull_view: panels::cull::State,
+    /// One deliberately inspected physical member of an exposure in Detail (library, lead, member).
+    pub(crate) exposure_inspection: Option<(u64, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,

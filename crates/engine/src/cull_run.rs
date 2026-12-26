@@ -63,19 +63,9 @@ struct TasteInput {
 pub(crate) fn mark(catalog: &Catalog, key: u64) -> Mark {
     // A hidden JPEG pick is still the photographer's pick: protect it from
     // an automatic rejection when keeping another frame. A group is rejected
-    // only when every member is rejected. Explicit decisions still apply to
-    // the exposure as a whole and can be undone to the independent old flags.
+    // only when every member is rejected. Explicit decisions obey the
+    // library's action scope and can be undone to the independent old flags.
     let lead = catalog.shown_for(PhotoId(key));
-    if !catalog.settings().pairs {
-        // In an unlinked catalog, the displayed RAW's decision is the
-        // decision for this walk. Divergent companions are independently
-        // protected against implicit decisions below and on the board.
-        return match catalog.photo(lead).map(|p| p.flag) {
-            Some(Flag::Pick) => Mark::Pick,
-            Some(Flag::Reject) => Mark::Reject,
-            _ => Mark::None,
-        };
-    }
     let flags = std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).filter_map(|id| catalog.photo(id).map(|p| p.flag));
     let mut all_reject = true;
     let mut any = false;
@@ -125,6 +115,12 @@ pub(crate) fn divergent_flags(catalog: &Catalog, key: u64) -> bool {
     let lead = catalog.shown_for(PhotoId(key));
     let Some(raw) = catalog.photo(lead) else { return false };
     catalog.companions(lead).iter().filter_map(|id| catalog.photo(*id)).any(|p| p.flag != raw.flag)
+}
+
+/// An unlinked paired exposure cannot be implicitly rejected: changing
+/// only the displayed RAW would not decide the exposure as a whole.
+pub(crate) fn may_implicitly_reject(catalog: &Catalog, key: u64) -> bool {
+    !divergent_flags(catalog, key) && (catalog.settings().pairs || catalog.companions(catalog.shown_for(PhotoId(key))).is_empty())
 }
 
 fn source_with_pair_mode(source: String, pairs: bool) -> String {
@@ -296,16 +292,22 @@ impl CullRun {
         let mut plan = self.run.plan_commit()?;
         // The staged keep is explicit. Every other automatic pick/reject
         // leaves independent conflicting companion flags unchanged.
-        for keys in [&mut plan.exposures, &mut plan.reject] {
-            keys.retain(|key| {
-                if divergent_flags(catalog, *key) {
-                    plan.left_out.push(*key);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        plan.exposures.retain(|key| {
+            if divergent_flags(catalog, *key) {
+                plan.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        plan.reject.retain(|key| {
+            if !may_implicitly_reject(catalog, *key) {
+                plan.left_out.push(*key);
+                false
+            } else {
+                true
+            }
+        });
         Some(plan)
     }
 

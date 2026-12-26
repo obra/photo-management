@@ -141,7 +141,8 @@ fn a_drag_that_ends_back_on_the_confirm_button_does_not_confirm() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    let asking = Some(crate::state::Dialog::ConfirmDelete { count: 1, ids: vec![active.0], library: h.app.session.library_generation() });
+    let asking =
+        Some(crate::state::Dialog::ConfirmDelete { count: 1, ids: vec![active.0], library: h.app.session.library_generation(), params: None });
     assert_eq!(h.app.ui.dialog, asking, "Delete asks before moving photos to Recently Deleted");
     let ok = h.app.widgets.iter().find(|(id, _)| id == "button:dialogOk").map(|(_, rect)| *rect).expect("the Delete button");
     let at = ok.center();

@@ -1287,8 +1287,10 @@ pub(crate) fn inspect_exposure_file(app: &mut LightcraftApp, ctx: &egui::Context
         app.toast_error(ctx, crate::i18n::tr("Exposure files changed; choose a file again."));
         return;
     }
-    if let Err(e) = app.run("library.select", json!({"ids":[member.0],"active":member.0})).and_then(|_| app.run("view.detail", json!({}))) {
-        app.toast_error(ctx, e);
+    let library = app.session.library_generation();
+    match app.run("library.select", json!({"ids":[member.0],"active":member.0})).and_then(|_| app.run("view.detail", json!({}))) {
+        Ok(_) => app.exposure_inspection = Some((library, lead, member)),
+        Err(e) => app.toast_error(ctx, e),
     }
 }
 

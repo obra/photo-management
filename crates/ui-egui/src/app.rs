@@ -89,6 +89,7 @@ impl LightcraftApp {
             session,
             ui: UiState::default(),
             cull_view: Default::default(),
+            exposure_inspection: None,
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),
@@ -361,6 +362,36 @@ impl LightcraftApp {
         self.run_command("develop.endInteraction", serde_json::json!({})).map(|_| ()).map_err(|e| e.message)
     }
 
+    /// A current, explicitly inspected original. Hidden selections kept for any
+    /// other reason are not permission to make an implicit file gesture.
+    pub(crate) fn inspected_exposure_member(&self) -> Option<lightcraft_catalog::PhotoId> {
+        let (library, lead, member) = self.exposure_inspection?;
+        (library == self.session.library_generation()
+            && self.ui.view == state::ViewMode::Detail
+            && self.session.active() == Some(member)
+            && self.session.selection.ids.as_slice() == &[member]
+            && self.session.catalog.shown_for(member) == lead
+            && self.session.catalog.photo(member).is_some())
+        .then_some(member)
+    }
+
+    /// For an intentionally displayed member, resolve an otherwise implicit
+    /// photo gesture to its exact ID. The engine still owns the library's
+    /// linked/unlinked action policy.
+    pub(crate) fn inspected_gesture_params(&self, mut params: Value) -> Value {
+        if (params.is_null() || params.is_object())
+            && params.get("ids").is_none_or(Value::is_null)
+            && params.get("id").is_none_or(Value::is_null)
+            && let Some(member) = self.inspected_exposure_member()
+        {
+            if params.is_null() {
+                params = serde_json::json!({});
+            }
+            params["id"] = serde_json::json!(member.0);
+        }
+        params
+    }
+
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_typed(id, params).map_err(|e| e.message)
@@ -385,6 +416,27 @@ impl LightcraftApp {
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
         let view_before = self.ui.view;
+        let params = if matches!(
+            id,
+            "photo.pick"
+                | "photo.reject"
+                | "photo.unflag"
+                | "photo.flag"
+                | "photo.cycleFlag"
+                | "photo.increaseFlag"
+                | "photo.decreaseFlag"
+                | "photo.rate"
+                | "photo.increaseRating"
+                | "photo.decreaseRating"
+                | "photo.label"
+                | "photo.clearLabel"
+                | "photo.delete"
+                | "photo.restore"
+        ) {
+            self.inspected_gesture_params(params)
+        } else {
+            params
+        };
         let r = self.run_command(id, params);
         // An explicitly inspected companion is an individual Detail image,
         // not a second selected exposure when returning to a library lens.
@@ -400,6 +452,10 @@ impl LightcraftApp {
         }
         if source_before != self.session.source {
             crate::shell_nav::source_changed(self);
+            self.exposure_inspection = None;
+        }
+        if self.inspected_exposure_member().is_none() {
+            self.exposure_inspection = None;
         }
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {

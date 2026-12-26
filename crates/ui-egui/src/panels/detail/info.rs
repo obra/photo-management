@@ -237,6 +237,22 @@ pub(super) fn camera_preview_badge(ui: &mut egui::Ui, canvas: Rect, over: Rect) 
     super::host::target(ui, "camera-preview-badge", r, super::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip(tip));
 }
 
+/// Keep individual-member inspection visible while its decisions have the indicated scope.
+pub(super) fn inspected_exposure_badge(ui: &mut egui::Ui, canvas: Rect, format: &str, linked: bool) {
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let scope = crate::i18n::tr(if linked { "Linked file actions" } else { "This file's actions" });
+    let text = format!("{format} · {scope}");
+    let g = p.layout_no_wrap(text.clone(), Tokens::role(ui, TypeRole::Label), t.photo_text);
+    let size = vec2(g.size().x + 16.0, 22.0);
+    let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.bottom() - size.y - 12.0), size);
+    p.rect_filled(r, 9.0, t.shade(185));
+    p.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, t.photo_text);
+    register(ui, "loupe:exposureMember", r);
+    let tip = crate::i18n::tr("Inspecting an original within the grouped exposure. The file-action setting still applies.");
+    super::host::target(ui, "exposure-member-badge", r, super::host::Target::new(format!("{text}: {tip}")).hover_only().tooltip(tip));
+}
+
 /// A raw shown from its embedded JPEG (issue #10): a pill at the canvas' top centre saying so;
 /// hovering it explains (registered as `notice:previewOnly:loupe`).
 pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {

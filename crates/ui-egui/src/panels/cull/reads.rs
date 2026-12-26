@@ -343,7 +343,7 @@ fn exposure_files(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
     ui.small(tr(if linked {
         "Explicit decisions apply to all files of this exposure."
     } else {
-        "Decisions apply to the displayed RAW only. Other original decisions are kept."
+        "Decisions apply to the displayed RAW only. A picked companion keeps the exposure picked; unmarked companions keep it open until they are decided. Link actions in Settings to decide together."
     }));
     for photo in photos {
         let flag = tr(match photo.flag {

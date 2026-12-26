@@ -4299,10 +4299,10 @@ impl Session {
         Ok(leads.into_iter().flat_map(|id| std::iter::once(id).chain(self.catalog.companions(id).iter().copied())).collect())
     }
 
-    /// Physical, live targets of an implicit Delete gesture, for confirmation.
+    /// Physical, live targets of a Delete gesture, for confirmation.
     /// The confirmation must not proceed if this target set changes.
-    pub fn delete_gesture_targets(&mut self) -> Result<Vec<PhotoId>> {
-        let mut ids = self.gesture_files(&serde_json::json!({}))?;
+    pub fn delete_gesture_targets(&mut self, params: &Value) -> Result<Vec<PhotoId>> {
+        let mut ids = self.gesture_files(params)?;
         ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| !p.deleted));
         ids.sort_unstable();
         ids.dedup();

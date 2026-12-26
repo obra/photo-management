@@ -425,6 +425,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if camera_jpeg_shown(app, &photo, shown, drawn, camera_drawn == Some(true)) {
         camera_preview_badge(ui, canvas, img_rect.intersect(canvas));
     }
+    if !fullscreen && app.inspected_exposure_member() == Some(id) {
+        info::inspected_exposure_badge(ui, canvas, &photo.format, app.session.catalog.settings().pairs);
+    }
     if let Some((bg, g)) = before_badge {
         paint_badge(&p, bg, g);
         register(ui, "canvas:beforeLabel", bg);
