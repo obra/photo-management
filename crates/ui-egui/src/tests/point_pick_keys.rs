@@ -394,6 +394,7 @@ fn base(h: &Headless) -> Option<[f64; 3]> {
 fn the_film_base_selector_by_keyboard_picks_the_base_at_the_cursor() {
     let mut h = negative_advanced();
     assert!(base(&h).is_none());
+    let button = crate::control::widget_hit(&h.app, "icon:negBase").expect("selector button").id;
     arm(&mut h, "negBase");
     tab_to_cursor(&mut h);
     assert_eq!(cursor_node(&h).expect("the cursor").0, "Film Base selector point");
@@ -403,6 +404,11 @@ fn the_film_base_selector_by_keyboard_picks_the_base_at_the_cursor() {
     h.settle(SETTLE);
     assert_eq!(h.app.ui.tool, "", "one pick, then the selector is put away");
     let by_keys = base(&h).expect("Return picked the film base");
+    assert_eq!(
+        crate::control::widget_hit(&h.app, "icon:negBase").expect("selector button").id,
+        button,
+        "the selected color does not change the focus target identity"
+    );
     assert_focus_on_button(&h, "Film Base");
 
     let mut c = negative_advanced();
