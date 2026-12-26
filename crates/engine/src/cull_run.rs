@@ -133,7 +133,14 @@ impl CullRun {
     }
 
     pub(crate) fn refresh_stacks_problem(&self) -> Option<&'static str> {
-        if self.source.starts_with("sitting:") {
+        // Named runs now persist pair mode as JSON; recognize both the legacy and
+        // wrapped identity so refreshing never replaces a ranked sitting.
+        let sitting = self.source.starts_with("sitting:")
+            || serde_json::from_str::<serde_json::Value>(&self.source)
+                .ok()
+                .and_then(|source| source["namedSource"].as_str().map(|name| name.starts_with("sitting:")))
+                .unwrap_or(false);
+        if sitting {
             // Ranked/limited review order is intentional, not capture order.
             Some("Timed sittings keep their selected stack order; start a new sitting instead")
         } else if self.frozen.all().len() != self.run.stops().all().len() {

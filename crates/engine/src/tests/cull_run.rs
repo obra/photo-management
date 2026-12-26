@@ -277,7 +277,11 @@ fn backlog_sitting_starts_only_an_open_run_and_counts_stay_consistent() {
     let state = call(&mut s, "cull.state", json!({}));
     assert_eq!(state["counts"]["photos"], 3);
     assert_eq!(state["stackUpdatesReady"], false);
-    assert!(s.execute("cull.refreshStacks", &json!({})).is_err());
+    let source: Value = serde_json::from_str(s.cull_run.as_ref().unwrap().source_key()).unwrap();
+    assert!(source["namedSource"].as_str().unwrap().starts_with("sitting:"));
+    let error = s.execute("cull.refreshStacks", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Timed sittings"), "{error}");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"], state["counts"]);
     assert!([a, b, c].iter().all(|&id| flag(&s, id) == Flag::None));
 }
 
