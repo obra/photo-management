@@ -481,13 +481,32 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
                     }
                 };
                 if wide {
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(vec2(158.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            ui.set_width(158.0);
-                            info(app, ui);
-                        });
-                        ui.separator();
-                        ui.vertical(|ui| pictures(app, ui));
+                    // A normal vertical Separator fills the *available* cross
+                    // axis of the ScrollArea, not the height of its neighbors.
+                    // That used to enlarge every card to the entire viewport.
+                    // Start both children at zero requested height and paint
+                    // the divider only between their measured content bounds.
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        let metadata = ui
+                            .allocate_ui_with_layout(vec2(158.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.set_width(158.0);
+                                info(app, ui);
+                            })
+                            .response
+                            .rect;
+                        ui.add_space(8.0);
+                        let strip = ui
+                            .allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                pictures(app, ui);
+                            })
+                            .response
+                            .rect;
+                        let x = (metadata.right() + strip.left()) * 0.5;
+                        let top = metadata.top().min(strip.top());
+                        let bottom = metadata.bottom().max(strip.bottom());
+                        if bottom > top {
+                            ui.painter().vline(x, top..=bottom, Stroke::new(1.0, t.divider));
+                        }
                     });
                 } else {
                     info(app, ui);
