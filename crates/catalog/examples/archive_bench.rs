@@ -444,6 +444,19 @@ fn mutations(cat: &mut Catalog) -> Res<()> {
     once("mutation_pick_whole_snapshot_query", || snapshot.query(&picks, &sort));
     once("mutation_worker_snapshot_drop", || drop(snapshot));
     assert_eq!(pick_list.photos().as_slice(), cat.query(&picks, &sort));
+
+    // A warm photo map is shared, but the Catalog still owns album member
+    // vectors by value. A large regular album exposes that separate clone cost.
+    let album_id = cat.alloc_album_id();
+    let photos = all_list.photos().as_ref().clone();
+    println!("size mutation_large_album_members {}", photos.len());
+    once("mutation_large_album_setup", || cat.apply(Op::AddAlbum { album: Album { photos, ..Album::new(album_id, "Synthetic benchmark album") } }))?;
+    let snapshot = once("mutation_snapshot_clone_with_large_album", || cat.clone());
+    let old = cat.photo(selected).ok_or("live fixture missing")?.flag;
+    let next = if old == Flag::Pick { Flag::None } else { Flag::Pick };
+    once("mutation_apply_with_large_album_snapshot", || cat.apply(Op::SetFlag { id: selected, flag: next }))?;
+    assert_eq!(snapshot.photo(selected).ok_or("snapshot missing fixture")?.flag, old);
+    once("mutation_large_album_snapshot_drop", || drop(snapshot));
     mem("mutation_end");
     Ok(())
 }
