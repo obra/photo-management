@@ -856,12 +856,15 @@ mod tests {
         let library = h.app.session.library_generation();
         h.app.lightroom_queue = Some(Batch { after: "fixture.lrcat".into(), library, rest: vec![next.to_string_lossy().into_owned()] });
         tx.send(Message::Finalized(Ok(()))).unwrap();
-        h.step();
+        // A frame may contain several layout passes and consume the invalid next catalog's
+        // terminal message within the same frame. Test the actual queue transition one tick at a time.
+        tick(&mut h.app, &egui::Context::default());
         assert!(h.app.lightroom_queue.is_none(), "the queued catalog was taken");
         assert!(h.app.lightroom.as_ref().is_some_and(|t| t.path == next), "the queued catalog is importing");
         assert!(h.step_until(std::time::Duration::from_secs(20), |h| h.app.lightroom.is_none()), "its import never ended");
         let last = h.app.lightroom_last.clone().unwrap_or_default();
         assert_eq!(last["path"], serde_json::json!(next.to_string_lossy()), "{last}");
+        assert!(last["error"].as_str().is_some_and(|error| !error.is_empty()), "the invalid fixture ends with its own error: {last}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

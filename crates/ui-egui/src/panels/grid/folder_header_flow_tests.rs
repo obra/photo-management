@@ -72,9 +72,12 @@ struct Review {
 }
 impl Review {
     fn new() -> Self {
+        Self::with_session(lightcraft_engine::Session::new())
+    }
+
+    fn with_session(mut session: lightcraft_engine::Session) -> Self {
         crate::i18n::set_language(crate::i18n::Locale::En);
         let owned = OwnedFolders::new();
-        let mut session = lightcraft_engine::Session::new();
         session.xmp.auto_write = false;
         // Genuine synchronous engine Browse seeds both owned trees, including the later-hidden row.
         for dir in ["first", "second"] {
@@ -399,7 +402,8 @@ fn folder_header_native_release_outside_and_repeated_empty_action_are_inert() {
 }
 #[test]
 fn folder_header_native_layout_breadcrumbs_count_and_owned_fixture_cleanup() {
-    let mut r = Review::new();
+    // Probe the owned PNGs with the same native file-facts hook as a real Browse.
+    let mut r = Review::with_session(lightcraft_engine::Session::new().with_fs());
     let path = r.owned.root.clone();
     let before = r.docs();
     for width in [900.0, 1400.0] {
@@ -413,7 +417,21 @@ fn folder_header_native_layout_breadcrumbs_count_and_owned_fixture_cleanup() {
         }
         assert!(r.h.app.widgets.iter().any(|(name, _)| name.starts_with("crumb:")));
         let count = crate::panels::chips::count_text(r.h.app.session.visible_cloned().len(), r.h.app.session.source_total(), false);
-        let expected = format!("{} selected · {count}", r.h.app.session.selection.ids.len());
+        let bytes: u64 =
+            r.h.app
+                .session
+                .selection
+                .ids
+                .iter()
+                .map(|id| {
+                    let p = r.h.app.session.catalog.photo(*id).unwrap();
+                    let Source::File { path } = &p.source else { panic!("expected an owned file") };
+                    let bytes = r.owned.files.get(std::path::Path::new(path)).unwrap().len() as u64;
+                    assert_eq!(p.file_size, bytes, "catalog sizes describe the owned fixture");
+                    bytes
+                })
+                .sum();
+        let expected = format!("{} selected · {bytes} B · {count}", r.h.app.session.selection.ids.len());
         assert!(r.h.painted_text().contains(&expected), "native count remains painted: {expected:?}");
         assert_eq!(r.docs(), before);
     }

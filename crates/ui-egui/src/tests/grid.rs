@@ -66,11 +66,15 @@ fn on_screen(h: &Headless, id: PhotoId) -> bool {
 fn assert_cheap_frames(h: &mut Headless) {
     let before = h.app.caches.grid_stats.clone();
     let frames = 10;
+    let passes_before = h.view.ctx.cumulative_pass_nr();
     for _ in 0..frames {
         h.step();
     }
     let s = &h.app.caches.grid_stats;
-    assert_eq!(s.frames - before.frames, frames);
+    let draws = s.frames - before.frames;
+    let max_passes = h.view.ctx.options(|o| o.max_passes.get()) as u64;
+    assert!((frames..=frames * max_passes).contains(&draws), "{draws} draws across {frames} host frames");
+    assert_eq!(draws, h.view.ctx.cumulative_pass_nr() - passes_before, "each emitted UI pass draws the grid");
     assert_eq!(s.view_builds, before.view_builds, "date runs rebuilt on an unchanged frame");
     assert_eq!(s.layout_builds, before.layout_builds, "layout rebuilt on an unchanged frame");
     assert_eq!(s.stack_index_builds, before.stack_index_builds, "stack index rebuilt on an unchanged frame");
@@ -165,11 +169,11 @@ fn unloaded_thumbnails_show_their_selection() {
     };
     let mut checked = 0;
     let mut saw_active = false;
-    for (w, r) in h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:")) {
+    // A photo cell is thumb:<numeric id>; its stop and stack badges are separate widgets.
+    for (id, r) in h.app.widgets.iter().filter_map(|(w, r)| Some((w.strip_prefix("thumb:")?.parse::<u64>().ok()?, r))) {
         if !canvas.shrink(4.0).contains_rect(*r) {
             continue;
         }
-        let id = w.trim_start_matches("thumb:").parse::<u64>().unwrap();
         let strokes = ring(*r);
         if id == active.0 {
             assert_ne!(t.ring_active, egui::Color32::WHITE, "the light theme's ring must not vanish on its grid");
@@ -222,7 +226,8 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     let mut h = grid(ViewMode::SquareGrid);
     let top = PhotoId(2001);
     let sid = StackId(21);
-    let collapsed = |h: &Headless| h.app.session.catalog.stack(sid).unwrap().collapsed;
+    let saved_default = h.app.session.catalog.stack(sid).unwrap().collapsed;
+    let collapsed = |h: &Headless| h.app.session.stack_collapsed(sid).unwrap();
     select(&mut h, top);
     let r = h.request("engine.execute", json!({"command": "stack.toggle", "params": {"ids": [top.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -248,6 +253,7 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     click_at(&mut h, badge);
     h.settle(SETTLE);
     assert!(!collapsed(&h), "a single click toggles it");
+    assert_eq!(h.app.session.catalog.stack(sid).unwrap().collapsed, saved_default, "saved stack default unchanged");
 }
 
 #[test]
@@ -265,7 +271,12 @@ fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
     let r = h.request("ui.clickWidget", json!({"id": format!("stack:{}", top.0)}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(h.app.session.catalog.stack_of(top).unwrap().collapsed, "a click on an unselected stack's badge toggles it");
+    assert_eq!(
+        h.app.session.stack_collapsed(h.app.session.catalog.stack_of(top).unwrap().id),
+        Some(true),
+        "a click on an unselected stack's badge toggles it"
+    );
+    assert!(!h.app.session.catalog.stack_of(top).unwrap().collapsed, "saved stack default remains open");
     assert_eq!((h.app.session.selection.ids.to_vec(), h.app.session.selection.active), (vec![loose], Some(loose)), "and leaves the selection alone");
 }
 

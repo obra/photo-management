@@ -89,19 +89,19 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
     {
         return Ok(Value::Null);
     }
-    if app.cull_view.mode == Mode::End {
-        if let Some(scope) = match id {
+    if app.cull_view.mode == Mode::End
+        && let Some(scope) = match id {
             "cullView.rate1" => Some("picks"),
             "cullView.rate2" => Some("rejects"),
             "cullView.rate3" => Some("left"),
             "cullView.rate4" => Some("skipped"),
             "cullView.rate5" => Some("neverSeen"),
             _ => None,
-        } {
-            app.cull_view.mode = Mode::Stage;
-            action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
-            return Ok(Value::Null);
         }
+    {
+        app.cull_view.mode = Mode::Stage;
+        action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
+        return Ok(Value::Null);
     }
     if toggle(app, id) {
         return Ok(Value::Null);

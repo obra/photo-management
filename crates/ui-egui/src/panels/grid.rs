@@ -320,11 +320,8 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
     rest.get(..n).unwrap_or(&[])
 }
 
-fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let (generation, ids) = app.session.visible_layout_shared();
-    // header: source title + count
-    let sel_n = app.session.selection.ids.len();
-    let selection_size = if sel_n > 0 {
+fn selected_file_size(app: &mut LightcraftApp, ui: &mut egui::Ui, sel_n: usize) -> String {
+    if sel_n > 0 {
         let cat = &app.session.catalog;
         let generation = app.session.selection.ids.generation();
         let library = app.session.library_generation();
@@ -360,7 +357,14 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     } else {
         String::new()
-    };
+    }
+}
+
+fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let (generation, ids) = app.session.visible_layout_shared();
+    // header: source title + count
+    let sel_n = app.session.selection.ids.len();
+    let selection_size = selected_file_size(app, ui, sel_n);
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     let total = app.session.source_total();
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
@@ -368,7 +372,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         crate::i18n::tr_format!("{counted} · Updating…", counted = counted)
     } else if sel_n > 0 {
-        format!("{sel_n} selected · {selection_size} · {counted}")
+        let with_size = format!("{selection_size} · {counted}");
+        crate::i18n::tr_format!("{sel_n} selected · {counted}", sel_n = sel_n, counted = with_size)
     } else {
         counted
     };
@@ -442,7 +447,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // on a resize: their section geometry is refined around the viewport.
     if ids.len() > 4096 {
         let mut large = app.caches.grid.large.take().unwrap_or_default();
-        large.show(app, ui, generation, ids, square, target, group_key, by, &pages);
+        large.show(app, ui, virtual_grid::GridFrame { generation, ids, square, target, date: group_key, by, pages: &pages });
         app.caches.grid.large = Some(large);
         return;
     }

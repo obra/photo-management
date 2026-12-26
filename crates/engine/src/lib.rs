@@ -604,6 +604,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    grouped_relink_plan: Option<cmd::missing::GroupedRelinkPlan>,
+    grouped_relink_serial: u64,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -792,6 +794,8 @@ pub struct Session {
     /// Prefix of the unwritten log already considered for automatic XMP.
     /// Suppressed records may have no intent marker; never stage them anew.
     xmp_log_staged: usize,
+    // Exact pending record positions carrying only a qualified preview interpretation update.
+    xmp_safe_preview_reload: std::collections::BTreeMap<usize, std::collections::BTreeSet<PhotoId>>,
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
@@ -998,6 +1002,8 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            grouped_relink_plan: None,
+            grouped_relink_serial: 0,
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -1094,6 +1100,7 @@ impl Session {
             journal: Vec::new(),
             pending_log: Vec::new(),
             xmp_log_staged: 0,
+            xmp_safe_preview_reload: Default::default(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
             trash: std::sync::Arc::new(trash::SystemBin),
@@ -1515,6 +1522,7 @@ impl Session {
         if album_order.is_some() {
             self.end_interaction()?;
         }
+        let safe_preview = if label == "Reload Changed Files" { self.safe_preview_reload_content(&op) } else { Default::default() };
         let fwd = op.clone();
         let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
@@ -1526,6 +1534,9 @@ impl Session {
         };
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
+        if failure.is_none() && !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -1606,6 +1617,28 @@ impl Session {
         }
     }
 
+    /// Track denoise model changes together with the decode invalidations from a develop edit.
+    fn track_develop_change(
+        &self,
+        id: PhotoId,
+        settings: &DevelopSettings,
+        denoise_changed: &mut Vec<(PhotoId, bool)>,
+        invalidated: &mut Vec<(PhotoId, bool)>,
+        forget_measurements: &mut Vec<PhotoId>,
+    ) {
+        if let Some(p) = self.catalog.photo(id) {
+            let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
+            if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                // (once for a photo a batch changes twice: a model change among them counts for all)
+                match denoise_changed.iter_mut().find(|(changed, _)| *changed == id) {
+                    Some((_, model)) => *model |= model_changed,
+                    None => denoise_changed.push((id, model_changed)),
+                }
+            }
+            self.track_decode_change(p, settings, invalidated, forget_measurements);
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1657,17 +1690,7 @@ impl Session {
                 }
                 // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
                 Op::SetDevelop { id, settings, .. } => {
-                    if let Some(p) = self.catalog.photo(*id) {
-                        let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
-                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
-                            // (once for a photo a batch changes twice: a model change among them counts for all)
-                            match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
-                                Some((_, model)) => *model |= model_changed,
-                                None => denoise_changed.push((*id, model_changed)),
-                            }
-                        }
-                        self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
-                    }
+                    self.track_develop_change(*id, settings, &mut denoise_changed, &mut invalidated, &mut forget_measurements);
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
@@ -1776,23 +1799,27 @@ impl Session {
         #[cfg(target_arch = "wasm32")]
         let _ = (replaced, preserve_faces);
         if self.catalog.settings().pairs != pairs_before {
-            // A setting can fold selected JPEGs out of the grid. Retain only the
-            // actual mapped leads still visible in this exact source and filter.
-            // Never widen to a different source or select an arbitrary new target.
-            let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
-            let mapped_active = self.selection.active.map(mapped);
-            let mut seen = HashSet::new();
-            let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
-            self.refresh_view();
-            self.wait_for_view();
-            let positions = self.visible_positions();
-            ids.retain(|id| positions.contains_key(id));
-            let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
-            self.selection = Selection::new(ids, active);
-            self.active_mask = None;
-            self.active_spot = None;
+            self.remap_selection_after_pairing();
         }
         Ok(applied?)
+    }
+
+    fn remap_selection_after_pairing(&mut self) {
+        // A setting can fold selected JPEGs out of the grid. Retain only the
+        // actual mapped leads still visible in this exact source and filter.
+        // Never widen to a different source or select an arbitrary new target.
+        let mapped = |id| if self.catalog.settings().pairs { self.catalog.shown_for(id) } else { id };
+        let mapped_active = self.selection.active.map(mapped);
+        let mut seen = HashSet::new();
+        let mut ids: Vec<_> = self.selection.ids.iter().copied().map(mapped).filter(|id| seen.insert(*id)).collect();
+        self.refresh_view();
+        self.wait_for_view();
+        let positions = self.visible_positions();
+        ids.retain(|id| positions.contains_key(id));
+        let active = mapped_active.filter(|id| positions.contains_key(id)).or_else(|| ids.last().copied());
+        self.selection = Selection::new(ids, active);
+        self.active_mask = None;
+        self.active_spot = None;
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -2143,6 +2170,7 @@ impl Session {
             Some(at) => {
                 self.pending_log.truncate(at);
                 self.xmp_log_staged = self.xmp_log_staged.min(at);
+                self.xmp_safe_preview_reload.retain(|index, _| *index < at);
             }
             None => self.pending_log.push(e.op),
         }
@@ -2197,6 +2225,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         ingest::undo::prepare(self, &mut e);
         let album_order = self.album_removal_order(&e.op);
+        let safe_preview = if e.label == "Reload Changed Files" { self.safe_preview_reload_content(&e.op) } else { Default::default() };
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2218,6 +2247,9 @@ impl Session {
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
+        if !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -2277,7 +2309,9 @@ impl Session {
 
     /// Whether the next Redo restores paths from Relink or Find Missing without a new probe.
     pub fn redo_is_relink(&self) -> bool {
-        self.redo.last().is_some_and(|entry| matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL))
+        self.redo.last().is_some_and(|entry| {
+            matches!(entry.label.as_str(), cmd::missing::RELINK_LABEL | cmd::missing::FIND_LABEL | cmd::missing::GROUP_RELINK_LABEL)
+        })
     }
 
     pub fn redo_step(&mut self) -> Result<String> {
@@ -2325,7 +2359,7 @@ impl Session {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
-            cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
+            cmd::missing::FIND_LABEL | cmd::missing::GROUP_RELINK_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
             _ => {}
         }
         let album_order = self.album_removal_order(&e.op);
@@ -2337,6 +2371,7 @@ impl Session {
             self.redo.push(e);
             return Err(err);
         }
+        let safe_preview = if e.label == "Reload Changed Files" { self.safe_preview_reload_content(&e.op) } else { Default::default() };
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2359,6 +2394,9 @@ impl Session {
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
         self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
+        if !safe_preview.is_empty() {
+            self.xmp_safe_preview_reload.insert(self.pending_log.len(), safe_preview);
+        }
         self.pending_log.push(e.op);
         #[cfg(not(target_arch = "wasm32"))]
         let undo = ingest::undo::redone(self, e.ingest, undo);
@@ -2552,6 +2590,7 @@ impl Session {
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
         self.xmp_log_staged = 0;
+        self.xmp_safe_preview_reload.clear();
         std::mem::take(&mut self.pending_log)
     }
 

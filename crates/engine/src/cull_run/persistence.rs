@@ -110,7 +110,7 @@ enum Message {
         plain: bool,
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
-        taste: lightcraft_cull::taste::Taste,
+        taste: Box<lightcraft_cull::taste::Taste>,
         catalog_sequence: Option<u64>,
     },
     Flush(mpsc::Sender<io::Result<()>>),
@@ -143,7 +143,7 @@ impl Writer {
         taste: lightcraft_cull::taste::Taste,
         catalog_sequence: Option<u64>,
     ) {
-        if self.tx.send(Message::Update { position, plain, states, pace, taste, catalog_sequence }).is_err() {
+        if self.tx.send(Message::Update { position, plain, states, pace, taste: Box::new(taste), catalog_sequence }).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -260,7 +260,7 @@ impl Worker {
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
                     }
-                    self.update(position, plain, states, pace, taste, catalog_sequence);
+                    self.update(position, plain, states, pace, *taste, catalog_sequence);
                 }
                 Ok(Message::Repartition(partition)) => {
                     self.membership.partition = partition;

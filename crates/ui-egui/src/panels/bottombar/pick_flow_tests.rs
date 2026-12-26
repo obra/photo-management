@@ -666,7 +666,7 @@ fn pick_actual_egui_sizing_press_real_release_no_replay_then_fresh_positive() {
 }
 
 #[test]
-fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
+fn pick_actual_frozen_native_focus_order_with_pick_and_cull_insertions() {
     for compare in [false, true] {
         let mut r = Review::new(compare);
         // Tab visits the right-hand group first (it is shown first), then Second Window, the view buttons and Sort, then the three
@@ -684,6 +684,7 @@ fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
                 "icon:detail",
                 "icon:compare",
                 "icon:survey",
+                "icon:cull",
                 "icon:people",
                 "icon:map",
                 "icon:sort",
@@ -697,6 +698,7 @@ fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
                 "icon:detail",
                 "icon:compare",
                 "icon:survey",
+                "icon:cull",
                 "icon:people",
                 "icon:map",
                 "icon:sort",

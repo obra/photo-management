@@ -6,7 +6,7 @@ use crate::{LightcraftApp, i18n::tr};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::*;
+    use super::{LightcraftApp, tr};
     use craft::ui::buttons::Button;
     use craft::ui::contract::{Props as _, Show as _};
     use lightcraft_engine::{ArchiveInventoryRequest, ArchiveStorageBy};
@@ -390,11 +390,11 @@ mod native {
                         self.health_confirm = false;
                     } else if result.get("checkpoint").is_some() {
                         self.health = Some(result);
-                    } else if self.health_running || result["cancelled"] == true {
-                        if let Some(health) = &mut self.health {
-                            health["running"] = json!(self.health_running);
-                            health["cancelled"] = result["cancelled"].clone();
-                        }
+                    } else if (self.health_running || result["cancelled"] == true)
+                        && let Some(health) = &mut self.health
+                    {
+                        health["running"] = json!(self.health_running);
+                        health["cancelled"] = result["cancelled"].clone();
                     }
                 }
                 Slot::Backup => {
@@ -752,13 +752,18 @@ mod native {
                     }
                 }
             }
+            self.backup_schedule(ui, path_ok, &mut action);
+            self.backup_earlier(ui, path_ok, &mut action);
+            action
+        }
+        fn backup_schedule(&mut self, ui: &mut egui::Ui, path_ok: bool, action: &mut Option<Action>) {
             ui.separator();
             ui.strong(tr("Opt-in schedule"));
             ui.label(tr(
                 "Requires a previous verified catalog backup and a durable source and destination identity. Runs only in the interactive native app.",
             ));
             if button(ui, "archive:scheduleState", "Read schedule", true) {
-                action = Some(Action::Command("library.backupSchedule", json!({"action":"state"}), Slot::Schedule));
+                *action = Some(Action::Command("library.backupSchedule", json!({"action":"state"}), Slot::Schedule));
             }
             ui.horizontal(|ui| {
                 ui.label(tr("Interval in hours"));
@@ -770,14 +775,14 @@ mod native {
             });
             check(ui, "archive:scheduleConfirm", "I want automatic catalog-only backups to this exact folder", &mut self.schedule_confirm);
             if button(ui, "archive:setSchedule", "Enable schedule", path_ok && self.schedule_confirm && !self.backup_running) {
-                action = Some(Action::Command(
+                *action = Some(Action::Command(
                     "library.backupSchedule",
                     json!({"action":"set","directory":self.directory.trim(),"intervalHours":self.interval_hours,"confirm":true}),
                     Slot::Schedule,
                 ));
             }
             if button(ui, "archive:disableSchedule", "Disable schedule", true) {
-                action = Some(Action::Command("library.backupSchedule", json!({"action":"disable"}), Slot::Schedule));
+                *action = Some(Action::Command("library.backupSchedule", json!({"action":"disable"}), Slot::Schedule));
             }
             if let Some(state) = &self.schedule {
                 let v = &state["schedule"];
@@ -795,13 +800,15 @@ mod native {
                     ui.label(e);
                 }
             }
+        }
+        fn backup_earlier(&mut self, ui: &mut egui::Ui, path_ok: bool, action: &mut Option<Action>) {
             ui.separator();
             ui.strong(tr("Earlier catalog states"));
             if button(ui, "archive:listEarlier", "List current-library earlier points", true) {
-                action = Some(Action::Command("library.backupPoints", json!({}), Slot::Earlier));
+                *action = Some(Action::Command("library.backupPoints", json!({}), Slot::Earlier));
             }
             if button(ui, "archive:listBackups", "List points in backup folder", path_ok) {
-                action = Some(Action::Command("library.backups", json!({"directory":self.directory.trim()}), Slot::Backups));
+                *action = Some(Action::Command("library.backups", json!({"directory":self.directory.trim()}), Slot::Backups));
             }
             for (external, report) in [(false, self.earlier.as_ref()), (true, self.backups.as_ref())] {
                 if let Some(report) = report {
@@ -836,7 +843,7 @@ mod native {
                     if self.point_external { "Verify backup point" } else { "Preview earlier point" },
                     !self.point_external || path_ok,
                 ) {
-                    action = Some(Action::Command(
+                    *action = Some(Action::Command(
                         if self.point_external { "library.verifyBackup" } else { "library.previewPoint" },
                         json!({"directory":self.directory.trim(),"point":self.point}),
                         Slot::Point,
@@ -860,14 +867,13 @@ mod native {
                     "Restore selected catalog point",
                     self.restore_confirm && self.point_result.is_some() && (!self.point_external || path_ok),
                 ) {
-                    action = Some(Action::Command(
+                    *action = Some(Action::Command(
                         if self.point_external { "library.restoreBackup" } else { "library.restorePoint" },
                         json!({"directory":self.directory.trim(),"point":self.point,"confirm":true}),
                         Slot::Point,
                     ));
                 }
             }
-            action
         }
         fn cleanup(&mut self, ui: &mut egui::Ui, selected: &[u64]) -> Option<Action> {
             ui.heading(tr("Rejected-photo cleanup"));
@@ -876,7 +882,7 @@ mod native {
                 ui.label(tr("Only catalog preview is available on this platform. Managed quarantine needs native filesystem qualification."));
             } else {
                 ui.label(tr("Managed quarantine pilot: up to 128 selected paths and 4096 other resolvable catalog paths. Preparation and execution inspect file metadata to refuse aliases. Large or unavailable catalogs are refused."));
-                ui.label(tr("Only qualified managed copies with recorded file size and precise modification time can be prepared. Unqualified legacy or Add imports are refused."));
+                ui.label(tr("Only a qualified managed Copy at its original published path and file identity can be prepared. Legacy, Add and other unqualified imports are refused."));
             }
             let mut action = None;
             if button(ui, "archive:previewRejected", "Preview all rejected library photos", self.job.is_none()) {

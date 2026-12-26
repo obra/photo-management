@@ -171,11 +171,11 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "file.addPhotos",
             "file.addFolder",
+            "@Import from Device",
             "file.addInPlaceFolder",
             "file.addInPlaceFiles",
             "view.importActivity",
             "file.importTeststrip",
-            "@Import from Device",
             "file.importLightroom",
             "---",
             "app.newLibrary",
@@ -228,6 +228,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "library.selectAll",
             "library.selectNone",
             "library.selectOnlyActive",
+            "library.invertSelection",
             "@Select by",
             "---",
             "view.focusSearch",
@@ -239,12 +240,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
     (
         "View",
         &[
-            "lens.cull",
-            "lens.grid",
-            "lens.loupe",
-            "lens.compare",
-            "lens.map",
-            "lens.people",
+            "@Lenses",
             "archive.open",
             "---",
             "view.photoGrid",
@@ -265,11 +261,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "library.toggleFilters",
             "library.clearFilter",
             "---",
-            "view.zoomIn",
-            "view.zoomOut",
-            "view.zoomToggle",
-            "view.zoomFit",
-            "view.zoom100",
+            "@Zoom",
             "---",
             "view.clipping",
             "view.visualizeHdr",
@@ -404,6 +396,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// entries with that submenu path, `---`, `@Nested` submenus), plus `*` for the parameterized
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
+    ("View", "Lenses", &["lens.cull", "lens.grid", "lens.loupe", "lens.compare", "lens.map", "lens.people"]),
+    ("View", "Zoom", &["view.zoomIn", "view.zoomOut", "view.zoomToggle", "view.zoomFit", "view.zoom100"]),
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (

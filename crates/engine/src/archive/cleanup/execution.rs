@@ -1,6 +1,7 @@
 //! Managed-original quarantine: exclusive rename on one filesystem, never delete or copy fallback.
 use super::{DIRECTORY, plan};
 use crate::{EngineError, Result, Session, ingest};
+use lightcraft_catalog::{ManagedCopyIdentity, ManagedCopyPublication};
 use rustix::fs::{Dir, Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,6 +89,63 @@ impl Fact {
         i64::try_from(self.modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()
     }
 }
+fn publication_identity(i: &Identity) -> ManagedCopyIdentity {
+    ManagedCopyIdentity { dev: i.dev, ino: i.ino, born: i.born }
+}
+
+/// Obtain a candidate metadata observation from no-follow descriptors under the held
+/// native library lock. This is NOT itself a publication proof: the CopyOutput must
+/// compare it to the original worker's handle-derived stamp before attaching it.
+pub(crate) fn observe_copy_publication(s: &Session, path: &str) -> Result<ManagedCopyPublication> {
+    let store = super::locked_store(s)?;
+    let root = store.dir();
+    let source = Path::new(path);
+    if std::fs::canonicalize(root).map_err(err)? != root
+        || !source.starts_with(root.join("Originals"))
+        || std::fs::canonicalize(source).map_err(err)? != source
+    {
+        return Err(err("managed Copy publication requires exact canonical Originals path"));
+    }
+    let lib = directory(root)?;
+    let library_id = publication_identity(&Identity::file(&lib)?);
+    let lock = s.library.as_ref().and_then(|l| l.lock.as_ref()).ok_or_else(|| err("native lock absent"))?;
+    let named_lock = regular(&lib, lightcraft_catalog::lock::LOCK)?.ok_or_else(|| err("named lock absent"))?;
+    if !lock.matches_locked_file(&named_lock) {
+        return Err(err("named lock no longer refers to held lock inode"));
+    }
+    let parent_path = source.parent().ok_or_else(|| err("publication source has no parent"))?;
+    let parent = directory(parent_path)?;
+    let parent_id = publication_identity(&Identity::file(&parent)?);
+    let name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| err("invalid publication name"))?;
+    let file = regular(&parent, name)?.ok_or_else(|| err("published file absent"))?;
+    let fact = Fact::of(&file)?;
+    if fact.identity.dev != library_id.dev
+        || parent_id.dev != library_id.dev
+        || fact.length == 0
+        || fact.identity.ino == 0
+        || parent_id.ino == 0
+        || library_id.ino == 0
+        || [fact.identity.born, parent_id.born, library_id.born, fact.modified].iter().any(|t| t.duration_since(SystemTime::UNIX_EPOCH).is_err())
+    {
+        return Err(err("cross-filesystem, empty or unqualified managed Copy metadata"));
+    }
+    if publication_identity(&Identity::file(&directory(root)?)?) != library_id
+        || publication_identity(&Identity::file(&directory(parent_path)?)?) != parent_id
+    {
+        return Err(err("publication parent or library changed"));
+    }
+    Ok(ManagedCopyPublication {
+        path: path.to_owned(),
+        library: root.to_str().ok_or_else(|| err("non-UTF8 library folder"))?.to_owned(),
+        library_id,
+        parent_id,
+        file_id: publication_identity(&fact.identity),
+        length: fact.length,
+        modified: fact.modified,
+        ctime: fact.ctime,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     source: PathBuf,
@@ -185,7 +243,7 @@ impl Opened {
         Ok(())
     }
     fn validate(&self, p: &Prepared, key: &str) -> Result<()> {
-        if p.version != 1
+        if !matches!(p.version, 1 | 2)
             || p.id != key
             || p.library != self.path
             || Identity::file(&self.lib)? != p.library_id
@@ -211,6 +269,9 @@ impl Opened {
                 return Err(err("invalid cleanup path"));
             }
             check_references(&files[i], &e.fact)?;
+            if p.version == 2 {
+                check_publications(&files[i], &e.source, &p.library, &p.library_id, &e.parent, &e.fact)?;
+            }
         }
         Ok(())
     }
@@ -324,6 +385,34 @@ fn check_references(f: &Value, fact: &Fact) -> Result<()> {
     Ok(())
 }
 
+/// Positive, path-bound qualification is separate from ordinary size/mtime facts and
+/// from the prepared receipt's own immutable identity. Legacy receipts have no publication;
+/// they may be used for recovery only, never for a new move.
+fn check_publications(f: &Value, source: &Path, root: &Path, library_id: &Identity, parent_id: &Identity, fact: &Fact) -> Result<()> {
+    let references = f["references"].as_array().filter(|r| !r.is_empty()).ok_or_else(|| err("missing references"))?;
+    for r in references {
+        let proof: ManagedCopyPublication = serde_json::from_value(
+            r.get("managedCopy")
+                .cloned()
+                .ok_or_else(|| err("no path-bound managed Copy publication; this legacy or unqualified import cannot be quarantined"))?,
+        )
+        .map_err(err)?;
+        if Path::new(&proof.path) != source
+            || proof.path != source.to_str().ok_or_else(|| err("non-UTF8 source"))?
+            || proof.library != root.to_str().ok_or_else(|| err("non-UTF8 library"))?
+            || proof.library_id != publication_identity(library_id)
+            || proof.parent_id != publication_identity(parent_id)
+            || proof.file_id != publication_identity(&fact.identity)
+            || proof.length != fact.length
+            || proof.modified != fact.modified
+            || proof.ctime != fact.ctime
+        {
+            return Err(err("managed Copy publication no longer identifies this exact path and file"));
+        }
+    }
+    Ok(())
+}
+
 fn check_catalog_aliases(catalog: &lightcraft_catalog::Catalog, selected: &BTreeSet<PathBuf>) -> Result<()> {
     let mut others = BTreeSet::new();
     for p in catalog.photos() {
@@ -369,8 +458,12 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
     let at = Opened::new(s)?;
     ready(s)?;
     at.check(s)?;
+    let journal = s.library.as_ref().ok_or_else(|| err("native library closed during cleanup preparation"))?.journal();
+    if !journal.managed_copy_format_ready() {
+        return Err(err("save the current catalog format before preparing managed quarantine"));
+    }
+    let seq = journal.seq();
     let preview = read(&at.shelf, &format!("{}.json", id(key)?))?;
-    let seq = s.library.as_ref().unwrap().journal().seq();
     if preview["plan"] != key || preview["catalogSequence"].as_u64() != Some(seq) {
         return Err(err("catalog preview stale"));
     }
@@ -388,12 +481,12 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
         if !f["omittedReferences"].as_array().is_some_and(Vec::is_empty) || !f["omittedCompanions"].as_array().is_some_and(Vec::is_empty) {
             return Err(err("all references and companions must be selected and rejected"));
         }
-        let path = PathBuf::from(f["path"].as_str().unwrap());
+        let path = PathBuf::from(f["path"].as_str().ok_or_else(|| err("invalid cleanup draft path"))?);
         if !path.starts_with(at.path.join("Originals")) || std::fs::canonicalize(&path).map_err(err)? != path {
             return Err(err("only canonical managed Originals can be quarantined"));
         }
         let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| err("bad file name"))?.to_owned();
-        let parent = directory(path.parent().unwrap())?;
+        let parent = directory(path.parent().ok_or_else(|| err("cleanup source has no parent"))?)?;
         let parent_id = Identity::file(&parent)?;
         let fd = regular(&parent, &name)?.ok_or_else(|| err("original absent"))?;
         let fact = Fact::of(&fd)?;
@@ -405,13 +498,14 @@ pub(crate) fn prepare(s: &mut Session, key: &str) -> Result<Value> {
             return Err(err("empty, cross-filesystem or aliased original"));
         }
         check_references(f, &fact)?;
+        check_publications(f, &path, &at.path, &Identity::file(&at.lib)?, &parent_id, &fact)?;
         siblings(&parent, &path, &selected)?;
         entries.push(Entry { source: path, parent: parent_id, name, dest: format!("{i:04}-original"), fact });
     }
     at.check(s)?;
     check_catalog_aliases(&s.catalog, &selected)?;
     let key = super::token();
-    let p = Prepared { version: 1, id: key.clone(), library: at.path.clone(), library_id: Identity::file(&at.lib)?, shelf_id, draft, seq, entries };
+    let p = Prepared { version: 2, id: key.clone(), library: at.path.clone(), library_id: Identity::file(&at.lib)?, shelf_id, draft, seq, entries };
     at.validate(&p, &key)?;
     publish(&at.shelf, &format!("{key}.prepared.json"), &p)?;
     Ok(
@@ -452,7 +546,11 @@ pub(crate) fn execute(s: &mut Session, key: &str) -> Result<Value> {
     ready(s)?;
     at.check(s)?;
     let p = at.load(key)?;
-    if p.seq != s.library.as_ref().unwrap().journal().seq() {
+    let journal = s.library.as_ref().ok_or_else(|| err("native library closed before cleanup execution"))?.journal();
+    if p.version != 2 || !journal.managed_copy_format_ready() {
+        return Err(err("legacy prepared plans cannot execute; request a fresh managed Copy preview"));
+    }
+    if p.seq != journal.seq() {
         return Err(err("prepared plan stale"));
     }
     draft_now(s, &p.draft)?;
@@ -720,6 +818,9 @@ mod tests {
         p.flag = Flag::Reject;
         p.file_size = m.len();
         p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
+        // This test-only fixture directly seeds a publication observation for the
+        // descriptor/receipt tests. Production imports must use the CopyOutput's stamp.
+        p.managed_copy = Some(Box::new(observe_copy_publication(&s, path.to_str().unwrap()).expect("qualified test fixture")));
         s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.persist_if_dirty();
         s.flush_log().unwrap();
@@ -747,9 +848,197 @@ mod tests {
         p.flag = flag;
         p.file_size = m.len();
         p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
+        // For regular managed fixture paths only; an alias remains unqualified.
+        p.managed_copy = observe_copy_publication(s, path.to_str().unwrap()).ok().map(Box::new);
         s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.persist_if_dirty();
         s.flush_log().unwrap();
+    }
+
+    fn actual_copy_fixture(tag: &str) -> (crate::trash::Scratch, Session, PathBuf) {
+        let tmp = crate::trash::Scratch::claim(tag);
+        let folder = std::fs::canonicalize(&tmp.0).unwrap();
+        let root = folder.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(root.clone(), false).unwrap();
+        let source = folder.join("camera.png");
+        let im = lightcraft_raster::Rgba8 { width: 16, height: 16, data: vec![[40, 60, 140, 255]; 256] };
+        let mut bytes =
+            lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&im), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        bytes.push(1);
+        std::fs::write(&source, bytes).unwrap();
+        let report = s.execute("library.import", &json!({"paths":[source],"mode":"copy","organize":"flat"})).unwrap();
+        let id = PhotoId(report["imported"][0].as_u64().unwrap());
+        assert_eq!(id, PhotoId(1));
+        let path = PathBuf::from(s.catalog.photo(id).unwrap().library_file().unwrap());
+        s.execute("photo.flag", &json!({"ids":[id.0],"flag":"reject"})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        (tmp, s, path)
+    }
+
+    #[test]
+    fn managed_copy_proof_is_minted_by_publication_and_survives_reopen_with_same_path_copies() {
+        let (_tmp, mut s, path) = actual_copy_fixture("archive-proof-copy");
+        let proof = s.catalog.photo(PhotoId(1)).unwrap().managed_copy.clone().expect("qualified actual managed Copy");
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[1]})).unwrap()["ids"][0].as_u64().unwrap());
+        assert_eq!(s.catalog.photo(copy).unwrap().managed_copy, Some(proof.clone()));
+        s.execute("photo.flag", &json!({"ids":[copy.0],"flag":"reject"})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let root = path.parent().unwrap().parent().unwrap().to_path_buf();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy, Some(proof));
+        let key = prepared(&mut s);
+        execute(&mut s, &key).unwrap();
+        assert!(!path.exists());
+        put_back(&mut s, &key).unwrap();
+        assert!(path.exists());
+        // The receipt proves recovery, but no automatic fresh Copy publication was minted.
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn managed_copy_proof_survives_segmented_snapshot_and_prepares_only_in_fresh_session() {
+        let (tmp, mut s, path) = actual_copy_fixture("archive-segmented-publication");
+        let camera = tmp.0.join("camera.png");
+        let proof = s.catalog.photo(PhotoId(1)).unwrap().managed_copy.clone().expect("actual Copy publication");
+        let ops = (2..=2002)
+            .map(|id| {
+                let photo = Photo::new(PhotoId(id), Source::Demo { scene: 1 }, &format!("fixture-{id}.png"), "PNG", 16, 16, "fixture");
+                Op::AddPhoto { photo: Box::new(photo) }
+            })
+            .collect();
+        s.commit("synthetic catalog records", Op::Batch { ops }).unwrap();
+        s.compact_library().unwrap();
+        let root = path.parent().unwrap().parent().unwrap().to_path_buf();
+        let snap: Value = serde_json::from_slice(&std::fs::read(root.join("catalog.snap")).unwrap()).unwrap();
+        assert_eq!(snap["version"], 1004);
+        assert_eq!(snap["photos"], 2002);
+        assert!(snap["files"].as_array().is_some_and(|files| !files.is_empty()), "a segmented manifest");
+        let old = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(1)]))).unwrap()["plan"].as_str().unwrap().to_owned();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        assert_eq!(s.catalog.len(), 2002);
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy, Some(proof));
+        assert!(prepare(&mut s, &old).is_err(), "a preview from the closed session is not a live authorization");
+        assert!(path.exists() && camera.exists());
+        let fresh = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(1)]))).unwrap();
+        assert!(prepare(&mut s, fresh["plan"].as_str().unwrap()).is_ok(), "fresh, durable path-bound proof can prepare");
+        assert!(path.exists() && camera.exists(), "preparation never moves either file");
+    }
+
+    #[test]
+    fn managed_copy_proof_refuses_different_path_and_same_path_replacement_with_matching_mtime_size() {
+        use std::io::{Seek, SeekFrom};
+        let (_tmp, mut s, old) = actual_copy_fixture("archive-proof-replace");
+        let metadata = std::fs::metadata(&old).unwrap();
+        let new = old.with_file_name("new.png");
+        std::fs::copy(&old, &new).unwrap();
+        let mut replacement = std::fs::OpenOptions::new().write(true).open(&new).unwrap();
+        replacement.seek(SeekFrom::End(-1)).unwrap();
+        replacement.write_all(&[2]).unwrap();
+        replacement.set_modified(metadata.modified().unwrap()).unwrap();
+        drop(replacement);
+        assert_eq!(std::fs::metadata(&new).unwrap().len(), metadata.len());
+        assert_eq!(std::fs::metadata(&new).unwrap().modified().unwrap(), metadata.modified().unwrap());
+        s.commit(
+            "test path mutation",
+            Op::Relink {
+                id: PhotoId(1),
+                source: Source::File { path: new.to_string_lossy().into_owned() },
+                file_name: "new.png".into(),
+                format: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let backup = old.with_file_name("retained-original.png");
+        std::fs::rename(&old, &backup).unwrap();
+        std::fs::rename(&new, &old).unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(old.exists() && backup.exists());
+    }
+
+    #[test]
+    fn legacy_general_file_facts_never_qualify_managed_quarantine() {
+        let tmp = crate::trash::Scratch::claim("archive-proof-legacy");
+        let root = std::fs::canonicalize(&tmp.0).unwrap().join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(root.clone(), false).unwrap();
+        let path = root.join("Originals").join("legacy.jpg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"disposable legacy fixture").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into_owned() }, "legacy.jpg", "JPEG", 20, 20, "fixture");
+        p.flag = Flag::Reject;
+        p.file_size = m.len();
+        p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
+        s.commit("fixture legacy facts", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let modified = s.catalog.photo(PhotoId(1)).unwrap().modified;
+        s.commit("general file facts", Op::SetFileFacts { id: PhotoId(1), modified, quick_hash: Some("synthetic-key".into()), content_hash: None })
+            .unwrap();
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().managed_copy.is_none());
+        s.persist_if_dirty();
+        s.flush_log().unwrap();
+        let preview = super::super::preview(&mut s, None).unwrap();
+        assert!(prepare(&mut s, preview["plan"].as_str().unwrap()).is_err());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn legacy_prepared_plan_cannot_move_but_legacy_sealed_receipt_can_restore_after_reopen() {
+        let (_tmp, mut s, path) = fixture();
+        let key = prepared(&mut s);
+        let at = Opened::new(&s).unwrap();
+        let mut p = at.load(&key).unwrap();
+        p.version = 1;
+        for file in p.draft["files"].as_array_mut().unwrap() {
+            for r in file["references"].as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("managedCopy");
+            }
+        }
+        // Only this disposable fixture emulates the exact pre-upgrade plan layout.
+        std::fs::remove_file(at.path.join(DIRECTORY).join(format!("{key}.prepared.json"))).unwrap();
+        publish(&at.shelf, &format!("{key}.prepared.json"), &p).unwrap();
+        assert!(execute(&mut s, &key).is_err());
+        assert!(path.exists());
+
+        // Simulate a v1 move that had already taken place before upgrade.
+        mkdirat(&at.shelf, format!("{key}.quarantine").as_str(), Mode::RUSR | Mode::WUSR | Mode::XUSR).unwrap();
+        at.shelf.sync_all().unwrap();
+        let q = at.quarantine(&key).unwrap();
+        let r = Receipt { plan: p, quarantine_id: Identity::file(&q).unwrap() };
+        publish(&at.shelf, &format!("{key}.receipt.json"), &r).unwrap();
+        let e = &r.plan.entries[0];
+        let (parent, _) = source(e, true).unwrap();
+        renameat_with(&parent, e.name.as_str(), &q, e.dest.as_str(), RenameFlags::NOREPLACE).unwrap();
+        parent.sync_all().unwrap();
+        q.sync_all().unwrap();
+        let file = regular(&q, &e.dest).unwrap().unwrap();
+        publish(&q, &format!("{}.moved.json", e.dest), &Fact::of(&file).unwrap()).unwrap();
+        assert!(!path.exists());
+        let library = at.path.clone();
+        drop(s);
+        drop(q);
+        drop(at);
+        let mut s = Session::new().with_fs();
+        s.open_library(library, false).unwrap();
+        assert_eq!(receipts(&s).unwrap()["receipts"][0]["files"][0]["status"], "quarantined");
+        assert_eq!(put_back(&mut s, &key).unwrap()["files"][0]["status"], "atOriginal");
+        assert!(path.exists());
     }
 
     #[test]

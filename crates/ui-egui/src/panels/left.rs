@@ -560,7 +560,7 @@ fn import_source_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
-    egui::CollapsingHeader::new(crate::i18n::tr("Imports")).id_salt("shell-import-sources").default_open(false).show(ui, |ui| {
+    let disclosure = egui::CollapsingHeader::new(crate::i18n::tr("Imports")).id_salt("shell-import-sources").default_open(false).show(ui, |ui| {
         crate::import_shell::request_source_history(app);
         let ids = crate::import_shell::source_ids(app);
         let chosen = if let LibrarySource::Import(id) = app.session.source { Some(format!("import:{id}")) } else { None };
@@ -581,4 +581,5 @@ fn import_source_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }));
         }
     });
+    crate::widgets::register_response("sidebarImportSources", disclosure.header_response.rect, &disclosure.header_response);
 }

@@ -265,12 +265,12 @@ fn proof_shoot_keyboard_walk_and_screenshots() {
         let group = truth[&names[0]].stop;
         assert!(names.iter().all(|name| truth[name].stop == group), "stop {stop} mixed unrelated authored groups: {names:?}");
         let bracket = truth[&names[0]].bracket;
-        if let Some(best) = best {
-            if names.iter().any(|name| truth[name].best) {
-                recommended += 1;
-                if frames.iter().position(|id| *id == best).is_some_and(|i| truth[&names[i]].best) {
-                    matched += 1;
-                }
+        if let Some(best) = best
+            && names.iter().any(|name| truth[name].best)
+        {
+            recommended += 1;
+            if frames.iter().position(|id| *id == best).is_some_and(|i| truth[&names[i]].best) {
+                matched += 1;
             }
         }
         let goal = names.iter().position(|name| truth[name].best).unwrap_or(0);

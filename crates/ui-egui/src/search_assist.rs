@@ -31,6 +31,7 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     due: f64,
     recent: Vec<String>,
+    visible: bool,
 }
 pub(crate) fn remember(app: &mut LightcraftApp) {
     let text = app.ui.search.trim();
@@ -108,7 +109,12 @@ fn poll(_: &mut LightcraftApp, _: &egui::Context, _: bool) {
 }
 
 fn chip(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
-    let shown = Button::new(label.to_owned()).id_salt(id).tooltip(tip.to_owned()).variant(craft::theme::Variant::GHOST).show(ui);
+    let shown = Button::new(label.to_owned())
+        .id_salt(id)
+        .tooltip(tip.to_owned())
+        .size(craft::theme::ControlSize::Sm)
+        .variant(craft::theme::Variant::GHOST)
+        .show(ui);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         crate::widgets::register_response(id, shown.response.rect, &shown.response);
         shown.clicked()
@@ -116,68 +122,98 @@ fn chip(ui: &mut egui::Ui, id: &str, label: &str, tip: &str) -> bool {
         false
     }
 }
+/// Explanations and completions share one stable-height strip. Overflow scrolls inside
+/// the strip instead of changing the height of every control below it.
+fn explanation(ui: &mut egui::Ui, answer: &Answer, text: &str) -> Option<String> {
+    let mut replace = None;
+    ui.label(&answer.reading.description);
+    // Removing a term would change the meaning of an OR or grouped expression.
+    if simple_conjunction(&answer.reading) {
+        for (i, token) in answer.reading.tokens.iter().take(24).enumerate() {
+            if let Some(label) = text.get(token.start..token.end) {
+                let id = format!("search:remove:{i}");
+                if chip(ui, &id, &format!("{label} ×"), &tr_format!("Remove {term}", term = label)) {
+                    replace = replace_span(text, token.start, token.end, "");
+                }
+            }
+        }
+    } else if chip(ui, "search:clear", tr("Clear search"), tr("Clear the whole expression")) {
+        replace = Some(String::new());
+    }
+    replace
+}
+
+fn suggestions(ui: &mut egui::Ui, answer: Option<&Answer>, text: &str, recent: &[String]) -> Option<String> {
+    let mut replace = None;
+    if let Some(answer) = answer.filter(|a| !a.completions.is_empty()) {
+        ui.label(tr("Complete the last term (library matches)"));
+        for (i, c) in answer.completions.iter().enumerate() {
+            let label = if let Some(n) = c.count { format!("{} ({n})", c.label) } else { c.label.clone() };
+            if chip(ui, &format!("search:complete:{i}"), &label, &c.insert) {
+                replace = replace_span(text, c.start, c.end, &c.insert);
+            }
+        }
+    } else if answer.is_none() {
+        ui.label(tr(if cfg!(target_arch = "wasm32") {
+            "Counted suggestions are available in the desktop app."
+        } else {
+            "Looking up search suggestions…"
+        }));
+    } else if text.is_empty() && recent.is_empty() {
+        ui.label(tr("No matching search suggestions."));
+    }
+    if text.is_empty() && !recent.is_empty() {
+        ui.label(tr("Recent searches"));
+        for (i, recent) in recent.iter().enumerate() {
+            if chip(ui, &format!("search:recent:{i}"), recent, tr("Use this recent search")) {
+                replace = Some(recent.clone());
+            }
+        }
+    }
+    replace
+}
+
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let focused = crate::text_field::focused(ui.ctx(), "field:search");
     let text = app.ui.search.clone();
-    if text.is_empty() && !focused {
-        return;
-    }
+    let wanted = !text.is_empty() || focused;
+    let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    // Dropping focus on the pointer press must not remove the row before that
+    // press/release can reach a filter control. An idle pass can hide it.
+    let visible = wanted || (app.search_assist.visible && pointer_gesture);
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        poll(app, ui.ctx(), focused);
+        app.search_assist.visible = visible;
+        if wanted {
+            poll(app, ui.ctx(), focused);
+        } else if visible {
+            // Make an idle pass even if the application receives no further input.
+            ui.ctx().request_repaint();
+        }
+    }
+    if !visible {
+        return;
     }
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut replace = None;
     egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        if let Some(answer) = &app.search_assist.answer {
+        let width = ui.available_width();
+        ui.set_min_width(width);
+        crate::shell_nav::fixed_chrome_row(ui, "search-assistance", width, |ui| {
+            let answer = app.search_assist.answer.as_ref();
+            if focused {
+                replace = suggestions(ui, answer, &text, &app.search_assist.recent);
+            }
             if !text.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(&answer.reading.description);
-                    // Removing one operand in an OR or parenthesized expression
-                    // can silently change the logic. Chips remove only from a
-                    // simple conjunction; complex expressions remain editable.
-                    if simple_conjunction(&answer.reading) {
-                        for (i, token) in answer.reading.tokens.iter().take(24).enumerate() {
-                            if let Some(label) = text.get(token.start..token.end) {
-                                let id = format!("search:remove:{i}");
-                                if chip(ui, &id, &format!("{label} ×"), &tr_format!("Remove {term}", term = label)) {
-                                    replace = replace_span(&text, token.start, token.end, "");
-                                }
-                            }
-                        }
-                    } else if chip(ui, "search:clear", tr("Clear search"), tr("Clear the whole expression")) {
-                        replace = Some(String::new());
+                if let Some(answer) = answer {
+                    if focused {
+                        ui.separator();
                     }
-                });
-            }
-            if focused && !answer.completions.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(tr("Complete the last term (library matches)"));
-                    for (i, c) in answer.completions.iter().enumerate() {
-                        let label = if let Some(n) = c.count { format!("{} ({n})", c.label) } else { c.label.clone() };
-                        if chip(ui, &format!("search:complete:{i}"), &label, &c.insert) {
-                            replace = replace_span(&text, c.start, c.end, &c.insert);
-                        }
-                    }
-                });
-            }
-        } else if focused {
-            ui.label(tr(if cfg!(target_arch = "wasm32") {
-                "Counted suggestions are available in the desktop app."
-            } else {
-                "Looking up search suggestions…"
-            }));
-        }
-        if focused && text.is_empty() && !app.search_assist.recent.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr("Recent searches"));
-                for (i, recent) in app.search_assist.recent.iter().enumerate() {
-                    if chip(ui, &format!("search:recent:{i}"), recent, tr("Use this recent search")) {
-                        replace = Some(recent.clone());
-                    }
+                    replace = explanation(ui, answer, &text).or(replace.take());
+                } else if !focused {
+                    ui.label(tr("Looking up search suggestions…"));
                 }
-            });
-        }
+            }
+        });
     });
     if let Some(next) = replace
         && let Err(e) = app.run("library.filter", json!({"text":next}))

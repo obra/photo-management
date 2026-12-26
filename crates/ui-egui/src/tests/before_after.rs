@@ -592,15 +592,17 @@ fn a_failed_before_render_says_so_in_its_pane() {
 #[test]
 fn a_long_error_stays_on_the_after_side_of_a_wipe() {
     use crate::render::RenderOffload;
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
     use lightcraft_engine::RenderJob;
     use lightcraft_engine::media::RenderResult;
     const ERROR: &str = "can't read D:/Photos/2026/Trips/A long folder name/Another long folder name/One more folder/IMG_20260101_123456.CR3";
-    /// Runs every job and fails it, thumbnails too, so nothing stands in for the photo. The Before side's render
-    /// fails with a short error of its own, so only the After side shows the long one.
+    /// Every real job reads a missing source. Give Before and After different errors so
+    /// only the After side shows the long one.
     struct AllFail(Vec<(Slot, RenderResult, f64)>);
     impl RenderOffload for AllFail {
         fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
             let mut r = job.run();
+            assert!(r.rendered.is_err(), "the missing source cannot seed a rendered stand-in");
             r.rendered = Err(if matches!(slot, Slot::Before | Slot::RegionBefore) { "Before fails" } else { ERROR }.into());
             self.0.push((slot, r, 0.0));
             None
@@ -609,13 +611,23 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
             std::mem::take(&mut self.0)
         }
     }
-    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    // Quick previews are independent of RenderOffload; a real Demo source could
+    // still supply one, hiding the long error behind the short failed-render pill.
+    // A private empty directory makes every real render/quick decode fail.
+    let dir = tempfile::tempdir().unwrap();
+    let id = PhotoId(1);
+    let path = dir.path().join("IMG_20260101_123456.JPG");
+    let photo =
+        Photo::new(id, Source::File { path: path.to_str().unwrap().into() }, "IMG_20260101_123456.JPG", "JPEG", 600, 400, "2026-01-01T00:00:00");
+    let mut session = lightcraft_engine::Session::new();
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    session.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     app.renderer.set_offload(Box::new(AllFail(Vec::new())));
+    app.ui.view = ViewMode::Detail;
+    app.ui.before_after = BeforeAfter::Split;
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
-    let id = h.app.session.visible_cloned()[2];
-    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T)["ok"], true);
-    h.app.ui.view = ViewMode::Detail;
-    h.app.ui.before_after = BeforeAfter::Split;
+    h.step();
     let error_shape = |h: &Headless| {
         h.view.shapes.iter().find_map(|c| match &c.shape {
             egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => Some(t.visual_bounding_rect()),
@@ -630,7 +642,25 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
     let (img, canvas) = (h.app.image_rect.expect("image"), h.app.canvas_rect.expect("canvas"));
     let after_side = crate::region::window_clip(BeforeAfter::Split, false, canvas, canvas, img);
     let text = error_shape(&h).expect("the error is painted");
-    assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}");
+    assert_eq!(h.app.ui.before_after, BeforeAfter::Split, "still in the requested wipe");
+    assert_eq!(h.app.loupe_shown, Some((id, "none")), "no quick stand-in replaced the error");
+    // Include the actual clip/galley geometry if the error is ever painted outside again.
+    let shapes: Vec<_> = h
+        .view
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => {
+                Some((c.clip_rect, t.pos, t.galley.job.wrap.max_width, t.galley.rows.len(), t.galley.rect, t.visual_bounding_rect()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(after_side.expand(0.5).contains_rect(text), "the error {text:?} stays on the After side {after_side:?}; text geometry {shapes:?}");
+    assert!(
+        !shapes.is_empty() && shapes.iter().all(|shape| after_side.expand(0.5).contains_rect(shape.0)),
+        "the matching error paint is also clipped to After: {shapes:?}"
+    );
 }
 
 /// Review of #3993: a wipe (Split, Top/Bottom wipe) drew the edited After view across the whole canvas and covered

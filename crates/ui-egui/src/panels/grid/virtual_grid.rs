@@ -97,6 +97,16 @@ fn rank(app: &mut LightcraftApp, ids: &[PhotoId], id: PhotoId, hint: usize) -> O
     ids.get(start..end).and_then(|r| r.iter().position(|x| *x == id)).map(|i| start + i).or_else(|| app.session.visible_positions().get(&id).copied())
 }
 
+pub(super) struct GridFrame<'a> {
+    pub(super) generation: u64,
+    pub(super) ids: Arc<[PhotoId]>,
+    pub(super) square: bool,
+    pub(super) target: f32,
+    pub(super) date: Option<SortKey>,
+    pub(super) by: GroupBy,
+    pub(super) pages: &'a [f32],
+}
+
 impl VirtualGrid {
     pub(super) fn row_distance(&self, generation: u64, index: usize, down: bool) -> Option<u64> {
         let sections = self.sections.as_ref().filter(|s| s.key.generation == generation)?;
@@ -120,18 +130,8 @@ impl VirtualGrid {
         Some(index.abs_diff(next * SECTION + j) as u64)
     }
 
-    pub(super) fn show(
-        &mut self,
-        app: &mut LightcraftApp,
-        ui: &mut egui::Ui,
-        generation: u64,
-        ids: Arc<[PhotoId]>,
-        square: bool,
-        target: f32,
-        date: Option<SortKey>,
-        by: GroupBy,
-        pages: &[f32],
-    ) {
+    pub(super) fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, frame: GridFrame<'_>) {
+        let GridFrame { generation, ids, square, target, date, by, pages } = frame;
         let library = app.session.library_generation();
         if self.library != library {
             *self = Self::default();
@@ -160,35 +160,7 @@ impl VirtualGrid {
             return;
         }
         let active = app.session.selection.active;
-        if rebuild && follow != Follow::NewOrder {
-            if let Some((id, old, delta)) = self.anchor {
-                if let Some(at) = rank(app, &ids, id, old).or_else(|| (!ids.is_empty()).then(|| old.min(ids.len() - 1))) {
-                    let s = at / SECTION;
-                    if let Some(m) = sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats)
-                        && let Some(r) = m.layout.cells.get(at % SECTION)
-                    {
-                        self.scroll = sections.start(s) + f64::from(r.top()) - delta;
-                    }
-                }
-            }
-        }
-        if follow == Follow::Active || (follow == Follow::NewOrder && self.active_seen) {
-            if let Some(at) = active.and_then(|id| rank(app, &ids, id, self.anchor.map_or(0, |a| a.1))) {
-                let s = at / SECTION;
-                let m = sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
-                if let Some(r) = m.as_ref().and_then(|m| m.layout.cells.get(at % SECTION)) {
-                    let t = sections.start(s) + f64::from(r.top());
-                    let b = sections.start(s) + f64::from(r.bottom());
-                    if t < self.scroll {
-                        self.scroll = t;
-                    } else if b > self.scroll + h {
-                        self.scroll = b - h;
-                    }
-                }
-            }
-        } else if follow == Follow::NewOrder {
-            self.scroll = 0.0;
-        }
+        self.follow_scroll(app, &mut sections, &ids, (rebuild, follow, active, h));
 
         crate::widgets::register(ui, "grid:scroll", area);
         let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), area, area.height(), false);
@@ -206,57 +178,15 @@ impl VirtualGrid {
             }
         }
         let scrubbed = self.rail(app, ui, &sections, rail, h);
-        let limit = (sections.total() - h).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, limit);
-        let bottom = limit > 0.0 && limit - self.scroll < 0.5;
-        // Fix the section/inside offset, then measure the nearby sections. Prefix changes
-        // above it are cancelled before painting, including while scrubbing the time rail.
-        let pin = sections.at(self.scroll);
-        let old_top = sections.start(pin);
-        let old_height = sections.start(pin + 1) - old_top;
-        let was_measured = sections.cached(pin).is_some();
-        let local = self.scroll - old_top;
-        sections.measure(pin, &app.session.catalog, &mut app.caches.grid_stats);
-        let mut inside = local;
-        if !was_measured && old_height > 0.0 {
-            inside = local / old_height * (sections.start(pin + 1) - sections.start(pin));
-        }
-        self.scroll = sections.start(pin) + inside;
-        let first = sections.at((self.scroll - h * PREFETCH).max(0.0));
-        let mut last = sections.at(self.scroll + h * (1.0 + PREFETCH));
-        last = last.min(first + MAX_SECTIONS_PER_FRAME - 1);
-        for s in first..=last {
-            sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
-        }
-        self.scroll = sections.start(pin) + inside;
-        if bottom {
-            self.scroll = (sections.total() - h).max(0.0);
-        }
-        self.scroll = self.scroll.clamp(0.0, (sections.total() - h).max(0.0));
-        // A scrub may land just beyond the measured windows after correction. At most one
-        // additional bounded window is measured here; no loop over the library.
-        let first = sections.at((self.scroll - h * PREFETCH).max(0.0));
-        let last = sections.at(self.scroll + h * (1.0 + PREFETCH)).min(first + MAX_SECTIONS_PER_FRAME - 1);
-        let pin = sections.at(self.scroll);
-        let base = sections.start(pin);
-        for s in first..=last {
-            sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
-        }
-        self.scroll += sections.start(pin) - base;
-        if bottom {
-            self.scroll = (sections.total() - h).max(0.0);
-        }
-        self.scroll = self.scroll.clamp(0.0, (sections.total() - h).max(0.0));
+        self.measure_viewport(app, &mut sections, h);
 
         let (_, _) = ui.allocate_exact_size(full.size(), Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         child.set_clip_rect(area.intersect(ui.clip_rect()));
         let t = Tokens::get(ui.ctx());
         let bg = child.interact(area, egui::Id::unique(("grid-marquee", library, generation)), Sense::drag());
-        if bg.drag_started_by(egui::PointerButton::Primary) {
-            if !app.session.view_updating() {
-                self.marquee = child.input(|i| i.pointer.press_origin()).map(|p| (p, generation));
-            }
+        if bg.drag_started_by(egui::PointerButton::Primary) && !app.session.view_updating() {
+            self.marquee = child.input(|i| i.pointer.press_origin()).map(|p| (p, generation));
         }
         let ppp = ui.ctx().pixels_per_point();
         let mut visible = HashSet::new();
@@ -341,6 +271,83 @@ impl VirtualGrid {
         if scrubbed || wheel.y != 0.0 || needs_geometry {
             ui.ctx().request_repaint();
         }
+    }
+
+    fn follow_scroll(&mut self, app: &mut LightcraftApp, sections: &mut Sections, ids: &[PhotoId], state: (bool, Follow, Option<PhotoId>, f64)) {
+        let (rebuild, follow, active, h) = state;
+        if rebuild
+            && follow != Follow::NewOrder
+            && let Some((id, old, delta)) = self.anchor
+            && let Some(at) = rank(app, ids, id, old).or_else(|| (!ids.is_empty()).then(|| old.min(ids.len() - 1)))
+        {
+            let s = at / SECTION;
+            if let Some(m) = sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats)
+                && let Some(r) = m.layout.cells.get(at % SECTION)
+            {
+                self.scroll = sections.start(s) + f64::from(r.top()) - delta;
+            }
+        }
+        if follow == Follow::Active || (follow == Follow::NewOrder && self.active_seen) {
+            if let Some(at) = active.and_then(|id| rank(app, ids, id, self.anchor.map_or(0, |a| a.1))) {
+                let s = at / SECTION;
+                let m = sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
+                if let Some(r) = m.as_ref().and_then(|m| m.layout.cells.get(at % SECTION)) {
+                    let t = sections.start(s) + f64::from(r.top());
+                    let b = sections.start(s) + f64::from(r.bottom());
+                    if t < self.scroll {
+                        self.scroll = t;
+                    } else if b > self.scroll + h {
+                        self.scroll = b - h;
+                    }
+                }
+            }
+        } else if follow == Follow::NewOrder {
+            self.scroll = 0.0;
+        }
+    }
+
+    fn measure_viewport(&mut self, app: &mut LightcraftApp, sections: &mut Sections, h: f64) {
+        let limit = (sections.total() - h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, limit);
+        let bottom = limit > 0.0 && limit - self.scroll < 0.5;
+        // Fix the section/inside offset, then measure the nearby sections. Prefix changes
+        // above it are cancelled before painting, including while scrubbing the time rail.
+        let pin = sections.at(self.scroll);
+        let old_top = sections.start(pin);
+        let old_height = sections.start(pin + 1) - old_top;
+        let was_measured = sections.cached(pin).is_some();
+        let local = self.scroll - old_top;
+        sections.measure(pin, &app.session.catalog, &mut app.caches.grid_stats);
+        let mut inside = local;
+        if !was_measured && old_height > 0.0 {
+            inside = local / old_height * (sections.start(pin + 1) - sections.start(pin));
+        }
+        self.scroll = sections.start(pin) + inside;
+        let first = sections.at((self.scroll - h * PREFETCH).max(0.0));
+        let mut last = sections.at(self.scroll + h * (1.0 + PREFETCH));
+        last = last.min(first + MAX_SECTIONS_PER_FRAME - 1);
+        for s in first..=last {
+            sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
+        }
+        self.scroll = sections.start(pin) + inside;
+        if bottom {
+            self.scroll = (sections.total() - h).max(0.0);
+        }
+        self.scroll = self.scroll.clamp(0.0, (sections.total() - h).max(0.0));
+        // A scrub may land just beyond the measured windows after correction. At most one
+        // additional bounded window is measured here; no loop over the library.
+        let first = sections.at((self.scroll - h * PREFETCH).max(0.0));
+        let last = sections.at(self.scroll + h * (1.0 + PREFETCH)).min(first + MAX_SECTIONS_PER_FRAME - 1);
+        let pin = sections.at(self.scroll);
+        let base = sections.start(pin);
+        for s in first..=last {
+            sections.measure(s, &app.session.catalog, &mut app.caches.grid_stats);
+        }
+        self.scroll += sections.start(pin) - base;
+        if bottom {
+            self.scroll = (sections.total() - h).max(0.0);
+        }
+        self.scroll = self.scroll.clamp(0.0, (sections.total() - h).max(0.0));
     }
 
     fn rail(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, sections: &Sections, rail: Rect, h: f64) -> bool {

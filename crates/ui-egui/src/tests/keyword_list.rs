@@ -64,7 +64,11 @@ fn the_keyword_list_shows_every_keyword() {
     assert!(!listed(&mut h).contains(&"Events|Weddings".to_string()), "not listed (rather than out of view)");
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordRowToggle:Events"}));
     assert!(has(&h, "keywordRow:Events|Weddings"));
-    assert!(has(&h, "keywordCount:mountains"), "photo counts are shown");
+    // A large list virtualizes offscreen rows. Reveal the actual count and verify its paint.
+    ask(&mut h, "ui.revealWidget", json!({"id": "keywordRow:mountains"}));
+    let count = info(&mut h, "mountains")["count"].as_u64().unwrap().to_string();
+    let rect = h.app.widgets.iter().find(|(w, _)| w == "keywordCount:mountains").expect("photo counts are shown").1;
+    assert!(h.view.painted_shapes().iter().any(|s| matches!(s, egui::epaint::Shape::Text(t) if t.galley.job.text == count && rect.expand(1.0).contains(t.visual_bounding_rect().center()))), "the revealed row paints its measured count {count}");
 }
 
 /// The tick box gives the keyword to every selected photo, then takes it away; with only some of

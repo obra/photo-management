@@ -267,6 +267,116 @@ struct Plan {
     report: Value,
 }
 
+/// Preserve the legacy set and ingest-batch membership as distinct albums, adding
+/// only exact supported memberships and leaving earlier imported albums intact.
+fn plan_albums(
+    catalog: &lightcraft_catalog::Catalog,
+    old: &mut reader::OldCatalog,
+    by_old: &HashMap<String, PhotoId>,
+    ops: &mut Vec<Op>,
+    totals: &mut Totals,
+    mut detail: impl FnMut(Value),
+) -> Result<usize> {
+    let mut album_names: HashSet<String> = catalog.albums().map(|album| album.name.to_lowercase()).collect();
+    let mut album_id = catalog.next_album_id().0;
+    for set in &old.sets {
+        let name = format!("{} (Teststrip {})", set.name, set.id);
+        if album_names.contains(&name.to_lowercase()) {
+            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
+            continue;
+        }
+        let mut album = Album::new(AlbumId(album_id), name.clone());
+        if let Some(members) = static_members(set) {
+            let mut seen = HashSet::new();
+            album.photos = members.iter().filter_map(|id| by_old.get(id).copied()).filter(|id| seen.insert(*id)).collect();
+            album.photo_order = album.photos.clone();
+            if album.photos.len() != members.len() {
+                old.warnings.push(format!("{}: some members were not imported", set.name));
+            }
+        } else if let Some(filter) = dynamic_filter(set) {
+            album.smart = Some(Box::new(filter));
+        } else {
+            totals.untranslatable_sets += 1;
+            old.warnings.push(format!("{}: old saved query cannot be translated exactly", set.name));
+            continue;
+        }
+        album_id = album_id.checked_add(1).ok_or_else(|| bad("album ID space exhausted"))?;
+        album_names.insert(name.to_lowercase());
+        totals.sets += 1;
+        detail(json!({"set":set.id,"action":"album","name":name,"members":album.photos.len(),"smart":album.is_smart()}));
+        ops.push(Op::AddAlbum { album });
+    }
+    // The old app stored ingest output as sets, not a numeric ingest id.
+    // Reconstruct only explicit static membership as separate batch albums;
+    // never invent ledger IDs or infer membership from nearby timestamps.
+    let mut batch_count = 0;
+    for (id, title, set_ids) in &old.batches {
+        let name = format!("{} (Teststrip import {})", title, id);
+        if album_names.contains(&name.to_lowercase()) {
+            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        for set_id in set_ids {
+            if let Some(set) = old.sets.iter().find(|s| &s.id == set_id)
+                && let Some(ids) = static_members(set)
+            {
+                members.extend(ids.iter().filter_map(|id| by_old.get(id).copied()).filter(|id| seen.insert(*id)));
+            }
+        }
+        if members.is_empty() {
+            old.warnings.push(format!("{title}: old ingest batch has no recoverable static members"));
+            continue;
+        }
+        let mut album = Album::new(AlbumId(album_id), name.clone());
+        album_id = album_id.checked_add(1).ok_or_else(|| bad("album ID space exhausted"))?;
+        album.photos = members;
+        album.photo_order = album.photos.clone();
+        album_names.insert(name.to_lowercase());
+        batch_count += 1;
+        detail(json!({"batch":id,"action":"album","name":name,"members":album.photos.len()}));
+        ops.push(Op::AddAlbum { album });
+    }
+    Ok(batch_count)
+}
+
+fn exact_path_conflicts(
+    s: &Session,
+    exact: Option<&[PhotoId]>,
+    old_quick: Option<&str>,
+    library: Option<&crate::walk::LibraryFolder<'_>>,
+    disk: &Files,
+) -> bool {
+    exact.is_some_and(|ids| {
+        ids.len() == 1
+            && old_quick.is_some_and(|old| {
+                let Some(current) = s.catalog.photo(ids[0]) else {
+                    return false;
+                };
+                if let Some(stored) = &current.quick_hash {
+                    return !stored.eq_ignore_ascii_case(old);
+                }
+                // Older ordinary imports may have a full content hash but no
+                // compatible quick identity. A reused pathname isn't enough.
+                let Source::File { path } = &current.source else {
+                    return true;
+                };
+                let path = Path::new(path);
+                if library.is_some_and(|lib| lib.keeps_file_out(path)) {
+                    return true;
+                }
+                let Ok(before) = disk.stat(path) else {
+                    return true;
+                };
+                let Ok(probe) = disk.probe(path, &Reading::default()) else {
+                    return true;
+                };
+                !probe.quick_hash.eq_ignore_ascii_case(old) || disk.stat(path).ok() != Some(before)
+            })
+    })
+}
+
 fn plan(
     s: &Session,
     path: &Path,
@@ -352,33 +462,7 @@ fn plan(
             exact_matches.is_none().then(|| by_folded.get(&path_key.to_lowercase())).flatten().map(matching_entries).filter(|ids| !ids.is_empty());
         let exact = exact_matches.as_ref().or(folded.as_ref());
         let quick = asset.quick.as_ref().and_then(|hash| by_quick.get(&(hash.clone(), name_key(&asset.path))));
-        let exact_conflict = exact.is_some_and(|ids| {
-            ids.len() == 1
-                && asset.quick.as_ref().is_some_and(|old| {
-                    let Some(current) = s.catalog.photo(ids[0]) else {
-                        return false;
-                    };
-                    if let Some(stored) = &current.quick_hash {
-                        return !stored.eq_ignore_ascii_case(old);
-                    }
-                    // Older ordinary imports may have a full content hash but no
-                    // compatible quick identity. A reused pathname isn't enough.
-                    let Source::File { path } = &current.source else {
-                        return true;
-                    };
-                    let path = Path::new(path);
-                    if library.as_ref().is_some_and(|lib| lib.keeps_file_out(path)) {
-                        return true;
-                    }
-                    let Ok(before) = disk.stat(path) else {
-                        return true;
-                    };
-                    let Ok(probe) = disk.probe(path, &Reading::default()) else {
-                        return true;
-                    };
-                    !probe.quick_hash.eq_ignore_ascii_case(old) || disk.stat(path).ok() != Some(before)
-                })
-        });
+        let exact_conflict = exact_path_conflicts(s, exact.map(Vec::as_slice), asset.quick.as_deref(), library.as_ref(), &disk);
         let exact = exact.filter(|_| !exact_conflict);
         let matched = exact.or(quick);
         if exact_conflict && matched.is_none() {
@@ -486,67 +570,7 @@ fn plan(
         );
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
-    let mut album_names: HashSet<String> = s.catalog.albums().map(|album| album.name.to_lowercase()).collect();
-    let mut album_id = s.catalog.next_album_id().0;
-    for set in &old.sets {
-        let name = format!("{} (Teststrip {})", set.name, set.id);
-        if album_names.contains(&name.to_lowercase()) {
-            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
-            continue;
-        }
-        let mut album = Album::new(AlbumId(album_id), name.clone());
-        if let Some(members) = static_members(set) {
-            let mut seen = HashSet::new();
-            album.photos = members.iter().filter_map(|id| by_old.get(id).copied()).filter(|id| seen.insert(*id)).collect();
-            album.photo_order = album.photos.clone();
-            if album.photos.len() != members.len() {
-                old.warnings.push(format!("{}: some members were not imported", set.name));
-            }
-        } else if let Some(filter) = dynamic_filter(set) {
-            album.smart = Some(Box::new(filter));
-        } else {
-            totals.untranslatable_sets += 1;
-            old.warnings.push(format!("{}: old saved query cannot be translated exactly", set.name));
-            continue;
-        }
-        album_id = album_id.checked_add(1).ok_or_else(|| bad("album ID space exhausted"))?;
-        album_names.insert(name.to_lowercase());
-        totals.sets += 1;
-        detail!(json!({"set":set.id,"action":"album","name":name,"members":album.photos.len(),"smart":album.is_smart()}));
-        ops.push(Op::AddAlbum { album });
-    }
-    // The old app stored ingest output as sets, not a numeric ingest id.
-    // Reconstruct only explicit static membership as separate batch albums;
-    // never invent ledger IDs or infer membership from nearby timestamps.
-    let mut batch_count = 0;
-    for (id, title, set_ids) in &old.batches {
-        let name = format!("{} (Teststrip import {})", title, id);
-        if album_names.contains(&name.to_lowercase()) {
-            old.warnings.push(format!("{}: an earlier imported album is preserved; rerun does not replace its membership", name));
-            continue;
-        }
-        let mut seen = HashSet::new();
-        let mut members = Vec::new();
-        for set_id in set_ids {
-            if let Some(set) = old.sets.iter().find(|s| &s.id == set_id)
-                && let Some(ids) = static_members(set)
-            {
-                members.extend(ids.iter().filter_map(|id| by_old.get(id).copied()).filter(|id| seen.insert(*id)));
-            }
-        }
-        if members.is_empty() {
-            old.warnings.push(format!("{title}: old ingest batch has no recoverable static members"));
-            continue;
-        }
-        let mut album = Album::new(AlbumId(album_id), name.clone());
-        album_id = album_id.checked_add(1).ok_or_else(|| bad("album ID space exhausted"))?;
-        album.photos = members;
-        album.photo_order = album.photos.clone();
-        album_names.insert(name.to_lowercase());
-        batch_count += 1;
-        detail!(json!({"batch":id,"action":"album","name":name,"members":album.photos.len()}));
-        ops.push(Op::AddAlbum { album });
-    }
+    let batch_count = plan_albums(&s.catalog, &mut old, &by_old, &mut ops, &mut totals, |entry| detail!(entry))?;
     Ok(Plan {
         ops,
         report: json!({

@@ -115,6 +115,18 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
+/// A recorded Copy timestamp qualifies its original catalog path, not another location.
+/// An existing probe/search can retain or refresh content keys under its own rules, but
+/// it cannot transfer that managed-path qualification. Only actual qualified import can mint it.
+fn retire_relinked_copy_time(ph: &Photo, path: &str) -> Option<Op> {
+    (ph.modified.is_some() && matches!(&ph.source, Source::File { path: old } if old != path)).then(|| Op::SetFileFacts {
+        id: ph.id,
+        modified: None,
+        quick_hash: ph.quick_hash.clone(),
+        content_hash: ph.content_hash.clone(),
+    })
+}
+
 /// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
 /// catalog already has one (which may be the person's correction).
 fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a str {
@@ -241,6 +253,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it, and so does its film recipe
     let mut ops = vec![relink_op(id, &abs)];
+    ops.extend(retire_relinked_copy_time(ph, &abs));
     let probed =
         s.media.file_probe.as_ref().and_then(|_| crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop()).and_then(std::result::Result::ok);
     // Relink moves only the selected photo. Its recipe also belongs to family members already at the destination.
@@ -1120,6 +1133,9 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         let mut ops: Vec<Op> = Vec::new();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
+            if let Some(ph) = s.catalog.photo(f.id) {
+                ops.extend(retire_relinked_copy_time(ph, &f.to));
+            }
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
@@ -1163,11 +1179,155 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
     commit_find(s, plan, true, C)
 }
 
+/// One in-memory reviewed choice, scoped to this session and library generation.
+/// Do not serialize this capability or infer anything about file contents from its metadata stamp.
+pub(crate) struct GroupedRelinkPlan {
+    token: String,
+    library: u64,
+    revision: u64,
+    old_path: String,
+    path: String,
+    destination: crate::import::RestoreStamp,
+    ids: Vec<PhotoId>,
+}
+
+pub(crate) const GROUP_RELINK_LABEL: &str = "Relink Missing Path Group";
+const GROUP_RELINK_LIMIT: usize = 128;
+const GROUP_RELINK_SCAN_LIMIT: usize = 8192;
+
+fn missing_exact_path(path: &str) -> bool {
+    lightcraft_sysmem::quiet_drive_errors(|| std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+}
+
+fn preview_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.previewRelinkGroup";
+    // A new preview (even a failed one) dismisses the preceding review.
+    s.grouped_relink_plan = None;
+    s.refuse_while_trashing(C)?;
+    if cfg!(target_arch = "wasm32") {
+        return Err(bad(C, "native filesystem access is required"));
+    }
+    let old_path = str_param(p, "oldPath").filter(|path| Path::new(path).is_absolute()).ok_or_else(|| bad(C, "give the exact absolute oldPath"))?;
+    let path =
+        str_param(p, "path").filter(|path| Path::new(path).is_absolute()).ok_or_else(|| bad(C, "give an explicit absolute destination file path"))?;
+    if !missing_exact_path(old_path) {
+        return Err(bad(C, "old path is not known missing"));
+    }
+    let destination = lightcraft_sysmem::quiet_drive_errors(|| crate::import::copy_path_stamp(path))
+        .ok_or_else(|| bad(C, "destination is not a regular file with qualified metadata (symlinks are refused)"))?;
+    let ids = s.catalog.bounded_exact_library_path(old_path, GROUP_RELINK_SCAN_LIMIT, GROUP_RELINK_LIMIT).ok_or_else(|| {
+        bad(C, "grouped review is unavailable for a large cold catalog, oversized folder, or more than 128 records; use Locate Photo (photo.relink) for each intended record")
+    })?;
+    if ids.is_empty() {
+        return Err(bad(C, "no in-library records match the exact old path; use the recorded path from Missing Photos"));
+    }
+    let records: Vec<_> = ids
+        .iter()
+        .filter_map(|id| s.catalog.photo(*id))
+        .map(|ph| {
+            json!({
+                "id": ph.id.0,
+                "copyOf": ph.copy_of.map(|id| id.0),
+                "copyName": ph.copy_name,
+                "fileName": ph.file_name,
+                "oldPath":old_path,
+                "xmpPending":s.catalog.xmp_pending(ph.id),
+            })
+        })
+        .collect();
+    s.grouped_relink_serial = s.grouped_relink_serial.checked_add(1).ok_or_else(|| bad(C, "review counter exhausted"))?;
+    let token = format!("{}:{}:{}", s.crop_session, s.library_generation(), s.grouped_relink_serial);
+    s.grouped_relink_plan = Some(GroupedRelinkPlan {
+        token: token.clone(),
+        library: s.library_generation(),
+        revision: s.catalog.revision,
+        old_path: old_path.to_owned(),
+        path: path.to_owned(),
+        destination,
+        ids,
+    });
+    Ok(json!({"plan":token,"oldPath":old_path,"path":path,"records":records,"identityVerified":false,"catalogOnly":true,
+        "note":"Explicitly select the records that should point to this file. No content was inspected or identity inferred."}))
+}
+
+fn apply_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.applyRelinkGroup";
+    s.refuse_while_trashing(C)?;
+    if p.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err(bad(C, "confirm:true is required after review"));
+    }
+    let token = str_param(p, "plan").ok_or_else(|| bad(C, "give the reviewed plan token"))?;
+    let plan = s.grouped_relink_plan.as_ref().filter(|plan| plan.token == token).ok_or_else(|| bad(C, "no such current preview"))?;
+    let ids = super::photo_ids(p, C)?
+        .filter(|ids| !ids.is_empty() && ids.len() <= GROUP_RELINK_LIMIT)
+        .ok_or_else(|| bad(C, "give a nonempty explicit list of selected ids"))?;
+    let set: HashSet<_> = ids.iter().copied().collect();
+    if set.len() != ids.len()
+        || plan.library != s.library_generation()
+        || plan.revision != s.catalog.revision
+        || ids.iter().any(|id| {
+            !plan.ids.contains(id)
+                || s.catalog.photo(*id).and_then(|ph| ph.library_file()) != Some(plan.old_path.as_str())
+                || s.catalog.xmp_pending(*id).is_some()
+        })
+    {
+        return Err(bad(C, "stale preview, id outside the reviewed group, duplicate id, or pending XMP; review again"));
+    }
+    if !missing_exact_path(&plan.old_path)
+        || lightcraft_sysmem::quiet_drive_errors(|| crate::import::copy_path_stamp(&plan.path)) != Some(plan.destination)
+    {
+        return Err(bad(C, "old path is no longer missing or destination metadata identity differs; review again"));
+    }
+    let path = plan.path.clone();
+    let mut ops = Vec::new();
+    for id in &ids {
+        let ph = s.catalog.photo(*id).ok_or_else(|| bad(C, "reviewed library record disappeared"))?;
+        ops.push(relink_op(*id, &path));
+        // The person's choice identifies a location, not the bytes previously imported.
+        // In particular, never let a different path inherit a qualified managed Copy stamp.
+        ops.push(Op::SetFileFacts { id: *id, modified: None, quick_hash: None, content_hash: None });
+        if !convert::converted_dng(&s.catalog, ph) {
+            // Neither the explicit location nor metadata identifies the file's camera recipe.
+            ops.extend(convert::forget_fuji_recipe_op(ph));
+        }
+    }
+    ops.extend(convert::clear_lens_misses(&s.catalog, ids.iter().copied()));
+    // No member outside the explicit selection participates, even if it is a virtual-copy relative.
+    // One catalog transaction (catalog rollback on failure), no filesystem moves and no sidecar writes on apply/undo/redo.
+    s.grouped_relink_plan = None;
+    let commits = s.commits();
+    let committed = s.commit_keeping_wb(GROUP_RELINK_LABEL, Op::Batch { ops });
+    // A fully refused batch has no undo entry; a partly applied failure does.
+    // As for photo.relink, mark the latter too, so recovery Undo never writes sidecars.
+    if s.commits() != commits {
+        s.skip_auto_write = true;
+        if let Some(step) = s.undo.last_mut() {
+            step.leave_sidecars = true;
+        }
+    }
+    committed?;
+    for id in &ids {
+        s.media.forget(*id);
+    }
+    Ok(json!({"ids":ids.iter().map(|id| id.0).collect::<Vec<_>>(),"path":path,"identityVerified":false,"catalogOnly":true}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "library.missing", "Missing Photos", [], None, "{} → [{id, path}] — photos whose original file isn't where the library expects it (every file is looked at: on a network share that takes minutes, so the desktop app, asked over its control channel, checks on a worker thread, with a row in the activity stack that can stop it, and answers when it is done)", always, |s, _| {
             Ok(missing_json(missing(s)))
         }),
+        cmd!(query "library.previewRelinkGroup", "Review Missing Path Group", [], None,
+            "{oldPath, path} — review up to 128 library records at the exact missing absolute old path and explicit destination; no content identity inferred; one live session review, no changes", always, preview_grouped_relink),
+        cmd!(
+            "library.applyRelinkGroup",
+            "Relink Reviewed Missing Path Group",
+            [],
+            None,
+            "{plan, ids, confirm:true} — explicitly select an exact subset of the live review, stale reviews refuse; one catalog-only undo step, no file movement or sidecar writes",
+            always,
+            apply_grouped_relink
+        ),
         cmd!(
             "photo.relink",
             "Locate Photo",

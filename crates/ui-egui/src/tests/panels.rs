@@ -480,8 +480,13 @@ fn the_sidebar_draws_its_sections_as_arranged() {
     assert_eq!(listed(&drawn), ["keywords", "albums", "folders"], "{drawn:?}");
     assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
     // every header sits the same gap below the last row above it
-    let mut rows: Vec<egui::Rect> =
-        h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:") || w.starts_with("sidebarEmpty:")).map(|(_, r)| *r).collect();
+    let mut rows: Vec<egui::Rect> = h
+        .app
+        .widgets
+        .iter()
+        .filter(|(w, _)| w.starts_with("source:") || w.starts_with("sidebarEmpty:") || w == "sidebarImportSources")
+        .map(|(_, r)| *r)
+        .collect();
     rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
     for id in &drawn {
         let header = widget(&h, &format!("sidebarSection:{id}"));
@@ -816,10 +821,24 @@ fn a_section_moves_up_and_down_from_its_menu() {
 #[test]
 fn recently_deleted_is_listed_with_my_photos() {
     let h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let (picks, deleted) = (widget(&h, "source:picks"), widget(&h, "source:recentlyDeleted"));
-    assert_eq!(deleted.top(), picks.bottom(), "no gap: the same group");
+    let sources = ["all", "notCulled", "picks", "rejects", "recentlyAdded", "recentlyDeleted"];
+    for pair in sources.windows(2) {
+        assert_eq!(
+            widget(&h, &format!("source:{}", pair[0])).bottom(),
+            widget(&h, &format!("source:{}", pair[1])).top(),
+            "no gap: the same group, {pair:?}"
+        );
+    }
+    let deleted = widget(&h, "source:recentlyDeleted");
+    let bottom = if cfg!(target_arch = "wasm32") {
+        deleted.bottom()
+    } else {
+        let imports = widget(&h, "sidebarImportSources");
+        assert_eq!(imports.top(), deleted.bottom(), "Imports disclosure directly follows the fixed sources");
+        imports.bottom()
+    };
     let first = sections_drawn(&h).remove(0);
-    assert_eq!(header(&h, &first).top() - deleted.bottom(), 10.0, "the sections start below it");
+    assert_eq!(header(&h, &first).top() - bottom, 10.0, "the configurable sections start below the fixed sources");
 }
 
 /// An arrangement set through the control channel is checked: a wrong one is refused and leaves
@@ -2228,11 +2247,13 @@ fn show_in_folders_opens_the_collapsed_stack_a_photo_is_hidden_in() {
     h.app.run("library.select", json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
     h.app.run("stack.group", json!({"ids": [a.0, b.0], "top": a.0, "collapsed": true})).unwrap();
     h.step();
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed));
+    assert_eq!(h.app.session.catalog.stack_of(b).and_then(|st| h.app.session.stack_collapsed(st.id)), Some(true));
     h.app.run("app.showInFolders", json!({"id": b.0})).unwrap();
     h.step();
     h.step();
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| !st.collapsed), "its stack opened");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(false), "its stack opened in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.active(), Some(b));
     assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
 }
@@ -2252,7 +2273,9 @@ fn show_in_folders_leaves_the_stack_shut_when_the_filter_hides_its_member() {
     let steps = h.app.session.undo.len();
     let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
     assert!(e.contains("filter"), "{e}");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
     assert_ne!(h.app.session.active(), Some(b), "no active photo without a cell");
     assert_eq!(h.app.session.filter.rating, 3, "the filter stays");
@@ -2275,7 +2298,9 @@ fn show_in_folders_keeps_the_stack_shut_when_the_photo_already_is_its_cell() {
     h.step();
     assert_eq!(h.app.session.active(), Some(b));
     assert!(h.app.session.visible().contains(&b), "the photo is in the grid");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
 }
 
@@ -2324,7 +2349,9 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("Location Filter") && toast.contains("None"), "the narrowing and what to do are said: {toast:?}");
     assert!(!toast.contains("Clear or change the filter"), "the filter bar keeps the photo: {toast:?}");
-    assert!(h.app.session.catalog.stack_of(b).is_some_and(|st| st.collapsed), "the stack stays collapsed");
+    let stack = h.app.session.catalog.stack_of(b).unwrap();
+    assert_eq!(h.app.session.stack_collapsed(stack.id), Some(true), "the stack stays collapsed in this view");
+    assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
     h.step();
     assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");

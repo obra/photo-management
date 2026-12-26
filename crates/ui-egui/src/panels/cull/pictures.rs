@@ -169,7 +169,7 @@ pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Fr
     let _ = draw(app, ui, PhotoId(frame.id), inner, 256, false);
     badge(ui, area.left_top() + vec2(6.0, 6.0), egui::Align2::LEFT_TOP, &(frame.index + 1).to_string(), t.photo_text);
     if frame.best {
-        badge(ui, area.right_top() + vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP, "✦", t.photo_caution);
+        badge(ui, area.right_top() + vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP, tr("Best"), t.photo_caution);
     }
     let (decision, color) = match frame.mark {
         Mark::Pick => ("P", t.photo_include),
@@ -301,11 +301,11 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             app.cull_view.center = pos2(app.cull_view.center.x.clamp(0.0, 1.0), app.cull_view.center.y.clamp(0.0, 1.0));
         }
         active_ready = tile(app, ui, s.target.photo, area, zoom);
-        if app.cull_view.details {
-            if let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo)) {
-                let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
-                ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
-            }
+        if app.cull_view.details
+            && let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo))
+        {
+            let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
+            ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
         }
     }
     // Do not acknowledge or commit from a paint attempt. The host's actual

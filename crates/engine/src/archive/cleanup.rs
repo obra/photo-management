@@ -32,6 +32,8 @@ struct Reference {
     companion_group: Vec<PhotoId>,
     size: u64,
     modified: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_copy: Option<Box<lightcraft_catalog::ManagedCopyPublication>>,
     xmp_pending: Option<u64>,
     content_hash: Option<String>,
     imported: String,
@@ -108,6 +110,7 @@ fn plan(catalog: &Catalog, requested: Option<BTreeSet<PhotoId>>, imports: &BTree
             companion_group,
             size: p.file_size,
             modified: p.modified,
+            managed_copy: p.managed_copy.clone(),
             xmp_pending: catalog.xmp_pending(p.id),
             content_hash: p.content_hash.clone(),
             imported: p.imported.clone(),

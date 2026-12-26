@@ -2089,19 +2089,67 @@ impl Session {
         Ok(Op::Batch { ops })
     }
 
+    /// Reload may change a preview's interpretation while leaving the recorded source
+    /// facts in the authored operation alone. Only that narrow semantic update keeps
+    /// the automatic-mirror target; a replacement/relocation or unknown source does not.
+    /// This uses already-present operation/catalog fields only, never another file read.
+    pub(crate) fn safe_preview_reload_content(&self, op: &Op) -> std::collections::BTreeSet<PhotoId> {
+        fn collect(
+            catalog: &lightcraft_catalog::Catalog,
+            op: &Op,
+            preview: &mut std::collections::BTreeSet<PhotoId>,
+            invalid: &mut std::collections::BTreeSet<PhotoId>,
+        ) {
+            match op {
+                Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
+                    if catalog.photo(*id).is_some_and(|p| {
+                        p.library_file().is_some()
+                            && p.content_hash.as_ref().is_some_and(|h| !h.is_empty())
+                            && p.content_hash == *content_hash
+                            && p.file_size == *file_size
+                            && *file_size > 0
+                            && (p.width, p.height) == (*width, *height)
+                            && (p.preview_only != *preview_only || p.preview_checked != *preview_checked)
+                    }) {
+                        preview.insert(*id);
+                    } else {
+                        invalid.insert(*id);
+                    }
+                }
+                Op::Relink { id, .. }
+                | Op::SetFileFacts { id, .. }
+                | Op::SetFile { id, .. }
+                | Op::RemovePhoto { id }
+                | Op::SetDeleted { id, deleted: true } => {
+                    invalid.insert(*id);
+                }
+                Op::Batch { ops } => ops.iter().for_each(|op| collect(catalog, op, preview, invalid)),
+                _ => {}
+            }
+        }
+        let mut preview = std::collections::BTreeSet::new();
+        let mut invalid = std::collections::BTreeSet::new();
+        collect(&self.catalog, op, &mut preview, &mut invalid);
+        preview.retain(|id| !invalid.contains(id));
+        preview
+    }
+
     /// Record each successful pending metadata op and its automatic mirror intent in
     /// the *same* journal record. Preserve the number/order of records: cull checkpoints
     /// and existing recovery sequences name them. Do not add an intent inverse to user
     /// undo; ordinary undo/redo changes metadata and queues a fresh generation here.
     pub(crate) fn stage_auto_xmp_since(&mut self, log_start: usize, mode: AutoXmpMode) -> Result<Vec<PhotoId>> {
-        fn invalidated_targets(op: &Op, out: &mut std::collections::BTreeSet<PhotoId>) {
+        fn invalidated_targets(op: &Op, out: &mut std::collections::BTreeSet<PhotoId>, preview: Option<&std::collections::BTreeSet<PhotoId>>) {
             match op {
                 // A rename/move updates SetFile but keeps the same original. A relink,
                 // replacement, removal or trash event must not inherit an old request.
-                Op::Relink { id, .. } | Op::SetContent { id, .. } | Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } => {
+                Op::Relink { id, .. } | Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } => {
                     out.insert(*id);
                 }
-                Op::Batch { ops } => ops.iter().for_each(|op| invalidated_targets(op, out)),
+                Op::SetContent { id, .. } if !preview.is_some_and(|ids| ids.contains(id)) => {
+                    out.insert(*id);
+                }
+                Op::Batch { ops } => ops.iter().for_each(|op| invalidated_targets(op, out, preview)),
                 _ => {}
             }
         }
@@ -2119,7 +2167,7 @@ impl Session {
             op_photos(&self.pending_log[index], &mut ids);
             let ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
             let mut invalid = std::collections::BTreeSet::new();
-            invalidated_targets(&self.pending_log[index], &mut invalid);
+            invalidated_targets(&self.pending_log[index], &mut invalid, self.xmp_safe_preview_reload.get(&index));
             let mut retired = invalid.clone();
             let mut queued = Vec::new();
             match mode {
@@ -2200,7 +2248,7 @@ impl Session {
             .photo(id)
             .filter(|p| auto_xmp_photo(p))
             .ok_or_else(|| EngineError::Other("automatic XMP target is no longer eligible".into()))?;
-        let path = Path::new(file_path(p).expect("eligible file"));
+        let path = file_path(p).map(Path::new).ok_or_else(|| EngineError::Other("automatic XMP target has no original path".into()))?;
         let resolved = path.canonicalize().map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
         if quarantine_path(&resolved) {
             return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
@@ -2329,11 +2377,11 @@ impl Session {
             }
             match self.catalog.photo(id).filter(|p| auto_xmp_photo(p)).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
-                    if let Some(version) = self.catalog.xmp_pending(id) {
-                        if let Err(e) = self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version)) {
-                            log::warn!("retire unavailable XMP target: {e}");
-                            continue;
-                        }
+                    if let Some(version) = self.catalog.xmp_pending(id)
+                        && let Err(e) = self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version))
+                    {
+                        log::warn!("retire unavailable XMP target: {e}");
+                        continue;
                     }
                     self.unsaved_sidecars.remove(&id);
                 }

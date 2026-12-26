@@ -300,7 +300,7 @@ fn main() -> Res<()> {
         return Err("the benchmark requires at least one photo".into());
     }
     if pair_heavy {
-        if only_queries || mutation_breakdown || cold || own_wb || n > 1_000_000 || n % 20 != 0 || dir.exists() {
+        if only_queries || mutation_breakdown || cold || own_wb || n > 1_000_000 || !n.is_multiple_of(20) || dir.exists() {
             return Err("pair-heavy requires an unused path and a positive multiple of 20 photos up to 1000000, with no other mode".into());
         }
         return pair_heavy_bench(n);

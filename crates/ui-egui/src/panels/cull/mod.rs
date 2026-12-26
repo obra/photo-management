@@ -346,20 +346,20 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
         app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
         return;
     }
-    if let Some(t) = target(app) {
-        if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") {
-            p["photo"] = json!(t.photo);
-            p["requireDecisionQuality"] = json!(true);
-            if !app.cull_view.displayed_ready || app.cull_view.displayed != Some(t) || !app.session.cull_seen_decision(PhotoId(t.photo)) {
-                if id == "cull.commit" {
-                    app.cull_view.armed = Some(t);
-                    app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
-                } else {
-                    app.cull_view.armed = None;
-                    app.cull_view.message = Some(tr("Wait for the picture before deciding").into());
-                }
-                return;
+    if let Some(t) = target(app)
+        && matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label")
+    {
+        p["photo"] = json!(t.photo);
+        p["requireDecisionQuality"] = json!(true);
+        if !app.cull_view.displayed_ready || app.cull_view.displayed != Some(t) || !app.session.cull_seen_decision(PhotoId(t.photo)) {
+            if id == "cull.commit" {
+                app.cull_view.armed = Some(t);
+                app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
+            } else {
+                app.cull_view.armed = None;
+                app.cull_view.message = Some(tr("Wait for the picture before deciding").into());
             }
+            return;
         }
     }
     let p = contextual(app, p);
@@ -505,10 +505,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     if app.session.cull_run.is_none() {
         ui.vertical_centered(|ui| {
             ui.heading(tr("Cull this source"));
-            if button(ui, "Start culling", "Make a run from the selected source") {
-                if let Err(e) = enter(app, &json!({"sourceOnly":true})) {
-                    app.cull_view.message = Some(e);
-                }
+            if button(ui, "Start culling", "Make a run from the selected source")
+                && let Err(e) = enter(app, &json!({"sourceOnly":true}))
+            {
+                app.cull_view.message = Some(e);
             }
             if let Some(e) = &app.cull_view.message {
                 ui.label(e);
@@ -1043,10 +1043,8 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         actions_menu(app, ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             key_control(app, ui, "cullView.undo", "Undo", false);
-            if roomy {
-                if let Some(status) = app.cull_view.message.as_deref() {
-                    ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
-                }
+            if roomy && let Some(status) = app.cull_view.message.as_deref() {
+                ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
             }
         });
     });

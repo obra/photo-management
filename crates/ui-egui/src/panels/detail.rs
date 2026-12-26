@@ -945,7 +945,15 @@ fn centred_lines(p: &egui::Painter, canvas: Rect, lines: &[(&str, egui::FontId, 
         .map(|(s, font, color)| {
             let mut job = egui::text::LayoutJob::simple(s.to_string(), font.clone(), *color, wrap);
             job.halign = Align2::CENTER_CENTER.x();
-            (p.layout_job(job), *color)
+            let galley = p.layout_job(job.clone());
+            // Egui may overrun a word-wrap width when there is no legal break in a path.
+            let galley = if galley.size().x > wrap + 0.5 || galley.mesh_bounds.width() > wrap + 0.5 {
+                job.wrap.break_anywhere = true;
+                p.layout_job(job)
+            } else {
+                galley
+            };
+            (galley, *color)
         })
         .collect();
     let height = galleys.iter().map(|(g, _)| g.size().y).sum::<f32>() + gap * galleys.len().saturating_sub(1) as f32;
@@ -953,8 +961,10 @@ fn centred_lines(p: &egui::Painter, canvas: Rect, lines: &[(&str, egui::FontId, 
     let mut y = canvas.center().y - height / 2.0;
     let mut r = Rect::NOTHING;
     for (g, color) in galleys {
-        let at = pos2(canvas.center().x, y);
-        r = r.union(Rect::from_min_size(pos2(at.x - g.size().x / 2.0, y), g.size()));
+        // Use actual glyph bounds so an unusually overhanging row is still centered in its pane.
+        let centre = if g.mesh_bounds.is_finite() { g.mesh_bounds.center().x } else { 0.0 };
+        let at = pos2(canvas.center().x - centre, y);
+        r = r.union(g.mesh_bounds.translate(at.to_vec2()));
         y += g.size().y + gap;
         p.galley(at, g, color);
     }

@@ -116,8 +116,25 @@ fn a_panel_opened_from_a_collapsed_column_scrolls_by_wheel_and_scrollbar() {
             let mut h = open_flyout(panel, label);
             assert!(h.app.widgets.iter().any(|(key, r)| key.starts_with(prefix) && r.bottom() > h.size.y), "{label} overflows");
             let (id, before) = h.app.widgets.iter().find(|(key, _)| key.starts_with(id)).cloned().expect("the panel's content is drawn");
-            let at = egui::pos2(before.right() - 4.0, before.center().y);
-            h.app.synthetic.push(Event::PointerMoved(if wheel { before.center() } else { at }));
+            // The content row may be below the short viewport. Target the actual visible
+            // scrollbar and aligned scroll body, not the offscreen row's center.
+            let screen = h.view.ctx.content_rect();
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+            let bar = tree
+                .update()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::ScrollBar)
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)).intersect(screen))
+                .filter(|r| r.is_positive() && r.height() > r.width())
+                .min_by(|a, b| (a.center().x - before.right()).abs().total_cmp(&(b.center().x - before.right()).abs()))
+                .expect("visible vertical scroll bar");
+            assert!((bar.center().x - before.right()).abs() < 24.0, "{label}: scrollbar near this panel: {bar:?}, {before:?}");
+            let at = bar.center();
+            let wheel_at = egui::pos2(before.center().x, bar.center().y);
+            assert!(screen.contains(wheel_at) && screen.contains(at));
+            h.app.synthetic.push(Event::PointerMoved(if wheel { wheel_at } else { at }));
             for _ in 0..3 {
                 h.step();
             }
