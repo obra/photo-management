@@ -2171,8 +2171,9 @@ impl Journal {
 
     /// Put the library back to an already verified catalog from another store. The old local
     /// state is kept first. No segment from the other store is referenced by the new snapshot.
-    pub fn restore_catalog(&mut self, current: &Catalog, catalog: Catalog) -> Result<Catalog> {
+    pub fn restore_catalog(&mut self, current: &Catalog, mut catalog: Catalog) -> Result<Catalog> {
         self.wait()?;
+        catalog.retire_xmp_for_restore(current);
         let now = self.set_aside(current)?;
         self.put_back(&catalog, None, now)?;
         Ok(catalog)
@@ -2187,7 +2188,8 @@ impl Journal {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
-        let (catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
+        let (mut catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
+        catalog.retire_xmp_for_restore(current);
         self.hold = name.to_string();
         let restored = self.set_aside(current).and_then(|text| self.put_back(&catalog, saved, text));
         self.hold.clear();

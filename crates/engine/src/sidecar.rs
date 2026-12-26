@@ -2063,6 +2063,7 @@ impl Session {
         for index in log_start..self.pending_log.len() {
             let mut ids = Vec::new();
             op_photos(&self.pending_log[index], &mut ids);
+            let ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
             let mut invalid = std::collections::BTreeSet::new();
             invalidated_targets(&self.pending_log[index], &mut invalid);
             let mut retired = invalid.clone();

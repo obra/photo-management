@@ -809,6 +809,23 @@ impl Catalog {
         Op::SetXmpIntent { id, expected: Some(XmpIntent { version, pending: true }), value: Some(XmpIntent { version, pending: false }) }
     }
 
+    /// Restoring metadata is not an instruction to publish historical sidecar
+    /// writes. Keep the greatest generation of either state as a clean tombstone
+    /// in the restored snapshot, so no prior receipt can match a future request.
+    pub(crate) fn retire_xmp_for_restore(&mut self, current: &Catalog) {
+        if self.xmp_intents.is_empty() && current.xmp_intents.is_empty() {
+            return;
+        }
+        let intents = Arc::make_mut(&mut self.xmp_intents);
+        for intent in intents.values_mut() {
+            intent.pending = false;
+        }
+        for (id, old) in current.xmp_intents.iter() {
+            let intent = intents.entry(*id).or_insert(XmpIntent { version: old.version, pending: false });
+            intent.version = intent.version.max(old.version);
+        }
+    }
+
     pub fn xmp_pending(&self, id: PhotoId) -> Option<u64> {
         self.xmp_intents.get(&id).filter(|v| v.pending).map(|v| v.version)
     }
