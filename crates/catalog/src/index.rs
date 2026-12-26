@@ -627,6 +627,44 @@ impl Catalog {
         sorted(self.index.folders.get_or_init(|| self.file_index("folder", photo_folder_index_key)).get(folder_key))
     }
 
+    /// Exact in-library path references for an interactive review. Reuse the maintained folder
+    /// index if already warm; never build a whole-library index synchronously just for this review.
+    /// Refuse if the cold catalog or warm folder candidate set exceeds the given work bound.
+    pub fn bounded_exact_library_path(&self, path: &str, max_scan: usize, max_matches: usize) -> Option<Vec<PhotoId>> {
+        let mut ids = Vec::new();
+        let mut collect = |photo: &Photo| {
+            if photo.library_file() == Some(path) {
+                if ids.len() >= max_matches {
+                    return None;
+                }
+                ids.push(photo.id);
+            }
+            Some(())
+        };
+        if let Some(folders) = self.index.folders.get() {
+            let key = photo_folder_index_key(path)?;
+            if let Some(candidates) = folders.get(&key) {
+                if candidates.len() > max_scan {
+                    return None;
+                }
+                for id in candidates {
+                    if let Some(photo) = self.photo(*id) {
+                        collect(photo)?;
+                    }
+                }
+            }
+        } else {
+            if self.len() > max_scan {
+                return None;
+            }
+            for photo in self.photos() {
+                collect(photo)?;
+            }
+        }
+        ids.sort_unstable_by_key(|id| id.0);
+        Some(ids)
+    }
+
     /// The photos whose file is named `name_lower` (lower-cased, as [`file_name_index_key`] gives),
     /// whatever their state, sorted by id. The grouping ignores letter case: callers compare exact
     /// names themselves. The first query builds the index in one pass over the library; it costs

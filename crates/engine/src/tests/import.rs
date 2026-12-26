@@ -9351,7 +9351,8 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     write_png(&a, 10);
     write_png(&b, 20);
     let mut s = Session::new().with_fs();
-    let ids = s.execute("library.import", &json!({"paths":[a,b]})).unwrap();
+    s.open_library(&dir.join("library"), false).unwrap();
+    let ids = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
     let original = PhotoId(ids["imported"][0].as_u64().unwrap());
     let unrelated = PhotoId(ids["imported"][1].as_u64().unwrap());
     let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap());
@@ -9381,22 +9382,32 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
         s.execute("library.applyRelinkGroup", &json!({"plan":plan["plan"],"ids":ids,"confirm":confirm}))
     };
     assert!(apply(&mut s, &plan, json!([original.0]), false).is_err());
+    assert!(apply(&mut s, &json!({"plan":"wrong"}), json!([original.0]), true).is_err());
+    assert!(apply(&mut s, &plan, json!([original.0, original.0]), true).is_err());
     check_untouched(&s);
+    let expired = plan;
     let plan = preview(&mut s);
+    assert!(apply(&mut s, &expired, json!([original.0]), true).is_err());
     assert!(apply(&mut s, &plan, json!([original.0, independent.0]), true).is_err());
     check_untouched(&s);
     let plan = preview(&mut s);
     s.execute("photo.rate", &json!({"ids":[unrelated.0],"rating":1})).unwrap();
-    assert!(apply(&mut s, &plan, json!([original.0,copy.0]), true).is_err());
+    assert!(apply(&mut s, &plan, json!([original.0, copy.0]), true).is_err());
     check_untouched(&s);
     let plan = preview(&mut s);
     let former = dir.join("former.png");
     std::fs::rename(&moved, &former).unwrap();
     write_png(&moved, 90);
-    assert!(apply(&mut s, &plan, json!([original.0,copy.0]), true).is_err());
+    assert!(apply(&mut s, &plan, json!([original.0, copy.0]), true).is_err());
     check_untouched(&s);
     std::fs::rename(&moved, dir.join("other-candidate.png")).unwrap();
     std::fs::rename(&former, &moved).unwrap();
+    let plan = preview(&mut s);
+    write_png(&a, 110);
+    assert!(apply(&mut s, &plan, json!([original.0, copy.0]), true).is_err());
+    check_untouched(&s);
+    std::fs::rename(&a, dir.join("reappeared.png")).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
     let plan = preview(&mut s);
     apply(&mut s, &plan, json!([original.0]), true).unwrap();
     assert_eq!(path(&s, original), new);
@@ -9405,7 +9416,7 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     check_untouched(&s);
     let plan = preview(&mut s);
     let undo = s.undo.len();
-    apply(&mut s, &plan, json!([copy.0,original.0]), true).unwrap();
+    apply(&mut s, &plan, json!([copy.0, original.0]), true).unwrap();
     assert_eq!(s.undo.len(), undo + 1);
     assert_eq!(path(&s, original), new);
     assert_eq!(path(&s, copy), new);
@@ -9421,4 +9432,6 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(path(&s, original), new);
     assert_eq!(path(&s, copy), new);
+    assert!(!moved.with_extension("xmp").exists());
+    assert!(!a.with_extension("xmp").exists());
 }
