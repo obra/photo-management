@@ -433,12 +433,22 @@ fn a_run_without_photos_does_nothing_and_does_it_safely() {
     let mut run = Run::new(Stops::default(), |_| Mark::None);
     assert_eq!((run.staged(), run.plan_commit(), run.warm(3)), (None, None, vec![]));
     assert_eq!(
-        [run.next_stop(), run.prev_stop(), run.next_frame(), run.committed(), run.go_to(1)],
-        [Moved::Finished, Moved::Edge, Moved::Edge, Moved::Edge, Moved::Edge]
+        [run.next_stop(), run.prev_stop(), run.next_frame(), run.committed(), run.go_to(1), run.skip()],
+        [Moved::Finished, Moved::Edge, Moved::Edge, Moved::Edge, Moved::Edge, Moved::Edge]
     );
     let mut run = run_of(&[1]);
     run.drop_photos(&|_| true);
     assert_eq!((run.staged(), run.counts().photos), (None, 0));
+    for observed in [false, true] {
+        let mut run = Run::new_observed(stops_of(&[1]), |_| Mark::None, observed);
+        let saved = run.save();
+        run.restack(Stops::default());
+        assert_eq!((run.staged(), run.counts().photos, run.skip()), (None, 0, Moved::Edge));
+        let mut restored = Run::restore(Stops::default(), &saved, |_| Mark::None);
+        assert_eq!((restored.staged(), restored.counts().photos, restored.skip()), (None, 0, Moved::Edge));
+        assert!(restored.drain_state_changes().is_empty());
+        assert_eq!(restored.observed_only(), observed);
+    }
 }
 
 #[test]

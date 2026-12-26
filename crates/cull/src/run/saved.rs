@@ -143,6 +143,10 @@ impl Run {
     /// Back to the photo that was on the stage, whether it is shown or not. What stands in for it has to be shown, if
     /// anything is: nobody asked for a hidden one.
     fn come_back(&mut self, was: Option<Key>, place: usize) {
+        // Restoring or dropping the last photo leaves no place to stage.
+        if self.stops.is_empty() {
+            return;
+        }
         let is_same = was.is_some() && self.stops.all().get(place).copied() == was;
         let stays = is_same || self.ledger.is(place, self.shown_classes());
         let place = if stays { place } else { self.shown_near(self.stops.stop_at(place)).unwrap_or(place) };
