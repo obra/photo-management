@@ -78,8 +78,9 @@ impl LibrarySource {
                 }
             }
             LibrarySource::Import(id) => {
-                let membership = format!("import:{id}");
-                f.text = if f.text.trim().is_empty() { membership } else { format!("({}) AND {membership}", f.text) };
+                // Keep the source separate from the user's forgiving grammar:
+                // unmatched parentheses or quotes must not widen an import scope.
+                f.source_import = Some(*id);
             }
             // the folder itself is filled in by the session (it holds the path)
             LibrarySource::Folder | LibrarySource::Missing | LibrarySource::LibraryFolder => {}

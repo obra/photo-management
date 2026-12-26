@@ -119,6 +119,16 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             f
         }
     };
+    // A source predicate is deliberately not part of the persisted Filter
+    // format. Saving a smart album from an import freezes the receipt's
+    // exposure IDs (intersected with an existing explicit only-list), with
+    // the user's original search and all their other rules still dynamic.
+    if let Some(import) = rules.source_import.take() {
+        let membership =
+            Filter { source_import: Some(import), only: std::mem::take(&mut rules.only), only_none: rules.only_none, ..Default::default() };
+        rules.only = s.catalog.query(&membership, &lightcraft_catalog::Sort::default());
+        rules.only_none |= rules.only.is_empty();
+    }
     // a view of a smart album limited to an album that is gone is saved without that limit
     if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
         rules.album = None;
