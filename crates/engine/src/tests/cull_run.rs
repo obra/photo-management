@@ -72,6 +72,33 @@ fn picks_and_rejects_are_synced_and_frozen_membership_does_not_include_new_photo
 }
 
 #[test]
+fn refresh_stacks_adopts_later_lookalikes_without_expanding_membership_or_rewriting_decisions() {
+    let mut s = Session::new();
+    let a = add(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add(&mut s, 2, "2026-05-01T10:00:04");
+    let c = add(&mut s, 3, "2026-05-01T10:00:08");
+    let initial = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0]}));
+    assert_eq!(initial["counts"]["stops"], 3);
+    call(&mut s, "cull.pick", json!({"photo":a.0}));
+    let here = call(&mut s, "cull.state", json!({}))["photo"].clone();
+    let outside = add(&mut s, 4, "2026-05-01T10:00:12");
+    let look = 0xaaaa_aaaa_aaaa_aaaa;
+    s.catalog.add_look_hashes(&[(a, look), (b, look), (c, look), (outside, look)]);
+    assert_eq!(s.catalog.stops().frames(0), &[a.0,b.0,c.0,outside.0]);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["counts"]["stops"], 3, "no unsolicited scope change");
+    let commits = s.commits();
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]}));
+    assert_eq!(refreshed["photo"], here, "keep the current photo");
+    assert_eq!(refreshed["counts"]["stops"], 1);
+    assert_eq!(refreshed["counts"]["photos"], 3, "never expand frozen membership");
+    assert_eq!(refreshed["counts"]["picked"], 1);
+    assert_eq!(s.commits(), commits, "no catalog edits");
+    assert_eq!(flag(&s, a), Flag::Pick);
+    assert_eq!(flag(&s, outside), Flag::None);
+    assert!(s.execute("cull.refreshStacks", &json!({"run":0})).is_err());
+}
+
+#[test]
 fn a_scope_with_no_shown_frames_cannot_change_a_flag() {
     let (mut s, [a, b, c, d]) = fixture();
     call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
