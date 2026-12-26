@@ -39,9 +39,6 @@ fn agree(raw: &Photo, other: &Photo) -> bool {
 
 /// Each companion with its raw, found by comparing every photo with every other.
 fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
-    if !c.settings().pairs {
-        return BTreeMap::new();
-    }
     let tags = |p: &Photo| c.columns().tags_at(c.columns().row_of(p.id).unwrap());
     let key = |p: &Photo| {
         let Source::File { path } = &p.source else { return None };
@@ -135,9 +132,12 @@ fn a_raw_and_its_jpeg_are_one_photo() {
     let album = Filter { album: Some(AlbumId(1)), ..Default::default() };
     assert_eq!((c.query(&album, &by_hand), c.album_count(AlbumId(1))), (ids(&[4, 1, 3]), 3));
 
-    // turned off they are two
+    // Turning off linked gestures does not split the exposure in any browser or search.
     c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: false, ..Default::default() } }).unwrap();
-    assert_eq!((shown(&c, ""), c.companion_of(PhotoId(2))), (vec![1, 2, 3, 4], None));
+    assert!(!c.settings().pairs);
+    assert_eq!((shown(&c, ""), c.companion_of(PhotoId(2))), (vec![1, 3, 4], Some(PhotoId(1))));
+    assert_eq!(shown(&c, "dsc_1.jpg"), [1]);
+    assert_eq!((c.query(&album, &by_hand), c.album_count(AlbumId(1))), (ids(&[4, 1, 3]), 3));
 }
 
 /// A file is never hidden that could be a photo of its own.
@@ -172,13 +172,16 @@ fn a_list_follows_the_pairs() {
     assert_eq!(list.photos().len(), 40);
 }
 
-/// Unconfigured in-memory and legacy/omitted settings preserve the separate-file default.
+/// The old omitted gesture policy must not prevent visual exposure grouping.
 #[test]
-fn unconfigured_catalog_preserves_legacy_default() {
+fn unconfigured_catalog_always_groups_exposures() {
     let mut c = Catalog::new();
     c.apply(Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(file(1, "DSC_1.NEF")) }, Op::AddPhoto { photo: Box::new(file(2, "DSC_1.JPG")) }] })
         .unwrap();
-    assert_eq!(shown(&c, ""), vec![1, 2]);
+    assert!(!c.settings().pairs, "unconfigured catalogs preserve the old action scope");
+    assert_eq!(shown(&c, ""), vec![1]);
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    assert_eq!(c.photos().count(), 2, "both physical originals remain");
 }
 
 /// The independent oracle treats a missing year just like a missing capture time.
@@ -208,7 +211,7 @@ fn only_new_journals_start_with_pairs_enabled() {
         format!(r#"{{"format":"{}","version":{},"seq":0,"catalog":{}}}"#, crate::journal::FORMAT, crate::journal::VERSION, ordinary.to_snapshot());
     Store::write_atomic(&mut legacy, "catalog.snap", snapshot.as_bytes()).unwrap();
     let (_, reopened, report) = Journal::open(Box::new(legacy)).unwrap();
-    assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to regroup");
+    assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to widen gestures");
 }
 
 /// Both the journal replay and the compacted catalog must retain an explicit library choice.

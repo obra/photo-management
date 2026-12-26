@@ -191,6 +191,8 @@ fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
     app.run("library.pairs", json!({"on":false})).unwrap();
     assert!(super::source_mismatch(&app));
     app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+    assert!(super::source_mismatch(&app), "returning to Cull never silently replaces the run");
+    app.run("view.cull", json!({"sourceOnly":true,"restart":true})).unwrap();
     assert!(!super::source_mismatch(&app));
 }
 
