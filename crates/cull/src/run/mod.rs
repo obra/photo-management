@@ -431,6 +431,9 @@ impl Run {
 
     /// Puts a photo on the stage; a renderer-driven run observes it only after acknowledgment.
     fn stage(&mut self, pos: usize) -> Moved {
+        if pos >= self.stops.photos() {
+            return Moved::Edge;
+        }
         let stop = self.stops.stop_at(pos);
         self.place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
         if !self.observed_only {
