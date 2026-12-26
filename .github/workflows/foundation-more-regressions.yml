@@ -84,6 +84,8 @@ jobs:
           case "$SUITE" in
             engine)
               run_exact walk::tests::a_stream_follows_a_link_out_once_and_no_loop -p lightcraft-engine --lib
+              run_exact walk::tests::overlapping_external_links_visit_each_canonical_folder_in_sorted_depth_first_order -p lightcraft-engine --lib
+              run_exact walk::tests::external_tree_alias_does_not_reenter_excluded_descendant -p lightcraft-engine --lib
               ;;
             ui)
               run_exact render::thumbnail_tests::a_failed_thumbnail_is_retried_only_when_its_photo_changes -p lightcraft-ui-egui --lib
