@@ -29,6 +29,61 @@ fn survey_photos_keep_visible_order_then_hidden_selection_order() {
     assert_eq!(crate::panels::compare::survey_photos(&mut app), [ids[1], ids[3], ids[0]]);
 }
 
+#[test]
+fn compare_and_survey_gestures_target_the_visible_exposure_not_its_hidden_original() {
+    use lightcraft_catalog::{Flag, MediaKind, Op, Photo, PhotoId, Source};
+    let lib = SyntheticLibrary::with_photos("visible-exposure-compare", 2);
+    let mut app = lib.app();
+    let other = app.session.visible_cloned()[0];
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p
+    };
+    app.session.catalog.apply(Op::Batch { ops: vec![
+        Op::AddPhoto { photo: Box::new(make(raw, "COMPARE.NEF", "NEF", MediaKind::Raw)) },
+        Op::AddPhoto { photo: Box::new(make(jpeg, "COMPARE.JPG", "JPEG", MediaKind::Image)) },
+    ] }).unwrap();
+    assert!(!app.session.catalog.settings().pairs);
+    app.ui.auto_advance = false;
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let select_hidden = |h: &mut Headless| {
+        h.app.run("library.select", json!({"ids":[raw.0,jpeg.0,other.0],"active":jpeg.0})).unwrap();
+    };
+    let rate = |h: &Headless, id: PhotoId| h.app.session.catalog.photo(id).unwrap().rating;
+    let flag = |h: &Headless, id: PhotoId| h.app.session.catalog.photo(id).unwrap().flag;
+    select_hidden(&mut h);
+    h.app.run("lens.compare", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(raw));
+    assert_eq!(h.app.session.selected(), [raw, other]);
+    assert!(h.app.ui.compare.is_some_and(|(a,b)| [a,b].contains(&raw.0) && ![a,b].contains(&jpeg.0)));
+    assert_eq!(h.request("ui.key", json!({"key":"3"}), T)["ok"], true);
+    assert_eq!((rate(&h, raw), rate(&h, jpeg)), (3,0));
+    crate::menubar::run_item(&mut h.app, "photo.rate", json!({"id":jpeg.0,"rating":4})).unwrap();
+    assert_eq!((rate(&h, raw), rate(&h, jpeg)), (3,4), "an explicitly named physical member stays exact");
+    crate::panels::compare::swap(&mut h.app).unwrap();
+    assert_eq!(h.app.session.active(), Some(raw));
+
+    h.app.run("lens.grid", json!({})).unwrap();
+    select_hidden(&mut h);
+    h.app.run("view.survey", json!({})).unwrap();
+    assert_eq!(h.app.session.active(), Some(raw));
+    assert_eq!(h.app.session.selected(), [raw, other]);
+    assert_eq!(h.request("ui.key", json!({"key":"X"}), T)["ok"], true);
+    assert_eq!((flag(&h, raw), flag(&h, jpeg)), (Flag::Reject,Flag::None));
+    // A Control/Command that names a companion but is then displayed in the
+    // grouped Survey must not create a second tile or make X re-add a group.
+    select_hidden(&mut h);
+    assert_eq!(h.app.session.selected(), [raw,other]);
+    h.app.run("library.select", json!({"ids":[raw.0],"mode":"toggle"})).unwrap();
+    assert_eq!(crate::panels::compare::survey_photos(&mut h.app), [other]);
+    assert_eq!(flag(&h, jpeg), Flag::None);
+}
+
 /// In Compare, the photo the Edit panel and the rating keys act on is always one of the two on
 /// screen: a filmstrip click must not leave the pair showing while a third photo becomes active.
 #[test]
