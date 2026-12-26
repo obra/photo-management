@@ -572,10 +572,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     } else if app.cull_view.mode == Mode::Board {
         board::show(app, ui);
     } else {
-        egui::Panel::bottom("cull-bottom")
-            .exact_size(if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 })
-            .frame(frame)
-            .show(ui, |ui| bottom(app, ui, &s));
+        let base_dock = if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 };
+        // Only a paired exposure adds a dock row. Budget its actual small-text
+        // height and the inter-row gap rather than clipping the progress/actions.
+        let companion_row = if companion_decisions(app, PhotoId(s.target.photo)).is_some() {
+            ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0
+        } else {
+            0.0
+        };
+        egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
         // windows, reducing the actual canvas to roughly half the window.
@@ -1035,9 +1040,10 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     stop_strip(app, ui, s);
     if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
         let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
-        ui.label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label })).on_hover_text(tr(
+        let response = ui.label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label })).on_hover_text(tr(
             "Both originals are retained. Mixed file decisions are not changed automatically; review details in Reads or ungroup in Settings.",
         ));
+        crate::widgets::register_response("cull:companions", response.rect, &response);
     }
     ui.horizontal(|ui| {
         let keep = if s.bracket { "Keep bracket" } else { "Keep" };

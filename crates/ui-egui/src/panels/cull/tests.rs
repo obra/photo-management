@@ -494,31 +494,40 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
     let lib = SyntheticLibrary::new("cull-compact-paired");
     let mut app = lib.app();
+    let unpaired = app.session.visible_cloned()[0];
     let dir = lib.paths()[0].parent().unwrap();
     let raw = app.session.catalog.alloc_photo_id();
     let jpeg = app.session.catalog.alloc_photo_id();
     let make = |id, name: &str, format, kind, flag| {
-        let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
         p.kind = kind;
         p.captured = Some("2026-01-01T11:00:00".into());
         p.flag = flag;
         p
     };
-    app.session.catalog.apply(Op::Batch { ops: vec![
-        Op::AddPhoto { photo: Box::new(make(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
-        Op::AddPhoto { photo: Box::new(make(jpeg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
-    ] }).unwrap();
+    app.session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
     app.run("library.pairs", json!({"on":true})).unwrap();
     assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
     let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
-    h.app.run("view.cull", json!({"ids":[raw.0,jpeg.0]})).unwrap();
+    h.app.run("view.cull", json!({"ids":[raw.0,jpeg.0,unpaired.0]})).unwrap();
     key(&mut h, "Enter");
     super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
     super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
-    for (reads, hints) in [(true,false), (true,true), (false,false), (false,true)] {
+    for (reads, hints) in [(true, false), (true, true), (false, false), (false, true)] {
         h.app.cull_view.reads = reads;
         h.app.cull_view.hints = hints;
-        for _ in 0..4 { h.step(); }
+        for _ in 0..4 {
+            h.step();
+        }
         let stage = h.app.canvas_rect.expect("Cull stage is laid out");
         assert!(stage.width() >= 1025.0 * 0.55, "stage {stage:?}");
         assert!(h.painted_text().iter().any(|s| s.contains("Mixed decisions")));
