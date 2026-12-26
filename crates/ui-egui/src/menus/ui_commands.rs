@@ -325,6 +325,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
     // {id?, path?}: the active photo unless `id` names one; asks for the file unless `path` gives it
     ("photo.locate", "Locate Missing File…", None, ""),
+    ("photo.locateGroup", "Review Shared Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),

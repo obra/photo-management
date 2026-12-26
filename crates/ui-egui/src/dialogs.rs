@@ -20,6 +20,7 @@ mod save_effect;
 
 pub(crate) use confirm::album_entries;
 pub use confirm::confirm_dialog;
+pub(crate) mod relink_group;
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -257,6 +258,7 @@ pub(crate) fn prepare(app: &LightcraftApp, ui: &mut egui::Ui) {
 fn dialog_width(dlg: &Dialog) -> f32 {
     match dlg {
         Dialog::Archive => 760.0,
+        Dialog::RelinkGroup { .. } => 580.0,
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
@@ -877,6 +879,7 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
 fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
     match dlg {
         Dialog::Archive => "Archive",
+        Dialog::RelinkGroup { .. } => "Review Shared Missing File",
         Dialog::TextPrompt { title, .. } => title.as_str(),
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
         Dialog::NewAlbum { .. } => "Create Album",
@@ -984,6 +987,7 @@ fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
+        Dialog::RelinkGroup { selected, .. } => photos_ok_label("Relink", selected.len()),
         Dialog::Export { photos, .. } => {
             photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len()))
         }
@@ -1017,7 +1021,7 @@ fn import_ok_label(opts: &crate::import::ImportDialog) -> String {
 fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'static str {
     match dlg {
         // worded with a count or by the SAM state: `ok_label` builds them
-        Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } => "",
+        Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } | Dialog::RelinkGroup { .. } => "",
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
         Dialog::SlideshowExport { .. } => "Export…",
@@ -1095,6 +1099,9 @@ fn sam_ok_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 /// Whether the confirm button works: installing waits for the licence to be accepted (and Synchronize waits for the
 /// scan), a rename waits for its conflicts to be settled, smart-album rules that can't mean anything wait to be fixed.
 fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
+    if matches!(dlg, Dialog::RelinkGroup { .. }) {
+        return relink_group::can_apply(app, dlg);
+    }
     if smart_album_conflict(app, dlg).is_some() {
         return false;
     }
@@ -1133,6 +1140,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
         // start: Download again or Not Now)
+        Err(_) if matches!(dlg, Dialog::RelinkGroup { .. }) => {}
+        Ok(r) if matches!(dlg, Dialog::RelinkGroup { .. }) => {
+            let n = r["ids"].as_array().map_or(0, Vec::len);
+            app.toast(ctx, crate::i18n::tr_format!("Relinked {n} catalog records", n = n));
+            closed = true;
+        }
         Err(e)
             if matches!(
                 dlg,
@@ -1673,6 +1686,13 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 pub(crate) fn confirm_open_dialog(app: &mut LightcraftApp, dlg: &mut Dialog) -> Result<serde_json::Value, String> {
     let before = app.session.commits();
     let result = confirm_dialog(app, dlg);
+    if let Err(e) = &result
+        && let Dialog::RelinkGroup { selected, error, .. } = dlg
+        && !selected.is_empty()
+    {
+        selected.clear();
+        *error = Some(e.clone());
+    }
     if result.is_err()
         && app.session.commits() != before
         && app.session.unsaved().is_some()
@@ -2566,6 +2586,7 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
 fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_max: f32, confirm: &mut bool, close: &mut bool, dlg: &mut Dialog) {
     match dlg {
         Dialog::Archive => crate::archive_ui::body(app, ui, body_max),
+        Dialog::RelinkGroup { .. } => relink_group::body(app, ui, dlg, body_max),
         Dialog::AutoStack { .. } => auto_stack_body(app, ui, t, dlg),
         Dialog::Cull { .. } => cull_body(app, ui, t, dlg),
         Dialog::WhatsNew => whats_new_body(ui, t, dlg),
