@@ -247,3 +247,29 @@ fn proof_shoot_keyboard_walk_and_screenshots() {
     proof_shot(&mut h, "cull-07-backlog-1100-scale2");
     h.app.session.close_library().unwrap();
 }
+
+/// The photo stage owns the middle: the actual accessible primary controls
+/// live beneath it, remain clickable at compact width and don't bypass the
+/// engine's observation guard.
+#[test]
+fn pointer_keep_and_skip_live_in_the_dock_below_the_photo() {
+    let lib = SyntheticLibrary::with_photos("cull-darkroom-dock", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1024.0, 720.0], 1.0);
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    for _ in 0..4 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.cull_view.armed.is_some(), "unread Keep must arm rather than decide");
+    let r = h.request("ui.clickWidget", json!({"id":"cull:skip"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.cull_view.armed.is_none(), "Skip disarms a pending Keep");
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
