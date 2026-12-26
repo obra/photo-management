@@ -25,6 +25,7 @@ pub struct CullRun {
     /// Live catalog partition generation last compared to this run.
     stack_updates: Option<(u64, bool)>,
     stack_updates_checked: Option<web_time::Instant>,
+    stack_updates_waiting_looks: Option<u64>,
     pub(crate) revision: u64,
     pub(crate) plain: bool,
     pub(crate) source: String,
@@ -120,13 +121,16 @@ impl CullRun {
         if self.refresh_stacks_problem().is_some() {
             self.stack_updates = None;
             self.stack_updates_checked = None;
+            self.stack_updates_waiting_looks = None;
             return false;
         }
         if self.stack_updates_ready() {
             return false;
         }
         let generation = catalog.stops_generation();
-        if self.stack_updates.is_some_and(|(known, _)| known == generation) {
+        if self.stack_updates.is_some_and(|(known, _)| known == generation)
+            && self.stack_updates_waiting_looks.is_none_or(|known| known == catalog.look_hash_revision())
+        {
             return false;
         }
         // Catalog generation changes can arrive in bursts while measurements
@@ -143,7 +147,9 @@ impl CullRun {
         let live = catalog.stops().restrict_to(self.frozen.all());
         // restrict_to can omit an id that has become a hidden RAW+JPEG
         // companion even while the record remains in the library.
-        let changed = live.all().len() == self.frozen.all().len() && !same_partition(&live, self.run.stops());
+        let waiting = would_split_unmeasured_lookalikes(catalog, self.run.stops(), &live);
+        self.stack_updates_waiting_looks = waiting.then(|| catalog.look_hash_revision());
+        let changed = !waiting && live.all().len() == self.frozen.all().len() && !same_partition(&live, self.run.stops());
         self.stack_updates = Some((generation, changed));
         self.stack_updates_checked = Some(web_time::Instant::now());
         false
@@ -183,6 +189,7 @@ impl CullRun {
         self.frozen = stops;
         self.stack_updates = None;
         self.stack_updates_checked = None;
+        self.stack_updates_waiting_looks = None;
         self.board = None;
         self.taste_input = None;
         self.presented.clear();
@@ -222,6 +229,31 @@ impl CullRun {
             board.refresh(&self.run);
         }
     }
+}
+
+/// A previous measured look-alike group must not split merely because the
+/// live catalog has not yet loaded its evidence (notably after reopening).
+fn would_split_unmeasured_lookalikes(catalog: &Catalog, old: &Stops, new: &Stops) -> bool {
+    (0..old.len()).any(|i| {
+        if old.why(i) != lightcraft_cull::stops::Why::LookAlike {
+            return false;
+        }
+        let frames = old.frames(i);
+        let Some(first) = frames.first().and_then(|&key| new.stop_of(key)) else { return true };
+        if frames.iter().all(|&key| new.stop_of(key) == Some(first)) {
+            return false; // preserves this group, possibly merging more frames
+        }
+        // A filtered frozen source can have been grouped via an excluded
+        // frame. Include still-live excluded leads in the necessary evidence.
+        let relevant: Vec<_> = frames
+            .iter()
+            .copied()
+            .chain(old.left_out(i))
+            .map(PhotoId)
+            .filter(|&id| catalog.photo(id).is_some_and(|photo| photo.in_library()) && catalog.shown_for(id) == id)
+            .collect();
+        !catalog.has_look_hashes(relevant)
+    })
 }
 
 fn same_partition(a: &Stops, b: &Stops) -> bool {
@@ -353,6 +385,7 @@ impl Session {
             frozen: Arc::new(stops.clone()),
             stack_updates: Some((self.catalog.stops_generation(), false)),
             stack_updates_checked: Some(web_time::Instant::now()),
+            stack_updates_waiting_looks: None,
             run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
             revision: self.catalog.revision,
             plain: false,
@@ -437,6 +470,7 @@ impl Session {
             frozen,
             stack_updates: None,
             stack_updates_checked: None,
+            stack_updates_waiting_looks: None,
             revision: self.catalog.revision,
             plain,
             writer,
@@ -698,11 +732,19 @@ impl Session {
         if after.all().len() != cull.frozen.all().len() {
             return Err(crate::EngineError::Other("Stack membership changed; start a new Cull run to adopt the new RAW+JPEG grouping".into()));
         }
+        if would_split_unmeasured_lookalikes(&self.catalog, cull.run.stops(), &after) {
+            // Clear a previously latched offer if a later invalidation made
+            // it unsafe. Wait until relevant fingerprints are available.
+            cull.stack_updates = Some((self.catalog.stops_generation(), false));
+            cull.stack_updates_waiting_looks = Some(self.catalog.look_hash_revision());
+            return Err(crate::EngineError::Other("Wait for photo analysis before refreshing previously discovered stacks".into()));
+        }
         if !same_partition(&after, cull.run.stops()) {
             cull.set_partition(Arc::new(after), &self.catalog);
         }
         cull.stack_updates = Some((self.catalog.stops_generation(), false));
         cull.stack_updates_checked = Some(web_time::Instant::now());
+        cull.stack_updates_waiting_looks = None;
         Ok(())
     }
 
