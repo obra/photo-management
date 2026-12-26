@@ -2176,6 +2176,27 @@ impl Session {
         if quarantine_path(&resolved) {
             return Err(EngineError::Other("automatic XMP cannot write in archive quarantine".into()));
         }
+        #[cfg(target_os = "linux")]
+        crate::archive::cleanup::execution::guard_xmp_path(self, &resolved)?;
+        // A Linux pilot library may later be opened on another platform; only
+        // Linux can prove the receipt's native identity, so refuse such work there.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk && resolved.starts_with(l.dir.join("Originals"))) {
+            let shelf = lib.dir.join(crate::archive::cleanup::DIRECTORY);
+            match std::fs::symlink_metadata(&shelf) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(EngineError::Other(e.to_string())),
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                    for (i, entry) in std::fs::read_dir(&shelf).map_err(|e| EngineError::Other(e.to_string()))?.enumerate() {
+                        let name = entry.map_err(|e| EngineError::Other(e.to_string()))?.file_name();
+                        if i >= 4096 || name.to_string_lossy().ends_with(".receipt.json") {
+                            return Err(EngineError::Other("automatic XMP requires Linux cleanup receipt review for this managed library".into()));
+                        }
+                    }
+                }
+                Ok(_) => return Err(EngineError::Other("automatic XMP cannot qualify the cleanup folder".into())),
+            }
+        }
         let facts = std::fs::metadata(&resolved).map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
         let modified =
             facts.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|t| i64::try_from(t.as_millis()).ok());

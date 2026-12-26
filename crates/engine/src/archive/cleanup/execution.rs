@@ -235,12 +235,14 @@ impl Opened {
     }
 }
 fn ready(s: &mut Session) -> Result<()> {
-    if s.trash_busy.load(std::sync::atomic::Ordering::Relaxed)
+    if s.interaction.is_some()
+        || s.trash_busy.load(std::sync::atomic::Ordering::Relaxed)
         || s.archive_verify.is_some()
         || s.activity.any_of(&["import", "ingest", "move", "sync", "trash", "saveMetadata", "lightroom", "reload", "readMetadata", "findMissing"])
     {
         return Err(err("finish current file work before cleanup"));
     }
+    s.persist()?;
     s.flush_log()?;
     if s.unsaved().is_some() {
         return Err(err("save catalog before cleanup"));
@@ -294,6 +296,9 @@ fn check_references(f: &Value, fact: &Fact) -> Result<()> {
     let refs = f["references"].as_array().filter(|r| !r.is_empty()).ok_or_else(|| err("missing references"))?;
     let reject = serde_json::to_value(lightcraft_catalog::Flag::Reject).map_err(err)?;
     for r in refs {
+        if !r["xmpPending"].is_null() {
+            return Err(err("automatic XMP request is pending; resolve the mirror before preparing quarantine"));
+        }
         if r["selected"] != true
             || r["flag"] != reject
             || r["size"].as_u64() != Some(fact.length)
@@ -527,6 +532,59 @@ pub(crate) fn put_back(s: &mut Session, key: &str) -> Result<Value> {
     }
     Ok(result_after(s, &at, &r, &q, failure))
 }
+/// A receipt whose file is still quarantined (or whose location is uncertain)
+/// is an explicit veto on automatic XMP. A replacement at the old spelling
+/// must not be mistaken for a restored original. This is a read-only bounded
+/// check of exact receipt entries under the same pinned native library lock.
+/// Historical receipts can conservatively refuse a subsequently replaced file;
+/// the pilot does not guess whether it is safe to retire such evidence.
+pub(crate) fn guard_xmp_path(s: &Session, source_path: &Path) -> Result<()> {
+    let Some(lib) = s.library.as_ref().filter(|l| l.on_disk) else { return Ok(()) };
+    if !source_path.starts_with(lib.dir.join("Originals")) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(lib.dir.join(DIRECTORY)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(e)),
+        Ok(_) => (),
+    }
+    let at = Opened::new(s)?;
+    let mut entries = rustix::fs::Dir::read_from(&at.shelf).map_err(err)?;
+    let (mut names, mut receipts, mut bytes) = (0usize, 0usize, 0u64);
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(err)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names += 1;
+        if names > ALIAS_LIMIT {
+            return Err(err("automatic XMP cannot qualify an over-budget cleanup shelf"));
+        }
+        let Some(key) = name.strip_suffix(b".receipt.json") else { continue };
+        let key = std::str::from_utf8(key).map_err(err)?;
+        id(key)?;
+        receipts += 1;
+        if receipts > LIMIT {
+            return Err(err("automatic XMP cannot qualify more than 128 cleanup receipts"));
+        }
+        for name in [format!("{key}.receipt.json"), format!("{key}.prepared.json")] {
+            let f = regular(&at.shelf, &name)?.ok_or_else(|| err("cleanup receipt evidence absent"))?;
+            bytes = bytes.checked_add(f.metadata().map_err(err)?.len()).ok_or_else(|| err("cleanup receipt size overflow"))?;
+            if bytes > MAX {
+                return Err(err("automatic XMP cannot qualify more than 16 MiB of cleanup receipt evidence"));
+            }
+        }
+        let (r, q) = at.receipt(key)?;
+        for e in r.plan.entries.iter().filter(|entry| entry.source == source_path) {
+            if regular(&q, &e.dest)?.is_some() || source(e, false).is_err() {
+                return Err(err(format!("automatic XMP blocked by cleanup receipt {key}; put back the exact original or review the receipt")));
+            }
+        }
+    }
+    at.check(s)
+}
+
 pub(crate) fn receipts(s: &Session) -> Result<Value> {
     let store = super::locked_store(s)?;
     match std::fs::symlink_metadata(store.dir().join(DIRECTORY)) {
