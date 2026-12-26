@@ -526,8 +526,10 @@ impl Session {
             match pending.finish(self) {
                 Ok(changed) => {
                     polled.changed |= changed > 0;
-                    if self.xmp.auto_write {
-                        self.auto_write_sidecars_since(log_start);
+                    if self.xmp.auto_write
+                        && let Err(e) = self.auto_write_sidecars_since(log_start)
+                    {
+                        polled.messages.push(e.to_string());
                     }
                     if let Err(e) = self.persist() {
                         polled.messages.push(e.to_string());

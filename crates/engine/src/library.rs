@@ -1254,6 +1254,7 @@ impl Session {
                 }
                 self.catalog = Catalog::new();
                 self.pending_log.clear();
+                self.xmp_log_staged = 0;
                 self.undo.clear();
                 self.redo.clear();
                 self.cull_run = None;
@@ -1479,13 +1480,23 @@ impl Session {
             return Ok(None);
         }
         self.retry_unsaved_sidecars();
+        // A retry may have appended receipts (and profile bookkeeping) since
+        // save_before_switch. Persist them before adoption clears the old log.
+        // If persistence fails, keep the old library open; its mirror request
+        // remains recoverable even if its sidecar write already succeeded.
+        if self.library.is_some() && !self.pending_log.is_empty() {
+            self.persist()?;
+            self.flush_log()?;
+        }
         if self.unsaved_sidecars.is_empty() {
             return Ok(None);
         }
-        self.unsaved_sidecars.clear();
+        // A persistent library's intents remain in its catalog for reopen. Clear
+        // the process-local index only after adoption succeeds, when the new
+        // catalog and preferences rebuild it.
         Ok(Some(LibraryWarning {
             kind: LibraryWarningKind::Sidecars,
-            text: "Some XMP sidecars in the previous library could not be written. Reopen that library and use Save Metadata to File when the folder is writable.".into(),
+            text: "Some XMP sidecars in the previous library could not be written. Reopen that library to retry when the folder is writable.".into(),
         }))
     }
 
@@ -1632,6 +1643,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.xmp_log_staged = 0;
         self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
@@ -1653,6 +1665,9 @@ impl Session {
         // preferences
         let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
         self.xmp = prefs.xmp;
+        // Rebuild the library-local retry queue only from this catalog's durable intents.
+        // A disabled preference never dispatches older work.
+        self.unsaved_sidecars = if self.xmp.auto_write { self.catalog.pending_xmp().map(|(id, _)| id).collect() } else { Default::default() };
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
@@ -1911,7 +1926,9 @@ impl Session {
         }
         // not run through a command, so the sidecars are written here, as after a command
         if self.xmp.auto_write && self.pending_log.len() > log_start {
-            self.auto_write_sidecars_since(log_start);
+            if let Err(e) = self.auto_write_sidecars_since(log_start) {
+                log::warn!("split keywords XMP: {e}");
+            }
         }
         n
     }
@@ -1966,6 +1983,7 @@ impl Session {
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
             self.pending_log.clear();
+            self.xmp_log_staged = 0;
             lib.last_error = None;
         }
         poll_compaction(lib);
@@ -2184,6 +2202,7 @@ impl Session {
             // the snapshot holds the queued ops: they are saved, never append them again
             log::info!("library: {unlogged} queued change(s) saved in the closing snapshot");
             self.pending_log.clear();
+            self.xmp_log_staged = 0;
             lib.unsaved_error = None;
             lib.retry_at = None;
             lib.snapshot_retry_at = None;
