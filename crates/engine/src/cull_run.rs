@@ -180,7 +180,9 @@ impl CullRun {
         }
         // Compare only members of this frozen source, not global stack totals.
         let live = catalog.stops().restrict_to(self.frozen.all());
-        let changed = !same_partition(&live, self.run.stops());
+        // restrict_to can omit an id that has become a hidden RAW+JPEG
+        // companion even while the record remains in the library.
+        let changed = live.all().len() == self.frozen.all().len() && !same_partition(&live, self.run.stops());
         self.stack_updates = Some((generation, changed));
         self.stack_updates_checked = Some(web_time::Instant::now());
         false
@@ -758,16 +760,23 @@ impl Session {
 
     /// Explicitly adopt newly discovered stack boundaries without touching any
     /// catalog decisions or extending the current run's frozen source membership.
-    pub(crate) fn refresh_cull_stacks(&mut self) {
-        let Some(cull) = &mut self.cull_run else { return };
+    pub(crate) fn refresh_cull_stacks(&mut self) -> Result<()> {
+        let Some(cull) = &mut self.cull_run else { return Ok(()) };
         // Revalidate an announced update at click time: the live grouping
         // might have returned to the frozen partition in a later survey batch.
         let after = self.catalog.stops().restrict_to(cull.frozen.all());
+        // restrict_to yields only the supplied keys, without duplicates.
+        // An exact length match therefore proves unchanged membership. A
+        // late companion can hide a JPEG without removing its catalog row.
+        if after.all().len() != cull.frozen.all().len() {
+            return Err(crate::EngineError::Other("Stack membership changed; start a new Cull run to adopt the new RAW+JPEG grouping".into()));
+        }
         if !same_partition(&after, cull.run.stops()) {
             cull.set_partition(Arc::new(after), &self.catalog);
         }
         cull.stack_updates = Some((self.catalog.stops_generation(), false));
         cull.stack_updates_checked = Some(web_time::Instant::now());
+        Ok(())
     }
 
     pub(crate) fn cull_restack(&mut self) {
