@@ -3,13 +3,14 @@
 //!
 //! ```text
 //! cargo run --release -p lightcraft-catalog --example archive_bench -- <new scratch dir> [photos=1000000] [own-wb] [queries]
+//! archive_bench <unused new path> [photos=1000000] mutations
 //! archive_bench <scratch dir> open
 //! archive_bench <new scratch dir> legacy-create [photos=1000000]
 //! archive_bench <scratch dir> legacy-upgrade
 //! ```
 //!
 //! The full benchmark creates a new scratch directory and removes it on completion; it refuses an existing directory.
-//! `queries` leaves out saving and opening and does not touch the named directory. Prints one
+//! `queries` and `mutations` leave out saving and opening and do not touch the named directory. Prints one
 //! `bench <name> <wall ms> <thread ms>` line per measurement and
 //! `mem <name> <MB>` lines (Linux: resident set), so a script can compare runs. The library is opened
 //! in a program of its own (this one again, with `open` for the photos), which says how much memory that took
@@ -280,15 +281,24 @@ fn main() -> Res<()> {
     let n: u64 = photos.map_or(Ok(1_000_000), |a| a.parse())?;
     let mut own_wb = false;
     let mut only_queries = false;
+    let mut mutation_breakdown = false;
     for mode in args {
         match mode.as_str() {
             "own-wb" => own_wb = true,
             "queries" => only_queries = true,
+            "mutations" => mutation_breakdown = true,
             _ => return Err(format!("unknown benchmark mode: {mode}").into()),
         }
     }
     if n == 0 {
         return Err("the benchmark requires at least one photo".into());
+    }
+    if mutation_breakdown {
+        if only_queries || n > 1_000_000 || dir.exists() {
+            return Err("mutations requires an unused path, 1..=1000000 photos and no queries mode".into());
+        }
+        let mut cat = generated(n, own_wb)?;
+        return mutations(&mut cat);
     }
     if only_queries {
         let mut cat = generated(n, own_wb)?;
@@ -366,6 +376,76 @@ fn generated(n: u64, own_wb: bool) -> Res<Catalog> {
     })?;
     mem("built");
     Ok(cat)
+}
+
+/// Disentangle mutation of the live catalog from a held immutable worker
+/// snapshot, list patching, and whole query. Every timed edit actually changes
+/// a flag; no journaling, originals, or per-photo cryptographic work is done.
+/// Only one snapshot is held at a time and no more than 300 edits are batched.
+fn mutations(cat: &mut Catalog) -> Res<()> {
+    let all = Filter::default();
+    let picks = Filter { flag: Some(Flag::Pick), ..Filter::default() };
+    let sort = Sort::default();
+    let mut all_list = once("mutation_all_listing_cold", || Listing::of(cat, all.clone(), sort, false));
+    let selected = mid(all_list.photos())?;
+    // Known initial value so every operation timed below changes actual state.
+    cat.apply(Op::SetFlag { id: selected, flag: Flag::None })?;
+    all_list.refresh(cat, None);
+    let mut pick_list = once("mutation_pick_listing_cold", || Listing::of(cat, picks.clone(), sort, false));
+    mem("mutation_warm");
+
+    once("mutation_apply_unshared", || cat.apply(Op::SetFlag { id: selected, flag: Flag::Pick }))?;
+    once("mutation_patch_unaffected_order", || all_list.refresh(cat, None));
+    once("mutation_patch_pick_insert", || pick_list.refresh(cat, None));
+    assert!(pick_list.photos().contains(&selected));
+
+    // No competing worker required to measure the worst case: keep the immutable
+    // snapshot alive across two edits. First write may copy the map, the second
+    // must not pay that cost again merely because the old worker is still alive.
+    let snapshot = once("mutation_snapshot_clone", || cat.clone());
+    mem("mutation_snapshot_held");
+    once("mutation_apply_first_with_snapshot", || cat.apply(Op::SetFlag { id: selected, flag: Flag::None }))?;
+    mem("mutation_first_write_with_snapshot");
+    assert_eq!(snapshot.photo(selected).ok_or("snapshot missing fixture")?.flag, Flag::Pick);
+    once("mutation_patch_pick_remove_while_snapshot_held", || pick_list.refresh(cat, None));
+    once("mutation_apply_second_with_same_snapshot", || cat.apply(Op::SetFlag { id: selected, flag: Flag::Reject }))?;
+    assert_eq!(snapshot.photo(selected).ok_or("snapshot missing fixture")?.flag, Flag::Pick);
+    once("mutation_drop_snapshot", || drop(snapshot));
+    mem("mutation_snapshot_released");
+    all_list.refresh(cat, None);
+    pick_list.refresh(cat, None);
+
+    let edits = |n: usize, cat: &Catalog| {
+        all_list
+            .photos()
+            .iter()
+            .take(n)
+            .filter_map(|id| {
+                let old = cat.photo(*id)?.flag;
+                Some(Op::SetFlag { id: *id, flag: if old == Flag::Pick { Flag::Reject } else { Flag::Pick } })
+            })
+            .collect::<Vec<_>>()
+    };
+    for n in [20, 300] {
+        let ops = edits(n, cat);
+        if ops.is_empty() {
+            continue;
+        }
+        let count = ops.len();
+        let snapshot = once(&format!("mutation_batch_{count}_snapshot_clone"), || cat.clone());
+        once(&format!("mutation_batch_{count}_with_snapshot_apply"), || cat.apply(Op::Batch { ops }))?;
+        once(&format!("mutation_batch_{count}_snapshot_drop"), || drop(snapshot));
+        once(&format!("mutation_batch_{count}_pick_patch"), || pick_list.refresh(cat, None));
+    }
+    // Re-query a warmed live catalog and an independently cloned worker catalog
+    // separately; these are query CPU timings, not worker scheduling latency.
+    once("mutation_pick_whole_live_query", || cat.query(&picks, &sort));
+    let snapshot = once("mutation_worker_snapshot_clone", || cat.clone());
+    once("mutation_pick_whole_snapshot_query", || snapshot.query(&picks, &sort));
+    once("mutation_worker_snapshot_drop", || drop(snapshot));
+    assert_eq!(pick_list.photos().as_slice(), cat.query(&picks, &sort));
+    mem("mutation_end");
+    Ok(())
 }
 
 /// The first query that needs something worked out, and then the same again.

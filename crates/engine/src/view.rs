@@ -614,3 +614,54 @@ mod shell_source_tests {
         assert!(s.visible().is_empty(), "a conflicting source/filter is genuinely empty");
     }
 }
+
+/// Isolate the ordered selection's allocation/COW/lookup costs from catalog
+/// and listing work. Run deliberately; no library or files are opened.
+/// cargo test --release -p lightcraft-engine --lib selection_mutation_breakdown -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore = "synthetic selection mutation benchmark"]
+fn selection_mutation_breakdown() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let n = std::env::var("BENCH_PHOTOS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1_000_000).clamp(2, 1_000_000);
+    let measure = |name: &str, start: Instant| println!("bench {name} {:.3}ms", start.elapsed().as_secs_f64() * 1000.0);
+    let ids = (1..=n).map(PhotoId).collect();
+    let start = Instant::now();
+    let mut selection = Selection::new(ids, Some(PhotoId(1)));
+    measure("selection_index_build", start);
+
+    let start = Instant::now();
+    for i in 0..10_000 {
+        black_box(selection.contains(PhotoId(i % n + 1)));
+    }
+    measure("selection_contains_10000", start);
+    let start = Instant::now();
+    let held = selection.clone();
+    measure("selection_snapshot_clone", start);
+    let start = Instant::now();
+    // Known index: isolates COW and ordered removal from searching for an ID.
+    let removed = selection.ids.remove(0);
+    measure("selection_remove_first_with_snapshot", start);
+    assert!(held.contains(removed));
+    assert!(!selection.contains(removed));
+    let start = Instant::now();
+    let removed = selection.ids.remove(0);
+    measure("selection_remove_second_with_same_snapshot", start);
+    assert!(held.contains(removed));
+    let start = Instant::now();
+    drop(held);
+    measure("selection_snapshot_drop", start);
+
+    let start = Instant::now();
+    selection.ids.push(PhotoId(n + 1));
+    measure("selection_append_unshared", start);
+    let start = Instant::now();
+    selection.toggle(PhotoId(n + 1));
+    // Toggle includes finding the ordered index, distinct from known-index removal.
+    measure("selection_toggle_tail_unshared", start);
+    let start = Instant::now();
+    selection.ids.retain(|id| id.0.is_multiple_of(2));
+    measure("selection_retain_half", start);
+    assert!(selection.ids.iter().all(|id| id.0.is_multiple_of(2)));
+}
