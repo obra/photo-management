@@ -298,6 +298,8 @@ ILCE-7M3 (26 in the table below, plus two left out as explained under it): a che
 uncompressed raws, apertures from wide open to f/8, plus one textured wall. Tables covered strong barrel (16 mm,
 −690 at the corner), strong pincushion (70 mm, +1161) and the sign change between them.
 
+> **Developer-only diagnostic:** use trusted local fixtures in an isolated environment. This optional Python tool is not included in the desktop/CLI autobuilds. The pinned Pillow dependency has an open [upstream advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) with no patched version identified in the repository alert as of 26 December 2026; this tool reads JPEG EXIF and does not use the affected ImageMath operation. Update the pin when a fix is available.
+
 Method (`tools/sony_distortion_check.py`): LightCraft renders each ARW at full size with the profile correction
 on and off; sub-pixel board corners (Hessian saddle points refined with `cornerSubPix`, kept only where the four
 quadrants alternate, labelled into rows and columns) are matched with the JPEG's by grid position, with the

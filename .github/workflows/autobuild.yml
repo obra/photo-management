@@ -1,0 +1,80 @@
+name: Experimental native autobuilds
+
+# Build artifacts, not releases. No untrusted fork PR or tag trigger.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autobuild-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    if: github.repository == 'obra/photo-management'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            cargo_jobs: '2'
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            cargo_jobs: '1'
+    env:
+      # Exact Rust used by the latest verified Linux proof; update deliberately.
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      CARGO_BUILD_JOBS: ${{ matrix.cargo_jobs }}
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      LIGHTCRAFT_BUILD_SHA: ${{ github.sha }}
+      LIGHTCRAFT_BUILD_CHANNEL: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux native compile dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev libudev-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libglvnd-dev libvulkan1
+      - name: Exact Rust compiler and native target
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup target add --toolchain 1.101.0 ${{ matrix.target }}
+          rustc -Vv
+          cargo -V
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Free workspace disk before build
+        run: python -c "import shutil; print(shutil.disk_usage('.'))"
+      - name: Staging contract tests
+        run: python -m unittest discover -s tools -p test_autobuild.py
+      - name: Build desktop and CLI
+        # No optional HEIF or extra craft-fonts download in the alpha. No private keys.
+        run: cargo build --locked --release --target ${{ matrix.target }} -p lightcraft -p lightcraft-cli
+      - name: Free workspace disk after build attempt
+        if: always()
+        run: python -c "import shutil; print(shutil.disk_usage('.'))"
+      - name: Stage, native smoke and archive
+        run: python tools/autobuild.py --target ${{ matrix.platform }} --binaries target/${{ matrix.target }}/release --out dist/autobuild --source ${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teststrip-alpha-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/autobuild/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
