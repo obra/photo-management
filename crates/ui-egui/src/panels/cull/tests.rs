@@ -610,6 +610,45 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     }
 }
 
+
+#[test]
+fn always_grouped_exposure_files_can_be_inspected_without_changing_cull_decisions() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-inspect-pair");
+    let mut app = lib.app();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p.flag = flag;
+        p
+    };
+    app.session.catalog.apply(Op::Batch { ops: vec![
+        Op::AddPhoto { photo: Box::new(make(raw, "INSPECT.NEF", "NEF", MediaKind::Raw, Flag::None)) },
+        Op::AddPhoto { photo: Box::new(make(jpeg, "INSPECT.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+    ] }).unwrap();
+    assert!(!app.session.catalog.settings().pairs);
+    assert!(app.session.visible().contains(&raw));
+    assert!(!app.session.visible().contains(&jpeg));
+    app.run("view.cull", json!({"ids":[raw.0,jpeg.0]})).unwrap();
+    let serial = app.session.cull_run.as_ref().unwrap().serial;
+    let mut h = Headless::new(app, [1280.0, 850.0], 1.0);
+    key(&mut h, "Enter");
+    let widget = format!("exposure:inspect:{}", jpeg.0);
+    assert!(h.step_until(Duration::from_secs(2), |h| h.app.widgets.iter().any(|(id, _)| id == &widget)));
+    let clicked = h.request("ui.clickWidget", json!({"id":widget}), TIMEOUT);
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert_eq!(h.app.session.active(), Some(jpeg));
+    assert!(!h.app.session.visible().contains(&jpeg), "inspection does not add a grid cell");
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::None);
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+}
+
 #[test]
 fn common_camera_names_make_an_unambiguous_compact_range() {
     assert_eq!(super::stack_name("DSC_0418.JPG", "DSC_0423.JPG"), "DSC_0418–0423.JPG");

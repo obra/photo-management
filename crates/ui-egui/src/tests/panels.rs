@@ -3507,6 +3507,46 @@ fn deleting_a_photo_asks_first_from_the_key_the_menu_and_the_right_click_menu() 
     assert!(deleted(&h));
 }
 
+
+#[test]
+fn delete_confirmation_refuses_a_same_count_changed_target() {
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    let ids = h.app.session.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    exec(&mut h, "library.select", json!({"ids":[a.0]}));
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    exec(&mut h, "library.select", json!({"ids":[b.0]}));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_ne!(r["ok"], true, "stale confirmation: {r}");
+    assert!(!h.app.session.catalog.photo(a).unwrap().deleted);
+    assert!(!h.app.session.catalog.photo(b).unwrap().deleted);
+}
+
+#[test]
+fn delete_confirmation_refuses_a_late_companion_even_when_selection_folds() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let mut h = demo([1400.0, 900.0], json!({"view":"photoGrid"}));
+    h.app.run("library.pairs", json!({"on":false})).unwrap();
+    let jpeg = h.app.session.catalog.alloc_photo_id();
+    let raw = h.app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind| {
+        let mut photo = Photo::new(id, Source::File { path: format!("/synthetic/{name}") }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        photo.kind = kind;
+        photo.captured = Some("2026-01-01T11:00:00".into());
+        photo
+    };
+    h.app.session.commit("JPEG first", Op::AddPhoto { photo: Box::new(make(jpeg, "PAIR.JPG", "JPEG", MediaKind::Image)) }).unwrap();
+    exec(&mut h, "library.select", json!({"ids":[jpeg.0]}));
+    assert!(crate::menus::confirm_delete(&mut h.app));
+    h.app.session.commit("Matching RAW arrives", Op::AddPhoto { photo: Box::new(make(raw, "PAIR.NEF", "NEF", MediaKind::Raw)) }).unwrap();
+    assert_eq!(h.app.session.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(h.app.session.active(), Some(raw));
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_ne!(r["ok"], true, "the one-file count was unchanged, but the file was not: {r}");
+    assert!(!h.app.session.catalog.photo(raw).unwrap().deleted);
+    assert!(!h.app.session.catalog.photo(jpeg).unwrap().deleted);
+}
+
 /// In Recently Deleted, the Delete key deletes the selected photos permanently, as the menus' Delete
 /// Permanently does there, with "Confirm before moving photos to Recently Deleted" on or off. It used
 /// to ask to move them to Recently Deleted, where they already were, and then do nothing (#4425).
