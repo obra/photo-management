@@ -1275,7 +1275,7 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
             | "photo.decreaseFlag"
     );
     if culling_cmd {
-        crate::panels::compare::target_active(app, &mut params);
+        crate::panels::compare::target_active(app, &mut params)?;
     }
     if id == "photo.delete" && crate::menus::confirm_delete_for(app, &params) {
         return Ok(Value::Null);

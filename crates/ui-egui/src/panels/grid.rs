@@ -1288,7 +1288,9 @@ pub(crate) fn inspect_exposure_file(app: &mut LightcraftApp, ctx: &egui::Context
         return;
     }
     let library = app.session.library_generation();
-    match app.run("library.select", json!({"ids":[member.0],"active":member.0})).and_then(|_| app.run("view.detail", json!({}))) {
+    // Leave Compare/Survey before explicitly selecting a physical member;
+    // their ordinary selection commands deliberately canonicalize aliases.
+    match app.run("view.detail", json!({})).and_then(|_| app.run("library.select", json!({"ids":[member.0],"active":member.0}))) {
         Ok(_) => app.exposure_inspection = Some((library, lead, member)),
         Err(e) => app.toast_error(ctx, e),
     }
@@ -2021,8 +2023,16 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // the menu acts on the selection, which holds the photo it was opened on; only in the pass it opens: a row that
     // moves the selection on (Auto Advance) must not have the menu's closing pass select the photo again
-    if menu_current(ui) && menu_opens_now(ui) && !app.session.selection.contains(id) {
-        let _ = app.run("library.select", json!({"ids": [id.0]}));
+    if menu_current(ui) && menu_opens_now(ui) {
+        if super::compare::culling(app)
+            && let Err(e) = super::compare::canonicalize_exposure_selection(app)
+        {
+            app.toast_error(ui.ctx(), e);
+            return;
+        }
+        if !app.session.selection.contains(id) {
+            let _ = app.run("library.select", json!({"ids": [id.0]}));
+        }
     }
     if Row::new(crate::i18n::tr("Open in Detail")).show(ui) {
         let _ = app.run("view.detail", json!({}));

@@ -416,6 +416,12 @@ impl LightcraftApp {
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
         let view_before = self.ui.view;
+        if id == "library.select"
+            && panels::compare::culling(self)
+            && params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode != "replace")
+        {
+            panels::compare::canonicalize_exposure_selection(self)?;
+        }
         let params = if matches!(
             id,
             "photo.pick"
@@ -437,7 +443,18 @@ impl LightcraftApp {
         } else {
             params
         };
-        let r = self.run_command(id, params);
+        let mut r = self.run_command(id, params);
+        if r.is_ok() && panels::compare::culling(self) && (view_before != self.ui.view || id == "library.select") {
+            match panels::compare::canonicalize_exposure_selection(self) {
+                Err(e) => r = Err(e.into()),
+                Ok(()) if id == "library.select" => {
+                    if let Ok(value) = &mut r {
+                        value["selected"] = serde_json::json!(self.session.selection.ids.len());
+                    }
+                }
+                Ok(()) => {}
+            }
+        }
         // An explicitly inspected companion is an individual Detail image,
         // not a second selected exposure when returning to a library lens.
         if view_before == state::ViewMode::Detail
