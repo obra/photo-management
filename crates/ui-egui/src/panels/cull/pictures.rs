@@ -6,7 +6,7 @@ use lightcraft_engine::survey::{CullPicture, Quality};
 use lightcraft_preview::Hash128;
 use std::collections::{HashMap, HashSet};
 
-use super::{Mode, Snapshot, action, button, command, contextual};
+use super::{Frame, Mode, Snapshot, action, command, contextual};
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
 use serde_json::json;
 
@@ -127,8 +127,11 @@ fn fit(area: Rect, aspect: f32) -> Rect {
 /// or request an original synchronously from a draw pass.
 fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: usize, zoom: bool) -> Option<Painted> {
     let t = Tokens::get(ui.ctx());
-    ui.painter().rect_filled(area, 3.0, t.skeleton);
-    let pic = current(app, ui.ctx(), id, target_px)?;
+    // Letterboxing is the neutral photo canvas rather than a grey placeholder.
+    let Some(pic) = current(app, ui.ctx(), id, target_px) else {
+        ui.painter().rect_filled(area, 6.0, t.skeleton);
+        return None;
+    };
     let ratio = pic.key.width.max(1) as f32 / pic.key.height.max(1) as f32;
     let fitted = fit(area, ratio);
     let (r, uv) = if zoom {
@@ -143,25 +146,84 @@ fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: us
         (fitted, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)))
     };
     let tint = if target_px > 256 && pic.key.quality == 0 { Color32::from_gray(128) } else { Color32::WHITE };
-    ui.painter().image(pic.tex.id(), r, uv, tint);
+    egui::Image::from_texture(&pic.tex).uv(uv).tint(tint).corner_radius(4.0).paint_at(ui, r);
     if app.cull_view.mode == Mode::Stage && target_px > 256 && super::target(app).is_some_and(|target| target.photo == id.0) {
         app.image_rect = Some(r);
         app.loupe_shown = Some((id, "Cull"));
     }
     Some(pic)
 }
-pub(super) fn thumbnail(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, selected: bool, mark: Mark) {
-    let _ = draw(app, ui, id, area.shrink(2.0), 256, false);
+/// Overlay badges sit on the photo plate so both bright and dark images
+/// remain legible, without using the actual image as a contrast guess.
+fn badge(ui: &Ui, point: Pos2, align: egui::Align2, text: &str, color: Color32) {
     let t = Tokens::get(ui.ctx());
-    let color = match mark {
-        Mark::Pick => t.pick,
-        Mark::Reject => t.reject,
-        Mark::None => t.divider,
-    };
-    ui.painter().rect_filled(Rect::from_min_max(pos2(area.left(), area.bottom() - 3.0), area.right_bottom()), 0.0, color);
-    if selected {
-        ui.painter().rect_stroke(area, 3.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(12.0), color);
+    let rect = align.anchor_size(point, galley.size() + vec2(8.0, 4.0));
+    ui.painter().rect_filled(rect, 4.0, t.photo_plate);
+    ui.painter().galley(rect.min + vec2(4.0, 2.0), galley, color);
+}
+pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Frame, selected: bool, standing: Option<f32>) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(area, 6.0, t.canvas);
+    let inner = area.shrink(3.0);
+    let _ = draw(app, ui, PhotoId(frame.id), inner, 256, false);
+    badge(ui, area.left_top() + vec2(6.0, 6.0), egui::Align2::LEFT_TOP, &(frame.index + 1).to_string(), t.photo_text);
+    if frame.best {
+        badge(ui, area.right_top() + vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP, "✦", t.photo_caution);
     }
+    let (decision, color) = match frame.mark {
+        Mark::Pick => ("P", t.photo_include),
+        Mark::Reject => ("X", t.photo_reject),
+        Mark::None if frame.skipped => ("–", t.photo_text_dim),
+        Mark::None => ("", t.photo_text_dim),
+    };
+    let caption = if frame.stars > 0 { format!("{decision}  {}★", frame.stars) } else { decision.to_owned() };
+    if !caption.is_empty() {
+        badge(ui, area.right_bottom() - vec2(6.0, 9.0), egui::Align2::RIGHT_BOTTOM, &caption, color);
+    }
+    // Standing is only a measured, comparable score; flags are not scores.
+    if let Some(score) = standing {
+        let score = score.clamp(0.0, 1.0);
+        let tint = if score >= 0.5 { t.caution.lerp_to_gamma(t.pick, (score - 0.5) * 2.0) } else { t.reject.lerp_to_gamma(t.caution, score * 2.0) };
+        ui.painter().rect_filled(Rect::from_min_max(inner.left_bottom() - vec2(0.0, 4.0), inner.right_bottom()), 2.0, tint);
+    }
+    ui.painter().rect_stroke(
+        area,
+        6.0,
+        egui::Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { t.ring_active } else { t.divider }),
+        egui::StrokeKind::Inside,
+    );
+}
+pub(super) fn stop_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, id: Option<PhotoId>, index: usize, n: usize, selected: bool) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(area, 9.0, if selected { t.cell_selected } else { t.cell });
+    let thumb = Rect::from_min_size(area.left_top() + vec2(4.0, 4.0), vec2(42.0, 36.0));
+    if let Some(id) = id {
+        let _ = draw(app, ui, id, thumb, 256, false);
+    } else {
+        ui.painter().rect_filled(thumb, 4.0, t.skeleton);
+    }
+    let x = thumb.right() + 7.0;
+    ui.painter().text(
+        pos2(x, area.top() + 7.0),
+        egui::Align2::LEFT_TOP,
+        format!("#{index}"),
+        egui::FontId::proportional(if index > 9999 { 10.0 } else { 12.0 }),
+        t.text,
+    );
+    ui.painter().text(
+        pos2(x, area.bottom() - 7.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{n} {}", tr("fr")),
+        egui::FontId::proportional(11.0),
+        t.text_label,
+    );
+    ui.painter().rect_stroke(
+        area,
+        9.0,
+        egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { t.ring_active } else { t.divider }),
+        egui::StrokeKind::Inside,
+    );
 }
 fn label(ui: &Ui, at: Pos2, text: &str) {
     ui.painter().text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(14.0), Tokens::get(ui.ctx()).text);
@@ -200,31 +262,9 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         ui.centered_and_justified(|ui| ui.label(tr("No shown photo. Change what is shown.")));
         return;
     }
-    ui.horizontal(|ui| {
-        if button(ui, "Pick", "Pick this photo (P)") {
-            action(app, "cull.pick", json!({}));
-        }
-        if button(ui, "Reject", "Reject this photo (X)") {
-            action(app, "cull.reject", json!({}));
-        }
-        if button(ui, "Clear", "Clear flag (U)") {
-            action(app, "cull.clear", json!({}));
-        }
-        if button(ui, "Keep", "Keep this, reject undecided siblings (Return)") {
-            super::commit_return(app);
-        }
-        if button(ui, "Skip", "Skip without deciding (Space)") {
-            action(app, "cull.skip", json!({}));
-        }
-        if button(ui, if app.cull_view.zoom { "Fit" } else { "100%" }, "Toggle zoom (Z)") {
-            app.cull_view.armed = None;
-            app.cull_view.zoom = !app.cull_view.zoom;
-        }
-        if button(ui, "Compare", "Compare the stack (C)") {
-            super::mode(app, Mode::Compare);
-        }
-    });
-    let area = ui.available_rect_before_wrap().shrink(8.0);
+    // The stage is intentionally only photograph; decision controls are
+    // in the dock below, outside this clipped photo region.
+    let area = ui.available_rect_before_wrap().shrink(if ui.available_width() < 600.0 { 10.0 } else { 16.0 });
     let mode = app.cull_view.mode;
     let zoom = app.cull_view.zoom;
     let active_ready;
@@ -262,9 +302,6 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
                 ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
             }
-        }
-        if app.cull_view.armed == Some(s.target) {
-            label(ui, area.center() - vec2(0.0, 32.0), tr("Keep armed · waiting for the picture"));
         }
     }
     // Do not acknowledge or commit from a paint attempt. The host's actual

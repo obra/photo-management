@@ -265,6 +265,11 @@ fn pointer_keep_and_skip_live_in_the_dock_below_the_photo() {
     for _ in 0..4 {
         h.step();
     }
+    let stage = h.app.canvas_rect.expect("Cull photo stage");
+    for id in ["cull:keep", "cull:skip", "cull:previous-stop", "cull:next-stop"] {
+        let rect = h.app.widgets.iter().find(|(name, _)| name == id).expect("real dock control").1;
+        assert!(rect.is_positive() && rect.top() >= stage.bottom() && rect.bottom() <= 720.0, "{id} {rect:?} stage {stage:?}");
+    }
     let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.app.cull_view.armed.is_some(), "unread Keep must arm rather than decide");

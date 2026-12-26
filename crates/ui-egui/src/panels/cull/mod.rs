@@ -137,6 +137,7 @@ pub(crate) struct State {
     backlog: Value,
     calendar: calendar::Calendar,
     busy: bool,
+    rail_photo: Option<u64>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -165,6 +166,7 @@ impl Default for State {
             backlog: Value::Null,
             calendar: calendar::Calendar::default(),
             busy: false,
+            rail_photo: None,
         }
     }
 }
@@ -194,6 +196,8 @@ struct Snapshot {
     frames: Vec<Frame>,
     hidden: usize,
     frame_name: String,
+    captured: Option<String>,
+    bracket: bool,
     save_problem: Option<String>,
 }
 #[derive(Clone)]
@@ -246,6 +250,8 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         frames,
         hidden,
         frame_name,
+        captured: all.first().and_then(|id| app.session.catalog.photo(PhotoId(*id))).and_then(|p| p.captured.clone()),
+        bracket: run.stops().why(stop as usize) == lightcraft_cull::stops::Why::Bracket,
         save_problem: cull.save_problem(),
     })
 }
@@ -489,7 +495,7 @@ pub(crate) fn busy(app: &LightcraftApp) -> bool {
 
 /// A bounded strip centered at the current stop, independent of total library size.
 fn strip_window(current: usize, len: usize, width: f32) -> std::ops::Range<usize> {
-    let slots = ((width / 100.0).floor() as usize).clamp(3, 24).min(len);
+    let slots = (((width - 100.0).max(0.0) / 124.0).floor() as usize).clamp(1, 24).min(len);
     let from = current.saturating_sub(slots / 2).min(len.saturating_sub(slots));
     from..from + slots
 }
@@ -547,7 +553,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
-    egui::Panel::top("cull-header").exact_size(44.0).frame(frame).show(ui, |ui| header(app, ui, &s));
+    egui::Panel::top("cull-header").exact_size(if s.save_problem.is_some() { 68.0 } else { 44.0 }).frame(frame).show(ui, |ui| header(app, ui, &s));
     if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
         match app.cull_view.mode {
             Mode::Start => start_card(app, ui, &s),
@@ -558,9 +564,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     } else if app.cull_view.mode == Mode::Board {
         board::show(app, ui);
     } else {
-        egui::Panel::bottom("cull-bottom").exact_size(if app.cull_view.hints { 112.0 } else { 88.0 }).frame(frame).show(ui, |ui| bottom(app, ui, &s));
-        let rail_width = if ui.available_width() < 950.0 { 132.0 } else { 170.0 };
-        let read_width = if ui.available_width() < 950.0 { 210.0 } else { 280.0 };
+        egui::Panel::bottom("cull-bottom")
+            .exact_size(if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 })
+            .frame(frame)
+            .show(ui, |ui| bottom(app, ui, &s));
+        let rail_width = if ui.available_width() < 950.0 { 140.0 } else { 184.0 };
+        let read_width = if ui.available_width() < 950.0 { 220.0 } else { 292.0 };
         egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
         if app.cull_view.reads && ui.available_width() > read_width + 300.0 {
             egui::Panel::right("cull-reads").exact_size(read_width).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
@@ -581,49 +590,110 @@ fn button(ui: &mut Ui, text: &str, tip: &str) -> bool {
     let response = ui.add_sized([text.chars().count() as f32 * 7.5 + 20.0, 28.0], egui::Button::new(tr(text))).on_hover_text(tr(tip));
     release_pointer_focus(&response).clicked()
 }
+/// Quiet, keyboard-aware controls. Register the real response so pointer
+/// automation and accessibility use the same target as a human click.
+fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let (fill, ink, stroke) = if primary { (t.accent, t.on_accent, egui::Stroke::NONE) } else { (t.cell, t.text, egui::Stroke::new(1.0, t.divider)) };
+    let button = egui::Button::new(RichText::new(text).size(13.0).color(ink).strong())
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(6.0)
+        .min_size(vec2(if primary { 122.0 } else { 36.0 }, 30.0));
+    let response = ui.add(button).on_hover_text(tr(tip));
+    crate::widgets::register_response(format!("cull:{id}"), response.rect, &response);
+    release_pointer_focus(&response).clicked()
+}
+fn shortcut(app: &LightcraftApp, id: &str) -> String {
+    let key = crate::shortcuts::binding(&app.ui.settings.keymap, id, keys::default_key(id)).unwrap_or("");
+    match key {
+        "Enter" => "↵",
+        "Space" => "⎵",
+        "Backspace" => "⌫",
+        "Escape" => "Esc",
+        "Left" => "←",
+        "Right" => "→",
+        "Up" => "↑",
+        "Down" => "↓",
+        other => other,
+    }
+    .to_owned()
+}
+fn keyed(app: &LightcraftApp, text: &str, id: &str) -> String {
+    let key = shortcut(app, id);
+    if key.is_empty() { tr(text).to_owned() } else { format!("{}  {}", tr(text), key) }
+}
 fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
     ui.horizontal_centered(|ui| {
-        if button(ui, "Grid", "Back to grid (Esc)") {
+        if control(ui, "back", "‹", "Back to grid (Esc)", false) {
             app.cull_view.mode = Mode::Stage;
             back(app);
         }
-        ui.label(RichText::new(tr("Cull")).color(Tokens::get(ui.ctx()).accent).strong());
-        ui.label(RichText::new(&s.name).strong());
-        ui.separator();
-        ui.monospace(format!("{} / {} {} · {} {}", s.shown, s.counts.photos, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden")));
-        if button(ui, "Board", "Review board (R)") {
-            mode(app, Mode::Board);
-        }
-        if button(ui, "Backlog", "Open backlog") {
-            mode(app, Mode::Backlog);
-        }
+        ui.label(RichText::new(tr("CULL")).color(t.accent).small().strong());
+        let width = (ui.available_width() - 312.0).max(50.0);
+        ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&s.name).size(14.0).strong()).truncate()).on_hover_text(&s.name);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if control(ui, "backlog", tr("Backlog"), "Open backlog", false) {
+                mode(app, Mode::Backlog);
+            }
+            if control(ui, "board", tr("Board"), "Review board (R)", false) {
+                mode(app, Mode::Board);
+            }
+            let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
+            ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
+        });
     });
     if let Some(problem) = &s.save_problem {
-        ui.colored_label(Tokens::get(ui.ctx()).caution, problem);
+        ui.add(egui::Label::new(RichText::new(problem).color(t.caution)).truncate()).on_hover_text(problem);
     }
 }
-fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+
+/// A centered surface with enough room for keyboard and pointer actions,
+/// independent of viewport width. On shorter windows the card scrolls.
+fn card(ui: &mut Ui, max_width: f32, height: f32, contents: impl FnOnce(&mut Ui)) {
+    let t = Tokens::get(ui.ctx());
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(((ui.available_height() - height) / 2.0).max(16.0));
+        ui.vertical_centered(|ui| {
+            let width = (ui.available_width() - 32.0).clamp(160.0, max_width);
+            ui.allocate_ui_with_layout(vec2(width, 0.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                egui::Frame::NONE
+                    .fill(t.chrome)
+                    .stroke(egui::Stroke::new(1.0, t.divider))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 50.0).max(110.0));
+                        ui.vertical_centered(contents);
+                    });
+            });
+        });
+    });
+}
+fn metric(ui: &mut Ui, number: usize, label: &str, color: egui::Color32) {
     ui.vertical_centered(|ui| {
-        ui.add_space(64.0);
-        ui.heading(tr("Ready to cull"));
+        ui.label(RichText::new(number.to_string()).size(30.0).strong().color(color));
+        ui.label(RichText::new(tr(label)).size(12.0).color(Tokens::get(ui.ctx()).text_label));
+    });
+}
+fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    card(ui, 580.0, 380.0, |ui| {
+        ui.label(RichText::new(tr("YOUR NEXT SITTING")).small().strong().color(t.accent));
+        ui.label(RichText::new(tr("Ready to cull")).size(30.0).strong());
+        ui.label(RichText::new(&s.name).color(t.text_label).size(14.0));
+        ui.add_space(16.0);
+        ui.columns(3, |cols| {
+            metric(&mut cols[0], s.counts.photos, "Photos", t.text);
+            metric(&mut cols[1], s.pos.stacks, "Stacks", t.text);
+            metric(&mut cols[2], s.counts.to_go(), "To decide", t.accent);
+        });
         ui.add_space(12.0);
-        ui.label(format!(
-            "{} {} · {} {} · {} {}",
-            s.counts.photos,
-            tr("photos"),
-            s.pos.stacks,
-            tr("stacks"),
-            s.counts.picked + s.counts.rejected,
-            tr("already decided")
-        ));
-        if app.cull_view.resumed {
-            ui.label(tr("Resuming the saved run"));
-            if button(ui, "Start over", "Freeze a fresh run of this source") {
-                let _ = enter(app, &json!({"restart":true}));
-            }
-        }
-        ui.add_space(18.0);
+        ui.separator();
+        ui.label(RichText::new(tr("What to show")).strong());
         scope_controls(app, ui, s);
+        ui.add_space(8.0);
         let mut auto = s.auto;
         if release_pointer_focus(&ui.checkbox(&mut auto, tr("Auto-advance"))).changed() {
             action(app, "cull.option", json!({"autoAdvance":auto}));
@@ -636,9 +706,16 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         if release_pointer_focus(&ui.checkbox(&mut plain, tr("Plain culling (no recommendations)"))).changed() {
             action(app, "cull.option", json!({"plain":plain}));
         }
-        ui.add_space(14.0);
-        if button(ui, "Start culling", "Start culling (Return)") {
+        ui.add_space(12.0);
+        let label = if app.cull_view.resumed { "Resume culling" } else { "Start culling" };
+        if control(ui, "start", &keyed(app, label, "cullView.start"), "Start culling (Return)", true) {
             commit_return(app);
+        }
+        if app.cull_view.resumed {
+            ui.label(RichText::new(tr("Your decisions and place are saved.")).color(t.text_dim).small());
+            if control(ui, "restart", tr("Start over"), "Freeze a fresh run of this source", false) {
+                let _ = enter(app, &json!({"restart":true}));
+            }
         }
     });
 }
@@ -654,7 +731,7 @@ fn scope_name(scope: Scope) -> &'static str {
     }
 }
 fn scope_controls(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for scope in [Scope::All, Scope::Undecided, Scope::Picks, Scope::Rejects] {
             if release_pointer_focus(&ui.selectable_label(s.scope == scope, tr(scope_name(scope)))).clicked() {
                 action(app, "cull.scope", json!({"scope":scope}));
@@ -663,117 +740,250 @@ fn scope_controls(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     });
 }
 fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(50.0);
-        ui.heading(tr("Run complete"));
-        ui.label(format!("{} {}", s.counts.photos, tr("photos in this run")));
-        for (scope, n) in [
-            (Scope::Picks, s.counts.picked),
-            (Scope::Rejects, s.counts.rejected),
-            (Scope::Left, s.counts.undecided),
-            (Scope::Skipped, s.counts.skipped),
-            (Scope::NeverSeen, s.counts.never_seen),
-        ] {
-            if n > 0 && button(ui, &format!("{n} {}", tr(scope_name(scope))), "Review these photos") {
-                app.cull_view.mode = Mode::Stage;
-                action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
+    let t = Tokens::get(ui.ctx());
+    card(ui, 620.0, 350.0, |ui| {
+        ui.label(RichText::new(tr("SITTING COMPLETE")).small().strong().color(t.accent));
+        ui.label(RichText::new(tr("Run complete")).size(30.0).strong());
+        ui.label(RichText::new(format!("{} {}", s.counts.photos, tr("photos in this run"))).color(t.text_label));
+        ui.add_space(16.0);
+        ui.columns(3, |cols| {
+            metric(&mut cols[0], s.counts.picked, "Picked", t.pick);
+            metric(&mut cols[1], s.counts.rejected, "Rejected", t.reject);
+            metric(&mut cols[2], s.counts.to_go(), "Remaining", t.text);
+        });
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(RichText::new(tr("Review decisions")).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (scope, n, key) in [
+                (Scope::Picks, s.counts.picked, "1"),
+                (Scope::Rejects, s.counts.rejected, "2"),
+                (Scope::Left, s.counts.undecided, "3"),
+                (Scope::Skipped, s.counts.skipped, "4"),
+                (Scope::NeverSeen, s.counts.never_seen, "5"),
+            ] {
+                if n > 0 && control(ui, &format!("review-{key}"), &format!("{n} {}  {key}", tr(scope_name(scope))), "Review these photos", false) {
+                    app.cull_view.mode = Mode::Stage;
+                    action(app, "cull.scope", json!({"scope":scope,"fromStart":true}));
+                }
+            }
+        });
+        ui.add_space(16.0);
+        if control(
+            ui,
+            "continue",
+            tr(if s.counts.to_go() > 0 { "Continue undecided" } else { "Back to library" }),
+            "Continue or return to library",
+            true,
+        ) {
+            if s.counts.to_go() > 0 {
+                commit_return(app);
+            } else {
+                back(app);
             }
         }
-        if button(ui, "Backlog", "Choose the next sitting") {
+        if control(ui, "next-sitting", tr("Choose next sitting"), "Open backlog", false) {
             mode(app, Mode::Backlog);
         }
-        if button(ui, "Back to grid", "Return to library") {
+        if s.counts.to_go() > 0 && control(ui, "end-back", tr("Back to grid"), "Return to library", false) {
             back(app);
         }
     });
 }
 fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
-    ui.label(RichText::new(tr("Current stack")).small().strong());
+    let t = Tokens::get(ui.ctx());
+    ui.label(RichText::new(tr("CURRENT STACK")).color(t.text_label).small().strong());
     if let (Some(first), Some(last)) = (s.frames.first(), s.frames.last()) {
-        ui.label(RichText::new(if first.id == last.id { first.name.clone() } else { format!("{} – {}", first.name, last.name) }).monospace().small());
+        let name = if first.id == last.id { first.name.clone() } else { format!("{} – {}", first.name, last.name) };
+        ui.add(egui::Label::new(RichText::new(&name).size(12.0).strong()).truncate()).on_hover_text(name);
     }
-    ui.monospace(format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden")));
+    let time = s.captured.as_deref().and_then(|time| time.get(11..16)).unwrap_or("");
+    ui.label(RichText::new(format!("{} {} · {} {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"), time)).size(11.0).color(t.text_dim));
+    if s.bracket {
+        ui.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    }
+    ui.add_space(5.0);
     if s.frames.is_empty() {
         ui.label(tr("No shown photos in this stack"));
         return;
     }
-    egui::ScrollArea::vertical().id_salt("cull-rail-scroll").show_rows(ui, 100.0, s.frames.len(), |ui, range| {
+    let width = ui.available_width().max(1.0);
+    let height = (width * 0.67).clamp(76.0, 116.0);
+    let mut scroll = egui::ScrollArea::vertical().id_salt("cull-rail-scroll").auto_shrink([false, false]);
+    // Center the current frame when walking by keys, but don't fight a user's
+    // own scroll while the staged photo is unchanged.
+    if app.cull_view.rail_photo != Some(s.target.photo) {
+        app.cull_view.rail_photo = Some(s.target.photo);
+        if let Some(index) = s.frames.iter().position(|f| f.id == s.target.photo) {
+            let row_height = height + ui.spacing().item_spacing.y;
+            scroll = scroll.vertical_scroll_offset((index as f32 * row_height - ui.available_height() * 0.4).max(0.0));
+        }
+    }
+    scroll.show_rows(ui, height, s.frames.len(), |ui, range| {
         for frame in &s.frames[range] {
             let selected = frame.id == s.target.photo;
-            let label = format!(
-                "{} · {} {}{}",
-                frame.index + 1,
-                match frame.mark {
-                    Mark::Pick => "P",
-                    Mark::Reject => "X",
-                    Mark::None =>
-                        if frame.skipped {
-                            "–"
-                        } else {
-                            "·"
-                        },
-                },
-                if frame.best { "★ " } else { "" },
-                if frame.stars > 0 { format!("{}★", frame.stars) } else { String::new() }
-            );
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), egui::Sense::click());
-            pictures::thumbnail(app, ui, PhotoId(frame.id), rect, selected, frame.mark);
-            crate::widgets::announce_cell(&resp, format!("{} {}", label, frame.name), selected);
-            crate::widgets::register(ui, format!("cull:frame:{}", frame.id), rect);
+            let standing = app
+                .cull_view
+                .verdict
+                .as_ref()
+                .filter(|v| {
+                    use lightcraft_reads::Reason;
+                    !v.early
+                        && !s.bracket
+                        && matches!(
+                            v.reason,
+                            Reason::Sharper { .. } | Reason::OthersHaveIssues { .. } | Reason::TooClose { .. } | Reason::FocusMoved { .. }
+                        )
+                })
+                .and_then(|v| v.frames.get(frame.index))
+                .and_then(|f| f.standing)
+                .filter(|v| v.is_finite());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
+            pictures::rail_tile(app, ui, rect, frame, selected, standing);
+            let decision = match frame.mark {
+                Mark::Pick => tr("Picked"),
+                Mark::Reject => tr("Rejected"),
+                Mark::None if frame.skipped => tr("Skipped"),
+                Mark::None => tr("Undecided"),
+            };
+            crate::widgets::announce_cell(&resp, format!("{} · {} · {}", frame.index + 1, frame.name, decision), selected);
+            crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
             if release_pointer_focus(&resp.on_hover_text(&frame.name)).clicked() {
                 action(app, "cull.go", json!({"photo":frame.id}));
             }
-            ui.monospace(label);
         }
     });
 }
-fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let current = s.pos.stop.saturating_sub(1);
     let stops = strip_window(current, s.pos.stops, ui.available_width());
     ui.horizontal(|ui| {
-        if button(ui, "‹", "Previous stop (Left)") {
+        if control(ui, "previous-stop", "‹", "Previous stop (Left)", false) {
             action(app, "cull.previousStop", json!({}));
         }
         for stop in stops {
-            let item = app.session.cull_run.as_ref().and_then(|c| {
+            // Bound the preview search, never request a photo merely because
+            // it is a hidden member of this frozen run.
+            let item = app.session.cull_run.as_ref().map(|c| {
                 let run = c.run();
                 let frames = run.stops().frames(stop);
-                let first = frames.first().copied()?;
-                let mark = run.mark(first).unwrap_or_default();
-                Some((first, frames.len(), mark))
+                let id = run.best(stop as u32).filter(|id| run.shows(*id)).or_else(|| frames.iter().copied().take(128).find(|id| run.shows(*id)));
+                (id, frames.len())
             });
-            if let Some((id, n, mark)) = item {
-                let (rect, resp) = ui.allocate_exact_size(vec2(84.0, 38.0), egui::Sense::click());
-                if n == 1 {
-                    pictures::thumbnail(app, ui, PhotoId(id), rect, stop == current, mark);
-                } else {
-                    let t = Tokens::get(ui.ctx());
-                    ui.painter().rect_filled(rect, 4.0, t.cell);
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{} · {n}", stop + 1),
-                        egui::FontId::monospace(12.0),
-                        if stop == current { t.accent } else { t.text },
-                    );
-                    if stop == current {
-                        ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
-                    }
-                }
+            if let Some((id, n)) = item {
+                let (rect, resp) = ui.allocate_exact_size(vec2(116.0, 44.0), egui::Sense::click());
+                pictures::stop_tile(app, ui, rect, id.map(PhotoId), stop + 1, n, stop == current);
                 crate::widgets::announce_cell(&resp, format!("{} {} · {} {}", tr("Stop"), stop + 1, n, tr("photos")), stop == current);
+                crate::widgets::register_response(format!("cull:stop:{}", stop + 1), rect, &resp);
                 if release_pointer_focus(&resp).clicked() {
                     action(app, "cull.go", json!({"stop":stop}));
                 }
             }
         }
-        if button(ui, "›", "Next stop (Right)") {
+        if control(ui, "next-stop", "›", "Next stop (Right)", false) {
             action(app, "cull.nextStop", json!({}));
         }
     });
-    let done = s.counts.picked + s.counts.rejected;
+}
+fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, primary: bool) {
+    let label = keyed(app, text, id);
+    if control(ui, id.trim_start_matches("cullView."), &label, text, primary) {
+        let _ = keys::run(app, id);
+    }
+}
+fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
+    ui.menu_button(tr("More"), |ui| {
+        for (id, text) in [
+            ("cullView.pick", "Pick"),
+            ("cullView.reject", "Reject"),
+            ("cullView.clear", "Clear flag"),
+            ("cullView.grid", "Stack grid"),
+            ("cullView.compare", "Compare"),
+            ("cullView.ab", "Side by side"),
+            ("cullView.left", "Keep left"),
+            ("cullView.right", "Keep right"),
+            ("cullView.zoom", "Toggle zoom"),
+            ("cullView.nextFace", "Next face"),
+            ("cullView.details", "Photo details"),
+            ("cullView.reads", "Reads panel"),
+            ("cullView.backgroundFaces", "Background faces"),
+            ("cullView.scope", "Change scope"),
+            ("cullView.auto", "Auto-advance"),
+            ("cullView.hints", "Key hints"),
+        ] {
+            if ui.button(keyed(app, text, id)).clicked() {
+                let _ = keys::run(app, id);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(tr("Rating"));
+        ui.horizontal_wrapped(|ui| {
+            for n in 0..=5 {
+                if ui.button(format!("{n}★")).clicked() {
+                    let _ = keys::run(app, &format!("cullView.rate{n}"));
+                    ui.close();
+                }
+            }
+        });
+        ui.label(tr("Colour label"));
+        for (id, text) in [
+            ("cullView.red", "Red"),
+            ("cullView.yellow", "Yellow"),
+            ("cullView.green", "Green"),
+            ("cullView.blue", "Blue"),
+            ("cullView.purple", "Purple"),
+            ("cullView.clearLabel", "Clear label"),
+        ] {
+            if ui.button(keyed(app, text, id)).clicked() {
+                let _ = keys::run(app, id);
+                ui.close();
+            }
+        }
+    });
+}
+fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 5.0;
+    let roomy = ui.available_width() >= 1150.0;
+    stop_strip(app, ui, s);
     ui.horizontal(|ui| {
-        ui.monospace(format!(
-            "{} / {} · {} {} / {} · {} {} / {} · {}",
+        let keep = if s.bracket { "Keep bracket" } else { "Keep" };
+        let armed = app.cull_view.armed == Some(s.target);
+        let label = if armed { tr("Waiting for image").to_owned() } else { keyed(app, keep, "cullView.start") };
+        let tip = if s.bracket {
+            "Keep shown undecided bracket exposures; advance (Return)"
+        } else {
+            "Keep this, reject shown undecided siblings; advance (Return)"
+        };
+        if control(ui, "keep", &label, tip, true) {
+            commit_return(app);
+        }
+        key_control(app, ui, "cullView.skip", "Skip", false);
+        if ui.available_width() > 430.0 {
+            ui.separator();
+            key_control(app, ui, "cullView.pick", "Pick", false);
+            key_control(app, ui, "cullView.reject", "Reject", false);
+            key_control(app, ui, "cullView.clear", "Clear", false);
+            key_control(app, ui, "cullView.compare", "Compare", false);
+            let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
+            key_control(app, ui, "cullView.zoom", zoom, false);
+        }
+        actions_menu(app, ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            key_control(app, ui, "cullView.undo", "Undo", false);
+            if roomy {
+                if let Some(status) = app.cull_view.message.as_deref() {
+                    ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
+                }
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        let done = s.counts.picked + s.counts.rejected;
+        let p = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
+        let pos = format!(
+            "{} / {}   ·   {} {} / {}   ·   {} {} / {}",
             s.pos.photo,
             s.pos.photos,
             tr("Stop"),
@@ -781,30 +991,46 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             s.pos.stops,
             tr("Frame"),
             s.pos.frame,
-            s.pos.frames,
-            s.frame_name
-        ));
-        let p = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
-        ui.add(egui::ProgressBar::new(p).desired_width(80.0).text(format!("{done}/{}", s.counts.photos)));
-        if button(ui, scope_name(s.scope), "Change what is shown (S)") {
-            action(app, "cull.scope", json!({}));
+            s.pos.frames
+        );
+        ui.label(RichText::new(pos).size(12.0).strong());
+        let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(t.accent);
+        ui.add(progress);
+        ui.label(RichText::new(format!("{done}/{} {}", s.counts.photos, tr("decided"))).small().color(t.text_label));
+        if ui.available_width() > 200.0 {
+            let label = keyed(app, scope_name(s.scope), "cullView.scope");
+            if control(ui, "scope", &label, "Change what is shown (S)", false) {
+                action(app, "cull.scope", json!({}));
+            }
+            let label = keyed(app, if s.auto { "Auto on" } else { "Auto off" }, "cullView.auto");
+            if control(ui, "auto", &label, "Toggle auto-advance (A)", false) {
+                action(app, "cull.option", json!({"autoAdvance":!s.auto}));
+            }
         }
-        if button(ui, if s.auto { "Auto on" } else { "Auto off" }, "Toggle auto-advance (A)") {
-            action(app, "cull.option", json!({"autoAdvance":!s.auto}));
-        }
+        ui.add(egui::Label::new(RichText::new(&s.frame_name).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&s.frame_name);
     });
-    if let Some(msg) = app.cull_view.message.clone() {
+    if let Some(status) = app.cull_view.message.as_deref().filter(|_| !roomy) {
+        ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
+    } else if app.cull_view.hints {
         ui.horizontal(|ui| {
-            ui.label(msg);
-            if button(ui, "Undo", "Undo last decision") {
-                command(app, "edit.undo", json!({}));
-                app.cull_view.mode = Mode::Stage;
+            for (id, label) in [
+                ("cullView.previousStop", "Previous"),
+                ("cullView.nextStop", "Next stop"),
+                ("cullView.previousFrame", "Up"),
+                ("cullView.nextFrame", "Down"),
+                ("cullView.grid", "Stack grid"),
+                ("cullView.ab", "Side by side"),
+                ("cullView.reads", "Reads"),
+                ("cullView.hints", "Keys"),
+            ] {
+                let key = shortcut(app, id);
+                if !key.is_empty() && ui.available_width() > 64.0 {
+                    let r = ui.add(egui::Button::new(RichText::new(format!("{key}  {}", tr(label))).size(11.0).color(t.text_label)).frame(false));
+                    if release_pointer_focus(&r).clicked() {
+                        let _ = keys::run(app, id);
+                    }
+                }
             }
         });
-    }
-    if app.cull_view.hints {
-        ui.label(
-            RichText::new(tr("← → stops · ↑ ↓ frames · P pick · X reject · U clear · Return keep · Space skip · Z zoom · R board · ? keys")).small(),
-        );
     }
 }
