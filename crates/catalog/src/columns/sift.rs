@@ -15,7 +15,7 @@ use crate::query::{Hay, contains_lowered, has_jpeg_format, has_person, in_folder
 use crate::rules::{Match, Rule, album_rule_id, missing_value};
 use crate::search::terms::{Clock, Has, Kind, Quantity, Span, TextOf, When, albums, can_be_of_a_companion, has_extension, has_heif_format};
 use crate::search::{Node, Term};
-use crate::{AlbumId, Catalog, Filter, MediaKind, Photo, RuleSet, Source};
+use crate::{AlbumId, Catalog, Filter, Flag, MediaKind, Photo, RuleSet, Source};
 
 /// A question to a photo.
 type Ask<'a> = Box<dyn Fn(&Photo) -> bool + 'a>;
@@ -111,6 +111,8 @@ enum Step<'a> {
     Nothing,
     /// The tags under a mask are these.
     Tagged(u32, u32),
+    /// The displayed exposure mark is one of these (none, pick, reject).
+    ExposureFlags(u8),
     /// The time is one of these, from the first to the last; an odd one is asked.
     Within(Time, TimeKey, TimeKey, Ask<'a>),
     /// These rows, from the first to the last.
@@ -199,6 +201,7 @@ impl Step<'_> {
     fn cost(&self) -> u8 {
         match self {
             Step::Nothing | Step::Tagged(..) | Step::Marked(_) => 0,
+            Step::ExposureFlags(_) => 1,
             Step::Of(_) | Step::Within(..) | Step::Number(..) => 1,
             // (a smart album asks for a whole filter: after everything that costs less)
             Step::Album(held) => held.cost,
@@ -303,10 +306,7 @@ impl<'a> Sieve<'a> {
         if f.rating_filters() {
             steps.push(same(By::Tags(tag::RATING), |p| f.rating_passes(p.rating)));
         }
-        if let Some(flag) = f.flag {
-            let cat = self.cat;
-            steps.push(same(By::ExposureFlag, move |p| cat.exposure_flag_of(p) == flag));
-        }
+        steps.extend(f.flag.map(|flag| Step::ExposureFlags(flag_bit(flag))));
         steps.extend(f.label.map(|l| Step::Tagged(tag::LABEL, label_tag(Some(l)))));
         steps.extend(f.kind.map(kind));
         if f.jpeg_only {
@@ -318,8 +318,7 @@ impl<'a> Sieve<'a> {
             steps.push(same(By::Tags(tag::LABEL), |p| p.label.map_or(f.unlabeled, |l| f.labels.contains(&l))));
         }
         if !f.flags.is_empty() {
-            let cat = self.cat;
-            steps.push(same(By::ExposureFlag, move |p| f.flags.contains(&cat.exposure_flag_of(p))));
+            steps.push(Step::ExposureFlags(f.flags.iter().copied().map(flag_bit).fold(0, |all, bit| all | bit)));
         }
         steps
     }
@@ -486,7 +485,7 @@ impl<'a> Sieve<'a> {
         };
         match term {
             Term::Word(word) => self.word_of_a_file(word, Box::new(ask)),
-            Term::Flag(_) => same(By::ExposureFlag, ask),
+            Term::Flag(flags) => Step::ExposureFlags(flags.into_iter().map(flag_bit).fold(0, |all, bit| all | bit)),
             Term::Label(_) => same(By::Tags(tag::LABEL), ask),
             Term::Copy(copy) => Step::Tagged(tag::COPY, if copy { tag::COPY } else { 0 }),
             Term::Kind(kinds) => Step::Any(cheapest_first(kinds.into_iter().map(|kind| self.kind(kind)).collect())),
@@ -618,6 +617,19 @@ impl<'a> Sieve<'a> {
         match step {
             Step::Nothing => *mask = [0; WORDS],
             Step::Tagged(tags, want) => keep(mask, &chunk.tags, |t| t & tags == *want),
+            Step::ExposureFlags(want) => {
+                let passes = |bits: u32| (*want & tag_flag_bit(bits)) != 0;
+                if chunk.tags.iter().all(|tags| tags & tag::PAIR == 0) {
+                    keep(mask, &chunk.tags, passes);
+                } else {
+                    retain(mask, |i| {
+                        chunk
+                            .tags
+                            .get(i)
+                            .is_some_and(|tags| passes(if tags & tag::PAIR == 0 { *tags } else { self.columns.exposure_flag_at(at * ROWS + i) }))
+                    });
+                }
+            }
             Step::Of(rows) => {
                 let (first, mut of) = (at * ROWS, [0; WORDS]);
                 let from = rows.partition_point(|row| (*row as usize) < first);
@@ -788,6 +800,22 @@ fn missing<'a>(field: &str, ask: impl Fn(&Photo) -> bool + 'a) -> Step<'a> {
         "flag" => same(By::ExposureFlag, ask),
         "label" => same(By::Tags(tag::LABEL), ask),
         _ => every(ask),
+    }
+}
+
+fn flag_bit(flag: Flag) -> u8 {
+    match flag {
+        Flag::None => 1,
+        Flag::Pick => 2,
+        Flag::Reject => 4,
+    }
+}
+
+fn tag_flag_bit(tags: u32) -> u8 {
+    match tags & tag::FLAG {
+        tag::PICK => flag_bit(Flag::Pick),
+        tag::REJECT => flag_bit(Flag::Reject),
+        _ => flag_bit(Flag::None),
     }
 }
 
