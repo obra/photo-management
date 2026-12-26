@@ -459,6 +459,43 @@ mod tests {
     }
 
     #[test]
+    fn analyzed_face_cards_never_overlap_the_photo_stage() {
+        use crate::headless::Headless;
+        use crate::tests::fixtures::SyntheticLibrary;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let detector = models.join(lightcraft_faces::known::YUNET_ID);
+        std::fs::create_dir_all(&detector).unwrap();
+        std::fs::write(detector.join("model.onnx"), lightcraft_faces::synthetic::tiny_face_detector_model()).unwrap();
+        std::fs::write(detector.join("face-model.json"), b"{}").unwrap();
+        let lib = SyntheticLibrary::with_dimensions("cull-face-rail", 1, [384, 288]);
+        for [width, height] in [[1280.0, 850.0], [1600.0, 1000.0]] {
+            let mut app = lib.app();
+            app.session.face_models_dir = Some(models.clone());
+            let id = app.session.visible_cloned()[0];
+            app.session.execute("reads.scan", &json!({"ids":[id],"wait":true})).unwrap();
+            let read = app.session.execute("reads.of", &json!({"id":id})).unwrap();
+            assert_eq!(read["faces"], "analyzed");
+            assert_eq!(read["summary"]["faces"].as_array().unwrap().len(), 1);
+            let mut h = Headless::new(app, [width, height], 1.0);
+            let timeout = Duration::from_secs(20);
+            h.app.run("view.cull", json!({})).unwrap();
+            assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
+            assert!(h.step_until(timeout, |h| h.app.widgets.iter().any(|(id, r)| id == "cull:face:1" && r.is_positive())));
+            let stage = h.app.widgets.iter().find(|(id, _)| id == "cull:stage").unwrap().1;
+            let face = h.app.widgets.iter().find(|(id, _)| id == "cull:face:1").unwrap().1;
+            assert!(stage.right() <= width - 292.0, "the full rail is reserved: {stage:?}");
+            assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
+            assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
+            assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
+            assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
+        }
+    }
+
+    #[test]
     fn only_a_completed_detector_may_say_no_faces() {
         assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(0)), FaceState::NoneDetected);
         assert_eq!(face_state(&json!({"status":"measured","faces":"analyzed"}), Some(3)), FaceState::Detected(3));
