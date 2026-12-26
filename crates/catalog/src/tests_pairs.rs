@@ -191,6 +191,25 @@ fn a_year_zero_alone_does_not_rule_out_a_pair() {
     assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
 }
 
+/// A brand-new journal defaults to grouped exposures, but the old omitted settings
+/// in an already existing catalog must still deserialize as off.
+#[test]
+fn only_new_journals_start_with_pairs_enabled() {
+    let store = MemStore::new();
+    let (journal, fresh, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert!(report.created && fresh.settings().pairs);
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(store)).unwrap();
+    assert!(!report.created && reopened.settings().pairs);
+
+    let mut legacy = MemStore::new();
+    let ordinary = Catalog::new();
+    let snapshot = format!(r#"{{"format":"{}","version":{},"seq":0,"catalog":{}}}"#, crate::journal::FORMAT, crate::journal::VERSION, ordinary.to_snapshot());
+    Store::write_atomic(&mut legacy, "catalog.snap", snapshot.as_bytes()).unwrap();
+    let (_, reopened, report) = Journal::open(Box::new(legacy)).unwrap();
+    assert!(!report.created && !reopened.settings().pairs, "legacy omission is not permission to regroup");
+}
+
 /// Both the journal replay and the compacted catalog must retain an explicit library choice.
 #[test]
 fn library_settings_survive_replay_and_snapshot() {

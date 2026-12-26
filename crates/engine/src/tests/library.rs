@@ -1001,6 +1001,8 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     let dir = temp_dir("pair-setting");
     let mut s = open(&dir, false);
+    assert!(s.catalog.settings().pairs, "new on-disk catalogs group by default");
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
     let raw = PhotoId(9801);
     let jpeg = PhotoId(9802);
     let make = |id, name: &str, format, kind, rating| {
@@ -1041,12 +1043,22 @@ fn opt_in_pairs_are_persistent_undoable_and_preserve_decisions_and_visible_selec
     let flags = (s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating);
     assert_eq!(flags, (2, 4));
 
-    // Mode cannot change while a frozen run still contains outstanding decisions,
-    // even through an undo or redo step.
-    s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
-    assert!(s.execute("library.pairs", &json!({"on":false})).is_err());
-    assert!(s.execute("edit.undo", &json!({})).is_err());
+    // Changing the grouping explicitly must invalidate old run commands, not
+    // require the user to decide every exposure in the wrong grouping.
+    let old = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(old["counts"]["photos"], 1);
+    assert_eq!(s.execute("library.pairs", &json!({"on":false})).unwrap()["changed"], true);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":old["run"]})).is_err());
+    assert!(!s.catalog.settings().pairs);
+    let separate = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(separate["counts"]["photos"], 2);
+    s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.settings().pairs);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":separate["run"]})).is_err());
+    let grouped = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(grouped["counts"]["photos"], 1);
     s.close_library().unwrap();
     drop(s);
     let mut s = open(&dir, false);
