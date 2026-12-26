@@ -3686,6 +3686,44 @@ fn lossy_dng_export_scales_and_shrinks() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo edit must not escape to XMP if its catalog record cannot be saved.
+/// Retry is also gated, even when the original and its folder stay reachable.
+#[test]
+fn automatic_xmp_waits_for_catalog_durability() {
+    use lightcraft_catalog::fault;
+    use std::sync::Arc;
+    let src = temp_dir("auto-catalog-first-src");
+    let lib = temp_dir("auto-catalog-first-lib");
+    let photo = src.join("a.png");
+    let sidecar = src.join("a.xmp");
+    write_png(&photo, 4);
+    fault::write_on_caller(&lib, true);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [photo]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.flush_log().unwrap();
+    fault::install(&lib, Arc::new(|_| Err(std::io::Error::other("catalog unavailable (test)"))));
+    let id = only(&s);
+    let edit = s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4}));
+    assert!(matches!(edit, Err(crate::EngineError::NotSaved(_))), "{edit:?}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+    assert!(!sidecar.exists(), "an unsaved edit must not be published in XMP");
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.retry_unsaved_sidecars(), 0);
+    assert!(!sidecar.exists(), "retry must also wait for the catalog");
+    fault::remove(&lib);
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    assert_eq!(s.retry_unsaved_sidecars(), 1);
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("<xmp:Rating>4</xmp:Rating>"));
+    drop(s);
+    fault::write_on_caller(&lib, false);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
 /// read-only) waits instead of being forgotten, and `library.retrySidecars` writes it once the folder takes writes
 /// again.
