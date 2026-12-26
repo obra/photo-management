@@ -11,8 +11,25 @@ fn lens_switch_keeps_source_filter_and_selection() {
     h.app.run("lens.grid", json!({})).unwrap();
     assert!(h.app.ui.view.is_grid());
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
-    h.step();
-    assert!(h.app.widgets.iter().any(|(id, _)| id == "lens:grid"));
+    h.size = egui::vec2(1025.0, 700.0);
+    let wait = std::time::Duration::from_secs(5);
+    assert!(
+        h.step_until(wait, |h| { h.app.widgets.iter().any(|(id, _)| id == "lens:grid") && h.app.widgets.iter().any(|(id, _)| id == "lens:compare") }),
+        "real lens responses remain visible in a narrow shell"
+    );
+    let canvas = h.app.canvas_rect.expect("grid canvas");
+    for id in ["lens:grid", "lens:compare"] {
+        let rect = h.app.widgets.iter().find(|(name, _)| name == id).unwrap().1;
+        assert!(rect.is_positive() && rect.bottom() <= canvas.top(), "{id} {rect:?} must not overlap grid {canvas:?}");
+    }
+    let result = h.request("ui.clickWidget", json!({"id":"lens:compare"}), wait);
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(h.app.ui.view, ViewMode::Compare);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+    let result = h.request("ui.key", json!({"key":"2","cmd":true}), wait);
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(h.app.ui.view.is_grid());
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
