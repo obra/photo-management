@@ -1,0 +1,120 @@
+name: Private Linux test binaries
+
+# Opt-in only. A private, same-repository PR may be labeled after review, even before
+# this workflow lands on the default branch. Nothing here changes the normal CI gate.
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prebuilt-linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'obra/photo-management' &&
+      github.event.repository.private == true &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.label.name == 'dot-build-binaries' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Compile the reviewed PR head, not an implicit merge commit.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Set up the x86-64 Linux compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustup target add x86_64-unknown-linux-gnu
+          rustc --version
+          cargo --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Build the project's existing relocatable test bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/teststrip-prebuilt"
+          # xtask's existing --build-tests collects Cargo's exact test executables and a
+          # package-relative manifest. Build xtask separately so the downloaded bundle can
+          # execute its shards without Cargo, Rustup, or access to any dependency registry.
+          cargo build --locked -p xtask
+          export REAL_CARGO="$(rustup which cargo)"
+          export CARGO_MANIFEST_DIR="$GITHUB_WORKSPACE/xtask"
+          # xtask itself asks Cargo for metadata/test targets. Apply --locked to those
+          # invocations too, rather than allowing a dependency resolution change in CI.
+          cat > "$RUNNER_TEMP/cargo-locked" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "${1:-}" in
+            metadata|test|build) exec "$REAL_CARGO" "$@" --locked ;;
+            *) exec "$REAL_CARGO" "$@" ;;
+          esac
+          WRAPPER
+          chmod 700 "$RUNNER_TEMP/cargo-locked"
+          CARGO="$RUNNER_TEMP/cargo-locked" target/debug/xtask ci --build-tests "$bundle" --target x86_64-unknown-linux-gnu \
+            -p lightcraft-cli -p lightcraft-mcp -p lightcraft-ui-egui -p lightcraft-engine \
+            -p lightcraft-catalog -p lightcraft-preview -p lightcraft-cull -p lightcraft-reads
+          mkdir -p "$bundle/runner"
+          cp target/debug/xtask "$bundle/runner/xtask"
+          test -s "$bundle/tests.json"
+          # An integration test must be able to launch the normal command-line executable.
+          python3 - "$bundle" <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+          bundle = pathlib.Path(sys.argv[1])
+          manifest = json.loads((bundle / "tests.json").read_text())
+          cli = bundle / "bin" / manifest["bins"]["teststrip-cli"]
+          if not cli.is_file() or not os.access(cli, os.X_OK):
+              raise SystemExit("teststrip-cli executable missing from prebuilt bundle")
+          print("Bundled", len(manifest["binaries"]), "test executables and CLI", cli.name)
+          PY
+          {
+            git rev-parse HEAD
+            rustc -Vv
+            uname -m
+            cat /etc/os-release
+            ldd --version
+            printf '\nCargo test profile: opt-level=1; debug=0\n'
+          } > "$bundle/build-info.txt"
+          # Native shared-library dependencies may differ from the build host. List them
+          # explicitly so the target can diagnose an unavailable library without guessing.
+          for file in "$bundle"/bin/* "$bundle"/runner/xtask; do
+            printf '\n--- %s ---\n' "$(basename "$file")"
+            ldd "$file" || true
+          done > "$bundle/native-libraries.txt"
+          # Tar preserves the executability of the binaries; uploading a directory of
+          # individual files through the Actions zip would not preserve those modes.
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/teststrip-prebuilt-linux-x86_64.tar.gz" teststrip-prebuilt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teststrip-prebuilt-linux-x86_64-${{ github.run_id }}
+          path: ${{ runner.temp }}/teststrip-prebuilt-linux-x86_64.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
