@@ -1,0 +1,30 @@
+# Experimental journal-only codec (not integrated)
+
+A standalone diagnostic package. This is **not** a Teststrip library reader, writer or version upgrade. No app code, CLI capability, catalog format constant or configuration default is modified. The package has its own Cargo workspace and lockfile; normal Teststrip workspace builds do not include it.
+
+The codec takes the existing selected serialized operation body (which may already be shared/protected/plain), retains the normal sequence/CRC32 framing and optionally wraps it using zlib level 3 and base64. Only a diagnostic caller explicitly supplying durable snapshot version 1005 and opt-in can use the compressed representation. The application is still v1004. Real header persistence/upgrades must be implemented and tested before integrating this codec. The codec's decode result distinguishes known malformed protected content from torn or damaged framing; the future reader must preserve this distinction through recovery/resync/lookahead, not truncate a CRC-valid invalid final record. The 1 MiB compression/decompression cap is experimental; old larger operations remain plain. Canonical envelope bytes are bounded before parsing; ordinary/plain JSON parsing still has existing-size characteristics. The semantic callback uses generic JSON; real catalog serde Op/shared/protected decoding is not included.
+
+## Run
+From this directory, with a Rust compiler and cached pinned dependencies:
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo run --release --locked -- <synthetic-body-jsonl> plain 200000
+cargo run --release --locked -- <synthetic-body-jsonl> adaptive 200000
+```
+Input is one synthetic operation body per line (AddPhoto, SetRating or SetDevelop shapes only), max 6000 records/64 MiB. The bounded bench cycles the input up to 200,000 logical records, in batches of 250; it never materializes the entire encoded stream or uses a photo library. Timings exclude body serialization (input is already serialized), real catalog mutation, real I/O and recovery. For independent source fixtures, use retained synthetic proof from the existing archive-scale probe; do not use private data. Use process RSS from OS accounting separately.
+
+## Dot measurements, Dec 26, 2026
+
+Contract tests red on framing-only baseline (3 explicit behavior failures), then green 7/7, with no skips. Strict standalone Clippy passed. Release binary was built offline using cached project-version flate2/zlib-rs, crc32fast, base64 and serde. The input was the earlier 5,400-body synthetic probe (1,200 captured synthetic AddPhoto, 2,400 varied schema-shaped AddPhoto, 1,200 ratings, 600 develop edits), repeated as bodies (not 200k distinct scenes or valid full catalog replay).
+
+|200k record, batch250|Plain|Adaptive zlib3|
+|---|---:|---:|
+|Encoded logical bytes|701,851,522|311,481,142|
+|Compressed records|0|155,555|
+|Encode seconds|.267 / .319|6.170 / 6.041|
+|Decode JSON + sequence seconds|4.794 / 5.024|7.139 / 7.196|
+|Elapsed seconds|5.085 / 5.373|13.328 / 13.250|
+|Fresh process peak RSS KiB|25,680 / 25,608|24,968 / 25,232|
+
+Full framed size savings 55.62%. These four alternating CPU runs are not native journal disk timings; plain encode has no serialization cost, whereas compressed encode includes zlib and base64. CPU cost substantially increases; adaptive decode also parses envelope. The earlier Python fdatasync probe provided separate I/O behavior and actual v1004 CLI refusal proof. For actual adoption measure Rust real serialization/shared encoding, app mutation, writes and replay on a rights-free fixture with enough disk, partial append/recovery, old-executable upgrade refusal, snapshot backup/restore and wasm. Current Rust experiment shows a storage tradeoff, not a latency or durability win. Do not lift any archive bounds based on this diagnostic.
