@@ -396,6 +396,28 @@ pub struct HistoryStep {
     pub start: bool,
 }
 
+/// Linux metadata identity captured from a named, opened managed Copy publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedCopyIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub born: std::time::SystemTime,
+}
+
+/// Positive quarantine provenance, not a general observation of photo metadata. Only the
+/// original Copy publication may mint it. Moving the catalog pointer never rebinds this proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedCopyPublication {
+    pub path: String,
+    pub library: String,
+    pub library_id: ManagedCopyIdentity,
+    pub parent_id: ManagedCopyIdentity,
+    pub file_id: ManagedCopyIdentity,
+    pub length: u64,
+    pub modified: std::time::SystemTime,
+    pub ctime: (i64, i64),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Photo {
     pub id: PhotoId,
@@ -456,6 +478,10 @@ pub struct Photo {
     /// bytes, same time) from an edited one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
+    /// Explicit, original path-bound managed Copy publication. Legacy and all other imports
+    /// have no proof; the ordinary file facts above never create one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_copy: Option<Box<ManagedCopyPublication>>,
     /// Hash of the file's size, head and tail (hex): who a photo added in place is until its whole file has been read
     /// ([`Photo::content_hash`]). Kept afterwards, so what was stored under it is still found. Never enough on its own
     /// to remove a file.
@@ -673,6 +699,7 @@ impl Photo {
             source_relative_wb: None,
             content_hash: None,
             modified: None,
+            managed_copy: None,
             quick_hash: None,
             ingest: None,
             stop_hint: StopHint::None,

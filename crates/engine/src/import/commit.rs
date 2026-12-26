@@ -1078,6 +1078,12 @@ pub fn commit_batch(
                 // Linux is the only managed quarantine pilot platform.
                 #[cfg(target_os = "linux")]
                 let recorded_modified = copy.as_ref().and_then(|output| output.recorded_millis(&stored, info.file_size));
+                #[cfg(target_os = "linux")]
+                let managed_copy = if opts.mode == super::ImportMode::Copy {
+                    copy.as_ref().and_then(|output| output.managed_publication(s, &stored, info.file_size))
+                } else {
+                    None
+                };
                 #[cfg(not(target_os = "linux"))]
                 let _ = copy;
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
@@ -1086,6 +1092,7 @@ pub fn commit_batch(
                 #[cfg(target_os = "linux")]
                 {
                     p.modified = recorded_modified;
+                    p.managed_copy = managed_copy.map(Box::new);
                 }
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);

@@ -327,6 +327,25 @@ impl CopyOutput {
         i64::try_from(stamp.modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
     }
 
+    /// Only the original handle-derived stamp can turn a named descriptor observation
+    /// into durable publication provenance. No content is opened for reading or hashed here.
+    #[cfg(target_os = "linux")]
+    pub(super) fn managed_publication(&self, s: &crate::Session, path: &str, size: u64) -> Option<lightcraft_catalog::ManagedCopyPublication> {
+        let stamp = self.stamp?;
+        if stamp.len != size || !self.is_current(path, None) {
+            return None;
+        }
+        let proof = crate::archive::cleanup::execution::observe_copy_publication(s, path).ok()?;
+        (proof.length == stamp.len
+            && proof.modified == stamp.modified
+            && proof.file_id.dev == stamp.identity.0
+            && proof.file_id.ino == stamp.identity.1
+            && Some(proof.file_id.born) == stamp.born
+            && proof.ctime == (stamp.identity.2, stamp.identity.3)
+            && self.is_current(path, None))
+        .then_some(proof)
+    }
+
     pub(crate) fn new(file: std::fs::File, expected: Option<&str>, path: &str) -> Self {
         #[cfg(not(windows))]
         let _ = path;
