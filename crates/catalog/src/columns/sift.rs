@@ -250,7 +250,7 @@ impl<'a> Sieve<'a> {
         }
         steps.extend(f.album.map(|a| self.album(a)));
         steps.extend(f.rule_set.as_ref().map(|rules| self.rules(rules)));
-        if !f.text.is_empty() {
+        if !f.text.is_empty() || f.source_import.is_some() {
             let search = f.search();
             steps.push(self.search(if inside { search.in_an_album() } else { search }));
         }

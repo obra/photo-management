@@ -1019,6 +1019,9 @@ impl Catalog {
 
     /// Smart-album rules must not reference another smart album (no recursion) or deleted photos.
     fn validate_rules(&self, rules: &Filter) -> Result<()> {
+        if rules.source_import.is_some() {
+            return Err(CatalogError::Invalid("a view-only import constraint must be saved as an explicit receipt membership".into()));
+        }
         if rules.deleted {
             return Err(CatalogError::Invalid("smart album rules can't select deleted photos".into()));
         }
