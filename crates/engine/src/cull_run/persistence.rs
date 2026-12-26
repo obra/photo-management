@@ -290,10 +290,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_planted_link_is_not_run_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let actual = dir.path().join("actual.json");
+        let dir = crate::tests::TestDir::new("cull-planted-link");
+        let actual = dir.join("actual.json");
         std::fs::write(&actual, b"42").unwrap();
-        let link = dir.path().join("active.json");
+        let link = dir.join("active.json");
         std::os::unix::fs::symlink(&actual, &link).unwrap();
         assert!(read::<u64>(&link).is_err());
         assert_eq!(read::<u64>(&actual).unwrap(), 42);
@@ -302,8 +302,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_never_waits_for_a_writer_when_opening_a_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let fifo = dir.path().join("active.json");
+        let dir = crate::tests::TestDir::new("cull-fifo");
+        let fifo = dir.join("active.json");
         if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
             lightcraft_testkit::skip!(System, "no mkfifo");
             return;
