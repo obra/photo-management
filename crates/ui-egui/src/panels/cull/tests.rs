@@ -61,6 +61,66 @@ fn virtual_strip_window_stays_bounded_at_a_million_stops() {
 }
 
 #[test]
+fn board_contact_sheets_do_not_expand_to_scroll_viewport() {
+    // The geometry must come from genuine laid-out board rows, not a pure
+    // size estimate. Six three-frame fixture stacks fit on a real board page.
+    let lib = SyntheticLibrary::with_photos("cull-board-row-height", 18);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for group in ids.chunks(3) {
+        app.run("stack.group", json!({"ids":group,"top":group[0],"collapsed":false})).unwrap();
+    }
+    // Geometry is independent of decode success. Keep every fixture unread so
+    // the test also checks that a visible placeholder cannot acknowledge a row.
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Six contact sheets"})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    for _ in 0..4 {
+        h.step();
+    }
+    let row_tops = |h: &Headless| {
+        let rows = h.app.cull_view.board["rows"].as_array().expect("real board rows");
+        assert_eq!(rows.len(), 6);
+        rows.iter()
+            .filter_map(|row| {
+                let stop = row["stop"].as_u64().unwrap();
+                let frames = row["frames"].as_array().unwrap();
+                assert_eq!(frames.len(), 3);
+                let rects: Vec<_> = frames
+                    .iter()
+                    .filter_map(|id| {
+                        h.app.widgets.iter().find(|(name, _)| name == &format!("cull:board:{stop}:{}", id.as_u64().unwrap())).map(|(_, r)| *r)
+                    })
+                    .collect();
+                if rects.len() != frames.len()
+                    || !rects.iter().all(|r| r.is_positive() && r.top() >= 0.0 && r.bottom() <= h.size.y && r.left() >= 0.0 && r.right() <= h.size.x)
+                {
+                    return None;
+                }
+                Some(rects[0].top())
+            })
+            .collect::<Vec<_>>()
+    };
+    let tops = row_tops(&h);
+    assert!(tops.len() >= 2, "at 1440×900 at least two complete rows must be visible: {tops:?}");
+    assert!((80.0..=300.0).contains(&(tops[1] - tops[0])), "row spacing must follow contact-sheet content rather than viewport height: {tops:?}");
+    h.size = egui::vec2(1100.0, 700.0);
+    for _ in 0..4 {
+        h.step();
+    }
+    let compact = row_tops(&h);
+    assert!(!compact.is_empty(), "compact window must show a genuine contact sheet");
+    assert!(compact.windows(2).all(|pair| pair[1] - pair[0] <= 300.0), "compact rows must not grow to viewport height: {compact:?}");
+    assert!(h.app.cull_view.board["rows"].as_array().unwrap().iter().all(|row| row["onScreen"] == false));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
 fn a_real_rendered_photo_can_be_kept_and_the_decision_undone() {
     let lib = SyntheticLibrary::new("cull-rendered");
     let mut h = Headless::new(lib.on_disk_app(), [1100.0, 700.0], 1.0);
