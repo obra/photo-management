@@ -136,6 +136,97 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    startup: Option<StartupLoad>,
+}
+
+/// The desktop window exists before this begins. Only the host can adopt the result.
+struct StartupLoad {
+    launch: Launch,
+    dir: std::path::PathBuf,
+    remembered: bool,
+    seed_demo: bool,
+    opened_by_argument: bool,
+    files: Vec<String>,
+    painted: bool,
+    cancelled: bool,
+    opening: Option<lightcraft_engine::opening::LibraryOpening>,
+}
+
+impl StartupLoad {
+    fn new(launch: &Launch, seed_demo: bool, opened_by_argument: bool, files: Vec<String>) -> Option<Self> {
+        let Launch::Open { dir: Some(dir), remembered, .. } = launch else { return None };
+        Some(Self {
+            launch: launch.clone(),
+            dir: dir.clone(),
+            remembered: *remembered,
+            seed_demo: seed_demo && files.is_empty(),
+            opened_by_argument,
+            files,
+            painted: false,
+            cancelled: false,
+            opening: None,
+        })
+    }
+
+    fn poll(&mut self, session: &mut Session) -> Option<Result<(), String>> {
+        if self.cancelled {
+            // Dropping the handle abandons adoption. The worker releases the lock when I/O returns.
+            self.opening.take();
+            return Some(Err("Opening was cancelled.".into()));
+        }
+        if !self.painted {
+            return None;
+        }
+        if let Some(opening) = &self.opening {
+            if !opening.is_ready() {
+                return None;
+            }
+            return self.opening.take().map(|opening| session.finish_opening(opening).map(|_| ()).map_err(|e| e.to_string()));
+        }
+        match session.start_opening_at_launch(self.dir.clone(), self.remembered, self.seed_demo) {
+            Ok(opening) => {
+                self.opening = Some(opening);
+                None
+            }
+            Err(e) => Some(Err(e.to_string())),
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        use lightcraft_ui_egui::i18n::tr;
+        self.painted = true;
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(48.0);
+                ui.heading(tr("Opening Library"));
+                ui.label(self.dir.to_string_lossy().as_ref());
+                if let Some(progress) = self.opening.as_ref().map(|opening| opening.progress()) {
+                    if let Some(total) = progress.total() {
+                        let loaded = progress.loaded();
+                        ui.add(
+                            egui::ProgressBar::new(if total == 0 { 0.0 } else { (loaded as f64 / total as f64).clamp(0.0, 1.0) as f32 })
+                                .text(format!("{loaded} / {total}")),
+                        );
+                    } else {
+                        ui.spinner();
+                    }
+                    if progress.upgrading() {
+                        ui.label(tr("Preparing catalog…"));
+                    }
+                } else {
+                    ui.spinner();
+                    ui.label(tr("Connecting to library…"));
+                }
+                if self.opening.is_some() {
+                    ui.label(tr("Cancel leaves the library unopened here. Disk activity already underway may finish first."));
+                }
+                if ui.button(tr("Cancel")).clicked() {
+                    self.cancelled = true;
+                }
+            });
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+    }
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -228,6 +319,64 @@ fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
 }
 
 impl App {
+    /// While opening, no normal commands, settings snapshots, or background UI polling can
+    /// act against the temporary empty session. All completion happens on the owner thread.
+    fn poll_startup(&mut self, ctx: &egui::Context) -> bool {
+        let Some(startup) = self.2.as_mut().and_then(|window| window.startup.as_mut()) else { return false };
+        let Some(result) = startup.poll(&mut self.0.session) else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            return true;
+        };
+        let Some(startup) = self.2.as_mut().and_then(|window| window.startup.take()) else { return false };
+        match result {
+            Ok(()) => {
+                if startup.files.is_empty() {
+                    lightcraft_ui_egui::panels::empty_library::open_on_empty_library(&mut self.0);
+                }
+                if startup.opened_by_argument
+                    && let Some(dir) = self.0.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned())
+                {
+                    let settings = &mut self.0.ui.settings;
+                    if settings.library_path != dir && !settings.library_path.is_empty() {
+                        let previous = settings.library_path.clone();
+                        lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &previous);
+                    }
+                    lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &dir);
+                    settings.library_path = dir;
+                }
+                if lightcraft_engine::config::profile_root().is_none() && !lightcraft_engine::config::settings_are_portable() {
+                    self.1.default_library = self.0.session.library.as_ref().map(|l| (startup.launch, l.dir.clone()));
+                    self.1.remember_default(&mut self.0);
+                }
+                if !startup.files.is_empty() {
+                    lightcraft_engine::gpu::warm_up();
+                    start_launch_files(&mut self.0, startup.files);
+                }
+            }
+            Err(error) => {
+                // Any retry must be a deliberate new library choice, never an unguarded
+                // recreation of a missing mount or implicit upgrade of an upstream catalog.
+                let mut problem = if startup.cancelled {
+                    LibraryProblem::choose_later(&self.0.ui.settings)
+                } else {
+                    LibraryProblem {
+                        existing_only: startup.remembered,
+                        can_retry: false,
+                        ..LibraryProblem::new(startup.dir.to_string_lossy(), error)
+                    }
+                };
+                problem.pending_import = startup.files;
+                self.0.library_problem = Some(problem);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.0.native_menu {
+            self.4 = Some(native_menu::NativeMenu::install(&mut self.0, ctx));
+        }
+        ctx.request_repaint();
+        true
+    }
+
     /// The app settings (`ui.json`) as the app quits: with what the session changed since the last logic pass, and the
     /// window's last size.
     fn save_settings_at_exit(&mut self) {
@@ -247,6 +396,9 @@ impl eframe::App for App {
         egui::Color32::from_rgb(12, 12, 12).to_normalized_gamma_f32()
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.poll_startup(ctx) {
+            return;
+        }
         note_for_restart(&self.0);
         remember_incomplete_image(MEMORY_SESSION.load(std::sync::atomic::Ordering::Relaxed), false);
         self.0.drain_ui_completions(ctx);
@@ -277,6 +429,10 @@ impl eframe::App for App {
     /// Forwards the host's raw-input pass to the app's hook before egui processes it, keeping
     /// modal/prompt input barriers and queued synthetic or dropped input ahead of the panels.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.2.as_ref().is_some_and(|window| window.startup.is_some()) {
+            raw.dropped_files.clear();
+            return;
+        }
         self.0.drain_ui_completions(ctx);
         self.0.raw_input_hook(ctx, raw);
     }
@@ -288,13 +444,20 @@ impl eframe::App for App {
         {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
+        if let Some(startup) = self.2.as_mut().and_then(|window| window.startup.as_mut()) {
+            startup.draw(ui);
+            return;
+        }
         self.0.ui(ui);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
-        self.save_settings_at_exit();
+        let abandoned_startup = self.2.as_mut().and_then(|window| window.startup.take()).is_some();
+        if !abandoned_startup {
+            self.save_settings_at_exit();
+        }
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }
@@ -594,13 +757,24 @@ fn main() -> eframe::Result {
     // --library, else TESTSTRIP_LIBRARY, else the list of recent libraries if Settings say Ask
     // me, else the library last opened from Settings, else the default location (looked for only
     // then: it can look in a folder on a share that doesn't answer)
-    let launch = lightcraft_ui_egui::panels::library_problem::launch_plan(
-        in_memory,
-        library_dir,
-        env_library,
-        prefs.as_ref().map(|u| &u.settings),
-        lightcraft_engine::library::default_dir,
-    );
+    // A first interactive launch asks before creating a catalog or touching an upstream default.
+    let first_interactive = !in_memory
+        && !nightly
+        && control_port.is_none()
+        && library_dir.is_none()
+        && env_library.is_none()
+        && prefs.as_ref().is_none_or(|p| p.settings.library_path.is_empty());
+    let launch = if first_interactive {
+        Launch::Ask
+    } else {
+        lightcraft_ui_egui::panels::library_problem::launch_plan(
+            in_memory,
+            library_dir,
+            env_library,
+            prefs.as_ref().map(|u| &u.settings),
+            lightcraft_engine::library::default_dir,
+        )
+    };
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
     let gpu_crash = gpu_crash_check(in_memory);
@@ -728,8 +902,11 @@ fn main() -> eframe::Result {
                     .as_ref()
                     .filter(|_| window_device && lightcraft_engine::gpu::enabled())
                     .map(|rs| offer_window_device(rs, &cc.egui_ctx));
-                let other_library = other_library(in_memory, &launch);
-                let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
+                let startup =
+                    if !in_memory && control_port.is_none() { StartupLoad::new(&launch, seed_demo, opened_by_argument, files.clone()) } else { None };
+                let other_library = if startup.is_none() { other_library(in_memory, &launch) } else { None };
+                let (mut session, mut problem) =
+                    open_session(in_memory, if startup.is_some() { &Launch::Ask } else { &launch }, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
                 // and the user's own download locations, one base URL per line (LIGHTCRAFT_SAM3_MIRRORS too)
@@ -791,7 +968,7 @@ fn main() -> eframe::Result {
                 }
                 // an empty library opens where Import is offered (a grid, with the sidebar); before
                 // the snapshot below, so this alone isn't written to the settings file
-                if problem.is_none() && files.is_empty() {
+                if startup.is_none() && problem.is_none() && files.is_empty() {
                     lightcraft_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
                 // what's on disk now: only changes are written
@@ -808,7 +985,8 @@ fn main() -> eframe::Result {
                 };
                 // a library opened from its catalog file is the one in use from now on, as Open Library makes it
                 // (after the snapshot above, so the writer saves it)
-                if opened_by_argument
+                if startup.is_none()
+                    && opened_by_argument
                     && problem.is_none()
                     && let Some(dir) = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned())
                 {
@@ -826,7 +1004,7 @@ fn main() -> eframe::Result {
                 // library is the one in its profile, wherever the profile is, and not in portable
                 // mode, whose settings go to other computers, each with a Pictures folder of its own
                 use lightcraft_engine::config::{profile_root, settings_are_portable};
-                if problem.is_none() && profile_root().is_none() && !settings_are_portable() {
+                if startup.is_none() && problem.is_none() && profile_root().is_none() && !settings_are_portable() {
                     writer.default_library = app.session.library.as_ref().map(|l| (launch.clone(), l.dir.clone()));
                     writer.remember_default(&mut app);
                 }
@@ -851,7 +1029,9 @@ fn main() -> eframe::Result {
                 if !nightly && !in_memory {
                     app = app.with_agents(agents(control_port));
                 }
-                if let Some(mut p) = problem {
+                if startup.is_some() {
+                    LAUNCH_FILES_HELD.store(!files.is_empty(), std::sync::atomic::Ordering::Relaxed);
+                } else if let Some(mut p) = problem {
                     // imported once the user has chosen where (into the library, or the temporary session)
                     LAUNCH_FILES_HELD.store(!files.is_empty(), std::sync::atomic::Ordering::Relaxed);
                     p.pending_import = files;
@@ -866,11 +1046,11 @@ fn main() -> eframe::Result {
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
-                let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
+                let menu = (app.native_menu && startup.is_none()).then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures, startup }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,
@@ -979,6 +1159,23 @@ fn note_for_restart(app: &LightcraftApp) {
 #[allow(clippy::unwrap_used)]
 mod tests;
 
+#[cfg(test)]
+#[test]
+fn startup_does_not_begin_before_the_loading_pass_and_cancellation_keeps_launch_files() {
+    let directory = std::env::temp_dir().join(format!("ts-startup-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let launch = Launch::Open { dir: Some(directory.clone()), remembered: false, alt_asks: false };
+    let mut session = Session::new();
+    let mut loading = StartupLoad::new(&launch, false, false, vec!["pending.jpg".into()]).unwrap();
+    assert!(loading.poll(&mut session).is_none());
+    assert!(loading.opening.is_none());
+    loading.cancelled = true;
+    assert!(matches!(loading.poll(&mut session), Some(Err(_))));
+    assert_eq!(loading.files, vec!["pending.jpg"]);
+    assert!(session.library.is_none());
+    assert!(!directory.exists());
+}
+
 /// Source-only regression declaration: the real exit seam must drain before save/shutdown.
 #[cfg(all(test, not(target_os = "macos")))]
 #[test]
@@ -987,7 +1184,7 @@ fn native_exit_drains_the_final_owned_output_before_shutdown() {
         let ctx = egui::Context::default();
         let inner = LightcraftApp::new(Session::new(), Services::default());
         inner.install_framework(&ctx);
-        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None }), NightlyExit::none());
+        let mut app = App(inner, PrefsWriter::default(), Some(HostWindow { ctx: ctx.clone(), textures: None, startup: None }), NightlyExit::none());
         for _ in 0..3 {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.0.logic(ui.ctx());

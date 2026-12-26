@@ -536,7 +536,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 break;
             }
             if let Some(run) = runs.get(g) {
-                group_header(app, ui, run, &ids, hr.translate(origin.to_vec2()), false);
+                group_header(app, ui, run, &ids, hr.translate(origin.to_vec2()), false, generation);
             }
         }
         let sticky = lay.headers.partition_point(|h| h.top() <= viewport.top()).checked_sub(1);
@@ -549,7 +549,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let next_top = lay.headers.get(g + 1).map(|h| h.top()).unwrap_or(f32::INFINITY);
             let y = viewport.top().min(next_top - HEADER_H);
             let hr = Rect::from_min_size(pos2(0.0, y), vec2(area.width(), HEADER_H)).translate(origin.to_vec2());
-            group_header(app, ui, run, &ids, hr, true);
+            group_header(app, ui, run, &ids, hr, true, generation);
         }
     });
     // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
@@ -576,6 +576,7 @@ const SCROLL_SETTLE: f64 = 0.5;
 /// What a scrolling photo strip (the grid, the filmstrip) showed last pass, to tell what changed.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Seen {
+    pub library: u64,
     pub active: Option<PhotoId>,
     pub source: lightcraft_engine::LibrarySource,
     /// Which order the photos were in (key, direction, shuffle seed): see [`arrangement`].
@@ -588,19 +589,22 @@ pub(crate) struct Seen {
 impl Seen {
     /// What the grid shows: the order and the date headers that lay it out.
     pub(crate) fn grid(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
+        Self {
+            library: app.session.library_generation(),
+            ..Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
+        }
     }
 
     /// What the filmstrip shows: the order (it has no date headers).
     pub(crate) fn strip(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, None)
+        Self { library: app.session.library_generation(), ..Self::of(&app.session.sort, app.session.source, app.session.selection.active, None) }
     }
 
     /// `thumb_size` is the grid's thumbnail size, which resolves its date grouping; `None` is the filmstrip.
     fn of(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::LibrarySource, active: Option<PhotoId>, thumb_size: Option<f32>) -> Self {
         let (order, group) = arrangement(sort, source, thumb_size.is_some());
         let shown = thumb_size.map_or(group, |size| resolve_group(group, size));
-        Seen { active, source, order, group, shown }
+        Seen { library: 0, active, source, order, group, shown }
     }
 }
 
@@ -663,7 +667,7 @@ pub(crate) fn follow_changed(was: Seen, drawn: u64, now: Seen, pass: u64) -> Fol
     // (`Month` picked while `Auto` already comes to months lays out nothing again; `Day` is not `Auto`
     // at day size, which folds sparse neighbouring days into one header)
     let regrouped = was.group != now.group && was.shown != now.shown;
-    if was.active != now.active || was.source != now.source || drawn + 1 < pass {
+    if was.library != now.library || was.active != now.active || was.source != now.source || drawn + 1 < pass {
         Follow::Active
     } else if was.order != now.order || regrouped {
         Follow::NewOrder
@@ -882,7 +886,7 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
 /// A date header: "Wednesday, 30 September 2026 · 12 photos" (a fold of sparse days reads
 /// "September 2026, 1–18 · 5 photos"). Clicking it selects the group (Cmd/Shift: adds to the
 /// selection).
-fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
+fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool, generation: u64) {
     let t = Tokens::get(ui.ctx());
     // the header's name is the text it shows (date, then count), so Voice Control's "click Sunday" finds it
     let label = crate::i18n::date_group_label(&run.key, false);
@@ -891,8 +895,9 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
     let action = Rect::from_min_max(pos2((r.right() - 66.0).max(r.left()), r.top()), r.max);
     let select = Rect::from_min_max(r.min, pos2(action.left(), r.bottom()));
-    let resp = host::live(ui).then(|| host::target(ui, ("group-header", run.start, pinned), select, host::Target::new(format!("{label} {count}"))));
-    let cull = host::live(ui).then(|| host::target(ui, ("group-cull", run.start, pinned), action, host::Target::new("Cull this group")));
+    let owner = (app.session.library_generation(), generation, run.start, pinned);
+    let resp = host::live(ui).then(|| host::target(ui, ("group-header", owner), select, host::Target::new(format!("{label} {count}"))));
+    let cull = host::live(ui).then(|| host::target(ui, ("group-cull", owner), action, host::Target::new("Cull this group")));
     if !pinned && let Some(resp) = &resp {
         crate::widgets::register_response(format!("group:{}", if run.key.is_empty() { "unknown" } else { &run.key }), r, resp);
     }
@@ -914,6 +919,9 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
         t.text_dim,
     );
     p.text(action.center(), Align2::CENTER_CENTER, "Cull", Tokens::role(ui, TypeRole::Label), t.accent);
+    if app.session.view_updating() {
+        return;
+    }
     if cull.is_some_and(|resp| resp.clicked()) {
         let group = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
         if !group.is_empty() {
@@ -929,7 +937,7 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 
 /// A large-grid section is only part of a date run. Never caption a partial count as
 /// the whole day. This selects or culls the section's displayed photos, not hidden members.
-fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect) {
+fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, generation: u64) {
     let t = Tokens::get(ui.ctx());
     let label = crate::i18n::date_group_label(&run.key, false);
     let title = format!("{label} · {} shown in this section", run.count);
@@ -937,11 +945,12 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids
     p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &title, Tokens::role(ui, TypeRole::Label), t.text_label);
     if host::live(ui) {
         let cut = Rect::from_min_max(r.min, pos2((r.right() - 80.0).max(r.left()), r.bottom()));
-        let resp = host::target(ui, ("section-date", ids.first(), run.start), cut, host::Target::new(title));
+        let owner = (app.session.library_generation(), generation, ids.first(), run.start);
+        let resp = host::target(ui, ("section-date", owner), cut, host::Target::new(title));
         let action = Rect::from_min_max(pos2(cut.right(), r.top()), r.max);
-        let cull = host::target(ui, ("section-cull", ids.first(), run.start), action, host::Target::new("Cull these photos"));
+        let cull = host::target(ui, ("section-cull", owner), action, host::Target::new("Cull these photos"));
         ui.painter().text(action.center(), Align2::CENTER_CENTER, "Cull", Tokens::role(ui, TypeRole::Label), t.accent);
-        if resp.clicked() || cull.clicked() {
+        if !app.session.view_updating() && (resp.clicked() || cull.clicked()) {
             let photos: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|id| id.0).collect();
             if cull.clicked() {
                 let eligible = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
@@ -1080,7 +1089,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
     // the filmstrip's thumbnail (`widgets::announce_cell`)
     let target = host::Target::new(spoken).drag().selected(selected).list_item();
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
+    let resp = host::live(ui).then(|| host::target(ui, ("cell", app.session.library_generation(), id.0), r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
@@ -1202,7 +1211,7 @@ fn auto_stop_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, rect
     } else {
         format!("{} kept, {} rejected of {}", facts.picked, facts.rejected, facts.total)
     };
-    let resp = ui.interact(badge, egui::Id::unique(("automatic-stop", id.0)), Sense::click());
+    let resp = ui.interact(badge, egui::Id::unique(("automatic-stop", app.session.library_generation(), id.0)), Sense::click());
     crate::widgets::announce(&resp, format!("{verb}, {} frames, {decision}", facts.total));
     crate::widgets::register(ui, format!("thumb:stop:{}", id.0), badge);
     if resp.clicked() && !resp.double_clicked() {
@@ -2246,6 +2255,16 @@ mod tests {
         let seen = |source| Seen::of(&lightcraft_catalog::Sort::default(), source, Some(id), Some(220.0));
         assert_eq!(follow_changed(seen(all), 4, seen(all), 5), Follow::Stay);
         assert_eq!(follow_changed(seen(all), 4, seen(album), 5), Follow::Active);
+    }
+
+    #[test]
+    fn reused_numeric_photo_id_in_another_library_follows_the_new_photo() {
+        let old = Seen {
+            library: 1,
+            ..Seen::of(&lightcraft_catalog::Sort::default(), lightcraft_engine::LibrarySource::All, Some(PhotoId(1)), Some(220.0))
+        };
+        let next = Seen { library: 2, ..old };
+        assert_eq!(follow_changed(old, 4, next, 5), Follow::Active);
     }
 
     #[test]

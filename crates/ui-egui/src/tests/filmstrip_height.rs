@@ -256,7 +256,7 @@ fn the_filmstrips_top_edge_resizes_it_from_the_keyboard() {
     let grip = egui::Id::unique("filmstripResize");
     // the edge is a Tab stop: Shift+Tab from the first thumbnail reaches it
     let first = h.app.session.visible_cloned()[0];
-    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", first.0))));
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", h.app.session.library_generation(), first.0))));
     h.settle(SETTLE);
     key(&mut h, "Tab", true);
     assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(grip), "the top edge takes the focus");

@@ -23,6 +23,8 @@ pub mod aidefringe;
 pub mod apple_photos;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
+#[cfg(not(target_arch = "wasm32"))]
+pub use archive::inventory::{GroupBy as ArchiveStorageBy, InventoryRequest as ArchiveInventoryRequest};
 pub mod availability;
 pub mod camera_detail;
 pub(crate) mod camera_preview;
@@ -3364,10 +3366,15 @@ impl Session {
             let Some(st) = self.catalog.stack(*id) else { continue };
             let key = stops.stop_of(st.top().0).and_then(|n| stops.frames(n).first()).copied().map(PhotoId).unwrap_or(st.top());
             let was = self.stop_folds.manual.get(&key).copied().unwrap_or(st.collapsed);
-            if was != collapsed {
+            if collapsed == st.collapsed {
+                // Returning to the saved default needs no override. Keeping
+                // a redundant override forever disables the ordinary fast
+                // listing/async path even after the user reopens the stack.
+                self.stop_folds.manual.remove(&key);
+            } else {
                 self.stop_folds.manual.insert(key, collapsed);
-                changed += 1;
             }
+            changed += usize::from(was != collapsed);
         }
         if changed > 0 {
             self.visible_key = None;
@@ -4176,7 +4183,7 @@ impl Session {
         {
             return positions.clone();
         }
-        let positions = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
+        let positions: Arc<HashMap<PhotoId, usize>> = Arc::new(visible.iter().enumerate().map(|(at, id)| (*id, at)).collect());
         self.gesture_members = Some((generation, positions.clone()));
         positions
     }

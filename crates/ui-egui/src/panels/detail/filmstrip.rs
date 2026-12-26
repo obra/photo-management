@@ -152,7 +152,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let cr = cell(start + j);
             // the cells begin under the grip's lowest points, which stay the grip's
             let hit = Rect::from_min_max(pos2(cr.left(), cr.top().max(edge.bottom())), cr.max);
-            let resp = ui.interact(hit, egui::Id::unique(("film", id.0)), Sense::click_and_drag());
+            let resp = ui.interact(hit, egui::Id::unique(("film", app.session.library_generation(), id.0)), Sense::click_and_drag());
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
             let px = ((256.0 * ppp.min(2.0) / 2.0) as usize * 2).max(crate::panels::grid::thumb_px(img_area.width().max(img_area.height()), ppp));
@@ -278,7 +278,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         let screen = Rect::from_min_max(viewport.min, pos2(viewport.right(), rail.top()));
         let width = f64::from(screen.width().max(1.0));
         let w = f64::from(cell_w);
-        let key = egui::Id::unique("film-f64-window");
+        let key = egui::Id::unique(("film-f64-window", app.session.library_generation()));
         let old = child.ctx().data(|d| d.get_temp::<(f64, f64, u64, PhotoId, usize, f64)>(key));
         let mut offset = old.map_or(0.0, |x| x.0);
         if let Some((_, previous_w, previous_gen, anchor, at, delta)) = old
@@ -338,7 +338,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     }
     let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // Small collections retain the original scroll area's touch and accessibility behaviour.
-    let last_cells = egui::Id::unique("film-cell-w");
+    let last_cells = egui::Id::unique(("film-cell-w", app.session.library_generation()));
     if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
         && was_w != cell_w
     {

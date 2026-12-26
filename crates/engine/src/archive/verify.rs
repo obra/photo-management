@@ -428,7 +428,7 @@ pub fn pump(s: &mut Session, max_files: usize, max_bytes: u64, wait_ms: u64) -> 
     poll(s, wait_ms)
 }
 
-fn poll(s: &mut Session, wait_ms: u64) -> Result<Value> {
+pub(crate) fn poll(s: &mut Session, wait_ms: u64) -> Result<Value> {
     let Some(worker) = s.archive_verify.as_ref() else {
         return Ok(json!({"running":false}));
     };
@@ -590,12 +590,20 @@ pub fn prune(s: &Session, ids: BTreeSet<String>) -> Result<Value> {
 /// whose immutable catalog facts no longer match, or that didn't match their trusted baseline.
 pub fn duplicates(s: &mut Session) -> Result<Value> {
     let mut store = locked_store(s)?;
-    let checkpoint = load(&mut store)?.ok_or_else(|| err("run archive verification first"))?;
-    let mut rows_store = chunks(&mut store, false)?;
     let imports = ingest::archive_marks(s);
+    duplicates_from(&mut store, &s.catalog, &imports)
+}
+
+pub(super) fn duplicates_from(
+    store: &mut FsStore,
+    catalog: &lightcraft_catalog::Catalog,
+    imports: &BTreeMap<u32, ingest::ArchiveMarks>,
+) -> Result<Value> {
+    let checkpoint = load(store)?.ok_or_else(|| err("run archive verification first"))?;
+    let mut rows_store = chunks(store, false)?;
     let mut groups = BTreeMap::<String, BTreeMap<String, PhotoId>>::new();
     visit_rows(&mut rows_store, &checkpoint, |row| {
-        if row.outcome != Outcome::Matched || s.catalog.photo(row.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() != Some(&row.fact) {
+        if row.outcome != Outcome::Matched || catalog.photo(row.fact.id).and_then(|p| Fact::of(p, imports)).as_ref() != Some(&row.fact) {
             return;
         }
         let Some(digest) = row.observed else { return };
@@ -659,14 +667,26 @@ fn compare(a: &Fact, b: &Fact, max: u64, mark: &impl Fn(&Path) -> Option<String>
 
 pub fn confirm_pair(s: &mut Session, ids: [PhotoId; 2], max: u64) -> Result<Value> {
     let mut store = locked_store(s)?;
-    let checkpoint = load(&mut store)?.ok_or_else(|| err("run archive verification first"))?;
-    let mut rows_store = chunks(&mut store, false)?;
     let imports = ingest::archive_marks(s);
+    let disk = ingest::archive_disk(s);
+    pair_from(&mut store, &s.catalog, &imports, ids, max, &|p| disk.mark(p))
+}
+
+pub(super) fn pair_from(
+    store: &mut FsStore,
+    catalog: &lightcraft_catalog::Catalog,
+    imports: &BTreeMap<u32, ingest::ArchiveMarks>,
+    ids: [PhotoId; 2],
+    max: u64,
+    mark: &impl Fn(&Path) -> Option<String>,
+) -> Result<Value> {
+    let checkpoint = load(store)?.ok_or_else(|| err("run archive verification first"))?;
+    let mut rows_store = chunks(store, false)?;
     let mut found = BTreeMap::new();
     visit_rows(&mut rows_store, &checkpoint, |r| {
         if ids.contains(&r.fact.id)
             && r.outcome == Outcome::Matched
-            && s.catalog.photo(r.fact.id).and_then(|p| Fact::of(p, &imports)).as_ref() == Some(&r.fact)
+            && catalog.photo(r.fact.id).and_then(|p| Fact::of(p, imports)).as_ref() == Some(&r.fact)
         {
             found.insert(r.fact.id, r);
         }
@@ -677,8 +697,7 @@ pub fn confirm_pair(s: &mut Session, ids: [PhotoId; 2], max: u64) -> Result<Valu
     if a.observed != b.observed {
         return Err(err("the photos are not a checksum candidate pair"));
     }
-    let disk = ingest::archive_disk(s);
-    let equal = compare(&a.fact, &b.fact, max, &|p| disk.mark(p))?;
+    let equal = compare(&a.fact, &b.fact, max, mark)?;
     Ok(
         json!({"ids":ids,"byteEqual":equal,"confirmed":equal,"reclaimableBytes":null,"note":"Read both distinct files in full; equality is an observation, not permission to remove."}),
     )

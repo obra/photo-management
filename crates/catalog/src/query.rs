@@ -24,6 +24,11 @@ pub struct Filter {
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
     /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
+    /// A view-only import source constraint. This is an independent predicate,
+    /// never interpolated into the user's forgiving search grammar and never
+    /// written into an older format's saved Filter.
+    #[serde(skip)]
+    pub source_import: Option<u32>,
     pub rating: u8,
     pub rating_op: RatingOp,
     pub flag: Option<Flag>,
@@ -529,7 +534,11 @@ impl Filter {
 
     /// What [`Filter::text`] asks for.
     pub(crate) fn search(&self) -> crate::search::Node {
-        crate::search::Search::parse(&self.text).asked()
+        let asked = crate::search::Search::parse(&self.text).asked();
+        match self.source_import {
+            Some(id) => crate::search::Node::All(vec![asked, crate::search::Search::parse(&format!("import:{id}")).asked()]),
+            None => asked,
+        }
     }
 
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {

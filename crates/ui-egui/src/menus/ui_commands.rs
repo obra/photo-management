@@ -65,6 +65,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("lens.compare", "Compare Lens", Some("Cmd+4"), "View"),
     ("lens.map", "Map Lens", Some("Cmd+5"), "View"),
     ("lens.people", "People Lens", Some("Cmd+6"), "View"),
+    ("archive.open", "Archive", None, "View"),
     ("ui.dock", "Arrange Panel", None, ""),
     ("ui.dock.reset", "Reset Panel Layout", None, "Window"),
     ("view.photoGrid", "Photo Grid", None, "View"),

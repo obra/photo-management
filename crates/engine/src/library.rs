@@ -414,6 +414,13 @@ impl LibraryStores {
         self.read_as(models, progress, false)
     }
 
+    pub(crate) fn read_for_startup(self, models: Option<&Path>, progress: &Arc<LoadProgress>, existing_only: bool) -> Result<ReadLibrary> {
+        let LibraryStores { dir, catalog, files, on_disk } = self;
+        let pin = || crate::denoise::capture_legacy_pin(models).map_err(lightcraft_catalog::CatalogError::Io);
+        let (journal, catalog, report) = Journal::open_for_startup(catalog, progress, pin, existing_only)?;
+        Ok(ReadLibrary { dir, files, on_disk, journal, catalog, report })
+    }
+
     fn read_as(self, models: Option<&Path>, progress: &Arc<LoadProgress>, mend: bool) -> Result<ReadLibrary> {
         let LibraryStores { dir, catalog, files, on_disk } = self;
         let pin = || crate::denoise::capture_legacy_pin(models).map_err(lightcraft_catalog::CatalogError::Io);
@@ -1331,6 +1338,10 @@ impl Session {
 
     /// The library at `dir`, checked to be one (or a place for a new one) and locked, with nothing read yet.
     pub(crate) fn library_at(&mut self, dir: &Path) -> Result<LibraryPlace> {
+        self.library_at_policy(dir, false)
+    }
+
+    pub(crate) fn library_at_policy(&mut self, dir: &Path, existing_only: bool) -> Result<LibraryPlace> {
         let input = dir.to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -1351,7 +1362,15 @@ impl Session {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(EngineError::Other(format!("can't inspect the folder: {e}"))),
         }
-        let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
+        let catalog = if existing_only {
+            if !library_state(&dir).map_err(|e| EngineError::Other(format!("can't inspect the library: {e}")))? {
+                return Err(EngineError::Other("The remembered library is missing; reconnect its drive or choose another library.".into()));
+            }
+            OpenedFolder::at(&dir).map(FsStore::in_folder)
+        } else {
+            FsStore::open(&dir)
+        }
+        .map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
         // the folder `dir` names now: both stores write only while it still does (issue #3240)
         let folder = catalog.folder().clone();
         let stores =
@@ -1372,6 +1391,12 @@ impl Session {
         // time it is mounted): the note this session's lock wrote into it
         if let Some(note) = lock.as_deref().and_then(LibraryLock::note) {
             folder.vouch(note);
+        }
+        if existing_only {
+            folder.check().map_err(|e| EngineError::Other(format!("library folder disappeared: {e}")))?;
+            if !library_state(&dir).map_err(|e| EngineError::Other(format!("can't inspect the library: {e}")))? {
+                return Err(EngineError::Other("The remembered library disappeared while opening.".into()));
+            }
         }
         Ok(LibraryPlace { stores, folder, lock, reused })
     }
@@ -1414,7 +1439,6 @@ impl Session {
     }
 
     pub(crate) fn save_before_switch(&mut self) -> Result<()> {
-        self.flush_cull()?;
         self.finish_preview_budget();
         let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
@@ -1437,7 +1461,11 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
-        self.save_settings_before_switch()
+        self.save_settings_before_switch()?;
+        // A damaged optional run file must never stop the main catalog
+        // from recording decisions. Only after it is safe do we refuse a
+        // switch whose live run writer has not finished.
+        self.flush_cull()
     }
 
     /// A retry uses a library-local photo ID. Give the old library a last
@@ -2101,7 +2129,14 @@ impl Session {
     }
 
     fn closing_snapshot(&mut self) -> Result<()> {
-        self.flush_cull()?;
+        // The flags are the work; the run's place is ancillary. A cull
+        // checkpoint failure should not skip the catalog's closing snapshot.
+        let catalog = self.closing_catalog_snapshot();
+        let place = self.flush_cull();
+        catalog.and(place)
+    }
+
+    fn closing_catalog_snapshot(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
         }

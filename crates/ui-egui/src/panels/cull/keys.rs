@@ -65,6 +65,7 @@ fn toggle(app: &mut LightcraftApp, id: &str) -> bool {
         }
         "cullView.hints" => {
             app.cull_view.hints = !app.cull_view.hints;
+            app.ui.settings.cull_key_hints = app.cull_view.hints;
         }
         "cullView.grid" => mode(app, Mode::Grid),
         "cullView.compare" => mode(app, Mode::Compare),
@@ -92,7 +93,7 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
         if let Some(scope) = match id {
             "cullView.rate1" => Some("picks"),
             "cullView.rate2" => Some("rejects"),
-            "cullView.rate3" => Some("undecided"),
+            "cullView.rate3" => Some("left"),
             "cullView.rate4" => Some("skipped"),
             "cullView.rate5" => Some("neverSeen"),
             _ => None,
@@ -175,6 +176,16 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
     }
     if crate::text_field::typing(ctx) || app.text_focus || app.ui.name_edit.is_some() || app.recording_shortcut.is_some() {
         app.cull_view.armed = None;
+        return true;
+    }
+    if super::source_mismatch(app) {
+        app.cull_view.armed = None;
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            let _ = app.run("view.cull", json!({"sourceOnly":true}));
+        } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            app.cull_view.mode = Mode::Stage;
+            super::back(app);
+        }
         return true;
     }
     let events = ctx.input(|i| i.events.clone());

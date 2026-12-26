@@ -3,9 +3,11 @@
 //! remote windows, copying/moving, sidecars, and dynamic export locations
 //! are not exposed here until their filesystem operations can use the same capabilities.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -95,14 +97,15 @@ impl Root {
         let (name, parent) = components.split_last().ok_or("an individual file is required")?;
         let dir = self.directory(parent)?;
         let info = fs::statat(&dir, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
-        if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile {
-            return Err("not an ordinary automation file (links and special files are refused)".into());
+        if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile || info.st_nlink != 1 {
+            return Err("not a single-link regular automation file (symbolic links, hard links and special files are refused)".into());
         }
         let fd = fs::openat(&dir, name.as_os_str(), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())
             .map_err(error)?;
         let file = std::fs::File::from(fd);
-        if !file.metadata().map_err(error)?.is_file() {
-            return Err("not a regular automation file".into());
+        let info = file.metadata().map_err(error)?;
+        if !info.is_file() || info.nlink() != 1 {
+            return Err("not a single-link regular automation file".into());
         }
         Ok(file)
     }
@@ -306,8 +309,19 @@ impl Confined {
         let mut photos = Vec::new();
         let mut rejected = Vec::new();
         let now = import::system_clock();
+        // Bound duplicate discovery to a set of this call's candidates, not a catalog
+        // scan once per file (10,000 paths against a million-photo catalog).
+        let mut fresh: HashSet<&str> = files.iter().map(String::as_str).collect();
+        for photo in self.inner.session.catalog.photos() {
+            if fresh.is_empty() {
+                break;
+            }
+            if let Source::File { path } = &photo.source {
+                fresh.remove(path.as_str());
+            }
+        }
         for path in &files {
-            if self.inner.session.catalog.photos().any(|p| matches!(&p.source, Source::File {path: old} if old == path)) {
+            if !fresh.contains(path.as_str()) {
                 continue;
             }
             let bytes = self.read.read(path)?;
@@ -548,6 +562,8 @@ mod tests {
         assert!(read.read("../other").is_err());
         assert!(read.read(outside.to_str().unwrap()).is_err());
         symlink(&outside, root.join("read/link.jpg")).unwrap();
+        std::fs::hard_link(&outside, root.join("read/hard.jpg")).unwrap();
+        assert!(read.read("hard.jpg").is_err(), "a hard link aliases bytes outside the root");
         symlink(&root, root.join("read/nested/link")).unwrap();
         assert!(read.read("link.jpg").is_err());
         assert!(read.read("nested/link/other").is_err());
@@ -776,6 +792,7 @@ mod tests {
           <calibration><distortion model="poly3" focal="18" k1="-0.03" /></calibration></lens></lensdatabase>"#,
         )
         .unwrap();
+        let _serial = crate::serial_sockets_and_children();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "confined::tests::confined_decoder_ignores_external_global_profiles", "--nocapture"])
             .env("TESTSTRIP_CONFINED_PROFILE_FIXTURE", &root)

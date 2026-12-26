@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             crate::archive::cleanup::preview(s,ids)
         }),
-        cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump|cancel|history|prune, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592, waitMs?: 0..2000, runs?: [archived run ids]}", native, |s,p| {
+        cmd!(query "archive.verify", "Verify Archive Files", [], None, "{action?: state|start|pump|poll|cancel|history|prune, scope?: all|[photo ids], confirm?: true, maxFiles?: 1..256, maxBytes?: 1..8589934592, waitMs?: 0..2000, runs?: [archived run ids]}", native, |s,p| {
             let action=optional(p,"action","archive.verify")?.unwrap_or("state");
             match action {
                 "state"=>crate::archive::verify::state(s),
@@ -67,13 +67,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     crate::archive::verify::pump(s,files,bytes,wait)
                 }
                 "cancel"=>Ok(crate::archive::verify::cancel(s)),
+                "poll"=>crate::archive::verify::poll(s,0),
                 "history"=>crate::archive::verify::history(s),
                 "prune"=>{
                     confirm(p,"archive.verify")?;
                     let ids=p.get("runs").and_then(Value::as_array).ok_or_else(||bad("archive.verify","runs must name archived run ids"))?.iter().map(|v|v.as_str().map(str::to_owned).ok_or_else(||bad("archive.verify","run ids must be strings"))).collect::<Result<std::collections::BTreeSet<_>>>()?;
                     crate::archive::verify::prune(s,ids)
                 }
-                _=>Err(bad("archive.verify","action must be state, start, pump, cancel, history or prune")),
+                _=>Err(bad("archive.verify","action must be state, start, pump, poll, cancel, history or prune")),
             }
         }),
         cmd!(query "archive.duplicates", "Archive Duplicate Candidates", [], None, "{kind?: bytes, ids?: [two photo ids], confirm?: true, maxBytes?: 1..8589934592}", native, |s,p| {

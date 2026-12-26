@@ -29,6 +29,10 @@ pub(crate) struct State {
     error: Option<String>,
 }
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "archive.open" {
+        app.ui.dialog = Some(crate::state::Dialog::Archive);
+        return Some(Ok(json!({"dialog":"archive"})));
+    }
     if id == "lens.cullImport" {
         let id = p.get("id").and_then(Value::as_u64);
         return Some(match id {
@@ -131,6 +135,23 @@ fn button(ui: &mut egui::Ui, id: &str, label: &str, tip: &str, active: bool) -> 
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn source_account_key(s: &lightcraft_engine::Session, now: &str) -> String {
+    let minute = now.get(..16).unwrap_or(now);
+    format!(
+        "{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        s.library_generation(),
+        s.catalog.revision,
+        s.catalog.look_hash_revision(),
+        s.source,
+        s.filter,
+        s.narrow,
+        s.browse,
+        s.library_folder,
+        minute
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
     use std::sync::mpsc::{self, TryRecvError};
     if lightcraft_engine::find_command("library.account").is_none() {
@@ -140,25 +161,15 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.session.source == lightcraft_engine::LibrarySource::Missing {
         app.shell_nav.account = None;
         app.shell_nav.account_key.clear();
-        app.shell_nav.account_job = None;
+        // Keep a previous worker's receiver until it finishes. Dropping it
+        // here and switching back would start a second expensive snapshot.
         app.shell_nav.error = Some(tr("Missing-photo totals depend on the live drive check").into());
         return;
     }
     let now = ctx.input(|i| i.time);
     let s = &app.session;
     let captured_now = (s.clock)();
-    let minute = captured_now.get(..16).unwrap_or(&captured_now);
-    let key = format!(
-        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-        s.library_generation(),
-        s.catalog.revision,
-        s.source,
-        s.filter,
-        s.narrow,
-        s.browse,
-        s.library_folder,
-        minute
-    );
+    let key = source_account_key(s, &captured_now);
     if app.shell_nav.account_key != key {
         app.shell_nav.account_key = key.clone();
         app.shell_nav.account = None;
@@ -179,7 +190,8 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return;
             }
-            Err(TryRecvError::Disconnected) => app.shell_nav.error = Some(tr("Source account stopped unexpectedly").into()),
+            Err(TryRecvError::Disconnected) if asked == key => app.shell_nav.error = Some(tr("Source account stopped unexpectedly").into()),
+            Err(TryRecvError::Disconnected) => {}
         }
     }
     if app.shell_nav.account.is_some() || app.shell_nav.error.is_some() {
@@ -232,6 +244,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if button(ui, id, label, &tooltip, current(app) == id) {
                     action = Some((id, json!({})));
                 }
+            }
+            if button(ui, "archive.open", "Archive", "Inspect drive identity, storage, verification, duplicates and catalog backups", false) {
+                action = Some(("archive.open", json!({})));
             }
         });
         ui.horizontal_wrapped(|ui| {

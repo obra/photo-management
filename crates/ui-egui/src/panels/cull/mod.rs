@@ -75,7 +75,8 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
         && !hidden
         && app.session.library_generation() == context.generation
         && app.session.cull_run.as_ref().is_some_and(|r| r.serial == context.run)
-        && app.ui.dialog.is_none();
+        && app.ui.dialog.is_none()
+        && !source_mismatch(app);
     if !valid {
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
@@ -261,7 +262,7 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     params["observedOnly"] = json!(true);
     let response = app.run("cull.start", params)?;
     let serial = response["run"].as_u64().unwrap_or_default();
-    let hints = app.cull_view.hints;
+    let hints = app.ui.settings.cull_key_hints;
     app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
     app.ui.view = ViewMode::Cull;
     app.ui.fullscreen = false;
@@ -316,7 +317,28 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
         }
     }
 }
+/// A change to the source/filter is not a change to a frozen run. Refuse
+/// decisions until the person explicitly starts a run from the new source.
+fn source_mismatch(app: &LightcraftApp) -> bool {
+    let Some(run) = app.session.cull_run.as_ref() else {
+        return false;
+    };
+    let Ok(source) = serde_json::from_str::<Value>(run.source_key()) else {
+        return false;
+    };
+    if source.get("source").is_none() {
+        return false;
+    }
+    let s = &app.session;
+    source != json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow})
+}
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
+    if source_mismatch(app) {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
+        return;
+    }
     if let Some(t) = target(app) {
         if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") {
             p["photo"] = json!(t.photo);
@@ -364,7 +386,8 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
     let Some(target) = target(app) else {
         return Some(Err(tr("No shown photo is staged").into()));
     };
-    if !matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB)
+    if source_mismatch(app)
+        || !matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB)
         || app.cull_view.displayed != Some(target)
         || !app.cull_view.displayed_ready
         || !app.session.cull_seen_decision(PhotoId(target.photo))
@@ -412,6 +435,10 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
 }
 
 pub(crate) fn commit_return(app: &mut LightcraftApp) {
+    if source_mismatch(app) {
+        let _ = enter(app, &json!({"sourceOnly":true}));
+        return;
+    }
     match app.cull_view.mode {
         Mode::Start => {
             app.cull_view.mode = Mode::Stage;
@@ -487,6 +514,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     if app.cull_view.serial != initial.target.run || app.cull_view.generation != initial.target.generation {
         let hints = app.cull_view.hints;
         app.cull_view = State { serial: initial.target.run, generation: initial.target.generation, hints, ..Default::default() };
+    }
+    if source_mismatch(app) {
+        app.cull_view.armed = None;
+        app.cull_view.displayed_ready = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(40.0);
+            ui.heading(tr("Source or filters changed"));
+            ui.label(tr("Start a run from the new source. Your previous decisions are kept."));
+            if button(ui, "Cull this source", "Start a new run (Return)") {
+                let _ = enter(app, &json!({"sourceOnly":true}));
+            }
+            if button(ui, "Back to grid", "Return to the library") {
+                app.cull_view.mode = Mode::Stage;
+                back(app);
+            }
+        });
+        return;
     }
     app.cull_view.textures.begin();
     let visible = initial.frames.iter().map(|f| PhotoId(f.id)).take(128).collect::<Vec<_>>();
@@ -602,6 +646,7 @@ fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::All => "Everything",
         Scope::Undecided => "Undecided",
+        Scope::Left => "Left undecided",
         Scope::Picks => "Picks",
         Scope::Rejects => "Rejects",
         Scope::Skipped => "Skipped",
@@ -625,7 +670,7 @@ fn end_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         for (scope, n) in [
             (Scope::Picks, s.counts.picked),
             (Scope::Rejects, s.counts.rejected),
-            (Scope::Undecided, s.counts.to_go()),
+            (Scope::Left, s.counts.undecided),
             (Scope::Skipped, s.counts.skipped),
             (Scope::NeverSeen, s.counts.never_seen),
         ] {
