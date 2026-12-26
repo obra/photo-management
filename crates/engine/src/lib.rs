@@ -1385,7 +1385,11 @@ impl Session {
         if self.depth == 0 {
             let skip = std::mem::take(&mut self.skip_auto_write);
             if r.is_ok() && self.xmp.auto_write && self.pending_log.len() > log_start {
-                let mirrored = if skip { self.stage_auto_xmp_since(log_start, true).map(|_| ()) } else { self.auto_write_sidecars_since(log_start) };
+                let mirrored = if skip {
+                    self.stage_auto_xmp_since(log_start, sidecar::AutoXmpMode::Suppress).map(|_| ())
+                } else {
+                    self.auto_write_sidecars_since(log_start)
+                };
                 if let Err(e) = mirrored {
                     r = Err(e);
                 }
@@ -2100,7 +2104,10 @@ impl Session {
         }
         // Dropping the queued step, rather than logging its reversal after it, keeps a write cut short (a crash, a full
         // disk) from saving the step without its reversal: each op is its own record in the log.
-        match step.pending.filter(|at| at.saturating_add(1) == self.pending_log.len()) {
+        match step
+            .pending
+            .filter(|at| at.saturating_add(1) == self.pending_log.len() && !self.pending_log.get(*at).is_some_and(sidecar::op_has_xmp_intent))
+        {
             Some(at) => self.pending_log.truncate(at),
             None => self.pending_log.push(e.op),
         }

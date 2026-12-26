@@ -1313,7 +1313,7 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 /// so the log is flushed first.
 fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
-    let auto = if s.xmp.auto_write { s.stage_auto_xmp_since(log0, false) } else { Ok(Vec::new()) };
+    let auto = if s.xmp.auto_write { s.stage_auto_xmp_since(log0, crate::sidecar::AutoXmpMode::Queue) } else { Ok(Vec::new()) };
     let before = s.pending_log.len();
     let auto = auto.and_then(|ids| s.persist().and_then(|()| s.flush_log()).map(|()| ids));
     let auto = match auto {

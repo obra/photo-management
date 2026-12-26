@@ -3839,20 +3839,31 @@ fn repeated_outbox_staging_preserves_record_order_and_one_generation_per_photo()
     s.execute("library.import", &json!({"paths": [file]})).unwrap();
     let id = only(&s);
     let start = s.pending_log.len();
-    s.commit("batch", lightcraft_catalog::Op::Batch { ops: vec![
-        lightcraft_catalog::Op::SetRating { id, rating: 2 },
-        lightcraft_catalog::Op::SetFlag { id, flag: Flag::Pick },
-        lightcraft_catalog::Op::SetRating { id, rating: 3 },
-    ] }).unwrap();
-    s.stage_auto_xmp_since(start, false).unwrap();
+    s.commit(
+        "batch",
+        lightcraft_catalog::Op::Batch {
+            ops: vec![
+                lightcraft_catalog::Op::SetRating { id, rating: 2 },
+                lightcraft_catalog::Op::SetFlag { id, flag: Flag::Pick },
+                lightcraft_catalog::Op::SetRating { id, rating: 3 },
+            ],
+        },
+    )
+    .unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
     assert_eq!(s.catalog.xmp_pending(id), Some(1));
     s.commit("another", lightcraft_catalog::Op::SetRating { id, rating: 4 }).unwrap();
-    s.stage_auto_xmp_since(start, false).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
     let version = s.catalog.xmp_pending(id).unwrap();
     assert_eq!(version, 2);
-    s.stage_auto_xmp_since(start, false).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Queue).unwrap();
     assert_eq!(s.catalog.xmp_pending(id), Some(version));
     assert_eq!(s.pending_log.len(), start + 2);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.title = "a suppressed detector update".into();
+    s.commit("detector", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    s.stage_auto_xmp_since(start, crate::sidecar::AutoXmpMode::Suppress).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version), "background suppression does not cancel an older user retry");
     s.persist().unwrap();
     s.flush_log().unwrap();
     drop(s);

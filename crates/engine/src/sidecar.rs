@@ -1587,6 +1587,23 @@ fn read_all(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
     }
 }
 
+/// Queue user metadata, suppress new background-generated mirrors, or retire
+/// a prior request when an authoritative external read replaced its contents.
+#[derive(Clone, Copy)]
+pub(crate) enum AutoXmpMode {
+    Queue,
+    Suppress,
+    Retire,
+}
+
+pub(crate) fn op_has_xmp_intent(op: &Op) -> bool {
+    match op {
+        Op::SetXmpIntent { .. } => true,
+        Op::Batch { ops } => ops.iter().any(op_has_xmp_intent),
+        _ => false,
+    }
+}
+
 /// Photo ids touched by an op (for auto-write).
 pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
     match op {
@@ -2047,7 +2064,7 @@ impl Session {
     /// the *same* journal record. Preserve the number/order of records: cull checkpoints
     /// and existing recovery sequences name them. Do not add an intent inverse to user
     /// undo; ordinary undo/redo changes metadata and queues a fresh generation here.
-    pub(crate) fn stage_auto_xmp_since(&mut self, log_start: usize, retire: bool) -> Result<Vec<PhotoId>> {
+    pub(crate) fn stage_auto_xmp_since(&mut self, log_start: usize, mode: AutoXmpMode) -> Result<Vec<PhotoId>> {
         fn invalidated_targets(op: &Op, out: &mut std::collections::BTreeSet<PhotoId>) {
             match op {
                 // A rename/move updates SetFile but keeps the same original. A relink,
@@ -2061,6 +2078,12 @@ impl Session {
         }
         let mut all = std::collections::BTreeSet::new();
         for index in log_start..self.pending_log.len() {
+            // A failed append or a nested flush can expose an already-decorated
+            // record again. Its CAS was prepared at its original sequence;
+            // appending a newer generation to that old record breaks replay.
+            if op_has_xmp_intent(&self.pending_log[index]) {
+                continue;
+            }
             let mut ids = Vec::new();
             op_photos(&self.pending_log[index], &mut ids);
             let ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
@@ -2068,10 +2091,12 @@ impl Session {
             invalidated_targets(&self.pending_log[index], &mut invalid);
             let mut retired = invalid.clone();
             let mut queued = Vec::new();
-            if retire {
-                retired.extend(ids);
-            } else {
-                queued.extend(ids.into_iter().filter(|id| !invalid.contains(id) && self.catalog.photo(*id).is_some_and(|p| auto_xmp_photo(p))));
+            match mode {
+                AutoXmpMode::Retire => retired.extend(ids),
+                AutoXmpMode::Suppress => {}
+                AutoXmpMode::Queue => {
+                    queued.extend(ids.into_iter().filter(|id| !invalid.contains(id) && self.catalog.photo(*id).is_some_and(|p| auto_xmp_photo(p))))
+                }
             }
             let mut intents: Vec<_> = retired
                 .iter()
@@ -2108,7 +2133,7 @@ impl Session {
     }
 
     pub(crate) fn auto_write_sidecars_since(&mut self, log_start: usize) -> Result<()> {
-        let ids = self.stage_auto_xmp_since(log_start, false)?;
+        let ids = self.stage_auto_xmp_since(log_start, AutoXmpMode::Queue)?;
         self.auto_write_sidecar_ids(ids);
         Ok(())
     }

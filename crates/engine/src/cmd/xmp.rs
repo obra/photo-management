@@ -49,7 +49,11 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
+        let log_start = s.pending_log.len();
         s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops })?;
+        if s.xmp.auto_write {
+            s.stage_auto_xmp_since(log_start, crate::sidecar::AutoXmpMode::Retire)?;
+        }
         // Don't auto-write the sidecars just read: that would add our `lc:settings` to one that had
         // only another app's `crs:` settings, and later reads prefer `lc:settings`, so that app's
         // next edits would be ignored (issue #934). The next edit, or Save Metadata, writes them.
