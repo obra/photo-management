@@ -1134,18 +1134,29 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
+    let result = confirm_open_dialog(app, dlg);
+    // The relink review already records its refusal in the dialog; keep it open for review.
+    if matches!(dlg, Dialog::RelinkGroup { .. }) {
+        return match result {
+            Err(_) => false,
+            Ok(r) => {
+                let n = r["ids"].as_array().map_or(0, Vec::len);
+                app.toast(ctx, crate::i18n::tr_format!("Relinked {n} catalog records", n = n));
+                true
+            }
+        };
+    }
+    confirmed_other(app, ctx, dlg, result)
+}
+
+/// Closing and notification rules for the other confirmation dialogs.
+fn confirmed_other(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog, result: Result<serde_json::Value, String>) -> bool {
     let mut closed = false;
-    match confirm_open_dialog(app, dlg) {
+    match result {
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
         // start: Download again or Not Now)
-        Err(_) if matches!(dlg, Dialog::RelinkGroup { .. }) => {}
-        Ok(r) if matches!(dlg, Dialog::RelinkGroup { .. }) => {
-            let n = r["ids"].as_array().map_or(0, Vec::len);
-            app.toast(ctx, crate::i18n::tr_format!("Relinked {n} catalog records", n = n));
-            closed = true;
-        }
         Err(e)
             if matches!(
                 dlg,
