@@ -575,18 +575,67 @@ mod tests {
         h.step();
         assert!(h.painted_text().iter().any(|t| t.contains("Pending XMP write")));
         let tree = h.view.accesskit.as_ref().unwrap();
-        let pending_row = tree
+        let pending_row = &tree
             .nodes
             .iter()
             .find(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label().is_some_and(|label| label.contains("same path")))
             .unwrap()
-            .1
-            .clone();
+            .1;
         assert!(pending_row.is_disabled(), "pending XMP record is disabled for assistive technology too");
         h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE);
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(source(&h.app, copy), old);
         assert_eq!(source(&h.app, independent), other);
+    }
+
+    #[test]
+    fn shared_missing_file_review_scrolls_to_last_record_without_losing_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = dir.path().join("長い写真フォルダー-".repeat(12)).join("旅行の写真-".repeat(12));
+        let old = picture_in(&long, 10);
+        let new_dir = dir.path().join("移動した写真-".repeat(12)).join("アーカイブ-".repeat(12));
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let new = new_dir.join("一枚.png").to_string_lossy().into_owned();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.execute("library.import", &json!({"paths":[old],"mode":"add"})).unwrap();
+        let original = session.active().unwrap().0;
+        let copies = session.execute("photo.virtualCopy", &json!({"ids":vec![original;127],"name":"現像コピー"})).unwrap();
+        assert_eq!(copies["ids"].as_array().unwrap().len(), 127);
+        std::fs::rename(&old, &new).unwrap();
+        let app = LightcraftApp::new(session, Default::default());
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+        h.step();
+        let Some(Dialog::RelinkGroup { review, .. }) = &h.app.ui.dialog else { panic!("relink review missing") };
+        let records = review["records"].as_array().unwrap();
+        assert_eq!(records.len(), 128);
+        let first = format!("check:relinkGroup:{}", records[0]["id"].as_u64().unwrap());
+        let last = format!("check:relinkGroup:{}", records[127]["id"].as_u64().unwrap());
+        let last_id = records[127]["id"].as_u64().unwrap();
+        let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(key, _)| key == id).map(|(_, r)| *r);
+        let footer = rect(&h, "button:dialogOk").unwrap();
+        let cancel = rect(&h, "button:dialogCancel").unwrap();
+        let first_rect = rect(&h, &first).unwrap();
+        assert!(first_rect.is_positive() && first_rect.bottom() < footer.top());
+        assert!(h.view.ctx.content_rect().contains_rect(footer) && h.view.ctx.content_rect().contains_rect(cancel));
+        assert!(!rect(&h, &last).is_some_and(|r| r.is_positive()), "off-screen checkbox cannot expose a hit rectangle");
+        h.request("ui.clickWidget", json!({"id":last}), SETTLE);
+        assert!(matches!(&h.app.ui.dialog, Some(Dialog::RelinkGroup { selected, .. }) if selected.is_empty()));
+        h.request("ui.move", json!({"x":first_rect.center().x,"y":first_rect.center().y}), SETTLE);
+        for _ in 0..8 {
+            h.request("ui.scroll", json!({"dy":-5000.0}), SETTLE);
+            h.step();
+        }
+        assert!(h.step_until(SETTLE, |h| rect(h, &last).is_some_and(|r| r.is_positive() && r.bottom() < footer.top())));
+        let bottom = rect(&h, &last).unwrap();
+        let footer = rect(&h, "button:dialogOk").unwrap();
+        assert!(bottom.bottom() <= footer.top() && h.view.ctx.content_rect().contains_rect(footer));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":last}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, last_id), new);
+        assert_eq!(source(&h.app, original), old, "the other 127 records remain at the original path");
+        assert_eq!(h.app.session.catalog.photos().filter(|p| p.library_file() == Some(old.as_str())).count(), 127);
     }
 
     #[test]
