@@ -418,7 +418,21 @@ fn folder_header_sdk_layout_breadcrumbs_count_and_owned_fixture_cleanup() {
         }
         assert!(r.h.app.widgets.iter().any(|(name, _)| name.starts_with("crumb:")));
         let count = crate::panels::chips::count_text(r.h.app.session.visible_cloned().len(), r.h.app.session.source_total(), false);
-        let expected = format!("{} selected · {count}", r.h.app.session.selection.ids.len());
+        let bytes: u64 =
+            r.h.app
+                .session
+                .selection
+                .ids
+                .iter()
+                .map(|id| {
+                    let p = r.h.app.session.catalog.photo(*id).unwrap();
+                    let Source::File { path } = &p.source else { panic!("expected an owned file") };
+                    let bytes = r.owned.files.get(std::path::Path::new(path)).unwrap().len() as u64;
+                    assert_eq!(p.file_size, bytes, "catalog sizes describe the owned fixture");
+                    bytes
+                })
+                .sum();
+        let expected = format!("{} selected · {bytes} B · {count}", r.h.app.session.selection.ids.len());
         assert!(r.h.painted_text().contains(&expected), "native count remains painted: {expected:?}");
         assert_eq!(r.docs(), before);
     }

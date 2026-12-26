@@ -372,7 +372,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         crate::i18n::tr_format!("{counted} · Updating…", counted = counted)
     } else if sel_n > 0 {
-        format!("{sel_n} selected · {selection_size} · {counted}")
+        let with_size = format!("{selection_size} · {counted}");
+        crate::i18n::tr_format!("{sel_n} selected · {counted}", sel_n = sel_n, counted = with_size)
     } else {
         counted
     };

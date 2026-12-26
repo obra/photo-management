@@ -1643,27 +1643,43 @@ fn b_adds_to_quick_collection_in_the_grid_and_brushes_in_edit() {
     h.settle(SETTLE);
 }
 
+/// Use the actual sidebar target and assert that a physical click lands in its visible scroll
+/// viewport, not under the fixed header or on an offscreen automation probe.
+fn visible_local_target(h: &Headless, id: &str, copy: usize) -> egui::Pos2 {
+    let at = h.app.widgets.iter().filter(|(w, _)| w == id).nth(copy).map(|(_, r)| r.center()).expect("local row is registered");
+    let clip = h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar clip");
+    let pinned = h.view.ctx.data(|d| d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect"))).flatten();
+    assert!(clip.contains(at) && pinned.is_none_or(|r| !r.contains(at)), "{id} copy {copy}: {at:?}, clip {clip:?}, pinned {pinned:?}");
+    at
+}
+
 #[test]
 fn local_folder_tree_expands_and_browses() {
     let base = std::env::temp_dir().join(format!("lc-ui-tree-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("Trip/Day 1")).unwrap();
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
-    let mut h = detail("panel.edit");
+    // This test is about Local folder activation, not the height of unrelated sidebar sections.
+    let services = Services { png: None, local_places: Some(vec![]), ..Default::default() };
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 1400.0]);
     exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.hide_home_above(&base);
     exec(&mut h, "local.addRoot", json!({"path": base.to_string_lossy()}));
     exec(&mut h, "library.browse", json!({"path": base.to_string_lossy()}));
-    h.settle(SETTLE);
+    assert!(h.settle_with_file_checks(SETTLE));
     let base_s = base.to_string_lossy().to_string();
-    let r = h.request("ui.clickWidget", json!({"id": format!("folderToggle:{base_s}")}), T);
+    let toggle = format!("folderToggle:{base_s}");
+    visible_local_target(&h, &toggle, 0);
+    let r = h.request("ui.clickWidget", json!({"id": toggle}), T);
     assert_eq!(r["ok"], true, "{r}");
     let trip = base.join("Trip").to_string_lossy().to_string();
     // the folder listing can land a few frames later on a loaded machine (FreeBSD CI): wait for the row
     let row = format!("source:local:{trip}");
-    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == row));
-    let r = h.request("ui.clickWidget", json!({"id": format!("source:local:{trip}")}), T);
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == row)));
+    assert!(h.settle_with_file_checks(SETTLE));
+    visible_local_target(&h, &row, 0);
+    let r = h.request("ui.clickWidget", json!({"id": row}), T);
     assert_eq!(r["ok"], true, "the subfolder is listed: {r}");
+    assert!(h.step_until(SETTLE, |h| h.app.session.browse.as_ref().is_some_and(|b| b.path == trip)), "clicking it browses it");
     assert_eq!(h.app.session.browse.as_ref().map(|b| b.path.clone()), Some(trip.clone()), "clicking it browses it");
     let hidden = base.join(".hidden").to_string_lossy().to_string();
     let r = h.request("ui.clickWidget", json!({"id": format!("source:local:{hidden}")}), T);
@@ -1683,29 +1699,32 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     std::fs::create_dir_all(inner.join("Sub")).unwrap();
     // no built-in places (Home, Pictures…): a machine with many pushed the rows clicked below off the sidebar
     let services = Services { png: None, local_places: Some(vec![]), ..Default::default() };
-    let mut h = detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit");
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 1400.0]);
     exec(&mut h, "view.leftPanel", json!({"show": true}));
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();
     exec(&mut h, "local.addRoot", json!({"path": base_s}));
     exec(&mut h, "local.addRoot", json!({"path": inner_s}));
-    h.settle(SETTLE);
-    let r = h.request("ui.clickWidget", json!({"id": format!("folderToggle:{base_s}")}), T);
+    assert!(h.settle_with_file_checks(SETTLE));
+    let base_toggle = format!("folderToggle:{base_s}");
+    visible_local_target(&h, &base_toggle, 0);
+    let r = h.request("ui.clickWidget", json!({"id": base_toggle}), T);
     assert_eq!(r["ok"], true, "{r}");
     let toggle = format!("folderToggle:{inner_s}");
-    h.step_until(SETTLE, |h| h.app.widgets.iter().filter(|(w, _)| *w == toggle).count() == 2);
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().filter(|(w, _)| *w == toggle).count() == 2));
+    assert!(h.settle_with_file_checks(SETTLE));
     let rows = |h: &Headless, id: &str| h.app.widgets.iter().filter(|(w, _)| w == id).count();
     assert_eq!(rows(&h, &toggle), 2, "Inner is listed inside the base folder and as a place of its own");
     let sub_row = format!("source:local:{sub}");
     assert_eq!(rows(&h, &sub_row), 0);
     // each copy's triangle opens that copy only, and closes it again
     for copy in 0..2 {
-        let at = h.app.widgets.iter().filter(|(w, _)| *w == toggle).nth(copy).map(|(_, r)| r.center()).unwrap();
+        let at = visible_local_target(&h, &toggle, copy);
         let r = h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == sub_row));
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == sub_row)));
         assert_eq!(rows(&h, &sub_row), 1, "copy {copy} opens, the other stays closed");
-        let at = h.app.widgets.iter().filter(|(w, _)| *w == toggle).nth(copy).map(|(_, r)| r.center()).unwrap();
+        let at = visible_local_target(&h, &toggle, copy);
         let r = h.request("ui.click", json!({"x": at.x, "y": at.y}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);

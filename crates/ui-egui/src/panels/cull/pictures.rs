@@ -169,7 +169,7 @@ pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Fr
     let _ = draw(app, ui, PhotoId(frame.id), inner, 256, false);
     badge(ui, area.left_top() + vec2(6.0, 6.0), egui::Align2::LEFT_TOP, &(frame.index + 1).to_string(), t.photo_text);
     if frame.best {
-        badge(ui, area.right_top() + vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP, "✦", t.photo_caution);
+        badge(ui, area.right_top() + vec2(-6.0, 6.0), egui::Align2::RIGHT_TOP, tr("Best"), t.photo_caution);
     }
     let (decision, color) = match frame.mark {
         Mark::Pick => ("P", t.photo_include),

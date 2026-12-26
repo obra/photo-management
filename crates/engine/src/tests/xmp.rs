@@ -2597,11 +2597,15 @@ fn converting_reuses_a_browsed_dng_without_leaving_two_records() {
     assert_eq!(on_dng(&s), 1, "undo brings the browsed record back, and the photo is on its raw");
     // rated while browsing: it holds something of the person's, so the DNG is not taken
     let browsed = s.catalog.photos().find(|p| p.local && p.file_name == "shot.dng").unwrap().id;
-    s.execute("library.select", &json!({"ids": [browsed.0]})).unwrap();
-    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    // Use the explicit record id: local records are not gesture targets in All Photos.
+    s.execute("photo.rate", &json!({"ids": [browsed.0], "rating": 4})).unwrap();
+    let rated = s.catalog.photo(browsed).unwrap();
+    assert_eq!(rated.rating, 4);
+    assert!(!rated.untouched_local(), "the browsed record now holds an explicit user edit");
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!(r["converted"].as_array().unwrap().len(), 0, "{r}");
+    assert!(r["skipped"][0][1].as_str().unwrap().contains("rated, edited or put in an album"), "{r}");
     assert_eq!(on_dng(&s), 1, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }

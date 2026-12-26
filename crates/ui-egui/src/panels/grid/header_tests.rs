@@ -46,7 +46,7 @@ fn the_header_counts_a_single_selected_photo() {
         let painted = h.painted_text();
         let photos = crate::panels::chips::count_text(h.app.session.visible_cloned().len(), h.app.session.source_total(), false);
         assert!(folder || photos == "3 photos", "{photos}");
-        let expected = if selected == 0 { photos } else { format!("{selected} selected · {photos}") };
+        let expected = if selected == 0 { photos } else { format!("{selected} selected · 0 B known ({selected} sizes unknown) · {photos}") };
         assert!(painted.contains(&expected), "folder {folder}, {selected} selected: the header shows {expected:?}: {painted:?}");
         if selected == 0 {
             assert!(!painted.iter().any(|s| s.contains("selected ·")), "nothing selected, no count: {painted:?}");

@@ -690,9 +690,14 @@ fn assigning_a_key_moves_it_and_reset_restores_it() {
     assert!(keymap.is_empty(), "declared shortcuts aren't stored: {keymap:?}");
     // a command without a declared shortcut can get one, and lose it again
     assign(&mut keymap, "view.photoGrid", Some("cmd+shift+1")).unwrap_err();
-    assign(&mut keymap, "view.photoGrid", Some("Cmd+Shift+1")).unwrap();
+    assert_eq!(assign(&mut keymap, "view.photoGrid", Some("Cmd+Shift+1")).unwrap(), vec!["section.light"]);
     assert_eq!(shortcut_of(&keymap, "view.photoGrid"), Some("Cmd+Shift+1"));
     assign(&mut keymap, "view.photoGrid", None).unwrap();
+    assert_eq!(shortcut_of(&keymap, "view.photoGrid"), None);
+    assert_eq!(shortcut_of(&keymap, "section.light"), None);
+    assert_eq!(keymap.get("section.light").map(String::as_str), Some(""));
+    assert!(reset(&mut keymap, "section.light").unwrap().is_empty());
+    assert_eq!(shortcut_of(&keymap, "section.light"), Some("Cmd+Shift+1"));
     assert!(keymap.is_empty());
 }
 
