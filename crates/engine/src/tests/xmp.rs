@@ -3826,6 +3826,42 @@ fn failed_auto_xmp_refuses_replaced_bytes_and_relink_retires_request() {
     assert!(!src.join("other.xmp").exists());
 }
 
+/// The same command record may be reconsidered after a failed append. It must
+/// not acquire a second CAS prepared after later pending records.
+#[test]
+fn repeated_outbox_staging_preserves_record_order_and_one_generation_per_photo() {
+    let src = crate::tests::TestDir::new("xmp-stage-source");
+    let lib = crate::tests::TestDir::new("xmp-stage-library");
+    let file = src.join("a.png");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    let id = only(&s);
+    let start = s.pending_log.len();
+    s.commit("batch", lightcraft_catalog::Op::Batch { ops: vec![
+        lightcraft_catalog::Op::SetRating { id, rating: 2 },
+        lightcraft_catalog::Op::SetFlag { id, flag: Flag::Pick },
+        lightcraft_catalog::Op::SetRating { id, rating: 3 },
+    ] }).unwrap();
+    s.stage_auto_xmp_since(start, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(1));
+    s.commit("another", lightcraft_catalog::Op::SetRating { id, rating: 4 }).unwrap();
+    s.stage_auto_xmp_since(start, false).unwrap();
+    let version = s.catalog.xmp_pending(id).unwrap();
+    assert_eq!(version, 2);
+    s.stage_auto_xmp_since(start, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert_eq!(s.pending_log.len(), start + 2);
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(version));
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
 /// An automatic sidecar write that fails (here the folder is read-only, as a network share that dropped out or went
 /// read-only) waits instead of being forgotten, and `library.retrySidecars` writes it once the folder takes writes
 /// again.
