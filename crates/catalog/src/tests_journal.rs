@@ -147,7 +147,10 @@ proptest! {
 }
 
 fn sample_catalog_with_log() -> (MemStore, Catalog, Catalog) {
-    let m = MemStore::new();
+    sample_catalog_with_log_in(MemStore::new())
+}
+
+fn sample_catalog_with_log_in(m: MemStore) -> (MemStore, Catalog, Catalog) {
     let (mut j, mut c, _) = open(&m);
     for k in 0..6u8 {
         let op = op_for(&mut c, k, k, k * 3);
@@ -166,11 +169,33 @@ fn sample_catalog_with_log() -> (MemStore, Catalog, Catalog) {
 /// before that op), the torn bytes are cut off, and appending afterwards works.
 #[test]
 fn torn_last_record_is_tolerated() {
+    // A freshly created catalog has a durable initial policy in its empty
+    // snapshot. Recover with that snapshot as well as its (torn) log.
     let (m, before_last, full) = sample_catalog_with_log();
+    assert!(full.settings().pairs);
+    assert_torn_last_record_is_tolerated(m, before_last, full, true);
+
+    // Older, genuinely log-only catalogs never recorded linked file actions.
+    // Keep the old log-only coverage, including the conservative default.
+    let legacy = MemStore::new();
+    legacy.set(LOG, Vec::new());
+    let (m, before_last, full) = sample_catalog_with_log_in(legacy);
+    assert!(!full.settings().pairs);
+    assert_torn_last_record_is_tolerated(m, before_last, full, false);
+}
+
+fn assert_torn_last_record_is_tolerated(m: MemStore, before_last: Catalog, full: Catalog, keep_snapshot: bool) {
     let log = m.get(LOG).unwrap();
+    let backup = || {
+        let t = MemStore::new();
+        if keep_snapshot {
+            t.set(SNAPSHOT, m.get(SNAPSHOT).unwrap());
+        }
+        t
+    };
     let last_start = log[..log.len() - 1].iter().rposition(|b| *b == b'\n').unwrap() + 1;
     for cut in last_start..log.len() {
-        let t = MemStore::new();
+        let t = backup();
         t.set(LOG, log[..cut].to_vec());
         let (mut j, mut c, r) = open(&t);
         // the full record minus only its newline is complete and kept
@@ -190,7 +215,7 @@ fn torn_last_record_is_tolerated() {
         assert_eq!(r2.torn_bytes, 0);
     }
     // garbage bytes (a partially flushed page) at the end are a torn tail too
-    let t = MemStore::new();
+    let t = backup();
     let mut g = log.clone();
     g.extend_from_slice(&[0, 0, 0, b'{', 0xff]);
     t.set(LOG, g);

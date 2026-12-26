@@ -99,9 +99,9 @@ fn the_key_does_nothing_while_a_text_field_has_focus() {
 #[test]
 fn compare_clears_only_the_active_photo_and_auto_advance_moves_on() {
     let mut app = app().unwrap();
-    app.ui.view = ViewMode::Compare;
     let ctx = egui::Context::default();
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 2);
     press(&mut app, &ctx);
     assert_eq!(labels(&app), [Some(ColorLabel::Green), None, Some(ColorLabel::Green)]);
     app.ui.view = ViewMode::PhotoGrid;
@@ -140,8 +140,8 @@ fn the_menus_none_row_is_the_command_and_shows_its_key() {
     assert_eq!(label, "None");
     assert_eq!(shortcut.as_deref(), Some(KEY));
     // and the row behaves like the key: Compare clears only the active photo
-    app.ui.view = ViewMode::Compare;
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 2);
     crate::menubar::run_item(&mut app, "photo.clearLabel", serde_json::Value::Null).unwrap();
     assert_eq!(labels(&app), [Some(ColorLabel::Green), None, Some(ColorLabel::Green)]);
 }

@@ -1459,16 +1459,28 @@ impl Journal {
         if report.created {
             // An explicit new-library policy, not the deserialization default:
             // existing snapshots with omitted settings retain exact-file action scope.
-            let mut settings = *catalog.settings();
+            let mut initial = catalog.clone();
+            let mut settings = *initial.settings();
             settings.pairs = true;
-            catalog.apply(Op::SetLibrarySettings { settings })?;
+            initial.apply(Op::SetLibrarySettings { settings })?;
             // tiny: written directly, not counted as a compaction
-            let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+            let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", initial.to_snapshot());
             match j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
-                Ok(()) => j.snapshot_bytes = empty.len() as u64,
+                Ok(()) => {
+                    j.snapshot_bytes = empty.len() as u64;
+                    catalog = initial;
+                }
                 Err(e) => {
+                    // An error can mean a lost acknowledgement, not a missing
+                    // snapshot. Do not open a session with a guessed policy.
+                    if j.on_disk_version() != Some(None) {
+                        return Err(CatalogError::Io(format!(
+                            "The new library's initial action policy could not be confirmed: {e}. Reopen the library."
+                        )));
+                    }
                     log::warn!("catalog: can't write the new library's snapshot: {e}");
-                    // Until its first snapshot is durable, even a new library is log-only.
+                    // Until its first snapshot is durable, even a new library
+                    // is log-only and must keep exact-file action scope.
                     j.behind = Some(0);
                 }
             }

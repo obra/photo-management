@@ -996,6 +996,26 @@ fn implicit_rating_targets_only_visible_selection_but_explicit_ids_still_work() 
     assert_eq!(s.catalog.photo(b).unwrap().rating, 3);
 }
 
+fn assert_linked_policy_requires_fresh_cull(s: &mut Session, raw: lightcraft_catalog::PhotoId) {
+    // Changing the grouping explicitly must invalidate old run commands, not
+    // require the user to decide every exposure in the wrong grouping.
+    let old = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+    assert_eq!(old["counts"]["photos"], 1);
+    assert_eq!(s.execute("library.pairs", &json!({"on":false})).unwrap()["changed"], true);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":old["run"]})).is_err());
+    assert!(!s.catalog.settings().pairs);
+    assert!(s.execute("cull.start", &json!({"sourceOnly":true})).is_err());
+    let separate = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
+    assert_eq!(separate["counts"]["photos"], 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.settings().pairs);
+    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
+    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":separate["run"]})).is_err());
+    let grouped = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
+    assert_eq!(grouped["counts"]["photos"], 1);
+}
+
 #[test]
 fn linked_gestures_are_persistent_undoable_and_never_split_visible_exposures() {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
@@ -1045,23 +1065,7 @@ fn linked_gestures_are_persistent_undoable_and_never_split_visible_exposures() {
     let flags = (s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating);
     assert_eq!(flags, (2, 4));
 
-    // Changing the grouping explicitly must invalidate old run commands, not
-    // require the user to decide every exposure in the wrong grouping.
-    let old = s.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
-    assert_eq!(old["counts"]["photos"], 1);
-    assert_eq!(s.execute("library.pairs", &json!({"on":false})).unwrap()["changed"], true);
-    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
-    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":old["run"]})).is_err());
-    assert!(!s.catalog.settings().pairs);
-    assert!(s.execute("cull.start", &json!({"sourceOnly":true})).is_err());
-    let separate = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
-    assert_eq!(separate["counts"]["photos"], 1);
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert!(s.catalog.settings().pairs);
-    assert_eq!(s.execute("cull.state", &json!({})).unwrap()["active"], false);
-    assert!(s.execute("cull.reject", &json!({"photo":raw.0,"run":separate["run"]})).is_err());
-    let grouped = s.execute("cull.start", &json!({"sourceOnly":true,"restart":true})).unwrap();
-    assert_eq!(grouped["counts"]["photos"], 1);
+    assert_linked_policy_requires_fresh_cull(&mut s, raw);
     s.close_library().unwrap();
     drop(s);
     let mut s = open(&dir, false);

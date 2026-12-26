@@ -146,7 +146,11 @@ fn failed_cut_back_is_done_before_the_next_append() {
 #[test]
 fn legacy_fragment_glued_to_the_retry_is_skipped() {
     let m = MemStore::new();
+    // This is an older, log-only library, not a new library whose initial
+    // snapshot contains an explicitly linked file-action policy.
+    m.set(LOG, Vec::new());
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert!(!c.settings().pairs);
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
     j.append(&first).unwrap();

@@ -470,6 +470,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn open_grouped_missing_review(h: &mut Headless, asked: &Asked, original: u64, independent: u64, copy: u64, new: &str) {
+        // The photo-first shell can start with no sidebar; show the real Grid and Library panel.
+        assert_eq!(h.request("ui.set", json!({"view":"photoGrid","leftPanel":true}), SETTLE)["ok"], true);
+        assert!(h.settle_with_file_checks(SETTLE));
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "source:missing")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"source:missing"}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("thumb:{original}"),"button":"right"}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:contextRelinkGroup")));
+        let menu_row = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "button:contextRelinkGroup").map(|(_, rect)| *rect);
+        let screen = h.view.ctx.content_rect();
+        // On a compact viewport, the existing context menu scrolls to its later rows.
+        if !menu_row(h).is_some_and(|r| r.is_positive() && screen.contains_rect(r)) {
+            let x = menu_row(h).expect("context menu row was registered").center().x;
+            h.request("ui.move", json!({"x":x,"y":screen.bottom()-100.0}), SETTLE);
+            h.request("ui.scroll", json!({"dy":-500.0}), SETTLE);
+            assert!(h.step_until(SETTLE, |h| menu_row(h).is_some_and(|r| r.is_positive() && screen.contains_rect(r))));
+        }
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:contextRelinkGroup"}), SETTLE)["ok"], true);
+        assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
+        h.app.session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
+        asked.lock().unwrap()[0].1.send(vec![new.to_owned()]).unwrap();
+        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{copy}"))));
+    }
+
+    fn assert_grouped_review_matching_records_and_cancel(h: &mut Headless, original: u64, copy: u64, independent: u64, old: &str, other: &str) {
+        assert_eq!(source(&h.app, original), old);
+        assert_eq!(source(&h.app, independent), other);
+        assert_eq!(source(&h.app, copy), old);
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{independent}")));
+        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
+        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
+        assert!(h.view.ctx.content_rect().contains_rect(dialog), "review stays within compact viewport");
+        let tree = h.view.accesskit.as_ref().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label().is_some_and(|label| label.contains("same path")))
+        );
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false, "zero selections cannot apply");
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, copy), old);
+    }
+
+    fn assert_grouped_review_refuses_changed_files(h: &mut Headless, ids: (u64, u64, u64), paths: (&str, &str, &str), elsewhere: &std::path::Path) {
+        let (original, copy, independent) = ids;
+        let (old, other, new) = paths;
+        for destination_gone in [true, false] {
+            h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+            if destination_gone {
+                std::fs::rename(new, elsewhere).unwrap();
+            } else {
+                std::fs::copy(new, old).unwrap();
+            }
+            assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+            h.step();
+            assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
+            assert_eq!(source(&h.app, copy), old);
+            assert_eq!(source(&h.app, original), old);
+            assert_eq!(source(&h.app, independent), other);
+            h.request("ui.dialog.cancel", json!({}), SETTLE);
+            if destination_gone {
+                std::fs::rename(elsewhere, new).unwrap();
+            } else {
+                std::fs::remove_file(old).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn shared_missing_file_review_chooses_only_checked_records_and_refuses_stale_review() {
         let dir = tempfile::tempdir().unwrap();
@@ -492,44 +563,8 @@ mod tests {
         }));
         let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
         h.view.ctx.enable_accesskit();
-        // The photo-first shell can start with no sidebar; show the real Grid and Library panel.
-        assert_eq!(h.request("ui.set", json!({"view":"photoGrid","leftPanel":true}), SETTLE)["ok"], true);
-        assert!(h.settle_with_file_checks(SETTLE));
-        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "source:missing")));
-        assert_eq!(h.request("ui.clickWidget", json!({"id":"source:missing"}), SETTLE)["ok"], true);
-        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("thumb:{original}"))));
-        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("thumb:{original}"),"button":"right"}), SETTLE)["ok"], true);
-        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == "button:contextRelinkGroup")));
-        let menu_row = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "button:contextRelinkGroup").map(|(_, rect)| *rect);
-        let screen = h.view.ctx.content_rect();
-        // On a compact viewport, the existing context menu scrolls to its later rows.
-        if !menu_row(&h).is_some_and(|r| r.is_positive() && screen.contains_rect(r)) {
-            let x = menu_row(&h).expect("context menu row was registered").center().x;
-            h.request("ui.move", json!({"x":x,"y":screen.bottom()-100.0}), SETTLE);
-            h.request("ui.scroll", json!({"dy":-500.0}), SETTLE);
-            assert!(h.step_until(SETTLE, |h| menu_row(h).is_some_and(|r| r.is_positive() && screen.contains_rect(r))));
-        }
-        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:contextRelinkGroup"}), SETTLE)["ok"], true);
-        assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::File);
-        h.app.session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
-        asked.lock().unwrap()[0].1.send(vec![new.clone()]).unwrap();
-        assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{copy}"))));
-        assert_eq!(source(&h.app, original), old);
-        assert_eq!(source(&h.app, independent), other);
-        assert_eq!(source(&h.app, copy), old);
-        assert!(!h.app.widgets.iter().any(|(id, _)| id == &format!("check:relinkGroup:{independent}")));
-        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
-        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
-        assert!(h.view.ctx.content_rect().contains_rect(dialog), "review stays within compact viewport");
-        let tree = h.view.accesskit.as_ref().unwrap();
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|(_, node)| node.role() == egui::accesskit::Role::CheckBox && node.label().is_some_and(|label| label.contains("same path")))
-        );
-        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false, "zero selections cannot apply");
-        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
-        assert_eq!(source(&h.app, copy), old);
+        open_grouped_missing_review(&mut h, &asked, original, independent, copy, &new);
+        assert_grouped_review_matching_records_and_cancel(&mut h, original, copy, independent, &old, &other);
         assert!(h.app.run("photo.locateGroup", json!({"id":original,"path":dir.path()})).is_err(), "directory isn't a file");
         h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
         h.step();
@@ -558,28 +593,7 @@ mod tests {
         // The reviewed file may go away, or the original come back, while the dialog is up.
         // Neither change is a catalog edit, so the engine must also recheck actual filesystem facts.
         let elsewhere = dir.path().join("temporarily-away.png");
-        for destination_gone in [true, false] {
-            h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
-            h.step();
-            assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
-            if destination_gone {
-                std::fs::rename(&new, &elsewhere).unwrap();
-            } else {
-                std::fs::copy(&new, &old).unwrap();
-            }
-            assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
-            h.step();
-            assert!(h.painted_text().iter().any(|t| t.contains("Start a fresh review")));
-            assert_eq!(source(&h.app, copy), old);
-            assert_eq!(source(&h.app, original), old);
-            assert_eq!(source(&h.app, independent), other);
-            h.request("ui.dialog.cancel", json!({}), SETTLE);
-            if destination_gone {
-                std::fs::rename(&elsewhere, &new).unwrap();
-            } else {
-                std::fs::remove_file(&old).unwrap();
-            }
-        }
+        assert_grouped_review_refuses_changed_files(&mut h, (original, copy, independent), (&old, &other, &new), &elsewhere);
 
         let pending = h.app.session.catalog.queue_xmp(lightcraft_catalog::PhotoId(copy)).unwrap();
         h.app.session.catalog.apply(pending).unwrap();

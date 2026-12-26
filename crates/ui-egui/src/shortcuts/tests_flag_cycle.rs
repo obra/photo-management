@@ -106,9 +106,9 @@ fn backtick_does_nothing_while_a_text_field_has_focus() {
 #[test]
 fn compare_flags_only_the_active_photo_and_auto_advance_moves_on() {
     let mut app = app().unwrap();
-    app.ui.view = ViewMode::Compare;
     let ctx = egui::Context::default();
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 2);
     tick(&mut app, &ctx);
     assert_eq!(flags(&app), [Flag::None, Flag::Pick, Flag::None]);
     app.ui.view = ViewMode::PhotoGrid;
@@ -132,8 +132,8 @@ fn a_saved_assignment_of_the_key_wins_over_the_default() {
 #[test]
 fn the_menu_item_follows_the_same_culling_rules() {
     let mut app = app().unwrap();
-    app.ui.view = ViewMode::Compare;
     app.session.execute("library.select", &json!({"ids": [1, 2], "active": 2})).unwrap();
+    assert_eq!(app.run("lens.compare", json!({})).unwrap()["select"], 2);
     crate::menubar::run_item(&mut app, "photo.cycleFlag", serde_json::Value::Null).unwrap();
     assert_eq!(flags(&app), [Flag::None, Flag::Pick, Flag::None]);
     assert_eq!(crate::menubar::shortcut_text("Cmd+Up", true), "⌘↑");

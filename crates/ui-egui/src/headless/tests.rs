@@ -6182,6 +6182,51 @@ fn pushed_screen_profiles_follow_the_display_setting() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn exercise_interface_settings(h: &mut Headless, t: Duration) {
+    // Interface: filmstrip names off, grid badges always
+    h.request("ui.clickWidget", json!({"id": "button:settingsTab-interface"}), t);
+    // Appearance cards (one row per theme, with its favorite star) sit above these controls;
+    // scroll the compact settings viewport past them.
+    h.request("ui.hoverWidget", json!({"id": "radio:theme-charcoal"}), t);
+    h.request("ui.scroll", json!({"dy": -700.0}), t);
+    for _ in 0..4 {
+        h.step();
+    }
+    h.app.ui.settings.film_names = true; // not the default: the click turns it off
+    h.request("ui.clickWidget", json!({"id": "check:settings.filmNames"}), t);
+    assert!(!h.app.ui.settings.film_names);
+    h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
+    assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
+    h.request("ui.scroll", json!({"dy": 700.0}), t);
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+fn exercise_memory_budget_settings(h: &mut Headless, t: Duration) {
+    {
+        // the memory budget is process-wide: this test's turn to change it, and it goes back
+        // to what it was (not the default) when the guard drops, also on a failed assertion
+        // (issue #3065). The change lasts these few frames.
+        use lightcraft_engine::memory::{budget, cache_share, default_budget};
+        let _budget = crate::test_budget::BudgetGuard::hold();
+        // the session's own share, set apart from the 1024 MB choice's: only the command
+        // changes it, whatever another test does to the process-wide budget
+        h.app.session.media.set_budget(cache_share(1024 << 20) + (1 << 20));
+        h.request("ui.clickWidget", json!({"id": "button:settingsMemory-2"}), t);
+        assert_eq!(h.app.ui.settings.memory_mb, 1024);
+        h.step();
+        assert_eq!(h.app.session.media.budget(), cache_share(1024 << 20), "the session's caches follow");
+        assert_eq!(budget(), 1024 << 20, "applied through app.memoryBudget");
+        h.request("ui.clickWidget", json!({"id": "button:settingsMemory-0"}), t);
+        h.step();
+        // automatic sends `mb: 0`: the engine's own default, not rounded to a whole MB (#3072)
+        let automatic = default_budget();
+        assert_eq!(h.app.session.media.budget(), cache_share(automatic), "back to automatic");
+        assert_eq!(budget(), automatic, "back to automatic");
+    }
+}
+
 /// Settings (⌘,): tabs switch, app settings change the UI state, library settings go through
 /// the engine; the delete confirmation guards ⌫.
 #[test]
@@ -6204,51 +6249,14 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert!(h.app.ui.settings.confirm_delete);
     h.request("ui.clickWidget", json!({"id": "button:settingsStartup-2"}), t);
     assert_eq!(h.app.ui.settings.startup_view, crate::state::StartupView::Detail);
-    // Interface: filmstrip names off, grid badges always
-    h.request("ui.clickWidget", json!({"id": "button:settingsTab-interface"}), t);
-    // Appearance cards (one row per theme, with its favorite star) sit above these controls;
-    // scroll the compact settings viewport past them.
-    h.request("ui.hoverWidget", json!({"id": "radio:theme-charcoal"}), t);
-    h.request("ui.scroll", json!({"dy": -700.0}), t);
-    for _ in 0..4 {
-        h.step();
-    }
-    h.app.ui.settings.film_names = true; // not the default: the click turns it off
-    h.request("ui.clickWidget", json!({"id": "check:settings.filmNames"}), t);
-    assert!(!h.app.ui.settings.film_names);
-    h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
-    assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
-    h.request("ui.scroll", json!({"dy": 700.0}), t);
-    for _ in 0..4 {
-        h.step();
-    }
+    exercise_interface_settings(&mut h, t);
     // Performance: the thumbnail cache size goes to the library preferences
     h.request("ui.clickWidget", json!({"id": "button:settingsTab-performance"}), t);
     h.request("ui.clickWidget", json!({"id": "button:settingsCache-0"}), t);
     assert_eq!(h.app.session.cache_mb, 512);
     h.request("ui.clickWidget", json!({"id": "button:settingsPreview-3"}), t);
     assert_eq!(h.app.ui.settings.preview_limit, 3840);
-    {
-        // the memory budget is process-wide: this test's turn to change it, and it goes back
-        // to what it was (not the default) when the guard drops, also on a failed assertion
-        // (issue #3065). The change lasts these few frames.
-        use lightcraft_engine::memory::{budget, cache_share, default_budget};
-        let _budget = crate::test_budget::BudgetGuard::hold();
-        // the session's own share, set apart from the 1024 MB choice's: only the command
-        // changes it, whatever another test does to the process-wide budget
-        h.app.session.media.set_budget(cache_share(1024 << 20) + (1 << 20));
-        h.request("ui.clickWidget", json!({"id": "button:settingsMemory-2"}), t);
-        assert_eq!(h.app.ui.settings.memory_mb, 1024);
-        h.step();
-        assert_eq!(h.app.session.media.budget(), cache_share(1024 << 20), "the session's caches follow");
-        assert_eq!(budget(), 1024 << 20, "applied through app.memoryBudget");
-        h.request("ui.clickWidget", json!({"id": "button:settingsMemory-0"}), t);
-        h.step();
-        // automatic sends `mb: 0`: the engine's own default, not rounded to a whole MB (#3072)
-        let automatic = default_budget();
-        assert_eq!(h.app.session.media.budget(), cache_share(automatic), "back to automatic");
-        assert_eq!(budget(), automatic, "back to automatic");
-    }
+    exercise_memory_budget_settings(&mut h, t);
     // Import: per-camera defaults
     h.request("ui.clickWidget", json!({"id": "button:settingsTab-import"}), t);
     h.request("ui.clickWidget", json!({"id": "check:settings.perCamera"}), t);
