@@ -688,6 +688,17 @@ fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
     for key in ["run", "photo", "place", "scope", "counts"] {
         assert_eq!(before[key], after[key], "search must not change the review");
     }
+    // A native menu can deliver Find before the transient field has even
+    // painted. A Return in the same upcoming frame must not be interpreted
+    // as "start / keep" on the underlying photograph.
+    crate::menubar::run_item(&mut h.app, "view.focusSearch", json!({})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    assert!(h.app.cull_view.armed.is_none());
+    assert_eq!(h.app.run("cull.state", json!({})).unwrap()["counts"], before["counts"]);
+    if crate::text_field::focused(&h.view.ctx, "field:search") {
+        assert_eq!(h.request("ui.key", json!({"key":"Escape"}), wait)["ok"], true);
+        h.settle(wait);
+    }
     let mut problem = crate::panels::library_problem::LibraryProblem::new("missing", "test");
     problem.dismissed = true;
     h.app.library_problem = Some(problem);

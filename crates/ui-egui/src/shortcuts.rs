@@ -891,13 +891,16 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
 /// focusable workspace controls. Cull must not treat their Enter/Space as
 /// a photo decision or swallow a Find chord before the normal menu route.
 fn review_shell_input(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
-    if app.ui.workstation() != crate::state::Workstation::Review
-        || app.ui.name_edit.is_some()
-        || app.recording_shortcut.is_some()
-        || crate::text_field::typing(ctx)
-        || app.text_focus
-        || popup_open(app, ctx)
-    {
+    if app.ui.workstation() != crate::state::Workstation::Review {
+        return false;
+    }
+    if app.ui.focus_search {
+        // A native/in-window menu may have requested Find before the
+        // temporary field's first paint. The photo may not own this batch.
+        app.cull_view.armed = None;
+        return true;
+    }
+    if app.ui.name_edit.is_some() || app.recording_shortcut.is_some() || crate::text_field::typing(ctx) || app.text_focus || popup_open(app, ctx) {
         return false;
     }
     let owns = |candidate: egui::Id| {

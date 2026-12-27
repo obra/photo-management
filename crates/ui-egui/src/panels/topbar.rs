@@ -213,6 +213,10 @@ struct ReviewButton<'a> {
     archive_status: Option<&'a str>,
 }
 
+fn finish_save_problem(app: &LightcraftApp) -> Option<String> {
+    app.session.unsaved().map(|(_, why)| why.to_owned()).or_else(|| app.session.cull_run.as_ref().and_then(|r| r.save_problem()))
+}
+
 fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: ReviewButton<'_>) {
     use crate::state::Workstation;
     use craft::ui::buttons::Button;
@@ -224,7 +228,7 @@ fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: R
     let route = if finish { "lens.grid" } else { id };
     let enabled = !crate::shell_nav::navigation_blocked(app, route)
         && (route != "workspace.develop" || crate::shell_nav::can_develop(app))
-        && (!finish || app.session.unsaved().is_none());
+        && (!finish || finish_save_problem(app).is_none());
     let mut shortcut_tip = tip.to_owned();
     if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, route) {
         shortcut_tip.push_str(&format!(" ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)));
@@ -303,6 +307,15 @@ fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: R
         // Finish is the same guarded Library route used by the actual task
         // switcher. It never clears the active sitting, starts a new one,
         // finalizes remaining photos, or changes the current source.
+        if finish {
+            // Re-read the catalog journal's known failure state just before
+            // leaving; no new blocking disk probe or competing writer.
+            app.session.refresh_unsaved();
+            if let Some(why) = finish_save_problem(app) {
+                app.toast_error(ui.ctx(), why);
+                return;
+            }
+        }
         if let Err(e) = crate::shell_nav::activate_task(app, route) {
             app.toast_error(ui.ctx(), e);
         }
@@ -424,7 +437,7 @@ fn draw_review_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
     if !app.native_menu {
         menu_in_rect(app, ui, at(menu_start, 48.0, 38.0));
     }
-    let finish_tip = if app.session.unsaved().is_some() {
+    let finish_tip = if finish_save_problem(app).is_some() {
         tr("Resolve the unsaved changes before leaving Review.")
     } else {
         tr("Return to Library; resume this sitting from Review.")
