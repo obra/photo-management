@@ -730,7 +730,7 @@ fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
 fn workspace_review_leaves_and_reenters_without_armed_replay() {
     use crate::state::{Dialog, ViewMode, Workstation};
     let lib = SyntheticLibrary::with_photos("workstation-cull-resume", 3);
-    let app = lib.app();
+    let mut app = lib.app();
     let ids = app.session.visible_cloned();
     for path in lib.paths() {
         std::fs::remove_file(path).unwrap();
@@ -783,5 +783,114 @@ fn workspace_review_leaves_and_reenters_without_armed_replay() {
     h.step();
     let run = h.app.session.cull_run.as_ref().unwrap();
     assert_eq!((run.serial, run.staged(), run.source_key().to_owned(), run.run().counts().stops), (serial, staged, source, stops));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn workspace_develop_refuses_a_different_staged_review_exposure() {
+    use crate::state::Workstation;
+    let lib = SyntheticLibrary::with_photos("workstation-review-develop-target", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    let active = app.session.active().unwrap();
+    let staged = *ids.iter().find(|id| **id != active).unwrap();
+    let selection_before = app.session.selection.clone();
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.app.run("lens.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    h.app.run("cull.go", json!({"photo":staged.0})).unwrap();
+    h.step();
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(run.staged(), Some(staged.0));
+    assert_eq!(h.app.session.active(), Some(active));
+    let serial = run.serial;
+    assert!(!crate::menus::ui_enabled(&h.app, "workspace.develop"));
+    let error = h.app.run("workspace.develop", json!({})).unwrap_err();
+    assert!(error.contains("Library"), "{error}");
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    assert_eq!(h.app.session.selection, selection_before, "no implicit selection change to make the editor route possible");
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(staged.0));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+
+    // Deliberately select that photo via the existing Library command.
+    // A subsequent compatible Review can Develop its exact staged photo.
+    h.app.run("lens.grid", json!({})).unwrap();
+    h.app.run("library.select", json!({"ids":[staged.0],"active":staged.0})).unwrap();
+    h.app.run("lens.cull", json!({})).unwrap();
+    h.app.run("cullView.start", json!({})).unwrap();
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(staged.0));
+    assert!(crate::menus::ui_enabled(&h.app, "workspace.develop"));
+    let response = h.app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(response, json!({"view":"detail","workspace":"develop"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.session.active(), Some(staged));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn workspace_review_roundtrips_revoke_a_native_keep_press_before_release() {
+    use crate::state::{ViewMode, Workstation};
+    let lib = SyntheticLibrary::with_photos("workstation-review-held-keep", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.app.run("lens.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    h.step();
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    let (serial, staged, scope) = (run.serial, run.staged(), run.source_key().to_owned());
+    let selection = h.app.session.selection.clone();
+    let keep_at = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "cull:keep").expect("real Stage Keep control").1.center();
+    let press = |h: &mut Headless, at: egui::Pos2| {
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        assert!(h.view.ctx.input(|i| i.pointer.any_down()), "real host press reaches the Keep button");
+        assert!(h.app.cull_view.armed.is_none(), "button press alone is not Keep");
+        assert!(h.app.pending_gestures.is_empty(), "not a synthetic target");
+    };
+    let release = |h: &mut Headless, at: egui::Pos2| {
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+    };
+
+    for leave_review in [true, false] {
+        let at = keep_at(&h);
+        press(&mut h, at);
+        // Both routes round-trip without a host frame, so the prior clicked
+        // Control ID and Stage layout can still be present at release.
+        if leave_review {
+            h.app.run("lens.grid", json!({})).unwrap();
+            h.app.run("lens.cull", json!({})).unwrap();
+            h.app.run("cullView.start", json!({})).unwrap();
+        } else {
+            h.app.run("archive.open", json!({})).unwrap();
+            h.app.run("view.back", json!({})).unwrap();
+        }
+        assert_eq!(h.app.ui.view, ViewMode::Cull);
+        assert_eq!(h.app.ui.workstation(), Workstation::Review);
+        assert!(h.app.pointer_cleanup, "prior host press explicitly revoked before release");
+        release(&mut h, at);
+        let keep = h.app.widgets.iter().find(|(id, _)| id == "cull:keep").expect("same Keep control is present").1;
+        assert!(keep.contains(at), "release point would still be a Keep hit: {at:?} {keep:?}");
+        assert!(h.app.cull_view.armed.is_none());
+        assert!(!h.app.cull_view.displayed_ready);
+        let run = h.app.session.cull_run.as_ref().unwrap();
+        assert_eq!((run.serial, run.staged(), run.source_key().to_owned()), (serial, staged, scope.clone()));
+        assert_eq!(h.app.session.selection, selection);
+        assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    }
+    // A new unrevoked click still arms the unread exact frame.
+    let at = keep_at(&h);
+    press(&mut h, at);
+    release(&mut h, at);
+    assert!(h.app.cull_view.armed.is_some());
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
