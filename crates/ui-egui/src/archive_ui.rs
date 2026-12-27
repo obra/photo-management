@@ -455,6 +455,11 @@ mod native {
                 self.point_result = None;
                 self.restore_confirm = false;
             }
+            // A new review or restore attempt replaces the meaning of the
+            // result area, even if it fails before changing the generation.
+            if matches!(id, "library.previewPoint" | "library.verifyBackup" | "library.restorePoint" | "library.restoreBackup") {
+                self.restore_receipt = None;
+            }
             match app.run(id, params.clone()) {
                 Ok(result) if id == "library.restoreBackup" => {
                     // A successful restore opens a new library generation. Drop
@@ -717,6 +722,7 @@ mod native {
                 self.point.clear();
                 self.backups = None;
                 self.point_result = None;
+                self.restore_receipt = None;
                 self.restore_confirm = false;
             }
             let path_ok = !self.directory.trim().is_empty() && PathBuf::from(self.directory.trim()).is_absolute();
@@ -841,6 +847,7 @@ mod native {
                             self.point = name.into();
                             self.point_external = external;
                             self.point_result = None;
+                            self.restore_receipt = None;
                             self.restore_confirm = false;
                         }
                     }

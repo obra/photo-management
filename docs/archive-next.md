@@ -39,7 +39,7 @@ Managed quarantine pilot (Linux only, pending native filesystem tests on other p
 ### External catalog restore receipt
 
 `library.verifyBackup` reports `pendingXmpInPoint`: the number of currently pending
-automatic XMP intent generations in the selected saved catalog (one per record), not
+automatic XMP intent generations in the selected saved catalog (one per photo ID), not
 the number of all historical intent markers or physical sidecars. On success,
 `library.restoreBackup` reports `retiredPendingXmpFromPoint` for the same quantity
 from the point it actually opened. Restoring catalog metadata deliberately retires
