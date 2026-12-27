@@ -1,13 +1,7 @@
 use super::{Caches, album_picker, i18n, panels};
 
-/// The left panel's counts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LibraryCounts {
-    pub total: usize,
-    pub picks: usize,
-    pub rejects: usize,
-    pub deleted: usize,
-}
+/// The left panel uses the catalog's exposure-aware source counts.
+pub use lightcraft_catalog::LibraryCounts;
 
 /// How often every library photo's file is checked for the Missing Photos count (each one once,
 /// after whatever the panels ask: a library on a share is not checked over and over).
@@ -690,19 +684,7 @@ impl Caches {
             self.counts = Some((cat.revision, c));
             return c;
         }
-        let mut c = LibraryCounts::default();
-        for p in cat.photos() {
-            if p.in_library() {
-                c.total += 1;
-                if p.flag == lightcraft_catalog::Flag::Pick {
-                    c.picks += 1;
-                } else if p.flag == lightcraft_catalog::Flag::Reject {
-                    c.rejects += 1;
-                }
-            } else if p.deleted {
-                c.deleted += 1;
-            }
-        }
+        let c = cat.library_counts();
         self.counts = Some((cat.revision, c));
         c
     }
