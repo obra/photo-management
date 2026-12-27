@@ -246,15 +246,18 @@ fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &Toolb
     search_field(app, ui, t, sr);
     filter_button(app, ui, t, row.take(HIT, HIT));
     let add_label = crate::i18n::tr("Import Photos…");
-    let add_tip = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "file.addPhotos")
-        .map(|sc| format!("{add_label} ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)))
-        .unwrap_or_else(|| add_label.to_owned());
-    let add = Button::new(crate::i18n::tr("Add").to_owned())
+    let add_hint = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "file.addPhotos")
+        .map(|sc| crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+    let add_tip = add_hint.as_ref().map_or_else(|| add_label.to_owned(), |key| format!("{add_label} ({key})"));
+    let mut add_button = Button::new(add_label.to_owned())
+        .painted(crate::i18n::tr("Add").to_owned())
         .id(egui::Id::unique(("top", "import")))
-        .tooltip(add_tip.clone())
-        .description(add_tip)
-        .variant(craft::theme::Variant::SECONDARY)
-        .show_at(ui, row.take(plan.add, row.room.height().min(36.0)));
+        .tooltip(add_tip)
+        .variant(craft::theme::Variant::SECONDARY);
+    if let Some(hint) = add_hint {
+        add_button = add_button.description(hint);
+    }
+    let add = add_button.show_at(ui, row.take(plan.add, row.room.height().min(36.0)));
     crate::widgets::register_response("icon:import", add.response.rect, &add.response);
     if add.clicked()
         && let Err(e) = app.run("file.addPhotos", json!({}))

@@ -290,6 +290,30 @@ fn a_command_brings_its_panel_to_the_front_of_the_merged_columns() {
     assert!(merged(&h) && tools_drawn(&h), "Tools is in front, as it was when Presets closed");
 }
 
+fn reveal_sidebar_collapse_target(h: &mut Headless, id: &str) {
+    for _ in 0..5 {
+        let rect = crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+        let (clip, pinned) = h.view.ctx.data(|d| {
+            (
+                d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip")).expect("sidebar viewport"),
+                d.get_temp::<Option<egui::Rect>>(egui::Id::unique("left-pinned-rect")).flatten(),
+            )
+        });
+        let pinned_button = id.starts_with("icon:") && pinned.is_some_and(|r| r.contains_rect(rect));
+        let top = if pinned_button { clip.top() } else { pinned.map_or(clip.top(), |r| clip.top().max(r.bottom())) };
+        if rect.top() >= top - 0.5
+            && rect.bottom() <= clip.bottom() + 0.5
+            && clip.contains(rect.center())
+            && crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, id), rect.center())
+        {
+            return;
+        }
+        // Scroll toward the visible centre, not onto/behind the pinned header or titlebar.
+        scroll_sidebar(h, (top + clip.bottom()) * 0.5 - rect.center().y);
+    }
+    panic!("{id} must be a genuine visible sidebar pointer target before clicking");
+}
+
 /// The left sidebar's Albums, Local, By Date and Keywords headers fold their sections; the choice
 /// is part of the saved UI state.
 #[test]
@@ -297,6 +321,7 @@ fn sidebar_sections_collapse_and_remember_it() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     let click = |h: &mut Headless, id: &str| {
+        reveal_sidebar_collapse_target(h, id);
         let r = h.request("ui.clickWidget", json!({"id": id}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -326,8 +351,10 @@ fn sidebar_sections_collapse_and_remember_it() {
     let rows = |h: &Headless, prefix: &str| h.app.widgets.iter().filter(|(w, _)| w.starts_with(prefix)).count();
     assert!(rows(&h, "source:keyword:") > 0, "the demo library has keywords");
     click(&mut h, "sidebarSection:keywords");
+    assert!(h.app.ui.sidebar_section_collapsed("keywords"));
     assert_eq!(rows(&h, "source:keyword:"), 0, "keywords folded");
     click(&mut h, "sidebarSection:keywords");
+    assert!(!h.app.ui.sidebar_section_collapsed("keywords"));
     assert!(rows(&h, "source:keyword:") > 0);
     if has(&h, "sidebarSection:local") {
         click(&mut h, "sidebarSection:local");

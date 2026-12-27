@@ -506,8 +506,6 @@ fn tool_strip_and_toolbar_buttons_are_named_by_label_with_the_shortcut_as_descri
         ("History & Activity", "Y"),
         ("Keywords", "K"),
         ("Info", "I"),
-        ("Photo Grid", "G"),
-        ("Square Grid", "G toggles"),
         ("Detail", "D"),
         ("Compare", "Shift+C"),
         ("Survey", "N"),
@@ -516,15 +514,21 @@ fn tool_strip_and_toolbar_buttons_are_named_by_label_with_the_shortcut_as_descri
     ] {
         assert!(button_described(&h, name, help), "a button named {name:?} describing {help:?}");
     }
-    let leaked: Vec<String> = h
-        .root()
-        .children_recursive()
-        .map(|n| n.accesskit_node())
-        .filter(|n| n.role() == Role::Button)
-        .filter_map(|n| n.label())
-        .filter(|l| ["Edit (E)", "Presets (Shift+P)", "Photo Grid (G)", "Filmstrip (/)"].contains(&l.as_str()))
-        .collect();
-    assert!(leaked.is_empty(), "shortcuts left in names: {leaked:?}");
+    let library = harness(ViewMode::PhotoGrid, RightPanel::Edit);
+    for (name, help) in [("Photo Grid", "G"), ("Square Grid", "G toggles")] {
+        assert!(button_described(&library, name, help), "a button named {name:?} describing {help:?}");
+    }
+    for view in [&h, &library] {
+        let leaked: Vec<String> = view
+            .root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .filter(|n| n.role() == Role::Button)
+            .filter_map(|n| n.label())
+            .filter(|l| ["Edit (E)", "Presets (Shift+P)", "Photo Grid (G)", "Filmstrip (/)"].contains(&l.as_str()))
+            .collect();
+        assert!(leaked.is_empty(), "shortcuts left in names: {leaked:?}");
+    }
 }
 
 /// The top bar's Import button carries the key it is bound to now, written for this platform.

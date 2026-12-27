@@ -1,4 +1,4 @@
-//! The window's parts are named for screen readers: the three bars are toolbars, and the sidebar, the
+//! The window's parts are named for screen readers: the unified workspaces, tool strip and bottom bar are toolbars, and the sidebar, the
 //! photos, the tool panel and the filmstrip are landmarks, so VoiceOver's rotor lists them and a
 //! person can jump to one instead of walking every control.
 use egui::accesskit::Role;
@@ -44,7 +44,7 @@ fn count(h: &Harness<'_, LightcraftApp>, role: Role, name: &str) -> usize {
 fn the_bars_are_toolbars_and_the_panels_are_landmarks_in_detail() {
     let h = harness(ViewMode::Detail);
     for (role, name) in [
-        (Role::Toolbar, "Top bar"),
+        (Role::Toolbar, "Workspaces"),
         (Role::Toolbar, "Tool strip"),
         (Role::Toolbar, "Bottom bar"),
         (Role::Navigation, "Library"),
@@ -62,6 +62,8 @@ fn the_bars_are_toolbars_and_the_panels_are_landmarks_in_detail() {
 fn the_grid_is_the_main_landmark_in_the_photo_grid() {
     let h = harness(ViewMode::PhotoGrid);
     assert_eq!(count(&h, Role::Main, "Photos"), 1);
+    assert_eq!(count(&h, Role::Toolbar, "Workspaces"), 1);
+    assert_eq!(count(&h, Role::Complementary, "Tools"), 0, "a parked editor is not a landmark in Library");
     assert_eq!(count(&h, Role::Region, "Filmstrip"), 0, "the grid has no filmstrip");
 }
 
