@@ -655,6 +655,8 @@ impl WebApp {
         }
         if let Ok(ui) = serde_json::from_value::<UiState>(saved) {
             app.ui = ui;
+        } else {
+            lightcraft_ui_egui::panels::empty_library::open_fresh_library_workspace(&mut app);
         }
         app.ui = app.ui.sanitized();
         app.library_problem = problem;

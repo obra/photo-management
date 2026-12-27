@@ -926,6 +926,8 @@ fn main() -> eframe::Result {
                 app.try_install_framework(&cc.egui_ctx)?;
                 if let Some(ui) = prefs {
                     app.ui = ui;
+                } else {
+                    lightcraft_ui_egui::panels::empty_library::open_fresh_library_workspace(&mut app);
                 }
                 // the recent libraries to choose from (issue #1290), checked on a worker once shown
                 if launch == Launch::Ask {

@@ -20,14 +20,22 @@ pub fn shown(session: &lightcraft_engine::Session) -> bool {
     !matches!(session.source, LibrarySource::Folder | LibrarySource::RecentlyDeleted) && is_empty(session)
 }
 
+/// A fresh application profile has no previously selected workstation. Start
+/// with the photo Library, even if the selected catalog already contains photos.
+/// A host must only use this when it has no saved UI state; a legacy saved
+/// Detail view still means Develop. The parked editor and catalog stay intact.
+pub fn open_fresh_library_workspace(app: &mut LightcraftApp) {
+    app.ui.view = app.ui.grid();
+    app.ui.left_panel = true;
+}
+
 /// At launch, an empty library opens on a grid with the sidebar, where the way in is (Detail had
 /// only "Choose a photo in the grid" to say): the grid last on show, Photo Grid or Square Grid.
 /// A library with photos opens as left. The desktop host calls this before it notes what its settings file holds, so
 /// the switch isn't saved for its own sake.
 pub fn open_on_empty_library(app: &mut LightcraftApp) {
     if is_empty(&app.session) {
-        app.ui.view = app.ui.grid();
-        app.ui.left_panel = true;
+        open_fresh_library_workspace(app);
     }
 }
 
