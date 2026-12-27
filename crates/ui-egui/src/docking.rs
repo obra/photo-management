@@ -2204,6 +2204,94 @@ mod tests {
     }
 
     #[test]
+    fn library_projection_batch_cannot_resize_hidden_presets_after_closing_library() {
+        use crate::state::RightPanel;
+        let mut app = app_with_widths();
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        app.ui.right = RightPanel::Info;
+        let root = split(
+            Axis::X,
+            SplitSize::FixedFirst(220.0),
+            tabs(Panel::Library),
+            split(
+                Axis::X,
+                SplitSize::FixedFirst(270.0),
+                tabs(Panel::Tools),
+                split(Axis::X, SplitSize::FixedSecond(300.0), tabs(Panel::Canvas), tabs(Panel::Presets)),
+            ),
+        );
+        let canonical = Workspace::new(Layout::new(Some(root), Vec::new()));
+        publish_visibility(&mut app, &canonical);
+        app.ui.docking = Some(canonical.clone());
+        let drawn = projected_workspace(&app, &canonical).unwrap().unwrap();
+        let close = Action::close(Panel::Library);
+        let resize = Action::resize_split(vec![true], SplitSize::FixedFirst(360.0));
+        assert!(projected_action(&canonical, &drawn, resize.clone()).is_ok(), "resize was valid at the original draw");
+        let mut expected = canonical.clone();
+        apply(&mut expected, close.clone()).unwrap();
+        apply_rendered_actions(&mut app, &egui::Context::default(), &canonical, &drawn, true, [close, resize]);
+        assert_eq!(app.ui.docking.as_ref(), Some(&expected), "only the close was authorized; the old split path cannot now resize hidden Presets");
+        assert_eq!(fixed_panel_split(expected.layout(), Panel::Presets), Some((vec![true], true)));
+    }
+
+    #[test]
+    fn library_projection_toggles_the_metadata_tab_that_is_actually_drawn() {
+        use crate::{
+            control::widget_rect,
+            headless::Headless,
+            state::{RightPanel, Workstation},
+        };
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-metadata-tab");
+        let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+        h.app.run("workspace.develop", json!({})).unwrap();
+        h.app.run("lens.grid", json!({})).unwrap();
+        for command in ["panel.info", "panel.keywords"] {
+            h.app.run(command, json!({})).unwrap();
+            let current = h.app.ui.right;
+            h.app.run("ui.dock", json!({"operation":"open","panel":"presets"})).unwrap();
+            h.app.run("ui.dock", json!({"operation":"move","panel":"presets","target":"tools","zone":"center"})).unwrap();
+            h.app.run("ui.dock", json!({"operation":"activate","panel":"presets"})).unwrap();
+            for _ in 0..5 {
+                h.step();
+            }
+            assert!(!exposed(&h.app, Panel::Tools));
+            assert!(drawn_exposed(&h.app, Panel::Tools));
+            assert!(widget_rect(&h.app, "panel:right_panel").is_some());
+            assert_eq!(h.app.ui.right, current);
+            h.app.run(command, json!({})).unwrap();
+            for _ in 0..5 {
+                h.step();
+            }
+            assert_eq!(h.app.ui.right, RightPanel::Edit, "{command} restores parked Edit instead of revealing the already-visible tab");
+            assert!(widget_rect(&h.app, "panel:right_panel").is_none());
+        }
+        h.app.run("panel.info", json!({})).unwrap();
+        h.app.run("ui.dock", json!({"operation":"activate","panel":"presets"})).unwrap();
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(drawn_exposed(&h.app, Panel::Tools));
+        h.app.run("view.rightPanel", json!({})).unwrap();
+        assert_eq!(h.app.ui.right, RightPanel::None, "F8 hides the actually visible metadata pane");
+        assert_eq!(h.app.ui.right_hidden, RightPanel::Info);
+        h.app.run("view.rightPanel", json!({})).unwrap();
+        assert_eq!(h.app.ui.right, RightPanel::Info);
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    }
+
+    #[test]
+    fn library_projection_native_scope_checks_do_not_claim_parked_scopes_are_visible() {
+        use crate::state::{Scope, ViewMode};
+        let mut app = app_with_widths();
+        app.ui.view = ViewMode::PhotoGrid;
+        for (command, scope) in [("view.waveform", Scope::Waveform), ("view.vectorscope", Scope::Vectorscope)] {
+            app.ui.scopes.turn_on(scope);
+            assert_eq!(crate::menus::menubar::checked(&app, command), Some(false));
+            assert!(app.ui.scopes.is_on(scope), "the check state does not rewrite canonical preferences");
+        }
+    }
+
+    #[test]
     fn library_projection_resizes_and_toggles_the_actual_independent_sidebar() {
         use crate::{control::widget_rect, headless::Headless};
         let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-resize");
