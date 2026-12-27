@@ -11,6 +11,8 @@ mod folder_header_flow_tests;
 mod folder_header_sdk_flow_tests;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod library_fidelity_tests;
 mod selection_summary;
 mod virtual_grid;
 mod virtual_layout;
