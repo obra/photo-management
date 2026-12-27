@@ -89,7 +89,7 @@ pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, Ph
 pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     app.ui.compare = None;
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
-    app.ui.view = ViewMode::Compare;
+    app.ui.present(ViewMode::Compare);
     // the candidate is active: rating/flag keys judge it against the select
     select_pair(app, a, b, b, false)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
@@ -831,7 +831,7 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         if resp.double_clicked() {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
-            app.ui.view = ViewMode::Detail;
+            app.ui.present(ViewMode::Detail);
         }
         // remove from the survey (deselect) on hover; the × stays while the pointer is on it, where
         // the tile has lost its hover to the × (tied to `hovered()`, it vanished before a click landed)
@@ -882,7 +882,7 @@ fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
         if compare_action(ui, "compare:clearReference", "Clear Reference") {
             app.ui.reference = None;
-            app.ui.view = ViewMode::Detail;
+            app.ui.present(ViewMode::Detail);
         }
     });
     let mid = area.center().x;

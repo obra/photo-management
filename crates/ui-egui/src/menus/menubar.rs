@@ -242,6 +242,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "@Lenses",
             "archive.open",
+            "workspace.develop",
             "---",
             "view.photoGrid",
             "view.squareGrid",
@@ -590,7 +591,10 @@ fn item(id: &str, params: Value, label: impl Into<String>, shortcut: Option<&str
 /// Checked state of toggles and radio items.
 pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     let u = &app.ui;
-    let panel = |p: RightPanel| Some(u.right == p);
+    if crate::menus::parked_diagnostic(app, id) {
+        return Some(false);
+    }
+    let panel = |p: RightPanel| Some(u.right == p && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools));
     match id {
         "develop.autoSync" => Some(app.session.auto_sync),
         "view.photoCounts" => Some(u.show_counts),
@@ -612,7 +616,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "map.showLocations" => Some(u.map.navigator_open),
         "view.reference" => Some(u.view == ViewMode::Reference),
         "view.leftPanel" => Some(u.left_panel),
-        "view.rightPanel" => Some(u.right != RightPanel::None),
+        "view.rightPanel" => Some(u.right != RightPanel::None && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools)),
         "view.allPanels" => Some(u.all_panels_hidden()),
         "view.faceBoxes" => Some(u.face_boxes),
         "view.focusPoint" => Some(u.settings.focus_point),
@@ -659,7 +663,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "panel.info" => panel(RightPanel::Info),
         "panel.keywords" => panel(RightPanel::Keywords),
         "panel.bursts" => panel(RightPanel::Bursts),
-        "panel.presets" => Some(u.presets),
+        "panel.presets" => Some(u.presets && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Presets)),
         "library.toggleAutoWriteXmp" => Some(app.session.xmp.auto_write),
         _ => None,
     }
@@ -1249,6 +1253,22 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
             items.push(MenuNode::Separator);
             items.extend(last);
         }
+        // Some submenus build their own dynamic entries (ratings, labels,
+        // albums, etc.) instead of using MenuEntry. Apply the same modal
+        // boundary at the finished tree so both native and in-window menus
+        // expose the actual disabled state, not just a later refusal.
+        if matches!(app.ui.dialog, Some(Dialog::Archive)) {
+            fn disable_under_archive(app: &LightcraftApp, nodes: &mut [MenuNode]) {
+                for node in nodes {
+                    match node {
+                        MenuNode::Item { id, enabled, .. } => *enabled &= !crate::shell_nav::navigation_blocked(app, id),
+                        MenuNode::Submenu { children, .. } => disable_under_archive(app, children),
+                        MenuNode::Separator => {}
+                    }
+                }
+            }
+            disable_under_archive(app, &mut items);
+        }
         bar.push((title.to_string(), tidy(items)));
     }
     bar
@@ -1257,6 +1277,12 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if crate::shell_nav::navigation_blocked(app, id) {
+        return Err(crate::i18n::tr("Close the open window before using this command.").to_owned());
+    }
+    if crate::menus::parked_diagnostic(app, id) {
+        return Err(crate::i18n::tr("Open Develop to use this diagnostic.").to_owned());
+    }
     let mut params = if params.is_null() { json!({}) } else { params };
     if let Some(r) = crate::panels::cull::menu_decision(app, id, &params) {
         return r;
@@ -1336,7 +1362,11 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    if crate::menus::parked_diagnostic(app, id)
+        || crate::shell_nav::navigation_blocked(app, id)
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || crate::library_open::blocks_input(app)
     {
         return NativeCommand::Blocked;
     }
@@ -1349,7 +1379,14 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 fn says_why_it_refused(id: &str) -> bool {
     matches!(
         id,
-        "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "photo.locateGroup" | "file.backupLibrary" | "file.restoreLibrary"
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "photo.locateGroup"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "workspace.develop"
     )
 }
 

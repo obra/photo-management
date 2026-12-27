@@ -341,6 +341,8 @@ fn real_bottom_bar_sort_and_compact_view_options_open_and_dismiss() {
         let mut frames = Frames::new();
         frames.size = vec2(width, 560.0);
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("lens.grid", serde_json::json!({})).unwrap();
+        assert_eq!(app.ui.workstation(), crate::state::Workstation::Library);
         let mut draw = |ui: &mut Ui| crate::panels::bottombar::show(&mut app, ui);
         frames.settle(&mut draw);
         assert!(!frames.nodes.contains_key(content), "popup content must not already be present: {target}");

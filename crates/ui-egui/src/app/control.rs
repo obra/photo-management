@@ -60,6 +60,8 @@ impl LightcraftApp {
     fn gesture_frame(&self) -> GestureFrame {
         GestureFrame {
             view: self.ui.view,
+            workstation: self.ui.workstation(),
+            workstation_revision: self.ui.workstation_revision,
             active: self.session.active(),
             library: self.session.library_generation(),
             dialog: self.ui.dialog.as_ref().map(std::mem::discriminant),
@@ -289,7 +291,14 @@ impl LightcraftApp {
     pub(super) fn drop_gestures_stale_before_injection(&mut self, ctx: &egui::Context) -> bool {
         let Some(head) = self.head_gesture() else { return false };
         let first_batch = !self.pending_gestures[head].started;
-        if first_batch && self.pending_gestures[head].frame != self.gesture_frame() {
+        let admitted = self.pending_gestures[head].frame;
+        let current = self.gesture_frame();
+        // A click or drag can already have delivered its move/press when
+        // a shell command changes the task. A same-Detail switch is still
+        // a new pointer context. Keys keep their existing release handling.
+        let task_changed = admitted.workstation != current.workstation || admitted.workstation_revision != current.workstation_revision;
+        let pointer_in_flight = self.pending_gestures[head].target.is_some() || self.pending_gestures[head].pressed.is_some();
+        if (first_batch && admitted != current) || (task_changed && pointer_in_flight) {
             let gestures = std::mem::take(&mut self.pending_gestures);
             for gesture in gestures {
                 if gesture.resolved_pass.is_none() {

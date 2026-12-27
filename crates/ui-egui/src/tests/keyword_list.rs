@@ -488,13 +488,22 @@ fn drops_land_only_on_what_is_shown() {
     run(&mut h, "photo.setMeta", json!({"ids": [ids[0]], "keywords": ["aaa|zz"]}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordRowToggle:aaa"}));
     let title = rect(&h, "keywordList:topLevel");
+    let top = rect(&h, "panel:right_panel").top();
     ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:aaa"}));
-    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -(title.top() - 20.0)}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -(title.top() - top + 20.0)}));
     let title = rect(&h, "keywordList:topLevel");
     let hidden = egui::pos2(title.center().x, title.top() + 8.0);
-    assert!(hidden.y < 44.0 && title.contains(hidden), "the title's top is under the top bar: {title:?}");
+    assert!(hidden.y < top && title.contains(hidden), "the title's top is under the top bar: {title:?}");
+    assert!(
+        !crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "keywordList:topLevel"), hidden),
+        "the scrolled-away target cannot receive a drop"
+    );
     let row = rect(&h, "keywordRow:aaa|zz");
-    assert!(row.top() > 44.0, "the row is shown: {row:?}");
+    assert!(row.top() > top, "the row is shown: {row:?}");
+    assert!(
+        crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "keywordRow:aaa|zz"), row.center()),
+        "the visible child row owns its drag origin"
+    );
     ask(&mut h, "ui.dragWidget", json!({"id": "keywordRow:aaa|zz", "toX": hidden.x, "toY": hidden.y, "steps": 12}));
     assert_eq!(keywords_of(&h, ids[0]), ["aaa|zz"], "not moved to the top level");
 }

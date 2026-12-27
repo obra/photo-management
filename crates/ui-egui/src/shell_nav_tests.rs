@@ -13,17 +13,14 @@ fn lens_switch_keeps_source_filter_and_selection() {
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
     h.size = egui::vec2(1025.0, 700.0);
     let wait = std::time::Duration::from_secs(5);
-    assert!(
-        h.step_until(wait, |h| { h.app.widgets.iter().any(|(id, _)| id == "lens:grid") && h.app.widgets.iter().any(|(id, _)| id == "lens:compare") }),
-        "real lens responses remain visible in a narrow shell"
-    );
+    assert!(h.step_until(wait, |h| h.app.widgets.iter().any(|(id, _)| id == "lens:grid")));
     let canvas = h.app.canvas_rect.expect("grid canvas");
-    for id in ["lens:grid", "lens:compare"] {
-        let rect = h.app.widgets.iter().find(|(name, _)| name == id).unwrap().1;
-        assert!(rect.is_positive() && rect.bottom() <= canvas.top(), "{id} {rect:?} must not overlap grid {canvas:?}");
-    }
-    let result = h.request("ui.clickWidget", json!({"id":"lens:compare"}), wait);
-    assert_eq!(result["ok"], true, "{result}");
+    let rect = crate::control::widget_rect(&h.app, "lens:grid").unwrap();
+    assert!(rect.is_positive() && rect.bottom() <= canvas.top());
+    assert!(crate::control::widget_rect(&h.app, "lens:compare").is_none(), "Compare is not a task");
+    // Use the compatible explicit route, which unlike the older view.compare
+    // command does not choose a different active photo/selection.
+    h.app.run("lens.compare", json!({})).unwrap();
     assert_eq!(h.app.ui.view, ViewMode::Compare);
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
     let result = h.request("ui.key", json!({"key":"2","cmd":true}), wait);
@@ -32,37 +29,130 @@ fn lens_switch_keeps_source_filter_and_selection() {
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
 }
 
-/// The actual frame, not just declared slot sizes: all six live lens controls
-/// must fit above the grid and never cover one another at the supported widths.
+/// The actual frame and platform accessibility tree, not declared slot sizes.
 #[test]
-fn lens_group_stays_visible_and_clear_of_the_photo_canvas_at_desktop_widths() {
+fn workspace_switcher_actual_geometry_and_accesskit() {
+    use egui::accesskit::{Role, Toggled};
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
     h.app.run("lens.grid", json!({})).unwrap();
-    let names = ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"];
-    let wait = std::time::Duration::from_secs(5);
-    for width in [1025.0, 1100.0, 1440.0] {
-        h.size = egui::vec2(width, 700.0);
-        assert!(h.step_until(wait, |h| names.iter().all(|name| h.app.widgets.iter().any(|(id, _)| id == *name))));
-        for _ in 0..3 {
+    let names = [("lens:grid", "Library"), ("lens:cull", "Review"), ("workspace:develop", "Develop"), ("archive:open", "Archive")];
+    let wait = std::time::Duration::from_secs(10);
+    for (width, height, theme) in [(1440.0, 900.0, "paper"), (1100.0, 700.0, "charcoal"), (1025.0, 700.0, "paper"), (1600.0, 1000.0, "charcoal")] {
+        h.size = egui::vec2(width, height);
+        h.app.run("view.theme", json!({"theme":theme})).unwrap();
+        for _ in 0..4 {
             h.step();
         }
         let canvas = h.app.canvas_rect.expect("actual grid canvas");
+        let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit enabled");
+        let tree = access.update();
+        let bars: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == Role::Toolbar && node.label() == Some("Workspaces")).collect();
+        assert_eq!(bars.len(), 1, "one real Workspaces toolbar");
+        let bar = bars[0].1.bounds().expect("workspace toolbar bounds");
         let rects: Vec<_> = names
             .iter()
-            .map(|name| {
-                let r = h.app.widgets.iter().find(|(id, _)| id == *name).unwrap().1;
+            .enumerate()
+            .map(|(i, (name, label))| {
+                assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
+                let rect = crate::control::widget_rect(&h.app, name).unwrap();
                 assert!(
-                    r.is_positive() && r.left() >= 0.0 && r.right() <= width && r.bottom() <= canvas.top(),
-                    "{name}: {r:?}, canvas {canvas:?}, width {width}"
+                    bar.x0 <= f64::from(rect.left())
+                        && bar.x1 >= f64::from(rect.right())
+                        && bar.y0 <= f64::from(rect.top())
+                        && bar.y1 >= f64::from(rect.bottom()),
+                    "{name} {rect:?} outside real toolbar {bar:?}"
                 );
-                r
+                let hit = crate::control::widget_hit(&h.app, name).unwrap();
+                let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native access node").1;
+                assert_eq!(node.role(), Role::Button);
+                assert_eq!(node.label(), Some(*label));
+                if i < 3 {
+                    assert_eq!(node.toggled(), Some(if i == 0 { Toggled::True } else { Toggled::False }));
+                }
+                assert!(hit.interact_rect.width() >= 32.0 && hit.interact_rect.height() >= 32.0, "{name} {:?}", hit.interact_rect);
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= width && rect.top() >= 0.0 && rect.bottom() <= canvas.top(),
+                    "{name}: {rect:?} canvas {canvas:?}"
+                );
+                rect
             })
             .collect();
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {
-                assert!(!a.intersect(*b).is_positive(), "{a:?} overlaps {b:?} at width {width}");
+                assert!(!a.intersect(*b).is_positive());
             }
         }
+        for id in ["lens:loupe", "lens:compare", "lens:map", "lens:people", "icon:cull"] {
+            assert!(crate::control::widget_rect(&h.app, id).is_none(), "retired global duplicate {id}");
+        }
+        for id in ["field:search", "icon:filter", "icon:sidebar"] {
+            assert!(crate::control::widget_rect(&h.app, id).is_some(), "essential {id} remains reachable");
+        }
+    }
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:develop"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:open"}), wait)["ok"], true);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+    assert_eq!(crate::menubar::native_command_policy(&h.app, "lens.grid"), crate::menubar::NativeCommand::Blocked);
+    assert!(crate::menubar::run_item(&mut h.app, "lens.cull", json!({})).is_err());
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    // Actual modal close route, not a synthetic state replacement.
+    h.app.run("view.back", json!({})).unwrap();
+    h.step();
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+}
+
+#[test]
+fn workspace_actual_keyboard_route_no_change() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0, 900.0], 1.0);
+    h.app.run("lens.grid", json!({})).unwrap();
+    let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
+    let wait = std::time::Duration::from_secs(10);
+    for _ in 0..4 {
+        h.step();
+    }
+    let mut focused = false;
+    for _ in 0..80 {
+        assert_eq!(h.request("ui.key", json!({"key":"Tab"}), wait)["ok"], true);
+        let hit = crate::control::widget_hit(&h.app, "workspace:develop").expect("Develop is visible");
+        if h.view.ctx.memory(|m| m.has_focus(hit.id)) {
+            focused = true;
+            break;
+        }
+    }
+    assert!(focused, "real Tab navigation reaches Develop");
+    assert_eq!(h.request("ui.key", json!({"key":"Space"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+    assert_eq!(h.request("ui.key", json!({"key":"2","cmd":true}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+}
+
+#[test]
+fn local_presentation_routes_preserve_existing_menu_and_shortcuts() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1600.0, 1000.0], 1.0);
+    let wait = std::time::Duration::from_secs(10);
+    h.app.run("lens.grid", json!({})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(crate::control::widget_rect(&h.app, "icon:exploreSource").is_some());
+    assert!(crate::control::widget_rect(&h.app, "icon:cull").is_none());
+    assert!(crate::control::widget_rect(&h.app, "icon:people").is_none());
+    assert!(crate::control::widget_rect(&h.app, "icon:map").is_none());
+    for id in ["workspace:info", "workspace:keywords"] {
+        assert!(crate::control::widget_rect(&h.app, id).is_some());
+        assert_eq!(h.request("ui.clickWidget", json!({"id":id}), wait)["ok"], true);
+    }
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Keywords);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    for (key, mode) in [("3", ViewMode::Detail), ("4", ViewMode::Compare), ("5", ViewMode::Map), ("6", ViewMode::People), ("2", ViewMode::PhotoGrid)]
+    {
+        assert_eq!(h.request("ui.key", json!({"key":key,"cmd":true}), wait)["ok"], true);
+        assert_eq!(h.app.ui.view, mode);
     }
 }
 
@@ -96,4 +186,658 @@ fn settings_exposes_actual_pair_preference_and_click_changes_catalog() {
     assert_eq!(h.app.run("library.pairs", json!({})).unwrap()["on"], true);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(!h.app.session.catalog.settings().pairs);
+}
+
+#[test]
+fn workspace_legacy_view_and_serialization_contract() {
+    use crate::UiState;
+    use crate::state::{RightPanel, Workstation};
+
+    let mut ui = UiState::default();
+    for (view, workspace) in [
+        (ViewMode::PhotoGrid, Workstation::Library),
+        (ViewMode::SquareGrid, Workstation::Library),
+        (ViewMode::People, Workstation::Library),
+        (ViewMode::Map, Workstation::Library),
+        (ViewMode::Detail, Workstation::Develop),
+        (ViewMode::Cull, Workstation::Review),
+        (ViewMode::Compare, Workstation::Library),
+        (ViewMode::Survey, Workstation::Library),
+        (ViewMode::Reference, Workstation::Develop),
+    ] {
+        for panel in [RightPanel::None, RightPanel::Edit, RightPanel::Info] {
+            ui.view = view;
+            ui.right = panel;
+            assert_eq!(ui.workstation(), workspace, "{view:?}, {panel:?}");
+        }
+    }
+    for view in [ViewMode::Detail, ViewMode::Compare, ViewMode::Survey] {
+        ui.view = view;
+        for workspace in [Workstation::Library, Workstation::Develop] {
+            ui.workstation_intent = Some(workspace);
+            assert_eq!(ui.workstation(), workspace);
+        }
+    }
+    for (view, expected) in [
+        (ViewMode::PhotoGrid, Workstation::Library),
+        (ViewMode::SquareGrid, Workstation::Library),
+        (ViewMode::People, Workstation::Library),
+        (ViewMode::Map, Workstation::Library),
+        (ViewMode::Cull, Workstation::Review),
+        (ViewMode::Reference, Workstation::Develop),
+    ] {
+        ui.view = view;
+        ui.workstation_intent = Some(Workstation::Develop);
+        assert_eq!(ui.workstation(), expected);
+    }
+    for (view, expected) in [("detail", Workstation::Develop), ("squareGrid", Workstation::Library)] {
+        let mut old: UiState =
+            serde_json::from_value(json!({"view":view,"lastGrid":"squareGrid","right":"edit","settings":{"startupView":"last"}})).unwrap();
+        assert_eq!(old.workstation(), expected);
+        old.workstation_intent = Some(Workstation::Library);
+        let serialized = serde_json::to_value(&old).unwrap();
+        assert_eq!(serialized["view"], view);
+        assert_eq!(serialized["lastGrid"], "squareGrid");
+        assert_eq!(serialized["right"], "edit");
+        assert!(serialized.get("workstationIntent").is_none());
+        let reopened: UiState = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reopened.workstation_intent, None);
+        assert_eq!(reopened.workstation(), expected, "a cold Detail reopen follows the legacy mapping");
+    }
+
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1100.0, 700.0], 1.0);
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    let wait = std::time::Duration::from_secs(10);
+    assert_eq!(h.request("ui.set", json!({"thumbSize":256}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert_eq!(h.request("ui.set", json!({"view":"detail"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop, "explicit legacy view replacement does not copy transient intent");
+}
+
+#[test]
+fn workspace_library_develop_preserves_collection_and_active() {
+    use crate::state::{RightPanel, Workstation};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    let ids = app.session.visible_cloned();
+    let selected = &ids[..3];
+    app.run("library.select", json!({"ids":selected,"active":selected[0]})).unwrap();
+    let album = app.run("album.create", json!({"name":"Workstation test","addSelected":true})).unwrap()["id"].as_u64().unwrap();
+    app.run("library.source", json!({"kind":"album","id":album})).unwrap();
+    app.run("library.sort", json!({"key":"fileName","ascending":false})).unwrap();
+    app.run("library.filter", json!({"rating":0})).unwrap();
+    app.run("library.select", json!({"ids":selected,"active":selected[0]})).unwrap();
+
+    let collection = |a: &LightcraftApp| {
+        let s = &a.session;
+        json!({"source":s.source,"filter":s.filter,"browse":s.browse,"narrow":s.narrow,"folder":s.library_folder,"sort":s.sort})
+    };
+    let marks = |a: &LightcraftApp| {
+        ids.iter()
+            .map(|id| {
+                let p = a.session.catalog.photo(*id).unwrap();
+                (p.flag, p.rating, p.label)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = (collection(&app), app.session.selection.clone(), marks(&app));
+    let unchanged = |a: &LightcraftApp| assert_eq!((collection(a), a.session.selection.clone(), marks(a)), before);
+
+    app.run("lens.grid", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    let response = app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(response, json!({"view":"detail","workspace":"develop"}));
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.ui.right, RightPanel::Edit);
+    unchanged(&app);
+
+    app.run("lens.loupe", json!({})).unwrap();
+    assert_eq!(app.ui.view, ViewMode::Detail);
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    assert_eq!(app.ui.right, RightPanel::Edit, "parked editor remains a saved preference");
+    unchanged(&app);
+
+    // An explicit editor key from Library Detail enters Develop rather than
+    // toggling the parked Edit panel off. The next toggle may close it.
+    app.run("panel.edit", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.ui.right, RightPanel::Edit);
+    app.run("panel.edit", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.ui.right, RightPanel::None);
+    unchanged(&app);
+
+    app.run("lens.grid", json!({})).unwrap();
+    app.run("view.detail", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    let pair = app.run("lens.compare", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    unchanged(&app);
+    app.run("view.survey", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    unchanged(&app);
+    app.run("view.back", json!({})).unwrap();
+    assert_eq!(app.ui.view, ViewMode::Detail);
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    app.run("workspace.develop", json!({})).unwrap();
+    app.run("view.compare", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.session.selection.ids.len(), 2, "legacy Compare selects a pair, unlike lens.compare");
+    assert_eq!(app.session.active().map(|id| id.0), pair["candidate"].as_u64());
+    assert_eq!(collection(&app), before.0);
+    assert_eq!(marks(&app), before.2);
+    app.run("view.survey", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    app.run("view.reference", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    for lens in ["lens.map", "lens.people"] {
+        app.run(lens, json!({})).unwrap();
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        app.run("view.detail", json!({})).unwrap();
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        assert_eq!(collection(&app), before.0);
+    }
+    assert_eq!(marks(&app), before.2);
+}
+
+#[test]
+fn workspace_develop_refuses_empty_or_modal() {
+    use crate::state::{Dialog, Workstation};
+    let mut empty = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    empty.run("lens.grid", json!({})).unwrap();
+    let before = (empty.ui.view, empty.session.source, empty.session.selection.clone());
+    assert!(!crate::menus::ui_enabled(&empty, "workspace.develop"));
+    assert!(empty.run("workspace.develop", json!({})).is_err());
+    assert_eq!((empty.ui.view, empty.session.source, empty.session.selection.clone()), before);
+
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1100.0, 750.0], 1.0);
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert!(crate::menus::ui_enabled(&h.app, "workspace.develop"));
+    let before = (h.app.ui.view, h.app.session.source, h.app.session.selection.clone());
+    h.app.run("archive.open", json!({})).unwrap();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::Archive)));
+    assert!(!crate::menus::ui_enabled(&h.app, "workspace.develop"));
+    let refused = h.app.run("workspace.develop", json!({}));
+    assert!(refused.is_err());
+    assert_eq!((h.app.ui.view, h.app.session.source, h.app.session.selection.clone()), before);
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::Archive)));
+    // Exercise the real modal close pathway, not replacing its state.
+    h.app.run("view.back", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert!(crate::menus::ui_enabled(&h.app, "workspace.develop"));
+}
+
+#[test]
+fn workspace_library_back_does_not_activate_or_close_parked_crop() {
+    use crate::state::{RightPanel, Workstation};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.run("panel.crop", json!({})).unwrap();
+    assert_eq!(app.ui.right, RightPanel::Crop);
+    app.run("lens.loupe", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    app.run("view.back", json!({})).unwrap();
+    assert!(app.ui.view.is_grid(), "Escape from a Library loupe returns to the grid");
+    assert_eq!(app.ui.right, RightPanel::Crop, "the parked crop preference is not a visible back-stack entry");
+    app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.ui.right, RightPanel::Crop);
+}
+
+#[test]
+fn same_detail_workstation_invalidates_pending_control() {
+    use crate::state::{RightPanel, Workstation};
+    use std::sync::mpsc::channel;
+
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("workstation-gesture");
+    let mut h = Headless::new(lib.app(), [1100.0, 700.0], 1.0);
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::Edit);
+    let active = h.app.session.active().unwrap();
+    let flags = |a: &LightcraftApp| a.session.catalog.photo(active).unwrap().flag;
+    let old = flags(&h.app);
+    let wait = std::time::Duration::from_secs(10);
+    for (command, target) in [("workspace.develop", Workstation::Develop), ("lens.loupe", Workstation::Library)] {
+        assert!(h.step_until(wait, |h| h.app.widgets.iter().any(|(id, _)| id == "lens:grid")));
+        let (tx, rx) = channel();
+        h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"lens:grid"}), tx).unwrap();
+        h.app.run(command, json!({})).unwrap();
+        assert_eq!(h.app.ui.view, ViewMode::Detail);
+        assert_eq!(h.app.ui.right, RightPanel::Edit);
+        assert_eq!(h.app.ui.workstation(), target);
+        assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+        let response = rx.try_recv().expect("stale request answered");
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(response["error"].as_str().unwrap_or_default().contains("canceled"), "{response}");
+        assert_eq!(h.app.ui.view, ViewMode::Detail);
+        assert_eq!(h.app.session.active(), Some(active));
+        assert_eq!(flags(&h.app), old);
+        assert!(h.app.synthetic.is_empty());
+    }
+
+    // A round trip before layout must also invalidate the old request.
+    let (tx, rx) = channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"lens:grid"}), tx).unwrap();
+    h.app.run("workspace.develop", json!({})).unwrap();
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    let response = rx.try_recv().expect("stale round-trip request answered");
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+
+    // Like the existing queued-widget regressions: a move followed by a
+    // delivered press, then a change before its release is injected.
+    let (tx, rx) = channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"lens:grid"}), tx).unwrap();
+    h.step();
+    h.step();
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()), "the press reached the previous Library Detail layout");
+    h.app.run("workspace.develop", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    h.step();
+    let response = rx.try_recv().expect("stale held press answered");
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(!h.view.ctx.input(|i| i.pointer.any_down()), "canceled press released safely");
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.session.active(), Some(active));
+    assert_eq!(flags(&h.app), old);
+
+    assert_native_detail_press_fenced(&mut h, active, old);
+}
+
+fn assert_native_detail_press_fenced(h: &mut Headless, active: lightcraft_catalog::PhotoId, old: lightcraft_catalog::Flag) {
+    use crate::state::Workstation;
+    // The real host's raw pointer path has no PendingGesture record.
+    // A task transition while that press is held must still revoke the
+    // previous ownership rather than deliver a late click to the new task.
+    h.app.run("lens.loupe", json!({})).unwrap();
+    h.step();
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "lens:grid").unwrap().1;
+    let at = rect.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+    h.app.run("workspace.develop", json!({})).unwrap();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+    assert_eq!(h.app.ui.view, ViewMode::Detail, "native release did not activate the previous Library control");
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.session.active(), Some(active));
+    assert_eq!(h.app.session.catalog.photo(active).unwrap().flag, old);
+}
+
+#[test]
+fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
+    use crate::{
+        control::widget_rect,
+        state::{RightPanel, Workstation, Zoom},
+    };
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("quiet-library-tools", 2, [512, 384]);
+    let mut h = Headless::new(lib.app(), [1200.0, 900.0], 1.0);
+    let id = h.app.session.active().unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("mask.add", json!({"kind":"linear","start":[0.4,0.25],"end":[0.6,0.75]})).unwrap();
+    let initial = h.app.session.develop_of(id).unwrap();
+    for (right, tool) in [
+        (RightPanel::Crop, ""),
+        (RightPanel::Masking, "brush"),
+        (RightPanel::Remove, "remove"),
+        (RightPanel::Edit, "wbPicker"),
+        (RightPanel::Edit, "tat:hue"),
+        (RightPanel::Edit, "colorRange"),
+    ] {
+        h.app.ui.view = ViewMode::Detail;
+        h.app.ui.workstation_intent = Some(Workstation::Develop);
+        h.app.ui.right = right;
+        h.app.ui.tool = tool.into();
+        h.app.ui.zoom = Zoom::Fit;
+        h.app.ui.zoom_anim = false;
+        h.app.run("lens.loupe", json!({})).unwrap();
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+        assert!(h.step_until(wait, |h| widget_rect(&h.app, "canvas:image").is_some_and(|r| r.width() > 100.0)));
+        for _ in 0..3 {
+            h.step();
+        }
+        let r = widget_rect(&h.app, "canvas:image").unwrap();
+        let at = r.center();
+        let before = h.app.session.develop_of(id).unwrap();
+        assert_eq!(before, initial);
+        let reply = h.request("ui.drag", json!({"x":at.x-30.0,"y":at.y,"toX":at.x+30.0,"toY":at.y+40.0,"steps":8}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = h.request("ui.click", json!({"x":at.x,"y":at.y}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.step();
+        assert_eq!(h.app.session.develop_of(id).unwrap(), before, "parked {right:?}/{tool} does not handle canvas input");
+        assert_eq!(h.app.ui.right, right);
+        assert_ne!(h.app.ui.zoom, Zoom::Fit, "a Library click uses ordinary zoom, not the hidden tool");
+        assert_eq!(h.app.session.active(), Some(id));
+        assert!(!h.app.session.catalog.photo(id).unwrap().deleted);
+        let reply = h.request("ui.key", json!({"key":"Enter"}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.develop_of(id).unwrap(), before, "Enter cannot finish a parked tool");
+        assert_eq!(h.app.ui.right, right);
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    }
+    assert_parked_library_delete_and_editor_restore(&mut h, id, initial, wait);
+}
+
+fn assert_parked_library_delete_and_editor_restore(
+    h: &mut Headless,
+    id: lightcraft_catalog::PhotoId,
+    initial: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+    wait: std::time::Duration,
+) {
+    use crate::{
+        control::widget_rect,
+        state::{Dialog, RightPanel, Workstation},
+    };
+    h.app.ui.right = RightPanel::Masking;
+    h.app.ui.tool = "brush".into();
+    h.step();
+    let reply = h.request("ui.key", json!({"key":"Delete"}), wait);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { .. })), "Delete is the photo's confirmation, not the parked mask's delete");
+    assert_eq!(h.app.session.develop_of(id).unwrap(), initial);
+    assert!(!h.app.session.catalog.photo(id).unwrap().deleted);
+    h.app.run("view.back", json!({})).unwrap();
+    h.app.ui.right = RightPanel::Crop;
+    h.app.ui.tool.clear();
+    h.step();
+    let reply = h.request("ui.key", json!({"key":"X"}), wait);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lightcraft_catalog::Flag::Reject);
+    assert_eq!(h.app.session.develop_of(id).unwrap(), initial);
+    h.app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.ui.right, RightPanel::Crop);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(widget_rect(&h.app, "panel:right_panel").is_some(), "Develop restores the editor");
+    h.app.run("view.rightPanel", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::None);
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert!(h.app.run("view.waveform", json!({"show":true,"selectArea":true})).is_err());
+    assert!(!h.app.ui.scope_region.selecting);
+    h.app.run("view.rightPanel", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.ui.right, RightPanel::Crop, "F8 restores the exact hidden tool");
+}
+
+#[test]
+fn workspace_shell_palette_contrast() {
+    use crate::theme::{ShellPalette, ThemeKind};
+    use craft::theme::{Rgba, contrast_ratio};
+    let contrast = |ink: egui::Color32, bg: egui::Color32| contrast_ratio(Rgba::from(ink), Rgba::from(bg));
+    for kind in ThemeKind::ALL {
+        let p = ShellPalette::for_kind(kind);
+        for bg in [p.background, p.chrome, p.field, p.control, p.hover, p.pressed, p.selected] {
+            assert!(contrast(p.text, bg) >= 4.5, "{kind:?} text against {bg:?}");
+            assert!(contrast(p.muted, bg) >= 4.5, "{kind:?} muted against {bg:?}");
+            assert!(contrast(p.focus, bg) >= 3.0, "{kind:?} focus against {bg:?}");
+            assert!(contrast(p.edge, bg) >= 3.0, "{kind:?} edge against {bg:?}");
+        }
+        assert!(contrast(p.active, p.selected) >= 4.5);
+        assert!(contrast(p.on_accent, p.accent) >= 4.5);
+    }
+}
+
+#[test]
+fn workspace_archive_roundtrip_fences_prior_native_and_pending_task_press() {
+    use crate::state::Workstation;
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("workspace-archive-fence");
+    let mut h = Headless::new(lib.app(), [1100.0, 700.0], 1.0);
+    h.app.run("lens.grid", json!({})).unwrap();
+    let selected = h.app.session.selection.clone();
+    let wait = std::time::Duration::from_secs(10);
+    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "workspace:develop").is_some()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"workspace:develop"}), tx).unwrap();
+    h.app.run("archive.open", json!({})).unwrap();
+    h.app.run("view.back", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    assert_eq!(rx.try_recv().unwrap()["ok"], false);
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    let at = crate::control::widget_rect(&h.app, "workspace:develop").unwrap().center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+    h.app.run("archive.open", json!({})).unwrap();
+    h.app.run("view.back", json!({})).unwrap();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.app.ui.workstation(), Workstation::Library, "old raw press is fenced");
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:develop"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop, "a fresh deliberate click still works");
+}
+
+#[test]
+fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep() {
+    use crate::state::Workstation;
+    use lightcraft_catalog::Flag;
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("shell-review-fit", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Shell review fixture"})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    for (width, height, old_w, old_h) in [(1440.0, 900.0, 776.0, 582.0), (1100.0, 700.0, 509.33, 382.0), (1025.0, 700.0, 509.33, 382.0)] {
+        h.size = egui::vec2(width, height);
+        assert!(h.step_until(wait, |h| h.app.image_rect.is_some_and(|r| r.width() > 100.0)));
+        for _ in 0..4 {
+            h.step();
+        }
+        let image = h.app.image_rect.unwrap();
+        // Baseline is exact published eeeb's real authored six-frame 4:3
+        // stage with identical viewport and no dialog. This synthetic
+        // fixture is also six frames and 4:3. No unlike-aspect comparison.
+        assert!(image.width() >= old_w - (old_w * 0.02_f32).max(4.0), "{width}: {image:?}");
+        assert!(image.height() >= old_h - (old_h * 0.02_f32).max(4.0), "{height}: {image:?}");
+        let before = h.app.run("cull.state", json!({})).unwrap();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"lens:cull"}), wait)["ok"], true);
+        let after = h.app.run("cull.state", json!({})).unwrap();
+        for key in ["run", "photo", "place", "plan", "scope"] {
+            assert_eq!(before[key], after[key], "selected Review must not restart run");
+        }
+    }
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "search owns Return before it is pressed");
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("shell-review-context", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Shell review fixture"})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    h.settle(wait);
+    let idle = h.app.canvas_rect.unwrap().top();
+    let before = h.app.run("cull.state", json!({})).unwrap();
+    assert!(idle <= 128.0, "idle Review must not reserve a blank 42pt context row: {idle}");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
+    h.settle(wait);
+    assert!(h.app.canvas_rect.unwrap().top() > idle + 20.0, "focused search still gets a real assistance row");
+    assert_eq!(h.request("ui.key", json!({"key":"Escape"}), wait)["ok"], true);
+    h.settle(wait);
+    assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0, "idle space must be reclaimed again");
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Review);
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "scope", "counts"] {
+        assert_eq!(before[key], after[key], "search must not change the review");
+    }
+    let mut problem = crate::panels::library_problem::LibraryProblem::new("missing", "test");
+    problem.dismissed = true;
+    h.app.library_problem = Some(problem);
+    h.settle(wait);
+    assert!(crate::control::widget_rect(&h.app, "indicator:temporarySession").is_some(), "temporary-session warning must remain visible");
+    assert!(h.app.canvas_rect.unwrap().top() > idle + 10.0);
+    h.app.library_problem = None;
+    h.settle(wait);
+    assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0);
+}
+
+fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
+    use crate::menubar::MenuNode;
+    for node in nodes {
+        match node {
+            MenuNode::Item { id, enabled, .. } if !matches!(id.as_str(), "app.quit" | "view.back") => {
+                assert!(!enabled, "visible menu action {id} must be disabled")
+            }
+            MenuNode::Submenu { children, .. } => closed_menu(children),
+            _ => {}
+        }
+    }
+}
+
+fn assert_archive_route_blocked(app: &mut LightcraftApp, id: &str, soft_proof: bool) {
+    use crate::menubar::{NativeCommand, native_command_policy, run_item, run_native_command};
+    assert!(!crate::menus::ui_enabled(app, id), "{id} is disabled in menu");
+    assert_eq!(native_command_policy(app, id), NativeCommand::Blocked, "{id}");
+    let params = match id {
+        "photo.rate" => json!({"rating":5}),
+        "photo.flag" => json!({"flag":"pick"}),
+        "view.softProof" => json!({"on":!soft_proof}),
+        _ => json!({}),
+    };
+    assert_eq!(run_native_command(app, id, params.clone()), NativeCommand::Blocked, "{id}");
+    assert!(run_item(app, id, params).is_err(), "{id}");
+}
+
+fn assert_archive_frozen_run(before: &serde_json::Value, after: &serde_json::Value, id: &str) {
+    for key in ["run", "photo", "place", "plan", "scope"] {
+        assert_eq!(before[key], after[key], "{id}: {key}");
+    }
+}
+
+#[test]
+fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
+    use crate::{
+        menubar::{NativeCommand, native_command_policy, run_item, run_native_command},
+        state::Workstation,
+    };
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-legacy-views", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    let routes = [
+        "view.photoGrid",
+        "view.squareGrid",
+        "view.gridToggle",
+        "view.detail",
+        "view.compare",
+        "view.survey",
+        "view.cull",
+        "view.reference",
+        "view.people",
+        "view.map",
+        "panel.map",
+        "photo.showInMap",
+        "view.person",
+        "view.gridInfo",
+        "view.filterBar",
+        "view.timeline",
+        "panel.edit",
+        "panel.profiles",
+        "panel.crop",
+        "panel.remove",
+        "panel.masking",
+        "panel.redeye",
+        "panel.negative",
+        "panel.presets",
+        "view.colorMixer",
+        "view.rightPanel",
+        "photo.convertNegative",
+        "view.visualizeSpots",
+        "lens.cullImport",
+        "tool.brush",
+        "tool.linear",
+        "tool.radial",
+        "tool.wbPicker",
+        "tool.mixerPicker",
+        "tool.guidedUpright",
+        "brush.smaller",
+        "view.softProof",
+        "view.soloSections",
+        "photo.pick",
+        "photo.flag",
+        "photo.rate",
+        "photo.delete",
+        "photo.deletePermanently",
+        "library.selectAll",
+        "edit.undo",
+    ];
+    app.run("view.cull", json!({"ids":ids,"name":"Frozen archive test"})).unwrap();
+    for (command, workspace) in [("lens.cull", Workstation::Review), ("lens.grid", Workstation::Library), ("workspace.develop", Workstation::Develop)]
+    {
+        if app.ui.workstation() != workspace {
+            app.run(command, json!({})).unwrap();
+        }
+        assert_eq!(app.ui.workstation(), workspace);
+        app.run("archive.open", json!({})).unwrap();
+        let source = app.session.source;
+        let selection = app.session.selection.clone();
+        let view = app.ui.view;
+        // Capture exact synthetic exposures, not just the visible route:
+        // a queued gradient can add a mask and a menu decision can edit a flag.
+        let photos = |app: &LightcraftApp| {
+            ids.iter()
+                .map(|id| {
+                    let p = app.session.catalog.photo(*id).unwrap();
+                    (p.flag, p.rating, p.deleted, app.session.develop_of(*id))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before_photos = photos(&app);
+        let journal = app.session.journal.clone();
+        let undo = app.session.undo.len();
+        let soft_proof = app.ui.soft_proof;
+        let tool = app.ui.tool.clone();
+        for (_, nodes) in crate::menubar::menu_bar(&app) {
+            closed_menu(&nodes);
+        }
+        let sitting = app.run("cull.state", json!({})).unwrap();
+        assert_eq!(sitting["active"], true, "the frozen run remains present from {workspace:?}");
+        assert!(sitting["run"].is_u64());
+        assert!(app.session.active().is_some());
+        for id in routes {
+            assert_archive_route_blocked(&mut app, id, soft_proof);
+            assert!(matches!(app.ui.dialog, Some(crate::state::Dialog::Archive)));
+            assert_eq!(app.ui.workstation(), workspace);
+            assert_eq!(app.ui.view, view);
+            assert_eq!(app.session.source, source);
+            assert_eq!(app.session.selection, selection);
+            assert_eq!(photos(&app), before_photos, "{id}: recipe, flags, ratings or deletion");
+            assert_eq!(app.session.journal, journal, "{id}: journal");
+            assert_eq!(app.session.undo.len(), undo, "{id}: undo");
+            assert_eq!(app.ui.soft_proof, soft_proof, "{id}: soft proof");
+            assert_eq!(app.ui.tool, tool, "{id}: editor tool");
+            let after = app.run("cull.state", json!({})).unwrap();
+            assert_archive_frozen_run(&sitting, &after, id);
+        }
+        assert_eq!(native_command_policy(&app, "app.quit"), NativeCommand::Quit);
+        assert_eq!(run_native_command(&mut app, "view.back", json!({})), NativeCommand::Run);
+        assert!(app.ui.dialog.is_none());
+    }
+    assert_eq!(run_native_command(&mut app, "view.photoGrid", json!({})), NativeCommand::Run);
+    assert_eq!(app.ui.view, ViewMode::PhotoGrid);
+    run_item(&mut app, "view.compare", json!({})).unwrap();
+    assert_eq!(app.ui.view, ViewMode::Compare);
 }

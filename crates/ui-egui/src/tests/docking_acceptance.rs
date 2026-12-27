@@ -6,6 +6,8 @@ use serde_json::json;
 fn app() -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.left_panel = true;
+    // Dock arrangements and floating editor obstruction are now Develop behaviors.
+    app.ui.view = crate::state::ViewMode::Detail;
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     for _ in 0..5 {
         h.step();
@@ -78,6 +80,8 @@ fn release(h: &mut Headless, pos: egui::Pos2) {
 fn open_flyout(panel: Panel, label: &str) -> Headless {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.left_panel = true;
+    // Dock arrangements and floating editor obstruction are now Develop behaviors.
+    app.ui.view = crate::state::ViewMode::Detail;
     app.ui.presets = panel == Panel::Presets;
     app.ui.right = RightPanel::Edit;
     let mut h = Headless::new(app, [1280.0, 440.0], 1.0);

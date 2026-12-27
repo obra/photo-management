@@ -20,21 +20,41 @@ fn wb_selector_button_in_compare_opens_detail_like_w() {
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
+    let r = h.request("engine.execute", json!({"command": "workspace.develop"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.right = crate::state::RightPanel::Edit;
     h.settle(SETTLE);
     // open the Color section, where the selector sits
     if !h.app.widgets.iter().any(|(w, _)| w == "icon:wbPicker") {
-        h.request("ui.clickWidget", json!({"id": "section:color"}), T);
+        let r = h.request("ui.clickWidget", json!({"id": "section:color"}), T);
+        assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
     }
     assert_eq!(h.app.ui.view, ViewMode::Compare);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
     let active = h.app.session.selection.active;
+    // Opening Color may register its picker below the current dock viewport.
+    // Reveal it with the real wheel before demanding a real pointer click.
+    let reachable = |h: &Headless| {
+        crate::control::widget_rect(&h.app, "icon:wbPicker")
+            .is_some_and(|r| crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "icon:wbPicker"), r.center()))
+    };
+    if !reachable(&h) {
+        let at = crate::control::widget_rect(&h.app, "panel:right_panel").unwrap().center();
+        let r = h.request("ui.move", json!({"x":at.x,"y":at.y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy":-240.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+    }
+    assert!(reachable(&h), "the WB picker must own its painted pointer target");
     let r = h.request("ui.clickWidget", json!({"id": "icon:wbPicker"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.ui.view, ViewMode::Detail, "the button leaves Compare like W");
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
     assert_eq!(h.app.ui.tool, "wbPicker");
     assert_eq!(h.app.session.selection.active, active, "on the photo that was active in Compare");
     let r = h.request("ui.clickWidget", json!({"id": "icon:wbPicker"}), T);

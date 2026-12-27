@@ -1327,6 +1327,9 @@ fn says_refusal(id: &str) -> bool {
 
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
+    if crate::menus::parked_diagnostic(app, id) || crate::shell_nav::navigation_blocked(app, id) {
+        return;
+    }
     // a slideshow: Space pauses / resumes
     if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
         if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
@@ -1337,6 +1340,9 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     // in the library grid, Space opens the active photo in Detail, as in Lightroom Classic (issue
     // #4417); there it toggles the zoom again. Z, Toggle Zoom's own key, keeps toggling.
     if id == "view.zoomToggle" && library_grid(app) && !app.ui.fullscreen && app.session.active().is_some() {
+        if crate::shell_nav::navigation_blocked(app, "view.detail") {
+            return;
+        }
         // fitted to the window, whatever the zoom was left at (it is shared with Detail)
         app.ui.zoom = crate::state::Zoom::Fit;
         fire_command(app, ctx, "view.detail", false);
@@ -1369,6 +1375,9 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
 
 /// Run one fired command.
 fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) {
+    if crate::shell_nav::navigation_blocked(app, f) {
+        return;
+    }
     // a slideshow: ←/→ step (a cut)
     if app.ui.slideshow.is_some() && matches!(f, "library.next" | "library.previous") {
         let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));
@@ -1532,7 +1541,11 @@ fn fire_flag_key(app: &mut LightcraftApp, f: &str) -> bool {
 /// outlives its view (it is saved, and stays while the grid, a comparison or the full-screen preview is
 /// shown, where no tool can act), so everywhere but the single-photo view there is none.
 fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
-    if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
+    if app.ui.editor_task() && app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen {
+        app.ui.right
+    } else {
+        crate::state::RightPanel::None
+    }
 }
 
 /// Whether the tool on screen takes the Delete key, so it never reaches the photo.
@@ -1654,6 +1667,17 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
+    if crate::menus::parked_diagnostic(app, f) {
+        return true;
+    }
+    if !app.ui.editor_task()
+        && matches!(
+            f,
+            "view.maskOverlay" | "view.cropOverlay" | "view.maskOverlayColor" | "view.cropOverlayOrientation" | "view.maskPins" | "view.toolOverlay"
+        )
+    {
+        return true;
+    }
     match f {
         // X is both reject (library) and swap crop aspect (crop tool). When both bindings fire,
         // swap once: twice would put the crop straight back (issue #1866).

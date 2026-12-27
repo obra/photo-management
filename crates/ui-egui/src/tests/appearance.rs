@@ -220,7 +220,11 @@ fn view_menu_lists_modes_and_themes_with_checks() {
 
 #[test]
 fn the_top_bar_button_and_settings_cards_drive_the_mode() {
-    let mut h = Headless::new(app(), [1400.0, 900.0], 1.0);
+    let mut a = app();
+    // The direct appearance control remains visible on the real roomy native-menu host.
+    a.native_menu = true;
+    a.integrated_titlebar = true;
+    let mut h = Headless::new(a, [1400.0, 900.0], 1.0);
     h.settle(Duration::from_secs(60));
     assert_eq!(h.request("ui.clickWidget", json!({"id": "icon:appearance"}), T)["ok"], true);
     h.step();
@@ -279,7 +283,11 @@ fn favorites_validate_roundtrip_and_stars_toggle_without_selecting() {
     for bad in [json!(["paper", "paper"]), json!(["unknown"]), json!([3]), json!("paper")] {
         assert!(serde_json::from_value::<AppSettings>(json!({"favoriteThemes": bad})).is_err());
     }
-    let mut h = Headless::new(app(), [1400.0, 900.0], 1.0);
+    let mut a = app();
+    // The direct appearance control remains visible on the real roomy native-menu host.
+    a.native_menu = true;
+    a.integrated_titlebar = true;
+    let mut h = Headless::new(a, [1400.0, 900.0], 1.0);
     h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "interface".into() });
     for _ in 0..4 {
         h.step();
@@ -322,4 +330,17 @@ fn favorites_validate_roundtrip_and_stars_toggle_without_selecting() {
     assert_eq!(h.app.ui.settings.appearance_mode, AppearanceMode::Light);
     assert_eq!(h.app.ui.settings.light_theme, LightTheme::Paper);
     assert_eq!(h.app.ui.settings.dark_theme, DarkTheme::Charcoal);
+}
+
+#[test]
+fn compact_workstation_more_menu_preserves_appearance_mode_and_settings() {
+    let mut h = Headless::new(app(), [900.0, 700.0], 1.0);
+    h.settle(T);
+    let original = h.app.ui.settings.appearance_mode;
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:actions"}), T)["ok"], true);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"shell-action:view.appearance"}), T)["ok"], true);
+    assert_ne!(h.app.ui.settings.appearance_mode, original);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:actions"}), T)["ok"], true);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"shell-action:app.settings"}), T)["ok"], true);
+    assert!(matches!(h.app.ui.dialog,Some(crate::state::Dialog::Settings { ref tab }) if tab == "interface"));
 }

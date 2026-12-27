@@ -42,3 +42,63 @@ jobs:
             ~/.cargo/git
           key: cargo-${{ hashFiles('Cargo.lock') }}
       - run: cargo xtask ci ${{ matrix.leg }}
+
+  runtime-proof:
+    # Explicit repository-managed label, same-repository ready Dot PR only.
+    # Never run for forks, normal CI, main pushes or dispatches.
+    if: >-
+      github.repository == 'obra/photo-management' &&
+      github.event_name == 'pull_request' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'dot-build-ux' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      startsWith(github.event.pull_request.head.ref, 'dot/') &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      LIGHTCRAFT_BUILD_SHA: ${{ github.event.pull_request.head.sha }}
+      LIGHTCRAFT_BUILD_CHANNEL: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Build the immutable event PR head, not the synthetic merge ref.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact source and Linux native compile dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$LIGHTCRAFT_BUILD_SHA"
+          test "$(uname -m)" = x86_64
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libdbus-1-dev libudev-dev \
+            libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libglvnd-dev libvulkan1
+      - name: Exact Rust compiler and native target
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup target add --toolchain 1.101.0 x86_64-unknown-linux-gnu
+          rustc -Vv
+          cargo -V
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Staging contract tests
+        run: python -m unittest discover -s tools -p test_autobuild.py
+      - name: Build the CLI only
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p lightcraft-cli
+      - name: Stage, native smoke and archive
+        run: >-
+          python tools/autobuild.py --cli-only --target linux-x86_64
+          --binaries target/x86_64-unknown-linux-gnu/release
+          --out dist/runtime-proof --source "$LIGHTCRAFT_BUILD_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teststrip-candidate-cli-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/runtime-proof/teststrip-*-candidate-cli-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

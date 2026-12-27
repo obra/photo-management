@@ -719,10 +719,11 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.import_shell.explicit_in_cull = false;
     }
     match action {
-        Some(Action::Command(id, p)) => match app.run(id, p) {
+        Some(Action::Command(id, p)) if !crate::shell_nav::navigation_blocked(app, id) => match app.run(id, p) {
             Ok(_) => {}
             Err(e) => error(app, e),
         },
+        Some(Action::Command(..)) => {}
         Some(Action::ActiveControl(id, expected)) => match app.session.execute("ingest.state", &json!({})) {
             Ok(now)
                 if now["active"] == true

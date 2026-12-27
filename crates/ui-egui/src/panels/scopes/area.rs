@@ -47,7 +47,11 @@ fn edge(ui: &mut Ui, id: &str, name: &str, value: f32, range: std::ops::RangeInc
 }
 
 fn can_draw(app: &LightcraftApp) -> bool {
-    app.ui.view == ViewMode::Detail && app.ui.right == RightPanel::Edit && !app.ui.fullscreen && app.ui.before_after == BeforeAfter::Off
+    app.ui.editor_task()
+        && app.ui.view == ViewMode::Detail
+        && app.ui.right == RightPanel::Edit
+        && !app.ui.fullscreen
+        && app.ui.before_after == BeforeAfter::Off
 }
 
 pub(super) fn controls(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, command: &str) {

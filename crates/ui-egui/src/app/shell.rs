@@ -15,7 +15,6 @@ use super::LightcraftApp;
 /// The embedded sizes, as JSON.
 const SIZES_JSON: &[u8] = br#"{
     "all": {
-        "size.bar.title": 42,
         "size.rail.width": 48,
         "typography.caption.size": 11,
         "typography.caption.line_height": 14,
@@ -37,7 +36,11 @@ const SIZES_JSON: &[u8] = br#"{
 /// Sizes describe existing chrome, not a second persisted layout. Keep one Arc for the SDK's
 /// token cache. Dock widths and resize gestures remain in `UiState::docking`. They also set the
 /// type roles, in whole-point steps, for LightCraft's own text and the framework's controls alike.
-static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(SIZES_JSON)));
+static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| {
+    let mut sizes = craft::theme::AppSizes::parse_or_default(SIZES_JSON);
+    sizes.all.insert("size.bar.title".into(), craft::theme::SizeValue::Number(crate::theme::SHELL_TITLE_HEIGHT));
+    Arc::new(sizes)
+});
 
 /// The size LightCraft sets for a type role, from the same table the shell gives the framework, so its own text has
 /// the same sizes wherever it is drawn, also in a context the shell has not prepared (a test frame). `None` for a role
@@ -97,6 +100,10 @@ pub(super) fn prepare(app: &LightcraftApp, ctx: &egui::Context) {
     set_input(ctx, input);
 }
 
+fn show_editor_strip(app: &LightcraftApp) -> bool {
+    app.ui.editor_task()
+}
+
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // The window's shell is never content to measure: a caller's measuring run (a test that measures the whole UI)
     // draws nothing here, so no region registers or claims its id twice in the pass.
@@ -109,6 +116,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Reservations use intrinsic frame/content metrics. Running legacy panels to measure would
     // register phantom hits and handle real input twice, at different origins.
     let host_style = ui.style().clone();
+    crate::search_assist::clear_idle(app, ui);
+    let show_context = crate::panels::topbar::context_row_needed(app, ui);
     AppShell::new(WindowKey::main())
         .screen_mode(Bind::given(ScreenMode::Standard))
         .allow_reveal(false)
@@ -125,11 +134,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 crate::panels::topbar::show_title(app, ui);
             },
         )
-        // The title slot is exactly 42 points; source/lens controls, assistance
+        // The title slot owns task controls; headers, compact host menus, assistance
         // and diagnostics wrap to their own height and reserve room for both
         // rails and canvas. Measuring with the title's fixed rect clips them.
         .top(
-            Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and lens")),
+            Slot::new("lightcraft.source-nav").size(SlotSize::Content).visible(show_context).label(crate::i18n::tr("Source and search context")),
             |_| None,
             |ui, _cx, app| {
                 ui.set_style(host_style.clone());
@@ -138,14 +147,14 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             },
         )
         .end(
-            Slot::new("lightcraft.tools").visible(app.ui.view != crate::state::ViewMode::Cull).label(crate::i18n::tr("Tool strip")),
+            Slot::new("lightcraft.tools").visible(show_editor_strip(app)).label(crate::i18n::tr("Tool strip")),
             |_| None,
             |ui, cx, app| {
                 if craft::ui::runtime::measure::active(ui.ctx()) {
                     return;
                 }
                 ui.set_style(host_style.clone());
-                if app.ui.view != crate::state::ViewMode::Cull {
+                if show_editor_strip(app) {
                     crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
                 }
             },
@@ -172,6 +181,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         })
         .show(ui, app);
+    // The title callback can change focus, a route, or the warning in this
+    // pass. Reconcile the reservation on a fresh pass even without more input.
+    if show_context != crate::panels::topbar::context_row_needed(app, ui) {
+        ui.ctx().request_repaint();
+    }
 }
 
 #[cfg(test)]
@@ -250,7 +264,7 @@ mod intrinsic_shell_tests {
                     // controls. Testing only canvas size would miss the original zero-height
                     // content slot and a canvas that covered the lenses.
                     for (canvas, widgets) in [(shell_canvas, &shell_widgets), (legacy_canvas, &legacy_widgets)] {
-                        for id in ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"] {
+                        for id in ["lens:cull", "lens:grid", "workspace:develop", "archive:open"] {
                             let r = rect(widgets, id);
                             assert!(r.is_positive() && r.bottom() <= canvas.top(), "{id} {r:?} overlaps canvas {canvas:?}: {context}");
                         }
@@ -363,6 +377,71 @@ mod intrinsic_shell_tests {
                 .collect();
         }
         (body, hits)
+    }
+
+    #[test]
+    fn unified_workspace_toolbar_large_text_and_rtl_real_hit_geometry() {
+        use crate::i18n::Locale;
+        let previous = crate::i18n::language();
+        // The existing French captions include Bibliothèque and Développement
+        // (over 40% longer than their corresponding English labels). Render
+        // these actual words and synthetic host RTL because the app currently
+        // has no RTL language catalog.
+        crate::i18n::set_language(Locale::Fr);
+        for (width, height, zoom, native, rtl) in [
+            (1440.0, 900.0, 1.25, false, false),
+            (1100.0, 700.0, 1.5, false, true),
+            (1025.0, 700.0, 1.5, true, false),
+            (1025.0, 700.0, 1.25, true, true),
+        ] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+            app.ui.language = Locale::Fr;
+            app.native_menu = native;
+            app.integrated_titlebar = native;
+            let mut view = HeadlessView::new();
+            view.ctx.set_zoom_factor(zoom);
+            let mut regs = Vec::new();
+            for frame in 0..4 {
+                app.install_framework(&view.ctx);
+                let mut root = RootEnv::new();
+                root.sizes = shell_sizes(&view.ctx);
+                root.scale = Scale::new(zoom);
+                root.direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+                set_input(&view.ctx, FrameInput::new(root));
+                let raw = HeadlessView::raw_input(egui::vec2(width, height), 1.0, frame as f64 / 60.0, vec![]);
+                view.run(raw, |ui| {
+                    crate::panels::topbar::show(&mut app, ui);
+                });
+                regs = crate::widgets::take_registry(&view.ctx);
+            }
+            let viewport = view.ctx.content_rect();
+            let names = ["lens:grid", "lens:cull", "workspace:develop", "archive:open", "field:search", "icon:filter", "icon:sidebar", "icon:import"];
+            let rects: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let r =
+                        regs.iter().find(|(id, _)| id == *name).unwrap_or_else(|| panic!("missing {name}, width={width}, zoom={zoom}, RTL={rtl}")).1;
+                    assert!(viewport.contains_rect(r), "{name} {r:?} outside {viewport:?}, zoom={zoom} rtl={rtl}");
+                    r
+                })
+                .collect();
+            for (a, r) in rects.iter().enumerate() {
+                for b in &rects[a + 1..] {
+                    assert!(!r.intersect(*b).is_positive(), "overlapping controls {r:?}/{b:?}");
+                }
+            }
+            if native {
+                for r in &rects[..4] {
+                    assert!(r.left() >= 78.0, "workspaces cannot use real traffic-light reserve");
+                }
+            }
+            if rtl {
+                assert!(rects[0].center().x > rects[1].center().x);
+            } else {
+                assert!(rects[0].center().x < rects[1].center().x);
+            }
+        }
+        crate::i18n::set_language(previous);
     }
 
     #[test]

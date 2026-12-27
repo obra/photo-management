@@ -745,9 +745,19 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
+                    let before_view = app.ui.view;
+                    let before_workstation = app.ui.workstation();
+                    // ui.set merges saved preferences into a new UiState. A
+                    // legacy explicit view replacement keeps its documented
+                    // interpretation; unrelated fields do not lose live task.
+                    if p.get("view").is_none() {
+                        u.workstation_intent = app.ui.workstation_intent;
+                    }
+                    u.workstation_revision = app.ui.workstation_revision;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    crate::shell_nav::after_view_command(app, "ui.set", before_workstation, before_view, true);
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn

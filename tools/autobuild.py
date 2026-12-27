@@ -30,13 +30,15 @@ Some non-Latin text, notably Japanese/Chinese, may be missing glyphs.
 """
 
 
-def stage_payload(root, binaries, stage, target, source):
+def stage_payload(root, binaries, stage, target, source, *, cli_only=False):
     """Create a fresh payload; keep exact upstream notice and licence texts."""
+    if cli_only and target != "linux-x86_64":
+        raise ValueError("CLI-only candidate proof is Linux x86-64 only")
     suffix = ".exe" if target.startswith("windows") else ""
-    app_file = binaries / ("teststrip" + suffix)
+    app_file = None if cli_only else binaries / ("teststrip" + suffix)
     cli_file = binaries / ("teststrip-cli" + suffix)
     for f in (app_file, cli_file):
-        if not f.is_file():
+        if f is not None and not f.is_file():
             raise FileNotFoundError(f)
     stage.mkdir()
     for src in (
@@ -45,7 +47,8 @@ def stage_payload(root, binaries, stage, target, source):
     ):
         shutil.copy2(root / src, stage / Path(src).name)
     shutil.copy2(root / "assets/app-icon/LICENSE.txt", stage / "ICON-LICENSE.txt")
-    (stage / "ALPHA.txt").write_text(WARN, encoding="utf-8")
+    warn = WARN if not cli_only else WARN + "\nPre-merge CLI proof only; not a full desktop alpha package.\n"
+    (stage / "ALPHA.txt").write_text(warn, encoding="utf-8")
     (stage / "BUILD-SOURCE.txt").write_text(f"{source}\n{target}\n", encoding="utf-8")
     if target.startswith("macos"):
         contents = stage / "Teststrip.app/Contents"
@@ -69,8 +72,10 @@ def stage_payload(root, binaries, stage, target, source):
         app = bin_dir / "Teststrip"
         cli = bin_dir / "teststrip-cli"
     else:
-        app, cli = stage / app_file.name, stage / cli_file.name
-    shutil.copy2(app_file, app)
+        app = None if cli_only else stage / app_file.name
+        cli = stage / cli_file.name
+    if app_file is not None:
+        shutil.copy2(app_file, app)
     shutil.copy2(cli_file, cli)
     return app, cli
 
@@ -81,6 +86,8 @@ def run(*args, **kwargs):
 
 
 def check_native(app, cli, target):
+    if app is None and target != "linux-x86_64":
+        raise ValueError("CLI-only candidate proof is Linux x86-64 only")
     expected = PLATFORMS[target]
     if (platform.system(), platform.machine()) != expected:
         raise RuntimeError(f"native runner mismatch, expected {expected}")
@@ -111,7 +118,7 @@ def check_native(app, cli, target):
                 if struct.unpack("<H", f.read(2))[0] != subsystem:
                     raise RuntimeError("wrong PE subsystem")
     else:
-        for exe in (app, cli):
+        for exe in ((cli,) if app is None else (app, cli)):
             with exe.open("rb") as f:
                 header = f.read(20)
             if header[:6] != b"\x7fELF\x02\x01" or struct.unpack("<H", header[18:20])[0] != 62:
@@ -127,7 +134,7 @@ def smoke(app, cli, target, version):
         env.update(HOME=home, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home,
                    TESTSTRIP_CONFIG_DIR=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home,
                    XDG_DATA_HOME=home)
-        for exe in (app, cli):
+        for exe in ((cli,) if app is None else (app, cli)):
             for flag in ("--version", "--help"):
                 out = run(exe, flag, env=env, capture_output=True, text=True)
                 # Windows GUI subsystem deliberately produces no console output.
@@ -160,16 +167,20 @@ def main():
     parser.add_argument("--binaries", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--cli-only", action="store_true", help="Linux pre-merge CLI candidate proof only")
     args = parser.parse_args()
+    if args.cli_only and args.target != "linux-x86_64":
+        parser.error("--cli-only requires --target linux-x86_64")
     # Source is the CI commit identifier (not a file digest), inserted into Info.plist.
     if len(args.source) != 40 or any(c not in "0123456789abcdef" for c in args.source):
         parser.error("--source must be a full Git commit ID")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     args.out.mkdir(parents=True, exist_ok=False)
-    name = f"teststrip-{version}-alpha-{args.target}"
+    kind = "candidate-cli" if args.cli_only else "alpha"
+    name = f"teststrip-{version}-{kind}-{args.target}"
     with tempfile.TemporaryDirectory(prefix="teststrip-alpha-stage-") as temp:
         stage = Path(temp) / name
-        app, cli = stage_payload(ROOT, args.binaries.resolve(), stage, args.target, args.source)
+        app, cli = stage_payload(ROOT, args.binaries.resolve(), stage, args.target, args.source, cli_only=args.cli_only)
         check_native(app, cli, args.target)
         smoke(app, cli, args.target, version)
         suffix = ".zip" if args.target.startswith("windows") else ".tar.gz"

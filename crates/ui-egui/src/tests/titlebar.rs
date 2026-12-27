@@ -78,7 +78,7 @@ fn single_click_on_the_empty_bar_does_nothing() {
 #[test]
 fn double_click_on_a_button_does_not_zoom() {
     let mut h = integrated();
-    let r = widget(&h, "icon:help");
+    let r = widget(&h, "workspace:actions");
     h.request("ui.click", json!({"x": r.center().x, "y": r.center().y, "count": 2}), T);
     play(&mut h);
     assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
@@ -88,7 +88,7 @@ fn double_click_on_a_button_does_not_zoom() {
 #[test]
 fn dragging_from_a_button_does_not_move_the_window() {
     let mut h = integrated();
-    let r = widget(&h, "icon:help");
+    let r = widget(&h, "workspace:actions");
     h.request("ui.drag", json!({"x": r.center().x, "y": r.center().y, "toX": r.center().x - 150.0, "toY": r.center().y + 30.0}), T);
     play(&mut h);
     assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
@@ -130,40 +130,45 @@ fn without_the_integrated_title_bar_the_bar_is_not_a_window_handle() {
     assert!(bar.is_none());
 }
 
-// Scenario: the search field is centred on the window, whatever room the traffic lights take (#2365)
+// Search and filter remain independently usable as the titlebar reserve changes.
 #[test]
-fn the_search_field_stays_centred_on_the_window() {
+fn search_and_filter_remain_usable_across_fullscreen() {
     let mut h = integrated();
-    let window_centre = 1200.0 / 2.0;
-    let windowed = widget(&h, "field:search");
-    assert_eq!(windowed.center().x, window_centre, "windowed, the field is centred on the window");
-    // the filter icon rides with the field, so it moves whenever the field does
-    let filter = widget(&h, "icon:filter").center().x;
-    h.request("ui.menu.invoke", json!({"id": "view.enterFullScreen"}), T);
-    play(&mut h);
-    assert!(h.app.window_is_fullscreen);
-    let full_screen = widget(&h, "field:search");
-    assert_eq!(full_screen.center().x, window_centre, "full screen leaves it centred");
-    assert_eq!(full_screen.width(), windowed.width(), "and the same width");
-    assert_eq!(widget(&h, "icon:filter").center().x, filter);
-    h.request("ui.menu.invoke", json!({"id": "view.enterFullScreen"}), T);
-    play(&mut h);
-    assert!(!h.app.window_is_fullscreen);
-    assert_eq!(widget(&h, "field:search").center().x, window_centre, "and so does leaving it");
+    for fullscreen in [false, true, false] {
+        if h.app.window_is_fullscreen != fullscreen {
+            h.request("ui.menu.invoke", json!({"id":"view.enterFullScreen"}), T);
+            play(&mut h);
+        }
+        assert_eq!(h.app.window_is_fullscreen, fullscreen);
+        let search = widget(&h, "field:search");
+        let filter = widget(&h, "icon:filter");
+        assert!(search.right() <= filter.left());
+        for id in ["lens:grid", "lens:cull", "workspace:develop", "archive:open", "icon:import", "workspace:actions"] {
+            let other = widget(&h, id);
+            assert!(!search.intersect(other).is_positive(), "{id}");
+            assert!(!filter.intersect(other).is_positive(), "{id}");
+        }
+        let enabled = h.app.ui.filter_bar;
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"icon:filter"}), T)["ok"], true);
+        assert_ne!(h.app.ui.filter_bar, enabled);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), T)["ok"], true);
+        assert_eq!(h.request("ui.key", json!({"key":"A","cmd":true}), T)["ok"], true);
+        let query = if fullscreen { "landscape" } else { "portrait" };
+        assert_eq!(h.request("ui.text", json!({"text":query}), T)["ok"], true);
+        assert_eq!(h.app.session.filter.text, query);
+    }
 }
 
 // Scenario: in full screen the traffic lights are gone, so the bar's buttons move into their space
 #[test]
 fn full_screen_moves_the_left_buttons_into_the_traffic_lights_space() {
     let mut h = integrated();
-    let window_right = 1200.0;
     let windowed = widget(&h, "icon:sidebar").left();
     assert_eq!(windowed, 78.0, "windowed, the bar leaves room for the traffic lights");
     h.request("ui.menu.invoke", json!({"id": "view.enterFullScreen"}), T);
     play(&mut h);
     assert!(h.app.window_is_fullscreen);
-    let right_padding = window_right - widget(&h, "icon:help").right();
-    assert_eq!(widget(&h, "icon:sidebar").left(), right_padding, "My Photos as far from the left edge as Help is from the right");
+    assert_eq!(widget(&h, "icon:sidebar").left(), 16.0, "full screen reclaims the traffic light reserve");
     h.request("ui.menu.invoke", json!({"id": "view.enterFullScreen"}), T);
     play(&mut h);
     assert!(!h.app.window_is_fullscreen);
@@ -175,6 +180,8 @@ fn full_screen_moves_the_left_buttons_into_the_traffic_lights_space() {
 #[test]
 fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     let mut h = integrated();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    play(&mut h);
     let bar = widget(&h, crate::panels::topbar::TITLEBAR_REGION);
     let empty = empty_spot(&h);
     let hover = |h: &mut Headless, p: egui::Pos2| {
@@ -183,8 +190,8 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
         crate::title_bar::window_movable(&h.view.ctx)
     };
     assert!(hover(&mut h, empty), "the empty bar moves the window");
-    let help = widget(&h, "icon:help").center();
-    assert!(!hover(&mut h, help), "a bar control");
+    let actions = widget(&h, "workspace:actions").center();
+    assert!(!hover(&mut h, actions), "a bar control");
     let params = json!({"operation": "float", "panel": "tools", "rect": [bar.left(), bar.top() + 4.0, 330.0, 500.0]});
     let r = h.request("engine.execute", json!({"command": "ui.dock", "params": params}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -199,6 +206,8 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
 #[test]
 fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
     let mut h = integrated();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    play(&mut h);
     let p = empty_spot(&h);
     let params = json!({"operation": "float", "panel": "tools", "rect": [380.0, 4.0, 780.0, 500.0]});
     let r = h.request("engine.execute", json!({"command": "ui.dock", "params": params}), T);
@@ -218,12 +227,15 @@ fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
         let point = egui::pos2(x, p.y);
         assert_eq!(crate::docking::floating_window_at(&h.view.ctx, point), tools.x_range().contains(x), "{point:?} vs {tools:?}");
     }
+    let before = (h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone());
     let r = h.request("ui.click", json!({"x": covered.x, "y": covered.y, "count": 2}), T);
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
+    assert_eq!((h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone()), before);
     let r = h.request("ui.drag", json!({"x": covered.x, "y": covered.y, "toX": covered.x + 120.0, "toY": covered.y + 40.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
+    assert_eq!((h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone()), before);
     assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
     let r = h.request("ui.drag", json!({"x": p.x, "y": p.y, "toX": p.x + 120.0, "toY": p.y + 40.0}), T);
     assert_eq!(r["ok"], true, "{r}");

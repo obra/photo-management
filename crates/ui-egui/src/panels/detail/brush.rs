@@ -124,7 +124,7 @@ fn end_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// tool), which `brush_wheel` no longer runs to end, or that has paused, so no later edit joins it.
 pub(crate) fn settle_wheel_edit(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some((_, last)) = ctx.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) else { return };
-    let drawn = app.ui.view == ViewMode::Detail && app.ui.right == RightPanel::Remove && !app.ui.fullscreen;
+    let drawn = app.ui.editor_task() && app.ui.view == ViewMode::Detail && app.ui.right == RightPanel::Remove && !app.ui.fullscreen;
     if !drawn || ctx.input(|i| i.time) - last > WHEEL_EDIT_PAUSE {
         end_wheel_edit(app, ctx);
     }

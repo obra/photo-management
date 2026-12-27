@@ -814,7 +814,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = double_clicked_photo {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
-        app.ui.view = ViewMode::Detail;
+        app.ui.present(ViewMode::Detail);
     }
     pin_menu(app, &canvas_response, &clusters, (local, |p: Pos2| vp.to_lat_lon(local(p))), &mut map_ui);
     if let Some(d) = map_ui.pin_drag {
@@ -2189,7 +2189,7 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
         ui.horizontal(|ui| {
             ui.add_space(gap.item);
             if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
-                app.ui.view = ViewMode::Detail;
+                app.ui.present(ViewMode::Detail);
             }
         });
     });

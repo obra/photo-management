@@ -1225,6 +1225,7 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
 /// routes use one undo step and leave hidden, lower-score and already named faces alone.
 #[test]
 fn person_more_confirms_all_above_with_one_undo_step() {
+    use crate::state::ViewMode;
     use lightcraft_catalog::Op;
     let mut h = demo([1400.0, 900.0]);
     let t = Duration::from_secs(10);
@@ -1258,7 +1259,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     };
     let set_page = |h: &mut Headless| {
         h.app.caches.person_page =
-            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), h.time, Arc::new(page.clone())));
         h.step();
     };
     h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1285,18 +1286,35 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(names(&h)[1], None);
+    // Untargeted A keeps the ordinary Visualize Spots shortcut. The explicit
+    // Develop intent now makes its visible route different from People.
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Remove);
+    assert!(h.app.ui.visualize_spots);
+    let person = h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
+    assert_eq!(person["ok"], true, "{person}");
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (ViewMode::People, Some("Jane Doe")));
+    set_page(&mut h);
     // Text editing owns A even if a face was the last pointer target.
     let search = h.request("ui.clickWidget", json!({"id": "field:search"}), t);
     assert_eq!(search["ok"], true, "{search}");
     h.step();
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "the clicked search owns typing");
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(names(&h)[1], None);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (ViewMode::People, Some("Jane Doe")), "Escape leaves search, not the person page");
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:search"));
+    // The fixture's supplied candidates aren't backed by an installed model; refresh its page
+    // after the search layout/focus sequence just as we do after metadata edits.
+    set_page(&mut h);
     // Hovering a tile is enough for the A key, without clicking or moving keyboard focus there.
     let tile_id = format!("more-face:{}:0", ids[2].0);
-    let rect = h.app.widgets.iter().find(|(id, _)| id == &tile_id).unwrap().1;
+    let rect = h.app.widgets.iter().find(|(id, _)| id == &tile_id).expect("candidate remains visible after search ended").1;
     h.request("ui.move", json!({"x": rect.center().x, "y": rect.center().y}), t);
     h.step();
     h.request("ui.key", json!({"key": "a"}), t);

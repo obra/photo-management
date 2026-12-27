@@ -1094,6 +1094,33 @@ mod native {
         use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
 
         #[test]
+        fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("archive-owns-input", 2);
+            let mut app = lib.on_disk_app();
+            let ids = app.session.visible_cloned();
+            app.run("library.select", json!({"ids":[ids[0]]})).unwrap();
+            assert_eq!(app.session.selection.ids.len(), 1);
+            let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+            let wait = std::time::Duration::from_secs(20);
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:refreshDrives").is_some()));
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:refreshDrives"}), wait)["ok"], true);
+            assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+            assert!(h.step_until(wait, |h| h.app.archive_ui.drives.is_some()), "actual archive report must complete");
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:duplicates"}), wait)["ok"], true);
+            assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:pairA").is_some()));
+            let selected = h.app.session.selection.clone();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:pairA"}), wait)["ok"], true);
+            assert_eq!(h.request("ui.text", json!({"text":"123"}), wait)["ok"], true);
+            assert_eq!(h.app.archive_ui.pair_a, "123");
+            assert_eq!(h.request("ui.key", json!({"key":"A","cmd":true}), wait)["ok"], true);
+            assert_eq!(h.request("ui.text", json!({"text":"2"}), wait)["ok"], true);
+            assert_eq!(h.app.archive_ui.pair_a, "2", "dialog text selection must replace the text");
+            assert_eq!(h.app.session.selection, selected, "dialog text selection must not select library photos");
+            assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+        }
+
+        #[test]
         fn archive_workspace_does_not_change_source_filter_lens_or_selection() {
             let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1300.0, 850.0], 1.0);
             let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone(), h.app.ui.view);

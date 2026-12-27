@@ -20,7 +20,7 @@ pub use settings::{
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
     InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Workstation, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -427,6 +427,14 @@ pub struct UiState {
     #[serde(skip)]
     pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
+    /// A browsing loupe and an editor can share the same Detail presentation.
+    /// Legacy preferences do not acquire a second persisted task/route owner.
+    #[serde(skip)]
+    pub workstation_intent: Option<Workstation>,
+    /// A task left and reentered between two UI passes is still a new input
+    /// context. A queued or held pointer must not retarget across it.
+    #[serde(skip)]
+    pub workstation_revision: u64,
     /// The grid last on show (Photo Grid or Square Grid): where Esc and G from a photo, and the
     /// paths that bring up the grid, go back to (see [`UiState::grid`]).
     pub last_grid: ViewMode,
@@ -959,6 +967,38 @@ impl UiState {
         &mut self.lens_lookup_ids
     }
 
+    /// Whether parked developer controls may receive editing input. This is a
+    /// task policy, not a change to the persisted active panel/tool preference.
+    pub(crate) fn editor_task(&self) -> bool {
+        self.workstation() == Workstation::Develop
+    }
+
+    pub fn workstation(&self) -> Workstation {
+        Workstation::for_view(self.view, self.workstation_intent)
+    }
+
+    /// A local presentation transition (e.g. a double click from Map) keeps
+    /// its current task. Review has its own internal modes; leaving that
+    /// presentation for a legacy standalone view is a Library operation.
+    pub(crate) fn present(&mut self, view: ViewMode) {
+        let before = self.workstation();
+        self.view = view;
+        self.workstation_intent = Workstation::ambiguous(view).then_some(match before {
+            Workstation::Develop => Workstation::Develop,
+            _ => Workstation::Library,
+        });
+        self.note_workstation_change(before);
+    }
+
+    pub(crate) fn note_workstation_change(&mut self, before: Workstation) {
+        if !Workstation::ambiguous(self.view) {
+            self.workstation_intent = None;
+        }
+        if self.workstation() != before {
+            self.workstation_revision = self.workstation_revision.wrapping_add(1);
+        }
+    }
+
     /// The grid to go to: the one on show, or else the one last on show.
     pub fn grid(&self) -> ViewMode {
         if self.view.is_grid() { self.view } else { self.last_grid }
@@ -966,6 +1006,9 @@ impl UiState {
 
     /// Notes the grid on show, for [`UiState::grid`].
     pub fn note_grid(&mut self) {
+        if !Workstation::ambiguous(self.view) {
+            self.workstation_intent = None;
+        }
         if self.view.is_grid() {
             self.last_grid = self.view;
         }
@@ -1109,6 +1152,8 @@ impl Default for UiState {
             crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
+            workstation_intent: None,
+            workstation_revision: 0,
             last_grid: ViewMode::PhotoGrid,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
@@ -1621,6 +1666,8 @@ impl InteractionOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GestureFrame {
     pub(crate) view: crate::state::ViewMode,
+    pub(crate) workstation: Workstation,
+    pub(crate) workstation_revision: u64,
     pub(crate) active: Option<lightcraft_catalog::PhotoId>,
     pub(crate) library: u64,
     pub(crate) dialog: Option<std::mem::Discriminant<crate::state::Dialog>>,

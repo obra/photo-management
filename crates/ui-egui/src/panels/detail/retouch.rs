@@ -139,7 +139,10 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         if resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
-            let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
+            // On the frame a drag crosses egui's threshold, include the motion from
+            // the original press. Otherwise the sub-threshold motion is lost forever.
+            let delta = resp.drag_started().then(|| resp.total_drag_delta()).flatten().unwrap_or_else(|| resp.drag_delta());
+            let (n, n0) = (map.norm(q), map.norm(q - delta));
             let dn = [n.x - n0.x, n.y - n0.y];
             if dn != [0.0, 0.0] {
                 let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
