@@ -346,7 +346,7 @@ impl Default for Tokens {
             hud_slow: Color32::from_rgb(235, 160, 60),
             hud_late: Color32::from_rgb(230, 80, 70),
             hud_busy: Color32::from_rgb(90, 150, 240),
-            top_bar_h: 42.0,
+            top_bar_h: SHELL_TITLE_HEIGHT,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
             strip_w: 48.0,
@@ -844,6 +844,138 @@ fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
     }
     pins.colors.insert(C::SurfaceScrim, Rgba::BLACK.with_alpha(SCRIM_ALPHA));
     Some(theme)
+}
+
+/// A single metric for the native title-bar and the SDK shell reservation.
+pub const SHELL_TITLE_HEIGHT: f32 = 56.0;
+
+/// The editorial shell is a presentation scope, not a replacement for the
+/// color-critical canvas, saved ThemeKind or the existing editing palette.
+#[derive(Clone, Copy)]
+pub(crate) struct ShellPalette {
+    pub background: Color32,
+    pub chrome: Color32,
+    pub field: Color32,
+    pub control: Color32,
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub selected: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub divider: Color32,
+    pub edge: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub active: Color32,
+    pub focus: Color32,
+}
+impl ShellPalette {
+    pub(crate) fn for_kind(kind: ThemeKind) -> Self {
+        let c = |n: u32| Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8);
+        let (background, chrome, field, control, hover, pressed, selected) = match kind {
+            ThemeKind::Paper => (0xF6F4EF, 0xEBE8E1, 0xF8F7F2, 0xF1EFEA, 0xE4E1DA, 0xD4D3CB, 0xDCE5DA),
+            ThemeKind::Silver => (0xEFEFEF, 0xE5E5E5, 0xF8F8F8, 0xEEEEEE, 0xDDDDDD, 0xD2D2D2, 0xDCE5DA),
+            ThemeKind::Charcoal => (0x151515, 0x232323, 0x303230, 0x2B2B2B, 0x393939, 0x424242, 0x34443C),
+            ThemeKind::Midnight => (0x0A0A0A, 0x181818, 0x262626, 0x202020, 0x303030, 0x393939, 0x29382E),
+        };
+        let (text, muted, divider, edge, accent, on_accent, active, focus) = if kind.is_dark() {
+            (0xF0F0ED, 0xB4B8B0, 0x424440, 0x93968F, 0x90C8B2, 0x18372B, 0x90C8B2, 0xC6EEDC)
+        } else {
+            (0x282D29, 0x50594F, 0xD8DBD1, 0x656D62, 0x296B5B, 0xFFFFFF, 0x205343, 0x174C3F)
+        };
+        Self {
+            background: c(background),
+            chrome: c(chrome),
+            field: c(field),
+            control: c(control),
+            hover: c(hover),
+            pressed: c(pressed),
+            selected: c(selected),
+            text: c(text),
+            muted: c(muted),
+            divider: c(divider),
+            edge: c(edge),
+            accent: c(accent),
+            on_accent: c(on_accent),
+            active: c(active),
+            focus: c(focus),
+        }
+    }
+    pub(crate) fn current(ctx: &egui::Context) -> Self {
+        use craft::theme::{ColorToken as C, Contrast};
+        let mut p = Self::for_kind(current(ctx).unwrap_or_default());
+        craft::ui::style::StyleCx::with_root(ctx, |cx| {
+            if cx.contrast() == Contrast::High {
+                // Raw chrome/text and SDK component paint agree in the host's
+                // high-contrast theme; never leave a normal-contrast header.
+                let color = |token| Color32::from(craft::theme::Srgba::from(cx.tokens.color(token)));
+                p.background = color(C::SurfaceBackground);
+                p.chrome = color(C::SurfaceChrome);
+                p.field = color(C::SurfaceSunken);
+                p.control = color(C::SurfaceControl);
+                p.hover = color(C::StateHover);
+                p.pressed = color(C::StatePressed);
+                p.selected = color(C::StateSelected);
+                p.text = color(C::TextNormal);
+                p.muted = color(C::TextMuted);
+                p.divider = color(C::LineDivider);
+                p.edge = color(C::LineControlEdge);
+                p.accent = color(C::AccentSolid);
+                p.on_accent = color(C::TextOnAccent);
+                p.active = color(C::TextOnSelected);
+                p.focus = color(C::LineFocus);
+            }
+        });
+        p
+    }
+
+    /// Existing host/high-contrast style remains in charge when requested.
+    /// The scoped SDK theme applies to real controls (including focus and
+    /// popups), without recoloring any photo or persisted editor setting.
+    pub(crate) fn scope(ctx: &egui::Context) -> craft::ui::runtime::env::ThemeScope {
+        use craft::theme::{ColorToken as C, Contrast, Rgba, ThemeDef};
+        use craft::ui::runtime::env::ThemeScope;
+        use craft::ui::style::StyleCx;
+        static SHELL: std::sync::LazyLock<[Option<Arc<ThemeDef>>; 4]> = std::sync::LazyLock::new(|| {
+            ThemeKind::ALL.map(|kind| {
+                let mut theme = (*framework_theme(kind)?).clone();
+                theme.id = craft::theme::ThemeId::parse(&format!("teststrip.shell.{}", kind.id())).ok()?;
+                let p = ShellPalette::for_kind(kind);
+                let pins = if kind.is_dark() { &mut theme.pins.dark } else { &mut theme.pins.light };
+                for (token, color) in [
+                    (C::SurfaceBackground, p.background),
+                    (C::SurfaceChrome, p.chrome),
+                    (C::SurfacePanel, p.chrome),
+                    (C::SurfaceSunken, p.field),
+                    (C::SurfaceControl, p.control),
+                    (C::TextNormal, p.text),
+                    (C::TextMuted, p.muted),
+                    (C::LineDivider, p.divider),
+                    (C::LineBorder, p.edge),
+                    (C::LineControlEdge, p.edge),
+                    (C::LineFocus, p.focus),
+                    (C::StateHover, p.hover),
+                    (C::StatePressed, p.pressed),
+                    (C::StateSelected, p.selected),
+                    (C::StateSelectedHover, p.selected),
+                    (C::TextOnSelected, p.active),
+                    (C::AccentSolid, p.accent),
+                    (C::TextOnAccent, p.on_accent),
+                    (C::AccentText, p.active),
+                ] {
+                    pins.refs.remove(&token);
+                    pins.colors.insert(token, Rgba::from(color));
+                }
+                Some(Arc::new(theme))
+            })
+        });
+        let scope = ThemeScope::new();
+        if StyleCx::with_root(ctx, |cx| cx.contrast() == Contrast::High) {
+            return scope;
+        }
+        let kind = current(ctx).unwrap_or_default();
+        ThemeKind::ALL.iter().position(|&k| k == kind).and_then(|index| SHELL[index].clone()).map_or(scope.clone(), |theme| scope.theme(theme))
+    }
 }
 
 /// The theme `ctx` is styled with (none before the first [`apply_kind`]).

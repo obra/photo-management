@@ -36,7 +36,7 @@ pub(crate) fn parked_diagnostic(app: &LightcraftApp, id: &str) -> bool {
 }
 
 pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
-    if parked_diagnostic(app, id) {
+    if parked_diagnostic(app, id) || crate::shell_nav::navigation_blocked(app, id) {
         return false;
     }
     match id {

@@ -23,9 +23,6 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
-    ("cull", Icon::Survey, ViewMode::Cull, "Cull these (Cmd+R)"),
-    ("people", Icon::Subject, ViewMode::People, "People"),
-    ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
 ];
 
 /// The bottom bar's zoom dropdown, up to the detail view's 1600 % ceiling (`state::MAX_ZOOM`).
@@ -60,10 +57,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     // Keep the rating/flag pill and its gap beside the full view/sort row;
                     // otherwise the compact View menu preserves those culling controls.
                     if ui.available_width() >= 323.0 + 12.0 + PILL_W {
-                        for &(id, icon, mode, tip) in VIEW_MODES {
+                        let editing = app.ui.editor_task();
+                        for &(id, icon, mode, tip) in VIEW_MODES.iter().filter(|(_, _, mode, _)| !editing || !mode.is_grid()) {
                             if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
-                                let _ = app.run(&format!("view.{id}"), json!({}));
+                                local_view(app, id);
                             }
+                        }
+                        if !editing {
+                            let explore = icon_button(
+                                ui,
+                                "exploreSource",
+                                Icon::MapPin,
+                                vec2(32.0, 32.0),
+                                matches!(app.ui.view, ViewMode::People | ViewMode::Map),
+                                true,
+                                "Explore current source",
+                            );
+                            explore_menu(app, ui, &explore.response);
                         }
                         ui.add_space(gap.item);
                         // a rule of its own size: one that fills its row would take part in sizing the row
@@ -74,7 +84,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         let sort_enabled = ui.is_enabled();
                         sort_menu(app, ui, &sort.response, sort_enabled);
                     } else {
-                        let current_icon = VIEW_MODES.iter().find(|(_, _, mode, _)| *mode == app.ui.view).map_or(Icon::More, |(_, icon, _, _)| *icon);
+                        let current_icon = match app.ui.view {
+                            ViewMode::People => Icon::Subject,
+                            ViewMode::Map => Icon::MapPin,
+                            mode => VIEW_MODES.iter().find(|(_, _, m, _)| *m == mode).map_or(Icon::More, |(_, icon, _, _)| *icon),
+                        };
                         let more = icon_button(ui, "viewOptions", current_icon, vec2(40.0, 32.0), true, true, "View");
                         paint(
                             ui.painter(),
@@ -538,6 +552,47 @@ fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     }
 }
 
+fn local_view(app: &mut LightcraftApp, id: &str) {
+    // The presentation-only comparison does not select a pair for the
+    // photographer. The older explicit view.compare API/shortcut still
+    // retains its established pair-selection behavior.
+    let command = if id == "compare" { "lens.compare".into() } else { format!("view.{id}") };
+    let _ = app.run(&command, json!({}));
+}
+
+fn explore_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut Option<(&'static str, serde_json::Value)>) {
+    for (id, label, mode) in [("lens.people", "People", ViewMode::People), ("lens.map", "Places (Map)", ViewMode::Map)] {
+        let shown = MenuItem::new(crate::i18n::tr(label).to_owned())
+            .id_salt(("explore-source", id))
+            .check(app.ui.view == mode)
+            .enabled(enabled && !crate::shell_nav::navigation_blocked(app, id))
+            .show(ui);
+        if !measuring(ui) {
+            crate::widgets::register_response(format!("explore:{id}"), shown.response.rect, &shown.response);
+            if shown.ran {
+                *pick = Some((id, json!({})));
+            }
+        }
+    }
+}
+
+fn explore_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response) {
+    if measuring(ui) {
+        return;
+    }
+    let mut pick = None;
+    let enabled = ui.is_enabled();
+    Menu::new(crate::i18n::tr("Explore current source"))
+        .id_salt("explore-current-source")
+        .opened_by(opener, Trigger::Click)
+        .show(ui, |ui, _| explore_rows(app, ui, enabled, &mut pick));
+    if let Some((id, params)) = pick
+        && !crate::shell_nav::navigation_blocked(app, id)
+    {
+        let _ = app.run(id, params);
+    }
+}
+
 /// The compact bar's View menu hanging from the view button `opener`: the view modes, then Sort and
 /// (when it is not on the bar) Click zoom as submenus.
 fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response, compact_zoom: bool, enabled: bool) {
@@ -547,7 +602,8 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     let mut pick: Option<(&'static str, serde_json::Value)> = None;
     let mut view = None;
     Menu::new(crate::i18n::tr("View")).id_salt("view-options-menu").opened_by(opener, Trigger::Click).show(ui, |ui, _| {
-        for &(id, _, mode, label) in VIEW_MODES {
+        let editing = app.ui.editor_task();
+        for &(id, _, mode, label) in VIEW_MODES.iter().filter(|(_, _, mode, _)| !editing || !mode.is_grid()) {
             let row = MenuItem::new(crate::i18n::tr(label).replace('&', "&&")).id_salt(("view-mode", id)).check(app.ui.view == mode).enabled(enabled);
             let out = row.show(ui);
             if !measuring(ui) && enabled && out.ran {
@@ -555,6 +611,11 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
             }
         }
         Divider::horizontal().show(ui);
+        if !editing {
+            MenuItem::heading(crate::i18n::tr("Explore current source")).show(ui);
+            explore_rows(app, ui, enabled, &mut pick);
+            Divider::horizontal().show(ui);
+        }
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
             let label = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
@@ -566,7 +627,7 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         }
     });
     if let Some(id) = view {
-        let _ = app.run(&format!("view.{id}"), json!({}));
+        local_view(app, id);
     }
     if let Some((command, params)) = pick {
         let _ = app.run(command, params);

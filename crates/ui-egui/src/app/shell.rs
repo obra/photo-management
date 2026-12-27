@@ -15,7 +15,6 @@ use super::LightcraftApp;
 /// The embedded sizes, as JSON.
 const SIZES_JSON: &[u8] = br#"{
     "all": {
-        "size.bar.title": 42,
         "size.rail.width": 48,
         "typography.caption.size": 11,
         "typography.caption.line_height": 14,
@@ -37,7 +36,11 @@ const SIZES_JSON: &[u8] = br#"{
 /// Sizes describe existing chrome, not a second persisted layout. Keep one Arc for the SDK's
 /// token cache. Dock widths and resize gestures remain in `UiState::docking`. They also set the
 /// type roles, in whole-point steps, for LightCraft's own text and the framework's controls alike.
-static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(SIZES_JSON)));
+static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| {
+    let mut sizes = craft::theme::AppSizes::parse_or_default(SIZES_JSON);
+    sizes.all.insert("size.bar.title".into(), craft::theme::SizeValue::Number(crate::theme::SHELL_TITLE_HEIGHT));
+    Arc::new(sizes)
+});
 
 /// The size LightCraft sets for a type role, from the same table the shell gives the framework, so its own text has
 /// the same sizes wherever it is drawn, also in a context the shell has not prepared (a test frame). `None` for a role
@@ -129,11 +132,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 crate::panels::topbar::show_title(app, ui);
             },
         )
-        // The title slot is exactly 42 points; source/lens controls, assistance
+        // The title slot owns task controls; headers, compact host menus, assistance
         // and diagnostics wrap to their own height and reserve room for both
         // rails and canvas. Measuring with the title's fixed rect clips them.
         .top(
-            Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and lens")),
+            Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and search context")),
             |_| None,
             |ui, _cx, app| {
                 ui.set_style(host_style.clone());

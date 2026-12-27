@@ -28,6 +28,95 @@ pub(crate) struct State {
     account_key: String,
     error: Option<String>,
 }
+/// Visible and native navigation must never replace a modal or route behind
+/// a blocking library operation. The legacy direct control commands retain
+/// their existing semantics; the UI and menu boundaries use this policy.
+pub(crate) fn navigation_blocked(app: &LightcraftApp, id: &str) -> bool {
+    (LENSES.iter().any(|(command, _, _)| *command == id) || matches!(id, "workspace.develop" | "archive.open"))
+        && (app.ui.dialog.is_some()
+            || crate::library_open::blocks_input(app)
+            || crate::panels::library_problem::blocks_dialog_input(app)
+            || crate::panels::notices::blocks_input(app))
+}
+
+/// User-facing task switches are deliberately distinct from view commands.
+/// In particular the selected Review button must not re-enter/restart a run.
+pub(crate) fn activate_task(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
+    if navigation_blocked(app, id) {
+        return Err(tr("Close the open window before switching workspaces.").into());
+    }
+    if matches!((app.ui.workstation(), id), (Workstation::Review, "lens.cull") | (Workstation::Develop, "workspace.develop")) {
+        return Ok(Value::Null);
+    }
+    app.run(id, json!({}))
+}
+
+pub(crate) const TASKS: [(&str, &str, &str, Workstation); 3] = [
+    ("lens.grid", "Library", "Browse the current source", Workstation::Library),
+    ("lens.cull", "Review", "Review the current source", Workstation::Review),
+    ("workspace.develop", "Develop", "Develop the active photo", Workstation::Develop),
+];
+
+pub(crate) const ARCHIVE_TIP: &str = "Inspect drive identity, storage, verification, duplicates and catalog backups";
+
+/// The actual SDK response owns press, focus and accessibility. Selection
+/// is a semantic toggle on the task buttons, not an accent-only decoration.
+pub(crate) fn task_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: egui::Rect, id: &str, label: &str, tip: &str, task: Option<Workstation>) {
+    let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id)
+        .map(|s| crate::menubar::shortcut_text(s, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+    let tooltip = shortcut.map_or_else(|| tr(tip).to_owned(), |sc| format!("{} ({sc})", tr(tip)));
+    let enabled = !navigation_blocked(app, id) && (id != "workspace.develop" || can_develop(app));
+    let live = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let owner = egui::Id::unique(("workspace-switcher", id));
+    let mut b = Button::new(tr(label).to_owned())
+        .id(owner)
+        .tooltip(tooltip)
+        // The SDK still owns the accessible name, hit, keyboard and focus
+        // ring; its documented painted-label override lets the work-task
+        // typography remain distinct from a normal 12pt field label.
+        .painted("")
+        .enabled(live && enabled)
+        .variant(craft::theme::Variant::GHOST)
+        .size(craft::theme::ControlSize::Md);
+    if let Some(task) = task {
+        let active = app.ui.workstation() == task;
+        b = b.selected(active);
+        if active && !craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.contrast() == craft::theme::Contrast::High) {
+            let p = crate::theme::ShellPalette::current(ui.ctx());
+            b = b.tint(craft::theme::Rgba::from(p.selected));
+        }
+    }
+    let shown = b.show_at(ui, rect);
+    if live {
+        crate::widgets::register_response(id.replace('.', ":"), shown.response.rect, &shown.response);
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        let selected = task.is_some_and(|task| task == app.ui.workstation());
+        ui.painter().text(
+            shown.response.rect.center(),
+            egui::Align2::CENTER_CENTER,
+            tr(label),
+            crate::theme::Tokens::get(ui.ctx()).semibold(14.0),
+            if !shown.response.enabled() {
+                p.muted
+            } else if selected {
+                p.active
+            } else {
+                p.text
+            },
+        );
+        if selected {
+            let r = shown.response.rect.shrink2(egui::vec2(10.0, 4.0));
+            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0, p.active));
+        }
+        if enabled
+            && (shown.clicked() || crate::widgets::same_pass_click(&shown.response))
+            && let Err(e) = activate_task(app, id)
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
 fn develop_refusal(app: &LightcraftApp) -> Option<&'static str> {
     if app.ui.dialog.is_some()
         || crate::library_open::blocks_input(app)
@@ -125,8 +214,13 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
     }
     let after = app.ui.workstation();
     app.ui.note_workstation_change(before);
-    let review_covered = before == Workstation::Review && id == "archive.open" && succeeded;
-    if before == Workstation::Review && (after != before || review_covered) {
+    let archive_covered = id == "archive.open" && succeeded;
+    if archive_covered {
+        // An Archive open and dismissal may both arrive between frames.
+        // Invalidate old task targets even when the final modal/view agrees.
+        app.ui.workstation_revision = app.ui.workstation_revision.wrapping_add(1);
+    }
+    if before == Workstation::Review && (after != before || archive_covered) {
         crate::panels::cull::clear_route_input(app);
     }
     if before != after {
@@ -148,7 +242,7 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
             app.ui.scope_region.selecting = false;
         }
     }
-    if (before != after || review_covered)
+    if (before != after || archive_covered)
         && let Some(ctx) = &app.tasks.repaint
     {
         use craft::behavior::CancelReason;
@@ -275,17 +369,6 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         }
         _ => return None,
     })
-}
-fn current(app: &LightcraftApp) -> &'static str {
-    match app.ui.view {
-        ViewMode::Cull => "lens.cull",
-        ViewMode::PhotoGrid | ViewMode::SquareGrid => "lens.grid",
-        ViewMode::Detail => "lens.loupe",
-        ViewMode::Compare => "lens.compare",
-        ViewMode::Map => "lens.map",
-        ViewMode::People => "lens.people",
-        ViewMode::Survey | ViewMode::Reference => "",
-    }
 }
 /// Dense, quiet segmented choice. Keep the framework's actual press/focus and
 /// accessibility semantics, but reserve colour for the active lens.
@@ -414,54 +497,77 @@ pub(crate) fn fixed_chrome_row(ui: &mut egui::Ui, id: &str, width: f32, draw: im
     });
 }
 
-/// Draw the lens/source row into its parent's ordinary layout. A nested
-/// Panel::top does not contribute its height to the SDK's Stack and previously
-/// left every lens clipped out of the actual window.
+/// A source header belongs to the Library (or the current Develop photo),
+/// not to the global task selector. The frozen Review body already presents
+/// its own run identity and exact shown/hidden account.
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if app.ui.workstation() == Workstation::Review {
+        return;
+    }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         account(app, ui.ctx());
     }
     let displayed = app.shell_nav.account.as_ref().map(|(_, value)| value.clone());
+    let p = crate::theme::ShellPalette::current(ui.ctx());
     let t = crate::theme::Tokens::get(ui.ctx());
-    let mut action = None;
     let width = ui.available_width();
-    egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+    let wide = width >= 1240.0;
+    let inset = if wide { 24 } else { 16 };
+    let mut action = None;
+    egui::Frame::NONE.fill(p.background).inner_margin(egui::Margin::symmetric(inset, 4)).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, tr("Source and lens"));
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(
-                egui::RichText::new(lightcraft_engine::product::NAME.to_uppercase())
-                    .font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Mono))
-                    .color(t.text_label)
-                    .strong(),
-            );
-            ui.separator();
-            let source = crate::i18n::source_title(&app.session);
-            let source_width = (width * 0.16).clamp(84.0, 240.0);
-            let label =
-                egui::Label::new(egui::RichText::new(&source).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::BodyStrong)).color(t.text))
-                    .truncate();
-            ui.add_sized(egui::vec2(source_width, 24.0), label).on_hover_text(source);
-            ui.separator();
-            // A single lens group stays together in the normal desktop widths;
-            // the outer row may wrap in translated or compact windows.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                for (id, label, tip) in LENSES {
-                    let shortcut = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id)
-                        .map(|s| crate::menubar::shortcut_text(s, ui.ctx().os() == egui::os::OperatingSystem::Mac));
-                    let tooltip = shortcut.map_or_else(|| tr(tip).to_owned(), |sc| format!("{} ({sc})", tr(tip)));
-                    if button(ui, id, tr(label), &tooltip, current(app) == id) {
-                        action = Some((id, json!({})));
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let source = if app.ui.workstation() == Workstation::Develop {
+                app.session
+                    .active()
+                    .and_then(|id| app.session.catalog.photo(id))
+                    .map(|photo| photo.file_name.clone())
+                    .unwrap_or_else(|| crate::i18n::source_title(&app.session))
+            } else {
+                crate::i18n::source_title(&app.session)
+            };
+            let size = if app.ui.workstation() == Workstation::Develop {
+                18.0
+            } else if wide {
+                32.0
+            } else {
+                26.0
+            };
+            let label = egui::Label::new(egui::RichText::new(&source).font(t.font(size)).color(p.text)).truncate();
+            let need = ui.painter().layout_no_wrap(source.clone(), t.font(size), p.text).size().x;
+            let title_width = need.min((width * 0.34).max(125.0));
+            ui.add_sized(egui::vec2(title_width + 4.0, 40.0), label).on_hover_text(source);
+            if app.ui.workstation() == Workstation::Library {
+                for (id, label, panel) in
+                    [("panel.info", "Info", crate::state::RightPanel::Info), ("panel.keywords", "Keywords", crate::state::RightPanel::Keywords)]
+                {
+                    let blocked = app.ui.dialog.is_some()
+                        || crate::library_open::blocks_input(app)
+                        || crate::panels::library_problem::blocks_dialog_input(app)
+                        || crate::panels::notices::blocks_input(app);
+                    let active = app.ui.right == panel && crate::docking::drawn_exposed(app, crate::docking::Panel::Tools);
+                    let live = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                    let label_width = ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(13.0), p.text).size().x;
+                    let (_, rect) = ui.allocate_space(egui::vec2((label_width + 20.0).max(32.0), 32.0));
+                    let shown = Button::new(tr(label).to_owned())
+                        .id_salt(("workspace-metadata", id))
+                        .selected(active)
+                        .enabled(live && !blocked && crate::menus::ui_enabled(app, id))
+                        .variant(craft::theme::Variant::GHOST)
+                        .show_at(ui, rect);
+                    if live {
+                        crate::widgets::register_response(
+                            format!("workspace:{}", id.trim_start_matches("panel.")),
+                            shown.response.rect,
+                            &shown.response,
+                        );
+                        if shown.clicked() || crate::widgets::same_pass_click(&shown.response) {
+                            action = Some((id, json!({})));
+                        }
                     }
                 }
-            });
-            ui.separator();
-            if button(ui, "archive.open", tr("Archive"), tr("Inspect drive identity, storage, verification, duplicates and catalog backups"), false) {
-                action = Some(("archive.open", json!({})));
             }
-            ui.separator();
             if ui.available_rect_before_wrap().width() < 180.0 {
                 ui.end_row();
             }
@@ -478,16 +584,25 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn draw_account(app: &mut LightcraftApp, ui: &mut egui::Ui, displayed: Option<&Value>, width: f32, action: &mut Option<(&'static str, Value)>) {
     let t = crate::theme::Tokens::get(ui.ctx());
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
     if let Some(v) = displayed {
-        let n = |key: &str| v[key].as_u64().unwrap_or(0);
+        let Some(photos) = v["photos"].as_u64() else {
+            ui.label(egui::RichText::new(tr("Source totals unavailable")).color(t.text_dim));
+            return;
+        };
+        if ["stacks", "picked", "rejected", "hiddenByFilters", "undecided", "companionsFolded"].iter().any(|key| v[*key].as_u64().is_none()) {
+            ui.label(egui::RichText::new(tr("Source totals unavailable")).color(palette.muted));
+            return;
+        }
+        let n = |key: &str| v[key].as_u64().unwrap_or_default();
         let details = tr_format!(
             "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
-            photos = n("photos"),
+            photos = photos,
             stacks = n("stacks"),
             picks = n("picked"),
             rejects = n("rejected")
         );
-        let compact = if width < 1240.0 { tr_format!("{n} photos", n = n("photos")) } else { details.clone() };
+        let compact = if width < 1240.0 { tr_format!("{n} photos", n = photos) } else { details.clone() };
         let mut tooltip = details;
         if n("companionsFolded") > 0 {
             tooltip.push_str(&format!(
@@ -503,7 +618,7 @@ fn draw_account(app: &mut LightcraftApp, ui: &mut egui::Ui, displayed: Option<&V
                 tr_format!("{n} skipped in the open run", n = skipped)
             ));
         }
-        ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(t.text_label))
+        ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(palette.muted))
             .on_hover_text(tooltip);
         if n("hiddenByFilters") > 0 {
             let label = tr_format!("{n} hidden", n = n("hiddenByFilters"));

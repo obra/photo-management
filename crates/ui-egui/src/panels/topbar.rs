@@ -5,8 +5,9 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::theme::Tokens;
+use crate::theme::{ShellPalette, Tokens};
 use crate::widgets::{icon_button, register};
+use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 
 /// The id the top bar's whole rectangle is registered under (`LightcraftApp::widgets`); the desktop
 /// host reads it to size the macOS window buttons to the bar.
@@ -28,67 +29,288 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Panel::top("legacy-source-and-lens").frame(egui::Frame::NONE).show(ui, |ui| show_below_title(app, ui));
 }
 
-/// Only the fixed-height native title-bar content. The source/lens and search
-/// assistance rows wrap independently and must never be drawn in this slot.
-pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
-    // room for the traffic lights; in full screen they are gone, and the sidebar button sits as far
-    // from the left edge as the Help button from the right (12 margin + 4)
-    let left = match (app.integrated_titlebar, app.window_is_fullscreen) {
+/// Workstation and local search controls share the real native titlebar.
+/// Plan widths from the actual translated labels. The same sizing decision
+/// controls the supplementary row, so neither a late account nor a new
+/// language can move one control over another.
+#[derive(Clone, Copy, Debug)]
+struct ToolbarLayout {
+    modes: [f32; 4],
+    add: f32,
+    more: f32,
+    menu: f32,
+    menu_here: bool,
+    aux_below: bool,
+    back: bool,
+    wordmark: f32,
+    appearance: bool,
+    warning: bool,
+    search: f32,
+}
+
+const GAP: f32 = 8.0;
+const HIT: f32 = 32.0;
+const AUX_ROW: f32 = 34.0;
+
+fn left_reserve(app: &LightcraftApp) -> i8 {
+    match (app.integrated_titlebar, app.window_is_fullscreen) {
         (true, false) => 78,
         (true, true) => 16,
         (false, _) => 10,
-    };
-    // A dialog fades the disabled bar's controls, and its fill with them. A sheet leaves the title bar's
-    // color alone (the window buttons the OS draws over it stay lit), so the fill is painted unfaded
-    // beneath, in a slot reserved before the bar's own shapes.
-    let sheet = app.integrated_titlebar && !app.window_is_fullscreen && app.ui.dialog.is_some();
-    let slot = sheet.then(|| ui.ctx().layer_painter(ui.layer_id()).add(egui::Shape::Noop));
-    let fill = if sheet { egui::Color32::TRANSPARENT } else { t.chrome };
-    let panel = egui::Panel::top("top_bar")
-        .exact_size(t.top_bar_h)
-        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right: craft::theme::Space::S12.px() as i8, top: 0, bottom: 0 }))
-        .show(ui, |ui| {
-            crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Top bar"));
-            let full = ui.max_rect();
-            // The whole bar, its margins included. The search field is centred on this and not on
-            // `full`, which is only what the margins leave: on macOS the left margin holds the
-            // traffic lights' room, and full screen gives that room back. Centring on `full` moved
-            // the field, and changed its width, every time that room changed (issue #2365).
-            let bar = Rect::from_min_max(pos2(full.left() - left as f32, full.top()), pos2(full.right() + 12.0, full.bottom()));
-            // The field stops short of the filter icon and the seven icons on the right; centred,
-            // it is twice the room between the window's centre and them.
-            let mut sw = 640.0f32.min(2.0 * (full.right() - 310.0 - bar.center().x)).max(190.0);
-            if !app.native_menu {
-                // leave room for the in-window menus left of the (centred) search field
-                let menus_right = full.left() + 140.0 + crate::menubar::bar_width(ui) + 24.0;
-                sw = sw.min(2.0 * (bar.center().x - menus_right)).max(190.0);
-            }
-            let search_left = bar.center().x - sw / 2.0;
-            let sr = Rect::from_center_size(pos2(bar.center().x, full.center().y), vec2(sw, 28.0));
-            if app.integrated_titlebar {
-                window_handle(ui, bar);
-            }
-            nav_buttons(app, ui, search_left);
-            search_field(app, ui, &t, sr);
-            filter_button(app, ui, &t, sr);
-            let x = right_icons(app, ui, &t, full);
-            appearance_button(app, ui, &t, full, x);
-        });
-    if let Some(slot) = slot {
-        ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, t.chrome));
     }
 }
 
-/// Full-width, content-height controls beneath the native title bar. The
-/// framework shell reserves their measured extent before it places rails/body.
+fn toolbar_layout(app: &LightcraftApp, ui: &egui::Ui) -> ToolbarLayout {
+    let width = (ui.ctx().content_rect().width() - f32::from(left_reserve(app)) - 12.0).max(1.0);
+    let t = Tokens::get(ui.ctx());
+    let text = |label: &str, size: f32| ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), t.font(size), t.text).size().x;
+    let mode_labels = ["Library", "Review", "Develop", "Archive"];
+    let nominal = if width >= 1200.0 { [96.0, 96.0, 104.0, 84.0] } else { [64.0, 64.0, 72.0, 64.0] };
+    let modes = std::array::from_fn(|i| (text(mode_labels[i], 14.0) + 22.0).max(nominal[i]));
+    let add = (text("Add", 13.0) + 22.0).max(48.0);
+    let more = (text("More", 13.0) + 22.0).max(52.0);
+    let warning = app.session.unsaved().is_some();
+    let menu = if app.native_menu { 0.0 } else { crate::menubar::bar_width(ui) + 4.0 };
+    let base = HIT + GAP + modes.iter().map(|w| *w + GAP).sum::<f32>() + 4.0;
+    let aux = HIT + GAP + add + GAP + more + GAP + if warning { HIT + GAP } else { 0.0 };
+    let min_search = 128.0;
+    let aux_below = width < base + aux + min_search + GAP;
+    let essential = base + if aux_below { 0.0 } else { aux + min_search + GAP };
+    let mut free = (width - essential).max(0.0);
+    // Keep all native menu functions, even when their captions cannot coexist
+    // with the primary tasks. Unlike a horizontally scrolling mode bar this
+    // makes every workspace visible at the supported minimum window.
+    let menu_here = menu > 0.0 && free >= menu + GAP;
+    if menu_here {
+        free -= menu + GAP;
+    }
+    let back = free >= HIT + GAP;
+    if back {
+        free -= HIT + GAP;
+    }
+    let wordmark_need = text(lightcraft_engine::product::NAME, 18.0) + 12.0;
+    let wordmark = if width >= 1250.0 && free >= wordmark_need + GAP + 48.0 { wordmark_need } else { 0.0 };
+    if wordmark > 0.0 {
+        free -= wordmark + GAP;
+    }
+    let appearance = !aux_below && free >= HIT + GAP + 48.0;
+    if appearance {
+        free -= HIT + GAP;
+    }
+    let search = if aux_below { (width - aux - GAP).clamp(64.0, 280.0) } else { (min_search + free).min(280.0) };
+    ToolbarLayout { modes, add, more, menu, menu_here, aux_below, back, wordmark, appearance, warning, search }
+}
+
+/// The title bar's physical macOS button reserve remains on the left; the
+/// content reading order follows the host direction inside that safe room.
+struct Row {
+    room: Rect,
+    cursor: f32,
+    rtl: bool,
+}
+impl Row {
+    fn new(ui: &egui::Ui, room: Rect) -> Self {
+        Self { room, cursor: 0.0, rtl: craft::ui::runtime::env::Env::of(ui).direction().is_rtl() }
+    }
+    fn take(&mut self, w: f32, h: f32) -> Rect {
+        let x = if self.rtl { self.room.right() - self.cursor - w } else { self.room.left() + self.cursor };
+        self.cursor += w + GAP;
+        Rect::from_min_size(pos2(x, self.room.center().y - h / 2.0), vec2(w, h))
+    }
+}
+
+fn scoped_title(ui: &mut egui::Ui, room: Rect, salt: &str, mut draw: impl FnMut(&mut egui::Ui)) {
+    use craft::ui::contract::Pad;
+    use craft::ui::layout_components::Stack;
+    let scope = ShellPalette::scope(ui.ctx());
+    Stack::new().id_salt(salt).pad(Pad::None).theme(scope).show_at_taking_room(ui, room, |ui, _| {
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            draw(ui);
+        }
+    });
+}
+
+pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let shell = ShellPalette::current(ui.ctx());
+    let plan = toolbar_layout(app, ui);
+    let left = left_reserve(app);
+    let sheet = app.integrated_titlebar && !app.window_is_fullscreen && app.ui.dialog.is_some();
+    let slot = sheet.then(|| ui.ctx().layer_painter(ui.layer_id()).add(egui::Shape::Noop));
+    let fill = if sheet { egui::Color32::TRANSPARENT } else { shell.chrome };
+    let panel = egui::Panel::top("top_bar")
+        .exact_size(t.top_bar_h)
+        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
+        .show(ui, |ui| {
+            let full = ui.max_rect();
+            let bar = Rect::from_min_max(pos2(full.left() - f32::from(left), full.top()), pos2(full.right() + 12.0, full.bottom()));
+            if app.integrated_titlebar {
+                window_handle(ui, bar);
+            } else {
+                register(ui, TITLEBAR_REGION, bar);
+            }
+            scoped_title(ui, full, "unified-task-toolbar", |ui| {
+                crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"));
+                let mut row = Row::new(ui, full);
+                // These are the existing actual sidebar and Back commands,
+                // not second task selectors. Forward was a disabled placeholder.
+                let sidebar = app.ui.left_panel;
+                draw_icon_command(app, ui, row.take(HIT, HIT), "sidebar", Icon::Sidebar, "Show/hide My Photos panel", "view.leftPanel", sidebar);
+                if plan.back {
+                    draw_icon_command(app, ui, row.take(HIT, HIT), "back", Icon::Back, "Back", "view.back", false);
+                }
+                if plan.wordmark > 0.0 {
+                    let r = row.take(plan.wordmark, 32.0);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, lightcraft_engine::product::NAME, t.semibold(18.0), shell.text);
+                }
+                for (i, (id, label, tip, task)) in crate::shell_nav::TASKS.into_iter().enumerate() {
+                    crate::shell_nav::task_button(app, ui, row.take(plan.modes[i], 36.0), id, label, tip, Some(task));
+                }
+                crate::shell_nav::task_button(app, ui, row.take(plan.modes[3], 36.0), "archive.open", "Archive", crate::shell_nav::ARCHIVE_TIP, None);
+                if plan.menu_here {
+                    menu_in_rect(app, ui, row.take(plan.menu, 36.0));
+                }
+                if !plan.aux_below {
+                    draw_aux(app, ui, &t, &plan, &mut row);
+                }
+            });
+        });
+    if let Some(slot) = slot {
+        ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, shell.chrome));
+    }
+}
+
+fn menu_in_rect(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.set_clip_rect(ui.clip_rect().intersect(room));
+    crate::menubar::show_in_window(app, &mut child, room.width());
+}
+
+fn draw_icon_command(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, icon: Icon, tip: &str, command: &str, selected: bool) {
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().id_salt(("title-icon", id)).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    if icon_button(&mut child, id, icon, rect.size(), selected, true, tip).clicked()
+        && let Err(e) = app.run(command, json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
+fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &ToolbarLayout, row: &mut Row) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::Trigger;
+    use craft::ui::menu::{Menu, MenuItem};
+    let sr = row.take(plan.search, 32.0);
+    search_field(app, ui, t, sr);
+    filter_button(app, ui, t, row.take(HIT, HIT));
+    let add_label = crate::i18n::tr("Import Photos…");
+    let add_tip = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "file.addPhotos")
+        .map(|sc| format!("{add_label} ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)))
+        .unwrap_or_else(|| add_label.to_owned());
+    let add = Button::new(crate::i18n::tr("Add").to_owned())
+        .id(egui::Id::unique(("top", "import")))
+        .tooltip(add_tip.clone())
+        .description(add_tip)
+        .variant(craft::theme::Variant::SECONDARY)
+        .show_at(ui, row.take(plan.add, row.room.height().min(36.0)));
+    crate::widgets::register_response("icon:import", add.response.rect, &add.response);
+    if add.clicked()
+        && let Err(e) = app.run("file.addPhotos", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+    if plan.warning
+        && let Some((n, e)) = app.session.unsaved()
+    {
+        let r = row.take(HIT, HIT);
+        let (_, live) = bar_icon(ui, r, ("top", "cloud"), "icon:cloud", Icon::Cloud, 18, t.caution, t.caution, &unsaved_tip(n, e));
+        if live {
+            let at = r.right_top() + vec2(-5.0, 6.0);
+            ui.painter().circle_filled(at, 6.0, t.reject);
+            ui.painter().text(at, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
+            register(ui, "indicator:unsaved", r);
+        }
+    }
+    if plan.appearance {
+        let r = row.take(HIT, HIT);
+        appearance_button(app, ui, t, r, r.center().x);
+    }
+    let more = Button::new(crate::i18n::tr("More").to_owned())
+        .id(egui::Id::unique(("top", "more-actions")))
+        .description(crate::i18n::tr("Appearance, export, activity and help"))
+        .variant(craft::theme::Variant::GHOST)
+        .show_at(ui, row.take(plan.more, row.room.height().min(36.0)));
+    crate::widgets::register_response("workspace:actions", more.response.rect, &more.response);
+    let mut command = None;
+    Menu::new(crate::i18n::tr("More")).id_salt("shell-actions").opened_by(&more.response, Trigger::Click).show(ui, |ui, _| {
+        for (id, label) in [
+            ("view.appearance", "Appearance Mode"),
+            ("app.settings", "Appearance Settings…"),
+            ("dialog.export", "Export…"),
+            ("panel.activity", "Activity"),
+            ("app.shortcuts", "Keyboard Shortcuts"),
+            ("view.back", "Back"),
+        ] {
+            let item = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(crate::menus::ui_enabled(app, id)).show(ui);
+            if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                crate::widgets::register_response(format!("shell-action:{id}"), item.response.rect, &item.response);
+                if item.ran {
+                    command = Some(id);
+                }
+            }
+        }
+    });
+    if let Some(id) = command {
+        let params = if id == "app.settings" { json!({"tab":"interface"}) } else { json!({}) };
+        if let Err(e) = crate::menubar::run_item(app, id, params) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
+/// When the host menu or search cannot fit, reserve an actual measured second
+/// row rather than an overlapping absolute coordinate or a clipped task.
+fn secondary_row(app: &mut LightcraftApp, ui: &mut egui::Ui, plan: &ToolbarLayout) {
+    let menu = !app.native_menu && !plan.menu_here;
+    if !menu && !plan.aux_below {
+        return;
+    }
+    let height = if plan.aux_below { AUX_ROW } else { 26.0 };
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+    ui.painter().rect_filled(outer, 0.0, ShellPalette::current(ui.ctx()).chrome);
+    let room = outer.shrink2(vec2(10.0, 0.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+    child.set_clip_rect(ui.clip_rect().intersect(room));
+    scoped_title(&mut child, room, "supplemental-toolbar", |ui| {
+        let mut row = Row::new(ui, room);
+        if menu {
+            let width = if plan.aux_below { 48.0 } else { plan.menu.min(room.width()) };
+            menu_in_rect(app, ui, row.take(width, height));
+        }
+        if plan.aux_below {
+            let mut inner = ToolbarLayout {
+                search: plan
+                    .search
+                    .min((room.width() - row.cursor - HIT - plan.add - plan.more - GAP * 4.0 - if plan.warning { HIT + GAP } else { 0.0 }).max(64.0)),
+                ..*plan
+            };
+            inner.appearance = false;
+            draw_aux(app, ui, &Tokens::get(ui.ctx()), &inner, &mut row);
+        }
+    });
+}
+
+/// Full-width content-height source, search assistance and diagnostics;
+/// the frozen Review owns its existing run header and does not get a
+/// second generic source/count header.
 pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let plan = toolbar_layout(app, ui);
+    secondary_row(app, ui, &plan);
     crate::shell_nav::show(app, ui);
     crate::search_assist::show(app, ui);
 
-    // A typo must not be mistaken for an empty library. Parsing this short text alone
-    // does not scan the catalog, so the diagnostic is safe to draw every frame.
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
         let problem = search_problem_in_words(problem);
         let message = crate::i18n::tr_format!("Search problem: {problem}", problem = problem);
@@ -132,31 +354,6 @@ fn search_problem_in_words(problem: &lightcraft_catalog::search::Problem) -> Str
     }
 }
 
-/// Sidebar toggle, back/forward and, without a native menu bar, the in-window menus.
-fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
-    ui.horizontal_centered(|ui| {
-        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-        ui.spacing_mut().item_spacing.x = gap.inline;
-        if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
-            .clicked()
-            && let Err(error) = app.run("view.leftPanel", json!({}))
-        {
-            app.toast_error(ui.ctx(), error);
-        }
-        ui.add_space(gap.item);
-        if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
-            let _ = app.run("view.back", json!({}));
-        }
-        icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
-        if !app.native_menu {
-            // no native menu bar (web, Windows, Linux): menus in the top bar
-            ui.add_space(gap.item);
-            let room = search_left - ui.cursor().left() - 16.0;
-            crate::menubar::show_in_window(app, ui, room);
-        }
-    });
-}
-
 /// The centred search field: the framework's search field (glyph, placeholder, clear part, focus ring).
 /// The library filters as the text changes.
 fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rect) {
@@ -198,9 +395,7 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
 }
 
 /// The filter icon beside the search field, with the active-filter badge.
-fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rect) {
-    // filter icon right of the search field
-    let fr = Rect::from_center_size(pos2(sr.right() + 22.0, sr.center().y), vec2(28.0, 28.0));
+fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, fr: Rect) {
     let filtering = app.session.filter != Default::default() || app.ui.filter_bar;
     // badge: how many filters are on, even with the filter bar closed
     let active = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog).len();
@@ -271,52 +466,6 @@ fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
     let Some((label, hint)) = split else { return (tip, None) };
     let label = label.trim_end();
     if label.is_empty() || hint.is_empty() { (tip, None) } else { (label, Some(hint)) }
-}
-
-/// The right-side action icons; returns the x where the next icon would go.
-fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rect) -> f32 {
-    // right icons
-    let mut x = full.right() - 18.0;
-    // saving is failing: a warning shows until a save succeeds (nothing is shown otherwise)
-    let unsaved = app.session.unsaved().map(|(n, e)| unsaved_tip(n, e));
-    let cloud_tip = unsaved.as_deref().unwrap_or_default();
-    // Import Photos… beside Export, always one click away, with the key it is bound to now
-    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-    let import_tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "file.addPhotos") {
-        Some(sc) => format!("{} ({})", crate::i18n::tr("Import Photos…"), crate::menubar::shortcut_text(sc, mac)),
-        None => crate::i18n::tr("Import Photos…").to_string(),
-    };
-    for (id, icon, tip, cmd) in [
-        ("cloud", Icon::Cloud, cloud_tip, ""),
-        ("help", Icon::Help, "Keyboard shortcuts", "app.shortcuts"),
-        ("share", Icon::Share, "Export", "dialog.export"),
-        ("import", Icon::Plus, import_tip.as_str(), "file.addPhotos"),
-        ("bell", Icon::Bell, "Activity", "panel.activity"),
-    ] {
-        let warn = id == "cloud" && unsaved.is_some();
-        if id == "cloud" && !warn {
-            continue;
-        }
-        let r = Rect::from_center_size(pos2(x, full.center().y), vec2(28.0, 28.0));
-        let (rest, hover) = if warn { (t.caution, t.caution) } else { (t.icon, t.text) };
-        let (resp, live) = bar_icon(ui, r, ("top", id), &format!("icon:{id}"), icon, 18, rest, hover, tip);
-        if live && warn {
-            let c = r.right_top() + vec2(-5.0, 6.0);
-            ui.painter().circle_filled(c, 6.0, t.reject);
-            // drawn inside a 12 pt badge: an exact size, not a type role
-            ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
-            register(ui, "indicator:unsaved", r);
-        }
-        // a refusal says why (Import while a Lightroom catalog is coming in)
-        if resp.is_some_and(|resp| craft::ui::contract::clicked(&resp))
-            && !cmd.is_empty()
-            && let Err(e) = app.run(cmd, json!({}))
-        {
-            app.toast_error(ui.ctx(), e);
-        }
-        x -= 40.0;
-    }
-    x
 }
 
 /// LightCraft's original vector artwork at its own point size; the SDK owns the button and its focus ring.
