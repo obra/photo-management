@@ -39,6 +39,15 @@ fn develop_refusal(app: &LightcraftApp) -> Option<&'static str> {
     if !app.session.active().is_some_and(|id| crate::panels::compare::live(app, id)) {
         return Some("Choose a photo in the library to develop it.");
     }
+    // Review's frozen cursor is not the library selection. A persistent task
+    // switch must never silently develop the unrelated active Library photo.
+    // This capability needs only the staged ID, not a scan of the frozen run.
+    if app.ui.view == ViewMode::Cull
+        && (app.cull_view.mode != crate::panels::cull::Mode::Stage
+            || app.session.cull_run.as_ref().and_then(|run| run.staged()) != app.session.active().map(|id| id.0))
+    {
+        return Some("Return to Library and select the photo you want to develop.");
+    }
     if app.ui.docking.as_ref().is_some_and(|w| w.locked && !app.ui.right.is_edit_tool() && !w.layout().contains(&crate::docking::Panel::Tools)) {
         return Some("Unlock the workspace to open the editing panel.");
     }
@@ -53,6 +62,11 @@ pub(crate) fn can_develop(app: &LightcraftApp) -> bool {
 fn enter_develop(app: &mut LightcraftApp) -> Result<Value, String> {
     if let Some(why) = develop_refusal(app) {
         return Err(tr(why).into());
+    }
+    // A direct command also revalidates the current Review scope. Keep this
+    // potentially nonconstant topology check off the ordinary menu path.
+    if app.ui.view == ViewMode::Cull && crate::panels::cull::source_mismatch(app) {
+        return Err(tr("Return to Library and select the photo you want to develop.").into());
     }
     // Finish a live edit before changing the task. A rejected write is a
     // refusal, not permission to hide it behind an apparently successful route.

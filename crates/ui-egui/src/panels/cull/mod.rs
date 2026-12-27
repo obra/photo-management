@@ -335,7 +335,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
 }
 /// A change to the source/filter is not a change to a frozen run. Refuse
 /// decisions until the person explicitly starts a run from the new source.
-fn source_mismatch(app: &LightcraftApp) -> bool {
+pub(crate) fn source_mismatch(app: &LightcraftApp) -> bool {
     let Some(run) = app.session.cull_run.as_ref() else {
         return false;
     };
