@@ -63,7 +63,11 @@ fn enter_develop(app: &mut LightcraftApp) -> Result<Value, String> {
         // restore only the UI preferences if it does.
         let previous = app.ui.clone();
         if let Err(e) = app.run("panel.edit", json!({})) {
+            let revision = app.ui.workstation_revision;
             app.ui = previous;
+            // The failed transition is not shown, but any old press whose
+            // ownership was invalidated during it must stay invalid.
+            app.ui.workstation_revision = revision.wrapping_add(1);
             return Err(e);
         }
     }
@@ -107,7 +111,8 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
     }
     let after = app.ui.workstation();
     app.ui.note_workstation_change(before);
-    if before == Workstation::Review && (after != before || (id == "archive.open" && succeeded)) {
+    let review_covered = before == Workstation::Review && id == "archive.open" && succeeded;
+    if before == Workstation::Review && (after != before || review_covered) {
         crate::panels::cull::clear_route_input(app);
     }
     if before != after {
@@ -121,12 +126,20 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         app.ui.dragging_control = None;
         app.ui.dragging_interaction = None;
         app.drop_cancel_requested = true;
-        if let Some(ctx) = &app.tasks.repaint {
-            use craft::behavior::CancelReason;
-            craft::ui::runtime::drag::cancel(ctx, CancelReason::HostChanged);
-            craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
-            ctx.request_repaint();
+    }
+    if (before != after || review_covered)
+        && let Some(ctx) = &app.tasks.repaint
+    {
+        use craft::behavior::CancelReason;
+        craft::ui::runtime::drag::cancel(ctx, CancelReason::HostChanged);
+        craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
+        // A real host press has no PendingGesture. Use the same existing
+        // reset-before-input lifecycle as a modal barrier or canceled
+        // synthetic press, so a late release cannot be a new-task click.
+        if ctx.input(|input| input.pointer.any_down()) {
+            app.pointer_cleanup = true;
         }
+        ctx.request_repaint();
     }
 }
 

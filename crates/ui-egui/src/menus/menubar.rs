@@ -1350,7 +1350,14 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
 fn says_why_it_refused(id: &str) -> bool {
     matches!(
         id,
-        "app.export" | "app.exportPrevious" | "app.copyPhoto" | "photo.locate" | "photo.locateGroup" | "file.backupLibrary" | "file.restoreLibrary"
+        "app.export"
+            | "app.exportPrevious"
+            | "app.copyPhoto"
+            | "photo.locate"
+            | "photo.locateGroup"
+            | "file.backupLibrary"
+            | "file.restoreLibrary"
+            | "workspace.develop"
     )
 }
 
