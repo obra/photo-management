@@ -660,6 +660,7 @@ fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
     assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
     h.settle(wait);
     let idle = h.app.canvas_rect.unwrap().top();
+    let before = h.app.run("cull.state", json!({})).unwrap();
     assert!(idle <= 128.0, "idle Review must not reserve a blank 42pt context row: {idle}");
     assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
     assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
@@ -668,6 +669,11 @@ fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
     assert_eq!(h.request("ui.key", json!({"key":"Escape"}), wait)["ok"], true);
     h.settle(wait);
     assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0, "idle space must be reclaimed again");
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Review);
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "scope", "counts"] {
+        assert_eq!(before[key], after[key], "search must not change the review");
+    }
     let mut problem = crate::panels::library_problem::LibraryProblem::new("missing", "test");
     problem.dismissed = true;
     h.app.library_problem = Some(problem);
