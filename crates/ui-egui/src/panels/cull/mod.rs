@@ -16,6 +16,8 @@ mod pictures;
 mod reads;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_adaptive_stage;
 
 pub(crate) use keys::{default_key as scoped_default, handle_keys, run as run_view_key};
 
@@ -641,14 +643,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         } else {
             0.0
         };
-        egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
+        // With one total stop, the compact navigator lives in the progress
+        // row. No second thumbnail of the already staged exposure is needed.
+        let stop_row = if s.pos.stops == 1 { 49.0 } else { 0.0 };
+        egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row - stop_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
         // windows, reducing the actual canvas to roughly half the window.
         let compact = ui.available_width() < 1200.0;
         let rail_width = if compact { 140.0 } else { 184.0 };
         let read_width = if compact { 220.0 } else { 292.0 };
-        egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
+        // A single exposure needs no duplicate contact thumbnail. A real
+        // group, even with only one shown frame, retains its scope and rail.
+        if !solitary_stage(app, &s) {
+            egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
+        }
         if app.cull_view.reads && ui.available_width() > read_width + 300.0 {
             egui::Panel::right("cull-reads").exact_size(read_width).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
         }
@@ -925,6 +934,25 @@ fn stack_name(first: &str, last: &str) -> String {
         format!("{first} – {last}")
     }
 }
+fn frame_decision(frame: &Frame) -> &'static str {
+    match frame.mark {
+        Mark::Pick => "Picked",
+        Mark::Reject => "Rejected",
+        Mark::None if frame.skipped => "Skipped",
+        Mark::None => "Undecided",
+    }
+}
+
+fn solitary_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
+    app.cull_view.mode == Mode::Stage
+        && s.why == Why::Single
+        && !s.bracket
+        && s.hidden == 0
+        && s.frames.len() == 1
+        && s.target.photo != 0
+        && s.frames[0].id == s.target.photo
+}
+
 fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.label(RichText::new(tr("CURRENT STACK")).color(t.text_label).small().strong());
@@ -995,12 +1023,7 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 .filter(|v| v.is_finite());
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
             pictures::rail_tile(app, ui, rect, frame, selected, standing);
-            let decision = match frame.mark {
-                Mark::Pick => tr("Picked"),
-                Mark::Reject => tr("Rejected"),
-                Mark::None if frame.skipped => tr("Skipped"),
-                Mark::None => tr("Undecided"),
-            };
+            let decision = tr(frame_decision(frame));
             let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
             if frame.best {
                 spoken.push_str(&format!(" · {}", tr("Recommended")));
@@ -1047,6 +1070,34 @@ fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         }
     });
 }
+/// The one-stop version has the same real navigation responses and exact
+/// cull.go destination as the photo strip. Clicking the current stop can still
+/// return to its landing frame; next still ends the sitting at its edge.
+fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui) {
+    if named_control(ui, "previous-stop", "‹", "Previous stop (Left)", false, Some(tr("Previous stop"))) {
+        action(app, "cull.previousStop", json!({}));
+    }
+    let n = app.session.cull_run.as_ref().map_or(0, |c| c.run().stops().frames(0).len());
+    let t = Tokens::get(ui.ctx());
+    let label = format!("{} 1/1", tr("Stop"));
+    let spoken = format!("{} 1 · {n} {}", tr("Stop"), tr(if n == 1 { "photo" } else { "photos" }));
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).strong().color(t.text))
+            .fill(t.cell_selected)
+            .stroke(egui::Stroke::new(1.5, selection_color(ui.ctx())))
+            .corner_radius(6.0)
+            .min_size(vec2(64.0, 30.0)),
+    );
+    crate::widgets::announce_cell(&response, &spoken, true);
+    crate::widgets::register_response("cull:stop:1", response.rect, &response);
+    if release_pointer_focus(&response.on_hover_text(spoken)).clicked() {
+        action(app, "cull.go", json!({"stop":0}));
+    }
+    if named_control(ui, "next-stop", "›", "Next stop (Right)", false, Some(tr("Next stop"))) {
+        action(app, "cull.nextStop", json!({}));
+    }
+}
+
 fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, primary: bool) {
     let label = keyed(app, text, id);
     if control(ui, id.trim_start_matches("cullView."), &label, text, primary) {
@@ -1191,11 +1242,31 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     (label, name)
 }
 
+/// The omitted singleton thumbnail used to disclose its current mark and
+/// rating. Preserve the same exposure-level truth next to the actions, with
+/// spoken words for the star glyph. Physical companion marks stay in Reads.
+fn solitary_status(ui: &mut Ui, frame: &Frame) {
+    let decision = tr(frame_decision(frame));
+    let (visible, spoken) = if frame.stars == 0 {
+        (decision.to_owned(), decision.to_owned())
+    } else {
+        let stars = frame.stars;
+        (format!("{decision} · {stars}★"), format!("{decision} · {stars} {}", tr(if stars == 1 { "star" } else { "stars" })))
+    };
+    let t = Tokens::get(ui.ctx());
+    let response = ui.add(egui::Label::new(RichText::new(visible).size(12.0).strong().color(t.text)).truncate()).on_hover_text(&spoken);
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
+}
+
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 5.0;
     let roomy = ui.available_width() >= 1150.0;
-    stop_strip(app, ui, s);
+    let one_stop = s.pos.stops == 1;
+    let solitary = solitary_stage(app, s);
+    if !one_stop {
+        stop_strip(app, ui, s);
+    }
     if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
         let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
         let response = ui
@@ -1221,6 +1292,9 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         actions_menu(app, ui, s);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             key_control(app, ui, "cullView.undo", "Undo", false);
+            if solitary {
+                solitary_status(ui, &s.frames[0]);
+            }
             if roomy && let Some(status) = app.cull_view.message.as_deref() {
                 ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
             }
@@ -1229,17 +1303,18 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     ui.horizontal(|ui| {
         let done = s.counts.picked + s.counts.rejected;
         let p = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
-        let pos = format!(
-            "{} / {}   ·   {} {} / {}   ·   {} {} / {}",
-            s.pos.photo,
-            s.pos.photos,
-            tr("Stop"),
-            s.pos.stop,
-            s.pos.stops,
-            tr("Frame"),
-            s.pos.frame,
-            s.pos.frames
-        );
+        if one_stop {
+            compact_stop_nav(app, ui);
+        }
+        let mut pos = format!("{} / {}", s.pos.photo, s.pos.photos);
+        if !one_stop {
+            pos.push_str(&format!("   ·   {} {} / {}", tr("Stop"), s.pos.stop, s.pos.stops));
+        }
+        if solitary {
+            pos.push_str(&format!("   ·   {}", tr("Single exposure")));
+        } else {
+            pos.push_str(&format!("   ·   {} {} / {}", tr("Frame"), s.pos.frame, s.pos.frames));
+        }
         ui.label(RichText::new(pos).size(12.0).strong());
         let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(selection_color(ui.ctx()));
         ui.add(progress);
@@ -1254,7 +1329,12 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 action(app, "cull.option", json!({"autoAdvance":!s.auto}));
             }
         }
-        ui.add(egui::Label::new(RichText::new(&s.frame_name).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&s.frame_name);
+        let filename = if solitary {
+            s.captured.as_deref().and_then(|time| time.get(11..16)).map_or_else(|| s.frame_name.clone(), |time| format!("{} · {time}", s.frame_name))
+        } else {
+            s.frame_name.clone()
+        };
+        ui.add(egui::Label::new(RichText::new(&filename).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&filename);
     });
     if let Some(status) = app.cull_view.message.as_deref().filter(|_| !roomy) {
         ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);

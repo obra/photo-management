@@ -1,6 +1,13 @@
 # Importing earlier Teststrip libraries
 
-The older macOS app stores a SQLite database in `~/Library/Application Support/Teststrip/catalog.sqlite`. `library.importTeststrip` accepts an explicit absolute `path`, or uses this default on macOS (respecting the old application's application-support override). The command reads the main file and verified committed WAL prefix using the read-only catalog reader; it never opens the SQLite database for writing.
+Older macOS Teststrip installations may have their SQLite catalog in either location:
+
+- Sandboxed app (including its development launcher): `~/Library/Containers/com.teststrip.app/Data/Library/Application Support/Teststrip/catalog.sqlite`
+- Earlier unsandboxed app: `~/Library/Application Support/Teststrip/catalog.sqlite`
+
+Both files may exist; the unsandboxed one may be an orphan. Do not assume that either file is the current catalog. When `path` is omitted, the Rust importer's macOS fallback is the unsandboxed path (or `TESTSTRIP_APPLICATION_SUPPORT_DIRECTORY` joined with `Teststrip/catalog.sqlite`). It does not discover or select the sandboxed catalog automatically.
+
+For migration, always pass the explicit absolute path of a disposable copy of the catalog you intend to import, not the live database or the pathless fallback. Quit the old app before making the copy; keep any associated committed WAL beside the copied database with the matching `-wal` filename. Use a separate fresh Rust target library and disposable photo copies; a catalog copy alone does not isolate the original media it references. The command reads the main file and verified committed WAL prefix using the read-only catalog reader; it never opens the SQLite database for writing. See the [first trial from an extracted alpha](autobuilds.md#first-trial-after-extracting-the-archive) and the [archive portability drill](archive-portability-drill.md#2-run-two-independent-migrations) before attempting migration.
 
 ## Command
 

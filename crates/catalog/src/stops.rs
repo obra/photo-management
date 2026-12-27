@@ -235,7 +235,19 @@ impl Catalog {
     /// `made` after the ops since, and whether they came out differently. `None`: too much changed, or nobody knows what.
     fn follow_stops(&self, made: Made, hashed: Vec<PhotoId>, alike: &dyn Fn(Key, Key) -> Option<bool>) -> Option<(Arc<Stops>, bool)> {
         let columns = self.columns();
-        if made.columns != columns.generation || columns.odd_stacks || *made.stops.rules() != self.settings.stop_rules() {
+        if made.columns != columns.generation || *made.stops.rules() != self.settings.stop_rules() {
+            return None;
+        }
+        // A freshly loaded catalog has a new revision range and no usable
+        // history before it. An already derived partition for this very
+        // revision does not need that history, provided neither its columns,
+        // rules nor look inputs have changed. Even an odd stack snapshot is
+        // deterministic until an actual input changes; keep the conservative
+        // rebuild below for mutations.
+        if made.revision == self.revision && hashed.is_empty() {
+            return Some((made.stops, false));
+        }
+        if columns.odd_stacks {
             return None;
         }
         let mut changed = self.photos_changed_since(made.revision, READS)?;

@@ -1501,3 +1501,52 @@ fn reopening_manual_stack_reenables_async_listing() {
     assert_eq!(state["updating"], true);
     assert_eq!(s.wait_for_view(), 0);
 }
+
+/// Real durable catalog reopen, then repeated read-only stop requests before
+/// the first edit. The load's new revision range must not defeat the cache.
+#[test]
+fn reopened_metadata_library_reuses_unchanged_stop_partition() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use std::sync::Arc;
+    let dir = temp_dir("stop-snapshot-reuse");
+    {
+        let mut s = open(&dir, false);
+        let mut ops = Vec::new();
+        for i in 1..=5000 {
+            let name = format!("IMG_{i:07}.JPG");
+            let mut photo = Photo::new(
+                PhotoId(i),
+                Source::File { path: format!("/authored-stop-cache/{name}") },
+                &name,
+                "JPEG",
+                1200,
+                800,
+                "2026-01-01T00:00:00",
+            );
+            photo.captured = Some("2020".into());
+            ops.push(Op::AddPhoto { photo: Box::new(photo) });
+            if ops.len() == 250 {
+                s.commit("Authored metadata only", Op::Batch { ops: std::mem::take(&mut ops) }).unwrap();
+                // Direct commit queues an op; unlike a top-level command it
+                // does not persist it. Check each bounded authored batch.
+                s.persist().unwrap();
+            }
+        }
+        assert!(ops.is_empty());
+        assert_eq!(s.catalog.len(), 5000);
+        s.execute("library.compact", &json!({})).unwrap();
+    }
+    let s = open(&dir, false);
+    assert_eq!(s.catalog.len(), 5000);
+    let revision = s.catalog.revision;
+    let first = s.catalog.stops();
+    assert_eq!(first.photos(), 5000);
+    let generation = s.catalog.stops_generation();
+    for _ in 0..4 {
+        assert!(Arc::ptr_eq(&first, &s.catalog.stops()), "reopened catalog must reuse the same unchanged stop snapshot");
+        assert_eq!(s.catalog.stops_generation(), generation);
+        assert_eq!(s.catalog.revision, revision);
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
