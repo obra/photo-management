@@ -628,3 +628,62 @@ fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep()
     assert!(h.app.cull_view.armed.is_none());
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
+
+#[test]
+fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
+    use crate::{
+        menubar::{NativeCommand, native_command_policy, run_item, run_native_command},
+        state::Workstation,
+    };
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-legacy-views", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    let routes = [
+        "view.photoGrid",
+        "view.squareGrid",
+        "view.gridToggle",
+        "view.detail",
+        "view.compare",
+        "view.survey",
+        "view.cull",
+        "view.reference",
+        "view.people",
+        "view.map",
+        "panel.map",
+        "lens.cullImport",
+    ];
+    app.run("view.cull", json!({"ids":ids,"name":"Frozen archive test"})).unwrap();
+    for (command, workspace) in [("lens.cull", Workstation::Review), ("lens.grid", Workstation::Library), ("workspace.develop", Workstation::Develop)]
+    {
+        if app.ui.workstation() != workspace {
+            app.run(command, json!({})).unwrap();
+        }
+        assert_eq!(app.ui.workstation(), workspace);
+        app.run("archive.open", json!({})).unwrap();
+        let source = app.session.source;
+        let selection = app.session.selection.clone();
+        let view = app.ui.view;
+        let sitting = app.run("cull.state", json!({})).unwrap();
+        for id in routes {
+            assert!(!crate::menus::ui_enabled(&app, id), "{id} is disabled in menu");
+            assert_eq!(native_command_policy(&app, id), NativeCommand::Blocked, "{id}");
+            assert_eq!(run_native_command(&mut app, id, json!({"id":1})), NativeCommand::Blocked, "{id}");
+            assert!(run_item(&mut app, id, json!({"id":1})).is_err(), "{id}");
+            assert!(matches!(app.ui.dialog, Some(crate::state::Dialog::Archive)));
+            assert_eq!(app.ui.workstation(), workspace);
+            assert_eq!(app.ui.view, view);
+            assert_eq!(app.session.source, source);
+            assert_eq!(app.session.selection, selection);
+            let after = app.run("cull.state", json!({})).unwrap();
+            for key in ["run", "photo", "place", "plan", "scope"] {
+                assert_eq!(sitting[key], after[key], "{id}: {key}");
+            }
+        }
+        assert_eq!(run_native_command(&mut app, "view.back", json!({})), NativeCommand::Run);
+        assert!(app.ui.dialog.is_none());
+    }
+    assert_eq!(run_native_command(&mut app, "view.photoGrid", json!({})), NativeCommand::Run);
+    assert_eq!(app.ui.view, ViewMode::PhotoGrid);
+    run_item(&mut app, "view.compare", json!({})).unwrap();
+    assert_eq!(app.ui.view, ViewMode::Compare);
+}
