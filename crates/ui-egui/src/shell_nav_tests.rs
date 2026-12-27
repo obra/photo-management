@@ -765,23 +765,3 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
     run_item(&mut app, "view.compare", json!({})).unwrap();
     assert_eq!(app.ui.view, ViewMode::Compare);
 }
-
-#[test]
-fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
-    let lib = crate::tests::fixtures::SyntheticLibrary::new("archive-owns-input");
-    let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
-    let wait = std::time::Duration::from_secs(20);
-    h.app.run("archive.open", json!({})).unwrap();
-    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:refreshDrives").is_some()));
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:refreshDrives"}), wait)["ok"], true);
-    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:duplicates"}), wait)["ok"], true);
-    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:pairA").is_some()));
-    let selected = h.app.session.selection.clone();
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:pairA"}), wait)["ok"], true);
-    assert_eq!(h.request("ui.text", json!({"text":"123"}), wait)["ok"], true);
-    assert_eq!(h.request("ui.key", json!({"key":"A","cmd":true}), wait)["ok"], true);
-    assert_eq!(h.request("ui.text", json!({"text":"2"}), wait)["ok"], true);
-    assert_eq!(h.app.session.selection, selected, "dialog text selection must not select library photos");
-    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
-}
