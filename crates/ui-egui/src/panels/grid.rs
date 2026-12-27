@@ -1,6 +1,8 @@
 //! Photo Grid (justified rows) and Square Grid. Virtualized: only visible cells request thumbnails.
 
 #[cfg(test)]
+mod date_jump_flow_tests;
+#[cfg(test)]
 mod folder_header_boundary_flow_tests;
 #[cfg(test)]
 mod folder_header_flow_tests;

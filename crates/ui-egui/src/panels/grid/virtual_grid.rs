@@ -897,6 +897,134 @@ mod tests {
         virtual_review_round_trip(ViewMode::SquareGrid, true);
     }
 
+    fn date_click(h: &mut Headless, id: &str, t: Duration) {
+        let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("missing real {id}"));
+        assert!(hit.enabled && hit.interact_rect.is_positive(), "{id}: {hit:?}");
+        assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "clipped or obstructed {id}");
+        let response = h.request("ui.clickWidget", json!({"id":id}), t);
+        assert_eq!(response["ok"], true, "{id}: {response}");
+        settle_review_grid(h, t, ViewMode::PhotoGrid);
+    }
+
+    fn date_command(h: &mut Headless, command: &str, params: serde_json::Value, t: Duration) {
+        let response = h.request("engine.execute", json!({"command":command,"params":params}), t);
+        assert_eq!(response["ok"], true, "{command}: {response}");
+        settle_review_grid(h, t, ViewMode::PhotoGrid);
+    }
+
+    fn date_scope(h: &mut Headless, before: &serde_json::Value, selection: &lightcraft_engine::Selection, ids: &[PhotoId]) {
+        let after = h.app.run("library.state", json!({})).unwrap();
+        for key in ["source", "libraryFolder", "filter", "sort", "selection", "visibleCount", "undo", "redo"] {
+            assert_eq!(before[key], after[key], "date navigation changed {key}");
+        }
+        assert_eq!(&h.app.session.selection, selection);
+        assert_eq!(h.app.session.visible_shared().1.as_ref(), ids);
+    }
+
+    fn date_wheel_and_stale_source(h: &mut Headless, t: Duration, ids: &[PhotoId], active: PhotoId) {
+        let clip = review_grid_clip(h);
+        let initial_scroll = h.app.grid_scroll.unwrap();
+        let center = clip.center();
+        let r = h.request("ui.move", json!({"x":center.x,"y":center.y}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy":-1800.0,"source":"trackpad","unit":"point"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(h, t, ViewMode::PhotoGrid);
+        assert!(h.app.grid_scroll.unwrap() > initial_scroll + 700.0, "fresh wheel owns the viewport after date jump");
+        let wheel_anchor = painted_review_anchor(h, ids);
+        assert!(!review_grid_contains(h, active));
+        assert_review_anchor_stays_idle(h, ids, wheel_anchor);
+
+        // Press a genuine month choice without releasing, then change the
+        // source while held. The source still has >4096 visible records and
+        // the old month still exists, so presence alone cannot authorize it.
+        date_click(h, "grid:jump-date", t);
+        let old = crate::control::widget_hit(&h.app, "grid:jump-date:2010-03").expect("actual stale month choice");
+        let pos = old.interact_rect.center();
+        assert!(crate::control::widget_target_visible(&h.view.ctx, Some(old), pos));
+        let pointer = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.events.extend([egui::Event::PointerMoved(pos), pointer(true)]);
+        h.step();
+        h.app.run("library.source", json!({"kind":"notCulled"})).unwrap();
+        settle_review_grid(h, t, ViewMode::PhotoGrid);
+        assert!(crate::control::widget_hit(&h.app, "grid:jump-date:2010-03").is_none(), "source drift must dismiss old choices");
+        let (_, current) = h.app.session.visible_shared();
+        assert_eq!(current.len(), 4998);
+        let before = h.app.run("library.state", json!({})).unwrap();
+        let selection = h.app.session.selection.clone();
+        let anchor = painted_review_anchor(h, &current);
+        h.events.extend([egui::Event::PointerMoved(pos), pointer(false)]);
+        h.step();
+        settle_review_grid(h, t, ViewMode::PhotoGrid);
+        date_scope(h, &before, &selection, &current);
+        assert_review_anchor_stays_idle(h, &current, anchor);
+    }
+
+    #[test]
+    fn virtual_date_destination_is_nonfiltering_and_survives_review() {
+        use lightcraft_catalog::{ColorLabel, Flag};
+        let mut h = fixture(5000);
+        let t = Duration::from_secs(30);
+        let r = h.request("ui.set", json!({"thumbSize":480.0,"leftPanel":false,"right":"none"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        date_command(&mut h, "view.photoGrid", json!({}), t);
+        date_command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}), t);
+        let (_, ids) = h.app.session.visible_shared();
+        assert_eq!(ids.len(), 5000);
+        let active = ids[0];
+        let target_rank = ids.iter().position(|&id| h.app.session.catalog.date_group(id, SortKey::CaptureDate, GroupBy::Month) == "2010-01").unwrap();
+        let target = ids[target_rank];
+        assert!(target_rank > 2500 && target_rank < 3500, "far virtual section: {target_rank}");
+        h.app
+            .session
+            .commit(
+                "Preexisting date navigation marks",
+                Op::Batch {
+                    ops: vec![
+                        Op::SetFlag { id: ids[10], flag: Flag::Pick },
+                        Op::SetFlag { id: active, flag: Flag::Reject },
+                        Op::SetRating { id: active, rating: 3 },
+                        Op::SetLabel { id: active, label: Some(ColorLabel::Blue) },
+                    ],
+                },
+            )
+            .unwrap();
+        date_command(&mut h, "library.select", json!({"ids":[active.0,ids[1].0],"active":active.0}), t);
+        let selection = h.app.session.selection.clone();
+        let library = h.app.run("library.state", json!({})).unwrap();
+        let marks = review_marks(&h);
+        let clip = review_grid_clip(&h);
+        assert!(review_grid_contains(&h, active));
+        assert!(!review_grid_contains(&h, target));
+        let old_scroll = h.app.grid_scroll.unwrap();
+        let reads = h.app.caches.grid_stats.photos_read;
+        date_click(&mut h, "grid:jump-date", t);
+        date_click(&mut h, "grid:jump-date:2010-01", t);
+        assert!(crate::control::widget_hit(&h.app, "grid:jump-date:2010-01").is_none());
+        assert!(h.app.grid_scroll.unwrap() > old_scroll + 10_000.0);
+        assert!(review_grid_contains(&h, target), "exact first ranked January card must intersect the painted viewport");
+        assert!(!review_grid_contains(&h, active), "date navigation must not follow the selected card");
+        let y = cell(&h, target).unwrap().top() - review_grid_clip(&h).top();
+        assert!((-1.0..=100.0).contains(&y), "destination should begin near viewport top: {y}");
+        assert!((review_grid_clip(&h).size() - clip.size()).length() <= 1.0);
+        assert!(h.app.caches.grid_stats.photos_read - reads < 5000, "far jump must measure sections, not rebuild full layout");
+        date_scope(&mut h, &library, &selection, &ids);
+        assert_eq!(review_marks(&h), marks);
+
+        let before = painted_review_anchor(&h, &ids);
+        assert_review_anchor_stays_idle(&mut h, &ids, before);
+        let go = enter_review_at(&mut h, t, ids.len(), ids[ids.len() / 3], &selection);
+        return_review_to_grid(&mut h, t, false);
+        settle_review_grid(&mut h, t, ViewMode::PhotoGrid);
+        assert_review_run_and_library_state(&mut h, &library, &go);
+        date_scope(&mut h, &library, &selection, &ids);
+        assert!(review_grid_contains(&h, target));
+        assert!(!review_grid_contains(&h, active));
+        assert_review_anchor_stays_idle(&mut h, &ids, before);
+        date_wheel_and_stale_source(&mut h, t, &ids, active);
+        assert_eq!(review_marks(&h), marks, "neither jump, Review nor stale input changes physical marks");
+    }
+
     /// Full real UI measurement, intentionally ignored for normal CI: this allocates one
     /// million synthetic catalog records and reports measured frame time, never a claimed budget.
     #[test]
