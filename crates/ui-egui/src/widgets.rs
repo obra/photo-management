@@ -1148,8 +1148,13 @@ pub(crate) fn screen_reader_name(ctx: &egui::Context, id: egui::Id, name: &str) 
 /// laid out differently. The node gets the `Ui`'s area as its bounds, so a screen reader's cursor
 /// lands on the part and not on an empty spot.
 pub(crate) fn announce_region(ui: &Ui, role: egui::accesskit::Role, name: impl Into<String>) {
+    announce_region_at(ui, role, name, ui.max_rect());
+}
+
+/// Absolute SDK controls may have a zero-width flow region. Use the real
+/// enclosing panel rectangle on the same accessibility node in that case.
+pub(crate) fn announce_region_at(ui: &Ui, role: egui::accesskit::Role, name: impl Into<String>, r: Rect) {
     let name = name.into();
-    let r = ui.max_rect();
     ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
         node.set_role(role);
         node.set_label(name);

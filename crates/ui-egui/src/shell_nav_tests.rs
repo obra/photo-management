@@ -57,8 +57,10 @@ fn workspace_switcher_actual_geometry_and_accesskit() {
                 assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
                 let rect = crate::control::widget_rect(&h.app, name).unwrap();
                 assert!(
-                    bar.x0 <= f64::from(rect.left()) && bar.x1 >= f64::from(rect.right())
-                        && bar.y0 <= f64::from(rect.top()) && bar.y1 >= f64::from(rect.bottom()),
+                    bar.x0 <= f64::from(rect.left())
+                        && bar.x1 >= f64::from(rect.right())
+                        && bar.y0 <= f64::from(rect.top())
+                        && bar.y1 >= f64::from(rect.bottom()),
                     "{name} {rect:?} outside real toolbar {bar:?}"
                 );
                 let hit = crate::control::widget_hit(&h.app, name).unwrap();

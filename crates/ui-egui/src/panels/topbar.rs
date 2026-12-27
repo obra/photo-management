@@ -174,7 +174,7 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 if app.integrated_titlebar && title_pointer_covered(ui.ctx(), bar) {
                     ui.disable();
                 }
-                crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"));
+                crate::widgets::announce_region_at(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"), full);
                 let mut row = Row::new(ui, full);
                 // These are the existing actual sidebar and Back commands,
                 // not second task selectors. Forward was a disabled placeholder.
