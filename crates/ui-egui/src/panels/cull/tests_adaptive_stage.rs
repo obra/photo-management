@@ -85,7 +85,13 @@ fn assert_group_rail(h: &Headless, shown: &[PhotoId], hidden: usize) {
     actual.sort_unstable();
     assert_eq!(actual, shown);
     let scope = format!("{} shown · {hidden} hidden", shown.len());
-    assert!(h.painted_text().iter().any(|t| t.contains(&scope)), "scope must remain visible even with one shown frame");
+    let text = h.painted_text();
+    if h.size.x >= 1320.0 && h.size.y >= 840.0 && hidden > 0 && h.app.cull_view.mode == Mode::Stage {
+        assert!(text.iter().any(|v| v == &format!("{} shown", shown.len())) && text.iter().any(|v| v == &format!("{hidden} hidden")));
+        assert!(access_contains(h, &scope));
+    } else {
+        assert!(text.iter().any(|t| t.contains(&scope)), "scope must remain visible even with one shown frame");
+    }
     let stage = rect(h, "cull:stage");
     let mut previous: Option<egui::Rect> = None;
     for id in shown {
@@ -446,7 +452,19 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     // must not consume a second photographic strip in grouped Stage.
     for name in ["cull:previous-stop", "cull:next-stop", "cull:scope", "cull:auto"] {
         let nav = real_worktable_hit(h, name);
-        assert!(nav.top() >= keep.bottom() - 1.0, "navigation belongs in the progress row below Keep: {name} {nav:?}");
+        if h.size.x >= 1320.0 && h.size.y >= 840.0 {
+            assert!(
+                nav.top() >= stage.bottom() && nav.bottom() <= keep.top() - 1.0,
+                "wide navigation belongs beside the strip above the decision band: {name} {nav:?}"
+            );
+            if name == "cull:scope" {
+                assert!(nav.right() <= cards[0].left(), "wide scope must occupy the left matte");
+            } else {
+                assert!(nav.left() >= cards.last().unwrap().right(), "wide group controls must occupy the right matte");
+            }
+        } else {
+            assert!(nav.top() >= keep.bottom() - 1.0, "compact navigation stays below Keep: {name} {nav:?}");
+        }
         assert!(cards.iter().all(|card| !nav.intersects(*card)), "group navigator overlaps a sibling: {nav:?}");
     }
     for name in ["cull:skip", "cull:undo", "cull:reads-toggle"] {
@@ -456,7 +474,16 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     let groups: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id.starts_with("cull:stop:")).collect();
     assert!(groups.len() <= 1 && groups.iter().all(|(_, r)| r.height() < 44.0), "a second stop-thumbnail strip remains: {groups:?}");
     let scope = format!("{} shown · {hidden} hidden", shown.len());
-    assert!(h.painted_text().iter().any(|text| text.contains(&scope)), "exact group visibility is still painted");
+    let text = h.painted_text();
+    if h.size.x >= 1320.0 && h.size.y >= 840.0 && hidden > 0 {
+        let count = format!("{hidden} hidden");
+        assert!(
+            text.iter().any(|v| v == &format!("{} shown", shown.len())) && text.iter().any(|v| v == &count),
+            "real wide hidden card supplies the omitted count without duplicate prose"
+        );
+    } else {
+        assert!(text.iter().any(|v| v.contains(&scope)), "exact group visibility is still painted");
+    }
     assert!(access_contains(h, &scope), "exact group scope remains accessible");
 }
 

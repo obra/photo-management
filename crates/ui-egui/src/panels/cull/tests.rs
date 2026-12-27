@@ -730,10 +730,16 @@ fn assert_compact_stop_navigation(one: &Headless) {
     }
     let stop = dock_control_rect(one, "cull:stop:1");
     let scope = dock_control_rect(one, "cull:scope");
-    assert!(
-        stop.height() < 44.0 && (stop.center().y - scope.center().y).abs() <= 10.0,
-        "single stop must be a compact navigator in the progress row: {stop:?}, {scope:?}"
-    );
+    assert!(stop.height() < 44.0);
+    if one.size.x >= 1320.0 && one.size.y >= 840.0 {
+        let keep = dock_control_rect(one, "cull:keep");
+        assert!(
+            scope.left() < one.size.x / 4.0 && stop.right() > one.size.x * 0.75 && stop.bottom() < keep.top() && scope.bottom() < keep.top(),
+            "wide group and scope belong in opposite mattes above the decision band"
+        );
+    } else {
+        assert!((stop.center().y - scope.center().y).abs() <= 10.0, "compact single stop navigator stays in the progress row: {stop:?}, {scope:?}");
+    }
     let (_, selected) = access_node(one, "cull:stop:1");
     assert_eq!(selected.role(), Role::ListItem);
     assert_eq!(selected.is_selected(), Some(true));

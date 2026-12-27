@@ -198,6 +198,58 @@ pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Fr
         egui::StrokeKind::Inside,
     );
 }
+/// The wide contact sheet keeps photons clear: the same genuine thumbnail is
+/// fitted, with its exact ordinal and decision/rating on an external caption.
+pub(super) fn worktable_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Frame, selected: bool, standing: Option<f32>) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(area, 6.0, if selected { t.cell_selected } else { t.canvas });
+    let image = Rect::from_min_size(area.left_top() + vec2(4.0, 4.0), vec2(area.width() - 8.0, 71.0));
+    let _ = draw(app, ui, PhotoId(frame.id), image, 256, false);
+    if let Some(score) = standing {
+        // Measurements remain distinct from stored decisions. The band is
+        // outside the picture; no unmeasured score is invented.
+        let score = score.clamp(0.0, 1.0);
+        let tint = if score >= 0.5 {
+            t.photo_caution.lerp_to_gamma(t.photo_include, (score - 0.5) * 2.0)
+        } else {
+            t.photo_reject.lerp_to_gamma(t.photo_caution, score * 2.0)
+        };
+        let y = image.bottom() + 2.0;
+        ui.painter().rect_filled(Rect::from_min_size(pos2(image.left(), y), vec2(image.width(), 2.0)), 1.0, tint);
+    }
+    let baseline = area.bottom() - 2.0;
+    ui.painter().text(
+        pos2(image.left(), baseline),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{:02}", frame.index + 1),
+        egui::FontId::proportional(11.0),
+        t.text_label,
+    );
+    let (decision, color) = match frame.mark {
+        Mark::Pick => (tr("Picked"), t.text),
+        Mark::Reject => (tr("Rejected"), t.text),
+        Mark::None if frame.skipped => (tr("Skipped"), t.text_label),
+        Mark::None => (tr("Open"), t.text_label),
+    };
+    // The spoken name/hover on the real card retains full decision and
+    // rating even when long localized captions need a smaller text size.
+    let caption = if frame.stars > 0 { format!("{decision} {}★", frame.stars) } else { decision.to_owned() };
+    let max = image.width() - 23.0;
+    let mut size = 10.0;
+    let mut galley = ui.painter().layout_no_wrap(caption.clone(), egui::FontId::proportional(size), color);
+    if galley.size().x > max {
+        size = 9.0;
+        galley = ui.painter().layout_no_wrap(caption, egui::FontId::proportional(size), color);
+    }
+    let caption_rect = Rect::from_min_max(pos2(image.left() + 23.0, image.bottom() + 4.0), pos2(image.right(), baseline));
+    ui.painter().with_clip_rect(caption_rect).galley(pos2(image.right() - galley.size().x, baseline - galley.size().y), galley, color);
+    ui.painter().rect_stroke(
+        area,
+        6.0,
+        egui::Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { super::selection_color(ui.ctx()) } else { t.divider }),
+        egui::StrokeKind::Inside,
+    );
+}
 pub(super) fn stop_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, id: Option<PhotoId>, index: usize, n: usize, selected: bool) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(area, 9.0, if selected { t.cell_selected } else { t.cell });
@@ -261,16 +313,20 @@ pub(super) fn board_image(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: R
     tile(app, ui, id, area, false)
 }
 pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
-    let t = Tokens::get(ui.ctx());
-    if s.target.photo == 0 {
-        ui.centered_and_justified(|ui| ui.label(tr("No shown photo. Change what is shown.")));
-        return;
-    }
     // The stage is intentionally only photograph; decision controls are
     // in the dock below, outside this clipped photo region.
     let side = if ui.available_width() < 600.0 { 10.0 } else { 16.0 };
     let vertical = if ui.ctx().content_rect().width() < 1200.0 { 8.0 } else { side };
     let area = ui.available_rect_before_wrap().shrink2(vec2(side, vertical));
+    stage_in(app, ui, s, area);
+}
+
+pub(super) fn stage_in(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect) {
+    let t = Tokens::get(ui.ctx());
+    if s.target.photo == 0 {
+        ui.centered_and_justified(|ui| ui.label(tr("No shown photo. Change what is shown.")));
+        return;
+    }
     let mode = app.cull_view.mode;
     let zoom = app.cull_view.zoom;
     let active_ready;

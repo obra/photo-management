@@ -234,6 +234,8 @@ struct KeepScope {
     rejects: usize,
     bracket_siblings: usize,
     was_rejected: bool,
+    also_kept: usize,
+    left_out: usize,
 }
 #[derive(Clone)]
 struct Frame {
@@ -278,6 +280,8 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         rejects: plan.reject.len(),
         bracket_siblings: plan.exposures.len(),
         was_rejected: plan.was_rejected,
+        also_kept: plan.also_kept.len(),
+        left_out: plan.left_out.len(),
     });
     Some(Snapshot {
         target: Target { generation: app.session.library_generation(), run: cull.serial, photo },
@@ -640,8 +644,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::same(8));
-    let header_height = 46.0 + if s.save_problem.is_some() { 22.0 } else { 0.0 } + if s.stack_updates_ready { 36.0 } else { 0.0 };
-    egui::Panel::top("cull-header").exact_size(header_height).frame(frame).show(ui, |ui| header(app, ui, &s));
+    let wide_layout = wide_worktable(ui, grouped_stage(app, &s));
+    let header_height = if wide_layout { 42.0 } else { 46.0 };
+    let header_height = header_height + if s.save_problem.is_some() { 22.0 } else { 0.0 } + if s.stack_updates_ready { 36.0 } else { 0.0 };
+    let header_frame = if wide_layout { frame.inner_margin(egui::Margin::same(6)) } else { frame };
+    egui::Panel::top("cull-header").exact_size(header_height).frame(header_frame).show(ui, |ui| header(app, ui, &s));
     if matches!(app.cull_view.mode, Mode::Start | Mode::End | Mode::Backlog) {
         match app.cull_view.mode {
             Mode::Start => start_card(app, ui, &s),
@@ -662,24 +669,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
             }
             app.cull_view.reads_grouped = grouped;
         }
-        let base_dock = if grouped {
-            grouped_dock_height(ui.available_width()) + if app.cull_view.hints || app.cull_view.message.is_some() { 26.0 } else { 0.0 }
-        } else if app.cull_view.hints || app.cull_view.message.is_some() {
-            158.0
-        } else {
-            132.0
-        };
-        // Only a paired exposure adds a dock row. Budget its actual small-text
-        // height and the inter-row gap rather than clipping the progress/actions.
-        let companion_row = if companion_decisions(app, PhotoId(s.target.photo)).is_some() {
-            ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0
-        } else {
-            0.0
-        };
-        // With one total stop, the compact navigator lives in the progress
-        // row. No second thumbnail of the already staged exposure is needed.
-        let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
-        egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row - stop_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
+        let wide = wide_layout && grouped;
+        stage_bottom(app, ui, &s, grouped, wide, frame);
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
         // windows, reducing the actual canvas to roughly half the window.
@@ -696,7 +687,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
             if grouped {
-                grouped_worktable(app, ui, &s);
+                grouped_worktable(app, ui, &s, wide);
             } else {
                 pictures::stage(app, ui, &s);
             }
@@ -704,6 +695,39 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     app.cull_view.textures.finish();
     app.renderer.evict_thumbs(&Default::default());
+}
+
+fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, grouped: bool, wide: bool, frame: egui::Frame) {
+    let t = Tokens::get(ui.ctx());
+    let base_dock = if grouped {
+        if wide {
+            190.0 + 26.0 * (usize::from(app.cull_view.hints) + usize::from(app.cull_view.message.is_some())) as f32
+        } else {
+            grouped_dock_height(ui.available_width()) + if app.cull_view.hints || app.cull_view.message.is_some() { 26.0 } else { 0.0 }
+        }
+    } else if app.cull_view.hints || app.cull_view.message.is_some() {
+        158.0
+    } else {
+        132.0
+    };
+    // Only a paired exposure adds a dock row. Budget its actual small-text
+    // height and the inter-row gap rather than clipping the progress/actions.
+    let companion_row =
+        if companion_decisions(app, PhotoId(s.target.photo)).is_some() { ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0 } else { 0.0 };
+    // With one total stop, the compact navigator lives in the progress
+    // row. No second thumbnail of the already staged exposure is needed.
+    let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
+    let bottom_frame = if wide { egui::Frame::NONE.fill(t.canvas) } else { frame };
+    egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row - stop_row).show_separator_line(!wide).frame(bottom_frame).show(
+        ui,
+        |ui| {
+            if wide {
+                wide_grouped_bottom(app, ui, s);
+            } else {
+                bottom(app, ui, s);
+            }
+        },
+    );
 }
 
 fn release_pointer_focus(response: &egui::Response) -> &egui::Response {
@@ -737,6 +761,10 @@ fn named_control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, na
 }
 
 fn named_control_height(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, name: Option<&str>, height: f32) -> bool {
+    let width = if primary { 122.0 } else { 36.0 };
+    named_control_size(ui, id, text, tip, primary, name, vec2(width, height))
+}
+fn named_control_size(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, name: Option<&str>, size: egui::Vec2) -> bool {
     let t = Tokens::get(ui.ctx());
     let (fill, ink, stroke) = if primary {
         let (selection, ink) = selection_colors(t, ui.visuals().dark_mode);
@@ -744,11 +772,7 @@ fn named_control_height(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: b
     } else {
         (t.cell, t.text, egui::Stroke::new(1.0, t.divider))
     };
-    let button = egui::Button::new(RichText::new(text).size(13.0).color(ink).strong())
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(6.0)
-        .min_size(vec2(if primary { 122.0 } else { 36.0 }, height));
+    let button = egui::Button::new(RichText::new(text).size(13.0).color(ink).strong()).fill(fill).stroke(stroke).corner_radius(6.0).min_size(size);
     let response = ui.add(button).on_hover_text(tr(tip));
     if let Some(name) = name {
         crate::widgets::screen_reader_name(ui.ctx(), response.id, name);
@@ -1048,7 +1072,7 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     scroll.show_rows(ui, height, s.frames.len(), |ui, range| {
         for frame in &s.frames[range] {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
-            sibling_cell(app, ui, s, frame, rect, resp);
+            sibling_cell(app, ui, s, frame, rect, resp, false);
         }
     });
 }
@@ -1056,6 +1080,11 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
 /// separate rail or run-representative thumbnail carousel is needed.
 fn grouped_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
     app.cull_view.mode == Mode::Stage && !solitary_stage(app, s) && s.target.photo != 0
+}
+
+/// Tall and roomy Review alone uses the separate contact/action bands.
+fn wide_worktable(ui: &Ui, grouped: bool) -> bool {
+    grouped && ui.available_width() >= 1320.0 && ui.ctx().content_rect().height() >= 840.0
 }
 
 fn grouped_strip_height(width: f32) -> f32 {
@@ -1072,14 +1101,22 @@ fn grouped_dock_height(width: f32) -> f32 {
 /// The drawer lives inside the worktable's right matte, not an outside
 /// right panel that shifts the center. If the image needs the horizontal
 /// space (wide photos/smaller viewports), reserve matching side gutters.
-fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool) {
     let available = ui.available_rect_before_wrap();
     let read_width = if available.width() >= 1200.0 { 244.0 } else { 200.0 };
     let show_reads = app.cull_view.reads && available.width() > 2.0 * read_width + 240.0;
     let photo = if show_reads { available.shrink2(vec2(read_width, 0.0)) } else { available };
     let mut stage = ui.new_child(egui::UiBuilder::new().id_salt("grouped-stage").max_rect(photo));
     stage.shrink_clip_rect(photo);
-    pictures::stage(app, &mut stage, s);
+    if wide {
+        // The 42-point header and 190-point lower bands reserve the
+        // reference at a tall desktop size. Fit, never crop, inside
+        // this live region, including the real extra status reserves.
+        let area = egui::Rect::from_min_max(photo.left_top() + vec2(16.0, 3.0), photo.right_bottom() - vec2(16.0, 8.0));
+        pictures::stage_in(app, &mut stage, s, area);
+    } else {
+        pictures::stage(app, &mut stage, s);
+    }
     if show_reads {
         let drawer = egui::Rect::from_min_max(egui::pos2(available.right() - read_width, available.top()), available.right_bottom());
         let t = Tokens::get(ui.ctx());
@@ -1092,7 +1129,7 @@ fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     }
 }
 
-fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Frame, rect: egui::Rect, resp: egui::Response) {
+fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Frame, rect: egui::Rect, resp: egui::Response, wide: bool) {
     let selected = frame.id == s.target.photo;
     let standing = app
         .cull_view
@@ -1107,7 +1144,11 @@ fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Fram
         .and_then(|v| v.frames.get(frame.index))
         .and_then(|f| f.standing)
         .filter(|v| v.is_finite());
-    pictures::rail_tile(app, ui, rect, frame, selected, standing);
+    if wide {
+        pictures::worktable_tile(app, ui, rect, frame, selected, standing);
+    } else {
+        pictures::rail_tile(app, ui, rect, frame, selected, standing);
+    }
     let decision = tr(frame_decision(frame));
     let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
     if frame.best {
@@ -1126,34 +1167,34 @@ fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Fram
 /// Scope is independent from frame count. Paint only actual shown exposure
 /// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
 /// a continuous contact strip, not a second collection of run stops.
-fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool) {
     let width = ui.available_width();
-    let height = grouped_strip_height(width);
+    let height = if wide { 108.0 } else { grouped_strip_height(width) };
     let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
-    let t = Tokens::get(ui.ctx());
-    let scope_width = (width * 0.20).min(152.0);
+    let cell_width = if wide {
+        114.0
+    } else if width >= 1200.0 {
+        100.0
+    } else {
+        90.0
+    };
+    let gap = if wide { 10.0 } else { 5.0 };
+    let hidden_card = wide && s.hidden > 0;
+    let cells = s.frames.len() + usize::from(hidden_card);
+    let content_width = cells as f32 * (cell_width + gap) - gap;
+    // Use the matte for progress and exact scope; preserve nine actual
+    // normal siblings at 1440 and a continuous scrollbar for longer groups.
+    let scope_width = if wide { ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0) } else { (width * 0.20).min(152.0) };
     let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
-    let cell_width = if width >= 1200.0 { 100.0 } else { 90.0 };
-    let gap = 5.0;
-    let content_width = s.frames.len() as f32 * (cell_width + gap) - gap;
     let available = (width - 2.0 * (scope_width + gap)).max(1.0);
     let fit_width = content_width.max(1.0).min(available);
     let overflow = content_width > available;
     let strip_rect = egui::Rect::from_center_size(row.center(), vec2(fit_width, height));
-    let mut scope = ui.new_child(egui::UiBuilder::new().id_salt("grouped-scope").max_rect(scope_rect));
-    scope.shrink_clip_rect(scope_rect);
-    scope.spacing_mut().item_spacing.y = 1.0;
-    let label = format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
-    scope.label(RichText::new(label).small().strong().color(t.text_label));
-    if s.bracket {
-        scope.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
-    } else if s.why == Why::Burst {
-        let explanation = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
-        let response = scope.label(RichText::new(tr("Inferred time group")).small().color(t.text_label)).on_hover_text(explanation);
-        crate::widgets::screen_reader_name(scope.ctx(), response.id, explanation);
-    }
-    if overflow {
-        scope.label(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label));
+    if wide {
+        wide_progress(app, ui, s, scope_rect, overflow);
+        wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
+    } else {
+        compact_strip_scope(ui, s, scope_rect, overflow);
     }
     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("grouped-siblings").max_rect(strip_rect));
     strip.shrink_clip_rect(strip_rect);
@@ -1183,17 +1224,39 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         }
     }
     scroll.show_viewport(&mut strip, |ui, vp| {
-        let cell_height = if overflow { height - 12.0 } else { height };
+        let cell_height = if wide || overflow { height - 12.0 } else { height };
         let (content, _) = ui.allocate_exact_size(vec2(content_width.max(1.0), cell_height), egui::Sense::hover());
         let advance = cell_width + gap;
         let first = (vp.left() / advance).floor().max(0.0) as usize;
-        let last = ((vp.right() / advance).ceil().max(0.0) as usize).min(s.frames.len());
+        let last = ((vp.right() / advance).ceil().max(0.0) as usize).min(cells);
         for (i, frame) in s.frames.iter().enumerate().take(last).skip(first) {
             let rect = egui::Rect::from_min_size(content.left_top() + vec2(i as f32 * advance, 0.0), vec2(cell_width, cell_height));
             let resp = ui.interact(rect, ui.scope_id().with(("cull-frame", frame.id)), egui::Sense::click());
-            sibling_cell(app, ui, s, frame, rect, resp);
+            sibling_cell(app, ui, s, frame, rect, resp, wide);
+        }
+        if hidden_card && first <= s.frames.len() && last > s.frames.len() {
+            let rect = egui::Rect::from_min_size(content.left_top() + vec2(s.frames.len() as f32 * advance, 0.0), vec2(cell_width, cell_height));
+            hidden_scope_card(ui, s, rect);
         }
     });
+}
+fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overflow: bool) {
+    let t = Tokens::get(ui.ctx());
+    let mut scope = ui.new_child(egui::UiBuilder::new().id_salt("grouped-scope").max_rect(scope_rect));
+    scope.shrink_clip_rect(scope_rect);
+    scope.spacing_mut().item_spacing.y = 1.0;
+    let label = format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
+    scope.label(RichText::new(label).small().strong().color(t.text_label));
+    if s.bracket {
+        scope.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    } else if s.why == Why::Burst {
+        let explanation = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
+        let response = scope.label(RichText::new(tr("Inferred time group")).small().color(t.text_label)).on_hover_text(explanation);
+        crate::widgets::screen_reader_name(scope.ctx(), response.id, explanation);
+    }
+    if overflow {
+        scope.label(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label));
+    }
 }
 fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let current = s.pos.stop.saturating_sub(1);
@@ -1233,10 +1296,20 @@ fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     if named_control(ui, "previous-stop", "‹", "Previous stop (Left)", false, Some(tr("Previous stop"))) {
         action(app, "cull.previousStop", json!({}));
     }
+    current_stop_control(app, ui, s, false);
+    if named_control(ui, "next-stop", "›", "Next stop (Right)", false, Some(tr("Next stop"))) {
+        action(app, "cull.nextStop", json!({}));
+    }
+}
+fn current_stop_control(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool) {
     let current = s.pos.stop.saturating_sub(1);
     let n = app.session.cull_run.as_ref().map_or(0, |c| c.run().stops().frames(current).len());
     let t = Tokens::get(ui.ctx());
-    let label = format!("{} {}/{}", tr("Stop"), s.pos.stop, s.pos.stops);
+    let label = if wide {
+        format!("{} {} {} {}", tr("Group"), s.pos.stop, tr("of"), s.pos.stops)
+    } else {
+        format!("{} {}/{}", tr("Stop"), s.pos.stop, s.pos.stops)
+    };
     let spoken = format!("{} {} · {n} {}", tr("Stop"), s.pos.stop, tr(if n == 1 { "photo" } else { "photos" }));
     let response = ui.add(
         egui::Button::new(RichText::new(label).size(12.0).strong().color(t.text))
@@ -1249,9 +1322,6 @@ fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     crate::widgets::register_response(format!("cull:stop:{}", s.pos.stop), response.rect, &response);
     if release_pointer_focus(&response.on_hover_text(spoken)).clicked() {
         action(app, "cull.go", json!({"stop":current}));
-    }
-    if named_control(ui, "next-stop", "›", "Next stop (Right)", false, Some(tr("Next stop"))) {
-        action(app, "cull.nextStop", json!({}));
     }
 }
 
@@ -1423,17 +1493,11 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let one_stop = s.pos.stops == 1;
     let solitary = solitary_stage(app, s);
     if grouped {
-        sibling_strip(app, ui, s);
+        sibling_strip(app, ui, s, false);
     } else if !one_stop {
         stop_strip(app, ui, s);
     }
-    if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
-        let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
-        let response = ui
-            .label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label }))
-            .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
-        crate::widgets::register_response("cull:companions", response.rect, &response);
-    }
+    companion_line(app, ui, s);
     ui.horizontal(|ui| {
         let (label, name) = keep_words(app, s);
         if named_control_height(ui, "keep", &label, &name, true, Some(&name), if grouped { 40.0 } else { 30.0 }) {
@@ -1505,25 +1569,215 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     if let Some(status) = app.cull_view.message.as_deref().filter(|_| !roomy) {
         ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
     } else if app.cull_view.hints {
-        ui.horizontal(|ui| {
-            for (id, label) in [
-                ("cullView.previousStop", "Previous"),
-                ("cullView.nextStop", "Next stop"),
-                ("cullView.previousFrame", "Up"),
-                ("cullView.nextFrame", "Down"),
-                ("cullView.grid", "Stack grid"),
-                ("cullView.ab", "Side by side"),
-                ("cullView.reads", "Reads"),
-                ("cullView.hints", "Keys"),
-            ] {
-                let key = shortcut(app, id);
-                if !key.is_empty() && ui.available_width() > 64.0 {
-                    let r = ui.add(egui::Button::new(RichText::new(format!("{key}  {}", tr(label))).size(11.0).color(t.text_label)).frame(false));
-                    if release_pointer_focus(&r).clicked() {
-                        let _ = keys::run(app, id);
-                    }
+        key_hints_line(app, ui);
+    }
+}
+fn companion_line(app: &LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let t = Tokens::get(ui.ctx());
+    if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
+        let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
+        let response = ui
+            .label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label }))
+            .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
+        crate::widgets::register_response("cull:companions", response.rect, &response);
+    }
+}
+fn key_hints_line(app: &mut LightcraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        for (id, label) in [
+            ("cullView.previousStop", "Previous"),
+            ("cullView.nextStop", "Next stop"),
+            ("cullView.previousFrame", "Up"),
+            ("cullView.nextFrame", "Down"),
+            ("cullView.grid", "Stack grid"),
+            ("cullView.ab", "Side by side"),
+            ("cullView.reads", "Reads"),
+            ("cullView.hints", "Keys"),
+        ] {
+            let key = shortcut(app, id);
+            if !key.is_empty() && ui.available_width() > 64.0 {
+                let r = ui.add(egui::Button::new(RichText::new(format!("{key}  {}", tr(label))).size(11.0).color(t.text_label)).frame(false));
+                if release_pointer_focus(&r).clicked() {
+                    let _ = keys::run(app, id);
                 }
             }
-        });
+        }
+    });
+}
+
+fn wide_child(ui: &mut Ui, id: &'static str, rect: egui::Rect, layout: egui::Layout) -> Ui {
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(layout));
+    child.shrink_clip_rect(rect);
+    child
+}
+
+fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui::Rect, overflow: bool) {
+    let t = Tokens::get(ui.ctx());
+    let left = area.left() + 24.0;
+    let width = (area.width() - 32.0).max(1.0);
+    let line = |offset, height| egui::Rect::from_min_size(egui::pos2(left, area.top() + offset), vec2(width, height));
+    let done = s.counts.picked + s.counts.rejected;
+    let progress = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
+    let pos = format!(
+        "{} / {} · {} {} / {} · {} {} / {}",
+        s.pos.photo,
+        s.pos.photos,
+        tr("Stop"),
+        s.pos.stop,
+        s.pos.stops,
+        tr("Frame"),
+        s.pos.frame,
+        s.pos.frames
+    );
+    let decided = format!("{done}/{} {}", s.counts.photos, tr("decided"));
+    let mut count = wide_child(ui, "wide-count", line(12.0, 19.0), egui::Layout::top_down(egui::Align::Min));
+    let r = count.add(egui::Label::new(RichText::new(&decided).size(13.0).strong()).truncate()).on_hover_text(&pos);
+    crate::widgets::screen_reader_name(count.ctx(), r.id, &format!("{decided} · {pos}"));
+    let mut bar = wide_child(ui, "wide-progress", line(36.0, 5.0), egui::Layout::top_down(egui::Align::Min));
+    bar.add(egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_height(5.0).desired_width(width.min(152.0)).fill(selection_color(ui.ctx())));
+    let mut scope_text = wide_child(ui, "wide-scope-context", line(45.0, 28.0), egui::Layout::top_down(egui::Align::Min));
+    scope_text.spacing_mut().item_spacing.y = 0.0;
+    let label = format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
+    // A separate actual hidden-count card already says how many are omitted.
+    // Keep the exact accessible combined scope without repeating its count.
+    let visible = if s.hidden > 0 && !overflow { format!("{} {}", s.frames.len(), tr("shown")) } else { label.clone() };
+    let response = scope_text.add(egui::Label::new(RichText::new(visible).size(11.0).color(t.text_label)).truncate()).on_hover_text(&label);
+    crate::widgets::screen_reader_name(scope_text.ctx(), response.id, &label);
+    if s.bracket {
+        scope_text.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    } else if s.why == Why::Burst {
+        let explanation = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
+        let response = scope_text
+            .add(egui::Label::new(RichText::new(tr("Inferred time group")).small().color(t.text_label)).truncate())
+            .on_hover_text(explanation);
+        crate::widgets::screen_reader_name(scope_text.ctx(), response.id, explanation);
+    } else if overflow {
+        scope_text.add(
+            egui::Label::new(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label))
+                .truncate(),
+        );
     }
+    let mut scope = wide_child(ui, "wide-scope", line(76.0, 30.0), egui::Layout::left_to_right(egui::Align::Center));
+    let label = keyed(app, scope_name(s.scope), "cullView.scope");
+    if control(&mut scope, "scope", &label, "Change what is shown (S)", false) {
+        action(app, "cull.scope", json!({}));
+    }
+}
+
+fn wide_group_navigation(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui::Rect) {
+    let right = area.right() - 24.0;
+    let width = (area.width() - 32.0).max(1.0);
+    let row = |offset, height| egui::Rect::from_min_size(egui::pos2(right - width, area.top() + offset), vec2(width, height));
+    let mut group = wide_child(ui, "wide-current-group", row(1.0, 32.0), egui::Layout::right_to_left(egui::Align::Center));
+    current_stop_control(app, &mut group, s, true);
+    let navigation = egui::Rect::from_min_size(egui::pos2(area.right() - 103.0, area.top() + 36.0), vec2(79.0, 34.0));
+    let mut nav = wide_child(ui, "wide-group-arrows", navigation, egui::Layout::left_to_right(egui::Align::Center));
+    nav.spacing_mut().item_spacing.x = 6.0;
+    if named_control_size(&mut nav, "previous-stop", "‹", "Previous stop (Left)", false, Some(tr("Previous stop")), vec2(34.0, 34.0)) {
+        action(app, "cull.previousStop", json!({}));
+    }
+    if named_control_size(&mut nav, "next-stop", "›", "Next stop (Right)", false, Some(tr("Next stop")), vec2(34.0, 34.0)) {
+        action(app, "cull.nextStop", json!({}));
+    }
+    let mut auto = wide_child(ui, "wide-auto", row(76.0, 30.0), egui::Layout::right_to_left(egui::Align::Center));
+    let label = keyed(app, if s.auto { "Auto on" } else { "Auto off" }, "cullView.auto");
+    if control(&mut auto, "auto", &label, "Toggle auto-advance (A)", false) {
+        action(app, "cull.option", json!({"autoAdvance":!s.auto}));
+    }
+}
+
+fn hidden_scope_card(ui: &mut Ui, s: &Snapshot, rect: egui::Rect) {
+    let t = Tokens::get(ui.ctx());
+    ui.painter().rect_filled(rect, 6.0, t.cell);
+    ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, t.divider), egui::StrokeKind::Inside);
+    let inset = rect.shrink(5.0);
+    let mut card = wide_child(ui, "wide-hidden-card", inset, egui::Layout::top_down(egui::Align::Center));
+    card.add_space(20.0);
+    let label = format!("{} {}", s.hidden, tr("hidden"));
+    card.label(RichText::new(label).strong());
+    if s.keep_scope.is_some() {
+        card.label(RichText::new(tr("Left unchanged")).size(11.0).color(t.text_label));
+    }
+}
+
+fn wide_action(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str) {
+    let label = keyed(app, text, id);
+    if named_control_height(ui, id.trim_start_matches("cullView."), &label, text, false, None, 40.0) {
+        let _ = keys::run(app, id);
+    }
+}
+
+fn wide_keep_context(ui: &mut Ui, s: &Snapshot, rect: egui::Rect) {
+    let t = Tokens::get(ui.ctx());
+    let mut text = wide_child(ui, "wide-keep-context", rect, egui::Layout::top_down(egui::Align::Min));
+    if let Some(plan) = s.keep_scope {
+        let label = format!("{} {} · {} {}", plan.also_kept, tr("Already picked"), plan.left_out, tr("Left alone"));
+        text.add(egui::Label::new(RichText::new(&label).size(12.0).strong()).truncate()).on_hover_text(&label);
+    }
+    text.add(egui::Label::new(RichText::new(&s.frame_name).size(11.0).color(t.text_label)).truncate()).on_hover_text(format!(
+        "{} · {}",
+        s.frame_name,
+        tr("No files moved or deleted")
+    ));
+}
+
+fn wide_grouped_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let area = ui.available_rect_before_wrap();
+    let t = Tokens::get(ui.ctx());
+    let contact = egui::Rect::from_min_size(area.left_bottom() - vec2(0.0, 185.0), vec2(area.width(), 108.0));
+    // Honest warnings/hints use the additional reserved area above the band,
+    // rather than eating into the contact row or covering its actual hits.
+    let notice = egui::Rect::from_min_max(area.left_top() + vec2(24.0, 2.0), egui::pos2(area.right() - 24.0, contact.top() - 2.0));
+    if notice.is_positive() {
+        let mut notices = wide_child(ui, "wide-status", notice, egui::Layout::top_down(egui::Align::Min));
+        notices.spacing_mut().item_spacing.y = 2.0;
+        companion_line(app, &mut notices, s);
+        if let Some(status) = app.cull_view.message.as_deref() {
+            notices.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
+        }
+        if app.cull_view.hints {
+            key_hints_line(app, &mut notices);
+        }
+    }
+    let mut strip = wide_child(ui, "wide-contact", contact, egui::Layout::top_down(egui::Align::Min));
+    sibling_strip(app, &mut strip, s, true);
+    let divider = area.bottom() - 75.0;
+    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), divider), area.right_bottom()), 0.0, t.chrome);
+    ui.painter().hline(area.x_range(), divider, egui::Stroke::new(1.0, t.divider));
+    let action_row =
+        egui::Rect::from_min_max(egui::pos2(area.left() + 24.0, area.bottom() - 56.0), egui::pos2(area.right() - 24.0, area.bottom() - 16.0));
+    let keep_rect = egui::Rect::from_min_size(action_row.min, vec2(204.0, 40.0));
+    let mut keep = wide_child(ui, "wide-keep", keep_rect, egui::Layout::left_to_right(egui::Align::Center));
+    let (label, name) = keep_words(app, s);
+    if named_control_size(&mut keep, "keep", &label, &name, true, Some(&name), vec2(204.0, 40.0)) {
+        commit_return(app);
+    }
+    let context_width = ((area.width() - 1320.0) * 0.75 + 160.0).min(260.0);
+    let context = egui::Rect::from_min_size(keep_rect.right_top() + vec2(12.0, 1.0), vec2(context_width, 38.0));
+    wide_keep_context(ui, s, context);
+    let tools_rect = egui::Rect::from_min_max(egui::pos2(context.right() + 10.0, action_row.top()), action_row.max);
+    let mut tools = wide_child(ui, "wide-actions", tools_rect, egui::Layout::left_to_right(egui::Align::Center));
+    wide_action(app, &mut tools, "cullView.skip", "Skip");
+    wide_action(app, &mut tools, "cullView.pick", "Pick");
+    wide_action(app, &mut tools, "cullView.reject", "Reject");
+    wide_action(app, &mut tools, "cullView.clear", "Clear");
+    // These are also real More/keyboard routes when space is constrained.
+    if tools.available_width() > 390.0 {
+        wide_action(app, &mut tools, "cullView.compare", "Compare");
+        let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
+        wide_action(app, &mut tools, "cullView.zoom", zoom);
+    }
+    let label = keyed(app, "Reads", "cullView.reads");
+    let name = format!("{} · {}", tr("Technical reads"), tr(if app.cull_view.reads { "Open" } else { "Closed" }));
+    if named_control_height(&mut tools, "reads-toggle", &label, &name, false, Some(&name), 40.0) {
+        let _ = keys::run(app, "cullView.reads");
+    }
+    actions_menu(app, &mut tools, s);
+    tools.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui.available_width() >= 142.0 {
+            wide_action(app, ui, "cullView.hints", "Keys");
+        }
+        wide_action(app, ui, "cullView.undo", "Undo");
+    });
 }
