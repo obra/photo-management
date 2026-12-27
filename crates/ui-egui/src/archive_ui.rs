@@ -99,6 +99,7 @@ mod native {
         point: String,
         point_external: bool,
         point_result: Option<Value>,
+        restore_receipt: Option<Value>,
         restore_confirm: bool,
         pins: Option<Value>,
         pin: String,
@@ -145,6 +146,7 @@ mod native {
                 point: String::new(),
                 point_external: false,
                 point_result: None,
+                restore_receipt: None,
                 restore_confirm: false,
                 pins: None,
                 pin: String::new(),
@@ -454,6 +456,15 @@ mod native {
                 self.restore_confirm = false;
             }
             match app.run(id, params.clone()) {
+                Ok(result) if id == "library.restoreBackup" => {
+                    // A successful restore opens a new library generation. Drop
+                    // old reports, selected point and capabilities immediately,
+                    // but bind this informational receipt to the new generation.
+                    self.generation = None;
+                    self.follow(app.session.library_generation());
+                    self.tab = Tab::Backups;
+                    self.restore_receipt = Some(result);
+                }
                 Ok(result) => self.command_result(slot, id, &params, result),
                 Err(e) => {
                     self.error = Some(e);
@@ -853,6 +864,11 @@ mod native {
                     ui.label(format!("{}: {}", tr("Photos in result"), number(r, "photos")));
                     if r["verified"] == true {
                         ui.label(tr("Backup point verified."));
+                        if let Some(count) = r["pendingXmpInPoint"].as_u64() {
+                            ui.label(format!("{}: {count}", tr("Pending automatic XMP requests in this point")));
+                        }
+                        ui.label(tr("Historical automatic XMP requests from this point will not be replayed."));
+                        ui.label(tr("The source review cursor is not restored. Destination preferences remain in effect."));
                     }
                 }
                 check(
@@ -1019,6 +1035,18 @@ mod native {
         if let Some(error) = &state.error {
             ui.label(error);
         }
+        // Keep the informational receipt above the scroll area: after the old
+        // point disappears the previous scroll offset must not hide the result.
+        if state.tab == Tab::Backups
+            && let Some(receipt) = &state.restore_receipt
+        {
+            crate::widgets::announce_live(&ui.label(format!("{}: {}", tr("Restored catalog records"), number(receipt, "photos"))));
+            if let Some(count) = receipt["retiredPendingXmpFromPoint"].as_u64() {
+                crate::widgets::announce_live(&ui.label(format!("{}: {count}", tr("Retired pending automatic XMP requests from this point"))));
+            }
+            ui.label(tr("Historical requests from the restored point are not replayed. Review metadata before explicitly writing sidecars."));
+            ui.label(tr("The source review cursor is not restored. Destination preferences remain in effect."));
+        }
         let selected: Vec<_> = app.session.selection.ids.iter().map(|id| id.0).collect();
         // Use the measured dialog body, not a fixed 420pt viewport on a large window.
         // Compact windows still scroll; expose only the actual viewport geometry to tests.
@@ -1164,7 +1192,7 @@ mod native {
             let source = tmp.path().join("source");
             let destination = tmp.path().join("destination");
             let camera = tmp.path().join("receipt.png");
-            camera_fixture(&camera);
+            let _ = camera_fixture(&camera);
             let mut session = lightcraft_engine::Session::new().with_fs();
             session.open_library(&source, false).unwrap();
             session.execute("library.import", &json!({"paths":[camera],"mode":"add"})).unwrap();

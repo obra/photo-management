@@ -260,7 +260,8 @@ pub(crate) fn verify(directory: &Path, point: Option<&str>) -> Result<Value> {
     let (mut target, _lock) = open_target(directory, None, None, false)?;
     let point = select_point(&mut target, point)?;
     let catalog = Journal::open_point(&mut target, &point, &Arc::default())?;
-    Ok(json!({"point":point, "photos":catalog.len(), "verified":true, "catalogOnly":true}))
+    let pending_xmp = catalog.pending_xmp().count();
+    Ok(json!({"point":point, "photos":catalog.len(), "verified":true, "catalogOnly":true, "pendingXmpInPoint":pending_xmp}))
 }
 
 pub(crate) fn restore(s: &mut Session, directory: &Path, point: Option<&str>) -> Result<Value> {
@@ -269,8 +270,12 @@ pub(crate) fn restore(s: &mut Session, directory: &Path, point: Option<&str>) ->
     let (mut target, _lock) = open_target(directory, Some(&source), None, false)?;
     let point = select_point(&mut target, point)?;
     let catalog = Journal::open_point(&mut target, &point, &Arc::default())?;
+    // Count only pending requests in the exact selected point. Restore retires
+    // these generations; neither older tombstones nor the destination's own
+    // pre-switch XMP retry queue are part of this receipt.
+    let pending_xmp = catalog.pending_xmp().count();
     let photos = s.restore_backup_point(None, Some(catalog))?;
-    Ok(json!({"point":point, "photos":photos, "catalogOnly":true}))
+    Ok(json!({"point":point, "photos":photos, "catalogOnly":true, "retiredPendingXmpFromPoint":pending_xmp}))
 }
 
 #[cfg(test)]
@@ -312,7 +317,9 @@ mod tests {
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::Pick);
         let verified = s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap();
         assert_eq!(verified["verified"], true);
-        s.execute("library.restoreBackup", &json!({"directory":backup,"point":point,"confirm":true})).unwrap();
+        assert_eq!(verified["pendingXmpInPoint"], 0);
+        let restored = s.execute("library.restoreBackup", &json!({"directory":backup,"point":point,"confirm":true})).unwrap();
+        assert_eq!(restored["retiredPendingXmpFromPoint"], 0);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().flag, Flag::None);
         let points = s.execute("library.backupPoints", &json!({})).unwrap();
         let kept = points.as_array().unwrap().iter().find(|p| p["kept"] == true).unwrap()["name"].as_str().unwrap();

@@ -50,6 +50,13 @@ If macOS blocks the ad-hoc-signed app, do not bypass OS security controls. These
 describe the intended launch; actual native graphical startup of the autobuild artifacts
 has not yet been tested.
 
+A copy of a catalog directory is **not** isolated from the original photographs: its
+stored paths still refer to the original files and its preferences may retain an
+automatic XMP-writing opt-in. For a workflow trial use a fresh library and separate
+copies of a few photographs. To inspect a copied catalog, keep the real media offline
+or genuinely read-only initially; do not write sidecars or run cleanup on the only
+copy of an archive.
+
 ## Trigger and resources
 
 The workflow runs on a push to main or manual Actions dispatch in this repository

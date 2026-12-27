@@ -183,10 +183,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "library.backups", "Catalog Backups", [], None, "{directory} → [points]", always, |_,p| {
             Ok(json!(crate::archive::backup::backups(Path::new(string(p,"directory","library.backups")?))?))
         }),
-        cmd!(query "library.verifyBackup", "Verify Catalog Backup", [], None, "{directory, point?} → {verified, photos, catalogOnly}", always, |_,p| {
+        cmd!(query "library.verifyBackup", "Verify Catalog Backup", [], None, "{directory, point?} → {verified, photos, catalogOnly, pendingXmpInPoint}", always, |_,p| {
             crate::archive::backup::verify(Path::new(string(p,"directory","library.verifyBackup")?), optional(p,"point","library.verifyBackup")?)
         }),
-        cmd!(query "library.restoreBackup", "Restore Catalog Backup", [], None, "{directory, point?, confirm:true} → {photos, catalogOnly}", native, |s,p| {
+        cmd!(query "library.restoreBackup", "Restore Catalog Backup", [], None, "{directory, point?, confirm:true} → {photos, catalogOnly, retiredPendingXmpFromPoint}", native, |s,p| {
             confirm(p,"library.restoreBackup")?;
             crate::archive::backup::restore(s, Path::new(string(p,"directory","library.restoreBackup")?), optional(p,"point","library.restoreBackup")?)
         }),
