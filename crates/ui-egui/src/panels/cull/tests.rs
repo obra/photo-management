@@ -601,13 +601,74 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
     }
 }
 
+fn dock_control_rect(h: &Headless, name: &str) -> egui::Rect {
+    let rect = crate::control::widget_rect(&h.app, name).unwrap_or_else(|| panic!("missing {name}"));
+    let hit = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing real {name} response"));
+    let stage = h.app.canvas_rect.expect("actual reserved stage");
+    assert!(
+        rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
+        "{name}: {rect:?} stage {stage:?}"
+    );
+    assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "disabled or clipped {name}: {rect:?}, {:?}", hit.interact_rect);
+    rect
+}
+
+fn assert_compact_stop_navigation(one: &Headless) {
+    use egui::accesskit::{Action, Role};
+
+    assert!(one.app.cull_view.reads);
+    access_text(one, "CURRENT STACK");
+    access_text(one, "Faces");
+    access_text(one, "0/6 decided");
+    for id in [
+        "cull:stop:1",
+        "cull:previous-stop",
+        "cull:next-stop",
+        "cull:keep",
+        "cull:skip",
+        "cull:pick",
+        "cull:reject",
+        "cull:clear",
+        "cull:more",
+        "cull:undo",
+        "cull:scope",
+        "cull:auto",
+    ] {
+        dock_control_rect(one, id);
+    }
+    let stop = dock_control_rect(one, "cull:stop:1");
+    let scope = dock_control_rect(one, "cull:scope");
+    assert!(
+        stop.height() < 44.0 && (stop.center().y - scope.center().y).abs() <= 10.0,
+        "single stop must be a compact navigator in the progress row: {stop:?}, {scope:?}"
+    );
+    let (_, selected) = access_node(one, "cull:stop:1");
+    assert_eq!(selected.role(), Role::ListItem);
+    assert_eq!(selected.is_selected(), Some(true));
+    assert!(selected.label().is_some_and(|s| s.contains("Stop 1") && s.contains("6 photos")), "{selected:?}");
+    assert!(selected.supports_action(Action::Click));
+    for (id, label) in [("cull:previous-stop", "Previous stop"), ("cull:next-stop", "Next stop"), ("cull:keep", "Keep"), ("cull:skip", "Skip")] {
+        let (_, node) = access_node(one, id);
+        assert_eq!(node.role(), Role::Button);
+        assert!(node.label().is_some_and(|s| s.contains(label)) && node.supports_action(Action::Click), "{id}: {node:?}");
+    }
+}
+
+fn assert_multi_stop_navigation(three: &Headless) {
+    // Multi-stop thumbnail navigator retains its full representative tiles,
+    // all three visible targets, and remains above the decision row.
+    let keep = dock_control_rect(three, "cull:keep");
+    for id in ["cull:stop:1", "cull:stop:2", "cull:stop:3"] {
+        let rect = dock_control_rect(three, id);
+        assert!(rect.height() >= 44.0 && rect.bottom() <= keep.top(), "{id}: {rect:?}, Keep {keep:?}");
+    }
+}
+
 /// Test the actual reserved stage and real controls, not the proposed dock's
 /// implementation constants. One total stop needs no duplicate thumbnail row;
 /// three stops still need their existing photographic navigator.
 #[test]
 fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_controls() {
-    use egui::accesskit::{Action, Role};
-
     let lib = SyntheticLibrary::with_photos("cull-one-stop-dock", 6);
     let mut one = lib.app();
     let mut three = lib.app();
@@ -637,17 +698,6 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
     assert_eq!(super::snapshot(&one.app).unwrap().pos.stops, 1);
     assert_eq!(super::snapshot(&three.app).unwrap().pos.stops, 3);
 
-    let dock_rect = |h: &Headless, name: &str| {
-        let rect = crate::control::widget_rect(&h.app, name).unwrap_or_else(|| panic!("missing {name}"));
-        let hit = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing real {name} response"));
-        let stage = h.app.canvas_rect.expect("actual reserved stage");
-        assert!(
-            rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
-            "{name}: {rect:?} stage {stage:?}"
-        );
-        assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "disabled or clipped {name}: {rect:?}, {:?}", hit.interact_rect);
-        rect
-    };
     for (width, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
         for h in [&mut one, &mut three] {
             h.size = egui::vec2(width, height);
@@ -663,49 +713,8 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
         );
         assert!(single.height() - multi.height() >= 44.0, "duplicate stop row still costs stage height: {single:?}, {multi:?}");
         assert!(single.width() >= width * 0.55);
-        assert!(one.app.cull_view.reads);
-        access_text(&one, "CURRENT STACK");
-        access_text(&one, "Faces");
-        access_text(&one, "0/6 decided");
-        for id in [
-            "cull:stop:1",
-            "cull:previous-stop",
-            "cull:next-stop",
-            "cull:keep",
-            "cull:skip",
-            "cull:pick",
-            "cull:reject",
-            "cull:clear",
-            "cull:more",
-            "cull:undo",
-            "cull:scope",
-            "cull:auto",
-        ] {
-            dock_rect(&one, id);
-        }
-        let stop = dock_rect(&one, "cull:stop:1");
-        let scope = dock_rect(&one, "cull:scope");
-        assert!(
-            stop.height() < 44.0 && (stop.center().y - scope.center().y).abs() <= 10.0,
-            "single stop must be a compact navigator in the progress row: {stop:?}, {scope:?}"
-        );
-        let (_, selected) = access_node(&one, "cull:stop:1");
-        assert_eq!(selected.role(), Role::ListItem);
-        assert_eq!(selected.is_selected(), Some(true));
-        assert!(selected.label().is_some_and(|s| s.contains("Stop 1") && s.contains("6 photos")), "{selected:?}");
-        assert!(selected.supports_action(Action::Click));
-        for (id, label) in [("cull:previous-stop", "Previous stop"), ("cull:next-stop", "Next stop"), ("cull:keep", "Keep"), ("cull:skip", "Skip")] {
-            let (_, node) = access_node(&one, id);
-            assert_eq!(node.role(), Role::Button);
-            assert!(node.label().is_some_and(|s| s.contains(label)) && node.supports_action(Action::Click), "{id}: {node:?}");
-        }
-        // Multi-stop thumbnail navigator retains its full representative tiles,
-        // all three visible targets, and remains above the decision row.
-        let keep = dock_rect(&three, "cull:keep");
-        for id in ["cull:stop:1", "cull:stop:2", "cull:stop:3"] {
-            let rect = dock_rect(&three, id);
-            assert!(rect.height() >= 44.0 && rect.bottom() <= keep.top(), "{id}: {rect:?}, Keep {keep:?}");
-        }
+        assert_compact_stop_navigation(&one);
+        assert_multi_stop_navigation(&three);
         assert!(crate::control::widget_hit(&one.app, "cull:stop:2").is_none());
     }
 
