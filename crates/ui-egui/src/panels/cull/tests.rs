@@ -725,3 +725,52 @@ fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
         assert!(hit.interact_rect.height() >= rect.height() - 1.0, "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
     }
 }
+
+#[test]
+fn workspace_review_leaves_and_reenters_without_armed_replay() {
+    use crate::state::{Dialog, ViewMode, Workstation};
+    let lib = SyntheticLibrary::with_photos("workstation-cull-resume", 3);
+    let app = lib.app();
+    let ids = app.session.visible_cloned();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.app.run("lens.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "Right");
+    key(&mut h, "Enter");
+    assert!(h.app.cull_view.armed.is_some());
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    let (serial, staged, source, stops) = (run.serial, run.staged(), run.source_key().to_owned(), run.run().counts().stops);
+
+    // No frame between departure and return: even a script cannot reuse the
+    // previously armed UI decision or silently create a different run.
+    h.app.run("lens.grid", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(!h.app.cull_view.displayed_ready);
+    h.app.run("lens.cull", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!((run.serial, run.staged(), run.source_key().to_owned(), run.run().counts().stops), (serial, staged, source.clone(), stops));
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(!h.app.cull_view.displayed_ready);
+
+    // Return may be safely armed again, but opening Archive (even if closed
+    // before the next pass) must invalidate that UI readiness/arm.
+    key(&mut h, "Enter");
+    key(&mut h, "Enter");
+    assert!(h.app.cull_view.armed.is_some());
+    h.app.run("archive.open", json!({})).unwrap();
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::Archive)));
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(!h.app.cull_view.displayed_ready);
+    h.app.run("view.back", json!({})).unwrap();
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    h.step();
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!((run.serial, run.staged(), run.source_key().to_owned(), run.run().counts().stops), (serial, staged, source, stops));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
