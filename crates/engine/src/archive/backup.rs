@@ -322,6 +322,72 @@ mod tests {
     }
 
     #[test]
+    fn external_restore_reports_only_pending_generations_from_the_selected_point() {
+        let tmp = Scratch::new("restore-pending-receipt");
+        let source = tmp.path().join("source");
+        let backup = tmp.path().join("backup");
+        let fresh = tmp.path().join("fresh");
+        let first = tmp.path().join("first.png");
+        let second = tmp.path().join("second.png");
+        for (path, color) in [(&first, 40_u8), (&second, 150_u8)] {
+            let image = lightcraft_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, color, 255]);
+            let png =
+                lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+            std::fs::write(path, png).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        s.open_library(&source, false).unwrap();
+        let imported = s.execute("library.import", &json!({"paths":[first,second],"mode":"add"})).unwrap();
+        let first_id = PhotoId(imported["imported"][0].as_u64().unwrap());
+        let second_id = PhotoId(imported["imported"][1].as_u64().unwrap());
+        s.execute("library.xmpPreferences", &json!({"autoWrite":true,"naming":"full"})).unwrap();
+        let blocked = tmp.path().join("first.png.xmp");
+        std::fs::create_dir(&blocked).unwrap();
+        s.execute("photo.rate", &json!({"ids":[first_id.0],"rating":2})).unwrap();
+        let initial = s.catalog.xmp_pending(first_id).unwrap();
+        s.execute("photo.rate", &json!({"ids":[first_id.0],"rating":5})).unwrap();
+        let latest = s.catalog.xmp_pending(first_id).unwrap();
+        assert!(latest > initial, "a superseded generation is not a second pending request");
+        s.execute("photo.rate", &json!({"ids":[second_id.0],"rating":4})).unwrap();
+        assert!(tmp.path().join("second.png.xmp").is_file(), "second photo was mirrored successfully");
+        assert!(s.catalog.xmp_pending(second_id).is_none());
+        assert_eq!(s.catalog.pending_xmp().count(), 1);
+        let result = s.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+        let point = result["backup"]["point"].as_str().unwrap();
+        let verified = s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap();
+        assert_eq!(verified["pendingXmpInPoint"], 1);
+        assert_eq!(s.catalog.xmp_pending(first_id), Some(latest), "verification does not retire the source intent");
+        s.close_library().unwrap();
+
+        // The new destination opts into automatic mirroring, and the original is now
+        // reachable with a free sidecar slot. Restoring old metadata must NOT queue
+        // the historical mirror, even in this otherwise writable fixture.
+        std::fs::rename(&blocked, tmp.path().join("blocker-removed")).unwrap();
+        assert!(first.is_file() && !blocked.exists());
+        s.open_library(&fresh, false).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite":true,"naming":"full","regionFrame":"stored"})).unwrap();
+        let restored = s.execute("library.restoreBackup", &json!({"directory":backup,"point":point,"confirm":true})).unwrap();
+        assert_eq!(restored["retiredPendingXmpFromPoint"], 1);
+        assert_eq!(restored["catalogOnly"], true);
+        assert_eq!(restored["photos"], 2);
+        assert_eq!(restored["point"], point);
+        assert_eq!(s.catalog.photo(first_id).unwrap().rating, 5);
+        assert_eq!(s.catalog.photo(second_id).unwrap().rating, 4);
+        assert_eq!(s.catalog.pending_xmp().count(), 0);
+        assert_eq!(s.execute("library.xmpPreferences", &json!({})).unwrap(), json!({"autoWrite":true,"naming":"full","regionFrame":"stored"}));
+        assert_eq!(s.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":0}));
+        assert!(!blocked.exists(), "restoring a historical intent did not publish a sidecar");
+        s.close_library().unwrap();
+        s.open_library(&fresh, false).unwrap();
+        assert_eq!(s.catalog.pending_xmp().count(), 0);
+        assert_eq!(s.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":0}));
+        assert!(!blocked.exists());
+
+        // The immutable input point retains the original request, not the receipt.
+        assert_eq!(s.execute("library.verifyBackup", &json!({"directory":backup,"point":point})).unwrap()["pendingXmpInPoint"], 1);
+    }
+
+    #[test]
     fn backup_refuses_overlap_and_unrelated_nonempty_folder() {
         let tmp = Scratch::new("overlap");
         let dir = tmp.path().join("library");

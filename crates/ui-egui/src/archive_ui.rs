@@ -1158,6 +1158,57 @@ mod native {
 
         #[cfg(target_os = "linux")]
         #[test]
+        fn verified_backup_restore_receipt_survives_generation_change_but_not_a_library_switch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let backup = tmp.path().join("backup");
+            let source = tmp.path().join("source");
+            let destination = tmp.path().join("destination");
+            let camera = tmp.path().join("receipt.png");
+            camera_fixture(&camera);
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(&source, false).unwrap();
+            session.execute("library.import", &json!({"paths":[camera],"mode":"add"})).unwrap();
+            session.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+            std::fs::create_dir(tmp.path().join("receipt.xmp")).unwrap();
+            session.execute("photo.rate", &json!({"ids":[1],"rating":5})).unwrap();
+            let result = session.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+            let point = result["backup"]["point"].as_str().unwrap().to_owned();
+            session.open_library(&destination, false).unwrap();
+
+            let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1100.0, 750.0], 1.0);
+            h.app.run("archive.open", json!({})).unwrap();
+            h.step();
+            h.step();
+            h.app.archive_ui.tab = Tab::Backups;
+            h.app.archive_ui.directory = backup.to_string_lossy().into_owned();
+            h.app.archive_ui.point = point;
+            h.app.archive_ui.point_external = true;
+            h.step();
+            h.step();
+            click_archive_control(&mut h, "archive:previewPoint");
+            h.step();
+            h.step();
+            assert_eq!(h.app.archive_ui.point_result.as_ref().unwrap()["pendingXmpInPoint"], 1);
+            let generation = h.app.session.library_generation();
+            click_archive_control(&mut h, "archive:restoreConfirm");
+            click_archive_control(&mut h, "archive:restorePoint");
+            h.step();
+            h.step();
+            assert_ne!(h.app.session.library_generation(), generation);
+            assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().rating, 5);
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups, "the result must stay visible after the expected generation change");
+            assert!(h.app.archive_ui.point.is_empty() && h.app.archive_ui.point_result.is_none() && !h.app.archive_ui.restore_confirm);
+            assert!(h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point: 1")));
+
+            // A later unrelated library generation must not inherit a successful receipt.
+            h.app.session.open_library(tmp.path().join("unrelated"), false).unwrap();
+            h.step();
+            h.step();
+            assert!(!h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point")));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
         fn replaced_copy_before_catalog_commit_cannot_acquire_quarantine_facts() {
             use lightcraft_engine::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
             let tmp = tempfile::tempdir().unwrap();
