@@ -668,6 +668,22 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         "photo.convertNegative",
         "view.visualizeSpots",
         "lens.cullImport",
+        "tool.brush",
+        "tool.linear",
+        "tool.radial",
+        "tool.wbPicker",
+        "tool.mixerPicker",
+        "tool.guidedUpright",
+        "brush.smaller",
+        "view.softProof",
+        "view.soloSections",
+        "photo.pick",
+        "photo.flag",
+        "photo.rate",
+        "photo.delete",
+        "photo.deletePermanently",
+        "library.selectAll",
+        "edit.undo",
     ];
     app.run("view.cull", json!({"ids":ids,"name":"Frozen archive test"})).unwrap();
     for (command, workspace) in [("lens.cull", Workstation::Review), ("lens.grid", Workstation::Library), ("workspace.develop", Workstation::Develop)]
@@ -680,6 +696,36 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         let source = app.session.source;
         let selection = app.session.selection.clone();
         let view = app.ui.view;
+        // Capture exact synthetic exposures, not just the visible route:
+        // a queued gradient can add a mask and a menu decision can edit a flag.
+        let photos = |app: &LightcraftApp| {
+            ids.iter()
+                .map(|id| {
+                    let p = app.session.catalog.photo(*id).unwrap();
+                    (p.flag, p.rating, p.deleted, app.session.develop_of(*id))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before_photos = photos(&app);
+        let journal = app.session.journal.clone();
+        let undo = app.session.undo.len();
+        let soft_proof = app.ui.soft_proof;
+        let tool = app.ui.tool.clone();
+        fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
+            use crate::menubar::MenuNode;
+            for node in nodes {
+                match node {
+                    MenuNode::Item { id, enabled, .. } if !matches!(id.as_str(), "app.quit" | "view.back") => {
+                        assert!(!enabled, "visible menu action {id} must be disabled")
+                    }
+                    MenuNode::Submenu { children, .. } => closed_menu(children),
+                    _ => {}
+                }
+            }
+        }
+        for (_, nodes) in crate::menubar::menu_bar(&app) {
+            closed_menu(&nodes);
+        }
         let sitting = app.run("cull.state", json!({})).unwrap();
         assert_eq!(sitting["active"], true, "the frozen run remains present from {workspace:?}");
         assert!(sitting["run"].is_u64());
@@ -687,18 +733,30 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         for id in routes {
             assert!(!crate::menus::ui_enabled(&app, id), "{id} is disabled in menu");
             assert_eq!(native_command_policy(&app, id), NativeCommand::Blocked, "{id}");
-            assert_eq!(run_native_command(&mut app, id, json!({"id":1})), NativeCommand::Blocked, "{id}");
-            assert!(run_item(&mut app, id, json!({"id":1})).is_err(), "{id}");
+            let params = match id {
+                "photo.rate" => json!({"rating":5}),
+                "photo.flag" => json!({"flag":"pick"}),
+                "view.softProof" => json!({"on":!soft_proof}),
+                _ => json!({}),
+            };
+            assert_eq!(run_native_command(&mut app, id, params.clone()), NativeCommand::Blocked, "{id}");
+            assert!(run_item(&mut app, id, params).is_err(), "{id}");
             assert!(matches!(app.ui.dialog, Some(crate::state::Dialog::Archive)));
             assert_eq!(app.ui.workstation(), workspace);
             assert_eq!(app.ui.view, view);
             assert_eq!(app.session.source, source);
             assert_eq!(app.session.selection, selection);
+            assert_eq!(photos(&app), before_photos, "{id}: recipe, flags, ratings or deletion");
+            assert_eq!(app.session.journal, journal, "{id}: journal");
+            assert_eq!(app.session.undo.len(), undo, "{id}: undo");
+            assert_eq!(app.ui.soft_proof, soft_proof, "{id}: soft proof");
+            assert_eq!(app.ui.tool, tool, "{id}: editor tool");
             let after = app.run("cull.state", json!({})).unwrap();
             for key in ["run", "photo", "place", "plan", "scope"] {
                 assert_eq!(sitting[key], after[key], "{id}: {key}");
             }
         }
+        assert_eq!(native_command_policy(&app, "app.quit"), NativeCommand::Quit);
         assert_eq!(run_native_command(&mut app, "view.back", json!({})), NativeCommand::Run);
         assert!(app.ui.dialog.is_none());
     }
@@ -706,4 +764,24 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
     assert_eq!(app.ui.view, ViewMode::PhotoGrid);
     run_item(&mut app, "view.compare", json!({})).unwrap();
     assert_eq!(app.ui.view, ViewMode::Compare);
+}
+
+#[test]
+fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("archive-owns-input");
+    let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("archive.open", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:refreshDrives").is_some()));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:refreshDrives"}), wait)["ok"], true);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:duplicates"}), wait)["ok"], true);
+    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:pairA").is_some()));
+    let selected = h.app.session.selection.clone();
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:pairA"}), wait)["ok"], true);
+    assert_eq!(h.request("ui.text", json!({"text":"123"}), wait)["ok"], true);
+    assert_eq!(h.request("ui.key", json!({"key":"A","cmd":true}), wait)["ok"], true);
+    assert_eq!(h.request("ui.text", json!({"text":"2"}), wait)["ok"], true);
+    assert_eq!(h.app.session.selection, selected, "dialog text selection must not select library photos");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
 }
