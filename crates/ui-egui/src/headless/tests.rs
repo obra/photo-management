@@ -1285,6 +1285,16 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(names(&h)[1], None);
+    // Untargeted A keeps the ordinary Visualize Spots shortcut. The explicit
+    // Develop intent now makes its visible route different from People.
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Remove);
+    assert!(h.app.ui.visualize_spots);
+    let person = h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
+    assert_eq!(person["ok"], true, "{person}");
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (ViewMode::People, Some("Jane Doe")));
+    set_page(&mut h);
     // Text editing owns A even if a face was the last pointer target.
     let search = h.request("ui.clickWidget", json!({"id": "field:search"}), t);
     assert_eq!(search["ok"], true, "{search}");
@@ -1296,7 +1306,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
-    assert_eq!(h.app.ui.person_page.as_deref(), Some("Jane Doe"), "Escape leaves search, not the person page");
+    assert_eq!((h.app.ui.view, h.app.ui.person_page.as_deref()), (ViewMode::People, Some("Jane Doe")), "Escape leaves search, not the person page");
     assert!(!crate::text_field::focused(&h.view.ctx, "field:search"));
     // The fixture's supplied candidates aren't backed by an installed model; refresh its page
     // after the search layout/focus sequence just as we do after metadata edits.
