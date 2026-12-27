@@ -1225,6 +1225,7 @@ fn a_persons_page_shows_their_faces_and_back_returns_to_everyone() {
 /// routes use one undo step and leave hidden, lower-score and already named faces alone.
 #[test]
 fn person_more_confirms_all_above_with_one_undo_step() {
+    use crate::state::ViewMode;
     use lightcraft_catalog::Op;
     let mut h = demo([1400.0, 900.0]);
     let t = Duration::from_secs(10);
