@@ -254,6 +254,7 @@ fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &Toolb
     let add_tip = add_hint.as_ref().map_or_else(|| add_label.to_owned(), |key| format!("{add_label} ({key})"));
     let mut add_button = Button::new(add_label.to_owned())
         .painted(crate::i18n::tr("Add").to_owned())
+        .tight()
         .id(egui::Id::unique(("top", "import")))
         .tooltip(add_tip)
         .variant(craft::theme::Variant::SECONDARY);
@@ -284,6 +285,7 @@ fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &Toolb
         appearance_button(app, ui, t, r, r.center().x);
     }
     let more = Button::new(crate::i18n::tr("More").to_owned())
+        .tight()
         .id(egui::Id::unique(("top", "more-actions")))
         .description(crate::i18n::tr("Appearance, export, activity and help"))
         .variant(craft::theme::Variant::GHOST)

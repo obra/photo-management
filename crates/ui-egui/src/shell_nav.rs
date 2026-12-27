@@ -605,6 +605,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     let label_width = ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(13.0), p.text).size().x;
                     let (_, rect) = ui.allocate_space(egui::vec2((label_width + 20.0).max(32.0), 32.0));
                     let shown = Button::new(tr(label).to_owned())
+                        .tight()
                         .id_salt(("workspace-metadata", id))
                         .selected(active)
                         .enabled(live && !blocked && crate::menus::ui_enabled(app, id))
