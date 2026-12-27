@@ -491,3 +491,197 @@ fn the_empty_views_way_in_wraps_in_a_narrow_grid_and_keeps_its_shortcut() {
     let key = crate::menubar::shortcut_text("Cmd+Shift+I", cfg!(target_os = "macos"));
     assert!(h.painted_text().iter().any(|t| t.contains(&key)), "the shortcut stays visible: {:?}", h.painted_text());
 }
+
+// The Review round trip is about the contact sheet the photographer was
+// actually looking at, not the active photo or the last cached scroll number.
+fn review_library_context(h: &mut Headless) -> serde_json::Value {
+    let visible = h.app.session.visible_cloned();
+    json!({
+        "library": h.app.session.library_generation(),
+        "source": h.app.session.source,
+        "folder": h.app.session.library_folder,
+        "filter": h.app.session.filter,
+        "browse": h.app.session.browse,
+        "narrow": h.app.session.narrow,
+        "sort": h.app.session.sort,
+        "selection": h.app.session.selection,
+        "visible": visible,
+    })
+}
+
+fn assert_review_context(h: &mut Headless, expected: &serde_json::Value) {
+    let actual = review_library_context(h);
+    for (key, value) in expected.as_object().unwrap() {
+        assert!(actual.get(key) == Some(value), "Review changed Library context field {key}");
+    }
+}
+
+fn physical_marks(h: &Headless) -> Vec<(PhotoId, lightcraft_catalog::Flag, u8, Option<lightcraft_catalog::ColorLabel>)> {
+    let mut marks: Vec<_> = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label)).collect();
+    marks.sort_by_key(|m| m.0);
+    marks
+}
+
+fn review_input(h: &mut Headless, method: &str, params: serde_json::Value) {
+    let r = h.request(method, params, T);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+    assert!(h.settle(SETTLE), "{method} did not settle");
+}
+
+fn viewport_card(h: &Headless, id: PhotoId) -> Option<egui::Rect> {
+    let viewport = widget(h, "grid:scroll")?;
+    let name = format!("thumb:{}", id.0);
+    let rect = widget(h, &name)?;
+    // Ordinary grid registers a screen each side for prefetch. Registration
+    // alone cannot prove the card was in view. Require its real painted hit.
+    (viewport.contains_rect(rect) && crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, &name), rect.center()))
+        .then_some(rect)
+}
+
+fn visible_contact_anchor(h: &Headless, order: &[PhotoId]) -> (PhotoId, f32) {
+    let viewport = widget(h, "grid:scroll").expect("painted contact-sheet viewport");
+    order
+        .iter()
+        .filter_map(|&id| viewport_card(h, id).map(|r| (id, r)))
+        .min_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())))
+        .map(|(id, r)| (id, r.top() - viewport.top()))
+        .expect("a fully visible, genuinely hittable card")
+}
+
+fn review_grid_with_mixed_pair(view: ViewMode) -> Headless {
+    use lightcraft_catalog::{ColorLabel, Flag, MediaKind};
+    let mut s = library();
+    let jpg = PhotoId(1);
+    let raw = PhotoId(N + 1);
+    let mut sibling = Photo::new(
+        raw,
+        Source::File { path: "/lightcraft-grid-test/IMG_00000.NEF".into() },
+        "IMG_00000.NEF",
+        "NEF",
+        6000,
+        4000,
+        "2026-01-01T00:00:00",
+    );
+    sibling.kind = MediaKind::Raw;
+    sibling.captured = s.catalog.photo(jpg).unwrap().captured.clone();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(sibling) }).unwrap();
+    for (id, flag) in [(jpg, Flag::Pick), (raw, Flag::Reject)] {
+        s.catalog.apply(Op::SetFlag { id, flag }).unwrap();
+    }
+    s.catalog.apply(Op::SetRating { id: PhotoId(3), rating: 3 }).unwrap();
+    s.catalog.apply(Op::SetLabel { id: PhotoId(3), label: Some(ColorLabel::Blue) }).unwrap();
+    assert!(!s.catalog.settings().pairs, "physical gestures remain independent");
+    assert_eq!(s.catalog.shown_for(jpg), raw, "RAW/JPEG are one visual exposure");
+    assert_eq!(s.catalog.companions(raw), &[jpg]);
+    assert_eq!(s.catalog.photos().count(), N as usize + 1);
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.ui.settings.gpu = false;
+    app.ui.thumb_size = 160.0;
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let command = if view == ViewMode::SquareGrid { "view.squareGrid" } else { "view.photoGrid" };
+    review_input(&mut h, "engine.execute", json!({"command": command}));
+    assert_eq!(h.app.ui.view, view);
+    h
+}
+
+#[test]
+fn review_return_restores_the_ordinary_contact_sheet_not_the_offscreen_selection() {
+    for (view, leave_by_escape) in [(ViewMode::PhotoGrid, false), (ViewMode::SquareGrid, true)] {
+        // 3000 exposure leads plus one physical companion: always below the
+        // 4096 virtual-grid boundary, and no costly source image decoding.
+        let mut h = review_grid_with_mixed_pair(view);
+        let order = h.app.session.visible_cloned();
+        assert_eq!(order.len(), N as usize);
+        let selected = order[1500];
+        select(&mut h, selected);
+        assert!(viewport_card(&h, selected).is_some(), "active starts on screen");
+        let viewport = widget(&h, "grid:scroll").unwrap();
+        let at = viewport.center();
+        review_input(&mut h, "ui.move", json!({"x":at.x,"y":at.y}));
+        review_input(&mut h, "ui.scroll", json!({"dy":-1100.0,"source":"trackpad"}));
+        assert!(viewport_card(&h, selected).is_none(), "the photographer left the selection offscreen");
+        let old_selected = format!("thumb:{}", selected.0);
+        let viewport = widget(&h, "grid:scroll").unwrap();
+        assert!(widget(&h, &old_selected).is_none_or(|r| !r.intersect(viewport).is_positive()), "not merely a partially visible selection");
+        let (anchor, old_y) = visible_contact_anchor(&h, &order);
+        assert_ne!(anchor, selected);
+        let context = review_library_context(&mut h);
+        let marks = physical_marks(&h);
+
+        review_input(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+        assert_eq!(h.app.ui.view, ViewMode::Cull);
+        assert_ne!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(selected.0), "offscreen active is not a deliberate visible entry");
+        assert_review_context(&mut h, &context);
+        assert!(physical_marks(&h) == marks, "Review changed exact physical marks");
+        if leave_by_escape {
+            review_input(&mut h, "ui.key", json!({"key":"Escape"}));
+        } else {
+            review_input(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+        }
+        assert_eq!(h.app.ui.view, view);
+        assert_review_context(&mut h, &context);
+        assert!(physical_marks(&h) == marks, "Review changed exact physical marks");
+        let viewport = widget(&h, "grid:scroll").unwrap();
+        let rect = viewport_card(&h, anchor).expect("same contact-sheet card must still be actually visible");
+        let new_y = rect.top() - viewport.top();
+        assert!((new_y - old_y).abs() <= 1.0, "{view:?}: anchor {anchor:?} moved {old_y} -> {new_y}");
+        assert!(
+            widget(&h, &old_selected).is_none_or(|r| !r.intersect(viewport).is_positive()),
+            "return must not follow the offscreen active selection"
+        );
+    }
+}
+
+#[test]
+fn first_review_from_a_painted_selection_stages_it_and_compatible_resume_keeps_the_run_cursor() {
+    let mut app = LightcraftApp::new(Session::with_demo(), Services { png: None, ..Default::default() });
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, [1440.0, 800.0], 1.0);
+    review_input(&mut h, "ui.set", json!({"view":"photoGrid","thumbSize":420.0,"leftPanel":false,"right":"none"}));
+    let chosen = PhotoId(3);
+    select(&mut h, chosen);
+    assert!(viewport_card(&h, chosen).is_some(), "selected entry is a fully painted, hittable card");
+    // Explicit pointer selection: not an inferred active ID from another view.
+    review_input(&mut h, "ui.clickWidget", json!({"id":"thumb:3"}));
+    assert_eq!(h.app.session.active(), Some(chosen));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[chosen]);
+    assert!(h.app.session.cull_run.is_none(), "this is the first source-only Review");
+    let context = review_library_context(&mut h);
+    let marks = physical_marks(&h);
+    let mut expected: Vec<_> = h.app.session.cull_source_ids().iter().map(|&id| h.app.session.catalog.shown_for(id).0).collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(expected.len(), 24, "the whole source, not just the selected photo");
+    review_input(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    let run = h.app.session.cull_run.as_ref().expect("Review started");
+    let serial = run.serial;
+    let source = run.source_key().to_owned();
+    assert!(run.run().observed_only(), "Review is an observed run");
+    assert!(run.run().shows(chosen.0), "selected card is a shown member");
+    let frozen_scope = run.run().scope();
+    let partition: Vec<_> = (0..run.run().stops().len()).map(|i| run.run().stops().frames(i).to_vec()).collect();
+    let mut actual = run.run().stops().all().to_vec();
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "selected-entry must not narrow the frozen run");
+    assert_eq!(run.staged(), Some(chosen.0), "new Review starts at the genuinely visible selected card");
+    assert_review_context(&mut h, &context);
+
+    // Move Review only, without changing the Library selection. Re-entering
+    // a compatible existing run must NOT jump back to that selected card.
+    review_input(&mut h, "engine.execute", json!({"command":"cull.go","params":{"photo":1,"run":serial,"libraryGeneration":context["library"]}}));
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(1));
+    review_input(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    review_input(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    let resumed = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!((resumed.serial, resumed.staged(), resumed.source_key()), (serial, Some(1), source.as_str()));
+    assert_eq!(resumed.run().scope(), frozen_scope);
+    assert!(resumed.run().observed_only());
+    let resumed_partition: Vec<_> = (0..resumed.run().stops().len()).map(|i| resumed.run().stops().frames(i).to_vec()).collect();
+    assert_eq!(resumed_partition, partition);
+    let mut actual = resumed.run().stops().all().to_vec();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    assert_review_context(&mut h, &context);
+    assert!(physical_marks(&h) == marks, "Review changed exact physical marks");
+}

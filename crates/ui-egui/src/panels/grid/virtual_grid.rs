@@ -613,6 +613,181 @@ mod tests {
         assert_eq!(h.app.session.visible_copies(), copies);
     }
 
+    // Registry includes prefetched cells. Only a cell with a positive painted
+    // intersection with the actual virtual viewport can witness the anchor.
+    fn review_grid_clip(h: &Headless) -> Rect {
+        h.app.widgets.iter().find(|(id, _)| id == "grid:scroll").expect("virtual grid viewport drawn").1
+    }
+
+    fn painted_review_anchor(h: &Headless, ids: &[PhotoId]) -> (PhotoId, f32) {
+        let clip = review_grid_clip(h);
+        let (_, id, offset) = h
+            .app
+            .widgets
+            .iter()
+            .filter_map(|(name, rect)| {
+                let id = PhotoId(name.strip_prefix("thumb:")?.parse::<u64>().ok()?);
+                if !rect.intersect(clip).is_positive() {
+                    return None;
+                }
+                Some((ids.iter().position(|p| *p == id)?, id, rect.top() - clip.top()))
+            })
+            .min_by_key(|(rank, _, _)| *rank)
+            .expect("at least one painted, non-prefetch photo card");
+        (id, offset)
+    }
+
+    fn review_grid_contains(h: &Headless, id: PhotoId) -> bool {
+        cell(h, id).is_some_and(|r| r.intersect(review_grid_clip(h)).is_positive())
+    }
+
+    fn review_marks(h: &Headless) -> Vec<(PhotoId, lightcraft_catalog::Flag, u8, Option<lightcraft_catalog::ColorLabel>)> {
+        let mut marks = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label)).collect::<Vec<_>>();
+        marks.sort_unstable_by_key(|m| m.0);
+        marks
+    }
+
+    fn settle_review_grid(h: &mut Headless, t: Duration, view: ViewMode) {
+        // Wait for the actual visible route and virtual rail, not for the desired
+        // anchor: a bad return must fail the geometry check, not time out.
+        assert!(
+            h.step_until(t, |h| h.app.ui.view == view && h.app.widgets.iter().any(|(id, _)| id == "slider:grid-time-rail")),
+            "expected {view:?}, actual {:?}, last grid {:?}, cull mode {:?}", h.app.ui.view, h.app.ui.last_grid, h.app.cull_view.mode
+        );
+        assert!(h.settle(Duration::from_secs(120)), "virtual grid must settle before measuring painted cards");
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+
+    fn virtual_review_round_trip(view: ViewMode, return_by_escape: bool) {
+        use crate::state::Workstation;
+        use lightcraft_catalog::{ColorLabel, Flag};
+        let mut h = fixture(5000);
+        let t = Duration::from_secs(30);
+        let command = if view == ViewMode::SquareGrid { "view.squareGrid" } else { "view.photoGrid" };
+        let r = h.request("ui.set", json!({"thumbSize":480.0,"leftPanel":false,"right":"none"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("engine.execute", json!({"command":command}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, view);
+        assert_eq!(h.app.ui.last_grid, view, "the genuine grid route remembers the requested presentation");
+        let (_, ids) = h.app.session.visible_shared();
+        assert_eq!(ids.len(), 5000, "must exercise virtual, not ordinary, grid");
+        let active = ids[ids.len() / 2];
+        let staged = ids[ids.len() / 3];
+        h.app
+            .session
+            .commit(
+                "Preexisting review marks",
+                Op::Batch {
+                    ops: vec![
+                        Op::SetFlag { id: ids[5], flag: Flag::Pick },
+                        Op::SetFlag { id: active, flag: Flag::Reject },
+                        Op::SetRating { id: active, rating: 3 },
+                        Op::SetLabel { id: active, label: Some(ColorLabel::Blue) },
+                    ],
+                },
+            )
+            .unwrap();
+        let r =
+            h.request("engine.execute", json!({"command":"library.select","params":{"ids":[active.0,ids[ids.len()/2+1].0],"active":active.0}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, view);
+        assert_eq!(h.app.session.selection.active, Some(active));
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[active, ids[ids.len() / 2 + 1]]);
+        let selection = h.app.session.selection.clone();
+        assert!(review_grid_contains(&h, active), "the selected card must initially be genuinely painted");
+        let initial_y = h.app.grid_scroll.unwrap();
+        let center = review_grid_clip(&h).center();
+        let r = h.request("ui.move", json!({"x":center.x,"y":center.y}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy":-1800.0,"source":"trackpad","unit":"point"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, view);
+        assert!(h.app.grid_scroll.unwrap() > initial_y + 700.0, "wheel must genuinely move well away from the selection");
+        assert!(!review_grid_contains(&h, active), "overscan is not onscreen; active must be offscreen");
+        let before = painted_review_anchor(&h, &ids);
+        let clip_before = review_grid_clip(&h);
+        assert_eq!(h.app.session.selection, selection, "wheel must preserve the ordered selection and active ID");
+        let marks = review_marks(&h);
+        let library = h.app.run("library.state", json!({})).unwrap();
+
+        let r = h.request("ui.clickWidget", json!({"id":"lens:cull"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(t, |h| h.app.ui.workstation() == Workstation::Review && h.app.session.cull_run.is_some()));
+        let run = h.app.run("cull.state", json!({})).unwrap();
+        assert_eq!(run["shown"], ids.len(), "Review must freeze the source, not narrow it to the two selected photos");
+        assert_eq!(run["scope"], "all");
+        let go = h.app.run("cull.go", json!({"photo":staged.0,"run":run["run"],"libraryGeneration":run["libraryGeneration"]})).unwrap();
+        assert_eq!(go["photo"], staged.0);
+        assert_eq!(go["moved"], "to");
+        assert_eq!(h.app.session.selection, selection, "review cursor is not the Library selection");
+        // A few actual Review passes ensure the grid was absent for more than
+        // one pass (the old Follow::Active on re-entry is the regression).
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == "grid:scroll"), "actual Review pass does not draw the Library grid");
+        if return_by_escape {
+            use crate::panels::cull::Mode;
+            // An actual Stage Escape is part of the warm round trip. Start
+            // through its real button, not a second Return that could decide.
+            if h.app.cull_view.mode == Mode::Start {
+                assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == "cull:start")));
+                let r = h.request("ui.clickWidget", json!({"id":"cull:start"}), t);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            assert!(h.step_until(t, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")), "actual Stage is painted");
+            let r = h.request("ui.key", json!({"key":"Escape"}), t);
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            let r = h.request("ui.clickWidget", json!({"id":"lens:grid"}), t);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        settle_review_grid(&mut h, t, view);
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(h.app.session.visible_shared().1.as_ref(), ids.as_ref());
+        let after_state = h.app.run("library.state", json!({})).unwrap();
+        for key in ["source", "libraryFolder", "filter", "sort", "selection", "visibleCount", "undo", "redo"] {
+            assert_eq!(after_state[key], library[key], "Review return changed {key}");
+        }
+        let after_run = h.app.run("cull.state", json!({})).unwrap();
+        for key in ["run", "photo", "place", "scope", "shown"] {
+            assert_eq!(after_run[key], go[key], "Review return changed frozen run {key}");
+        }
+        for key in ["picked", "rejected", "skipped"] {
+            assert_eq!(after_run["counts"][key], go["counts"][key], "navigation changed decision count {key}");
+        }
+        assert_eq!(review_marks(&h), marks, "navigation cannot change any physical flag, rating or label");
+        assert!((review_grid_clip(&h).size() - clip_before.size()).length() <= 1.0, "same window and grid geometry");
+        let after = painted_review_anchor(&h, &ids);
+        assert_eq!(after.0, before.0, "return jumped from {before:?} to {after:?}, active={active:?}, view={view:?}");
+        assert!((after.1 - before.1).abs() <= 1.0, "return displaced anchor {before:?} → {after:?}");
+        assert!(!review_grid_contains(&h, active), "return cannot follow the offscreen selection");
+        let builds = h.app.caches.grid_stats.layout_builds;
+        let visits = h.app.caches.grid_stats.cells_visited;
+        for _ in 0..6 {
+            h.step();
+        }
+        assert_eq!(h.app.caches.grid_stats.layout_builds, builds, "settled return must not rebuild the layout");
+        assert!(h.app.caches.grid_stats.cells_visited - visits < 1500, "settled return visits only viewport sections");
+        let idle = painted_review_anchor(&h, &ids);
+        assert_eq!(idle.0, before.0, "anchor changed after the first returned paint");
+        assert!((idle.1 - before.1).abs() <= 1.0, "anchor drifted on idle frames: {idle:?}");
+    }
+
+    #[test]
+    fn virtual_photo_grid_returns_to_painted_review_anchor() {
+        virtual_review_round_trip(ViewMode::PhotoGrid, false);
+    }
+
+    #[test]
+    fn virtual_square_grid_escape_returns_to_painted_review_anchor() {
+        virtual_review_round_trip(ViewMode::SquareGrid, true);
+    }
+
     /// Full real UI measurement, intentionally ignored for normal CI: this allocates one
     /// million synthetic catalog records and reports measured frame time, never a claimed budget.
     #[test]
