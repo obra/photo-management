@@ -791,7 +791,9 @@ mod visual_regressions {
         use egui_kittest::kittest::Queryable;
 
         for scale in [1.0, 1.5, 2.0] {
-            let app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+            app.run("lens.grid", json!({})).unwrap();
+            assert_eq!(app.ui.workstation(), crate::state::Workstation::Library);
             let mut ready = false;
             let mut harness = egui_kittest::Harness::builder().with_size(vec2(280.0, 640.0)).with_pixels_per_point(scale).build_ui_state(
                 move |ui, app: &mut LightcraftApp| {

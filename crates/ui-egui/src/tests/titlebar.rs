@@ -227,12 +227,15 @@ fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
         let point = egui::pos2(x, p.y);
         assert_eq!(crate::docking::floating_window_at(&h.view.ctx, point), tools.x_range().contains(x), "{point:?} vs {tools:?}");
     }
+    let before = (h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone());
     let r = h.request("ui.click", json!({"x": covered.x, "y": covered.y, "count": 2}), T);
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
+    assert_eq!((h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone()), before);
     let r = h.request("ui.drag", json!({"x": covered.x, "y": covered.y, "toX": covered.x + 120.0, "toY": covered.y + 40.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     play(&mut h);
+    assert_eq!((h.app.ui.view, h.app.ui.workstation(), h.app.ui.workstation_revision, h.app.session.selection.clone()), before);
     assert!(h.window_commands.is_empty(), "{:?}", h.window_commands);
     let r = h.request("ui.drag", json!({"x": p.x, "y": p.y, "toX": p.x + 120.0, "toY": p.y + 40.0}), T);
     assert_eq!(r["ok"], true, "{r}");

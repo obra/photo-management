@@ -119,6 +119,26 @@ impl Row {
     }
 }
 
+/// A floating dock can cover a native titlebar control even though egui's layer test does not see it.
+/// Own only a pointer batch; a keyboard-only activation still has its usual focus target.
+fn title_pointer_covered(ctx: &egui::Context, bar: Rect) -> bool {
+    let positions = ctx.input(|i| {
+        if !(i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
+            return Vec::new();
+        }
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .chain(i.pointer.interact_pos())
+            .chain(i.pointer.press_origin())
+            .collect::<Vec<_>>()
+    });
+    positions.into_iter().any(|p| bar.contains(p) && crate::docking::floating_window_at(ctx, p))
+}
+
 fn scoped_title(ui: &mut egui::Ui, room: Rect, salt: &str, mut draw: impl FnMut(&mut egui::Ui)) {
     use craft::ui::contract::Pad;
     use craft::ui::layout_components::Stack;
@@ -148,6 +168,9 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 window_handle(ui, bar);
             }
             scoped_title(ui, full, "unified-task-toolbar", |ui| {
+                if app.integrated_titlebar && title_pointer_covered(ui.ctx(), bar) {
+                    ui.disable();
+                }
                 crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"));
                 let mut row = Row::new(ui, full);
                 // These are the existing actual sidebar and Back commands,

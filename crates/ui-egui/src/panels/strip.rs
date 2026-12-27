@@ -436,8 +436,8 @@ mod tests {
                 let viewport = h.view.ctx.content_rect();
                 assert_eq!(strip.bottom(), viewport.bottom());
                 assert!(strip.top() >= Tokens::get(&h.view.ctx).top_bar_h);
-                let lens = crate::control::widget_rect(&h.app, "lens:loupe").expect("source/lens chrome above rail");
-                assert!(lens.bottom() <= strip.top(), "source/lens row {lens:?} must not overlap strip {strip:?}");
+                let task = crate::control::widget_rect(&h.app, "workspace:develop").expect("Develop workspace chrome above rail");
+                assert!(task.bottom() <= strip.top(), "workspace control {task:?} must not overlap strip {strip:?}");
                 let (top, bottom) = (presets.top() - strip.top(), strip.bottom() - before[10].1.bottom());
                 assert!((top - bottom).abs() < 0.5, "{case}: Presets starts {top} below the strip's top, Info ends {bottom} above its bottom");
             }

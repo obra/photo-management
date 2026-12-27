@@ -1258,7 +1258,7 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     };
     let set_page = |h: &mut Headless| {
         h.app.caches.person_page =
-            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), h.time, Arc::new(page.clone())));
         h.step();
     };
     h.app.ui.dismissed_faces.insert((ids[4].0, 0));
@@ -1289,14 +1289,21 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let search = h.request("ui.clickWidget", json!({"id": "field:search"}), t);
     assert_eq!(search["ok"], true, "{search}");
     h.step();
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "the clicked search owns typing");
     h.request("ui.key", json!({"key": "a"}), t);
     h.step();
     assert_eq!(names(&h)[1], None);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
     h.request("ui.key", json!({"key": "escape"}), t);
     h.step();
+    assert_eq!(h.app.ui.person_page.as_deref(), Some("Jane Doe"), "Escape leaves search, not the person page");
+    assert!(!crate::text_field::focused(&h.view.ctx, "field:search"));
+    // The fixture's supplied candidates aren't backed by an installed model; refresh its page
+    // after the search layout/focus sequence just as we do after metadata edits.
+    set_page(&mut h);
     // Hovering a tile is enough for the A key, without clicking or moving keyboard focus there.
     let tile_id = format!("more-face:{}:0", ids[2].0);
-    let rect = h.app.widgets.iter().find(|(id, _)| id == &tile_id).unwrap().1;
+    let rect = h.app.widgets.iter().find(|(id, _)| id == &tile_id).expect("candidate remains visible after search ended").1;
     h.request("ui.move", json!({"x": rect.center().x, "y": rect.center().y}), t);
     h.step();
     h.request("ui.key", json!({"key": "a"}), t);
