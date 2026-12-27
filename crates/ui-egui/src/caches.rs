@@ -1,13 +1,7 @@
 use super::{Caches, album_picker, i18n, panels};
 
-/// The left panel's counts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LibraryCounts {
-    pub total: usize,
-    pub picks: usize,
-    pub rejects: usize,
-    pub deleted: usize,
-}
+/// The left panel uses the catalog's exposure-aware source counts.
+pub use lightcraft_catalog::LibraryCounts;
 
 /// How often every library photo's file is checked for the Missing Photos count (each one once,
 /// after whatever the panels ask: a library on a share is not checked over and over).
@@ -690,19 +684,7 @@ impl Caches {
             self.counts = Some((cat.revision, c));
             return c;
         }
-        let mut c = LibraryCounts::default();
-        for p in cat.photos() {
-            if p.in_library() {
-                c.total += 1;
-                if p.flag == lightcraft_catalog::Flag::Pick {
-                    c.picks += 1;
-                } else if p.flag == lightcraft_catalog::Flag::Reject {
-                    c.rejects += 1;
-                }
-            } else if p.deleted {
-                c.deleted += 1;
-            }
-        }
+        let c = cat.library_counts();
         self.counts = Some((cat.revision, c));
         c
     }
@@ -1153,6 +1135,84 @@ mod cache_tests {
         let listed = cat.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()).len();
         assert!(listed > 0, "the view lists deleted photos");
         assert_eq!(super::Caches::default().counts(&cat).deleted, listed);
+    }
+
+    /// Fixed source badges count exposures, not independent file marks. Keep
+    /// one warm cache across a late RAW, companion decisions and topology edits.
+    #[test]
+    fn source_badges_follow_exposure_queries_and_pair_changes() {
+        use lightcraft_catalog::{Flag, MediaKind};
+        let jpeg = PhotoId(1);
+        let raw = PhotoId(2);
+        let captured = "2026-01-01T11:00:00";
+        let mut cat = Catalog::new();
+        let mut caches = super::Caches::default();
+        let make = |id, name: &str, format, kind, flag| {
+            let mut p = Photo::new(id, Source::File { path: format!("/synthetic/{name}") }, name, format, 6000, 4000, captured);
+            p.kind = kind;
+            p.captured = Some(captured.into());
+            p.flag = flag;
+            Op::AddPhoto { photo: Box::new(p) }
+        };
+        let check = |caches: &mut super::Caches, cat: &Catalog, expected| {
+            let counts = caches.counts(cat);
+            let observed = (counts.total, counts.picks, counts.rejects, counts.deleted);
+            assert_eq!(observed, expected);
+            let count = |filter| cat.query(&filter, &Sort::default()).len();
+            assert_eq!(
+                observed,
+                (
+                    count(Filter::default()),
+                    count(Filter { flag: Some(Flag::Pick), ..Default::default() }),
+                    count(Filter { flag: Some(Flag::Reject), ..Default::default() }),
+                    count(Filter { deleted: true, ..Default::default() }),
+                )
+            );
+            assert_eq!(counts.total - counts.picks - counts.rejects, count(Filter { flag: Some(Flag::None), ..Default::default() }));
+        };
+        // Legacy unlinked scope must still display one exposure while retaining
+        // divergent physical marks. Start with the JPEG and warm the cache.
+        assert!(!cat.settings().pairs);
+        cat.apply(make(jpeg, "PAIR.JPG", "JPEG", MediaKind::Image, Flag::Pick)).unwrap();
+        check(&mut caches, &cat, (1, 1, 0, 0));
+        cat.apply(make(raw, "PAIR.DNG", "DNG", MediaKind::Raw, Flag::Reject)).unwrap();
+        check(&mut caches, &cat, (1, 1, 0, 0));
+        assert_eq!(cat.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(cat.photo(jpeg).unwrap().flag, Flag::Pick);
+
+        cat.apply(Op::SetFlag { id: jpeg, flag: Flag::None }).unwrap();
+        check(&mut caches, &cat, (1, 0, 0, 0));
+        cat.apply(Op::SetFlag { id: jpeg, flag: Flag::Reject }).unwrap();
+        check(&mut caches, &cat, (1, 0, 1, 0));
+
+        // Relinking or changing capture time may split and rejoin a pair.
+        let relink = |name: &str| Op::Relink {
+            id: jpeg,
+            file_name: name.into(),
+            source: Source::File { path: format!("/synthetic/{name}") },
+            format: None,
+            kind: None,
+        };
+        cat.apply(relink("OTHER.JPG")).unwrap();
+        check(&mut caches, &cat, (2, 0, 2, 0));
+        cat.apply(relink("PAIR.JPG")).unwrap();
+        check(&mut caches, &cat, (1, 0, 1, 0));
+        cat.apply(Op::SetCaptured { id: jpeg, captured: Some("2026-01-02T11:00:00".into()) }).unwrap();
+        check(&mut caches, &cat, (2, 0, 2, 0));
+        cat.apply(Op::SetCaptured { id: jpeg, captured: Some(captured.into()) }).unwrap();
+        check(&mut caches, &cat, (1, 0, 1, 0));
+
+        // The view groups only files of the same live/deleted state.
+        cat.apply(Op::SetDeleted { id: raw, deleted: true }).unwrap();
+        check(&mut caches, &cat, (1, 0, 1, 1));
+        cat.apply(Op::SetDeleted { id: jpeg, deleted: true }).unwrap();
+        check(&mut caches, &cat, (0, 0, 0, 1));
+        cat.apply(Op::SetDeleted { id: jpeg, deleted: false }).unwrap();
+        check(&mut caches, &cat, (1, 0, 1, 1));
+        assert!(cat.photo(raw).unwrap().deleted);
+        assert!(!cat.photo(jpeg).unwrap().deleted);
+        assert_eq!(cat.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(cat.photo(jpeg).unwrap().flag, Flag::Reject);
     }
 
     fn smart(id: u64, rules: serde_json::Value) -> Op {
