@@ -615,7 +615,7 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
     ids.sort_unstable();
     assert_eq!(three.session.visible_cloned().len(), ids.len());
     one.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
-    for pair in ids.chunks_exact(2) {
+    for pair in ids.as_chunks::<2>().0 {
         three.run("stack.group", json!({"ids":pair,"top":pair[0],"collapsed":false})).unwrap();
     }
     // Both fixtures are unread on purpose: a navigation gesture or resize must

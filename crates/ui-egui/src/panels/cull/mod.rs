@@ -934,6 +934,15 @@ fn stack_name(first: &str, last: &str) -> String {
         format!("{first} – {last}")
     }
 }
+fn frame_decision(frame: &Frame) -> &'static str {
+    match frame.mark {
+        Mark::Pick => "Picked",
+        Mark::Reject => "Rejected",
+        Mark::None if frame.skipped => "Skipped",
+        Mark::None => "Undecided",
+    }
+}
+
 fn solitary_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
     app.cull_view.mode == Mode::Stage
         && s.why == Why::Single
@@ -1014,12 +1023,7 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 .filter(|v| v.is_finite());
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
             pictures::rail_tile(app, ui, rect, frame, selected, standing);
-            let decision = match frame.mark {
-                Mark::Pick => tr("Picked"),
-                Mark::Reject => tr("Rejected"),
-                Mark::None if frame.skipped => tr("Skipped"),
-                Mark::None => tr("Undecided"),
-            };
+            let decision = tr(frame_decision(frame));
             let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
             if frame.best {
                 spoken.push_str(&format!(" · {}", tr("Recommended")));
@@ -1238,6 +1242,22 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     (label, name)
 }
 
+/// The omitted singleton thumbnail used to disclose its current mark and
+/// rating. Preserve the same exposure-level truth next to the actions, with
+/// spoken words for the star glyph. Physical companion marks stay in Reads.
+fn solitary_status(ui: &mut Ui, frame: &Frame) {
+    let decision = tr(frame_decision(frame));
+    let (visible, spoken) = if frame.stars == 0 {
+        (decision.to_owned(), decision.to_owned())
+    } else {
+        let stars = frame.stars;
+        (format!("{decision} · {stars}★"), format!("{decision} · {stars} {}", tr(if stars == 1 { "star" } else { "stars" })))
+    };
+    let t = Tokens::get(ui.ctx());
+    let response = ui.add(egui::Label::new(RichText::new(visible).size(12.0).strong().color(t.text)).truncate()).on_hover_text(&spoken);
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
+}
+
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     ui.spacing_mut().item_spacing.y = 5.0;
@@ -1272,6 +1292,9 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         actions_menu(app, ui, s);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             key_control(app, ui, "cullView.undo", "Undo", false);
+            if solitary {
+                solitary_status(ui, &s.frames[0]);
+            }
             if roomy && let Some(status) = app.cull_view.message.as_deref() {
                 ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
             }

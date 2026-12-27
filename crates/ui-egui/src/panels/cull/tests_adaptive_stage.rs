@@ -285,7 +285,21 @@ fn assert_single_decision_status(h: &Headless, decision: &str, stars: u8) {
         _ => None,
     });
     let (text, clip) = shape.unwrap_or_else(|| panic!("missing painted current decision {decision} and {stars} stars: {:?}", h.painted_text()));
-    let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+    // Label's text origin is the right edge under right-to-left layout.
+    // Galley::rect includes that alignment offset; the actual glyph meshes
+    // provide an independent tighter paint witness instead of assuming a
+    // left-aligned origin.
+    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+    let painted = text.visual_bounding_rect();
+    assert!(
+        painted.is_positive()
+            && clip.expand(1.0).contains_rect(painted)
+            && painted.left() >= 0.0
+            && painted.right() <= h.size.x
+            && painted.top() >= stage.bottom()
+            && painted.bottom() <= h.size.y,
+        "painted glyphs {painted:?} in {clip:?}, stage {stage:?}"
+    );
     assert!(
         !text.galley.elided
             && bounds.is_positive()
