@@ -684,9 +684,7 @@ fn pick_actual_frozen_native_focus_order_with_pick_and_cull_insertions() {
                 "icon:detail",
                 "icon:compare",
                 "icon:survey",
-                "icon:cull",
-                "icon:people",
-                "icon:map",
+                "icon:exploreSource",
                 "icon:sort",
             ]
         } else {
@@ -698,9 +696,7 @@ fn pick_actual_frozen_native_focus_order_with_pick_and_cull_insertions() {
                 "icon:detail",
                 "icon:compare",
                 "icon:survey",
-                "icon:cull",
-                "icon:people",
-                "icon:map",
+                "icon:exploreSource",
                 "icon:sort",
             ]
         };

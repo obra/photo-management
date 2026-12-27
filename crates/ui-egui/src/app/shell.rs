@@ -254,7 +254,7 @@ mod intrinsic_shell_tests {
                     // controls. Testing only canvas size would miss the original zero-height
                     // content slot and a canvas that covered the lenses.
                     for (canvas, widgets) in [(shell_canvas, &shell_widgets), (legacy_canvas, &legacy_widgets)] {
-                        for id in ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"] {
+                        for id in ["lens:cull", "lens:grid", "workspace:develop", "archive:open"] {
                             let r = rect(widgets, id);
                             assert!(r.is_positive() && r.bottom() <= canvas.top(), "{id} {r:?} overlaps canvas {canvas:?}: {context}");
                         }

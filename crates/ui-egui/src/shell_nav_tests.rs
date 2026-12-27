@@ -13,17 +13,14 @@ fn lens_switch_keeps_source_filter_and_selection() {
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
     h.size = egui::vec2(1025.0, 700.0);
     let wait = std::time::Duration::from_secs(5);
-    assert!(
-        h.step_until(wait, |h| { h.app.widgets.iter().any(|(id, _)| id == "lens:grid") && h.app.widgets.iter().any(|(id, _)| id == "lens:compare") }),
-        "real lens responses remain visible in a narrow shell"
-    );
+    assert!(h.step_until(wait, |h| h.app.widgets.iter().any(|(id, _)| id == "lens:grid")));
     let canvas = h.app.canvas_rect.expect("grid canvas");
-    for id in ["lens:grid", "lens:compare"] {
-        let rect = h.app.widgets.iter().find(|(name, _)| name == id).unwrap().1;
-        assert!(rect.is_positive() && rect.bottom() <= canvas.top(), "{id} {rect:?} must not overlap grid {canvas:?}");
-    }
-    let result = h.request("ui.clickWidget", json!({"id":"lens:compare"}), wait);
-    assert_eq!(result["ok"], true, "{result}");
+    let rect = crate::control::widget_rect(&h.app, "lens:grid").unwrap();
+    assert!(rect.is_positive() && rect.bottom() <= canvas.top());
+    assert!(crate::control::widget_rect(&h.app, "lens:compare").is_none(), "Compare is not a task");
+    // Use the compatible explicit route, which unlike the older view.compare
+    // command does not choose a different active photo/selection.
+    h.app.run("lens.compare", json!({})).unwrap();
     assert_eq!(h.app.ui.view, ViewMode::Compare);
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
     let result = h.request("ui.key", json!({"key":"2","cmd":true}), wait);
@@ -32,37 +29,95 @@ fn lens_switch_keeps_source_filter_and_selection() {
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
 }
 
-/// The actual frame, not just declared slot sizes: all six live lens controls
-/// must fit above the grid and never cover one another at the supported widths.
+/// The actual frame and platform accessibility tree, not declared slot sizes.
 #[test]
-fn lens_group_stays_visible_and_clear_of_the_photo_canvas_at_desktop_widths() {
+fn workspace_switcher_actual_geometry_and_accesskit() {
+    use egui::accesskit::{Role, Toggled};
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
     h.app.run("lens.grid", json!({})).unwrap();
-    let names = ["lens:cull", "lens:grid", "lens:loupe", "lens:compare", "lens:map", "lens:people", "archive:open"];
-    let wait = std::time::Duration::from_secs(5);
-    for width in [1025.0, 1100.0, 1440.0] {
-        h.size = egui::vec2(width, 700.0);
-        assert!(h.step_until(wait, |h| names.iter().all(|name| h.app.widgets.iter().any(|(id, _)| id == *name))));
-        for _ in 0..3 {
-            h.step();
-        }
+    let names = [("lens:grid", "Library"), ("lens:cull", "Review"), ("workspace:develop", "Develop"), ("archive:open", "Archive")];
+    let wait = std::time::Duration::from_secs(10);
+    for (width, height, theme) in [(1440.0,900.0,"paper"), (1100.0,700.0,"charcoal"), (1025.0,700.0,"paper"), (1600.0,1000.0,"charcoal")] {
+        h.size = egui::vec2(width, height);
+        h.app.run("view.theme", json!({"theme":theme})).unwrap();
+        for _ in 0..4 {h.step();}
         let canvas = h.app.canvas_rect.expect("actual grid canvas");
-        let rects: Vec<_> = names
-            .iter()
-            .map(|name| {
-                let r = h.app.widgets.iter().find(|(id, _)| id == *name).unwrap().1;
-                assert!(
-                    r.is_positive() && r.left() >= 0.0 && r.right() <= width && r.bottom() <= canvas.top(),
-                    "{name}: {r:?}, canvas {canvas:?}, width {width}"
-                );
-                r
-            })
-            .collect();
-        for (i, a) in rects.iter().enumerate() {
-            for b in &rects[i + 1..] {
-                assert!(!a.intersect(*b).is_positive(), "{a:?} overlaps {b:?} at width {width}");
-            }
+        let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit enabled");
+        let tree = access.update();
+        let rects: Vec<_> = names.iter().enumerate().map(|(i, (name,label))| {
+            assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
+            let rect = crate::control::widget_rect(&h.app, name).unwrap();
+            let hit = crate::control::widget_hit(&h.app, name).unwrap();
+            let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native access node").1;
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.label(), Some(*label));
+            if i < 3 {assert_eq!(node.toggled(), Some(if i==0 {Toggled::True} else {Toggled::False}));}
+            assert!(hit.interact_rect.width() >= 32.0 && hit.interact_rect.height() >= 32.0, "{name} {:?}", hit.interact_rect);
+            assert!(rect.left() >= 0.0 && rect.right() <= width && rect.top() >= 0.0 && rect.bottom() <= canvas.top(), "{name}: {rect:?} canvas {canvas:?}");
+            rect
+        }).collect();
+        for (i,a) in rects.iter().enumerate() { for b in &rects[i+1..] {assert!(!a.intersect(*b).is_positive());}}
+        for id in ["lens:loupe","lens:compare","lens:map","lens:people","icon:cull"] {
+            assert!(crate::control::widget_rect(&h.app,id).is_none(), "retired global duplicate {id}");
         }
+        for id in ["field:search","icon:filter","icon:sidebar"] {
+            assert!(crate::control::widget_rect(&h.app,id).is_some(), "essential {id} remains reachable");
+        }
+    }
+    assert_eq!(h.request("ui.clickWidget",json!({"id":"workspace:develop"}),wait)["ok"],true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    assert_eq!(h.request("ui.clickWidget",json!({"id":"archive:open"}),wait)["ok"],true);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+    assert_eq!(crate::menubar::native_command_policy(&h.app,"lens.grid"),crate::menubar::NativeCommand::Blocked);
+    assert!(crate::menubar::run_item(&mut h.app,"lens.cull",json!({})).is_err());
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    h.app.ui.dialog = None;
+    h.step();
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+}
+
+#[test]
+fn workspace_actual_keyboard_route_no_change() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0,900.0],1.0);
+    h.app.run("lens.grid",json!({})).unwrap();
+    let before = (h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone());
+    let wait = std::time::Duration::from_secs(10);
+    for _ in 0..4 {h.step();}
+    let mut focused = false;
+    for _ in 0..80 {
+        assert_eq!(h.request("ui.key",json!({"key":"Tab"}),wait)["ok"],true);
+        let hit = crate::control::widget_hit(&h.app,"workspace:develop").expect("Develop is visible");
+        if h.view.ctx.memory(|m|m.has_focus(hit.id)) {focused=true;break;}
+    }
+    assert!(focused,"real Tab navigation reaches Develop");
+    assert_eq!(h.request("ui.key",json!({"key":"Space"}),wait)["ok"],true);
+    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Develop);
+    assert_eq!((h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone()),before);
+    assert_eq!(h.request("ui.key",json!({"key":"2","cmd":true}),wait)["ok"],true);
+    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Library);
+    assert_eq!((h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone()),before);
+}
+
+#[test]
+fn local_presentation_routes_preserve_existing_menu_and_shortcuts() {
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()),[1600.0,1000.0],1.0);
+    let wait = std::time::Duration::from_secs(10);
+    h.app.run("lens.grid",json!({})).unwrap();
+    for _ in 0..4 { h.step(); }
+    assert!(crate::control::widget_rect(&h.app,"icon:exploreSource").is_some());
+    assert!(crate::control::widget_rect(&h.app,"icon:cull").is_none());
+    assert!(crate::control::widget_rect(&h.app,"icon:people").is_none());
+    assert!(crate::control::widget_rect(&h.app,"icon:map").is_none());
+    for id in ["workspace:info","workspace:keywords"] {
+        assert!(crate::control::widget_rect(&h.app,id).is_some());
+        assert_eq!(h.request("ui.clickWidget",json!({"id":id}),wait)["ok"],true);
+    }
+    assert_eq!(h.app.ui.right,crate::state::RightPanel::Keywords);
+    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Library);
+    for (key,mode) in [("3",ViewMode::Detail),("4",ViewMode::Compare),("5",ViewMode::Map),("6",ViewMode::People),("2",ViewMode::PhotoGrid)] {
+        assert_eq!(h.request("ui.key",json!({"key":key,"cmd":true}),wait)["ok"],true);
+        assert_eq!(h.app.ui.view,mode);
     }
 }
 
