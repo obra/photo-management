@@ -62,7 +62,9 @@ jobs:
       - name: Free workspace disk before build
         run: python -c "import shutil; print(shutil.disk_usage('.'))"
       - name: Staging contract tests
-        run: python -m unittest discover -s tools -p test_autobuild.py
+        run: |
+          python -m unittest discover -s tools -p test_autobuild.py
+          python -m unittest discover -s tools -p test_macos_native_gui_smoke.py
       - name: Build desktop and CLI
         # No optional HEIF or extra craft-fonts download in the alpha. No private keys.
         run: cargo build --locked --release --target ${{ matrix.target }} -p lightcraft -p lightcraft-cli
@@ -77,4 +79,32 @@ jobs:
           path: dist/autobuild/*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 7
+      # This is an advisory qualification of the already published exact bundle.
+      # A hosted runner without WindowServer/AX access may report BLOCKED.
+      # Never change host privacy policy or confuse the result with notarization.
+      - name: Advisory native macOS GUI evidence
+        if: >-
+          success() && runner.os == 'macOS' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        timeout-minutes: 8
+        continue-on-error: true
+        shell: bash
+        run: |
+          shopt -s nullglob
+          archives=(dist/autobuild/teststrip-*-alpha-macos-arm64.tar.gz)
+          test "${#archives[@]}" -eq 1
+          python tools/macos_native_gui_smoke.py --archive "${archives[0]}" \
+            --source "$LIGHTCRAFT_BUILD_SHA" --out "$RUNNER_TEMP/teststrip-native-gui-proof"
+      - name: Upload separate native GUI evidence
+        if: >-
+          always() && runner.os == 'macOS' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: teststrip-native-gui-evidence-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teststrip-native-gui-proof/
+          if-no-files-found: warn
+          compression-level: 6
           retention-days: 7
