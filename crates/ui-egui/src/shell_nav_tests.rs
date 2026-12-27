@@ -641,6 +641,7 @@ fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep()
         }
     }
     assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"), "search owns Return before it is pressed");
     assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
     assert_eq!(h.app.ui.workstation(), Workstation::Review);
     assert!(h.app.cull_view.armed.is_none());

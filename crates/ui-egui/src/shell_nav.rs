@@ -297,6 +297,11 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         use craft::behavior::CancelReason;
         craft::ui::runtime::drag::cancel(ctx, CancelReason::HostChanged);
         craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
+        // Craft's captured button arena is separate from egui's pointer state.
+        // Revoke the old task's press before its physical release can arrive.
+        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open"] {
+            craft::ui::primitives::cancel_press_of(ctx, egui::Id::unique(("workspace-switcher", id)));
+        }
         if after == Workstation::Library {
             crate::widgets::drop_value_nudge(ctx);
             // Focus on a hidden slider, editor panel or canvas tool cannot own

@@ -268,7 +268,9 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     }
     // The stage is intentionally only photograph; decision controls are
     // in the dock below, outside this clipped photo region.
-    let area = ui.available_rect_before_wrap().shrink(if ui.available_width() < 600.0 { 10.0 } else { 16.0 });
+    let side = if ui.available_width() < 600.0 { 10.0 } else { 16.0 };
+    let vertical = if ui.ctx().content_rect().width() < 1200.0 { 8.0 } else { side };
+    let area = ui.available_rect_before_wrap().shrink2(vec2(side, vertical));
     let mode = app.cull_view.mode;
     let zoom = app.cull_view.zoom;
     let active_ready;
