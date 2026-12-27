@@ -38,86 +38,111 @@ fn workspace_switcher_actual_geometry_and_accesskit() {
     h.app.run("lens.grid", json!({})).unwrap();
     let names = [("lens:grid", "Library"), ("lens:cull", "Review"), ("workspace:develop", "Develop"), ("archive:open", "Archive")];
     let wait = std::time::Duration::from_secs(10);
-    for (width, height, theme) in [(1440.0,900.0,"paper"), (1100.0,700.0,"charcoal"), (1025.0,700.0,"paper"), (1600.0,1000.0,"charcoal")] {
+    for (width, height, theme) in [(1440.0, 900.0, "paper"), (1100.0, 700.0, "charcoal"), (1025.0, 700.0, "paper"), (1600.0, 1000.0, "charcoal")] {
         h.size = egui::vec2(width, height);
         h.app.run("view.theme", json!({"theme":theme})).unwrap();
-        for _ in 0..4 {h.step();}
+        for _ in 0..4 {
+            h.step();
+        }
         let canvas = h.app.canvas_rect.expect("actual grid canvas");
         let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit enabled");
         let tree = access.update();
-        let rects: Vec<_> = names.iter().enumerate().map(|(i, (name,label))| {
-            assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
-            let rect = crate::control::widget_rect(&h.app, name).unwrap();
-            let hit = crate::control::widget_hit(&h.app, name).unwrap();
-            let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native access node").1;
-            assert_eq!(node.role(), Role::Button);
-            assert_eq!(node.label(), Some(*label));
-            if i < 3 {assert_eq!(node.toggled(), Some(if i==0 {Toggled::True} else {Toggled::False}));}
-            assert!(hit.interact_rect.width() >= 32.0 && hit.interact_rect.height() >= 32.0, "{name} {:?}", hit.interact_rect);
-            assert!(rect.left() >= 0.0 && rect.right() <= width && rect.top() >= 0.0 && rect.bottom() <= canvas.top(), "{name}: {rect:?} canvas {canvas:?}");
-            rect
-        }).collect();
-        for (i,a) in rects.iter().enumerate() { for b in &rects[i+1..] {assert!(!a.intersect(*b).is_positive());}}
-        for id in ["lens:loupe","lens:compare","lens:map","lens:people","icon:cull"] {
-            assert!(crate::control::widget_rect(&h.app,id).is_none(), "retired global duplicate {id}");
+        let rects: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, (name, label))| {
+                assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
+                let rect = crate::control::widget_rect(&h.app, name).unwrap();
+                let hit = crate::control::widget_hit(&h.app, name).unwrap();
+                let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native access node").1;
+                assert_eq!(node.role(), Role::Button);
+                assert_eq!(node.label(), Some(*label));
+                if i < 3 {
+                    assert_eq!(node.toggled(), Some(if i == 0 { Toggled::True } else { Toggled::False }));
+                }
+                assert!(hit.interact_rect.width() >= 32.0 && hit.interact_rect.height() >= 32.0, "{name} {:?}", hit.interact_rect);
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= width && rect.top() >= 0.0 && rect.bottom() <= canvas.top(),
+                    "{name}: {rect:?} canvas {canvas:?}"
+                );
+                rect
+            })
+            .collect();
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(!a.intersect(*b).is_positive());
+            }
         }
-        for id in ["field:search","icon:filter","icon:sidebar"] {
-            assert!(crate::control::widget_rect(&h.app,id).is_some(), "essential {id} remains reachable");
+        for id in ["lens:loupe", "lens:compare", "lens:map", "lens:people", "icon:cull"] {
+            assert!(crate::control::widget_rect(&h.app, id).is_none(), "retired global duplicate {id}");
+        }
+        for id in ["field:search", "icon:filter", "icon:sidebar"] {
+            assert!(crate::control::widget_rect(&h.app, id).is_some(), "essential {id} remains reachable");
         }
     }
-    assert_eq!(h.request("ui.clickWidget",json!({"id":"workspace:develop"}),wait)["ok"],true);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:develop"}), wait)["ok"], true);
     assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
-    assert_eq!(h.request("ui.clickWidget",json!({"id":"archive:open"}),wait)["ok"],true);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:open"}), wait)["ok"], true);
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
-    assert_eq!(crate::menubar::native_command_policy(&h.app,"lens.grid"),crate::menubar::NativeCommand::Blocked);
-    assert!(crate::menubar::run_item(&mut h.app,"lens.cull",json!({})).is_err());
+    assert_eq!(crate::menubar::native_command_policy(&h.app, "lens.grid"), crate::menubar::NativeCommand::Blocked);
+    assert!(crate::menubar::run_item(&mut h.app, "lens.cull", json!({})).is_err());
     assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
-    h.app.ui.dialog = None;
+    // Actual modal close route, not a synthetic state replacement.
+    h.app.run("view.back",json!({})).unwrap();
     h.step();
+    assert!(h.app.ui.dialog.is_none());
     assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
 }
 
 #[test]
 fn workspace_actual_keyboard_route_no_change() {
-    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0,900.0],1.0);
-    h.app.run("lens.grid",json!({})).unwrap();
-    let before = (h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone());
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1440.0, 900.0], 1.0);
+    h.app.run("lens.grid", json!({})).unwrap();
+    let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
     let wait = std::time::Duration::from_secs(10);
-    for _ in 0..4 {h.step();}
+    for _ in 0..4 {
+        h.step();
+    }
     let mut focused = false;
     for _ in 0..80 {
-        assert_eq!(h.request("ui.key",json!({"key":"Tab"}),wait)["ok"],true);
-        let hit = crate::control::widget_hit(&h.app,"workspace:develop").expect("Develop is visible");
-        if h.view.ctx.memory(|m|m.has_focus(hit.id)) {focused=true;break;}
+        assert_eq!(h.request("ui.key", json!({"key":"Tab"}), wait)["ok"], true);
+        let hit = crate::control::widget_hit(&h.app, "workspace:develop").expect("Develop is visible");
+        if h.view.ctx.memory(|m| m.has_focus(hit.id)) {
+            focused = true;
+            break;
+        }
     }
-    assert!(focused,"real Tab navigation reaches Develop");
-    assert_eq!(h.request("ui.key",json!({"key":"Space"}),wait)["ok"],true);
-    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Develop);
-    assert_eq!((h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone()),before);
-    assert_eq!(h.request("ui.key",json!({"key":"2","cmd":true}),wait)["ok"],true);
-    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Library);
-    assert_eq!((h.app.session.source,h.app.session.filter.clone(),h.app.session.selection.clone()),before);
+    assert!(focused, "real Tab navigation reaches Develop");
+    assert_eq!(h.request("ui.key", json!({"key":"Space"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+    assert_eq!(h.request("ui.key", json!({"key":"2","cmd":true}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
 }
 
 #[test]
 fn local_presentation_routes_preserve_existing_menu_and_shortcuts() {
-    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()),[1600.0,1000.0],1.0);
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default()), [1600.0, 1000.0], 1.0);
     let wait = std::time::Duration::from_secs(10);
-    h.app.run("lens.grid",json!({})).unwrap();
-    for _ in 0..4 { h.step(); }
-    assert!(crate::control::widget_rect(&h.app,"icon:exploreSource").is_some());
-    assert!(crate::control::widget_rect(&h.app,"icon:cull").is_none());
-    assert!(crate::control::widget_rect(&h.app,"icon:people").is_none());
-    assert!(crate::control::widget_rect(&h.app,"icon:map").is_none());
-    for id in ["workspace:info","workspace:keywords"] {
-        assert!(crate::control::widget_rect(&h.app,id).is_some());
-        assert_eq!(h.request("ui.clickWidget",json!({"id":id}),wait)["ok"],true);
+    h.app.run("lens.grid", json!({})).unwrap();
+    for _ in 0..4 {
+        h.step();
     }
-    assert_eq!(h.app.ui.right,crate::state::RightPanel::Keywords);
-    assert_eq!(h.app.ui.workstation(),crate::state::Workstation::Library);
-    for (key,mode) in [("3",ViewMode::Detail),("4",ViewMode::Compare),("5",ViewMode::Map),("6",ViewMode::People),("2",ViewMode::PhotoGrid)] {
-        assert_eq!(h.request("ui.key",json!({"key":key,"cmd":true}),wait)["ok"],true);
-        assert_eq!(h.app.ui.view,mode);
+    assert!(crate::control::widget_rect(&h.app, "icon:exploreSource").is_some());
+    assert!(crate::control::widget_rect(&h.app, "icon:cull").is_none());
+    assert!(crate::control::widget_rect(&h.app, "icon:people").is_none());
+    assert!(crate::control::widget_rect(&h.app, "icon:map").is_none());
+    for id in ["workspace:info", "workspace:keywords"] {
+        assert!(crate::control::widget_rect(&h.app, id).is_some());
+        assert_eq!(h.request("ui.clickWidget", json!({"id":id}), wait)["ok"], true);
+    }
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Keywords);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    for (key, mode) in [("3", ViewMode::Detail), ("4", ViewMode::Compare), ("5", ViewMode::Map), ("6", ViewMode::People), ("2", ViewMode::PhotoGrid)]
+    {
+        assert_eq!(h.request("ui.key", json!({"key":key,"cmd":true}), wait)["ok"], true);
+        assert_eq!(h.app.ui.view, mode);
     }
 }
 
@@ -523,13 +548,46 @@ fn workspace_shell_palette_contrast() {
     let contrast = |ink: egui::Color32, bg: egui::Color32| contrast_ratio(Rgba::from(ink), Rgba::from(bg));
     for kind in ThemeKind::ALL {
         let p = ShellPalette::for_kind(kind);
-        for bg in [p.background,p.chrome,p.field,p.control,p.hover,p.pressed,p.selected] {
-            assert!(contrast(p.text,bg)>=4.5,"{kind:?} text against {bg:?}");
-            assert!(contrast(p.muted,bg)>=4.5,"{kind:?} muted against {bg:?}");
-            assert!(contrast(p.focus,bg)>=3.0,"{kind:?} focus against {bg:?}");
-            assert!(contrast(p.edge,bg)>=3.0,"{kind:?} edge against {bg:?}");
+        for bg in [p.background, p.chrome, p.field, p.control, p.hover, p.pressed, p.selected] {
+            assert!(contrast(p.text, bg) >= 4.5, "{kind:?} text against {bg:?}");
+            assert!(contrast(p.muted, bg) >= 4.5, "{kind:?} muted against {bg:?}");
+            assert!(contrast(p.focus, bg) >= 3.0, "{kind:?} focus against {bg:?}");
+            assert!(contrast(p.edge, bg) >= 3.0, "{kind:?} edge against {bg:?}");
         }
-        assert!(contrast(p.active,p.selected)>=4.5);
-        assert!(contrast(p.on_accent,p.accent)>=4.5);
+        assert!(contrast(p.active, p.selected) >= 4.5);
+        assert!(contrast(p.on_accent, p.accent) >= 4.5);
     }
+}
+
+
+#[test]
+fn workspace_archive_roundtrip_fences_prior_native_and_pending_task_press() {
+    use crate::state::Workstation;
+    let lib=crate::tests::fixtures::SyntheticLibrary::new("workspace-archive-fence");
+    let mut h=Headless::new(lib.app(),[1100.0,700.0],1.0);
+    h.app.run("lens.grid",json!({})).unwrap();
+    let selected=h.app.session.selection.clone();
+    let wait=std::time::Duration::from_secs(10);
+    assert!(h.step_until(wait,|h|crate::control::widget_rect(&h.app,"workspace:develop").is_some()));
+    let (tx,rx)=std::sync::mpsc::channel();
+    h.app.admit_gesture(&h.view.ctx.clone(),"ui.clickWidget".into(),json!({"id":"workspace:develop"}),tx).unwrap();
+    h.app.run("archive.open",json!({})).unwrap();
+    h.app.run("view.back",json!({})).unwrap();
+    assert!(h.step_until(wait,|h|h.app.pending_gestures.is_empty()));
+    assert_eq!(rx.try_recv().unwrap()["ok"],false);
+    assert_eq!(h.app.ui.workstation(),Workstation::Library);
+    let at=crate::control::widget_rect(&h.app,"workspace:develop").unwrap().center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE});
+    h.step();
+    assert!(h.view.ctx.input(|i|i.pointer.any_down()));
+    h.app.run("archive.open",json!({})).unwrap();
+    h.app.run("view.back",json!({})).unwrap();
+    h.events.push(egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE});
+    h.step();
+    assert_eq!(h.app.ui.workstation(),Workstation::Library,"old raw press is fenced");
+    assert_eq!(h.app.session.selection,selected);
+    assert_eq!(h.request("ui.clickWidget",json!({"id":"workspace:develop"}),wait)["ok"],true);
+    assert_eq!(h.app.ui.workstation(),Workstation::Develop,"a fresh deliberate click still works");
 }
