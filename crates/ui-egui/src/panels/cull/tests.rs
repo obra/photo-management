@@ -812,6 +812,12 @@ fn inferred_group_split_is_an_exact_structural_action_and_undoable() {
         std::fs::remove_file(path).unwrap();
     }
     let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    let no_marks = |h: &Headless| {
+        ids.iter().all(|id| {
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            p.flag == Flag::None && p.rating == 0 && p.label.is_none()
+        })
+    };
     h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
     super::action(&mut h.app, "cull.go", json!({"photo":ids[3]}));
@@ -820,18 +826,40 @@ fn inferred_group_split_is_an_exact_structural_action_and_undoable() {
     super::split_before_frame(&mut h.app, old); // stale staged target must not split
     assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().counts().stops, 1);
     h.step();
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
+    let open = h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT);
+    assert_eq!(open["ok"], true, "{open}");
     h.step();
+    assert!(egui::Popup::is_any_open(&h.view.ctx), "More really opened");
     assert!(crate::control::widget_hit(&h.app, "cull:split-before-frame").is_none(), "no split before the first shown frame");
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
+    // At this compact height the tall popup covers its own trigger. A second
+    // targeted More click is correctly refused (it could hit a colour label).
+    // Click the empty header outside the popup, as a person would dismiss it.
+    let dismiss = h.request("ui.click", json!({"x":260,"y":105}), TIMEOUT);
+    assert_eq!(dismiss["ok"], true, "{dismiss}");
+    h.step();
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "outside click dismisses More");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), Some(ids[0].0));
+    assert!(no_marks(&h), "no flags, ratings or labels changed");
     super::action(&mut h.app, "cull.go", json!({"photo":ids[3]}));
     h.step();
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);
+    let keep = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+    assert_eq!(keep["ok"], true, "{keep}");
     assert!(h.app.cull_view.armed.is_some());
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
+    // Moving the pointer disarms the waiting Keep and its label changes width.
+    // Let that real pointer motion lay out More at its new position before
+    // resolving the next exact click; never retarget a stale press.
+    let moved = h.request("ui.move", json!({"x":260,"y":105}), TIMEOUT);
+    assert_eq!(moved["ok"], true, "{moved}");
     h.step();
+    assert!(h.app.cull_view.armed.is_none());
+    let reopen = h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT);
+    assert_eq!(reopen["ok"], true, "{reopen}");
+    h.step();
+    assert!(egui::Popup::is_any_open(&h.view.ctx));
     assert!(h.painted_text().iter().any(|s| s == "Split before this frame"));
-    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:split-before-frame"}), TIMEOUT)["ok"], true);
+    let split = h.request("ui.clickWidget", json!({"id":"cull:split-before-frame"}), TIMEOUT);
+    assert_eq!(split["ok"], true, "{split}");
     h.step();
     let cull = h.app.session.cull_run.as_ref().unwrap();
     assert_eq!(cull.staged(), Some(ids[3].0));
@@ -839,12 +867,12 @@ fn inferred_group_split_is_an_exact_structural_action_and_undoable() {
     assert_eq!(cull.plan(&h.app.session.catalog).unwrap().reject.len(), 2);
     assert!(h.app.cull_view.armed.is_none(), "split disarms the older Keep");
     assert!(h.painted_text().iter().any(|s| s.contains("Keep + reject 2")));
-    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    assert!(no_marks(&h), "no flags, ratings or labels changed");
     key(&mut h, "Backspace");
     let cull = h.app.session.cull_run.as_ref().unwrap();
     assert_eq!(cull.run().counts().stops, 1);
     assert_eq!(cull.staged(), Some(ids[3].0));
-    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    assert!(no_marks(&h), "no flags, ratings or labels changed");
 }
 
 #[test]

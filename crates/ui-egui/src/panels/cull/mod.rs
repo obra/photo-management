@@ -1141,7 +1141,7 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     }
     name.push_str(". ");
     name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
-    name.push_str(" ");
+    name.push(' ');
     name.push_str(tr("Advance to the next stop."));
     if app.cull_view.armed == Some(s.target) {
         label = tr("Waiting for image").to_owned();
