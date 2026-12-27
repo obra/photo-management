@@ -279,6 +279,22 @@ fn workspace_develop_refuses_empty_or_modal() {
 }
 
 #[test]
+fn workspace_library_back_does_not_activate_or_close_parked_crop() {
+    use crate::state::{RightPanel, Workstation};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.run("panel.crop", json!({})).unwrap();
+    assert_eq!(app.ui.right, RightPanel::Crop);
+    app.run("lens.loupe", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Library);
+    app.run("view.back", json!({})).unwrap();
+    assert!(app.ui.view.is_grid(), "Escape from a Library loupe returns to the grid");
+    assert_eq!(app.ui.right, RightPanel::Crop, "the parked crop preference is not a visible back-stack entry");
+    app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), Workstation::Develop);
+    assert_eq!(app.ui.right, RightPanel::Crop);
+}
+
+#[test]
 fn same_detail_workstation_invalidates_pending_control() {
     use crate::state::{RightPanel, Workstation};
     use std::sync::mpsc::channel;
@@ -308,4 +324,33 @@ fn same_detail_workstation_invalidates_pending_control() {
         assert_eq!(flags(&h.app), old);
         assert!(h.app.synthetic.is_empty());
     }
+
+    // A round trip before layout must also invalidate the old request.
+    let (tx, rx) = channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"lens:grid"}), tx).unwrap();
+    h.app.run("workspace.develop", json!({})).unwrap();
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    let response = rx.try_recv().expect("stale round-trip request answered");
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+
+    // Like the existing queued-widget regressions: a move followed by a
+    // delivered press, then a change before its release is injected.
+    let (tx, rx) = channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"lens:grid"}), tx).unwrap();
+    h.step();
+    h.step();
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()), "the press reached the previous Library Detail layout");
+    h.app.run("workspace.develop", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    h.step();
+    let response = rx.try_recv().expect("stale held press answered");
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(!h.view.ctx.input(|i| i.pointer.any_down()), "canceled press released safely");
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.session.active(), Some(active));
+    assert_eq!(flags(&h.app), old);
 }

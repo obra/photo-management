@@ -761,7 +761,15 @@ fn workspace_review_leaves_and_reenters_without_armed_replay() {
     // before the next pass) must invalidate that UI readiness/arm.
     key(&mut h, "Enter");
     key(&mut h, "Enter");
-    assert!(h.app.cull_view.armed.is_some());
+    let target = h.app.cull_view.armed.expect("a fresh Return has been armed");
+    // This models the prior display receipt already captured by the host,
+    // with the original route serial, not a decision-ready image.
+    let prior = super::Presentation {
+        context: Some(target),
+        workstation_revision: h.app.ui.workstation_revision,
+        stage: Some((target, false)),
+        ..Default::default()
+    };
     h.app.run("archive.open", json!({})).unwrap();
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Archive)));
     assert!(h.app.cull_view.armed.is_none());
@@ -769,6 +777,9 @@ fn workspace_review_leaves_and_reenters_without_armed_replay() {
     h.app.run("view.back", json!({})).unwrap();
     assert_eq!(h.app.ui.view, ViewMode::Cull);
     assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    let ctx = h.view.ctx.clone();
+    super::apply_presentation(&mut h.app, &ctx, prior, false);
+    assert!(h.app.cull_view.displayed.is_none(), "old pre-Archive display receipt cannot authorize the restored route");
     h.step();
     let run = h.app.session.cull_run.as_ref().unwrap();
     assert_eq!((run.serial, run.staged(), run.source_key().to_owned(), run.run().counts().stops), (serial, staged, source, stops));
