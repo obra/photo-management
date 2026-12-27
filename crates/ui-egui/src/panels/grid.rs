@@ -3,6 +3,7 @@
 mod date_jump;
 #[cfg(test)]
 mod date_jump_flow_tests;
+mod editorial;
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
 #[cfg(test)]
@@ -73,6 +74,9 @@ pub struct GridStats {
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t0 = web_time::Instant::now();
+    if app.ui.view == ViewMode::PhotoGrid && ui.available_width() >= 640.0 && ui.available_height() >= 440.0 {
+        egui::Panel::bottom("library-time-ribbon").exact_size(62.0).frame(egui::Frame::NONE).show(ui, |ui| editorial::ribbon(app, ui));
+    }
     show_inner(app, ui);
     app.caches.grid_stats.frames += 1;
     app.caches.grid_stats.last_show = t0.elapsed();
@@ -107,6 +111,7 @@ pub struct GridCache {
     large: Option<virtual_grid::VirtualGrid>,
     selection_summary: selection_summary::Cache,
     date_jump: date_jump::Cache,
+    editorial_ribbon: editorial::Ribbon,
     stop_badges: HashMap<PhotoId, Option<StopBadge>>,
     stop_badge_key: Option<(u64, u64, u64)>,
 }
@@ -417,6 +422,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     draw_source_header(app, ui, &cnt, generation, &ids);
     super::chips::show(app, ui, &chips);
+    if editorial::resume(app, ui) {
+        return;
+    }
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
         if let Some(by) = app.ui.timeline {
@@ -780,6 +788,7 @@ pub(crate) const WHEEL_OFF: egui::scroll_area::ScrollSource =
 
 /// Height of a date header row (points).
 pub const HEADER_H: f32 = 40.0;
+pub(super) const CAPTION_H: f32 = 20.0;
 
 /// Cell rectangles (one per photo, in order), date-header rectangles (one per group, top to
 /// bottom), the rows of cells (top to bottom, for finding the visible ones by binary search) and
@@ -924,7 +933,7 @@ pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: 
                     x += w + gap;
                 }
                 out.rows.push(GridRow { top: y, bottom: y + h, start: i, end: j });
-                y += h + gap;
+                y += h + gap + CAPTION_H;
                 i = j;
             }
         }
@@ -965,7 +974,9 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     let n = run.count;
     let count = crate::i18n::tr_format!("· {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
-    let action = Rect::from_min_max(pos2((r.right() - 66.0).max(r.left()), r.top()), r.max);
+    let editorial = app.ui.view == ViewMode::PhotoGrid && r.width() >= 640.0;
+    let action_w = if editorial { 138.0 } else { 66.0 };
+    let action = Rect::from_min_max(pos2((r.right() - action_w).max(r.left()), r.top()), r.max);
     let select = Rect::from_min_max(r.min, pos2(action.left(), r.bottom()));
     let owner = (app.session.library_generation(), generation, run.start, pinned);
     let resp = host::live(ui).then(|| host::target(ui, ("group-header", owner), select, host::Target::new(format!("{label} {count}"))));
@@ -978,8 +989,11 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     if pinned {
         p.rect_filled(r, 0.0, crate::theme::ShellPalette::current(ui.ctx()).background);
     }
-    p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
-    let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Title), if hovered { t.text } else { t.text_label });
+    if !editorial {
+        p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
+    }
+    let font = if editorial { crate::theme::editorial_font(23.0) } else { Tokens::role(ui, TypeRole::Title) };
+    let g = p.layout_no_wrap(label, font, if hovered { t.text } else { t.text_label });
     let x = r.left() + gallery_inset(ui.ctx(), app.ui.view == ViewMode::SquareGrid);
     let gw = g.size().x;
     p.with_clip_rect(select.intersect(ui.clip_rect())).galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
@@ -990,7 +1004,13 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
         Tokens::role(ui, TypeRole::Label),
         t.text_dim,
     );
-    p.text(action.center(), Align2::CENTER_CENTER, "Cull", Tokens::role(ui, TypeRole::Label), t.accent);
+    p.text(
+        action.center(),
+        Align2::CENTER_CENTER,
+        crate::i18n::tr(if editorial { "Review this date" } else { "Cull" }),
+        Tokens::role(ui, TypeRole::Label),
+        t.accent,
+    );
     if app.session.view_updating() {
         return;
     }
@@ -1183,6 +1203,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let p = ui.painter();
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
+    if !square && app.ui.show_filenames && onscreen {
+        crate::widgets::register_geometry(ui.ctx(), format!("grid:caption:{}", id.0), editorial::caption_rect(r));
+    }
     // Stars on hover: the decision marks (flag, colour label) always show; the stars and the edited
     // mark only while the photo is hovered or selected, so a mostly rated library stays clean.
     let engaged = hovered || selected;
@@ -1493,7 +1516,9 @@ pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect:
 }
 
 fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo: &lightcraft_catalog::Photo, r: Rect, square: bool) {
-    if square && app.ui.show_filenames {
+    if !square && app.ui.show_filenames {
+        editorial::paint_caption(app, p, photo, r);
+    } else if square && app.ui.show_filenames {
         let m = &photo.meta;
         let name = match app.ui.grid_info.as_str() {
             "exposure" => {
@@ -1664,6 +1689,9 @@ fn library_header_date(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, ge
 
 fn library_header_layout(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
     let t = Tokens::get(ui.ctx());
+    if app.ui.view == ViewMode::PhotoGrid && ui.available_width() >= 640.0 {
+        return editorial::header(app, ui, cnt, jump_width);
+    }
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     let palette = crate::theme::ShellPalette::current(ui.ctx());
     ui.painter().rect_filled(hr, 0.0, palette.background);
@@ -2584,7 +2612,7 @@ mod tests {
         assert!(first_row.iter().all(|c| c.height() <= 150.0 + 0.01));
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
-        assert!((l.height - (last.bottom() + 9.0)).abs() < 0.01);
+        assert!((l.height - (last.bottom() + 9.0 + CAPTION_H)).abs() < 0.01);
     }
 
     #[test]
