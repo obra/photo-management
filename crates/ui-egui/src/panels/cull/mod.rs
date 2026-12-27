@@ -3,6 +3,7 @@
 use egui::{RichText, Ui, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_cull::run::{Counts, Mark, Position, Scope};
+use lightcraft_cull::stops::Why;
 use lightcraft_reads::Verdict;
 use serde_json::{Value, json};
 
@@ -198,8 +199,18 @@ struct Snapshot {
     frame_name: String,
     captured: Option<String>,
     bracket: bool,
+    why: Why,
+    keep_scope: Option<KeepScope>,
     save_problem: Option<String>,
     stack_updates_ready: bool,
+}
+// The same exposure-level plan the engine would apply, after its physical
+// companion safety filters. It is not a count of files or visible thumbnails.
+#[derive(Clone, Copy)]
+struct KeepScope {
+    rejects: usize,
+    bracket_siblings: usize,
+    was_rejected: bool,
 }
 #[derive(Clone)]
 struct Frame {
@@ -239,6 +250,12 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
     let photo = cull.staged().unwrap_or(0);
     let frame_name = app.session.catalog.photo(PhotoId(photo)).map_or_else(String::new, |p| p.file_name.clone());
     let hidden = all.len().saturating_sub(frames.len()) + run.stops().left_out(stop as usize).count();
+    let why = run.stops().why(stop as usize);
+    let keep_scope = cull.plan(&app.session.catalog).map(|plan| KeepScope {
+        rejects: plan.reject.len(),
+        bracket_siblings: plan.exposures.len(),
+        was_rejected: plan.was_rejected,
+    });
     Some(Snapshot {
         target: Target { generation: app.session.library_generation(), run: cull.serial, photo },
         name: cull.name.clone(),
@@ -252,7 +269,9 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         hidden,
         frame_name,
         captured: all.first().and_then(|id| app.session.catalog.photo(PhotoId(*id))).and_then(|p| p.captured.clone()),
-        bracket: run.stops().why(stop as usize) == lightcraft_cull::stops::Why::Bracket,
+        bracket: why == Why::Bracket,
+        why,
+        keep_scope,
         save_problem: cull.save_problem(),
         stack_updates_ready: cull.stack_updates_ready(),
     })
@@ -628,6 +647,9 @@ fn selection_color(ctx: &egui::Context) -> egui::Color32 {
 /// Quiet, keyboard-aware controls. Register the real response so pointer
 /// automation and accessibility use the same target as a human click.
 fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool {
+    named_control(ui, id, text, tip, primary, None)
+}
+fn named_control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, name: Option<&str>) -> bool {
     let t = Tokens::get(ui.ctx());
     let (fill, ink, stroke) = if primary {
         let (selection, ink) = selection_colors(t, ui.visuals().dark_mode);
@@ -641,6 +663,9 @@ fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool 
         .corner_radius(6.0)
         .min_size(vec2(if primary { 122.0 } else { 36.0 }, 30.0));
     let response = ui.add(button).on_hover_text(tr(tip));
+    if let Some(name) = name {
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, name);
+    }
     crate::widgets::register_response(format!("cull:{id}"), response.rect, &response);
     release_pointer_focus(&response).clicked()
 }
@@ -877,6 +902,10 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     ui.label(RichText::new(format!("{} {} · {} {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"), time)).size(11.0).color(t.text_dim));
     if s.bracket {
         ui.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    } else if s.why == Why::Burst {
+        let explanation = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
+        let response = ui.label(RichText::new(tr("Inferred time group")).small().color(t.text_label)).on_hover_text(explanation);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, explanation);
     }
     ui.add_space(5.0);
     if s.frames.is_empty() {
@@ -989,8 +1018,30 @@ fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, prima
         let _ = keys::run(app, id);
     }
 }
-fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
-    ui.menu_button(tr("More"), |ui| {
+fn can_split_before_frame(s: &Snapshot) -> bool {
+    // The inferred temporal group is an editable review stop, not a
+    // shutter event. Only offer a boundary after an earlier shown frame.
+    s.why == Why::Burst && s.frames.iter().position(|f| f.id == s.target.photo).is_some_and(|i| i > 0)
+}
+fn split_before_frame(app: &mut LightcraftApp, displayed: Target) {
+    // Structural changes must not execute a previously armed Return or
+    // redirect a stale More-menu choice to another staged photo/library.
+    app.cull_view.armed = None;
+    if target(app) != Some(displayed) || !snapshot(app).is_some_and(|s| can_split_before_frame(&s)) {
+        return;
+    }
+    action(app, "cull.splitStack", json!({"photo":displayed.photo}));
+}
+fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let menu = ui.menu_button(tr("More"), |ui| {
+        if can_split_before_frame(s) {
+            let split = ui.button(tr("Split before this frame")).on_hover_text(tr("Make a new review stop here without changing flags"));
+            crate::widgets::register_response("cull:split-before-frame", split.rect, &split);
+            if release_pointer_focus(&split).clicked() {
+                split_before_frame(app, s.target);
+                ui.close();
+            }
+        }
         if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready())
             && release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
                 .clicked()
@@ -1046,6 +1097,7 @@ fn actions_menu(app: &mut LightcraftApp, ui: &mut Ui) {
             }
         }
     });
+    crate::widgets::register_response("cull:more", menu.response.rect, &menu.response);
 }
 fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
     let catalog = &app.session.catalog;
@@ -1053,6 +1105,55 @@ fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
     let raw = catalog.photo(id)?;
     (!companions.is_empty())
         .then(|| companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
+}
+
+fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
+    let Some(scope) = s.keep_scope else {
+        let unknown = tr("Keep; stack decision scope unavailable");
+        return if app.cull_view.armed == Some(s.target) {
+            (tr("Waiting for image").to_owned(), format!("{}. {unknown}", tr("Waiting for image")))
+        } else {
+            (keyed(app, "Keep (scope unknown)", "cullView.start"), unknown.to_owned())
+        };
+    };
+    let mut label = if s.bracket {
+        tr("Keep bracket").to_owned()
+    } else if scope.rejects > 0 {
+        format!("{} {}", tr("Keep + reject"), scope.rejects)
+    } else {
+        tr("Keep").to_owned()
+    };
+    let mut name = tr(if scope.was_rejected { "Keep selected previously rejected exposure" } else { "Keep selected exposure" }).to_owned();
+    if s.bracket && scope.bracket_siblings > 0 {
+        name.push_str(&format!(
+            " {} {} {}",
+            tr("and pick"),
+            scope.bracket_siblings,
+            tr(if scope.bracket_siblings == 1 { "other shown undecided bracket exposure" } else { "other shown undecided bracket exposures" })
+        ));
+    } else if scope.rejects > 0 {
+        name.push_str(&format!(
+            " {} {} {}",
+            tr("and reject"),
+            scope.rejects,
+            tr(if scope.rejects == 1 { "other shown undecided exposure" } else { "other shown undecided exposures" })
+        ));
+    }
+    name.push_str(". ");
+    name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
+    name.push_str(" ");
+    name.push_str(tr("Advance to the next stop."));
+    if app.cull_view.armed == Some(s.target) {
+        label = tr("Waiting for image").to_owned();
+        name = format!("{}. {name}", tr("Waiting for image"));
+    } else {
+        let key = shortcut(app, "cullView.start");
+        if !key.is_empty() {
+            label.push_str(&format!("  {key}"));
+            name.push_str(&format!(" ({key})"));
+        }
+    }
+    (label, name)
 }
 
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
@@ -1068,15 +1169,8 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         crate::widgets::register_response("cull:companions", response.rect, &response);
     }
     ui.horizontal(|ui| {
-        let keep = if s.bracket { "Keep bracket" } else { "Keep" };
-        let armed = app.cull_view.armed == Some(s.target);
-        let label = if armed { tr("Waiting for image").to_owned() } else { keyed(app, keep, "cullView.start") };
-        let tip = if s.bracket {
-            "Keep shown undecided bracket exposures; advance (Return)"
-        } else {
-            "Keep this, reject shown undecided siblings; advance (Return)"
-        };
-        if control(ui, "keep", &label, tip, true) {
+        let (label, name) = keep_words(app, s);
+        if named_control(ui, "keep", &label, &name, true, Some(&name)) {
             commit_return(app);
         }
         key_control(app, ui, "cullView.skip", "Skip", false);
@@ -1089,7 +1183,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
             key_control(app, ui, "cullView.zoom", zoom, false);
         }
-        actions_menu(app, ui);
+        actions_menu(app, ui, s);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             key_control(app, ui, "cullView.undo", "Undo", false);
             if roomy && let Some(status) = app.cull_view.message.as_deref() {

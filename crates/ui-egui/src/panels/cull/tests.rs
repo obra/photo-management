@@ -823,7 +823,7 @@ fn inferred_group_split_is_an_exact_structural_action_and_undoable() {
     assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
     h.step();
     assert!(crate::control::widget_hit(&h.app, "cull:split-before-frame").is_none(), "no split before the first shown frame");
-    key(&mut h, "Escape");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
     super::action(&mut h.app, "cull.go", json!({"photo":ids[3]}));
     h.step();
     assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);
