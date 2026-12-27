@@ -648,6 +648,37 @@ fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep()
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
 
+#[test]
+fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("shell-review-context", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Shell review fixture"})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    h.settle(wait);
+    let idle = h.app.canvas_rect.unwrap().top();
+    assert!(idle <= 128.0, "idle Review must not reserve a blank 42pt context row: {idle}");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
+    assert!(crate::text_field::focused(&h.view.ctx, "field:search"));
+    h.settle(wait);
+    assert!(h.app.canvas_rect.unwrap().top() > idle + 20.0, "focused search still gets a real assistance row");
+    assert_eq!(h.request("ui.key", json!({"key":"Escape"}), wait)["ok"], true);
+    h.settle(wait);
+    assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0, "idle space must be reclaimed again");
+    let mut problem = crate::panels::library_problem::LibraryProblem::new("missing", "test");
+    problem.dismissed = true;
+    h.app.library_problem = Some(problem);
+    h.settle(wait);
+    assert!(crate::control::widget_rect(&h.app, "indicator:temporarySession").is_some(), "temporary-session warning must remain visible");
+    assert!(h.app.canvas_rect.unwrap().top() > idle + 10.0);
+    h.app.library_problem = None;
+    h.settle(wait);
+    assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0);
+}
+
 fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
     use crate::menubar::MenuNode;
     for node in nodes {

@@ -646,6 +646,30 @@ fn snapshot_subcommand_renders_the_ui_headlessly() {
     assert_eq!((d.width, d.height), (640, 480));
 }
 
+#[test]
+fn fresh_loaded_snapshot_starts_in_quiet_library() {
+    let script = tmp("fresh-library.jsonl");
+    let image = tmp("fresh-library.png");
+    std::fs::write(
+        &script,
+        format!("{}\n{}\n{}\n",
+            json!({"method": "ui.settle"}),
+            json!({"method": "ui.inspect"}),
+            json!({"method": "ui.widgets"})),
+    ).unwrap();
+    let output = Command::new(binary())
+        .args(["snapshot", "--demo", "--script"]).arg(&script).args(["-o"]).arg(&image)
+        .args(["--size", "1440x900"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 3);
+    assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+    assert_eq!(replies[1]["result"]["ui"]["view"], "photoGrid");
+    let widgets = replies[2]["result"].as_array().unwrap();
+    assert!(widgets.iter().any(|w| w["id"] == "lens:grid"));
+    assert!(!widgets.iter().any(|w| matches!(w["id"].as_str(), Some("panel:right_panel" | "icon:edit" | "slider:light.exposure"))));
+}
+
 /// Issue #166: a scripted request that fails makes `snapshot` exit non-zero. The failed reply is
 /// still printed, the later lines still run, and the final `-o` screenshot is still written.
 #[test]
