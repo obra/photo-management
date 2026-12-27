@@ -502,7 +502,16 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let scroll_rect = ui.available_rect_before_wrap();
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
-    egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF).show_viewport(ui, |ui, viewport| {
+    let mut scroll_area = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF);
+    if follow == Follow::NewOrder {
+        // A previous glide targets rectangles in the old order. If the new active
+        // cell is already visible, egui's scroll_to_rect produces zero delta and
+        // leaves that old animation running. Cancel its target at the last painted
+        // offset before asking the new layout to follow the active photo.
+        let limit = (total_h - scroll_rect.height()).max(0.0);
+        scroll_area = scroll_area.vertical_scroll_offset(app.grid_scroll.unwrap_or(0.0).clamp(0.0, limit));
+    }
+    scroll_area.show_viewport(ui, |ui, viewport| {
         let limit = (total_h - viewport.height()).max(0.0);
         let target = pages.iter().fold(viewport.top(), |y, step| (y + step * viewport.height()).clamp(0.0, limit));
         let delta = wheel + vec2(0.0, viewport.top() - target);
