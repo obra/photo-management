@@ -47,12 +47,20 @@ fn workspace_switcher_actual_geometry_and_accesskit() {
         let canvas = h.app.canvas_rect.expect("actual grid canvas");
         let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit enabled");
         let tree = access.update();
+        let bars: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == Role::Toolbar && node.label() == Some("Workspaces")).collect();
+        assert_eq!(bars.len(), 1, "one real Workspaces toolbar");
+        let bar = bars[0].1.bounds().expect("workspace toolbar bounds");
         let rects: Vec<_> = names
             .iter()
             .enumerate()
             .map(|(i, (name, label))| {
                 assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == *name).count(), 1, "{name}");
                 let rect = crate::control::widget_rect(&h.app, name).unwrap();
+                assert!(
+                    bar.x0 <= f64::from(rect.left()) && bar.x1 >= f64::from(rect.right())
+                        && bar.y0 <= f64::from(rect.top()) && bar.y1 >= f64::from(rect.bottom()),
+                    "{name} {rect:?} outside real toolbar {bar:?}"
+                );
                 let hit = crate::control::widget_hit(&h.app, name).unwrap();
                 let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native access node").1;
                 assert_eq!(node.role(), Role::Button);
