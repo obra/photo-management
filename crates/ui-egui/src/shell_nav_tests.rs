@@ -434,6 +434,11 @@ fn same_detail_workstation_invalidates_pending_control() {
     assert_eq!(h.app.session.active(), Some(active));
     assert_eq!(flags(&h.app), old);
 
+    assert_native_detail_press_fenced(&mut h, active, old);
+}
+
+fn assert_native_detail_press_fenced(h: &mut Headless, active: lightcraft_catalog::PhotoId, old: lightcraft_catalog::Flag) {
+    use crate::state::Workstation;
     // The real host's raw pointer path has no PendingGesture record.
     // A task transition while that press is held must still revoke the
     // previous ownership rather than deliver a late click to the new task.
@@ -453,14 +458,14 @@ fn same_detail_workstation_invalidates_pending_control() {
     assert_eq!(h.app.ui.view, ViewMode::Detail, "native release did not activate the previous Library control");
     assert_eq!(h.app.ui.workstation(), Workstation::Develop);
     assert_eq!(h.app.session.active(), Some(active));
-    assert_eq!(flags(&h.app), old);
+    assert_eq!(h.app.session.catalog.photo(active).unwrap().flag, old);
 }
 
 #[test]
 fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
     use crate::{
         control::widget_rect,
-        state::{Dialog, RightPanel, Workstation, Zoom},
+        state::{RightPanel, Workstation, Zoom},
     };
     let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("quiet-library-tools", 2, [512, 384]);
     let mut h = Headless::new(lib.app(), [1200.0, 900.0], 1.0);
@@ -508,6 +513,19 @@ fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
         assert_eq!(h.app.ui.right, right);
         assert_eq!(h.app.ui.workstation(), Workstation::Library);
     }
+    assert_parked_library_delete_and_editor_restore(&mut h, id, initial, wait);
+}
+
+fn assert_parked_library_delete_and_editor_restore(
+    h: &mut Headless,
+    id: lightcraft_catalog::PhotoId,
+    initial: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+    wait: std::time::Duration,
+) {
+    use crate::{
+        control::widget_rect,
+        state::{Dialog, RightPanel, Workstation},
+    };
     h.app.ui.right = RightPanel::Masking;
     h.app.ui.tool = "brush".into();
     h.step();
@@ -629,6 +647,39 @@ fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep()
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
 
+fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
+    use crate::menubar::MenuNode;
+    for node in nodes {
+        match node {
+            MenuNode::Item { id, enabled, .. } if !matches!(id.as_str(), "app.quit" | "view.back") => {
+                assert!(!enabled, "visible menu action {id} must be disabled")
+            }
+            MenuNode::Submenu { children, .. } => closed_menu(children),
+            _ => {}
+        }
+    }
+}
+
+fn assert_archive_route_blocked(app: &mut LightcraftApp, id: &str, soft_proof: bool) {
+    use crate::menubar::{NativeCommand, native_command_policy, run_item, run_native_command};
+    assert!(!crate::menus::ui_enabled(app, id), "{id} is disabled in menu");
+    assert_eq!(native_command_policy(app, id), NativeCommand::Blocked, "{id}");
+    let params = match id {
+        "photo.rate" => json!({"rating":5}),
+        "photo.flag" => json!({"flag":"pick"}),
+        "view.softProof" => json!({"on":!soft_proof}),
+        _ => json!({}),
+    };
+    assert_eq!(run_native_command(app, id, params.clone()), NativeCommand::Blocked, "{id}");
+    assert!(run_item(app, id, params).is_err(), "{id}");
+}
+
+fn assert_archive_frozen_run(before: &serde_json::Value, after: &serde_json::Value, id: &str) {
+    for key in ["run", "photo", "place", "plan", "scope"] {
+        assert_eq!(before[key], after[key], "{id}: {key}");
+    }
+}
+
 #[test]
 fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
     use crate::{
@@ -711,18 +762,6 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         let undo = app.session.undo.len();
         let soft_proof = app.ui.soft_proof;
         let tool = app.ui.tool.clone();
-        fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
-            use crate::menubar::MenuNode;
-            for node in nodes {
-                match node {
-                    MenuNode::Item { id, enabled, .. } if !matches!(id.as_str(), "app.quit" | "view.back") => {
-                        assert!(!enabled, "visible menu action {id} must be disabled")
-                    }
-                    MenuNode::Submenu { children, .. } => closed_menu(children),
-                    _ => {}
-                }
-            }
-        }
         for (_, nodes) in crate::menubar::menu_bar(&app) {
             closed_menu(&nodes);
         }
@@ -731,16 +770,7 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         assert!(sitting["run"].is_u64());
         assert!(app.session.active().is_some());
         for id in routes {
-            assert!(!crate::menus::ui_enabled(&app, id), "{id} is disabled in menu");
-            assert_eq!(native_command_policy(&app, id), NativeCommand::Blocked, "{id}");
-            let params = match id {
-                "photo.rate" => json!({"rating":5}),
-                "photo.flag" => json!({"flag":"pick"}),
-                "view.softProof" => json!({"on":!soft_proof}),
-                _ => json!({}),
-            };
-            assert_eq!(run_native_command(&mut app, id, params.clone()), NativeCommand::Blocked, "{id}");
-            assert!(run_item(&mut app, id, params).is_err(), "{id}");
+            assert_archive_route_blocked(&mut app, id, soft_proof);
             assert!(matches!(app.ui.dialog, Some(crate::state::Dialog::Archive)));
             assert_eq!(app.ui.workstation(), workspace);
             assert_eq!(app.ui.view, view);
@@ -752,9 +782,7 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
             assert_eq!(app.ui.soft_proof, soft_proof, "{id}: soft proof");
             assert_eq!(app.ui.tool, tool, "{id}: editor tool");
             let after = app.run("cull.state", json!({})).unwrap();
-            for key in ["run", "photo", "place", "plan", "scope"] {
-                assert_eq!(sitting[key], after[key], "{id}: {key}");
-            }
+            assert_archive_frozen_run(&sitting, &after, id);
         }
         assert_eq!(native_command_policy(&app, "app.quit"), NativeCommand::Quit);
         assert_eq!(run_native_command(&mut app, "view.back", json!({})), NativeCommand::Run);

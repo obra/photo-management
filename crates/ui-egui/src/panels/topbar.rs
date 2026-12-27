@@ -153,9 +153,21 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 // These are the existing actual sidebar and Back commands,
                 // not second task selectors. Forward was a disabled placeholder.
                 let sidebar = app.ui.left_panel;
-                draw_icon_command(app, ui, row.take(HIT, HIT), "sidebar", Icon::Sidebar, "Show/hide My Photos panel", "view.leftPanel", sidebar);
+                draw_icon_command(
+                    app,
+                    ui,
+                    row.take(HIT, HIT),
+                    TitleIconCommand { id: "sidebar", icon: Icon::Sidebar, tip: "Show/hide My Photos panel", command: "view.leftPanel" },
+                    sidebar,
+                );
                 if plan.back {
-                    draw_icon_command(app, ui, row.take(HIT, HIT), "back", Icon::Back, "Back", "view.back", false);
+                    draw_icon_command(
+                        app,
+                        ui,
+                        row.take(HIT, HIT),
+                        TitleIconCommand { id: "back", icon: Icon::Back, tip: "Back", command: "view.back" },
+                        false,
+                    );
                 }
                 if plan.wordmark > 0.0 {
                     let r = row.take(plan.wordmark, 32.0);
@@ -184,7 +196,15 @@ fn menu_in_rect(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
     crate::menubar::show_in_window(app, &mut child, room.width());
 }
 
-fn draw_icon_command(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, icon: Icon, tip: &str, command: &str, selected: bool) {
+struct TitleIconCommand {
+    id: &'static str,
+    icon: Icon,
+    tip: &'static str,
+    command: &'static str,
+}
+
+fn draw_icon_command(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: TitleIconCommand, selected: bool) {
+    let TitleIconCommand { id, icon, tip, command } = spec;
     let mut child =
         ui.new_child(egui::UiBuilder::new().id_salt(("title-icon", id)).max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_clip_rect(ui.clip_rect().intersect(rect));
