@@ -44,3 +44,45 @@ NoDetail focus observations, all five exposures rated Good, no recommended frame
 and every catalog flag unchanged. This is correct conservative abstention on the
 one macro scene, not positive identification of FocusMoved, a benchmark of keeper
 accuracy, five independent captures, or evidence about a photographer's intention.
+
+## Executed automatic temporal grouping probe (27 December 2026)
+
+The exact public Linux x86-64 CLI `eeeb524f524014f42f155e95de36eeffa1716119`
+imported 19 original DNGs across four existing
+[Google HDR+ capture groups](https://hdrplusdata.org/dataset.html), CC BY-SA
+(Hasinoff et al., *Burst photography for high dynamic range and low-light
+imaging on mobile cameras*, ACM TOG 35(6), 2016).
+All four provider groups (5/4/5/5 records) matched automatic Cull stop membership
+before explicit scanning and after all 19 reads and a no-op refresh. Pairwise
+against provider membership: 36 true positives, 135 true negatives, no false
+positives or negatives. Fourteen originals have valid capture dates (26 true
+positives, 65 true negatives); five have a shared 1969 placeholder despite a
+2014 provider group. The latter group supplies no within-stratum negatives.
+The valid groups' timestamps agree to the subsecond internally and are far
+apart between groups: an easy temporal regression, not a general error rate.
+
+A second frozen selection from the full provider index used the two closest
+adjacent same-device-prefix capture directories (1.428 seconds apart by provider
+folder timestamps), all three original DNGs from each (47.77 MB total).
+Independent EXIF and native import confirm the same camera make/model and a
+1.421-second gap between groups. Same-scene, similar-viewpoint captures in
+preserved provider directories grouped 3+3 before analysis, after six completed
+reads and refresh, and in a fresh postscan run: 6 true-positive and 9 true-negative
+pairs. With the exact same originals copied into one folder and renamed to a
+continuous camera-like sequence (a **filename/folder-only control**, not actual
+camera paths), Cull grouped all six together before and after analysis. Against
+the strict provider shutter-group oracle this is 6 true positives, 9 false
+positives, 0 false negatives (40% precision, 100% recall in this one control).
+A supplemental flat-folder control retaining the reset file counters agreed.
+All physical flags stayed unchanged; no timestamps were edited and no manual
+joins or commits made. No dataset imagery is distributed.
+
+The flat control is within the default two-second grouping gap. Provider folder
+boundaries and original counter resets are relevant evidence, and a nearby
+related capture can deliberately be grouped into a useful culling choice.
+`Why::Burst` is an inferred temporal review stop, not a verified camera shutter
+event. Neither a merge against the strict trigger oracle nor these small samples
+establish a culling defect or human keeper accuracy. Make the reason and scope of
+the current Keep action clear, preserve individual decisions and explicit split,
+and keep independent near-capture/different-viewpoint tests separate from keeper
+ranking and from RAW/JPEG same-exposure matching.
