@@ -1253,6 +1253,22 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
             items.push(MenuNode::Separator);
             items.extend(last);
         }
+        // Some submenus build their own dynamic entries (ratings, labels,
+        // albums, etc.) instead of using MenuEntry. Apply the same modal
+        // boundary at the finished tree so both native and in-window menus
+        // expose the actual disabled state, not just a later refusal.
+        if matches!(app.ui.dialog, Some(Dialog::Archive)) {
+            fn disable_under_archive(app: &LightcraftApp, nodes: &mut [MenuNode]) {
+                for node in nodes {
+                    match node {
+                        MenuNode::Item { id, enabled, .. } => *enabled &= !crate::shell_nav::navigation_blocked(app, id),
+                        MenuNode::Submenu { children, .. } => disable_under_archive(app, children),
+                        MenuNode::Separator => {}
+                    }
+                }
+            }
+            disable_under_archive(app, &mut items);
+        }
         bar.push((title.to_string(), tidy(items)));
     }
     bar
@@ -1262,7 +1278,7 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     if crate::shell_nav::navigation_blocked(app, id) {
-        return Err(crate::i18n::tr("Close the open window before switching workspaces.").to_owned());
+        return Err(crate::i18n::tr("Close the open window before using this command.").to_owned());
     }
     if crate::menus::parked_diagnostic(app, id) {
         return Err(crate::i18n::tr("Open Develop to use this diagnostic.").to_owned());

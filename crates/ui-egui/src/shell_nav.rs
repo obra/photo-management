@@ -32,6 +32,14 @@ pub(crate) struct State {
 /// a blocking library operation. The legacy direct control commands retain
 /// their existing semantics; the UI and menu boundaries use this policy.
 pub(crate) fn navigation_blocked(app: &LightcraftApp, id: &str) -> bool {
+    // Archive's interim window is modal, not a new foreground catalog.
+    // Every app-menu dispatch targets the underlying workstation; even a
+    // non-route (Rate, Delete, a gradient, undo) can mutate it. Its own
+    // controls use direct, separately scoped commands and text editing is
+    // local to the focused field. Keep the host's Quit and explicit Back.
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Archive)) {
+        return !matches!(id, "view.back" | "app.quit");
+    }
     // Old native menu IDs (and the shortcuts bound to them) are still
     // real route owners. Do not equate an old View command with a harmless
     // toggle: Compare can choose a pair and Cull can start a new sitting.
