@@ -103,6 +103,26 @@ fn assert_nondate_inactive(h: &Headless) {
     assert!(crate::control::widget_hit(&h.app, FEBRUARY).is_none());
 }
 
+fn enter_and_return(h: &mut Headless, view: ViewMode, selection: &lightcraft_engine::Selection) -> Value {
+    click(h, "lens:cull");
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    if crate::control::widget_hit(&h.app, "cull:start").is_some() {
+        click(h, "cull:start");
+    }
+    assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, "cull:keep").is_some()), "actual Review Stage");
+    let review = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(review["counts"]["photos"], 23, "Review freezes the entire preexisting filter, not the jumped month");
+    assert_eq!(&h.app.session.selection, selection);
+    assert!(crate::control::widget_rect(&h.app, "grid:scroll").is_none());
+    if view == ViewMode::SquareGrid {
+        ask(h, "ui.key", json!({"key":"Escape"}));
+    } else {
+        click(h, "lens:grid");
+    }
+    assert_eq!(h.app.ui.view, view);
+    review
+}
+
 fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let (_lib, mut h, ids) = fixture(tag, view, size);
     let without_date = viewport(&h);
@@ -139,7 +159,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     assert!(onscreen(&h, ids[7]).is_none(), "filtered exposure cannot be a jump destination");
     let jumped = onscreen(&h, target).expect("first shown February exposure must be genuinely visible");
     let jump_y = jumped.top() - viewport(&h).top();
-    assert!(jump_y >= -1.0 && jump_y <= 100.0, "land at the beginning of the date, not any random visible row: {jump_y}");
+    assert!((-1.0..=100.0).contains(&jump_y), "land at the beginning of the date, not any random visible row: {jump_y}");
     same_viewport(before_viewport, viewport(&h));
     same_library(&before, &library_state(&mut h));
     assert_eq!(h.app.session.selection, selection);
@@ -152,22 +172,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let idle = onscreen(&h, target).unwrap();
     assert!((idle.top() - viewport(&h).top() - jump_y).abs() <= 1.0);
 
-    click(&mut h, "lens:cull");
-    assert_eq!(h.app.ui.view, ViewMode::Cull);
-    if crate::control::widget_hit(&h.app, "cull:start").is_some() {
-        click(&mut h, "cull:start");
-    }
-    assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, "cull:keep").is_some()), "actual Review Stage");
-    let review = h.app.run("cull.state", json!({})).unwrap();
-    assert_eq!(review["counts"]["photos"], 23, "Review freezes the entire preexisting filter, not the jumped month");
-    assert_eq!(h.app.session.selection, selection);
-    assert!(crate::control::widget_rect(&h.app, "grid:scroll").is_none());
-    if view == ViewMode::SquareGrid {
-        ask(&mut h, "ui.key", json!({"key":"Escape"}));
-    } else {
-        click(&mut h, "lens:grid");
-    }
-    assert_eq!(h.app.ui.view, view);
+    let review = enter_and_return(&mut h, view, &selection);
     let returned = onscreen(&h, target).expect("Review return preserves the actual newly accepted date destination");
     assert!((returned.top() - viewport(&h).top() - jump_y).abs() <= 1.0, "Review return displaced the date anchor");
     assert!(onscreen(&h, active).is_none(), "Review return must not follow the active photo");
@@ -193,4 +198,47 @@ fn date_destination_photo_grid_at_desktop_width() {
 #[test]
 fn date_destination_square_grid_at_compact_width() {
     date_jump_roundtrip("date-jump-square", ViewMode::SquareGrid, [1025.0, 800.0]);
+}
+
+#[test]
+fn modal_dismisses_date_picker_and_closed_grid_does_not_index() {
+    let (_lib, mut h, ids) = fixture("date-jump-modal", ViewMode::PhotoGrid, [1280.0, 800.0]);
+    command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}));
+    command(&mut h, "library.select", json!({"ids":[ids[23].0],"active":ids[23].0}));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.app.caches.grid.date_jump.test_scanned().is_none(), "closed date picker must not create an index");
+    let original = library_state(&mut h);
+    let physical = marks(&h);
+    let scroll = h.app.grid_scroll.unwrap();
+    let active = onscreen(&h, ids[23]).unwrap();
+    click(&mut h, JUMP);
+    assert!(crate::control::widget_hit(&h.app, FEBRUARY).is_some());
+    assert_eq!(h.app.caches.grid.date_jump.test_scanned(), Some(23));
+    // An independently authorized application modal may arrive while the
+    // date picker is open. Its real widget layer must own the next input,
+    // and dismiss the old popup rather than reviving a stale calendar action.
+    command(&mut h, "app.settings", json!({"tab":"general"}));
+    assert!(h.app.ui.dialog.is_some());
+    assert!(crate::control::widget_hit(&h.app, "field:settingsFilter").is_some(), "real Settings modal");
+    assert!(crate::control::widget_hit(&h.app, FEBRUARY).is_none(), "date destinations must not exist behind the modal");
+    ask(&mut h, "ui.key", json!({"key":"Escape"}));
+    assert!(h.app.ui.dialog.is_none());
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(crate::control::widget_hit(&h.app, FEBRUARY).is_none(), "old date popup must not revive after modal dismissal");
+    assert!(h.app.caches.grid.date_jump.test_scanned().is_none(), "dismissed picker cannot continue indexing");
+    assert!((h.app.grid_scroll.unwrap() - scroll).abs() <= 1.0);
+    assert!((onscreen(&h, ids[23]).unwrap().top() - active.top()).abs() <= 1.0);
+    same_library(&original, &library_state(&mut h));
+    assert_eq!(marks(&h), physical);
+    // The same visible control can still perform a new, explicit jump.
+    click(&mut h, JUMP);
+    click(&mut h, FEBRUARY);
+    assert!(onscreen(&h, ids[6]).is_some());
+    assert!(onscreen(&h, ids[23]).is_none());
+    same_library(&original, &library_state(&mut h));
+    assert_eq!(marks(&h), physical);
 }
