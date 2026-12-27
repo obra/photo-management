@@ -1525,8 +1525,16 @@ fn reopened_metadata_library_reuses_unchanged_stop_partition() {
             );
             photo.captured = Some("2020".into());
             ops.push(Op::AddPhoto { photo: Box::new(photo) });
+            if ops.len() == 250 {
+                s.commit("Authored metadata only", Op::Batch { ops: std::mem::take(&mut ops) }).unwrap();
+                // Direct commit queues an op; unlike a top-level command it
+                // does not persist it. Check each bounded authored batch.
+                s.persist().unwrap();
+            }
         }
-        s.commit("Authored metadata only", Op::Batch { ops }).unwrap();
+        assert!(ops.is_empty());
+        assert_eq!(s.catalog.len(), 5000);
+        s.execute("library.compact", &json!({})).unwrap();
     }
     let s = open(&dir, false);
     assert_eq!(s.catalog.len(), 5000);
