@@ -1870,6 +1870,8 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
             crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
         ) {
             t.canvas
+        } else if matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+            crate::theme::ShellPalette::current(ui.ctx()).background
         } else {
             t.grid_bg
         };

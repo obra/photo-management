@@ -96,8 +96,8 @@ const MAX_FOLLOWED: usize = 4096;
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
-    /// Layout by (runs key, width, thumbnail size, square).
-    layout: Option<((RunsKey, u32, u32, bool), Arc<GridLayout>)>,
+    /// Layout by (runs key, inner width, thumbnail size, square, inset).
+    layout: Option<((RunsKey, u32, u32, bool, u32), Arc<GridLayout>)>,
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
@@ -464,7 +464,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
     let target = app.ui.thumb_size;
-    let avail_w = ui.available_width() - 8.0;
+    let inset = gallery_inset(ui.ctx(), square);
+    let avail_w = (ui.available_width() - 2.0 * inset).max(1.0);
     let by = resolve_group(app.session.sort.group, target);
     // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
     let group_key = app.session.source.group_key(app.session.view_sort().key);
@@ -483,7 +484,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
     // the layout only changes with the photos (and their shapes), the grouping, the width and
     // the thumbnail size
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square);
+    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), square, inset.to_bits());
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {
@@ -496,7 +497,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 app.caches.grid.shapes()
             };
             let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
-            let l = Arc::new(layout(shapes, &spans, avail_w, target, square));
+            let l = Arc::new(layout(shapes, &spans, avail_w, target, square, inset));
             app.caches.grid.layout = Some((lay_key, l.clone()));
             l
         }
@@ -850,22 +851,36 @@ pub fn resolve_group(by: GroupBy, thumb_size: f32) -> GroupBy {
     }
 }
 
+pub(super) fn gallery_inset(ctx: &egui::Context, square: bool) -> f32 {
+    if square {
+        4.0
+    } else if ctx.content_rect().width() >= 1240.0 {
+        28.0
+    } else {
+        16.0
+    }
+}
+
+pub(super) fn gallery_gap(square: bool) -> f32 {
+    if square { 1.0 } else { 9.0 }
+}
+
 /// Lay out the grid: `aspects` (width / height per photo; ignored for the square grid) in
 /// `groups` (`(start, count)` runs; empty = one group without a header), `avail_w` wide, rows
-/// about `target` high (square cells about `target` wide). Every group starts on a new row
+/// about `target` high (square cells about `target` wide), with symmetric `inset`. Every group starts on a new row
 /// below its header. Justified rows fill the width exactly except a group's last row, which keeps
 /// the target height.
-pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: f32, square: bool) -> GridLayout {
+pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: f32, square: bool, inset: f32) -> GridLayout {
     let n = aspects.len();
     let whole = [(0, n)];
     let (groups, headed) = if groups.is_empty() { (&whole[..], false) } else { (groups, true) };
-    let gap = if square { 1.0 } else { 6.0 };
+    let gap = gallery_gap(square);
     let mut out = GridLayout { cells: vec![Rect::NOTHING; n], headers: Vec::with_capacity(groups.len()), rows: Vec::new(), height: 0.0 };
     let mut y = 4.0f32;
     for &(start, count) in groups {
         let end = (start + count).min(n);
         if headed {
-            out.headers.push(Rect::from_min_size(pos2(0.0, y), vec2(avail_w + 8.0, HEADER_H)));
+            out.headers.push(Rect::from_min_size(pos2(0.0, y), vec2(avail_w + 2.0 * inset, HEADER_H)));
             y += HEADER_H;
         }
         if start >= end {
@@ -877,7 +892,7 @@ pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: 
             for i in start..end {
                 let k = (i - start) as f32;
                 let (c, r) = (k % cols, (k / cols).floor());
-                out.cells[i] = Rect::from_min_size(pos2(4.0 + c * (cw + gap), y + r * (cw + gap)), vec2(cw, cw));
+                out.cells[i] = Rect::from_min_size(pos2(inset + c * (cw + gap), y + r * (cw + gap)), vec2(cw, cw));
             }
             let per_row = (cols as usize).max(1);
             for (r, row_start) in (start..end).step_by(per_row).enumerate() {
@@ -902,7 +917,7 @@ pub fn layout(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: 
                 }
                 let row_h = (avail_w - gap * (j - i - 1) as f32) / sum;
                 let h = if j < end || row_h <= target { row_h } else { target };
-                let mut x = 4.0;
+                let mut x = inset;
                 for k in i..j {
                     let w = aspects[k].max(0.05) * h;
                     out.cells[k] = Rect::from_min_size(pos2(x, y), vec2(w, h));
@@ -961,11 +976,11 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
     if pinned {
-        p.rect_filled(r, 0.0, t.canvas);
+        p.rect_filled(r, 0.0, crate::theme::ShellPalette::current(ui.ctx()).background);
     }
     p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
     let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Title), if hovered { t.text } else { t.text_label });
-    let x = r.left() + 8.0;
+    let x = r.left() + gallery_inset(ui.ctx(), app.ui.view == ViewMode::SquareGrid);
     let gw = g.size().x;
     p.with_clip_rect(select.intersect(ui.clip_rect())).galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
     p.with_clip_rect(select.intersect(ui.clip_rect())).text(
@@ -1002,7 +1017,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids
     let cut = Rect::from_min_max(r.min, pos2((r.right() - 80.0).max(r.left()), r.bottom()));
     p.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, t.divider));
     let date = p.layout_no_wrap(label.clone(), Tokens::role(ui, TypeRole::Title), t.text_label);
-    let x = r.left() + 8.0;
+    let x = r.left() + gallery_inset(ui.ctx(), app.ui.view == ViewMode::SquareGrid);
     let w = date.size().x;
     let h = date.size().y;
     let clip = p.with_clip_rect(cut.intersect(ui.clip_rect()));
@@ -1650,7 +1665,9 @@ fn library_header_date(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, ge
 fn library_header_layout(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-    ui.painter().rect_filled(hr, 0.0, t.canvas);
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
+    ui.painter().rect_filled(hr, 0.0, palette.background);
+    let inset = gallery_inset(ui.ctx(), app.ui.view == ViewMode::SquareGrid);
     let full = crate::i18n::source_title(&app.session);
     let reserve = if jump_width > 0.0 { jump_width + 16.0 } else { 0.0 };
     // the title gives way to the count: a long album or folder name is trimmed, in full on hover;
@@ -1663,10 +1680,10 @@ fn library_header_layout(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         .x
         .ceil()
         .min((hr.width() - 96.0 - reserve).max(0.0).floor());
-    let room = (hr.width() - 20.0 - count_w - 36.0 - reserve).max(0.0);
-    let font = Tokens::role(ui, TypeRole::Heading);
+    let room = (hr.width() - inset - count_w - 36.0 - reserve).max(0.0);
+    let font = t.font(if ui.ctx().content_rect().width() >= 1240.0 { 32.0 } else { 26.0 });
     let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
-    let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
+    let title_rect = ui.painter().text(pos2(hr.left() + inset, hr.center().y), Align2::LEFT_CENTER, &title, font, palette.text);
     let count_box = Rect::from_min_max(pos2(hr.right() - 20.0 - count_w, hr.top()), pos2(hr.right() - 20.0, hr.bottom()));
     let label = egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
         .truncate()
@@ -1675,7 +1692,18 @@ fn library_header_layout(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         .scope_builder(egui::UiBuilder::new().max_rect(count_box).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.add(label))
         .inner;
     // the title reads in full on hover only where it was trimmed
-    crate::widgets::register_with_tooltip(ui, "grid:title", title_rect, (title != full).then_some(full.as_str()));
+    let heading = ui.interact(title_rect, ui.scope_id().with("collection-heading"), Sense::hover());
+    heading.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
+    ui.ctx().accesskit_node_builder(heading.id, |node| {
+        node.set_role(egui::accesskit::Role::Heading);
+        node.set_level(1);
+        node.clear_value();
+        node.set_label(full.clone());
+    });
+    if title != full {
+        craft::ui::contract::tooltip::attach(&heading, &full.into());
+    }
+    crate::widgets::register_response("grid:title", title_rect, &heading);
     crate::widgets::register(ui, "grid:count", count.rect);
     craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
     let jump = Rect::from_min_size(pos2(count_box.left() - 8.0 - jump_width, hr.center().y - 14.0), vec2(jump_width, 28.0));
@@ -2546,7 +2574,7 @@ mod tests {
     #[test]
     fn ungrouped_justified_rows_fill_the_width() {
         let aspects = [1.5f32, 1.5, 0.66, 1.0, 1.5, 1.5, 1.5];
-        let l = layout(&aspects, &[], 600.0, 150.0, false);
+        let l = layout(&aspects, &[], 600.0, 150.0, false, 4.0);
         assert!(l.headers.is_empty());
         assert_eq!(l.cells.len(), aspects.len());
         // full rows end at the right edge; rows are at most the target height
@@ -2556,13 +2584,13 @@ mod tests {
         assert!(first_row.iter().all(|c| c.height() <= 150.0 + 0.01));
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
-        assert!((l.height - (last.bottom() + 6.0)).abs() < 0.01);
+        assert!((l.height - (last.bottom() + 9.0)).abs() < 0.01);
     }
 
     #[test]
     fn groups_start_new_rows_below_their_headers() {
         let aspects = [1.5f32; 7];
-        let l = layout(&aspects, &[(0, 2), (2, 5)], 1000.0, 200.0, false);
+        let l = layout(&aspects, &[(0, 2), (2, 5)], 1000.0, 200.0, false, 4.0);
         assert_eq!(l.headers.len(), 2);
         assert_eq!(l.headers[0].top(), 4.0);
         assert_eq!(l.headers[0].height(), HEADER_H);
@@ -2596,7 +2624,7 @@ mod tests {
         let aspects: Vec<f32> = (0..500).map(|i| [1.5f32, 0.66, 1.0, 1.78][i % 4]).collect();
         let groups = [(0, 7), (7, 200), (207, 1), (208, 292)];
         for square in [false, true] {
-            let l = layout(&aspects, &groups, 900.0, 140.0, square);
+            let l = layout(&aspects, &groups, 900.0, 140.0, square, 4.0);
             let mut next = 0;
             for (k, row) in l.rows.iter().enumerate() {
                 assert_eq!(row.start, next, "rows are contiguous");
@@ -2622,7 +2650,7 @@ mod tests {
 
     #[test]
     fn square_grid_groups_and_auto_levels() {
-        let l = layout(&[1.0; 5], &[(0, 3), (3, 2)], 400.0, 100.0, true);
+        let l = layout(&[1.0; 5], &[(0, 3), (3, 2)], 400.0, 100.0, true, 4.0);
         // 4 columns: group 1 fills 3 cells of a row, group 2 starts a new row
         assert_eq!(l.cells[0].top(), l.cells[2].top());
         assert_eq!(l.cells[3].left(), 4.0);

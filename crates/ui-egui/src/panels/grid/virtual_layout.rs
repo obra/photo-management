@@ -5,7 +5,7 @@ use egui::Rect;
 use lightcraft_catalog::{Catalog, DateRun, GroupBy, PhotoId, SortKey};
 use std::sync::Arc;
 
-use super::{GridLayout, GridStats, layout, shape_of};
+use super::{GridLayout, GridStats, gallery_gap, layout, shape_of};
 
 /// One row cannot wrap across a virtual section boundary. 256 bounds the maximum
 /// work on a new section even for a million-photo day or an undated list.
@@ -20,6 +20,7 @@ pub(super) struct LayoutKey {
     pub square: bool,
     pub date: Option<SortKey>,
     pub by: GroupBy,
+    pub inset: u32,
 }
 
 #[derive(Clone)]
@@ -48,7 +49,7 @@ impl Sections {
     pub fn new(key: LayoutKey, ids: Arc<[PhotoId]>) -> Self {
         let width = f32::from_bits(key.width).max(1.0) as f64;
         let target = f32::from_bits(key.target).max(1.0) as f64;
-        let gap = if key.square { 1.0 } else { 6.0 };
+        let gap = f64::from(gallery_gap(key.square));
         let per_row = ((width + gap) / (target * if key.square { 1.0 } else { 1.5 } + gap)).floor().max(1.0);
         let parts = (0..ids.len())
             .step_by(SECTION)
@@ -111,7 +112,14 @@ impl Sections {
         }
         let spans: Vec<_> = runs.iter().map(|r| (r.start, r.count)).collect();
         let measured = Arc::new(Measured {
-            layout: layout(&aspects, &spans, f32::from_bits(self.key.width), f32::from_bits(self.key.target), self.key.square),
+            layout: layout(
+                &aspects,
+                &spans,
+                f32::from_bits(self.key.width),
+                f32::from_bits(self.key.target),
+                self.key.square,
+                f32::from_bits(self.key.inset),
+            ),
             runs,
         });
         stats.photos_read += ids.len() as u64;
@@ -181,7 +189,15 @@ mod tests {
     #[test]
     fn section_refinement_keeps_anchor_offset_and_true_aspect() {
         let ids: Arc<[PhotoId]> = (1..=1024).map(PhotoId).collect::<Vec<_>>().into();
-        let key = LayoutKey { generation: 1, width: 800.0f32.to_bits(), target: 180.0f32.to_bits(), square: false, date: None, by: GroupBy::None };
+        let key = LayoutKey {
+            generation: 1,
+            width: 800.0f32.to_bits(),
+            target: 180.0f32.to_bits(),
+            square: false,
+            date: None,
+            by: GroupBy::None,
+            inset: 4.0f32.to_bits(),
+        };
         let mut sections = Sections::new(key, ids);
         let mut stats = GridStats::default();
         let m = sections.measure(2, &Catalog::new(), &mut stats).unwrap();
@@ -200,7 +216,15 @@ mod tests {
     #[test]
     fn million_photo_offsets_preserve_single_point_motion_at_bottom() {
         let ids: Arc<[PhotoId]> = (1..=1_000_000).map(PhotoId).collect::<Vec<_>>().into();
-        let key = LayoutKey { generation: 1, width: 800.0f32.to_bits(), target: 280.0f32.to_bits(), square: false, date: None, by: GroupBy::None };
+        let key = LayoutKey {
+            generation: 1,
+            width: 800.0f32.to_bits(),
+            target: 280.0f32.to_bits(),
+            square: false,
+            date: None,
+            by: GroupBy::None,
+            inset: 4.0f32.to_bits(),
+        };
         let mut sections = Sections::new(key, ids);
         assert!(sections.total() > f64::from(1u32 << 24));
         let last = sections.len() - 1;

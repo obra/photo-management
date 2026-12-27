@@ -41,9 +41,14 @@ const ZOOM_MENU: &[(&str, Zoom)] = &[
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let chrome = if matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+        crate::theme::ShellPalette::current(ui.ctx()).chrome
+    } else {
+        t.chrome
+    };
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
+        .frame(egui::Frame::NONE.fill(chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();

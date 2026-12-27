@@ -162,8 +162,9 @@ impl VirtualGrid {
         let rail = Rect::from_min_max(pos2((full.right() - RAIL).max(full.left()), full.top()), full.max);
         let area = Rect::from_min_max(full.min, pos2(rail.left(), full.bottom()));
         let h = f64::from(area.height().max(1.0));
-        let width = (area.width() - 8.0).max(1.0);
-        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by };
+        let inset = super::gallery_inset(ui.ctx(), square);
+        let width = (area.width() - 2.0 * inset).max(1.0);
+        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by, inset: inset.to_bits() };
         let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
         let rebuild = self.sections.as_ref().is_none_or(|s| s.key != key);
         let mut sections = if rebuild {

@@ -602,26 +602,29 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let source = if app.ui.workstation() == Workstation::Develop {
-                app.session
-                    .active()
-                    .and_then(|id| app.session.catalog.photo(id))
-                    .map(|photo| photo.file_name.clone())
-                    .unwrap_or_else(|| crate::i18n::source_title(&app.session))
-            } else {
-                crate::i18n::source_title(&app.session)
-            };
-            let size = if app.ui.workstation() == Workstation::Develop {
-                18.0
-            } else if wide {
-                32.0
-            } else {
-                26.0
-            };
-            let label = egui::Label::new(egui::RichText::new(&source).font(t.font(size)).color(p.text)).truncate();
-            let need = ui.painter().layout_no_wrap(source.clone(), t.font(size), p.text).size().x;
-            let title_width = need.min((width * 0.34).max(125.0));
-            ui.add_sized(egui::vec2(title_width + 4.0, 40.0), label).on_hover_text(source);
+            // The gallery owns the collection heading; keep the shell context controls and account.
+            if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+                let source = if app.ui.workstation() == Workstation::Develop {
+                    app.session
+                        .active()
+                        .and_then(|id| app.session.catalog.photo(id))
+                        .map(|photo| photo.file_name.clone())
+                        .unwrap_or_else(|| crate::i18n::source_title(&app.session))
+                } else {
+                    crate::i18n::source_title(&app.session)
+                };
+                let size = if app.ui.workstation() == Workstation::Develop {
+                    18.0
+                } else if wide {
+                    32.0
+                } else {
+                    26.0
+                };
+                let label = egui::Label::new(egui::RichText::new(&source).font(t.font(size)).color(p.text)).truncate();
+                let need = ui.painter().layout_no_wrap(source.clone(), t.font(size), p.text).size().x;
+                let title_width = need.min((width * 0.34).max(125.0));
+                ui.add_sized(egui::vec2(title_width + 4.0, 40.0), label).on_hover_text(source);
+            }
             if app.ui.workstation() == Workstation::Library {
                 for (id, label, panel) in
                     [("panel.info", "Info", crate::state::RightPanel::Info), ("panel.keywords", "Keywords", crate::state::RightPanel::Keywords)]

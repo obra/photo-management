@@ -70,9 +70,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the drags of sections and albums are the framework's: the app's state follows them
     sections::adopt_drags(app, ui);
     // (the dock shows the panel edge to edge: the margin round the lists is the panel's own, inside its border)
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
+    let editorial = matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
+    if editorial {
+        ui.painter().rect_filled(ui.max_rect(), 0.0, palette.chrome);
+    }
     let frame = egui::Frame::NONE
-        .fill(t.chrome)
-        .stroke(egui::Stroke::new(1.0, t.divider))
+        .fill(if editorial { palette.chrome } else { t.chrome })
+        .stroke(egui::Stroke::new(1.0, if editorial { palette.divider } else { t.divider }))
         .inner_margin(egui::Margin::same(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular as i8));
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;

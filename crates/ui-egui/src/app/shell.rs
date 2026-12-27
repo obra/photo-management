@@ -164,7 +164,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 return;
             }
             ui.set_style(host_style.clone());
-            let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
+            let chrome = if matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+                crate::theme::ShellPalette::current(ui.ctx()).chrome
+            } else {
+                crate::theme::Tokens::get(ui.ctx()).chrome
+            };
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| {
                 if app.ui.view == crate::state::ViewMode::Cull {
                     // Reserve inside the framework's actual body, not its
