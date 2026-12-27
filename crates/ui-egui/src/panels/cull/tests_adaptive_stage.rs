@@ -84,14 +84,20 @@ fn assert_group_rail(h: &Headless, shown: &[PhotoId], hidden: usize) {
     let mut actual: Vec<_> = s.frames.iter().map(|f| PhotoId(f.id)).collect();
     actual.sort_unstable();
     assert_eq!(actual, shown);
-    assert!(h.painted_text().iter().any(|t| t == "CURRENT STACK"));
     let scope = format!("{} shown · {hidden} hidden", shown.len());
     assert!(h.painted_text().iter().any(|t| t.contains(&scope)), "scope must remain visible even with one shown frame");
+    let stage = rect(h, "cull:stage");
+    let mut previous: Option<egui::Rect> = None;
     for id in shown {
         let name = format!("cull:frame:{}", id.0);
         let r = rect(h, &name);
         let hit = crate::control::widget_hit(&h.app, &name).unwrap();
-        assert!(r.is_positive() && hit.interact_rect.is_positive(), "actual visible rail frame {id:?}");
+        assert!(r.is_positive() && hit.interact_rect.expand(1.0).contains_rect(r), "actual visible sibling frame {id:?}");
+        assert!(r.top() >= stage.bottom() - 1.0, "sibling belongs below the stage");
+        if let Some(prev) = previous {
+            assert!((prev.center().y - r.center().y).abs() <= 2.0 && prev.right() <= r.left() + 1.0);
+        }
+        previous = Some(r);
         let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
         let node_id = hit.id.accesskit_id();
         assert!(tree.update().nodes.iter().any(|(key, n)| *key == node_id && n.role() == egui::accesskit::Role::ListItem));
@@ -127,14 +133,14 @@ fn walk(tag: &str) -> (SyntheticLibrary, Headless, Vec<PhotoId>) {
 }
 
 #[test]
-fn solitary_current_stop_in_a_multi_stop_run_reclaims_the_real_rail_width() {
+fn solitary_current_stop_in_a_multi_stop_run_keeps_adaptive_stage_and_group_has_no_left_rail() {
     let (_lib, mut h, ids) = walk("adaptive-stage-geometry");
     let physical = marks(&h);
     let selection = h.app.session.selection.clone();
     let partition = frozen_partition(&h);
     let serial = snapshot(&h).target.run;
     go(&mut h, ids[1]);
-    for (width, height, expected) in [(1440.0, 900.0, 184.0), (1100.0, 700.0, 140.0), (1025.0, 700.0, 140.0)] {
+    for (width, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
         h.size = egui::vec2(width, height);
         assert!(h.settle(WAIT));
         assert_group_rail(&h, &ids[1..3], 0);
@@ -143,10 +149,10 @@ fn solitary_current_stop_in_a_multi_stop_run_reclaims_the_real_rail_width() {
         // solitary stop and back. The frozen run and Library selection stay put.
         key(&mut h, "Left");
         let solo_stage = rect(&h, "cull:stage");
-        assert!(
-            (solo_stage.width() - group_stage.width() - expected).abs() <= 2.0,
-            "{width}: one empty rail must disappear, grouped={group_stage:?}, single={solo_stage:?}"
-        );
+        assert!(group_stage.width() >= width * 0.85, "new grouped stage defaults to full-width canvas: {group_stage:?}");
+        assert!(solo_stage.width() >= width * 0.65, "existing singleton still lacks a duplicate left rail: {solo_stage:?}");
+        assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("cull:frame:")));
+        assert!(solo_stage.height() >= group_stage.height() - 4.0, "singleton should not gain a sibling row");
         assert_no_stack_rail(&h, ids[0]);
         assert_dock_controls(&h, solo_stage);
         assert!(rect(&h, "cull:faceSetup").is_positive(), "optional face setup remains discoverable");
@@ -438,9 +444,14 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     // Prev/next are group navigation, not sibling navigation. One compact
     // current-group button is acceptable; full representative stop cards
     // must not consume a second photographic strip in grouped Stage.
-    for name in ["cull:previous-stop", "cull:next-stop"] {
+    for name in ["cull:previous-stop", "cull:next-stop", "cull:scope", "cull:auto"] {
         let nav = real_worktable_hit(h, name);
+        assert!(nav.top() >= keep.bottom() - 1.0, "navigation belongs in the progress row below Keep: {name} {nav:?}");
         assert!(cards.iter().all(|card| !nav.intersects(*card)), "group navigator overlaps a sibling: {nav:?}");
+    }
+    for name in ["cull:skip", "cull:undo", "cull:reads-toggle"] {
+        let action = real_worktable_hit(h, name);
+        assert!(action.top() >= cards[0].bottom() - 1.0, "{name} overlaps the sibling strip: {action:?}");
     }
     let groups: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id.starts_with("cull:stop:")).collect();
     assert!(groups.len() <= 1 && groups.iter().all(|(_, r)| r.height() < 44.0), "a second stop-thumbnail strip remains: {groups:?}");
@@ -463,7 +474,11 @@ fn grouped_worktable_has_one_horizontal_six_frame_strip_and_distinct_group_navig
         let photo = h.app.image_rect.expect("actual 3:2 stage image painted");
         assert!((photo.center().x - width * 0.5).abs() <= 2.0, "{width}: stable worktable center {photo:?}");
         assert!((photo.width() / photo.height() - 1.5).abs() <= 0.02, "aspect unchanged: {photo:?}");
-        let (min_w, min_h) = match width as u32 { 1440 => (884.0, 589.0), 1100 => (636.0, 424.0), _ => (633.0, 422.0) };
+        let (min_w, min_h) = match width as u32 {
+            1440 => (884.0, 589.0),
+            1100 => (636.0, 424.0),
+            _ => (633.0, 422.0),
+        };
         assert!(photo.width() >= min_w - 2.0 && photo.height() >= min_h - 2.0, "{width}: actual fitted photo regressed {photo:?}");
         ask(&mut h, "ui.clickWidget", json!({"id":format!("cull:frame:{}", ids[4].0)}));
         assert_eq!(snapshot(&h).target.photo, ids[4].0);
@@ -507,7 +522,10 @@ fn grouped_worktable_reads_disclosure_keeps_the_same_center_and_real_optional_se
     assert!((opened.center().x - 720.0).abs() <= 2.0, "no 146pt lateral photo lurch: {closed:?}, {opened:?}");
     // Wide 3:2 has usable matte beside the photo: the drawer belongs there,
     // rather than shrinking or occluding this photograph by default.
-    assert!((opened.width() - closed.width()).abs() <= 2.0 && (opened.height() - closed.height()).abs() <= 2.0, "wide 3:2 fit changed: {closed:?} -> {opened:?}");
+    assert!(
+        (opened.width() - closed.width()).abs() <= 2.0 && (opened.height() - closed.height()).abs() <= 2.0,
+        "wide 3:2 fit changed: {closed:?} -> {opened:?}"
+    );
     let setup = real_worktable_hit(&h, "cull:faceSetup");
     assert!(!setup.intersects(opened), "optional face setup is not on top of the image: {setup:?}");
     assert!(access_contains(&h, "Faces"));
@@ -536,7 +554,10 @@ fn grouped_worktable_scope_hidden_siblings_stay_out_of_the_horizontal_strip_and_
     go(&mut h, ids[3]);
     assert_whole_horizontal_siblings(&h, &ids[2..6], 2);
     for hidden in [ids[1], ids[6]] {
-        assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", hidden.0)).is_none(), "hidden physical exposures are not clickable siblings");
+        assert!(
+            crate::control::widget_hit(&h.app, &format!("cull:frame:{}", hidden.0)).is_none(),
+            "hidden physical exposures are not clickable siblings"
+        );
     }
     assert!(access_contains(&h, "3 other shown undecided exposures"));
     assert_eq!(snapshot(&h).keep_scope.expect("exact Keep plan in narrowed scope").rejects, 3);
@@ -560,7 +581,9 @@ fn grouped_worktable_mixed_pair_is_one_sibling_and_retains_exact_file_inspection
     let dir = lib.paths()[0].parent().unwrap();
     let raw = app.session.catalog.alloc_photo_id();
     let jpg = app.session.catalog.alloc_photo_id();
-    for (id, name, format, kind, flag) in [(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject), (jpg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)] {
+    for (id, name, format, kind, flag) in
+        [(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject), (jpg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)]
+    {
         let capture = "2026-01-01T11:00:00";
         let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, capture);
         p.kind = kind;
@@ -582,11 +605,17 @@ fn grouped_worktable_mixed_pair_is_one_sibling_and_retains_exact_file_inspection
     key(&mut h, "Enter");
     super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
     go(&mut h, ids[2]);
-    if h.app.cull_view.reads { key(&mut h, "/"); }
+    if h.app.cull_view.reads {
+        key(&mut h, "/");
+    }
     assert_whole_horizontal_siblings(&h, &ids, 0);
     let physical = marks(&h);
     let serial = snapshot(&h).target.run;
-    assert_eq!(snapshot(&h).keep_scope.expect("authoritative group plan").rejects, 4, "protected mixed physical pair is not rejected by another exposure's Keep");
+    assert_eq!(
+        snapshot(&h).keep_scope.expect("authoritative group plan").rejects,
+        4,
+        "protected mixed physical pair is not rejected by another exposure's Keep"
+    );
     assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", jpg.0)).is_none());
     ask(&mut h, "ui.clickWidget", json!({"id":format!("cull:frame:{}", raw.0)}));
     assert_eq!(snapshot(&h).target.photo, raw.0);
@@ -604,4 +633,81 @@ fn grouped_worktable_mixed_pair_is_one_sibling_and_retains_exact_file_inspection
     let run = h.app.session.cull_run.as_ref().unwrap();
     assert_eq!((run.serial, run.staged()), (serial, Some(raw.0)));
     assert_eq!(marks(&h), physical);
+}
+
+/// A wide row of nine siblings fits without scrolling. Narrowing the
+/// viewport must find the already selected last photo, not leave it outside
+/// the filmstrip merely because the actual decision target did not change.
+/// A deliberate wheel move remains owned by the user until a real scope or
+/// selection change invalidates the old viewport.
+#[test]
+fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
+    let lib = SyntheticLibrary::with_dimensions("worktable-long-anchor", 9, [960, 640]);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    app.run("photo.flag", json!({"id":ids[0],"flag":"pick"})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    let last = *ids.last().unwrap();
+    go(&mut h, last);
+    let target = snapshot(&h).target;
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let selection = h.app.session.selection.clone();
+    let first_hit = format!("cull:frame:{}", ids[0].0);
+    let last_hit = format!("cull:frame:{}", last.0);
+    real_worktable_hit(&h, &first_hit);
+    real_worktable_hit(&h, &last_hit);
+
+    h.size = egui::vec2(1025.0, 700.0);
+    assert!(h.settle(WAIT));
+    real_worktable_hit(&h, &last_hit);
+    assert_eq!(snapshot(&h).target, target, "resize must not change the selected photograph");
+    // A raw click near the bottom of an ordinary card must select that
+    // exposure, rather than be intercepted by the same-layer scrollbar.
+    let other = ids[6];
+    let other_rect = real_worktable_hit(&h, &format!("cull:frame:{}", other.0));
+    ask(&mut h, "ui.move", json!({"x":other_rect.center().x,"y":other_rect.bottom()-2.0}));
+    for _ in 0..20 {
+        h.step();
+    }
+    ask(&mut h, "ui.click", json!({"x":other_rect.center().x,"y":other_rect.bottom()-2.0}));
+    assert_eq!(snapshot(&h).target.photo, other.0, "scrollbar must not cover a real cell");
+    go(&mut h, last);
+    let visible_last = real_worktable_hit(&h, &last_hit);
+    h.app.synthetic.push(egui::Event::PointerMoved(visible_last.center()));
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(1200.0, 0.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    for _ in 0..120 {
+        h.step();
+    }
+    assert!(h.settle(WAIT));
+    real_worktable_hit(&h, &first_hit);
+    assert!(
+        crate::control::widget_hit(&h.app, &last_hit).is_none_or(|hit| !hit.interact_rect.is_positive()),
+        "the unchanged selected end sibling should no longer be painted on this manually scrolled viewport"
+    );
+    assert_eq!(snapshot(&h).target, target, "scroll is not photo navigation");
+
+    key(&mut h, "S");
+    let scoped = snapshot(&h);
+    assert_eq!(scoped.scope, super::Scope::Undecided);
+    assert_eq!(scoped.target, target);
+    assert_eq!(scoped.hidden, 1);
+    assert!(crate::control::widget_hit(&h.app, &first_hit).is_none());
+    real_worktable_hit(&h, &last_hit);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(marks(&h), physical, "resize, scroll and scope never decide a physical original");
 }
