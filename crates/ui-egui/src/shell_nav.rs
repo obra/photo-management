@@ -301,7 +301,7 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
         // Craft's captured button arena is separate from egui's pointer state.
         // Revoke the old task's press before its physical release can arrive.
-        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish"] {
+        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish", "review.menu"] {
             craft::ui::primitives::cancel_press_of(ctx, egui::Id::unique(("workspace-switcher", id)));
         }
         if after == Workstation::Library {

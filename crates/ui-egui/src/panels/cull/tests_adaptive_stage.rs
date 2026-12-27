@@ -482,12 +482,16 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     }
     let groups: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id.starts_with("cull:stop:")).collect();
     assert!(groups.len() <= 1 && groups.iter().all(|(_, r)| r.height() < 44.0), "a second stop-thumbnail strip remains: {groups:?}");
-    let scope = format!("{} shown · {hidden} hidden", shown.len());
+    assert_worktable_scope_visibility(h, shown.len(), hidden, stage);
+}
+
+fn assert_worktable_scope_visibility(h: &Headless, shown: usize, hidden: usize, stage: egui::Rect) {
+    let scope = format!("{shown} shown · {hidden} hidden");
     let text = h.painted_text();
     let wide = h.size.x >= 1320.0 && h.size.y >= 840.0;
     let contextual = wide && real_worktable_hit(h, "cull:reads-toggle").top() < stage.bottom();
     if contextual {
-        let visible = format!("OF {} SHOWN", shown.len());
+        let visible = format!("OF {shown} SHOWN");
         assert!(text.iter().any(|v| v.contains(&visible)), "actual side frame context supplies shown count");
         if hidden > 0 {
             assert!(text.iter().any(|v| v == &format!("{hidden} hidden")));
@@ -495,7 +499,7 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     } else if wide && hidden > 0 {
         let count = format!("{hidden} hidden");
         assert!(
-            text.iter().any(|v| v == &format!("{} shown", shown.len())) && text.iter().any(|v| v == &count),
+            text.iter().any(|v| v == &format!("{shown} shown")) && text.iter().any(|v| v == &count),
             "real wide hidden card supplies the omitted count without duplicate prose"
         );
     } else {
@@ -847,62 +851,7 @@ fn wide_review_chrome_matches_the_mock_hierarchy_and_routes_real_controls() {
     let physical = marks(&h);
     let partition = frozen_partition(&h);
     let selection = h.app.session.selection.clone();
-    let near = |a: f32, b: f32, d: f32| (a - b).abs() <= d;
-    let group = real_worktable_hit(&h, "cull:stop:2");
-    assert!(near(group.center().y, 79.0, 4.0) && near(group.left(), 612.0, 4.0), "header group: {group:?}");
-    for name in ["cull:back", "cull:board", "cull:compare", "cull:more"] {
-        let hit = real_worktable_hit(&h, name);
-        assert!(near(hit.center().y, 79.0, 4.0) && !hit.intersects(photo));
-    }
-    let reads = real_worktable_hit(&h, "cull:reads-toggle");
-    assert!(near(reads.left(), 1249.0, 3.0) && near(reads.top(), 119.0, 3.0) && near(reads.width(), 167.0, 3.0) && near(reads.height(), 35.0, 3.0));
-    let zoom = real_worktable_hit(&h, "cull:zoom");
-    assert!(near(zoom.left(), 1305.0, 3.0) && near(zoom.top(), 188.0, 3.0) && !zoom.intersects(photo) && !reads.intersects(photo));
-    let text = h.painted_text();
-    for phrase in
-        ["FRAME 3 OF 6 SHOWN", "Preview available", "Group 2 of 3", "Manual group", "Reversible · no files moved or deleted", "1 Already picked"]
-    {
-        assert!(text.iter().any(|v| v == phrase), "missing actual visual context {phrase:?}: {text:?}");
-    }
-    assert!(text.iter().any(|v| v == &snapshot_before.frame_name));
-    let current = h.app.session.catalog.photo(PhotoId(snapshot_before.target.photo)).unwrap();
-    let metadata = format!("{} · {} × {}", current.format.to_uppercase(), current.width, current.height);
-    assert!(text.iter().any(|v| v == &metadata));
-    let recommendation = h
-        .app
-        .cull_view
-        .verdict
-        .as_ref()
-        .filter(|v| !v.early && !snapshot_before.bracket)
-        .and_then(|v| match (&v.best, v.reason) {
-            (lightcraft_reads::Best::Clear(i), lightcraft_reads::Reason::Sharper { .. } | lightcraft_reads::Reason::OthersHaveIssues { .. })
-                if *i < v.frames.len() =>
-            {
-                Some(*i)
-            }
-            _ => None,
-        })
-        .and_then(|i| snapshot_before.frames.iter().find(|f| f.index == i))
-        .map_or_else(|| "No recommendation shown".to_owned(), |f| format!("Recommended frame {}", f.index + 1));
-    assert!(text.iter().any(|v| v == &recommendation));
-
-    assert!(!text.iter().any(|v| v.contains("0 Left alone") || v.contains("0 Already picked") || v == "Faces" || v == "Whole photo"));
-    assert!(access_contains(&h, "Technical reads · Closed"));
-    assert!(access_contains(&h, "Other existing decisions and hidden or protected exposures are left alone."));
-    let keep = real_worktable_hit(&h, "cull:keep");
-    let shapes = h.view.painted_shapes();
-    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
-    assert!(
-        shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Rect(r) if r.rect==keep && r.fill==palette.accent)),
-        "real Keep carries the soft mint editorial role"
-    );
-    assert!(
-        shapes
-            .iter()
-            .any(|s| matches!(s,egui::epaint::Shape::Rect(r) if keep.contains_rect(r.rect) && near(r.rect.height(),20.0,0.1) && r.stroke.width>0.0)),
-        "actual distinct shortcut chip"
-    );
-    assert!(text.iter().any(|v| v == "Keep this + reject 3"));
+    assert_wide_review_static_chrome(&h, photo, &snapshot_before);
     ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
     assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
     assert_eq!(h.app.image_rect.unwrap(), photo, "open inspector preserves actual photograph");
@@ -936,6 +885,65 @@ fn wide_review_chrome_matches_the_mock_hierarchy_and_routes_real_controls() {
     assert_eq!(marks(&h), physical);
 }
 
+fn assert_wide_review_static_chrome(h: &Headless, photo: egui::Rect, snapshot_before: &Snapshot) {
+    let near = |a: f32, b: f32, d: f32| (a - b).abs() <= d;
+    let group = real_worktable_hit(h, "cull:stop:2");
+    assert!(near(group.center().y, 79.0, 4.0) && near(group.left(), 612.0, 4.0), "header group: {group:?}");
+    for name in ["cull:back", "cull:board", "cull:compare", "cull:more"] {
+        let hit = real_worktable_hit(h, name);
+        assert!(near(hit.center().y, 79.0, 4.0) && !hit.intersects(photo));
+    }
+    let reads = real_worktable_hit(h, "cull:reads-toggle");
+    assert!(near(reads.left(), 1249.0, 3.0) && near(reads.top(), 119.0, 3.0) && near(reads.width(), 167.0, 3.0) && near(reads.height(), 35.0, 3.0));
+    let zoom = real_worktable_hit(h, "cull:zoom");
+    assert!(near(zoom.left(), 1305.0, 3.0) && near(zoom.top(), 188.0, 3.0) && !zoom.intersects(photo) && !reads.intersects(photo));
+    let text = h.painted_text();
+    for phrase in
+        ["FRAME 3 OF 6 SHOWN", "Preview available", "Group 2 of 3", "Manual group", "Reversible · no files moved or deleted", "1 Already picked"]
+    {
+        assert!(text.iter().any(|v| v == phrase), "missing actual visual context {phrase:?}: {text:?}");
+    }
+    assert!(text.iter().any(|v| v == &snapshot_before.frame_name));
+    let current = h.app.session.catalog.photo(PhotoId(snapshot_before.target.photo)).unwrap();
+    let metadata = format!("{} · {} × {}", current.format.to_uppercase(), current.width, current.height);
+    assert!(text.iter().any(|v| v == &metadata));
+    let recommendation = h
+        .app
+        .cull_view
+        .verdict
+        .as_ref()
+        .filter(|v| !v.early && !snapshot_before.bracket)
+        .and_then(|v| match (&v.best, v.reason) {
+            (lightcraft_reads::Best::Clear(i), lightcraft_reads::Reason::Sharper { .. } | lightcraft_reads::Reason::OthersHaveIssues { .. })
+                if *i < v.frames.len() =>
+            {
+                Some(*i)
+            }
+            _ => None,
+        })
+        .and_then(|i| snapshot_before.frames.iter().find(|f| f.index == i))
+        .map_or_else(|| "No recommendation shown".to_owned(), |f| format!("Recommended frame {}", f.index + 1));
+    assert!(text.iter().any(|v| v == &recommendation));
+
+    assert!(!text.iter().any(|v| v.contains("0 Left alone") || v.contains("0 Already picked") || v == "Faces" || v == "Whole photo"));
+    assert!(access_contains(h, "Technical reads · Closed"));
+    assert!(access_contains(h, "Other existing decisions and hidden or protected exposures are left alone."));
+    let keep = real_worktable_hit(h, "cull:keep");
+    let shapes = h.view.painted_shapes();
+    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
+    assert!(
+        shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Rect(r) if r.rect==keep && r.fill==palette.accent)),
+        "real Keep carries the soft mint editorial role"
+    );
+    assert!(
+        shapes
+            .iter()
+            .any(|s| matches!(s,egui::epaint::Shape::Rect(r) if keep.contains_rect(r.rect) && near(r.rect.height(),20.0,0.1) && r.stroke.width>0.0)),
+        "actual distinct shortcut chip"
+    );
+    assert!(text.iter().any(|v| v == "Keep this + reject 3"));
+}
+
 #[test]
 fn wide_review_panorama_and_compact_fallback_keep_inspection_reachable_without_covering_photo() {
     let (_lib, mut h, ids) = grouped_worktable_dimensions("review-chrome-panorama", [1920, 640]);
@@ -961,4 +969,118 @@ fn wide_review_panorama_and_compact_fallback_keep_inspection_reachable_without_c
         assert!(reads.top() >= real_worktable_hit(&h, "cull:keep").top() - 1.0);
     }
     assert_eq!(marks(&h), before);
+}
+
+fn assert_unelided_real_control(h: &Headless, name: &str, label: &str, key: &str) {
+    let hit = real_worktable_hit(h, name);
+    let shapes = h.view.painted_shapes();
+    for wanted in [label, key] {
+        assert!(
+            shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Text(t)
+            if t.galley.job.text==wanted && !t.galley.elided && hit.contains_rect(t.visual_bounding_rect()))),
+            "actual {name} must paint {wanted:?} in full inside its own live target: {hit:?}"
+        );
+    }
+    assert!(access_contains(h, label));
+}
+
+fn measured_standing_band_count(h: &Headless) -> usize {
+    let cards: Vec<_> = h.app.widgets.iter().filter(|(name, _)| name.starts_with("cull:frame:")).map(|(_, rect)| *rect).collect();
+    h.view
+        .painted_shapes()
+        .iter()
+        .filter(|shape| {
+            matches!(shape,egui::epaint::Shape::Rect(r)
+        if cards.iter().any(|card| (r.rect.top()-card.top()-77.0).abs()<0.5 &&
+            (r.rect.height()-2.0).abs()<0.5 && (r.rect.width()-106.0).abs()<0.5 && card.contains_rect(r.rect)))
+        })
+        .count()
+}
+
+#[test]
+fn wide_review_visible_keychips_and_quiet_photo_strip_preserve_real_routes() {
+    let (_lib, mut h, ids) = grouped_worktable("review-polish-keychips");
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    assert_unelided_real_control(&h, "cull:scope", "Everything", "S");
+    assert_unelided_real_control(&h, "cull:hints", "Keys", "?");
+    assert_eq!(measured_standing_band_count(&h), 0, "default quiet strip has no always-on technical bars");
+    for (id, label) in [("cull:board", "Board"), ("cull:compare", "Compare"), ("cull:more", "More")] {
+        let hit = crate::control::widget_hit(&h.app, id).unwrap();
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let node = tree.update().nodes.iter().find(|(k, _)| *k == hit.id.accesskit_id()).unwrap().1.clone();
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert!(node.label().is_some_and(|s| s.contains(label)) && node.supports_action(egui::accesskit::Action::Click));
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:scope"}));
+    assert_unelided_real_control(&h, "cull:scope", "Undecided", "S");
+    assert_eq!(snapshot(&h).hidden, 2);
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    go(&mut h, ids[3]);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    let snap = snapshot(&h);
+    let measured = h
+        .app
+        .cull_view
+        .verdict
+        .as_ref()
+        .filter(|v| {
+            !v.early
+                && !snap.bracket
+                && matches!(
+                    v.reason,
+                    lightcraft_reads::Reason::Sharper { .. }
+                        | lightcraft_reads::Reason::OthersHaveIssues { .. }
+                        | lightcraft_reads::Reason::TooClose { .. }
+                        | lightcraft_reads::Reason::FocusMoved { .. }
+                )
+        })
+        .map_or(0, |v| snap.frames.iter().filter(|f| v.frames.get(f.index).and_then(|x| x.standing).is_some_and(f32::is_finite)).count());
+    assert_eq!(measured_standing_band_count(&h), measured, "only actual finite comparable readings appear when explicitly requested");
+    if measured > 0 {
+        assert!(access_contains(&h, "Relative technical standing"));
+    }
+    key(&mut h, "/");
+    assert_eq!(measured_standing_band_count(&h), 0);
+    assert_eq!(marks(&h), physical);
+    assert_eq!(frozen_partition(&h), partition);
+}
+
+#[test]
+fn wide_review_hidden_card_and_progress_are_actual_reference_geometry() {
+    let (_lib, mut h, ids) = grouped_worktable("review-polish-hidden");
+    let partition = frozen_partition(&h);
+    let mut physical = marks(&h);
+    // One real earlier Reject is deliberately cleared so the frozen group
+    // contains five shown siblings and one protected prior Pick.
+    go(&mut h, ids[6]);
+    key(&mut h, "U");
+    physical.iter_mut().find(|(id, _, _, _)| *id == ids[6]).unwrap().1 = Flag::None;
+    super::action(&mut h.app, "cull.scope", json!({"scope":"undecided"}));
+    go(&mut h, ids[3]);
+    assert_whole_horizontal_siblings(&h, &ids[2..7], 1);
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", ids[1].0)).is_none());
+    let first = real_worktable_hit(&h, &format!("cull:frame:{}", ids[2].0));
+    assert!((first.left() - 377.0).abs() <= 2.0);
+    let shapes = h.view.painted_shapes();
+    let p = crate::theme::ShellPalette::current(&h.view.ctx);
+    let hidden_fill = p.background.lerp_to_gamma(p.field, 0.55);
+    assert!(
+        shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Rect(r)
+        if (r.rect.left()-1001.0).abs()<=2.0 && (r.rect.top()-719.0).abs()<=2.0 &&
+        (r.rect.width()-96.0).abs()<0.5 && (r.rect.height()-92.0).abs()<0.5 && r.fill==hidden_fill)),
+        "real neutral nonphoto hidden tile, no reborn photo or extra full card"
+    );
+    assert!(
+        shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Rect(r)
+        if (r.rect.left()-24.0).abs()<=2.0 && (r.rect.width()-152.0).abs()<=2.0 &&
+        (4.0..=6.0).contains(&r.rect.height()) && r.fill==p.divider)),
+        "actual full progress track"
+    );
+    let snap = snapshot(&h);
+    let remaining = snap.counts.photos - snap.counts.picked - snap.counts.rejected;
+    assert!(h.painted_text().iter().any(|v| v == &format!("{remaining} photographs left")));
+    assert!(h.painted_text().iter().any(|v| v == "Left unchanged"));
+    assert_eq!(marks(&h), physical);
+    assert_eq!(frozen_partition(&h), partition);
 }

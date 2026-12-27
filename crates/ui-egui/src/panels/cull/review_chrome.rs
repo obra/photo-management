@@ -70,11 +70,20 @@ fn button(ui: &mut Ui, rect: Rect, spec: Control<'_>) -> egui::Response {
     if r.has_focus() {
         painter.rect_stroke(rect, 6.0, Stroke::new(2.0, p.focus), StrokeKind::Inside);
     }
-    let pad = if matches!(spec.face, Face::Ghost | Face::Title) { 6.0 } else { 12.0 };
+    // Small text-only controls share a real hit with their actual keychip.
+    // Reduce internal padding rather than clipping ordinary Keys/Scope text.
+    let compact_text = matches!(spec.id, "scope" | "hints");
+    let pad = if matches!(spec.face, Face::Ghost | Face::Title) {
+        6.0
+    } else if compact_text {
+        8.0
+    } else {
+        12.0
+    };
     let mut x = rect.left() + pad;
     if let Some(icon) = spec.icon {
         let icon_rect = Rect::from_center_size(pos2(if spec.text.is_empty() { rect.center().x } else { x + 7.0 }, rect.center().y), vec2(15.0, 15.0));
-        paint(&painter, icon_rect, icon, ink);
+        paint_review_icon(&painter, icon_rect, icon, ink);
         x += 21.0;
     }
     let mut right = rect.right() - pad;
@@ -86,11 +95,16 @@ fn button(ui: &mut Ui, rect: Rect, spec: Control<'_>) -> egui::Response {
         painter.rect_filled(chip, 4.0, if primary { p.accent } else { p.control });
         painter.rect_stroke(chip, 4.0, Stroke::new(1.0, if primary { p.on_accent.gamma_multiply(0.55) } else { p.edge }), StrokeKind::Inside);
         painter.galley(chip.center() - key.size() * 0.5, key, ink);
-        right = chip.left() - 7.0;
+        right = chip.left() - if compact_text { 4.0 } else { 7.0 };
     }
     if !spec.text.is_empty() {
         let t = Tokens::get(ui.ctx());
-        let font = if primary || matches!(spec.face, Face::Title) { t.semibold(13.0) } else { t.font(13.0) };
+        let mut font = if primary || matches!(spec.face, Face::Title) { t.semibold(13.0) } else { t.font(13.0) };
+        if compact_text && painter.layout_no_wrap(spec.text.to_owned(), font.clone(), ink).size().x > right - x {
+            // Tight matte or a longer real scope label: keep the control
+            // and binding, fitting the text before last-resort ellipsis.
+            font.size = 11.5;
+        }
         let galley = crate::widgets::one_line(&painter, spec.text, font, ink, right - x);
         painter.galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, ink);
     }
@@ -100,8 +114,11 @@ fn button(ui: &mut Ui, rect: Rect, spec: Control<'_>) -> egui::Response {
 }
 
 fn route(app: &mut LightcraftApp, ui: &mut Ui, rect: Rect, id: &str, label: &str, icon: Option<Icon>, face: Face) {
-    if release_pointer_focus(&button(ui, rect, Control { id, text: tr(label), spoken: tr(label), key: "", icon, face })).clicked() {
-        let _ = keys::run(app, &format!("cullView.{id}"));
+    let full = format!("cullView.{id}");
+    let key = shortcut(app, &full);
+    let spoken = if key.is_empty() { tr(label).to_owned() } else { format!("{} ({key})", tr(label)) };
+    if release_pointer_focus(&button(ui, rect, Control { id, text: tr(label), spoken: &spoken, key: "", icon, face })).clicked() {
+        let _ = keys::run(app, &full);
     }
 }
 
@@ -120,7 +137,14 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     }
     let source_rect = at(row.left() + 45.0, row.width() * 0.32);
     let mut source = wide_child(ui, "review-source", source_rect, egui::Layout::left_to_right(egui::Align::Center));
-    source.add(egui::Label::new(RichText::new(&s.name).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&s.name);
+    // Run-wide visibility and current-group scope are distinct. Keep the
+    // complete run count on the real source label for assistive technology
+    // even though the quiet header moves its visible duplicate into More.
+    let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
+    let source_label = format!("{} · {account}", s.name);
+    let source_response =
+        source.add(egui::Label::new(RichText::new(&s.name).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&source_label);
+    crate::widgets::screen_reader_name(source.ctx(), source_response.id, &source_label);
     let group_rect = at(row.center().x - 108.0, 104.0);
     let group_label = format!("{} {} {} {}", tr("Group"), s.pos.stop, tr("of"), s.pos.stops);
     let current = s.pos.stop.saturating_sub(1);
@@ -148,10 +172,12 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         crate::widgets::screen_reader_name(group.ctx(), r.id, detail);
         r.on_hover_text(detail);
     }
+    let board_key = shortcut(app, "cullView.board");
+    let board_name = if board_key.is_empty() { tr("Board").to_owned() } else { format!("{} ({board_key})", tr("Board")) };
     let board = button(
         ui,
         at(row.right() - 288.0, 80.0),
-        Control { id: "board", text: tr("Board"), spoken: tr("Review board (R)"), key: "", icon: Some(Icon::GridSquare), face: Face::Ghost },
+        Control { id: "board", text: tr("Board"), spoken: &board_name, key: "", icon: Some(Icon::Survey), face: Face::Ghost },
     );
     if release_pointer_focus(&board).clicked() {
         mode(app, Mode::Board);
@@ -170,8 +196,7 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             mode(app, Mode::Backlog);
             ui.close();
         }
-        let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
-        ui.label(RichText::new(account).small().color(p.muted));
+        ui.label(RichText::new(&account).small().color(p.muted));
         super::actions_menu_items(app, ui, s);
     });
 }
@@ -184,13 +209,14 @@ pub(super) fn left_context(app: &LightcraftApp, ui: &mut Ui, s: &Snapshot, area:
     let left = area.left() + 24.0;
     let line = |offset, height| Rect::from_min_size(pos2(left, area.top() + offset), vec2(205.0, height));
     let ordinal = s.frames.iter().position(|f| f.id == s.target.photo).map(|i| i + 1);
-    let mut context = wide_child(ui, "review-photo-context", line(25.0, 72.0), egui::Layout::top_down(egui::Align::Min));
-    context.spacing_mut().item_spacing.y = 3.0;
+    let t = Tokens::get(ui.ctx());
+    let mut context = wide_child(ui, "review-photo-context", line(27.0, 71.0), egui::Layout::top_down(egui::Align::Min));
+    context.spacing_mut().item_spacing.y = 6.0;
     if let Some(n) = ordinal {
         let label = format!("{} {n} {} {} {}", tr("Frame").to_uppercase(), tr("of").to_uppercase(), s.frames.len(), tr("shown").to_uppercase());
-        context.add(egui::Label::new(RichText::new(label).size(11.0).strong().color(p.muted)).truncate());
+        context.add(egui::Label::new(RichText::new(label).font(t.semibold(11.0)).color(p.muted)).truncate());
     }
-    context.add(egui::Label::new(RichText::new(&s.frame_name).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&s.frame_name);
+    context.add(egui::Label::new(RichText::new(&s.frame_name).font(t.semibold(14.0)).color(p.text)).truncate()).on_hover_text(&s.frame_name);
     if let Some(photo) = app.session.catalog.photo(lightcraft_catalog::PhotoId(s.target.photo)) {
         let meta = if photo.width > 0 && photo.height > 0 {
             format!("{} · {} × {}", photo.format.to_uppercase(), photo.width, photo.height)
@@ -242,7 +268,7 @@ pub(super) fn right_context(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, 
         .and_then(|i| s.frames.iter().find(|f| f.index == i))
         .map(|f| format!("{} {}", tr("Recommended frame"), f.index + 1))
         .unwrap_or_else(|| tr("No recommendation shown").to_owned());
-    let rec = Rect::from_min_size(pos2(right - 205.0, reads.bottom() + 5.0), vec2(205.0, 20.0));
+    let rec = Rect::from_min_size(pos2(right - 205.0, reads.bottom() + 3.0), vec2(205.0, 20.0));
     let mut label = wide_child(ui, "review-recommendation", rec, egui::Layout::right_to_left(egui::Align::Center));
     label.add(egui::Label::new(RichText::new(&recommendation).size(11.0).color(p.muted)).truncate()).on_hover_text(recommendation);
 }
@@ -353,9 +379,52 @@ pub(super) fn navigation(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, are
 }
 pub(super) fn scope(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, rect: Rect) {
     let key = shortcut(app, "cullView.scope");
-    let name = format!("{} · {} {} · {} {}", tr("Change what is shown (S)"), s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
-    let r = button(ui, rect, Control { id: "scope", text: tr(super::scope_name(s.scope)), spoken: &name, key: &key, icon: None, face: Face::Fill });
+    let current = tr(super::scope_name(s.scope));
+    let name = format!("{} · {current} · {} {} · {} {}", tr("Change what is shown"), s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
+    let spoken = if key.is_empty() { name } else { format!("{name} ({key})") };
+    let r = button(ui, rect, Control { id: "scope", text: current, spoken: &spoken, key: &key, icon: None, face: Face::Fill });
     if release_pointer_focus(&r).clicked() {
         action(app, "cull.scope", json!({}));
     }
+}
+
+/// Editorial glyphs stay local to Review. Other application views keep their
+/// established vector glyphs; every icon still belongs to a real control.
+fn paint_review_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let pt = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+    let stroke = Stroke::new(1.15, color);
+    match icon {
+        Icon::Compare => {
+            for (x0, x1) in [(0.08, 0.44), (0.56, 0.92)] {
+                p.rect_stroke(Rect::from_min_max(pt(x0, 0.18), pt(x1, 0.82)), 1.0, stroke, StrokeKind::Inside);
+            }
+        }
+        Icon::Back => {
+            p.add(egui::Shape::line(vec![pt(0.14, 0.50), pt(0.38, 0.50), pt(0.62, 0.51), pt(0.80, 0.61), pt(0.88, 0.78)], stroke));
+            p.add(egui::Shape::line(vec![pt(0.34, 0.28), pt(0.13, 0.50), pt(0.34, 0.72)], stroke));
+        }
+        _ => paint(p, rect, icon, color),
+    }
+}
+pub(super) fn hidden_icon(p: &egui::Painter, rect: Rect, color: Color32) {
+    let pt = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+    let stroke = Stroke::new(1.2, color);
+    p.add(egui::Shape::line(
+        vec![
+            pt(0.08, 0.50),
+            pt(0.23, 0.32),
+            pt(0.40, 0.22),
+            pt(0.60, 0.22),
+            pt(0.77, 0.32),
+            pt(0.92, 0.50),
+            pt(0.77, 0.68),
+            pt(0.60, 0.78),
+            pt(0.40, 0.78),
+            pt(0.23, 0.68),
+            pt(0.08, 0.50),
+        ],
+        stroke,
+    ));
+    p.circle_stroke(rect.center(), rect.width() * 0.19, stroke);
+    p.line_segment([pt(0.18, 0.85), pt(0.85, 0.15)], stroke);
 }

@@ -1077,12 +1077,52 @@ fn review_reference_shell_actual_paint_hits_and_accessibility() {
     }
 }
 
+/// Observe the requested genuine picture before taking a decision baseline.
+/// A quiet render queue alone is not proof that the exact staged photograph
+/// was displayed at decision quality.
+fn settled_finish_stage(h: &mut Headless, photo: lightcraft_catalog::PhotoId) -> serde_json::Value {
+    let wait = std::time::Duration::from_secs(20);
+    assert_eq!(h.app.cull_view.mode, crate::panels::cull::Mode::Stage);
+    assert!(
+        h.step_until(wait, |h| {
+            h.app.session.cull_seen_decision(photo)
+                && h.app.image_rect.is_some_and(|r| r.is_positive())
+                && crate::control::widget_rect(&h.app, "cull:stage").is_some()
+        }),
+        "exact selected picture must be genuinely presented"
+    );
+    assert!(h.settle(wait));
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(state["photo"], photo.0);
+    assert_eq!(state["decisionSeen"], true);
+    state
+}
+
+fn assert_finish_ledger(actual: &serde_json::Value, expected: &serde_json::Value) {
+    assert_eq!(actual["counts"], expected["counts"], "no cull count changes");
+    // 'seen' is the durable observed-history bit; decisionSeen is the
+    // transient exact-picture proof and must be reacquired on cold reopen.
+    let durable = |s: &serde_json::Value| {
+        s["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({"id":f["id"],"flag":f["flag"],"seen":f["seen"],"skipped":f["skipped"]}))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(durable(actual), durable(expected), "no per-photo seen, skip or flag changes");
+}
+
 #[test]
 fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     use crate::state::Workstation;
     let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-reference-finish", 3, [640, 480]);
     let mut app = lib.on_disk_app();
-    let dir = app.session.library_folder.clone().unwrap();
+    let catalog = app.run("library.info", json!({})).unwrap();
+    assert_eq!(catalog["persistent"], true);
+    // library_folder is only a browsed photo source; the engine reports the
+    // actual opened persistent catalog path independently.
+    let dir = std::path::PathBuf::from(catalog["path"].as_str().expect("persistent fixture catalog path"));
     let ids = app.session.visible_cloned();
     app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
     app.run("photo.flag", json!({"id":ids[0],"flag":"pick"})).unwrap();
@@ -1093,10 +1133,19 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     h.step();
     h.step();
     review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
-    review_source_action(&mut h, "ui.key", json!({"key":"Enter"}));
+    // Choose the exact target while still on the Start card. The
+    // renderer-driven run cannot credit this engine navigation as seen.
+    assert_eq!(h.app.cull_view.mode, crate::panels::cull::Mode::Start);
     let initial = h.app.run("cull.state", json!({})).unwrap();
-    h.app.run("cull.go", json!({"photo":ids[1],"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]})).unwrap();
-    let before = h.app.run("cull.state", json!({})).unwrap();
+    let moved = h.app.run("cull.go", json!({"photo":ids[1],"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]})).unwrap();
+    assert_eq!(moved["photo"], ids[1].0);
+    assert_eq!(moved["decisionSeen"], false);
+    assert_eq!(moved["counts"], json!({"photos":3,"stops":1,"picked":1,"rejected":0,"skipped":0,"neverSeen":2,"undecided":0}));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:start"}));
+    let before = settled_finish_stage(&mut h, ids[1]);
+    // Exactly the newly painted undecided frame moves from never seen to
+    // seen-but-undecided; observation is explicitly not a decision.
+    assert_eq!(before["counts"], json!({"photos":3,"stops":1,"picked":1,"rejected":0,"skipped":0,"neverSeen":1,"undecided":1}));
     let marks = review_physical_marks(&h.app);
     let partition = review_partition(&h.app);
     let source = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
@@ -1107,17 +1156,22 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)), "covered Finish does not dismiss or switch behind Archive");
     assert_eq!(h.app.ui.workstation(), Workstation::Review);
     assert_review_resume_preserved(&mut h, &before, &partition);
+    assert_finish_ledger(&h.app.run("cull.state", json!({})).unwrap(), &before);
     h.app.run("view.back", json!({})).unwrap();
-    h.step();
-    h.step();
+    let pre_pointer = settled_finish_stage(&mut h, ids[1]);
+    assert_finish_ledger(&pre_pointer, &before);
     review_source_action(&mut h, "ui.clickWidget", json!({"id":"review:finish"}));
     assert_eq!(h.app.ui.workstation(), Workstation::Library);
     assert_eq!(review_physical_marks(&h.app), marks);
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), source);
     assert_review_resume_preserved(&mut h, &before, &partition);
+    assert_finish_ledger(&h.app.run("cull.state", json!({})).unwrap(), &pre_pointer);
     review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
     assert_review_resume_preserved(&mut h, &before, &partition);
-    review_source_action(&mut h, "ui.key", json!({"key":"Enter"}));
+    assert_finish_ledger(&h.app.run("cull.state", json!({})).unwrap(), &pre_pointer);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:start"}));
+    let resumed = settled_finish_stage(&mut h, ids[1]);
+    assert_finish_ledger(&resumed, &pre_pointer);
     let finish = crate::control::widget_hit(&h.app, "review:finish").unwrap().id.accesskit_id();
     h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
         action: egui::accesskit::Action::Focus,
@@ -1128,6 +1182,9 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     h.step();
     let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
     assert_eq!(tree.update().focus, finish, "real focused finish control, not displayed photo");
+    let pre_key = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(pre_key["decisionSeen"], true);
+    assert_finish_ledger(&pre_key, &resumed);
     // Space activates the focused SDK control. It must never also hit the
     // Cull skip binding (nor leave the old run's decision owner alive).
     review_source_action(&mut h, "ui.key", json!({"key":"Space"}));
@@ -1135,15 +1192,29 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     assert_eq!(review_physical_marks(&h.app), marks);
     assert_review_resume_preserved(&mut h, &before, &partition);
     let after = h.app.run("cull.state", json!({})).unwrap();
-    assert_eq!(before["counts"], after["counts"]);
+    assert_finish_ledger(&after, &pre_key);
+    assert_finish_ledger(&after, &before);
+    // Use the real graceful-close boundary, which flushes the catalogue
+    // and cull checkpoint, before releasing the native directory lock.
+    h.app.session.close_library().unwrap();
     drop(h);
     let mut s = lightcraft_engine::Session::new().with_fs();
-    s.open_library(std::path::PathBuf::from(dir), false).unwrap();
+    s.open_library(dir, false).unwrap();
     let mut cold = Headless::new(LightcraftApp::new(s, Services::default()), [1440.0, 900.0], 1.0);
     cold.app.run("lens.grid", json!({})).unwrap();
     cold.step();
     cold.step();
+    // The durable ledger is restored before any new Review frame is
+    // presented; the exact-picture proof must not survive a process reset.
+    let saved = cold.app.run("cull.state", json!({})).unwrap();
+    assert_finish_ledger(&saved, &after);
+    assert_eq!(saved["decisionSeen"], false);
     review_source_action(&mut cold, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut cold, &before, &partition);
+    assert_finish_ledger(&cold.app.run("cull.state", json!({})).unwrap(), &after);
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:start"}));
+    let displayed = settled_finish_stage(&mut cold, ids[1]);
+    assert_finish_ledger(&displayed, &after);
     assert_review_resume_preserved(&mut cold, &before, &partition);
     assert_eq!(review_physical_marks(&cold.app), marks);
 }

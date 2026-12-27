@@ -1198,7 +1198,10 @@ fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Fram
         .and_then(|f| f.standing)
         .filter(|v| v.is_finite());
     if wide {
-        pictures::worktable_tile(app, ui, rect, frame, selected, standing);
+        // Quiet by default. Comparative measurement remains on-demand in
+        // Reads and available to the actual card's AX/hover below.
+        let visible_standing = if app.cull_view.reads { standing } else { None };
+        pictures::worktable_tile(app, ui, rect, frame, selected, visible_standing);
     } else {
         pictures::rail_tile(app, ui, rect, frame, selected, standing);
     }
@@ -1210,11 +1213,23 @@ fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Fram
     if frame.stars > 0 {
         spoken.push_str(&format!(" · {} {}", frame.stars, tr("stars")));
     }
+    if wide && let Some(score) = standing {
+        spoken.push_str(&format!(" · {} {:.0}%", tr("Relative technical standing"), score.clamp(0.0, 1.0) * 100.0));
+    }
     crate::widgets::announce_cell(&resp, &spoken, selected);
     crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
     if release_pointer_focus(&resp.on_hover_text(spoken)).clicked() {
         action(app, "cull.go", json!({"photo":frame.id}));
     }
+}
+
+fn sibling_content_width(shown: usize, cell_width: f32, gap: f32, hidden: bool) -> f32 {
+    let advance = cell_width + gap;
+    if hidden { shown as f32 * advance + 99.0 } else { shown as f32 * advance - gap }
+}
+
+fn hidden_card_balance_offset(hidden: bool, overflow: bool, available: f32, fit_width: f32) -> f32 {
+    if hidden && !overflow { ((available - fit_width) * 0.5).clamp(0.0, 16.0) } else { 0.0 }
 }
 
 /// Scope is independent from frame count. Paint only actual shown exposure
@@ -1234,7 +1249,7 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     let gap = if wide { 10.0 } else { 5.0 };
     let hidden_card = wide && s.hidden > 0;
     let cells = s.frames.len() + usize::from(hidden_card);
-    let content_width = cells as f32 * (cell_width + gap) - gap;
+    let content_width = sibling_content_width(s.frames.len(), cell_width, gap, hidden_card);
     // Use the matte for progress and exact scope; preserve nine actual
     // normal siblings at 1440 and a continuous scrollbar for longer groups.
     let scope_width = if wide { ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0) } else { (width * 0.20).min(152.0) };
@@ -1242,7 +1257,11 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     let available = (width - 2.0 * (scope_width + gap)).max(1.0);
     let fit_width = content_width.max(1.0).min(available);
     let overflow = content_width > available;
-    let strip_rect = egui::Rect::from_center_size(row.center(), vec2(fit_width, height));
+    // The terminal nonphoto tile is lighter and narrower than a photo
+    // card; balance the visible photographic row a little to the right
+    // within spare matte. Never alter scroll or six-photo-only geometry.
+    let offset = hidden_card_balance_offset(hidden_card, overflow, available, fit_width);
+    let strip_rect = egui::Rect::from_center_size(row.center() + vec2(offset, 0.0), vec2(fit_width, height));
     if wide {
         wide_progress(app, ui, s, scope_rect, overflow, side);
         wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
@@ -1288,7 +1307,8 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
             sibling_cell(app, ui, s, frame, rect, resp, wide);
         }
         if hidden_card && first <= s.frames.len() && last > s.frames.len() {
-            let rect = egui::Rect::from_min_size(content.left_top() + vec2(s.frames.len() as f32 * advance, 0.0), vec2(cell_width, cell_height));
+            let rect =
+                egui::Rect::from_min_size(content.left_top() + vec2(s.frames.len() as f32 * advance + 3.0, 4.0), vec2(96.0, cell_height - 4.0));
             hidden_scope_card(ui, s, rect);
         }
     });
@@ -1691,6 +1711,7 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
     let r = count.add(egui::Label::new(RichText::new(&decided).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&pos);
     crate::widgets::screen_reader_name(count.ctx(), r.id, &format!("{compact} · {pos}"));
     let mut bar = wide_child(ui, "wide-progress", line(36.0, 5.0), egui::Layout::top_down(egui::Align::Min));
+    bar.visuals_mut().extreme_bg_color = p.divider;
     bar.add(egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_height(5.0).desired_width(width.min(152.0)).fill(p.accent));
     let percent_rect = egui::Rect::from_min_size(pos2(left + width.min(152.0) + 9.0, area.top() + 29.0), vec2(42.0, 19.0));
     if percent_rect.right() <= area.right() {
@@ -1706,6 +1727,12 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
     if !side || overflow {
         let response = scope_text.add(egui::Label::new(RichText::new(visible).size(11.0).color(p.muted)).truncate()).on_hover_text(&label);
         crate::widgets::screen_reader_name(scope_text.ctx(), response.id, &label);
+    } else {
+        // Actual remaining undecided exposures, independent of run ranking;
+        // do not invent "capture order" for a ranked or restored sitting.
+        let remaining = s.counts.photos.saturating_sub(done);
+        let detail = format!("{remaining} {}", tr(if remaining == 1 { "photograph left" } else { "photographs left" }));
+        scope_text.label(RichText::new(detail).size(11.0).color(p.muted));
     }
     if overflow {
         scope_text.add(
@@ -1713,7 +1740,7 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
                 .truncate(),
         );
     }
-    let scope = egui::Rect::from_min_size(line(76.0, 30.0).min, vec2(width.min(110.0), 30.0));
+    let scope = egui::Rect::from_min_size(line(76.0, 30.0).min, vec2(width.min(124.0), 30.0));
     review_chrome::scope(app, ui, s, scope);
 }
 
@@ -1728,10 +1755,10 @@ fn wide_group_navigation(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, are
 
 fn hidden_scope_card(ui: &mut Ui, s: &Snapshot, rect: egui::Rect) {
     let p = crate::theme::ShellPalette::current(ui.ctx());
-    ui.painter().rect_filled(rect, 6.0, p.selected.gamma_multiply(0.65));
+    ui.painter().rect_filled(rect, 6.0, p.background.lerp_to_gamma(p.field, 0.55));
     ui.painter().rect_stroke(rect, 6.0, egui::Stroke::new(1.0, p.divider), egui::StrokeKind::Inside);
     let icon = egui::Rect::from_center_size(rect.center_top() + vec2(0.0, 20.0), vec2(18.0, 18.0));
-    crate::icons::paint(ui.painter(), icon, crate::icons::Icon::EyeOff, p.muted);
+    review_chrome::hidden_icon(ui.painter(), icon, p.muted);
     let inset = rect.shrink(5.0);
     let mut card = wide_child(ui, "wide-hidden-card", inset, egui::Layout::top_down(egui::Align::Center));
     card.add_space(26.0);

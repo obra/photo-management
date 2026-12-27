@@ -904,7 +904,7 @@ fn review_shell_input(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let owns = |candidate: egui::Id| {
-        ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish"]
+        ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish", "review.menu"]
             .into_iter()
             .any(|id| candidate == egui::Id::unique(("workspace-switcher", id)))
     };

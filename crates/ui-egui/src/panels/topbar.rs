@@ -218,7 +218,6 @@ fn finish_save_problem(app: &LightcraftApp) -> Option<String> {
 }
 
 fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: ReviewButton<'_>) {
-    use crate::state::Workstation;
     use craft::ui::buttons::Button;
     let ReviewButton { id, label, tip, kind, archive_status } = spec;
     let shell = ShellPalette::current(ui.ctx());
@@ -251,7 +250,40 @@ fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: R
     }
     let shown = b.show_at(ui, rect);
     crate::widgets::register_response(id.replace('.', ":"), shown.response.rect, &shown.response);
-    let color = if !shown.response.enabled() {
+    paint_review_button(ui, &shown.response, &spec, selected, finish, &shell, &t);
+    if enabled && (shown.clicked() || crate::widgets::same_pass_click(&shown.response)) {
+        // Finish is the same guarded Library route used by the actual task
+        // switcher. It never clears the active sitting, starts a new one,
+        // finalizes remaining photos, or changes the current source.
+        if finish {
+            // Re-read the catalog journal's known failure state just before
+            // leaving; no new blocking disk probe or competing writer.
+            app.session.refresh_unsaved();
+            if let Some(why) = finish_save_problem(app) {
+                app.toast_error(ui.ctx(), why);
+                return;
+            }
+        }
+        if let Err(e) = crate::shell_nav::activate_task(app, route) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
+/// Paint the content of the existing SDK response. This does not own an
+/// interaction, a focus target, or any route/decision.
+fn paint_review_button(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    spec: &ReviewButton<'_>,
+    selected: bool,
+    finish: bool,
+    shell: &ShellPalette,
+    t: &Tokens,
+) {
+    use crate::state::Workstation;
+    let ReviewButton { label, kind, archive_status, .. } = *spec;
+    let color = if !response.enabled() {
         craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| {
             egui::Color32::from(craft::theme::Srgba::from(cx.tokens.color(craft::theme::ColorToken::TextDisabled)))
         })
@@ -269,7 +301,7 @@ fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: R
     };
     let painted = if let Some(status) = archive_status { format!("{label} · {status}") } else { label.to_owned() };
     let p = ui.painter();
-    let r = shown.response.rect;
+    let r = response.rect;
     let has_glyph = !matches!(kind, ReviewControl::Archive) || archive_status.is_some();
     let galley = p.layout_no_wrap(painted, font.clone(), color);
     let base_label = p.layout_no_wrap(label.to_owned(), font, color);
@@ -302,23 +334,6 @@ fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: R
     }
     if let Some(galley) = galley {
         p.galley(pos2(x + if glyph && !rtl { 23.0 } else { 0.0 }, r.center().y - galley.size().y / 2.0), galley, color);
-    }
-    if enabled && (shown.clicked() || crate::widgets::same_pass_click(&shown.response)) {
-        // Finish is the same guarded Library route used by the actual task
-        // switcher. It never clears the active sitting, starts a new one,
-        // finalizes remaining photos, or changes the current source.
-        if finish {
-            // Re-read the catalog journal's known failure state just before
-            // leaving; no new blocking disk probe or competing writer.
-            app.session.refresh_unsaved();
-            if let Some(why) = finish_save_problem(app) {
-                app.toast_error(ui.ctx(), why);
-                return;
-            }
-        }
-        if let Err(e) = crate::shell_nav::activate_task(app, route) {
-            app.toast_error(ui.ctx(), e);
-        }
     }
 }
 
@@ -435,7 +450,7 @@ fn draw_review_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
         }
     }
     if !app.native_menu {
-        menu_in_rect(app, ui, at(menu_start, 48.0, 38.0));
+        crate::menubar::show_review_menu(app, ui, at(menu_start, 48.0, 38.0));
     }
     let finish_tip = if finish_save_problem(app).is_some() {
         tr("Resolve the unsaved changes before leaving Review.")

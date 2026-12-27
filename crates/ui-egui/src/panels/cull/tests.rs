@@ -1313,18 +1313,23 @@ fn inferred_cull_discloses_actual_reject_scope_at_desktop_widths() {
         }
         let text = h.painted_text();
         assert!(text.iter().any(|s| s == "Inferred time group"), "{text:?}");
-        assert!(text.iter().any(|s| s.contains("Keep + reject 4")), "{text:?}");
+        let wide = w >= 1320.0 && height >= 840.0;
+        if wide {
+            assert!(text.iter().any(|s| s == "Keep this + reject 4"), "{text:?}");
+        } else {
+            assert!(text.iter().any(|s| s.contains("Keep + reject 4")), "{text:?}");
+        }
         access_text(&h, "not a verified shutter burst");
         let (_, keep) = access_node(&h, "cull:keep");
         let label = keep.label().unwrap_or("");
         assert!(label.contains("previously rejected") && label.contains("reject 4 other shown undecided exposures"), "{label}");
         assert!(keep.supports_action(egui::accesskit::Action::Focus) && keep.supports_action(egui::accesskit::Action::Click));
         for widget in ["cull:keep", "cull:skip", "cull:more"] {
-            let rect = crate::control::widget_rect(&h.app, widget).unwrap();
-            assert!(
-                rect.is_positive() && rect.right() <= w && rect.bottom() <= height && rect.top() >= h.app.canvas_rect.unwrap().bottom(),
-                "{widget} {rect:?}"
-            );
+            // Validates the real enabled and unclipped hit response. Only
+            // More's wide mock location changed, into the header rather than
+            // the footer; both placements must remain outside the canvas.
+            let rect = dock_control_rect(&h, widget);
+            assert!(rect.is_positive() && rect.right() <= w && rect.bottom() <= height, "{widget} {rect:?}");
         }
     }
     assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);

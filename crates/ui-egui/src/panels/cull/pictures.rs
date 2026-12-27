@@ -390,7 +390,7 @@ fn stage_body(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, paint: StagePa
         // No side control can accidentally zoom or arm a review decision.
         let response = if side {
             ui.allocate_rect(area, egui::Sense::hover());
-            ui.interact(hit, ui.id().with("review-fitted-interaction"), egui::Sense::click_and_drag())
+            ui.interact(hit, ui.scope_id().with("review-fitted-interaction"), egui::Sense::click_and_drag())
         } else {
             ui.allocate_rect(area, egui::Sense::click_and_drag())
         };
