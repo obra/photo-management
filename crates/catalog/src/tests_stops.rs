@@ -377,3 +377,146 @@ fn rebased_stop_snapshot_tracks_replaced_look_inputs_and_independent_clones() {
     assert_ne!(frames(&changed), frames(&joined));
     assert_stop_cache_reused(&c, &joined, joined_generation);
 }
+
+/// Build a real camera-clock fixture as metadata only. Different serials are
+/// different bodies even if model, sequence and elapsed time are identical.
+fn camera_lane_shot(id: u64, name: &str, folder: &str, serial: &str, fraction: u32, raw: bool) -> Photo {
+    let capture = format!("2026-04-03T12:00:00.{fraction:03}+00:00");
+    let mut p = Photo::new(
+        PhotoId(id),
+        Source::File { path: format!("/{folder}/{name}") },
+        name,
+        if raw { "DNG" } else { "JPEG" },
+        1200,
+        800,
+        "2026-04-04T12:00:00",
+    );
+    p.kind = if raw { MediaKind::Raw } else { MediaKind::Image };
+    p.captured = Some(capture);
+    p.meta.make = "Authored".into();
+    p.meta.camera = "Authored Burst body".into();
+    p.meta.serial_number = serial.into();
+    p
+}
+
+fn add_camera_shot(c: &mut Catalog, id: u64, serial: &str, fraction: u32) {
+    let name = format!("IMG_{:04}.JPG", 99 + id);
+    let p = camera_lane_shot(id, &name, "authored", serial, fraction, false);
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+}
+
+fn sorted_camera_groups(c: &Catalog) -> Vec<Vec<u64>> {
+    let mut groups = frames(&c.stops());
+    groups.iter_mut().for_each(|g| g.sort_unstable());
+    groups.sort_unstable();
+    groups
+}
+
+fn assert_camera_groups(c: &Catalog, expected: &[Vec<u64>]) {
+    assert_eq!(sorted_camera_groups(c), expected, "warm derived partition");
+    let loaded = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    assert_eq!(sorted_camera_groups(&loaded), expected, "fresh snapshot-derived partition");
+}
+
+#[test]
+fn intermittent_missing_body_serial_does_not_split_one_consecutive_camera_burst() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300), (4, "000000", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    let before = c.stops();
+    c.apply(Op::SetFlag { id: PhotoId(1), flag: Flag::Pick }).unwrap();
+    c.apply(Op::SetFlag { id: PhotoId(4), flag: Flag::Reject }).unwrap();
+    assert_eq!(c.photo(PhotoId(1)).unwrap().flag, Flag::Pick);
+    assert_eq!(c.photo(PhotoId(4)).unwrap().flag, Flag::Reject);
+    assert!(Arc::ptr_eq(&before, &c.stops()), "flags do not rebuild or alter camera lanes");
+}
+
+#[test]
+fn two_known_serials_are_distinct_and_ambiguous_missing_serial_is_not_assigned() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "two", 300), (4, "", 450), (5, "one", 600)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    // Missing serials have evidence from both real serials in the local
+    // consecutive sequence. Do not infer which camera took either missing row,
+    // and do not form a spurious third camera's burst.
+    assert_camera_groups(&c, &[vec![1, 5], vec![2], vec![3], vec![4]]);
+}
+
+#[test]
+fn known_distinct_camera_serials_stay_distinct_even_with_identical_model_and_consecutive_times() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "two", 150), (3, "one", 300), (4, "two", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    assert_camera_groups(&c, &[vec![1, 3], vec![2, 4]]);
+}
+
+#[test]
+fn a_second_camera_an_hour_later_does_not_make_an_earlier_local_sequence_ambiguous() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300), (4, "", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    let mut distant = camera_lane_shot(5, "IMG_0104.JPG", "authored", "two", 600, false);
+    distant.captured = Some("2026-04-03T13:00:00.600+00:00".into());
+    c.apply(Op::AddPhoto { photo: Box::new(distant) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+}
+
+#[test]
+fn a_missing_serial_alias_is_reconsidered_on_late_ambiguous_capture_and_undo() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300), (4, "", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+        let _ = c.stops();
+    }
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    let p = camera_lane_shot(5, "IMG_0104.JPG", "authored", "two", 600, false);
+    let undo = c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+}
+
+#[test]
+fn no_inferred_camera_alias_across_different_counter_patterns_or_nonconsecutive_sequences() {
+    let mut c = Catalog::new();
+    for (id, name, serial, subsec) in [
+        (1, "IMG_0100.JPG", "one", 0),
+        (2, "DSC_0101.JPG", "", 150),
+        (3, "IMG_0500.JPG", "", 300),
+    ] {
+        c.apply(Op::AddPhoto { photo: Box::new(camera_lane_shot(id, name, "authored", serial, subsec, false)) }).unwrap();
+    }
+    assert_ne!(c.stop_of(PhotoId(1)), c.stop_of(PhotoId(2)), "different counter prefix is contrary evidence");
+    assert_ne!(c.stop_of(PhotoId(1)), c.stop_of(PhotoId(3)), "distant counter cannot establish missing body identity");
+    let loaded = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    assert_eq!(sorted_camera_groups(&loaded), sorted_camera_groups(&c));
+}
+
+#[test]
+fn raw_jpeg_pairs_are_single_exposures_even_when_camera_body_serial_is_missing() {
+    let mut c = Catalog::new();
+    for linked in [false, true] {
+        c.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: linked, ..Default::default() } }).unwrap();
+        if !linked {
+            for (id, name, serial, fraction, raw) in [
+                (1, "IMG_0100.DNG", "one", 0, true),
+                (2, "IMG_0100.JPG", "one", 0, false),
+                (3, "IMG_0101.DNG", "", 150, true),
+                (4, "IMG_0101.JPG", "one", 150, false),
+            ] {
+                let p = camera_lane_shot(id, name, "authored", serial, fraction, raw);
+                c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            }
+        }
+        assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+        assert_eq!(c.companion_of(PhotoId(4)), Some(PhotoId(3)));
+        assert_camera_groups(&c, &[vec![1, 3]]);
+        assert_eq!(c.stops().photos(), 2, "two exposures, not four physical files");
+        assert_eq!(c.photos().count(), 4, "original records are not lost");
+    }
+}
