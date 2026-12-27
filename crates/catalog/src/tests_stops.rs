@@ -205,16 +205,19 @@ fn scalar_component(
     floor: usize,
 ) {
     let gap = rules.gap_ms.clamp(0, 2_000);
+    let interval = rows[0].time.saturating_sub(gap)..=rows[rows.len() - 1].time.saturating_add(gap);
     let local: BTreeSet<u32> = evidence
         .known_clock
         .iter()
-        .filter(|(other_scope, time, _)| {
-            other_scope == scope && (rows[0].time.saturating_sub(gap)..=rows[rows.len() - 1].time.saturating_add(gap)).contains(time)
-        })
+        .filter(|(other_scope, time, _)| other_scope == scope && interval.contains(time))
         .map(|(_, _, body)| *body)
         .collect();
     let alias = scalar_positive_alias(rows, &local, rules);
-    let ambiguous = local.len() > 1 || alias.is_some_and(|body| evidence.known_models.get(&body).is_some_and(|models| scalar_incompatible(models)));
+    let ambiguous = local.len() > 1
+        || alias.is_some_and(|body| {
+            evidence.known_models.get(&body).is_some_and(|models| scalar_incompatible(models))
+                || scalar_compatible_make_veto(scope, &interval, evidence, body)
+        });
     for row in rows.iter().filter(|row| row.body.is_none()) {
         let shot = &mut shots[row.row];
         if ambiguous {
@@ -233,6 +236,16 @@ fn scalar_component(
             shot.body = body;
         }
     }
+}
+
+/// Independent veto: brute-force every known sample of this folder/model
+/// and the inclusive local interval. An absent make on either side is
+/// compatible, but only a *different serial* can veto an exact positive alias.
+fn scalar_compatible_make_veto(scope: &ScalarScope, interval: &std::ops::RangeInclusive<i64>, evidence: &ScalarEvidence, body: u32) -> bool {
+    let (folder, (make, model)) = scope;
+    evidence.known_clock.iter().any(|((other_folder, (other_make, other_model)), time, other_body)| {
+        other_body != &body && interval.contains(time) && other_folder == folder && other_model == model && (make.is_empty() || other_make.is_empty())
+    })
 }
 
 fn scalar_positive_alias(rows: &[ScalarCandidate], local: &BTreeSet<u32>, rules: &lightcraft_cull::stops::Rules) -> Option<u32> {

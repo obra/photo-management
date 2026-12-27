@@ -178,7 +178,13 @@ struct CameraScope {
     model: CameraModel,
 }
 
+type ModelScope = (u32, String);
+
 impl CameraScope {
+    fn without_make(&self) -> ModelScope {
+        (self.folder, self.model.model.clone())
+    }
+
     fn new(photo: &Photo, shot: &Shot, model: CameraModel) -> Option<Self> {
         let Source::File { path } = &photo.source else { return None };
         let at = path.rfind(['/', '\\'])? + 1;
@@ -281,6 +287,10 @@ impl KnownTimeline {
 #[derive(Default)]
 struct LaneEvidence {
     timelines: BTreeMap<CameraScope, KnownTimeline>,
+    /// Separate veto-only evidence for compatible absent make. Never use these
+    /// broader keys to establish a positive filename/clock sequence.
+    all_makes: BTreeMap<ModelScope, KnownTimeline>,
+    unknown_make: BTreeMap<ModelScope, KnownTimeline>,
     /// The legacy body interner keys known serials without the make/model. Never
     /// extend a body whose serial names incompatible visible camera models.
     incompatible: HashSet<u32>,
@@ -290,6 +300,19 @@ impl LaneEvidence {
     fn nearby(&self, scope: &CameraScope, start: i64, end: i64) -> NearbyBodies {
         self.timelines.get(scope).map_or(NearbyBodies::None, |timeline| timeline.nearby(start, end))
     }
+
+    /// Veto an otherwise-positive exact-pattern alias when nearby known
+    /// photos of the same model leave the make ambiguous. A blank candidate
+    /// make must account for every known make; a known candidate make only
+    /// needs the otherwise excluded known rows whose make is blank.
+    fn compatible_make_veto(&self, scope: &CameraScope, start: i64, end: i64, body: u32) -> bool {
+        let index = if scope.model.make.is_empty() { &self.all_makes } else { &self.unknown_make };
+        match index.get(&scope.without_make()).map_or(NearbyBodies::None, |timeline| timeline.nearby(start, end)) {
+            NearbyBodies::None => false,
+            NearbyBodies::One(other) => other != body,
+            NearbyBodies::Many => true,
+        }
+    }
 }
 
 /// Index actual camera identities across all visible known rows. All valid clocks
@@ -298,6 +321,10 @@ impl LaneEvidence {
 fn known_evidence(catalog: &Catalog, columns: &Columns, shots: &[Shot], missing: &[LaneCandidate]) -> (LaneEvidence, Vec<LaneCandidate>) {
     let patterns: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern).collect();
     let scopes: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern.scope).collect();
+    // Allocate broader evidence only for model/folder keys of actual missing
+    // serial candidates. Each clock can enter at most two extra timelines.
+    let want_all: BTreeSet<_> = scopes.iter().filter(|scope| scope.model.make.is_empty()).map(|scope| scope.without_make()).collect();
+    let want_blank: BTreeSet<_> = scopes.iter().filter(|scope| !scope.model.make.is_empty()).map(|scope| scope.without_make()).collect();
     let mut evidence = LaneEvidence::default();
     let mut models: HashMap<u32, CameraModel> = HashMap::new();
     let mut known = Vec::new();
@@ -313,11 +340,24 @@ fn known_evidence(catalog: &Catalog, columns: &Columns, shots: &[Shot], missing:
             first.make.clone_from(&model.make);
         }
         let Some(scope) = CameraScope::new(photo, shot, model) else { continue };
-        if !scopes.contains(&scope) {
+        let model_scope = scope.without_make();
+        let exact = scopes.contains(&scope);
+        let all = want_all.contains(&model_scope);
+        let blank = scope.model.make.is_empty() && want_blank.contains(&model_scope);
+        if !(exact || all || blank) {
             continue;
         }
         let Some(at) = shot.at_ms else { continue };
         let Some(clock) = lane_clock(photo) else { continue };
+        if all {
+            evidence.all_makes.entry(model_scope.clone()).or_default().push(at, shot.body);
+        }
+        if blank {
+            evidence.unknown_make.entry(model_scope).or_default().push(at, shot.body);
+        }
+        if !exact {
+            continue;
+        }
         evidence.timelines.entry(scope.clone()).or_default().push(at, shot.body);
         if let Some(candidate) = LaneCandidate::with_clock(photo, shot, scope, clock)
             && patterns.contains(&candidate.pattern)
@@ -326,6 +366,8 @@ fn known_evidence(catalog: &Catalog, columns: &Columns, shots: &[Shot], missing:
         }
     }
     evidence.timelines.values_mut().for_each(KnownTimeline::finish);
+    evidence.all_makes.values_mut().for_each(KnownTimeline::finish);
+    evidence.unknown_make.values_mut().for_each(KnownTimeline::finish);
     (evidence, known)
 }
 
@@ -383,7 +425,9 @@ impl Lanes {
         let Some(first) = component.first() else { return };
         let Some(last) = component.last() else { return };
         let gap = rules.gap_ms.clamp(0, MAX_LANE_GAP_MS);
-        let nearby = evidence.nearby(&first.pattern.scope, first.at.saturating_sub(gap), last.at.saturating_add(gap));
+        let start = first.at.saturating_sub(gap);
+        let end = last.at.saturating_add(gap);
+        let nearby = evidence.nearby(&first.pattern.scope, start, end);
         if nearby == NearbyBodies::Many {
             // Different local serials make these missing identities ambiguous,
             // even when neither known filename is in this exact pattern.
@@ -407,11 +451,11 @@ impl Lanes {
         {
             return;
         }
-        // A collided serial interner lane cannot gain a missing member.
-        // Only isolate for this global ambiguity if the local sequence would
-        // otherwise qualify for an alias; don't split pre-existing model-only
-        // groups that lack positive sequence evidence in the first place.
-        if evidence.incompatible.contains(&body) {
+        // A collided serial interner lane or a nearby compatible absent-make
+        // competitor cannot gain a missing member. These are extra vetoes
+        // only if the sequence would otherwise qualify for an alias. Don't
+        // split pre-existing model-only groups lacking positive evidence.
+        if evidence.incompatible.contains(&body) || evidence.compatible_make_veto(&first.pattern.scope, start, end, body) {
             self.isolate(component, floor, next_isolated);
             return;
         }
