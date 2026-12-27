@@ -353,4 +353,25 @@ fn same_detail_workstation_invalidates_pending_control() {
     assert_eq!(h.app.ui.workstation(), Workstation::Develop);
     assert_eq!(h.app.session.active(), Some(active));
     assert_eq!(flags(&h.app), old);
+
+    // The real host's raw pointer path has no PendingGesture record.
+    // A task transition while that press is held must still revoke the
+    // previous ownership rather than deliver a late click to the new task.
+    h.app.run("lens.loupe", json!({})).unwrap();
+    h.step();
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "lens:grid").unwrap().1;
+    let at = rect.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+    h.app.run("workspace.develop", json!({})).unwrap();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+    assert_eq!(h.app.ui.view, ViewMode::Detail, "native release did not activate the previous Library control");
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.session.active(), Some(active));
+    assert_eq!(flags(&h.app), old);
 }
