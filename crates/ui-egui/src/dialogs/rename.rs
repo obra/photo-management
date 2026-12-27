@@ -223,8 +223,6 @@ pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, 
 pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::Rename { template, start } = dlg else { return };
-    let n = app.session.selected().len();
-    ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     // The template is the framework's text field; a tag from the Tags list goes in at its caret.
     let template_id = egui::Id::unique("rename-template");
     let tags_open = field(ui, "Template", |ui| {
@@ -259,6 +257,12 @@ pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         .color(t.text_dim),
     );
     let (preview, total) = rename_preview(app, ui.ctx(), template, *start as usize);
+    // The planner's total describes the files being renamed, including any
+    // linked companion, not the number of records directly selected. Keep
+    // planning after the controls so the preview uses their current values.
+    let count =
+        if total == 1 { crate::i18n::tr("1 file to rename").to_owned() } else { crate::i18n::tr_format!("{total} files to rename", total = total) };
+    ui.label(egui::RichText::new(count).color(t.text_dim));
     preview_slot(ui, t, preview.as_deref(), total);
     let more = total.saturating_sub(RENAME_PREVIEW_ROWS);
     if more > 0 {

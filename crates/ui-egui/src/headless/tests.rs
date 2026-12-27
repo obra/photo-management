@@ -2277,7 +2277,7 @@ fn a_file_system_check_that_panics_is_not_pending_for_ever() {
     assert_eq!(ASKED.load(Ordering::SeqCst), 2, "and it is asked again, not stuck as running");
 }
 
-/// Photo > Rename Photos…: the dialog previews and renames the selection.
+/// Photo > Rename…: the dialog previews and renames the selection.
 #[test]
 fn rename_dialog_renames_the_selection() {
     let mut h = demo([1200.0, 800.0]);
@@ -2285,7 +2285,9 @@ fn rename_dialog_renames_the_selection() {
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": vis}}), t);
     let tree = h.request("ui.menu.tree", json!({}), t);
-    assert!(tree.to_string().contains("Rename 2 Photos…"), "live menu label");
+    let photo_menu = tree["result"].as_array().unwrap().iter().find(|menu| menu["label"] == "Photo").unwrap();
+    let rename = photo_menu["children"].as_array().unwrap().iter().find(|row| row["id"] == "dialog.rename").unwrap();
+    assert_eq!(rename["label"], "Rename…", "the live menu must not guess the file count from the selection");
     h.request("engine.execute", json!({"command": "dialog.rename", "params": {"template": "Trip-{seq:2}", "start": 5}}), t);
     h.settle(SETTLE);
     let r = h.request("ui.dialog.confirm", json!({}), t);

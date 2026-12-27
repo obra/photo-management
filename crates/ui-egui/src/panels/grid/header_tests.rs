@@ -61,6 +61,287 @@ fn the_header_counts_a_single_selected_photo() {
     }
 }
 
+/// Three disposable catalogue records, two visible exposures. The files are
+/// authored metadata fixtures; none of these paths names a user original.
+fn paired_header_app(folder: bool) -> (crate::headless::Headless, [lightcraft_catalog::PhotoId; 3]) {
+    use lightcraft_catalog::{Flag, MediaKind, Op, Photo, Source};
+    let mut session = lightcraft_engine::Session::new();
+    let ids = [session.catalog.alloc_photo_id(), session.catalog.alloc_photo_id(), session.catalog.alloc_photo_id()];
+    for (id, name, format, kind, flag, bytes) in [
+        (ids[0], "PAIR.DNG", "DNG", MediaKind::Raw, Flag::Reject, 614_918),
+        (ids[1], "PAIR.JPG", "JPEG", MediaKind::Image, Flag::Pick, 25_180),
+        (ids[2], "OTHER.JPG", "JPEG", MediaKind::Image, Flag::None, 20_000),
+    ] {
+        let captured = "2026-01-01T10:00:00";
+        let mut photo = Photo::new(id, Source::File { path: format!("/synthetic-grid-header/{name}") }, name, format, 6000, 4000, captured);
+        photo.kind = kind;
+        photo.captured = Some(captured.into());
+        photo.flag = flag;
+        photo.file_size = bytes;
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    assert!(!session.catalog.settings().pairs);
+    assert_eq!(session.catalog.shown_for(ids[1]), ids[0]);
+    if folder {
+        session.source = lightcraft_engine::LibrarySource::Folder;
+        session.browse = Some(lightcraft_engine::Browse { path: "/synthetic-grid-header".into(), subfolders: false });
+    }
+    let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    let mut h = crate::headless::Headless::new(app, [1600.0, 900.0], 1.0);
+    h.step();
+    h.step();
+    let visible = h.app.session.visible_cloned();
+    assert_eq!(visible.len(), 2, "the fixture is really paired");
+    assert!(visible.contains(&ids[0]) && visible.contains(&ids[2]) && !visible.contains(&ids[1]));
+    (h, ids)
+}
+
+const HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn header_command(h: &mut crate::headless::Headless, command: &str, params: serde_json::Value) {
+    let r = h.request("ui.menu.invoke", serde_json::json!({"command": command, "params": params}), HEADER_TIMEOUT);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    h.step();
+}
+
+fn assert_header(h: &mut crate::headless::Headless, wanted: &str) {
+    h.step();
+    let painted = h.painted_text();
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "grid:count"), "the real grid header was painted");
+    assert!(painted.iter().any(|text| text.contains(wanted)), "wanted {wanted:?} in the actual painted header: {painted:?}");
+}
+
+fn assert_pair_marks(h: &crate::headless::Headless, ids: [lightcraft_catalog::PhotoId; 3]) {
+    use lightcraft_catalog::Flag;
+    let cat = &h.app.session.catalog;
+    for (id, flag, bytes) in [(ids[0], Flag::Reject, 614_918), (ids[1], Flag::Pick, 25_180), (ids[2], Flag::None, 20_000)] {
+        let p = cat.photo(id).unwrap();
+        assert_eq!((p.flag, p.deleted, p.file_size), (flag, false, bytes), "original record {id:?}");
+    }
+}
+
+/// The header measures selected cards and exact selected records separately.
+/// Neither a selection count nor its byte sum determines any command's scope.
+#[test]
+fn paired_library_header_counts_visible_exposures_and_selected_records_separately() {
+    use lightcraft_engine::SelectionState;
+    use serde_json::json;
+    for folder in [false, true] {
+        let (mut h, ids @ [raw, jpeg, other]) = paired_header_app(folder);
+        let select = |h: &mut crate::headless::Headless, selected: &[lightcraft_catalog::PhotoId], active| {
+            header_command(h, "library.select", json!({"ids": selected, "active": active}));
+            assert_eq!(h.app.session.selection.ids.as_slice(), selected);
+            assert_eq!(h.app.session.active(), Some(active));
+        };
+
+        // Import may select every physical record. Only two cards are visible.
+        select(&mut h, &ids, raw);
+        assert_header(&mut h, "2 exposures selected · 3 records · 660098 B · 2 photos");
+        assert_eq!(h.app.session.selection.ids.as_slice(), &ids);
+
+        // A real Select All key chooses visible cards, not their hidden original.
+        let r = h.request("ui.key", json!({"key":"A","cmd":true}), HEADER_TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let selected = h.app.session.visible_cloned();
+        assert_eq!(h.app.session.selection.ids.as_slice(), selected.as_slice());
+        assert_header(&mut h, "2 exposures selected · 2 records · 634918 B · 2 photos");
+
+        // Explicitly selecting both members of a single exposure is still one
+        // selected card; the byte sum includes precisely those two records.
+        select(&mut h, &[raw, jpeg], raw);
+        assert_header(&mut h, "1 exposure selected · 2 records · 640098 B · 2 photos");
+        assert_eq!(h.app.selection_state(raw), SelectionState::Active);
+        assert_eq!(h.app.selection_state(other), SelectionState::NotSelected);
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[raw, jpeg]);
+
+        // Link policy does not change what was selected or the selected-record
+        // size; it belongs to the action, not this display.
+        for on in [false, true] {
+            header_command(&mut h, "library.pairs", json!({"on":on}));
+            select(&mut h, &[raw], raw);
+            assert_header(&mut h, "1 exposure selected · 1 record · 614918 B · 2 photos");
+            assert_eq!(h.app.session.selection.ids.as_slice(), &[raw]);
+        }
+
+        // An exact hidden original may be selected via automation. Do not
+        // manufacture a visible RAW card selection or silently rewrite the ID.
+        header_command(&mut h, "library.pairs", json!({"on":false}));
+        select(&mut h, &[jpeg], jpeg);
+        assert_header(&mut h, "1 hidden original selected · 25180 B · 2 photos");
+        assert_eq!(h.app.selection_state(raw), SelectionState::NotSelected);
+        assert_eq!(h.app.selection_state(other), SelectionState::NotSelected);
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+        assert_pair_marks(&h, ids);
+    }
+}
+
+// The placeholder of a genuinely painted photo must still have the actual
+// theme-aware active ring. Check paint, not just SelectionState.
+fn header_card_strokes(h: &crate::headless::Headless, id: lightcraft_catalog::PhotoId) -> Vec<(f32, egui::Color32)> {
+    let name = format!("thumb:{}", id.0);
+    let cell = h.app.widgets.iter().find(|(w, _)| w == &name).expect("actual visible card").1;
+    assert!(h.app.canvas_rect.expect("grid drawn").intersects(cell));
+    h.view
+        .painted_shapes()
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::Rect(r)
+                if r.stroke.width > 0.0 && r.stroke_kind == egui::StrokeKind::Outside && (r.rect.center() - cell.center()).length() < 0.5 =>
+            {
+                Some((r.stroke.width, r.stroke.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_header_active_ring(h: &crate::headless::Headless, id: lightcraft_catalog::PhotoId) {
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    assert_eq!(h.app.selection_state(id), lightcraft_engine::SelectionState::Active);
+    assert_eq!(header_card_strokes(h, id), vec![(3.0, t.ring_active), (1.0, t.ring_inner)]);
+}
+
+/// Empty ordered IDs have a real, action-bearing active fallback. Changing
+/// only that active ID must also invalidate the warm summary's cached totals.
+#[test]
+fn active_only_selection_header_counts_the_implicit_fallback() {
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, other]) = paired_header_app(false);
+    for (active, inactive, expected) in [
+        (raw, other, "1 exposure selected · 1 record · 614918 B · 2 photos"),
+        (other, raw, "1 selected · 20000 B · 2 photos"),
+        (raw, other, "1 exposure selected · 1 record · 614918 B · 2 photos"),
+    ] {
+        header_command(&mut h, "library.select", json!({"ids":[],"active":active}));
+        assert_header(&mut h, expected);
+        assert!(h.app.session.selection.ids.is_empty(), "the header must not manufacture ordered IDs");
+        assert_eq!(h.app.session.selection.active, Some(active));
+        assert_eq!(h.app.session.selected(), vec![active]);
+        assert_eq!(h.app.session.visible_selected(), vec![active]);
+        assert_header_active_ring(&h, active);
+        assert!(header_card_strokes(&h, inactive).is_empty(), "the previously active card has no ring");
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == &format!("thumb:{}", jpeg.0)), "companion remains folded");
+        assert_pair_marks(&h, ids);
+    }
+}
+
+/// The visible active cursor can be separate from the exact ordered selection.
+/// It is visibly active, but cannot be counted as an action-bearing record.
+#[test]
+fn hidden_original_selection_header_distinguishes_a_separate_active_exposure() {
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.select", json!({"ids":[jpeg],"active":raw}));
+    assert_header(&mut h, "1 hidden original selected");
+    let painted = h.painted_text();
+    let header = painted.iter().find(|s| s.contains("1 hidden original selected")).expect("actual selection header");
+    assert!(header.contains("active exposure") && header.contains("25180 B") && header.contains("2 photos"), "{header}");
+    assert!(!header.contains("1 exposure selected") && !header.contains("614918 B") && !header.contains("640098 B"), "{header}");
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+    assert_eq!(h.app.session.selection.active, Some(raw));
+    assert_eq!(h.app.session.selected(), vec![jpeg], "active cursor is not an implicit target with nonempty ordered IDs");
+    assert!(h.app.session.visible_selected().is_empty(), "hidden exact selection must not become a visible gesture target");
+    assert_header_active_ring(&h, raw);
+    assert!(header_card_strokes(&h, other).is_empty());
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == &format!("thumb:{}", jpeg.0)), "companion remains folded");
+    assert_pair_marks(&h, ids);
+
+    // The exact same physical selection, with the active cursor also hidden.
+    // Do not keep stale wording for a visible active exposure.
+    header_command(&mut h, "library.select", json!({"ids":[jpeg],"active":jpeg}));
+    assert_header(&mut h, "1 hidden original selected · 25180 B · 2 photos");
+    assert!(!h.painted_text().iter().any(|s| s.contains("active exposure") && s.contains("hidden original selected")));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+    assert_eq!(h.app.session.selection.active, Some(jpeg));
+    assert_eq!(h.app.session.selected(), vec![jpeg]);
+    assert!(h.app.session.visible_selected().is_empty());
+    assert!(header_card_strokes(&h, raw).is_empty());
+    assert_pair_marks(&h, ids);
+}
+
+/// Reuse the same warm header while a real capture-time edit splits and rejoins
+/// the pair. The recorded byte sum and exact selected RAW remain unchanged.
+#[test]
+fn paired_selection_summary_refreshes_on_pair_topology_and_square_grid_navigation() {
+    use lightcraft_catalog::Op;
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, _]) = paired_header_app(false);
+    header_command(&mut h, "library.select", json!({"ids":[raw],"active":raw}));
+    assert_header(&mut h, "1 exposure selected · 1 record · 614918 B · 2 photos");
+
+    h.app.session.catalog.apply(Op::SetCaptured { id: jpeg, captured: Some("2026-01-02T10:00:00".into()) }).unwrap();
+    assert_header(&mut h, "1 selected · 614918 B · 3 photos");
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[raw]);
+
+    h.app.session.catalog.apply(Op::SetCaptured { id: jpeg, captured: Some("2026-01-01T10:00:00".into()) }).unwrap();
+    header_command(&mut h, "view.squareGrid", json!({}));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::SquareGrid);
+    assert_header(&mut h, "1 exposure selected · 1 record · 614918 B · 2 photos");
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[raw]);
+    assert_pair_marks(&h, ids);
+}
+
+/// The menu advertises a generic action, not a count borrowed from the
+/// catalogue selection. The actual Delete/rename authorities are unchanged.
+#[test]
+fn paired_file_menu_advertises_generic_actions() {
+    use serde_json::{Value, json};
+    let (mut h, ids @ [raw, jpeg, _]) = paired_header_app(false);
+    fn item<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
+        match tree {
+            Value::Object(_) if tree.get("id").and_then(Value::as_str) == Some(id) => Some(tree),
+            Value::Object(values) => values.values().find_map(|v| item(v, id)),
+            Value::Array(values) => values.iter().find_map(|v| item(v, id)),
+            _ => None,
+        }
+    }
+    for (on, selection, active) in [(false, vec![raw, jpeg], raw), (true, vec![raw], raw), (false, vec![jpeg], jpeg)] {
+        header_command(&mut h, "library.pairs", json!({"on":on}));
+        header_command(&mut h, "library.select", json!({"ids":selection,"active":active}));
+        let menu = h.request("ui.menu.tree", json!({}), HEADER_TIMEOUT);
+        assert_eq!(menu["ok"], true, "{menu}");
+        let row = |id| item(&menu["result"], id).unwrap_or_else(|| panic!("missing menu item {id}"));
+        assert_eq!(row("photo.delete")["label"], "Move to Recently Deleted…");
+        assert_eq!(row("dialog.rename")["label"], "Rename…");
+        assert_eq!(h.app.session.selection.ids.as_slice(), selection.as_slice());
+    }
+    assert_pair_marks(&h, ids);
+}
+
+/// Rename's existing preview already knows the real file total; the modal
+/// must describe that plan rather than the count of selected records.
+#[test]
+fn paired_rename_dialog_counts_the_existing_preview_plan() {
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, _]) = paired_header_app(false);
+    for (on, expected, names) in
+        [(false, "1 file to rename", vec!["Renamed-001.DNG"]), (true, "2 files to rename", vec!["Renamed-001.DNG", "Renamed-001.JPG"])]
+    {
+        header_command(&mut h, "library.pairs", json!({"on":on}));
+        header_command(&mut h, "library.select", json!({"ids":[raw],"active":raw}));
+        header_command(&mut h, "dialog.rename", json!({"template":"Renamed-{seq:3}","start":1}));
+        assert!(
+            h.step_until(HEADER_TIMEOUT, |h| {
+                let painted = h.painted_text();
+                names.iter().all(|name| painted.iter().any(|text| text.as_str() == *name))
+            }),
+            "the real rename planner has painted its expected rows: {:?}",
+            h.painted_text()
+        );
+        assert!(h.painted_text().iter().any(|text| text == expected), "actual planner total: {:?}", h.painted_text());
+        let r = h.request("ui.key", json!({"key":"Escape"}), HEADER_TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(h.app.ui.dialog.is_none());
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[raw]);
+        assert_pair_marks(&h, ids);
+        assert_eq!(h.app.session.catalog.photo(raw).unwrap().file_name, "PAIR.DNG");
+        assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().file_name, "PAIR.JPG");
+    }
+}
+
 /// Every text the frame painted as it reads on screen (a cut one with its "…"), with where it was painted.
 fn texts_painted(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
     match shape {

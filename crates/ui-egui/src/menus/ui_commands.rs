@@ -368,7 +368,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.showInFinder", "Show in Finder", None, "Photo"),
     ("app.showInFolders", "Show in Folders", None, "Photo"),
     ("app.openSamModelFolder", "Show in File Manager", None, ""),
-    ("dialog.rename", "Rename Photos…", Some("F2"), "Photo"),
+    ("dialog.rename", "Rename…", Some("F2"), "Photo"),
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo>Metadata"),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo>Metadata"),

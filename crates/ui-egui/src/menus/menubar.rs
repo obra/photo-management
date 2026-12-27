@@ -674,7 +674,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
 /// translates. No `tr("…")` literal names it, so the translation-gaps report lists it from here.
 pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 
-/// Labels that follow the state ("Undo Exposure", "Delete 3 Photos").
+/// Labels that follow the state ("Undo Exposure", "Create 3 Virtual Copies").
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
     match id {
@@ -684,9 +684,10 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "edit.redo" => {
             app.session.redo.last().map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Redo".into())
         }
-        "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
+        // Do not advertise a count of selected catalogue records as the
+        // file gesture's scope. The existing confirmation names its targets.
+        "photo.delete" => "Move to Recently Deleted…".into(),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
-        "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
         "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => EXIT_FULL_SCREEN.into(),
         _ => label.to_string(),
