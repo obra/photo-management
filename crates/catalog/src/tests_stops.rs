@@ -484,11 +484,7 @@ fn a_missing_serial_alias_is_reconsidered_on_late_ambiguous_capture_and_undo() {
 #[test]
 fn no_inferred_camera_alias_across_different_counter_patterns_or_nonconsecutive_sequences() {
     let mut c = Catalog::new();
-    for (id, name, serial, subsec) in [
-        (1, "IMG_0100.JPG", "one", 0),
-        (2, "DSC_0101.JPG", "", 150),
-        (3, "IMG_0500.JPG", "", 300),
-    ] {
+    for (id, name, serial, subsec) in [(1, "IMG_0100.JPG", "one", 0), (2, "DSC_0101.JPG", "", 150), (3, "IMG_0500.JPG", "", 300)] {
         c.apply(Op::AddPhoto { photo: Box::new(camera_lane_shot(id, name, "authored", serial, subsec, false)) }).unwrap();
     }
     assert_ne!(c.stop_of(PhotoId(1)), c.stop_of(PhotoId(2)), "different counter prefix is contrary evidence");
@@ -519,4 +515,64 @@ fn raw_jpeg_pairs_are_single_exposures_even_when_camera_body_serial_is_missing()
         assert_eq!(c.stops().photos(), 2, "two exposures, not four physical files");
         assert_eq!(c.photos().count(), 4, "original records are not lost");
     }
+}
+
+/// One identifiable local body with alternating missing serials. All four
+/// capture times and counter names are in one sequence.
+fn intermittent_serial_catalog() -> Catalog {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300), (4, "", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    c
+}
+
+#[test]
+fn close_same_model_second_body_is_ambiguous_even_with_another_or_unparseable_counter() {
+    for competing_name in ["DSC_7777.JPG", "IMG_0102-copy.JPG", "camera-upload.JPG"] {
+        let mut c = intermittent_serial_catalog();
+        assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+        let other = camera_lane_shot(5, competing_name, "authored", "two", 200, false);
+        let undo = c.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+        // File renaming/naming conventions are not evidence that another
+        // physical body in the same folder and capture interval is absent.
+        // Both unknowns must abstain, not form a spurious third burst.
+        assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5]]);
+        c.apply(undo).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    }
+}
+
+#[test]
+fn a_distant_other_counter_body_only_invalidates_an_alias_when_locally_edited() {
+    let mut c = intermittent_serial_catalog();
+    let mut other = camera_lane_shot(5, "DSC_7777.JPG", "authored", "two", 200, false);
+    other.captured = Some("2026-04-03T13:00:00.200+00:00".into());
+    c.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+    // Shift the competitor into the local interval after the preceding
+    // partition is warm, and undo. The old and rebuilt lanes must agree.
+    let undo = c.apply(Op::SetCaptured { id: PhotoId(5), captured: Some("2026-04-03T12:00:00.200+00:00".into()) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+}
+
+#[test]
+fn serial_pool_collision_between_incompatible_camera_models_cannot_gain_missing_members() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    assert_camera_groups(&c, &[vec![1, 2, 3]]);
+    let mut other = camera_lane_shot(4, "DSC_7777.JPG", "authored", "one", 200, false);
+    other.meta.make = "Different vendor".into();
+    other.meta.camera = "Different model".into();
+    let undo = c.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    // The legacy intern pool is serial-only, so the known rows are already
+    // one body lane. Do not change that existing behavior in this narrow
+    // fix, but never extend it with missing-serial row 2.
+    assert_camera_groups(&c, &[vec![1, 3, 4], vec![2]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3]]);
 }
