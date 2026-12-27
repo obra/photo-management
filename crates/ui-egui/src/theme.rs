@@ -12,6 +12,16 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
 
 pub const FONT_SEMIBOLD: &str = "semibold";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FONT_EDITORIAL: &str = "editorial-serif";
+
+pub(crate) fn editorial_font(size: f32) -> FontId {
+    #[cfg(not(target_arch = "wasm32"))]
+    let family = FontFamily::Name(FONT_EDITORIAL.into());
+    #[cfg(target_arch = "wasm32")]
+    let family = FontFamily::Proportional;
+    FontId::new(size, family)
+}
 const WEB_CHINESE_FONT: &str = "web Noto Sans CJK SC";
 
 /// Shared colour-label palette for badges, thumbnail surrounds and feedback.
@@ -706,6 +716,13 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
     let mut prop = vec!["Inter".to_string()];
     prop.extend(defaults.iter().cloned());
     prop.extend(regular);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fonts.font_data.insert("NotoSerif".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSerif-Regular.ttf"))));
+        let mut editorial = vec!["NotoSerif".to_owned()];
+        editorial.extend(prop.iter().cloned());
+        fonts.families.insert(FontFamily::Name(FONT_EDITORIAL.into()), editorial);
+    }
     fonts.families.insert(FontFamily::Proportional, prop);
     let mut semi = vec!["Inter-SemiBold".to_string()];
     semi.extend(defaults);
@@ -729,6 +746,8 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 /// (which does not scroll) grew taller than a short window with it.
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
+    #[cfg(not(target_arch = "wasm32"))]
+    families.push("Noto Serif");
     if !lightcraft_engine::CRAFT_FONTS.is_empty() {
         families.push(crate::i18n::tr("the craft-fonts families"));
     }

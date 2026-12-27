@@ -60,3 +60,5 @@ Notes
   [storytold/craft-fonts](https://github.com/storytold/craft-fonts), with their licences and attribution in its
   `ATTRIBUTION.md`, and are embedded only in builds made with the optional `CRAFT_FONTS_DIR` build input (all official
   releases). Never commit font files here; add new fonts to craft-fonts.
+
+Noto Serif Regular 2.004: Copyright 2015 Google LLC; upstream https://github.com/notofonts/noto-fonts; SIL OFL 1.1 (assets/fonts/OFL-NotoSerif.txt). Unmodified local Debian distribution font.

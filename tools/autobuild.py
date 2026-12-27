@@ -43,7 +43,7 @@ def stage_payload(root, binaries, stage, target, source, *, cli_only=False):
     stage.mkdir()
     for src in (
         "README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE",
-        "assets/ATTRIBUTION.md", "assets/fonts/OFL-Inter.txt",
+        "assets/ATTRIBUTION.md", "assets/fonts/OFL-Inter.txt", "assets/fonts/OFL-NotoSerif.txt",
     ):
         shutil.copy2(root / src, stage / Path(src).name)
     shutil.copy2(root / "assets/app-icon/LICENSE.txt", stage / "ICON-LICENSE.txt")

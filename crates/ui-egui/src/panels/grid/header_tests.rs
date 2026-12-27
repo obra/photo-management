@@ -394,7 +394,10 @@ fn a_long_library_count_stays_inside_a_narrow_header() {
             let at = format!("{width} {scale}");
             assert!(header.left() >= 0.0 && header.right() <= width, "{at}: header must not expand past the centre pane: {header:?}");
             assert!(header.contains_rect(count), "{at}: the count stays inside the header: {count:?} in {header:?}");
-            assert!(title.right() <= count.left(), "{at}: the title stays left of the count: {title:?} {count:?}");
+            assert!(
+                title.right() <= count.left() || title.bottom() < count.top(),
+                "{at}: title and count have distinct bounded space: {title:?} {count:?}"
+            );
             for (i, (text, a)) in texts.iter().enumerate() {
                 assert!(header.expand(1.0).contains_rect(*a), "{at}: {text:?} painted outside the header: {a:?}");
                 for (other, b) in texts.iter().skip(i + 1) {

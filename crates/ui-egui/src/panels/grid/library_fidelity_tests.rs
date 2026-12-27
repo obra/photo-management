@@ -369,3 +369,38 @@ fn virtual_library_uses_the_same_photo_gutters_and_remains_bounded() {
     assert!(h.app.caches.grid_stats.cells_visited - visits < 1500, "bounded viewport visit count");
     assert_eq!(h.app.caches.grid_stats.layout_builds, builds, "warm layout is reused");
 }
+
+#[test]
+fn editorial_title_subtitle_and_caption_have_actual_distinct_painted_rows() {
+    let (_fixture, h) = gallery("editorial-real-caption", "paper");
+    let title = rect(&h, "grid:title");
+    let count = rect(&h, "grid:count");
+    assert!(title.bottom() < count.top(), "two distinct lines: {title:?} {count:?}");
+    near(title.left(), count.left(), "subtitle shares title left edge");
+    let viewport = rect(&h, "grid:scroll");
+    let id = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .find(|p| {
+            let name = format!("grid:caption:{}", p.id.0);
+            crate::control::widget_rect(&h.app, &name).is_some_and(|r| viewport.contains_rect(r))
+        })
+        .expect("actual caption on screen")
+        .id;
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    let caption = rect(&h, &format!("grid:caption:{}", id.0));
+    let image = rect(&h, &format!("thumb:{}", id.0));
+    assert!(caption.top() >= image.bottom() + 1.0 && caption.bottom() > caption.top());
+    let stem = photo.file_name.rsplit_once('.').map_or(photo.file_name.as_str(), |(s, _)| s);
+    assert!(
+        h.view.painted_shapes().into_iter().any(|shape| {
+            let egui::epaint::Shape::Text(t) = shape else {
+                return false;
+            };
+            t.galley.text() == stem && caption.expand(1.0).contains(t.visual_bounding_rect().center())
+        }),
+        "actual filename ink below the image"
+    );
+}
