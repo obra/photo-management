@@ -83,3 +83,63 @@ class AutobuildTest(unittest.TestCase):
                  "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt",
                  "ICON-LICENSE.txt", "ALPHA.txt", "BUILD-SOURCE.txt"},
             )
+
+    def test_cli_only_candidate_archive_is_exact_and_licensed(self):
+        import tarfile
+        source = "0123456789abcdef0123456789abcdef01234567"
+        expected = {"teststrip-cli", "README.md", "LICENSE-MIT", "LICENSE-APACHE",
+                    "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "ICON-LICENSE.txt",
+                    "ALPHA.txt", "BUILD-SOURCE.txt"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binaries = root / "binaries"
+            binaries.mkdir()
+            binary = binaries / "teststrip-cli"
+            binary.write_text("not a real executable")
+            binary.chmod(0o755)
+            (binaries / "unrelated-photo.jpg").write_bytes(b"test fixture")
+            stage = root / "candidate"
+            app, cli = autobuild.stage_payload(ROOT, binaries, stage, "linux-x86_64",
+                                               source, cli_only=True)
+            self.assertIsNone(app)
+            self.assertEqual(cli, stage / binary.name)
+            self.assertEqual({p.name for p in stage.iterdir()}, expected)
+            self.assertEqual((stage / "BUILD-SOURCE.txt").read_text(),
+                             source + "\nlinux-x86_64\n")
+            self.assertIn("Pre-merge CLI proof only", (stage / "ALPHA.txt").read_text())
+            self.assertIn("disposable", (stage / "ALPHA.txt").read_text())
+            archive = autobuild.archive_payload(stage, root / "test.tar.gz", "linux-x86_64")
+            with tarfile.open(archive) as tar:
+                regular = {m.name for m in tar.getmembers() if m.isfile()}
+                self.assertEqual(regular, {f"candidate/{name}" for name in expected})
+                if os.name != 'nt':
+                    self.assertTrue(tar.getmember("candidate/teststrip-cli").mode & 0o111)
+
+    def test_cli_only_refuses_non_linux_or_missing_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage"
+            for target in ("macos-arm64", "windows-x64"):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    autobuild.stage_payload(ROOT, root, stage, target, "test-source", cli_only=True)
+            with self.assertRaises(FileNotFoundError):
+                autobuild.stage_payload(ROOT, root, stage, "linux-x86_64", "test-source", cli_only=True)
+            self.assertFalse(stage.exists())
+
+    def test_cli_only_native_checks_execute_only_the_cli(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "teststrip-cli"
+            header = bytearray(20)
+            header[:6] = b"\x7fELF\x02\x01"
+            header[18:20] = (62).to_bytes(2, "little")
+            cli.write_bytes(header)
+            with patch.object(autobuild.platform, "system", return_value="Linux"), \
+                 patch.object(autobuild.platform, "machine", return_value="x86_64"), \
+                 patch.object(autobuild, "run", return_value=SimpleNamespace(stdout="0.24.0\n")) as run:
+                autobuild.check_native(None, cli, "linux-x86_64")
+                autobuild.smoke(None, cli, "linux-x86_64", "0.24.0")
+                self.assertEqual([call.args for call in run.call_args_list],
+                                 [("ldd", cli), (cli, "--version"), (cli, "--help")])
