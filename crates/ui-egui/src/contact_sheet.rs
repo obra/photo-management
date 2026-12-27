@@ -273,3 +273,42 @@ pub(crate) fn reconcile(app: &mut LightcraftApp) {
         state.pending = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+
+    #[test]
+    fn a_return_waiting_for_live_paint_never_follows_the_selection_before_input() {
+        let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+        let p = Presentation {
+            scope: Arc::new(Scope::new(&app.session)),
+            view: app.ui.view,
+            revision: app.ui.workstation_revision,
+            generation: 1,
+            anchor: Some(Anchor { id: PhotoId(1), rank: 0, y: 20.0 }),
+            visible_active: false,
+            attempted: false,
+        };
+        // The return was queued, but the new view is waiting for its first
+        // accepted grid pass (e.g. a worker still owns current layout).
+        app.contact_sheet.pending = Some(p.clone());
+        assert!(app.contact_sheet.pass.is_none());
+        assert!(
+            !matches!(restore(&mut app, false), Restore::None),
+            "a deferred valid return must suppress automatic selection-follow, without consuming the ticket"
+        );
+        assert!(app.contact_sheet.pending.is_some());
+        assert!(matches!(restore(&mut app, true), Restore::UserInput));
+        assert!(app.contact_sheet.pending.is_none(), "real input cancels the postponed return");
+
+        // Even before another paint, a source change away and back revokes
+        // the old ticket; it cannot unexpectedly scroll a newer source.
+        app.contact_sheet.pending = Some(p);
+        app.run("library.source", serde_json::json!({"kind":"picks"})).unwrap();
+        app.run("library.source", serde_json::json!({"kind":"all"})).unwrap();
+        assert!(app.contact_sheet.pending.is_none());
+        assert!(matches!(restore(&mut app, false), Restore::None));
+    }
+}
