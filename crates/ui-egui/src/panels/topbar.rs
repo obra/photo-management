@@ -110,7 +110,7 @@ struct Row {
 }
 impl Row {
     fn new(ui: &egui::Ui, room: Rect) -> Self {
-        Self { room, cursor: 0.0, rtl: craft::ui::runtime::env::Env::of(ui).direction().is_rtl() }
+        Self { room, cursor: 0.0, rtl: craft::ui::runtime::env::Env::of(ui).direction.is_rtl() }
     }
     fn take(&mut self, w: f32, h: f32) -> Rect {
         let x = if self.rtl { self.room.right() - self.cursor - w } else { self.room.left() + self.cursor };
