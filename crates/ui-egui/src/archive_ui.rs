@@ -99,6 +99,7 @@ mod native {
         point: String,
         point_external: bool,
         point_result: Option<Value>,
+        restore_receipt: Option<Value>,
         restore_confirm: bool,
         pins: Option<Value>,
         pin: String,
@@ -145,6 +146,7 @@ mod native {
                 point: String::new(),
                 point_external: false,
                 point_result: None,
+                restore_receipt: None,
                 restore_confirm: false,
                 pins: None,
                 pin: String::new(),
@@ -453,7 +455,21 @@ mod native {
                 self.point_result = None;
                 self.restore_confirm = false;
             }
+            // A new review or restore attempt replaces the meaning of the
+            // result area, even if it fails before changing the generation.
+            if matches!(id, "library.previewPoint" | "library.verifyBackup" | "library.restorePoint" | "library.restoreBackup") {
+                self.restore_receipt = None;
+            }
             match app.run(id, params.clone()) {
+                Ok(result) if id == "library.restoreBackup" => {
+                    // A successful restore opens a new library generation. Drop
+                    // old reports, selected point and capabilities immediately,
+                    // but bind this informational receipt to the new generation.
+                    self.generation = None;
+                    self.follow(app.session.library_generation());
+                    self.tab = Tab::Backups;
+                    self.restore_receipt = Some(result);
+                }
                 Ok(result) => self.command_result(slot, id, &params, result),
                 Err(e) => {
                     self.error = Some(e);
@@ -706,6 +722,7 @@ mod native {
                 self.point.clear();
                 self.backups = None;
                 self.point_result = None;
+                self.restore_receipt = None;
                 self.restore_confirm = false;
             }
             let path_ok = !self.directory.trim().is_empty() && PathBuf::from(self.directory.trim()).is_absolute();
@@ -830,6 +847,7 @@ mod native {
                             self.point = name.into();
                             self.point_external = external;
                             self.point_result = None;
+                            self.restore_receipt = None;
                             self.restore_confirm = false;
                         }
                     }
@@ -853,6 +871,11 @@ mod native {
                     ui.label(format!("{}: {}", tr("Photos in result"), number(r, "photos")));
                     if r["verified"] == true {
                         ui.label(tr("Backup point verified."));
+                        if let Some(count) = r["pendingXmpInPoint"].as_u64() {
+                            ui.label(format!("{}: {count}", tr("Pending automatic XMP requests in this point")));
+                        }
+                        ui.label(tr("Historical automatic XMP requests from this point will not be replayed."));
+                        ui.label(tr("The source review cursor is not restored. Destination preferences remain in effect."));
                     }
                 }
                 check(
@@ -1019,6 +1042,18 @@ mod native {
         if let Some(error) = &state.error {
             ui.label(error);
         }
+        // Keep the informational receipt above the scroll area: after the old
+        // point disappears the previous scroll offset must not hide the result.
+        if state.tab == Tab::Backups
+            && let Some(receipt) = &state.restore_receipt
+        {
+            crate::widgets::announce_live(&ui.label(format!("{}: {}", tr("Restored catalog records"), number(receipt, "photos"))));
+            if let Some(count) = receipt["retiredPendingXmpFromPoint"].as_u64() {
+                crate::widgets::announce_live(&ui.label(format!("{}: {count}", tr("Retired pending automatic XMP requests from this point"))));
+            }
+            ui.label(tr("Historical requests from the restored point are not replayed. Review metadata before explicitly writing sidecars."));
+            ui.label(tr("The source review cursor is not restored. Destination preferences remain in effect."));
+        }
         let selected: Vec<_> = app.session.selection.ids.iter().map(|id| id.0).collect();
         // Use the measured dialog body, not a fixed 420pt viewport on a large window.
         // Compact windows still scroll; expose only the actual viewport geometry to tests.
@@ -1135,15 +1170,56 @@ mod native {
         fn reveal_archive_control(h: &mut Headless, id: &str) {
             use crate::control::{widget_hit, widget_rect, widget_target_visible};
             let t = Duration::from_secs(10);
-            for _ in 0..30 {
-                let room = widget_rect(&h.app, "archive:scrollRoom").expect("actual archive scroll viewport");
+            assert!(h.settle(t), "archive layout settles before locating {id}");
+            let geometry = |h: &Headless| {
+                let body = widget_rect(&h.app, "dialog:body").expect("actual dialog body");
+                let room = widget_rect(&h.app, "archive:scrollRoom").expect("actual archive scroll viewport").intersect(body);
                 let target = widget_rect(&h.app, id).expect("actual archive control is laid out");
-                if room.contains(target.center()) && widget_target_visible(&h.view.ctx, widget_hit(&h.app, id), target.center()) {
-                    return;
+                (room, target)
+            };
+            let visible = |h: &Headless, room: egui::Rect, target: egui::Rect| {
+                room.contains(target.center()) && widget_target_visible(&h.view.ctx, widget_hit(&h.app, id), target.center())
+            };
+            for _ in 0..30 {
+                // Headless::settle waits for work, not necessarily egui's
+                // smoothed wheel delta or the dialog's new measured geometry.
+                // Require the actual clip and control rect to settle, as well.
+                let mut last = geometry(h);
+                let mut stable = 0;
+                for _ in 0..240 {
+                    h.step();
+                    let now = geometry(h);
+                    stable = if now == last && !h.view.ctx.input(|i| i.is_scrolling()) { stable + 1 } else { 0 };
+                    last = now;
+                    if stable >= 3 {
+                        break;
+                    }
                 }
-                assert_eq!(h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t)["ok"], true);
+                assert!(stable >= 3, "archive geometry for {id} did not settle: {last:?}");
+                let (room, target) = last;
+                if visible(h, room, target) {
+                    // Let the real pointer reach the current target before
+                    // resolving the click. The control protocol itself still
+                    // refuses a stale, clipped, or covered press/release.
+                    let at = target.center();
+                    let r = h.request("ui.move", json!({"x":at.x,"y":at.y}), t);
+                    assert_eq!(r["ok"], true, "archive pointer to {id}: {r}");
+                    assert!(h.settle(t));
+                    let (current_room, current_target) = geometry(h);
+                    if (current_room, current_target) == (room, target)
+                        && !h.view.ctx.input(|i| i.is_scrolling())
+                        && visible(h, current_room, current_target)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                assert!(room.is_positive(), "archive must have a visible scroll viewport");
+                let r = h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t);
+                assert_eq!(r["ok"], true, "archive scroll pointer for {id}: {r}");
                 let dy = (room.center().y - target.center().y).clamp(-300.0, 300.0);
-                assert_eq!(h.request("ui.scroll", json!({"dy":dy}), t)["ok"], true);
+                let r = h.request("ui.scroll", json!({"dy":dy}), t);
+                assert_eq!(r["ok"], true, "archive scroll for {id}: {r}");
                 assert!(h.settle(t), "archive scroll settles before the next gesture");
             }
             panic!("archive control {id} never became visible");
@@ -1154,6 +1230,104 @@ mod native {
             reveal_archive_control(h, id);
             let r = h.request("ui.clickWidget", json!({"id":id}), Duration::from_secs(10));
             assert_eq!(r["ok"], true, "{id}: {r}");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn verified_backup_restore_receipt_survives_generation_change_but_not_a_library_switch() {
+            let tmp = tempfile::tempdir().unwrap();
+            let backup = tmp.path().join("backup");
+            let source = tmp.path().join("source");
+            let destination = tmp.path().join("destination");
+            let camera = tmp.path().join("receipt.png");
+            let _ = camera_fixture(&camera);
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(&source, false).unwrap();
+            session.execute("library.import", &json!({"paths":[camera],"mode":"add"})).unwrap();
+            session.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+            std::fs::create_dir(tmp.path().join("receipt.xmp")).unwrap();
+            session.execute("photo.rate", &json!({"ids":[1],"rating":5})).unwrap();
+            let result = session.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+            let point = result["backup"]["point"].as_str().unwrap().to_owned();
+            assert_eq!(session.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":1}));
+            // Switching the still-live source session would retry its blocked
+            // sidecar and correctly present a modal "XMP sidecars not written"
+            // notice. This fixture represents a fresh destination opening an
+            // external backup, not a user switching away from the live source.
+            session.close_library().unwrap();
+            drop(session);
+            assert!(tmp.path().join("receipt.xmp").is_dir());
+            let mut session = lightcraft_engine::Session::new().with_fs();
+            session.open_library(&destination, false).unwrap();
+
+            let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1100.0, 750.0], 1.0);
+            h.app.run("archive.open", json!({})).unwrap();
+            let t = Duration::from_secs(10);
+            assert!(h.settle(t));
+            assert!(!crate::panels::notices::blocks_input(&h.app), "fresh destination unexpectedly has a blocking notice: {:?}", h.app.notices);
+            let r = h.request("ui.clickWidget", json!({"id":"archive:backups"}), t);
+            assert_eq!(r["ok"], true, "archive:backups: {r}");
+            click_archive_control(&mut h, "archive:backupFolder");
+            let r = h.request("ui.text", json!({"text":backup.to_string_lossy()}), t);
+            assert_eq!(r["ok"], true, "archive:backupFolder text: {r}");
+            click_archive_control(&mut h, "archive:listBackups");
+            click_archive_control(&mut h, &format!("archive:point:backup:{point}"));
+            assert_eq!(h.app.archive_ui.point, point);
+            assert!(h.app.archive_ui.point_external);
+            click_archive_control(&mut h, "archive:previewPoint");
+            h.step();
+            h.step();
+            assert_eq!(h.app.archive_ui.point_result.as_ref().unwrap()["pendingXmpInPoint"], 1);
+            let generation = h.app.session.library_generation();
+            click_archive_control(&mut h, "archive:restoreConfirm");
+            click_archive_control(&mut h, "archive:restorePoint");
+            h.step();
+            h.step();
+            assert_ne!(h.app.session.library_generation(), generation);
+            assert_eq!(h.app.session.catalog.photo(PhotoId(1)).unwrap().rating, 5);
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups, "the result must stay visible after the expected generation change");
+            assert!(h.app.archive_ui.point.is_empty() && h.app.archive_ui.point_result.is_none() && !h.app.archive_ui.restore_confirm);
+            assert!(h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point: 1")));
+
+            // An unsuccessful new restore must not present the prior receipt as
+            // this attempt's result. This fails during preflight, before changing
+            // the library generation (so follow() cannot accidentally save us).
+            let run_point_command = |h: &mut Headless, id, params: Value| {
+                let mut state = std::mem::take(&mut h.app.archive_ui);
+                state.command(&mut h.app, id, params, Slot::Point);
+                h.app.archive_ui = state;
+            };
+            let restored_generation = h.app.session.library_generation();
+            run_point_command(
+                &mut h,
+                "library.restoreBackup",
+                json!({"directory":tmp.path().join("nonexistent-backup"),"point":point,"confirm":true}),
+            );
+            h.step();
+            h.step();
+            assert_eq!(h.app.session.library_generation(), restored_generation);
+            assert!(h.app.archive_ui.error.is_some());
+            assert!(h.app.archive_ui.restore_receipt.is_none());
+            assert!(!h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point")));
+
+            // Starting a new point verification likewise dismisses an older
+            // success receipt even if the point cannot be opened.
+            let restore = json!({"directory":backup,"point":point,"confirm":true});
+            run_point_command(&mut h, "library.restoreBackup", restore.clone());
+            assert!(h.app.archive_ui.restore_receipt.is_some());
+            let restored_generation = h.app.session.library_generation();
+            run_point_command(&mut h, "library.verifyBackup", json!({"directory":backup,"point":"nonexistent-point.seg"}));
+            assert_eq!(h.app.session.library_generation(), restored_generation);
+            assert!(h.app.archive_ui.error.is_some());
+            assert!(h.app.archive_ui.restore_receipt.is_none());
+
+            // A later unrelated library generation must not inherit a successful receipt.
+            run_point_command(&mut h, "library.restoreBackup", restore);
+            assert!(h.app.archive_ui.restore_receipt.is_some());
+            h.app.session.open_library(tmp.path().join("unrelated"), false).unwrap();
+            h.step();
+            h.step();
+            assert!(!h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point")));
         }
 
         #[cfg(target_os = "linux")]

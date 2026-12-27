@@ -79,6 +79,34 @@ this narrow seed, not external Lightroom/Swift semantics, complete original/side
 backup, rendered develop equivalence, custom album order, real multi-drive recovery
 or all conflicts. The full matrix above remains the broader qualification plan.
 
+## Executed synthetic recovery and XMP-intent drill: 27 December 2026
+
+The exact Linux alpha source `eeeb524f524014f42f155e95de36eeffa1716119`
+([autobuild](https://github.com/obra/photo-management/actions/runs/52039718582))
+passed 149/149 assertions across 12 CLI/headless batches and 90 replies. Four
+authored JPEGs in a separate fixture directory and one virtual copy retained their
+exact record paths, flags, ratings, labels, metadata, album membership, and the
+unlinked exposure gesture setting. An active source Cull run (including one pick,
+one reject, one skip and its cursor) resumed in the original library while its media
+was offline; its cursor was not restored into the fresh library. All five records
+were reported missing until their paths were explicitly changed. The actual
+headless grouped relink review selected the original only, retaining its pick and
+rating and leaving the independently stored copy on its old path. A separate
+exact-file relink, undo and redo succeeded.
+
+A deliberately blocked automatic XMP write remained pending in the source. The
+restored catalog deliberately retired its historical intent, both with fresh
+default-off preferences and in a separate destination previously opted into
+automatic writing. In the latter trial the authored original was reachable and its
+sidecar target was unblocked: retry reported zero and no historical sidecar was
+created. The destination preferences stayed in effect. An explicitly written
+sidecar outside the source catalog stayed with the independent fixture media; the
+catalog-only backup did not include it. The external verify/restore receipt now
+exposes the selected point's pending/retired generation count (not physical file
+verification). This is a narrow synthetic Linux catalog restore and scoped relink
+proof, not external application interoperability, native desktop GUI certification,
+complete archive recovery, or validation on the user's media.
+
 ### Explicit grouped missing-path repair (engine/CLI pilot)
 
 `library.previewRelinkGroup {oldPath,path}` takes the exact absolute old path spelling and an explicitly chosen absolute new path. The old path must be unavailable (not a permission error); the destination must be a regular file with usable file metadata. The single live session review returns a token and at most 128 exact in-library records, including independent copy names, pending XMP indicators, and `identityVerified:false`. No candidate search or automatic matching is performed. A cold catalog larger than 8192 records is refused; an already-warm folder index may be used if its candidate bucket is no larger than 8192. There is no background index build or user-facing index-prewarm action in this first pilot. In particular, opening or browsing a folder does not promise to warm this specific index. If the review refuses at scale, use the existing **Locate Photo** (`photo.relink {id,path}`) separately for each intended missing record; do not initiate a Trash operation just to warm the index. If no records match, retry with an exact path from `library.missing` rather than changing case or guessing a path. A future cancellable background exact-path index can remove this pilot limit.
