@@ -613,8 +613,10 @@ fn dock_control_rect(h: &Headless, name: &str) -> egui::Rect {
     let rect = crate::control::widget_rect(&h.app, name).unwrap_or_else(|| panic!("missing {name}"));
     let hit = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing real {name} response"));
     let stage = h.app.canvas_rect.expect("actual reserved stage");
+    let header = h.size.x >= 1320.0 && h.size.y >= 840.0 && (name.starts_with("cull:stop:") || name == "cull:more");
+    let region = if header { rect.bottom() <= stage.top() + 1.0 } else { rect.top() >= stage.bottom() };
     assert!(
-        rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
+        rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && region && rect.bottom() <= h.size.y,
         "{name}: {rect:?} stage {stage:?}"
     );
     assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "disabled or clipped {name}: {rect:?}, {:?}", hit.interact_rect);
@@ -734,8 +736,8 @@ fn assert_compact_stop_navigation(one: &Headless) {
     if one.size.x >= 1320.0 && one.size.y >= 840.0 {
         let keep = dock_control_rect(one, "cull:keep");
         assert!(
-            scope.left() < one.size.x / 4.0 && stop.right() > one.size.x * 0.75 && stop.bottom() < keep.top() && scope.bottom() < keep.top(),
-            "wide group and scope belong in opposite mattes above the decision band"
+            scope.left() < one.size.x / 4.0 && (stop.center().y - 79.0).abs() <= 4.0 && stop.bottom() < keep.top() && scope.bottom() < keep.top(),
+            "wide group landing belongs in the header and scope in the left contact matte"
         );
     } else {
         assert!((stop.center().y - scope.center().y).abs() <= 10.0, "compact single stop navigator stays in the progress row: {stop:?}, {scope:?}");

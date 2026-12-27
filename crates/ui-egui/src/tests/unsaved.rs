@@ -79,3 +79,46 @@ fn failed_save_is_reported_and_shown_until_a_save_succeeds() {
     assert!(!has_indicator(&h));
     assert_eq!(h.app.ui.toast.clone().map(|t| t.0).as_deref(), Some("Library saved"));
 }
+
+#[test]
+fn review_finish_disables_while_a_real_catalog_save_is_refused() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let store = Flaky::default();
+    let mut s = lightcraft_engine::Session::new();
+    s.open_library_in(
+        LibraryStores { dir: "flaky-review".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false },
+        false,
+    )
+    .unwrap();
+    let id = s.catalog.alloc_photo_id();
+    s.commit("Fixture", Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "fixture", "PNG", 640, 480, "fixture")) }).unwrap();
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.run("view.cull", json!({"ids":[id]})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.step();
+    h.step();
+    assert!(crate::control::widget_hit(&h.app, "review:finish").unwrap().enabled);
+    let before = h.app.run("cull.state", json!({})).unwrap();
+    store.fail.store(true, Ordering::SeqCst);
+    let result = h.request("engine.execute", json!({"command":"album.create","params":{"name":"Fixture"}}), T);
+    assert_eq!(result["ok"], false);
+    assert!(h.app.session.unsaved().is_some());
+    h.step();
+    h.step();
+    assert!(crate::control::widget_rect(&h.app, "indicator:unsaved").is_some());
+    assert!(!crate::control::widget_hit(&h.app, "review:finish").unwrap().enabled);
+    let _ = h.request("ui.clickWidget", json!({"id":"review:finish"}), T);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Review);
+    assert!(h.app.session.unsaved().is_some());
+    assert_eq!(h.app.run("cull.state", json!({})).unwrap()["photo"], before["photo"]);
+    store.fail.store(false, Ordering::SeqCst);
+    assert_eq!(h.request("engine.execute", json!({"command":"library.info"}), T)["ok"], true);
+    h.step();
+    h.step();
+    assert!(h.app.session.unsaved().is_none());
+    assert!(crate::control::widget_rect(&h.app, "indicator:unsaved").is_none());
+    assert!(crate::control::widget_hit(&h.app, "review:finish").unwrap().enabled);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"review:finish"}), T)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    assert_eq!(h.app.run("cull.state", json!({})).unwrap()["run"], before["run"]);
+}

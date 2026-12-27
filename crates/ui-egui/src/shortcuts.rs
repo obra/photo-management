@@ -887,6 +887,56 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
     }
 }
 
+/// Review's quiet title bar still has one real Find command and actual
+/// focusable workspace controls. Cull must not treat their Enter/Space as
+/// a photo decision or swallow a Find chord before the normal menu route.
+fn review_shell_input(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    if app.ui.workstation() != crate::state::Workstation::Review
+        || app.ui.name_edit.is_some()
+        || app.recording_shortcut.is_some()
+        || crate::text_field::typing(ctx)
+        || app.text_focus
+        || popup_open(app, ctx)
+    {
+        return false;
+    }
+    let owns = |candidate: egui::Id| {
+        ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish"]
+            .into_iter()
+            .any(|id| candidate == egui::Id::unique(("workspace-switcher", id)))
+    };
+    let focused = ctx.memory(|m| m.focused()).is_some_and(owns)
+        || craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|r| owns(r.stop.id) || owns(r.stop.root));
+    if focused && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) {
+        // The framework already owns the activation from this physical key.
+        // A parallel Cull command (including a remap) may not run.
+        app.cull_view.armed = None;
+        return true;
+    }
+    let Some(shortcut) = shortcut_of(&app.ui.settings.keymap, "view.focusSearch") else { return false };
+    // Native menu commands are delivered by the host. Unmodified global
+    // assignments must not steal scoped Cull decision/letter shortcuts.
+    if app.native_shortcuts.contains(shortcut) {
+        return false;
+    }
+    let Some((m, k)) = parse(shortcut).filter(|(m, _)| m.command || m.ctrl || m.mac_cmd || m.alt) else { return false };
+    let mut requested = false;
+    ctx.input_mut(|i| {
+        i.events.retain(|event| match event {
+            egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } if key_matches(*key, *physical_key, *modifiers, m, k) => {
+                requested |= !*repeat;
+                false
+            }
+            _ => true,
+        })
+    });
+    if requested {
+        app.cull_view.armed = None;
+        let _ = app.run("view.focusSearch", serde_json::json!({}));
+    }
+    requested
+}
+
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
 /// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
@@ -992,6 +1042,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         });
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
+        return;
+    }
+    if review_shell_input(app, ctx) {
         return;
     }
     // Cull's scoped layer owns decisions, not the ordinary grid/develop commands.

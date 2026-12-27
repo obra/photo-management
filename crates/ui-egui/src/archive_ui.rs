@@ -163,6 +163,30 @@ mod native {
         }
     }
 
+    /// Only report a previously and explicitly inspected root snapshot for
+    /// this exact library/catalog revision. In-window chrome starts no I/O.
+    /// Offline is distinct from an unavailable/unknown root; no healthy or
+    /// zero-offline claim is inferred from an omitted warning.
+    pub(crate) fn toolbar_status(app: &LightcraftApp) -> Option<String> {
+        let state = &app.archive_ui;
+        let report = state.drives.as_ref()?;
+        if state.generation != Some(app.session.library_generation())
+            || report.revision != app.session.catalog.revision
+            || report.value["inspected"] != true
+        {
+            return None;
+        }
+        let rows = report.value["volumes"].as_array()?;
+        let offline = rows.iter().filter(|r| r["status"] == "offline").count();
+        let unavailable = rows.iter().filter(|r| r["status"] == "unavailable").count();
+        match (offline, unavailable) {
+            (0, 0) => None,
+            (n, 0) => Some(crate::i18n::tr_format!("{n} offline", n = n)),
+            (0, n) => Some(crate::i18n::tr_format!("{n} unavailable", n = n)),
+            (n, m) => Some(crate::i18n::tr_format!("{n} offline · {m} unavailable", n = n, m = m)),
+        }
+    }
+
     fn measuring(ui: &egui::Ui) -> bool {
         ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
     }
@@ -1505,7 +1529,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::{State, body};
+pub(crate) use native::{State, body, toolbar_status};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
@@ -1513,4 +1537,9 @@ pub(crate) struct State;
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn body(_: &mut LightcraftApp, ui: &mut egui::Ui, _: f32) {
     ui.label(tr("Archive tools are available in the native desktop app."));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn toolbar_status(_: &LightcraftApp) -> Option<String> {
+    None
 }

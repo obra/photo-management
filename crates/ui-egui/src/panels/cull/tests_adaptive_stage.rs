@@ -473,13 +473,26 @@ fn assert_whole_horizontal_siblings(h: &Headless, shown: &[PhotoId], hidden: usi
     }
     for name in ["cull:skip", "cull:undo", "cull:reads-toggle"] {
         let action = real_worktable_hit(h, name);
-        assert!(action.top() >= cards[0].bottom() - 1.0, "{name} overlaps the sibling strip: {action:?}");
+        let contextual = name == "cull:reads-toggle" && h.size.x >= 1320.0 && h.size.y >= 840.0 && action.top() < stage.bottom();
+        if contextual {
+            assert!(!action.intersects(h.app.image_rect.expect("actual fitted photo")) && action.left() >= h.size.x - 244.0);
+        } else {
+            assert!(action.top() >= cards[0].bottom() - 1.0, "{name} overlaps the sibling strip: {action:?}");
+        }
     }
     let groups: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id.starts_with("cull:stop:")).collect();
     assert!(groups.len() <= 1 && groups.iter().all(|(_, r)| r.height() < 44.0), "a second stop-thumbnail strip remains: {groups:?}");
     let scope = format!("{} shown · {hidden} hidden", shown.len());
     let text = h.painted_text();
-    if h.size.x >= 1320.0 && h.size.y >= 840.0 && hidden > 0 {
+    let wide = h.size.x >= 1320.0 && h.size.y >= 840.0;
+    let contextual = wide && real_worktable_hit(h, "cull:reads-toggle").top() < stage.bottom();
+    if contextual {
+        let visible = format!("OF {} SHOWN", shown.len());
+        assert!(text.iter().any(|v| v.contains(&visible)), "actual side frame context supplies shown count");
+        if hidden > 0 {
+            assert!(text.iter().any(|v| v == &format!("{hidden} hidden")));
+        }
+    } else if wide && hidden > 0 {
         let count = format!("{hidden} hidden");
         assert!(
             text.iter().any(|v| v == &format!("{} shown", shown.len())) && text.iter().any(|v| v == &count),

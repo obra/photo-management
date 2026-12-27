@@ -1078,7 +1078,11 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     app.run("photo.rate", json!({"id":ids[1],"rating":3})).unwrap();
     app.run("lens.grid", json!({})).unwrap();
     let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
     review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    review_source_action(&mut h, "ui.key", json!({"key":"Enter"}));
     let initial = h.app.run("cull.state", json!({})).unwrap();
     h.app.run("cull.go", json!({"photo":ids[1],"run":initial["run"],"libraryGeneration":initial["libraryGeneration"]})).unwrap();
     let before = h.app.run("cull.state", json!({})).unwrap();
@@ -1102,7 +1106,25 @@ fn review_finish_for_now_leaves_resumable_sitting_even_after_cold_open() {
     assert_review_resume_preserved(&mut h, &before, &partition);
     review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
     assert_review_resume_preserved(&mut h, &before, &partition);
-    review_source_action(&mut h, "ui.clickWidget", json!({"id":"review:finish"}));
+    review_source_action(&mut h, "ui.key", json!({"key":"Enter"}));
+    let finish = crate::control::widget_hit(&h.app, "review:finish").unwrap().id.accesskit_id();
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Focus,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: finish,
+        data: None,
+    }));
+    h.step();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, finish, "real focused finish control, not displayed photo");
+    // Space activates the focused SDK control. It must never also hit the
+    // Cull skip binding (nor leave the old run's decision owner alive).
+    review_source_action(&mut h, "ui.key", json!({"key":"Space"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert_eq!(review_physical_marks(&h.app), marks);
+    assert_review_resume_preserved(&mut h, &before, &partition);
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(before["counts"], after["counts"]);
     drop(h);
     let mut s = lightcraft_engine::Session::new().with_fs();
     s.open_library(std::path::PathBuf::from(dir), false).unwrap();

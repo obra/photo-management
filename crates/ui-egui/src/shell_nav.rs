@@ -27,6 +27,8 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     account_key: String,
     error: Option<String>,
+    // The temporary Review Find row owns focus only while the user is using it.
+    pub(crate) review_search_open: bool,
 }
 /// Visible and native navigation must never replace a modal or route behind
 /// a blocking library operation. The legacy direct control commands retain
@@ -299,7 +301,7 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
         // Craft's captured button arena is separate from egui's pointer state.
         // Revoke the old task's press before its physical release can arrive.
-        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open"] {
+        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish"] {
             craft::ui::primitives::cancel_press_of(ctx, egui::Id::unique(("workspace-switcher", id)));
         }
         if after == Workstation::Library {
