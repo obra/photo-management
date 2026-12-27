@@ -139,19 +139,79 @@ def screenshot_provenance(logs: str) -> tuple[str, str]:
         return "BLOCKED", "no positive native compositor issue marker in captured debug log"
     return "PASS", "native compositor issue marker and no headless fallback"
 
+def ax_node_indices(node: dict, count: int) -> tuple[int, list[int]] | None:
+    """Validate actual traversal positions and an ordered root-to-parent path."""
+    if not isinstance(node, dict):
+        return None
+    index, ancestors = node.get("nodeIndex"), node.get("ancestorIndices")
+    if type(index) is not int or not 0 <= index < count or not isinstance(ancestors, list):
+        return None
+    if any(type(a) is not int or not 0 <= a < index for a in ancestors):
+        return None
+    if ancestors != sorted(set(ancestors)) or (index > 0 and (not ancestors or ancestors[0] != 0)):
+        return None
+    return index, ancestors
+
+
 def valid_workspace(ax: dict) -> bool:
-    if not ax.get("windowVended") or not ax.get("stillFrontmost") or ax.get("truncated") or ax.get("incomplete"):
+    if (ax.get("windowVended") is not True or ax.get("stillFrontmost") is not True
+            or ax.get("truncated") is not False or ax.get("incomplete") is not False
+            or ax.get("ambiguousAncestry") is not False
+            or ax.get("axErrors") != {} or ax.get("foreignNodesRejected") != 0):
         return False
-    matched = []
-    for node in ax.get("workspaceButtons", []):
-        if node.get("role") not in {"AXButton", "AXCheckBox", "AXRadioButton"}:
-            continue
-        labels = {node.get("title"), node.get("description")} & NAMES
-        if len(labels) != 1:
+    count = ax.get("nodeCount")
+    scope, toolbars, buttons = ax.get("workspaceScope"), ax.get("toolbars"), ax.get("workspaceButtons")
+    if type(count) is not int or not 0 < count <= 700 or not isinstance(scope, dict):
+        return False
+    if not isinstance(toolbars, list) or not isinstance(buttons, list):
+        return False
+
+    # The helper reports the unique real toolbar candidate alongside actual
+    # traversal indices. Old flat labels (even a list of four exact names)
+    # cannot prove scope. Never invent a toolbar or de-duplicate by title.
+    indices = set()
+    candidates = []
+    for toolbar in toolbars:
+        path = ax_node_indices(toolbar, count)
+        if path is None or toolbar.get("role") != "AXToolbar" or path[0] in indices:
             return False
+        indices.add(path[0])
+        if "Workspaces" in (toolbar.get("title"), toolbar.get("description")):
+            candidates.append(path)
+    if len(candidates) != 1:
+        return False
+    toolbar, toolbar_path = candidates[0]
+    if scope.get("toolbarIndices") != [toolbar]:
+        return False
+
+    matched, inside, outside = [], [], []
+    outside_nodes = []
+    for node in buttons:
+        path = ax_node_indices(node, count)
+        if path is None or path[0] in indices or node.get("role") not in {"AXButton", "AXCheckBox", "AXRadioButton"}:
+            return False
+        index, ancestors = path
+        indices.add(index)
+        labels = {n for n in (node.get("title"), node.get("description")) if isinstance(n, str)} & NAMES
+        if not labels:
+            return False
+        if toolbar not in ancestors:
+            outside.append(index)  # diagnostic; not an input target
+            outside_nodes.append(node)
+            continue
+        if ancestors[:ancestors.index(toolbar)] != toolbar_path or len(labels) != 1:
+            return False
+        inside.append(index)
         matched.extend(labels)
-    # Exactly one actual AX target for each workspace, plus actual menu bar.
-    return sorted(matched) == sorted(NAMES) and MENU_NAMES <= set(ax.get("menuLabels", []))
+
+    # The structured scope must account for every actual matching node and
+    # agree with ancestry. Duplicate names inside are still a hard failure.
+    if (scope.get("inside") != inside or scope.get("outside") != outside
+            or ax.get("outsideWorkspaceButtons") != outside_nodes):
+        return False
+    menu = ax.get("menuLabels")
+    return (sorted(matched) == sorted(NAMES) and isinstance(menu, list)
+            and all(menu.count(name) == 1 for name in MENU_NAMES))
 
 
 def outcome(checks: dict) -> str:
@@ -429,15 +489,15 @@ def run_probe(args, report: Report, scratch: Path):
             def ax():
                 return helper(probe, "ax", child.pid, exe)
             try:
-                actual = wait_for(ax, valid_workspace, 20, "actual workspace AX buttons and native menu bar")
+                actual = wait_for(ax, valid_workspace, 20, "actual Workspaces AXToolbar subtree and native menu bar")
             except ProbeError:
                 actual = ax()
-                if not actual.get("windowVended") or not actual.get("stillFrontmost") or actual.get("truncated") or actual.get("incomplete"):
+                if not actual.get("windowVended") or not actual.get("stillFrontmost") or actual.get("truncated") or actual.get("incomplete") or actual.get("ambiguousAncestry"):
                     report.set("ax_tree", "BLOCKED", actual)
                     report.set("ax_press", "BLOCKED", "AX tree unavailable/incomplete")
                     report.set("native_keys", "BLOCKED", "AX focus/tree incomplete")
                     return
-                raise ProbeError(f"trusted complete AX tree is missing required workspace/menu controls: {actual}")
+                raise ProbeError(f"trusted complete AX tree is missing unambiguous Workspaces toolbar/menu controls: {actual}")
             report.set("ax_tree", "PASS", actual)
             stage = "ax_press"
             # This is a real platform AXPress, separate from native keyboard.

@@ -1,5 +1,6 @@
-//! Reading cards for the cull stage. Keep the photographer's picture dominant: words, not
-//! aggregate quality scores; a calm empty state when a read is absent, not a wall of indicators.
+//! Reading cards for the cull stage. Keep the photographer's picture dominant: three ordinal
+//! bands for an actual reading, an empty meter for an abstention, full words on hover and in AX.
+//! Never synthesize an aggregate quality score.
 use super::Snapshot;
 use crate::{LightcraftApp, i18n::tr, theme::Tokens};
 use egui::{Color32, Rect, RichText, Stroke, Ui, pos2, vec2};
@@ -80,9 +81,11 @@ fn face_setup(app: &mut LightcraftApp, ui: &mut Ui) {
             json!({}),
         ),
     };
-    ui.label(RichText::new(tr(detail)).small().color(Tokens::get(ui.ctx()).text_label));
-    let response = ui.button(tr(button));
-    crate::widgets::register(ui, "cull:faceSetup", response.interact_rect);
+    // The action is enough on the surface; local-processing and refresh
+    // semantics remain available on hover and to assistive technology.
+    let spoken = format!("{}: {}", tr(button), tr(detail));
+    let response = crate::widgets::named(ui.button(tr(button)), &spoken).on_hover_text(tr(detail));
+    crate::widgets::register_response("cull:faceSetup", response.rect, &response);
     if super::release_pointer_focus(&response).clicked() {
         let _ = app.run(command, params);
     }
@@ -141,8 +144,8 @@ fn note(ui: &mut Ui, text: &str, explanation: Option<&str>) {
     });
 }
 
-/// Only a brief, textual face badge; the tooltip and screen-reader label keep the full
-/// conservative measured statement. No percentage, "confidence", or inferred identity.
+/// Very narrow rails may not have room for three honest bands. Retain a short
+/// reading in that fallback; the full conservative words are always available.
 fn compact_cue(about: About, c: Cue) -> &'static str {
     match (about, c.level, c.gap) {
         (About::Eyes, Some(Level::Good), _) => "Looks open",
@@ -169,40 +172,73 @@ fn compact_cue(about: About, c: Cue) -> &'static str {
     }
 }
 
-fn badge(ui: &mut Ui, face: usize, key: &str, about: About, cue: Cue) {
+/// A measured Cue has only three ordinal levels. An abstention has no
+/// filled bands at all, which is meaningfully different from Poor.
+fn cue_bands(cue: Cue) -> usize {
+    match (cue.level, cue.gap) {
+        (Some(Level::Good), None) => 3,
+        (Some(Level::Fair), None) => 2,
+        (Some(Level::Poor), None) => 1,
+        _ => 0,
+    }
+}
+
+fn meter_track(ui: &Ui, row: Rect, cue: Cue, t: Tokens, font: egui::FontId) {
+    let filled = cue_bands(cue);
+    let step = 18.0;
+    let start = row.right() - (3.0 * step - 3.0);
+    for i in 0..3 {
+        let rect = Rect::from_min_size(pos2(start + i as f32 * step, row.center().y - 4.5), vec2(15.0, 9.0));
+        let fill = if i < filled { indicator(t, cue) } else { t.inset };
+        ui.painter().rect(rect, 2.0, fill, Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
+    }
+    if filled == 0 {
+        // Keep this dash outside the track: empty bands never look like an
+        // asserted low grade, and no information depends on color alone.
+        ui.painter().text(pos2(start - 4.0, row.center().y), egui::Align2::RIGHT_CENTER, "—", font, t.text_dim);
+    }
+}
+
+/// The actual response owns the visual row, tooltip and screen-reader
+/// description. No slider semantics: a reading is not a preference/control.
+fn cue_meter(ui: &mut Ui, id: &str, about: About, cue: Cue) {
     let t = Tokens::get(ui.ctx());
     let name = tr(words::name(about));
     let full = format!("{name}: {}", tr(words::cue(about, cue)));
-    let text = format!("{name} · {}", tr(compact_cue(about, cue)));
-    egui::Frame::new().fill(t.inset).stroke(Stroke::new(1.0, t.divider)).corner_radius(3.0).inner_margin(egui::Margin::symmetric(5, 2)).show(
-        ui,
-        |ui| {
-            // The scroll content can measure wider than the actual rail. Bound text
-            // to the visible width (leaving the badge/card margins at the right).
-            let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x - 16.0).max(1.0));
-            ui.set_max_width(width);
-            ui.horizontal_top(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(6.0, 13.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 2.5, indicator(t, cue));
-                let response = ui.add(egui::Label::new(RichText::new(text).small().color(t.text)).wrap());
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
-                crate::widgets::register(ui, format!("cull:face:{face}:cue:{key}"), response.rect);
-                response.on_hover_text(&full);
-            });
-        },
-    );
+    let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x).max(1.0)).max(1.0);
+    let font = egui::FontId::proportional(12.0);
+    let (row, response) = ui.allocate_exact_size(vec2(width, 20.0), egui::Sense::hover());
+    // Compact labels use the remaining real clipped rail width; no content
+    // measurement or localized text may push the inspector over the stage.
+    let (text, text_width) = if width >= 112.0 {
+        meter_track(ui, row, cue, t, font.clone());
+        (name.to_owned(), width - 73.0)
+    } else {
+        (format!("{name} · {}", tr(compact_cue(about, cue))), width)
+    };
+    let galley = crate::widgets::one_line(ui.painter(), &text, font, t.text_label, text_width);
+    ui.painter().galley(pos2(row.left(), row.center().y - galley.size().y * 0.5), galley, t.text_label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, &full);
+    crate::widgets::register_response(id, row, &response);
+    response.on_hover_text(&full);
+}
+
+fn badge(ui: &mut Ui, face: usize, key: &str, about: About, cue: Cue) {
+    cue_meter(ui, &format!("cull:face:{face}:cue:{key}"), about, cue);
 }
 
 fn detail_row(ui: &mut Ui, about: About, cue: Cue) {
-    let t = Tokens::get(ui.ctx());
-    ui.horizontal_top(|ui| {
-        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 17.0), egui::Sense::hover());
-        ui.painter().circle_filled(dot.center(), 3.0, indicator(t, cue));
-        ui.vertical(|ui| {
-            ui.label(RichText::new(tr(words::name(about))).small().strong().color(t.text_label));
-            ui.label(RichText::new(tr(words::cue(about, cue))).color(t.text));
-        });
-    });
+    let key = match about {
+        About::Focus => "focus",
+        About::Motion => "motion",
+        About::Light => "light",
+        About::Eyes => "eyes",
+        About::FaceSharpness => "sharpness",
+        About::Facing => "facing",
+        About::FaceLight => "face-light",
+    };
+    cue_meter(ui, &format!("cull:meter:{key}"), about, cue);
 }
 
 fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summary: &Summary, reading: Option<&FaceCard>) {
@@ -250,10 +286,10 @@ fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summ
             });
         });
         if let Some(c) = reading.filter(|c| c.person.is_some()) {
-            // Give each cue its own row: nested framed badges in a wrapping
-            // horizontal layout can overrun the bounded rail and be clipped.
+            // Compact bounded rows retain the actual face crop and exact
+            // spoken reading without four individually framed sentences.
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
                 badge(ui, idx + 1, "eyes", About::Eyes, c.eyes);
                 badge(ui, idx + 1, "sharpness", About::FaceSharpness, c.sharpness);
                 badge(ui, idx + 1, "facing", About::Facing, c.facing);
@@ -272,6 +308,52 @@ fn is_background(c: Option<&FaceCard>) -> bool {
     c.is_some_and(|c| c.person.is_some() && !c.prominent)
 }
 
+/// A single status line with a complete accessible/hover explanation.
+fn reading_status(ui: &mut Ui, title: &str, detail: Option<&str>) {
+    let t = Tokens::get(ui.ctx());
+    let response = ui.label(RichText::new(tr(title)).small().strong().color(t.text));
+    if let Some(detail) = detail {
+        let full = format!("{}: {}", tr(title), tr(detail));
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, &full);
+        response.on_hover_text(tr(detail));
+    }
+}
+
+fn verdict_detail(v: &Verdict, frame: Option<&FrameVerdict>, index: Option<usize>) -> String {
+    let phrase = words::verdict(v);
+    let mut lines = vec![phrase.fill(tr(phrase.text))];
+    if v.early {
+        lines.push(tr(words::EARLY).to_owned());
+    }
+    if let Some(i) = index {
+        lines.push(format!("{} {} · {}", tr("Frame"), i + 1, tr(words::standing(v, i))));
+    }
+    if let Some(f) = frame {
+        if let Some(region) = f.region {
+            lines.push(tr(words::region(region)).to_owned());
+        }
+        lines.extend(f.issues.iter().map(|issue| tr(words::issue(*issue)).to_owned()));
+    }
+    lines.join("\n")
+}
+
+fn verdict_heading(s: &Snapshot, v: &Verdict, best: Option<usize>) -> String {
+    let mut title = if let Some(best) = best {
+        if s.frames.iter().any(|f| f.index == best) {
+            format!("{} · {} {}", tr("Best"), tr("Frame"), best + 1)
+        } else {
+            tr("Best frame hidden").to_owned()
+        }
+    } else {
+        let phrase = words::verdict(v);
+        phrase.fill(tr(phrase.text))
+    };
+    if v.early {
+        title.push_str(&format!(" · {}", tr(words::EARLY)));
+    }
+    title
+}
+
 fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict>, frame: Option<&FrameVerdict>, index: Option<usize>) {
     let t = Tokens::get(ui.ctx());
     section(ui, "Whole photo", None);
@@ -279,47 +361,25 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
         let best = clear_best(v);
         let current_best = best.is_some() && best == index;
         card(ui, current_best, |ui| {
-            if let Some(best) = best {
-                let visible = s.frames.iter().any(|f| f.index == best);
-                let label = if visible { format!("{} · {} {}", tr("Best"), tr("Frame"), best + 1) } else { tr("Best frame hidden").to_owned() };
-                ui.label(RichText::new(label).strong().color(t.text));
-            }
-            let phrase = words::verdict(v);
-            ui.label(RichText::new(phrase.fill(tr(phrase.text))).strong().color(t.text));
-            if v.early {
-                ui.label(RichText::new(tr(words::EARLY)).small().color(t.text_label));
-            }
-            if let (Some(i), Some(_)) = (index, frame)
-                && best.is_some()
-                && !current_best
-            {
-                ui.label(RichText::new(format!("{} {} · {}", tr("Frame"), i + 1, tr(words::standing(v, i)))).small().color(t.text_label));
-            }
+            // One truthful headline: tie, abstention, bracket or clear
+            // recommendation. Retain comparison reasons/region/issues on
+            // hover/AX rather than repeat a sentence beside every meter.
+            let title = verdict_heading(s, v, best);
+            let detail = verdict_detail(v, frame, index);
+            let response = ui.label(RichText::new(&title).strong().color(t.text));
+            crate::widgets::screen_reader_name(ui.ctx(), response.id, &format!("{title}\n{detail}"));
+            response.on_hover_text(detail);
             if let Some(f) = frame {
-                if let Some(region) = f.region {
-                    ui.label(RichText::new(tr(words::region(region))).small().color(t.text_label));
+                for (about, cue) in [(About::Focus, f.focus), (About::Motion, f.motion), (About::Light, f.light)] {
+                    detail_row(ui, about, cue);
                 }
-                if !f.issues.is_empty() {
-                    ui.separator();
-                    for issue in &f.issues {
-                        ui.label(RichText::new(tr(words::issue(*issue))).color(t.text));
-                    }
-                }
-                // A single reason for all missing cues is clearer than three repeating rows;
-                // labels are explicit whenever there is evidence about distinct dimensions.
-                let cues = [(About::Focus, f.focus), (About::Motion, f.motion), (About::Light, f.light)];
-                if cues.iter().all(|(_, c)| c.level.is_none() && c.gap == cues[0].1.gap) {
-                    if let Some(gap) = cues[0].1.gap {
-                        let gap = tr(words::gap(gap));
-                        if gap != phrase.fill(tr(phrase.text)) {
-                            ui.label(RichText::new(gap).small().color(t.text_label));
-                        }
-                    }
-                } else {
-                    ui.add_space(3.0);
-                    for (about, c) in cues {
-                        detail_row(ui, about, c);
-                    }
+                // A present issue (especially tentative eyes or a blown face)
+                // is useful decision context. Show one concise warning rather
+                // than bury it; the full list remains in the headline details.
+                if let Some(issue) = f.issues.first() {
+                    let response = ui.label(RichText::new(tr(words::short(*issue))).small().color(t.caution));
+                    crate::widgets::screen_reader_name(ui.ctx(), response.id, tr(words::issue(*issue)));
+                    response.on_hover_text(tr(words::issue(*issue)));
                 }
             }
         });
@@ -330,7 +390,7 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
             Some("unavailable" | "unsupported") => ("Readings unavailable", "No comparison is available."),
             _ => ("Not analyzed yet", "Waiting for the photo readings."),
         };
-        note(ui, heading, Some(detail));
+        reading_status(ui, heading, Some(detail));
     }
 }
 
@@ -404,11 +464,13 @@ fn show_content(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let bg = faces.iter().filter(|&&i| is_background(face_cards.get(i))).count();
     let visible: Vec<_> = faces.into_iter().filter(|&i| app.cull_view.background_faces || !is_background(face_cards.get(i))).collect();
 
-    // A single vertical scroll container owns the bounded inspection rail. Nested
-    // scroll areas/greedy rows must not ask the right-anchored panel for more width.
-    // The whole-photo section follows the cards and remains reachable by scrolling.
+    // A single vertical scroll container owns the bounded inspection rail.
+    // Whole-photo evidence stays reachable before a long face list; companion
+    // decisions still come first, and no nested area widens the panel.
     egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
         exposure_files(app, ui, id);
+        whole_photo(ui, s, &read, verdict.as_ref(), frame, frame_index);
+        ui.add_space(8.0);
         section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
         if n == 0 {
             let explanation = match state {
@@ -417,7 +479,7 @@ fn show_content(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 FaceState::Pending => Some("Waiting for the photo readings."),
                 _ => None,
             };
-            note(ui, face_message(state), explanation);
+            reading_status(ui, face_message(state), explanation);
             if state == FaceState::NotAnalyzed {
                 face_setup(app, ui);
             }
@@ -443,8 +505,6 @@ fn show_content(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 }
             }
         }
-        ui.add_space(12.0);
-        whole_photo(ui, s, &read, verdict.as_ref(), frame, frame_index);
     });
 }
 
@@ -468,6 +528,116 @@ pub(super) fn next_face(app: &mut LightcraftApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Paint the real production reading widget in the same native headless
+    /// theme and accessibility context as the app, not a test-only score model.
+    fn paint_meter(about: About, cue: Cue, theme: crate::theme::ThemeKind, face: bool) -> [Color32; 3] {
+        use crate::headless::HeadlessView;
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, theme);
+        view.ctx.enable_accesskit();
+        let id = if face { "cull:face:1:cue:eyes" } else { "cull:meter:focus" };
+        let draw = |ui: &mut Ui| {
+            if face {
+                badge(ui, 1, "eyes", about, cue);
+            } else {
+                detail_row(ui, about, cue);
+            }
+        };
+        let mut bound = None;
+        let expected = format!("{}: {}", tr(words::name(about)), tr(words::cue(about, cue)));
+        let mut spoken = false;
+        for i in 0..3 {
+            view.run(HeadlessView::raw_input(vec2(260.0, 140.0), 1.0, i as f64 / 60.0, vec![]), draw);
+            bound = crate::widgets::take_registry(&view.ctx).into_iter().find(|(name, _)| name == id).map(|(_, r)| r);
+            if let Some(update) = &view.accesskit {
+                spoken |= update.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(&expected)));
+            }
+        }
+        let bound = bound.expect("a real meter response must be registered");
+        assert!(spoken, "the meter must speak the full reading: {expected}");
+        assert!(bound.is_positive());
+        let colors = meter_colors(&view, bound);
+        if cue == Cue::none(Gap::SmallPicture) || (face && cue == Cue::is(Level::Poor)) {
+            assert_meter_hover(&mut view, bound.center(), draw, &expected);
+        }
+        colors
+    }
+
+    fn assert_meter_hover(view: &mut crate::headless::HeadlessView, point: egui::Pos2, mut draw: impl FnMut(&mut Ui), expected: &str) {
+        use crate::headless::HeadlessView;
+        let mut shown = false;
+        for i in 0..10 {
+            let events = if i == 0 { vec![egui::Event::PointerMoved(point)] } else { vec![] };
+            view.run(HeadlessView::raw_input(vec2(260.0, 140.0), 1.0, 1.0 + i as f64 * 0.25, events), &mut draw);
+            shown |= view.painted_text().iter().any(|s| s.contains(expected));
+        }
+        assert!(shown, "actual hover must disclose the full reading: {expected}");
+    }
+
+    fn meter_colors(view: &crate::headless::HeadlessView, bound: Rect) -> [Color32; 3] {
+        // Rectangular segment geometry must exist in actual painter output;
+        // then read each segment's center from the CPU-rasterized frame. A
+        // colored dot or a full-width tint cannot satisfy this contract.
+        let mut segments = Vec::new();
+        for shape in view.painted_shapes() {
+            if let egui::Shape::Rect(s) = shape
+                && bound.expand(1.0).contains_rect(s.rect)
+                && s.rect.width() >= 4.0
+                && s.rect.width() < bound.width() * 0.5
+                && (4.0..=20.0).contains(&s.rect.height())
+                && !segments.contains(&s.rect)
+            {
+                segments.push(s.rect);
+            }
+        }
+        segments.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let segments: [Rect; 3] = segments.try_into().expect("three actual distinct rectangular bands");
+        assert!(
+            segments.windows(2).all(|pair| {
+                pair[0].right() <= pair[1].left()
+                    && (pair[0].center().y - pair[1].center().y).abs() < 1.0
+                    && (pair[0].width() - pair[1].width()).abs() < 1.0
+            }),
+            "{segments:?}"
+        );
+        let image = view.paint(&std::collections::HashMap::new());
+        segments.map(|segment| {
+            let p = segment.center();
+            let (x, y) = (p.x.floor() as usize, p.y.floor() as usize);
+            assert!(x < image.size[0] && y < image.size[1], "{segment:?}");
+            image.pixels[y * image.size[0] + x]
+        })
+    }
+
+    fn assert_meter_bands(about: About, theme: crate::theme::ThemeKind, face: bool) {
+        let empty = paint_meter(about, Cue::none(Gap::NoRead), theme, face);
+        assert!(empty.iter().all(|c| *c == empty[0]), "unread is not a poor grade");
+        for gap in Gap::ALL {
+            assert_eq!(paint_meter(about, Cue::none(gap), theme, face), empty, "{about:?} {gap:?}: abstention never fills a band");
+        }
+        for (level, filled) in [(Level::Poor, 1), (Level::Fair, 2), (Level::Good, 3)] {
+            let colors = paint_meter(about, Cue::is(level), theme, face);
+            for i in 0..3 {
+                assert_eq!(colors[i] != empty[i], i < filled, "{about:?} {level:?}: three categorical bands, no score invented");
+            }
+        }
+    }
+
+    #[test]
+    fn actual_whole_photo_meters_draw_three_ordinal_bands_and_abstain_without_filling() {
+        use crate::theme::ThemeKind;
+        for theme in [ThemeKind::Paper, ThemeKind::Charcoal] {
+            assert_meter_bands(About::Focus, theme, false);
+        }
+    }
+
+    #[test]
+    fn actual_face_meter_keeps_tentative_wording_and_never_grades_unknown() {
+        // The eyes' Poor reading is explicitly "Eyes may be closed", not
+        // a blink classifier. All gap reasons must still be spoken verbatim.
+        assert_meter_bands(About::Eyes, crate::theme::ThemeKind::Charcoal, true);
+    }
 
     #[test]
     fn face_setup_distinguishes_detector_from_recognition_and_unavailable_runtime() {
@@ -506,6 +676,11 @@ mod tests {
         h.app.run("view.cull", json!({})).unwrap();
         assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
         assert!(h.step_until(timeout, |h| h.app.widgets.iter().any(|(id, r)| id == "cull:faceSetup" && r.is_positive())));
+        let painted = h.painted_text();
+        assert!(!painted.iter().any(|s| s.contains("Whole-photo readings can still be available.")));
+        assert!(!painted.iter().any(|s| s.contains("Face readings need a separate, optional detector.")));
+        // The actionable setup remains real even when its explanatory prose
+        // is moved to hover / Settings.
         assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:faceSetup"}), timeout)["ok"], true);
         assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "faces"));
         let list = h.app.session.execute("faces.models.list", &json!({})).unwrap();
@@ -536,6 +711,7 @@ mod tests {
             assert_eq!(read["faces"], "analyzed");
             assert_eq!(read["summary"]["faces"].as_array().unwrap().len(), 1);
             let mut h = Headless::new(app, [width, height], 1.0);
+            h.view.ctx.enable_accesskit();
             let timeout = Duration::from_secs(20);
             h.app.run("view.cull", json!({})).unwrap();
             assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
@@ -546,34 +722,47 @@ mod tests {
             assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
             assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
             assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
-            // Inspect the actual painted glyph bounds, not just the face crop's widget.
-            // A horizontally clipped card can keep its crop visible while silently
-            // losing most of its status cues outside the rail.
-            let prefixes = [About::Eyes, About::FaceSharpness, About::Facing, About::FaceLight].map(|about| format!("{} · ", tr(words::name(about))));
-            let painted_cues = |h: &Headless| {
-                prefixes
+            // The intentional visual change is labels + meters instead of
+            // sentence badges. Keep the old actual clipped-glyph witness, and
+            // strengthen it with each meter's genuine visible hit and AX words.
+            let cues = [("eyes", About::Eyes), ("sharpness", About::FaceSharpness), ("facing", About::Facing), ("light", About::FaceLight)];
+            assert!(
+                h.step_until(timeout, |h| cues
                     .iter()
-                    .filter_map(|prefix| {
-                        h.view.shapes.iter().find_map(|shape| match &shape.shape {
-                            egui::Shape::Text(t) if t.galley.text().starts_with(prefix.as_str()) => {
-                                Some((egui::Rect::from_min_size(t.pos, t.galley.size()), shape.clip_rect))
-                            }
-                            _ => None,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert!(h.step_until(timeout, |h| painted_cues(h).len() == prefixes.len()), "four visible face cue labels required");
-            for (text, clip) in painted_cues(&h) {
-                assert!(
-                    text.is_positive() && text.left() >= stage.right() && text.right() <= width && text.bottom() <= height,
-                    "face cue outside rail: {text:?}"
-                );
-                assert!(clip.expand(1.0).contains_rect(text), "face cue clipped: {text:?} in {clip:?}");
+                    .all(|(key, _)| { crate::control::widget_rect(&h.app, &format!("cull:face:1:cue:{key}")).is_some_and(|r| r.is_positive()) })),
+                "four real face meters required"
+            );
+            for (key, about) in cues {
+                assert_face_meter_in_rail(&h, stage, width, height, key, about);
             }
             assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
             assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
         }
+    }
+
+    fn assert_face_meter_in_rail(h: &crate::headless::Headless, stage: Rect, width: f32, height: f32, key: &str, about: About) {
+        let id = format!("cull:face:1:cue:{key}");
+        let meter = crate::control::widget_rect(&h.app, &id).expect("actual meter rectangle");
+        assert!(meter.is_positive() && meter.left() >= stage.right() && meter.right() <= width && meter.bottom() <= height, "{id}: {meter:?}");
+        let hit = crate::control::widget_hit(&h.app, &id).expect("actual meter response");
+        assert!(hit.interact_rect.expand(1.0).contains_rect(meter), "clipped {id}: {hit:?}");
+        let text = tr(words::name(about));
+        let painted = h
+            .view
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let r = Rect::from_min_size(t.pos, t.galley.size());
+                    (meter.expand(1.0).contains_rect(r)).then_some((r, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing painted, compact {text} label inside {meter:?}"));
+        assert!(painted.1.expand(1.0).contains_rect(painted.0), "face cue clipped: {painted:?}");
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let node = &tree.update().nodes.iter().find(|(node_id, _)| *node_id == hit.id.accesskit_id()).expect("real meter AX node").1;
+        assert!(node.label().or(node.value()).is_some_and(|s| s.starts_with(&format!("{text}: "))), "{node:?}");
     }
 
     #[test]

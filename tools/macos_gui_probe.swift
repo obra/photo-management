@@ -103,33 +103,92 @@ struct Node {
     let title: String
     let desc: String
     let help: String
+    // Position of the actual parent in this single bounded AXChildren walk.
+    // No flattening of same-named but distinct elements.
+    let parentIndex: Int?
     var labels: [String] { [title, desc].filter { !$0.isEmpty } }
     var publicData: [String: Any] { ["role": role, "title": title, "description": desc, "help": help] }
 }
 
 // Bounded search only of the exact app's main/focused window, not global AX.
-func tree(_ root: AXUIElement, _ reads: AXReads, limit: Int = 700) -> (nodes: [Node], truncated: Bool) {
-    var todo: [(AXUIElement, Int)] = [(root, 0)]
-    var seen: [AXUIElement] = []
+func tree(_ root: AXUIElement, _ reads: AXReads, limit: Int = 700)
+    -> (nodes: [Node], truncated: Bool, ambiguousAncestry: Bool) {
+    var todo: [(AXUIElement, Int, Int?)] = [(root, 0, nil)]
     var result: [Node] = []
     let deadline = Date().addingTimeInterval(7)
     var truncated = false
-    while let (element, depth) = todo.popLast() {
+    var ambiguousAncestry = false
+    while let (element, depth, parentIndex) = todo.popLast() {
         if result.count >= limit || Date() >= deadline { truncated = true; break }
-        guard reads.owns(element), !seen.contains(where: { CFEqual($0, element) }) else { continue }
-        seen.append(element)
+        guard reads.owns(element) else { continue }
+        // Same actual element referred to twice by its parent is not two
+        // controls. Distinct AX elements with the same title are kept.
+        if let previous = result.firstIndex(where: { CFEqual($0.element, element) }) {
+            // Multiple parents or cycles cannot establish unique ancestry.
+            if result[previous].parentIndex != parentIndex { ambiguousAncestry = true }
+            continue
+        }
+        let index = result.count
         result.append(Node(element: element, role: reads.str(element, kAXRoleAttribute),
                            title: reads.str(element, kAXTitleAttribute), desc: reads.str(element, kAXDescriptionAttribute),
-                           help: reads.str(element, kAXHelpAttribute)))
+                           help: reads.str(element, kAXHelpAttribute), parentIndex: parentIndex))
         let children = reads.nodes(element, kAXChildrenAttribute)
         if depth >= 14 { truncated = truncated || !children.isEmpty; continue }
-        for child in children.reversed() { todo.append((child, depth + 1)) }
+        for child in children.reversed() { todo.append((child, depth + 1, index)) }
     }
-    return (result, truncated)
+    return (result, truncated, ambiguousAncestry)
 }
 
 let workspaceRoles = Set(["AXButton", "AXCheckBox", "AXRadioButton"])
 let workspaceNames = Set(["Library", "Review", "Develop", "Archive"])
+
+// The ancestors are positions in the same real, ownership-checked walk.
+// A node belongs to Workspaces only through its actual AXChildren path.
+func ancestorIndices(_ index: Int, _ nodes: [Node]) -> [Int] {
+    var at = nodes[index].parentIndex
+    var ancestors: [Int] = []
+    while let parent = at {
+        ancestors.append(parent)
+        at = nodes[parent].parentIndex
+    }
+    return Array(ancestors.reversed())
+}
+
+func nodeData(_ index: Int, _ nodes: [Node]) -> [String: Any] {
+    var data = nodes[index].publicData
+    data["nodeIndex"] = index
+    data["ancestorIndices"] = ancestorIndices(index, nodes)
+    return data
+}
+
+struct WorkspaceScope {
+    let toolbarIndices: [Int]
+    let matching: [Int]
+    let inside: [Int]
+    let outside: [Int]
+
+    var publicData: [String: Any] {
+        ["toolbarIndices": toolbarIndices, "inside": inside, "outside": outside]
+    }
+}
+
+func workspaceScope(_ nodes: [Node]) -> WorkspaceScope {
+    let toolbars = nodes.indices.filter {
+        nodes[$0].role == "AXToolbar" && nodes[$0].labels.contains("Workspaces")
+    }
+    let matching = nodes.indices.filter {
+        workspaceRoles.contains(nodes[$0].role) && nodes[$0].labels.contains(where: workspaceNames.contains)
+    }
+    // An absent or ambiguous toolbar has no authorized inside controls.
+    guard toolbars.count == 1 else {
+        return WorkspaceScope(toolbarIndices: toolbars, matching: matching, inside: [], outside: matching)
+    }
+    let toolbar = toolbars[0]
+    let inside = matching.filter { ancestorIndices($0, nodes).contains(toolbar) }
+    let outside = matching.filter { !ancestorIndices($0, nodes).contains(toolbar) }
+    return WorkspaceScope(toolbarIndices: toolbars, matching: matching, inside: inside, outside: outside)
+}
+
 func axRoot(_ pid: Int32, _ reads: AXReads) -> AXUIElement? {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 0.20)
@@ -201,13 +260,16 @@ case "ax":
     AXUIElementSetMessagingTimeout(axApp, 0.20)
     let menu = reads.single(axApp, kAXMenuBarAttribute).map { reads.nodes($0, kAXChildrenAttribute) } ?? []
     let menuLabels = menu.map { reads.str($0, kAXTitleAttribute) }
-    let buttons = t.nodes.filter { node in
-        workspaceRoles.contains(node.role) && node.labels.contains(where: workspaceNames.contains)
-    }
+    let scope = workspaceScope(t.nodes)
     emit(["windowVended": true, "nodeCount": t.nodes.count, "truncated": t.truncated,
+          "ambiguousAncestry": t.ambiguousAncestry,
           "stillFrontmost": frontmost() == pid, "incomplete": reads.incomplete, "axErrors": reads.errors,
-          "foreignNodesRejected": reads.foreignNodes, "workspaceButtons": buttons.map(\.publicData),
-          "toolbars": t.nodes.filter { $0.role == "AXToolbar" }.map(\.publicData), "menuLabels": menuLabels])
+          "foreignNodesRejected": reads.foreignNodes,
+          "workspaceButtons": scope.matching.map { nodeData($0, t.nodes) },
+          "workspaceScope": scope.publicData,
+          "outsideWorkspaceButtons": scope.outside.map { nodeData($0, t.nodes) },
+          "toolbars": t.nodes.indices.filter { t.nodes[$0].role == "AXToolbar" }.map { nodeData($0, t.nodes) },
+          "menuLabels": menuLabels])
 case "press":
     guard args.count == 5, workspaceNames.contains(args[4]) else {
         emit(["error": "only an exact workspace label is allowed"]); exit(2)
@@ -220,20 +282,35 @@ case "press":
         emit(["blocked": "AX window not vended", "axErrors": reads.errors]); exit(0)
     }
     let t = tree(root, reads)
-    guard !reads.incomplete, !t.truncated else {
-        emit(["blocked": "AX tree incomplete", "axErrors": reads.errors,
+    guard !reads.incomplete, !t.truncated, !t.ambiguousAncestry else {
+        emit(["blocked": "AX tree incomplete or ancestry ambiguous", "axErrors": reads.errors,
               "foreignNodesRejected": reads.foreignNodes]); exit(0)
     }
-    let matches = t.nodes.filter { workspaceRoles.contains($0.role) && $0.labels.contains(args[4]) }
-    guard matches.count == 1, !t.truncated, frontmost() == pid, exactProcess() != nil else {
-        emit(["error": "workspace AX target was not uniquely resolved in a complete frontmost tree",
-              "matches": matches.count, "truncated": t.truncated]); exit(0)
+    let scope = workspaceScope(t.nodes)
+    guard scope.toolbarIndices.count == 1 else {
+        emit(["error": "Workspaces AXToolbar not uniquely resolved", "workspaceScope": scope.publicData]); exit(0)
+    }
+    // All four controls must be represented exactly once in the real
+    // toolbar, with a single exact workspace name on each.
+    var targets: [String: Node] = [:]
+    for index in scope.inside {
+        let node = t.nodes[index]
+        let labels = Set(node.labels).intersection(workspaceNames)
+        guard labels.count == 1, let name = labels.first, targets[name] == nil else {
+            emit(["error": "ambiguous workspace AX controls in Workspaces toolbar", "workspaceScope": scope.publicData]); exit(0)
+        }
+        targets[name] = node
+    }
+    guard Set(targets.keys) == workspaceNames, let target = targets[args[4]],
+          frontmost() == pid, exactProcess() != nil else {
+        emit(["error": "workspace AX target was not uniquely resolved in a complete frontmost toolbar",
+              "workspaceScope": scope.publicData]); exit(0)
     }
     var actualOwner: pid_t = 0
-    guard AXUIElementGetPid(matches[0].element, &actualOwner) == .success, actualOwner == pid,
+    guard AXUIElementGetPid(target.element, &actualOwner) == .success, actualOwner == pid,
           frontmost() == pid, exactProcess() != nil
     else { emit(["blocked": "AX target or process ownership changed"]); exit(0) }
-    let status = AXUIElementPerformAction(matches[0].element, kAXPressAction as CFString)
+    let status = AXUIElementPerformAction(target.element, kAXPressAction as CFString)
     // Never retry a non-success action: even cannotComplete may have acted.
     emit(["sent": status == .success, "axError": status.rawValue])
 case "key":

@@ -613,6 +613,90 @@ fn dock_control_rect(h: &Headless, name: &str) -> egui::Rect {
     rect
 }
 
+fn actual_questionmark(h: &mut Headless) {
+    // Exercise the application's raw keyboard path rather than invoking a
+    // toggle command directly. The same key must remain useful when the
+    // default UI no longer advertises every shortcut.
+    for pressed in [true, false] {
+        h.events.push(egui::Event::Key {
+            key: egui::Key::Questionmark,
+            physical_key: Some(egui::Key::Questionmark),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+fn assert_quiet_review_dock(h: &Headless, width: f32, height: f32) -> egui::Rect {
+    let stage = h.app.canvas_rect.expect("actual photo stage");
+    assert!(stage.is_positive() && stage.width() >= width * if width >= 1200.0 { 0.60 } else { 0.55 });
+    for id in ["cull:keep", "cull:skip", "cull:undo", "cull:previous-stop", "cull:next-stop", "cull:scope"] {
+        let r = dock_control_rect(h, id);
+        assert!(r.bottom() <= height);
+    }
+    let text = h.painted_text();
+    assert!(
+        !text.iter().any(|s| s.contains("Stop 1 / 3") || s.contains("Frame 1 / 2")),
+        "duplicate stop/frame counters should live in accessible context rather than take over the dock: {text:?}"
+    );
+    assert!(!text.iter().any(|s| s.contains("Next stop") && s.contains("→")), "no persistent shortcut legend");
+    access_text(h, "Stop 1 / 3");
+    access_text(h, "Frame 1 / 2");
+    access_text(h, "0/6 decided");
+    // The grouped rail, not a new text block, remains the frame navigator.
+    assert!(h.app.widgets.iter().any(|(name, r)| name.starts_with("cull:frame:") && r.is_positive()));
+    stage
+}
+
+#[test]
+fn fresh_review_uses_quiet_dock_but_questionmark_still_reveals_key_hints() {
+    let lib = SyntheticLibrary::with_photos("quiet-review-dock", 6);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for pair in ids.as_chunks::<2>().0 {
+        app.run("stack.group", json!({"ids":pair,"top":pair[0],"collapsed":false})).unwrap();
+    }
+    // Unread on purpose: toggling help must never authorize any flag/rating.
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    for _ in 0..4 {
+        h.step();
+    }
+    let before = super::snapshot(&h.app).unwrap();
+    assert_eq!((before.pos.stops, before.pos.frames), (3, 2));
+    assert!(!h.app.cull_view.hints && !h.app.ui.settings.cull_key_hints, "fresh default should be quiet");
+    for (width, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
+        h.size = egui::vec2(width, height);
+        for _ in 0..4 {
+            h.step();
+        }
+        let quiet = assert_quiet_review_dock(&h, width, height);
+        actual_questionmark(&mut h);
+        assert!(h.app.cull_view.hints && h.app.ui.settings.cull_key_hints);
+        let verbose = h.app.canvas_rect.unwrap();
+        assert!(quiet.height() - verbose.height() >= 20.0, "quiet dock must give the photo actual space");
+        assert!(h.painted_text().iter().any(|s| s.contains("Next stop")), "actual help legend is painted");
+        actual_questionmark(&mut h);
+        assert!(!h.app.cull_view.hints && !h.app.ui.settings.cull_key_hints);
+        let restored = assert_quiet_review_dock(&h, width, height);
+        assert!((restored.bottom() - quiet.bottom()).abs() <= 1.0);
+    }
+    let after = super::snapshot(&h.app).unwrap();
+    assert_eq!(after.target, before.target);
+    assert_eq!((after.pos.stop, after.pos.frame, after.scope), (before.pos.stop, before.pos.frame, before.scope));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).is_some_and(|p| p.flag == Flag::None && p.rating == 0)));
+}
+
 fn assert_compact_stop_navigation(one: &Headless) {
     use egui::accesskit::{Action, Role};
 
