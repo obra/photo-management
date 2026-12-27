@@ -14,6 +14,7 @@ pub mod bug_report;
 pub mod canvas_keys;
 pub mod channel;
 mod command_error;
+mod contact_sheet;
 pub mod control;
 mod crop_suggestions;
 pub mod destination;
@@ -162,6 +163,8 @@ pub struct LightcraftApp {
     pub session: Session,
     pub ui: UiState,
     pub(crate) cull_view: panels::cull::State,
+    /// The last genuinely presented contact-sheet place and one warm Review return.
+    pub(crate) contact_sheet: contact_sheet::State,
     /// One deliberately inspected physical member of an exposure in Detail (library, lead, member).
     pub(crate) exposure_inspection: Option<(u64, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     pub services: Services,

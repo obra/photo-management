@@ -99,6 +99,22 @@ fn rank(app: &mut LightcraftApp, ids: &[PhotoId], id: PhotoId, hint: usize) -> O
     ids.get(start..end).and_then(|r| r.iter().position(|x| *x == id)).map(|i| start + i).or_else(|| app.session.visible_positions().get(&id).copied())
 }
 
+/// Geometry of the exact return card, in its measured section. Prefix
+/// heights can change while neighboring sections are measured, so retain
+/// the local top and calculate the f64 offset again afterward.
+#[derive(Clone, Copy)]
+struct ReturnPin {
+    section: usize,
+    top: f64,
+    y: f64,
+}
+
+impl ReturnPin {
+    fn scroll(self, sections: &Sections, h: f64) -> f64 {
+        (sections.start(self.section) + self.top - self.y).clamp(0.0, (sections.total() - h).max(0.0))
+    }
+}
+
 pub(super) struct GridFrame<'a> {
     pub(super) generation: u64,
     pub(super) ids: Arc<[PhotoId]>,
@@ -162,10 +178,31 @@ impl VirtualGrid {
             return;
         }
         let active = app.session.selection.active;
-        self.follow_scroll(app, &mut sections, &ids, (rebuild, follow, active, h));
-
         crate::widgets::register(ui, "grid:scroll", area);
         let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), area, area.height(), false);
+        // The ordinary selection-follow still records Seen on every pass.
+        // Override it only for this exact Review return, or when fresh input
+        // has canceled that return and should own the retained viewport.
+        let mut pin = None;
+        let follow = match crate::contact_sheet::restore(app, wheel.y != 0.0 || !pages.is_empty()) {
+            crate::contact_sheet::Restore::Anchor(anchor) => {
+                pin = Self::return_pin(app, &mut sections, &ids, anchor);
+                if let Some(p) = pin {
+                    self.scroll = p.scroll(&sections, h);
+                    Follow::Stay
+                } else {
+                    // A missing/hidden card is not an excuse to pick another
+                    // exposure. Keep the existing follow behavior.
+                    crate::contact_sheet::anchor_unavailable(app);
+                    follow
+                }
+            }
+            crate::contact_sheet::Restore::UserInput => Follow::Stay,
+            crate::contact_sheet::Restore::None => follow,
+        };
+        if pin.is_none() {
+            self.follow_scroll(app, &mut sections, &ids, (rebuild, follow, active, h));
+        }
         self.scroll -= f64::from(wheel.y);
         for step in pages {
             self.scroll += f64::from(*step) * h;
@@ -180,7 +217,26 @@ impl VirtualGrid {
             }
         }
         let scrubbed = self.rail(app, ui, &sections, rail, h);
+        if scrubbed {
+            // A real rail press/drag/key wins over a returning anchor. In
+            // particular, never correct back to it after the rail moved.
+            crate::contact_sheet::cancel_restore(app);
+            pin = None;
+        }
         self.measure_viewport(app, &mut sections, h);
+        if let Some(p) = pin {
+            // measure_viewport pins the section at scroll, not necessarily
+            // the anchor's section (a date header may precede the card).
+            // Earlier prefix estimates may now be exact. Restore against
+            // the new prefix; permit one more bounded measurement window.
+            self.scroll = p.scroll(&sections, h);
+            let first = sections.at(self.scroll);
+            let last = sections.at(self.scroll + h).min(first + MAX_SECTIONS_PER_FRAME - 1);
+            if (first..=last).any(|s| sections.cached(s).is_none()) {
+                self.measure_viewport(app, &mut sections, h);
+                self.scroll = p.scroll(&sections, h);
+            }
+        }
 
         let (_, _) = ui.allocate_exact_size(full.size(), Sense::hover());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -224,13 +280,16 @@ impl VirtualGrid {
                     let relative = sections.relative(s, rect, self.scroll);
                     let r = relative.translate(area.min.to_vec2());
                     let onscreen = r.intersects(area);
+                    let y = sections.start(s) + f64::from(rect.top()) - self.scroll;
                     if onscreen {
                         self.active_seen |= active == Some(id);
                         on_screen.push((id, r));
                         if self.anchor.is_none_or(|a| at < a.1) {
-                            self.anchor = Some((id, at, f64::from(relative.top())));
+                            self.anchor = Some((id, at, y));
                         }
                     }
+                    let painted = r.intersect(child.clip_rect()).is_positive() && app.session.catalog.photo(id).is_some();
+                    crate::contact_sheet::record_cell(app, id, at, y, painted);
                     visible.insert(id);
                     let stack = app.session.catalog.stack_of(id).map(|st| (st.id, st.position(id).unwrap_or(0)));
                     cell(app, &mut child, id, r, CellView { square, onscreen, ppp, stack });
@@ -273,6 +332,19 @@ impl VirtualGrid {
         if scrubbed || wheel.y != 0.0 || needs_geometry {
             ui.ctx().request_repaint();
         }
+    }
+
+    fn return_pin(app: &mut LightcraftApp, sections: &mut Sections, ids: &[PhotoId], anchor: crate::contact_sheet::Anchor) -> Option<ReturnPin> {
+        let at = rank(app, ids, anchor.id, anchor.rank)?;
+        // A generation-keyed rank map can name only the current visible
+        // list. Never substitute a neighbor or reveal a hidden sibling.
+        if ids.get(at) != Some(&anchor.id) || !anchor.y.is_finite() {
+            return None;
+        }
+        let section = at / SECTION;
+        let measured = sections.measure(section, &app.session.catalog, &mut app.caches.grid_stats)?;
+        let top = f64::from(measured.layout.cells.get(at % SECTION)?.top());
+        Some(ReturnPin { section, top, y: anchor.y })
     }
 
     fn follow_scroll(&mut self, app: &mut LightcraftApp, sections: &mut Sections, ids: &[PhotoId], state: (bool, Follow, Option<PhotoId>, f64)) {
@@ -470,6 +542,9 @@ impl VirtualGrid {
         let grip = Rect::from_min_size(pos2(bar.left() - 2.0, y), vec2(bar.width() + 4.0, span));
         p.rect_filled(grip, 4.0, if response.hovered() || response.has_focus() { t.focus } else { t.ring_active });
         p.rect_stroke(grip, 4.0, Stroke::new(1.0, t.ring_inner), egui::StrokeKind::Inside);
+        // Press ownership, not merely hover, also cancels a deferred
+        // Review restoration even before the rail has changed position.
+        let engaged = changed || response.clicked() || response.dragged() || response.is_pointer_button_down_on();
         if response.hovered()
             && let Some(q) = ui.ctx().pointer_hover_pos()
         {
@@ -501,7 +576,7 @@ impl VirtualGrid {
                 });
             }
         }
-        changed
+        engaged
     }
 }
 
@@ -652,7 +727,10 @@ mod tests {
         // anchor: a bad return must fail the geometry check, not time out.
         assert!(
             h.step_until(t, |h| h.app.ui.view == view && h.app.widgets.iter().any(|(id, _)| id == "slider:grid-time-rail")),
-            "expected {view:?}, actual {:?}, last grid {:?}, cull mode {:?}", h.app.ui.view, h.app.ui.last_grid, h.app.cull_view.mode
+            "expected {view:?}, actual {:?}, last grid {:?}, cull mode {:?}",
+            h.app.ui.view,
+            h.app.ui.last_grid,
+            h.app.cull_view.mode
         );
         assert!(h.settle(Duration::from_secs(120)), "virtual grid must settle before measuring painted cards");
         for _ in 0..4 {
@@ -738,7 +816,10 @@ mod tests {
                 let r = h.request("ui.clickWidget", json!({"id":"cull:start"}), t);
                 assert_eq!(r["ok"], true, "{r}");
             }
-            assert!(h.step_until(t, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")), "actual Stage is painted");
+            assert!(
+                h.step_until(t, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")),
+                "actual Stage is painted"
+            );
             let r = h.request("ui.key", json!({"key":"Escape"}), t);
             assert_eq!(r["ok"], true, "{r}");
         } else {

@@ -360,6 +360,43 @@ fn selected_file_size(app: &mut LightcraftApp, ui: &mut egui::Ui, sel_n: usize) 
     }
 }
 
+/// Resolve the pending visible-card return against the ordinary grid's measured
+/// layout. A user input wins over it and cancels any stale active-follow glide.
+fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], limit: f32, user_input: bool) -> (Option<f32>, bool) {
+    match crate::contact_sheet::restore(app, user_input) {
+        crate::contact_sheet::Restore::None => (None, false),
+        crate::contact_sheet::Restore::UserInput => (None, true),
+        crate::contact_sheet::Restore::Anchor(anchor) => {
+            // A rank hint alone may point at a different photo. This ordinary
+            // layout has at most 4096 cells; resolve only an exact visible ID.
+            let rank = if ids.get(anchor.rank) == Some(&anchor.id) { Some(anchor.rank) } else { ids.iter().position(|id| *id == anchor.id) };
+            let offset = rank
+                .and_then(|i| cells.get(i))
+                .filter(|r| r.is_finite() && anchor.y.is_finite() && limit.is_finite())
+                .map(|r| (f64::from(r.top()) - anchor.y).clamp(0.0, f64::from(limit)) as f32);
+            if offset.is_none() {
+                crate::contact_sheet::anchor_unavailable(app);
+            }
+            (offset, false)
+        }
+    }
+}
+
+/// A pinned header is painted over the scrolling photos, clipped by the next
+/// group's header. Its exact occupied screen pixels cannot witness an anchor.
+fn sticky_contact_header<'a>(headers: &[Rect], runs: &'a [DateRun], viewport: Rect, area: Rect) -> Option<(&'a DateRun, Rect)> {
+    let g = headers.partition_point(|h| h.top() <= viewport.top()).checked_sub(1)?;
+    let head = headers.get(g)?;
+    let run = runs.get(g)?;
+    if head.top() >= viewport.top() {
+        return None;
+    }
+    let next_top = headers.get(g + 1).map(|h| h.top()).unwrap_or(f32::INFINITY);
+    let y = viewport.top().min(next_top - HEADER_H);
+    let hr = Rect::from_min_size(pos2(0.0, y), vec2(area.width(), HEADER_H)).translate(area.min.to_vec2());
+    Some((run, hr))
+}
+
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
@@ -435,6 +472,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    crate::contact_sheet::begin_grid(app, ui, generation, &ids);
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
     let target = app.ui.thumb_size;
@@ -484,7 +522,18 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let seen_key = egui::Id::unique("grid-active-seen");
     let (was_seen, settle_until) = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(seen_key)).unwrap_or((false, 0.0));
     let was_in_view = was_seen || ui.ctx().input(|i| i.time) < settle_until;
+    // Keep the usual Seen record current even when a one-shot Review return
+    // wins this pass; the next ordinary selection/order change still follows.
     let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
+    // A wheel or page input on this viewport is already an explicit choice.
+    // Resolve it before the pending anchor can consume the first live pass.
+    let scroll_rect = ui.available_rect_before_wrap();
+    crate::widgets::register(ui, "grid:scroll", scroll_rect);
+    let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
+    let limit = (total_h - scroll_rect.height()).max(0.0);
+    let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, wheel != egui::Vec2::ZERO || !pages.is_empty());
+    let returned = restore_offset.is_some() || user_won;
+    let follow = if returned { Follow::Stay } else { follow };
     let active_cell = match follow {
         Follow::Stay => None,
         Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
@@ -498,17 +547,17 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut active_seen = false;
     let mut visible_ids = HashSet::new();
     let mut visited = 0u64;
-    // a wheel notch scrolls a third of the grid's height
-    let scroll_rect = ui.available_rect_before_wrap();
-    crate::widgets::register(ui, "grid:scroll", scroll_rect);
-    let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
     let mut scroll_area = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF);
-    if follow == Follow::NewOrder {
+    if let Some(offset) = restore_offset {
+        // Set an explicit offset before layout. A delta/scroll_to_rect could
+        // preserve an old animated target or choose a different alignment.
+        scroll_area = scroll_area.vertical_scroll_offset(offset);
+    } else if user_won || follow == Follow::NewOrder {
         // A previous glide targets rectangles in the old order. If the new active
         // cell is already visible, egui's scroll_to_rect produces zero delta and
         // leaves that old animation running. Cancel its target at the last painted
-        // offset before asking the new layout to follow the active photo.
-        let limit = (total_h - scroll_rect.height()).max(0.0);
+        // offset before applying the user's wheel/pages or asking the new
+        // layout to follow the active photo.
         scroll_area = scroll_area.vertical_scroll_offset(app.grid_scroll.unwrap_or(0.0).clamp(0.0, limit));
     }
     scroll_area.show_viewport(ui, |ui, viewport| {
@@ -526,6 +575,13 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else if to_top {
             ui.scroll_to_rect(Rect::from_min_size(origin, vec2(1.0, 1.0)), Some(egui::Align::Min));
         }
+        // The sticky date header is painted on top of the cells. Reuse its
+        // actual geometry for the anchor clip so a completely covered cell is
+        // not mistaken for a photograph the user could see.
+        let sticky = sticky_contact_header(&lay.headers, &runs, viewport, area);
+        let mut painted_clip = ui.clip_rect().intersect(viewport.translate(origin.to_vec2()));
+        painted_clip.min.y = sticky.map_or(painted_clip.min.y, |(_, hr)| painted_clip.min.y.max(hr.bottom()));
+        let record_live = host::live(ui);
         // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
         for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
@@ -540,6 +596,11 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let onscreen = rect.intersects(viewport);
                 active_seen |= onscreen && Some(id) == active;
                 cell(app, ui, id, r, CellView { square, onscreen, ppp, stack: stacks.get(&id).copied() });
+                // Any registered prefetch-only card is not a painted anchor.
+                let painted = record_live && r.intersect(painted_clip).is_positive() && app.session.catalog.photo(id).is_some();
+                if painted {
+                    crate::contact_sheet::record_cell(app, id, i, f64::from(rect.top()) - f64::from(viewport.top()), true);
+                }
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -553,23 +614,17 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 group_header(app, ui, run, &ids, hr.translate(origin.to_vec2()), false, generation);
             }
         }
-        let sticky = lay.headers.partition_point(|h| h.top() <= viewport.top()).checked_sub(1);
-        if let Some(g) = sticky
-            && let Some(head) = lay.headers.get(g)
-            && head.top() < viewport.top()
-            && let Some(run) = runs.get(g)
-        {
-            // pushed up by the next header as it arrives
-            let next_top = lay.headers.get(g + 1).map(|h| h.top()).unwrap_or(f32::INFINITY);
-            let y = viewport.top().min(next_top - HEADER_H);
-            let hr = Rect::from_min_size(pos2(0.0, y), vec2(area.width(), HEADER_H)).translate(origin.to_vec2());
+        if let Some((run, hr)) = sticky {
             group_header(app, ui, run, &ids, hr, true, generation);
         }
     });
     // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
     // for and may still be gliding (`SCROLL_SETTLE`)
     let now = ui.ctx().input(|i| i.time);
-    let settled = if scroll_to.is_some() {
+    let settled = if returned {
+        // Do not carry an obsolete active-follow glide into the next reorder.
+        (active_seen, 0.0)
+    } else if scroll_to.is_some() {
         (true, now + SCROLL_SETTLE)
     } else if to_top {
         (false, 0.0)

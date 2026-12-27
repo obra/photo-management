@@ -489,6 +489,7 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            self.contact_sheet = Default::default();
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
             self.ui.crop_aspect_picked.clear();
             // The control queue may have already set an area on the new library.
@@ -567,6 +568,7 @@ impl LightcraftApp {
             gestures: self.completion_gestures(ctx, self.layout_epoch.wrapping_add(1), self.ui_passes.wrapping_add(1)),
             notice: panels::notices::capture_completion(self),
             cull: panels::cull::capture_presentation(self),
+            contact_sheet: crate::contact_sheet::capture(self),
             library: panels::library_problem::capture_completion(self),
             client_edits: false,
             client_pastes: 0,
@@ -590,6 +592,9 @@ impl LightcraftApp {
         // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
         self.renderer.frame_drawn();
         panels::cull::apply_presentation(self, ctx, body.cull, body.hidden);
+        if body.viewport == egui::ViewportId::ROOT {
+            crate::contact_sheet::complete(self, ctx, body.contact_sheet, body.hidden);
+        }
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
         self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
@@ -687,6 +692,7 @@ impl LightcraftApp {
         self.selection_changes();
         let ctx = ui.ctx().clone();
         let t0 = monotonic_ms();
+        crate::contact_sheet::begin_draw(self);
         panels::notices::begin_draw(self);
         panels::library_problem::begin_draw(self);
         // A command or shortcut drawn before this can create the window after `ui_pass`; catch it

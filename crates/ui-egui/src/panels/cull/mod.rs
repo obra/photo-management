@@ -288,6 +288,8 @@ pub(crate) fn target(app: &LightcraftApp) -> Option<Target> {
 pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     // Starting from an existing open source may resume its place. A restart is
     // explicit, not implied by merely returning to the lens.
+    let from_grid = app.ui.view.is_grid();
+    let place = crate::contact_sheet::entry(app);
     let old = app.session.cull_run.as_ref().map(|r| r.serial);
     let mut params = if p.is_object() { p.clone() } else { json!({}) };
     params["observedOnly"] = json!(true);
@@ -301,6 +303,9 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     app.ui.view = ViewMode::Cull;
     app.ui.fullscreen = false;
     app.ui.tool.clear();
+    if from_grid {
+        crate::contact_sheet::entered(app, place);
+    }
     Ok(response)
 }
 
@@ -516,6 +521,7 @@ pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
 pub(crate) fn back(app: &mut LightcraftApp) {
     app.cull_view.armed = None;
     if matches!(app.cull_view.mode, Mode::Stage | Mode::Start | Mode::End | Mode::Backlog) {
+        crate::contact_sheet::queue_return(app);
         clear_route_input(app);
         app.ui.view = app.ui.grid();
         app.cull_view.textures.clear();

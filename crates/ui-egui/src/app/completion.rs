@@ -29,6 +29,7 @@ pub(super) struct Snapshot {
     pub gestures: GestureFacts,
     pub notice: panels::notices::PromptCompletion,
     pub cull: panels::cull::Presentation,
+    pub contact_sheet: Option<crate::contact_sheet::Presentation>,
     pub library: panels::library_problem::LibraryCompletion,
     /// The pass carried a client's batch that may edit text (#2551).
     pub client_edits: bool,

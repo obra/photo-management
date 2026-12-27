@@ -178,17 +178,35 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
         app.cull_view.armed = None;
         return true;
     }
+    // Cull owns the application's shortcut layer before the ordinary window
+    // commands run. An unclaimed Escape arrives as the framework's Cancel
+    // intent rather than a raw key; use the same popup/focus boundary as Back
+    // elsewhere, and let the cull keymap decide what it means.
+    let popup = crate::shortcuts::popup_open(app, ctx);
+    let window_cancel = !popup && craft::ui::runtime::keys::with_window_intents(ctx, false, |w| w.take(craft::ui::runtime::keys::Intent::Cancel));
+    let mut spent = false;
+    if window_cancel && let Some(rec) = craft::ui::runtime::focus::focused_rec(ctx) {
+        ctx.memory_mut(|m| m.surrender_focus(rec.stop.root));
+        ctx.request_repaint();
+        spent = crate::panels::scroll_focus::focus_by_keys(ctx);
+    }
+    let mut events = ctx.input(|i| i.events.clone());
+    let escape = |event: &egui::Event| matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, .. });
+    if popup || spent {
+        events.retain(|event| !escape(event));
+    } else if window_cancel && !events.iter().any(escape) {
+        events.push(egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    }
     if super::source_mismatch(app) {
         app.cull_view.armed = None;
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
             let _ = app.run("view.cull", json!({"sourceOnly":true,"restart":true}));
-        } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        } else if events.iter().any(escape) {
             app.cull_view.mode = Mode::Stage;
             super::back(app);
         }
         return true;
     }
-    let events = ctx.input(|i| i.events.clone());
     for event in events {
         match event {
             egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
