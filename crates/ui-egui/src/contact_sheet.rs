@@ -232,11 +232,11 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
         app.contact_sheet.pending = None;
         return Restore::UserInput;
     }
-    if let Some(pass) = &mut app.contact_sheet.pass {
-        if let Some(anchor) = p.anchor {
-            pass.attempted = true;
-            return Restore::Anchor(anchor);
-        }
+    if let Some(pass) = &mut app.contact_sheet.pass
+        && let Some(anchor) = p.anchor
+    {
+        pass.attempted = true;
+        return Restore::Anchor(anchor);
     }
     Restore::Deferred
 }

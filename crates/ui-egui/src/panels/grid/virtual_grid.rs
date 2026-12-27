@@ -738,6 +738,94 @@ mod tests {
         }
     }
 
+    fn scroll_review_grid_away(h: &mut Headless, t: Duration, view: ViewMode, active: PhotoId) {
+        let initial_y = h.app.grid_scroll.unwrap();
+        let center = review_grid_clip(h).center();
+        let r = h.request("ui.move", json!({"x":center.x,"y":center.y}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.scroll", json!({"dy":-1800.0,"source":"trackpad","unit":"point"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(h, t, view);
+        assert!(h.app.grid_scroll.unwrap() > initial_y + 700.0, "wheel must genuinely move well away from the selection");
+        assert!(!review_grid_contains(h, active), "overscan is not onscreen; active must be offscreen");
+    }
+
+    fn enter_review_at(
+        h: &mut Headless,
+        t: Duration,
+        expected_shown: usize,
+        staged: PhotoId,
+        selection: &lightcraft_engine::Selection,
+    ) -> serde_json::Value {
+        use crate::state::Workstation;
+        let r = h.request("ui.clickWidget", json!({"id":"lens:cull"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(t, |h| h.app.ui.workstation() == Workstation::Review && h.app.session.cull_run.is_some()));
+        let run = h.app.run("cull.state", json!({})).unwrap();
+        assert_eq!(run["shown"], expected_shown, "Review must freeze the source, not narrow it to the two selected photos");
+        assert_eq!(run["scope"], "all");
+        let go = h.app.run("cull.go", json!({"photo":staged.0,"run":run["run"],"libraryGeneration":run["libraryGeneration"]})).unwrap();
+        assert_eq!(go["photo"], staged.0);
+        assert_eq!(go["moved"], "to");
+        assert_eq!(&h.app.session.selection, selection, "review cursor is not the Library selection");
+        // A few actual Review passes ensure the grid was absent for more than
+        // one pass (the old Follow::Active on re-entry is the regression).
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == "grid:scroll"), "actual Review pass does not draw the Library grid");
+        go
+    }
+
+    fn return_review_to_grid(h: &mut Headless, t: Duration, return_by_escape: bool) {
+        if return_by_escape {
+            use crate::panels::cull::Mode;
+            // An actual Stage Escape is part of the warm round trip. Start
+            // through its real button, not a second Return that could decide.
+            if h.app.cull_view.mode == Mode::Start {
+                assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == "cull:start")));
+                let r = h.request("ui.clickWidget", json!({"id":"cull:start"}), t);
+                assert_eq!(r["ok"], true, "{r}");
+            }
+            assert!(
+                h.step_until(t, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")),
+                "actual Stage is painted"
+            );
+            let r = h.request("ui.key", json!({"key":"Escape"}), t);
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            let r = h.request("ui.clickWidget", json!({"id":"lens:grid"}), t);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+    }
+
+    fn assert_review_run_and_library_state(h: &mut Headless, library: &serde_json::Value, go: &serde_json::Value) {
+        let after_state = h.app.run("library.state", json!({})).unwrap();
+        for key in ["source", "libraryFolder", "filter", "sort", "selection", "visibleCount", "undo", "redo"] {
+            assert_eq!(after_state[key], library[key], "Review return changed {key}");
+        }
+        let after_run = h.app.run("cull.state", json!({})).unwrap();
+        for key in ["run", "photo", "place", "scope", "shown"] {
+            assert_eq!(after_run[key], go[key], "Review return changed frozen run {key}");
+        }
+        for key in ["picked", "rejected", "skipped"] {
+            assert_eq!(after_run["counts"][key], go["counts"][key], "navigation changed decision count {key}");
+        }
+    }
+
+    fn assert_review_anchor_stays_idle(h: &mut Headless, ids: &[PhotoId], before: (PhotoId, f32)) {
+        let builds = h.app.caches.grid_stats.layout_builds;
+        let visits = h.app.caches.grid_stats.cells_visited;
+        for _ in 0..6 {
+            h.step();
+        }
+        assert_eq!(h.app.caches.grid_stats.layout_builds, builds, "settled return must not rebuild the layout");
+        assert!(h.app.caches.grid_stats.cells_visited - visits < 1500, "settled return visits only viewport sections");
+        let idle = painted_review_anchor(h, ids);
+        assert_eq!(idle.0, before.0, "anchor changed after the first returned paint");
+        assert!((idle.1 - before.1).abs() <= 1.0, "anchor drifted on idle frames: {idle:?}");
+    }
+
     fn virtual_review_round_trip(view: ViewMode, return_by_escape: bool) {
         use crate::state::Workstation;
         use lightcraft_catalog::{ColorLabel, Flag};
@@ -776,87 +864,27 @@ mod tests {
         assert_eq!(h.app.session.selection.ids.as_slice(), &[active, ids[ids.len() / 2 + 1]]);
         let selection = h.app.session.selection.clone();
         assert!(review_grid_contains(&h, active), "the selected card must initially be genuinely painted");
-        let initial_y = h.app.grid_scroll.unwrap();
-        let center = review_grid_clip(&h).center();
-        let r = h.request("ui.move", json!({"x":center.x,"y":center.y}), t);
-        assert_eq!(r["ok"], true, "{r}");
-        let r = h.request("ui.scroll", json!({"dy":-1800.0,"source":"trackpad","unit":"point"}), t);
-        assert_eq!(r["ok"], true, "{r}");
-        settle_review_grid(&mut h, t, view);
-        assert!(h.app.grid_scroll.unwrap() > initial_y + 700.0, "wheel must genuinely move well away from the selection");
-        assert!(!review_grid_contains(&h, active), "overscan is not onscreen; active must be offscreen");
+        scroll_review_grid_away(&mut h, t, view, active);
         let before = painted_review_anchor(&h, &ids);
         let clip_before = review_grid_clip(&h);
         assert_eq!(h.app.session.selection, selection, "wheel must preserve the ordered selection and active ID");
         let marks = review_marks(&h);
         let library = h.app.run("library.state", json!({})).unwrap();
 
-        let r = h.request("ui.clickWidget", json!({"id":"lens:cull"}), t);
-        assert_eq!(r["ok"], true, "{r}");
-        assert!(h.step_until(t, |h| h.app.ui.workstation() == Workstation::Review && h.app.session.cull_run.is_some()));
-        let run = h.app.run("cull.state", json!({})).unwrap();
-        assert_eq!(run["shown"], ids.len(), "Review must freeze the source, not narrow it to the two selected photos");
-        assert_eq!(run["scope"], "all");
-        let go = h.app.run("cull.go", json!({"photo":staged.0,"run":run["run"],"libraryGeneration":run["libraryGeneration"]})).unwrap();
-        assert_eq!(go["photo"], staged.0);
-        assert_eq!(go["moved"], "to");
-        assert_eq!(h.app.session.selection, selection, "review cursor is not the Library selection");
-        // A few actual Review passes ensure the grid was absent for more than
-        // one pass (the old Follow::Active on re-entry is the regression).
-        for _ in 0..4 {
-            h.step();
-        }
-        assert!(!h.app.widgets.iter().any(|(id, _)| id == "grid:scroll"), "actual Review pass does not draw the Library grid");
-        if return_by_escape {
-            use crate::panels::cull::Mode;
-            // An actual Stage Escape is part of the warm round trip. Start
-            // through its real button, not a second Return that could decide.
-            if h.app.cull_view.mode == Mode::Start {
-                assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == "cull:start")));
-                let r = h.request("ui.clickWidget", json!({"id":"cull:start"}), t);
-                assert_eq!(r["ok"], true, "{r}");
-            }
-            assert!(
-                h.step_until(t, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")),
-                "actual Stage is painted"
-            );
-            let r = h.request("ui.key", json!({"key":"Escape"}), t);
-            assert_eq!(r["ok"], true, "{r}");
-        } else {
-            let r = h.request("ui.clickWidget", json!({"id":"lens:grid"}), t);
-            assert_eq!(r["ok"], true, "{r}");
-        }
+        let go = enter_review_at(&mut h, t, ids.len(), staged, &selection);
+        return_review_to_grid(&mut h, t, return_by_escape);
         settle_review_grid(&mut h, t, view);
         assert_eq!(h.app.ui.workstation(), Workstation::Library);
         assert_eq!(h.app.session.selection, selection);
         assert_eq!(h.app.session.visible_shared().1.as_ref(), ids.as_ref());
-        let after_state = h.app.run("library.state", json!({})).unwrap();
-        for key in ["source", "libraryFolder", "filter", "sort", "selection", "visibleCount", "undo", "redo"] {
-            assert_eq!(after_state[key], library[key], "Review return changed {key}");
-        }
-        let after_run = h.app.run("cull.state", json!({})).unwrap();
-        for key in ["run", "photo", "place", "scope", "shown"] {
-            assert_eq!(after_run[key], go[key], "Review return changed frozen run {key}");
-        }
-        for key in ["picked", "rejected", "skipped"] {
-            assert_eq!(after_run["counts"][key], go["counts"][key], "navigation changed decision count {key}");
-        }
+        assert_review_run_and_library_state(&mut h, &library, &go);
         assert_eq!(review_marks(&h), marks, "navigation cannot change any physical flag, rating or label");
         assert!((review_grid_clip(&h).size() - clip_before.size()).length() <= 1.0, "same window and grid geometry");
         let after = painted_review_anchor(&h, &ids);
         assert_eq!(after.0, before.0, "return jumped from {before:?} to {after:?}, active={active:?}, view={view:?}");
         assert!((after.1 - before.1).abs() <= 1.0, "return displaced anchor {before:?} → {after:?}");
         assert!(!review_grid_contains(&h, active), "return cannot follow the offscreen selection");
-        let builds = h.app.caches.grid_stats.layout_builds;
-        let visits = h.app.caches.grid_stats.cells_visited;
-        for _ in 0..6 {
-            h.step();
-        }
-        assert_eq!(h.app.caches.grid_stats.layout_builds, builds, "settled return must not rebuild the layout");
-        assert!(h.app.caches.grid_stats.cells_visited - visits < 1500, "settled return visits only viewport sections");
-        let idle = painted_review_anchor(&h, &ids);
-        assert_eq!(idle.0, before.0, "anchor changed after the first returned paint");
-        assert!((idle.1 - before.1).abs() <= 1.0, "anchor drifted on idle frames: {idle:?}");
+        assert_review_anchor_stays_idle(&mut h, &ids, before);
     }
 
     #[test]
