@@ -1209,7 +1209,7 @@ mod native {
             h.step();
             h.app.archive_ui.tab = Tab::Backups;
             h.app.archive_ui.directory = backup.to_string_lossy().into_owned();
-            h.app.archive_ui.point = point;
+            h.app.archive_ui.point = point.clone();
             h.app.archive_ui.point_external = true;
             h.step();
             h.step();
@@ -1228,7 +1228,41 @@ mod native {
             assert!(h.app.archive_ui.point.is_empty() && h.app.archive_ui.point_result.is_none() && !h.app.archive_ui.restore_confirm);
             assert!(h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point: 1")));
 
+            // An unsuccessful new restore must not present the prior receipt as
+            // this attempt's result. This fails during preflight, before changing
+            // the library generation (so follow() cannot accidentally save us).
+            let run_point_command = |h: &mut Headless, id, params: Value| {
+                let mut state = std::mem::take(&mut h.app.archive_ui);
+                state.command(&mut h.app, id, params, Slot::Point);
+                h.app.archive_ui = state;
+            };
+            let restored_generation = h.app.session.library_generation();
+            run_point_command(
+                &mut h,
+                "library.restoreBackup",
+                json!({"directory":tmp.path().join("nonexistent-backup"),"point":point,"confirm":true}),
+            );
+            h.step();
+            h.step();
+            assert_eq!(h.app.session.library_generation(), restored_generation);
+            assert!(h.app.archive_ui.error.is_some());
+            assert!(h.app.archive_ui.restore_receipt.is_none());
+            assert!(!h.painted_text().iter().any(|line| line.contains("Retired pending automatic XMP requests from this point")));
+
+            // Starting a new point verification likewise dismisses an older
+            // success receipt even if the point cannot be opened.
+            let restore = json!({"directory":backup,"point":point,"confirm":true});
+            run_point_command(&mut h, "library.restoreBackup", restore.clone());
+            assert!(h.app.archive_ui.restore_receipt.is_some());
+            let restored_generation = h.app.session.library_generation();
+            run_point_command(&mut h, "library.verifyBackup", json!({"directory":backup,"point":"nonexistent-point.seg"}));
+            assert_eq!(h.app.session.library_generation(), restored_generation);
+            assert!(h.app.archive_ui.error.is_some());
+            assert!(h.app.archive_ui.restore_receipt.is_none());
+
             // A later unrelated library generation must not inherit a successful receipt.
+            run_point_command(&mut h, "library.restoreBackup", restore);
+            assert!(h.app.archive_ui.restore_receipt.is_some());
             h.app.session.open_library(tmp.path().join("unrelated"), false).unwrap();
             h.step();
             h.step();
