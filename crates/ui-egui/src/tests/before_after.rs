@@ -628,9 +628,14 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
     app.ui.before_after = BeforeAfter::Split;
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     h.step();
+    // The Develop source header also paints the filename, independently of the canvas error.
+    let is_long_error = |text: &str| {
+        let text = text.replace('\n', " ");
+        text.starts_with("can't read D:/Photos/2026/Trips/") && text.contains("IMG_20260101_123456")
+    };
     let error_shape = |h: &Headless| {
         h.view.shapes.iter().find_map(|c| match &c.shape {
-            egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => Some(t.visual_bounding_rect()),
+            egui::epaint::Shape::Text(t) if is_long_error(t.galley.text()) => Some(t.visual_bounding_rect()),
             _ => None,
         })
     };
@@ -650,7 +655,7 @@ fn a_long_error_stays_on_the_after_side_of_a_wipe() {
         .shapes
         .iter()
         .filter_map(|c| match &c.shape {
-            egui::epaint::Shape::Text(t) if t.galley.text().replace('\n', " ").contains("IMG_20260101_123456") => {
+            egui::epaint::Shape::Text(t) if is_long_error(t.galley.text()) => {
                 Some((c.clip_rect, t.pos, t.galley.job.wrap.max_width, t.galley.rows.len(), t.galley.rect, t.visual_bounding_rect()))
             }
             _ => None,

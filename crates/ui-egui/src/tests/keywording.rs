@@ -949,7 +949,10 @@ fn offers_never_cover_the_box() {
         // window. Reveal it with the same Add Keywords shortcut a photographer can use, then
         // still require a genuine, visible pointer target before typing. Never click offscreen.
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, height));
-        if !window.contains_rect(rect(&h, "field:keyword")) {
+        let field = rect(&h, "field:keyword");
+        if !window.contains_rect(field)
+            || !crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "field:keyword"), field.center())
+        {
             ask(&mut h, "ui.key", json!({"key": "K", "cmd": true}));
             assert!(crate::panels::keywording::field_focused(&h.view.ctx), "{height}: Add Keywords focuses the box");
         }

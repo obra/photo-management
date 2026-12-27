@@ -1106,7 +1106,7 @@ fn remove_spots_by_pointer_and_keyboard() {
     let sp = spots(&h)[0].clone();
     assert!((sp.points[0].x - 0.4).abs() < 0.01 && (sp.points[0].y - 0.6).abs() < 0.01, "{:?}", sp.points);
     assert_eq!(sp.source_offset, src);
-    // drag its source to a fixed place
+    // Drag its source to a fixed place, including the first small movement before the drag threshold.
     let o = sp.source_offset.unwrap();
     let (sx, sy) = (sp.points[0].x + o.x, sp.points[0].y + o.y);
     pointer(
@@ -1115,7 +1115,7 @@ fn remove_spots_by_pointer_and_keyboard() {
     );
     let sp = spots(&h)[0].clone();
     let o = sp.source_offset.unwrap();
-    assert!((sp.points[0].x + o.x - 0.5).abs() < 0.01 && (sp.points[0].y + o.y - 0.8).abs() < 0.01, "{o:?}");
+    assert!((sp.points[0].x + o.x - 0.5).abs() < 0.001 && (sp.points[0].y + o.y - 0.8).abs() < 0.001, "{o:?}");
     // ⌫ deletes the selected spot, not the photo
     let photos = h.app.session.visible_cloned().len();
     h.request("ui.key", json!({"key": "delete"}), T);

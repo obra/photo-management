@@ -107,7 +107,14 @@ fn saved_keymap_remapping_unbinding_and_reassignment_win() {
     assert_eq!(ratings(&app).unwrap(), [0, 2, 5]);
     assert_eq!(app.ui.brush_size, brush);
     frame(&mut app, &ctx, Some(Key::F2), None);
-    assert!(app.ui.brush_size > brush, "remapped brush command keeps its meaning");
+    assert_eq!(app.ui.brush_size, brush, "the parked Develop brush has no effect in Library");
+    app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(app.ui.workstation(), crate::state::Workstation::Develop);
+    frame(&mut app, &ctx, Some(Key::F2), None);
+    assert!(app.ui.brush_size > brush, "remapped brush command keeps its meaning in Develop");
+    assert_eq!(ratings(&app).unwrap(), [0, 2, 5]);
+    app.run("lens.grid", json!({})).unwrap();
+    assert!(app.ui.view.is_grid());
     super::reset(&mut app.ui.settings.keymap, "brush.smaller").unwrap();
     super::assign(&mut app.ui.settings.keymap, "photo.pick", Some("[")).unwrap();
     frame(&mut app, &ctx, Some(Key::OpenBracket), None);
