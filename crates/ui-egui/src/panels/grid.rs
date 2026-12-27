@@ -968,7 +968,6 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
 /// "September 2026, 1–18 · 5 photos"). Clicking it selects the group (Cmd/Shift: adds to the
 /// selection).
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool, generation: u64) {
-    let t = Tokens::get(ui.ctx());
     // the header's name is the text it shows (date, then count), so Voice Control's "click Sunday" finds it
     let label = crate::i18n::date_group_label(&run.key, false);
     let n = run.count;
@@ -984,7 +983,42 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
     if !pinned && let Some(resp) = &resp {
         crate::widgets::register_response(format!("group:{}", if run.key.is_empty() { "unknown" } else { &run.key }), r, resp);
     }
-    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
+    paint_group_heading(
+        app,
+        ui,
+        r,
+        GroupHeadingPaint { label, count, select, action, editorial, pinned, hovered: resp.as_ref().is_some_and(|resp| resp.hovered()) },
+    );
+    if app.session.view_updating() {
+        return;
+    }
+    if cull.is_some_and(|resp| resp.clicked()) {
+        let group = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
+        if !group.is_empty() {
+            let _ = app.run("view.cull", json!({"ids":group,"name":crate::i18n::date_group_label(&run.key,false)}));
+        }
+    } else if resp.is_some_and(|resp| resp.clicked()) {
+        let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
+        let m = ui.input(|i| i.modifiers);
+        let mode = if m.command || m.shift { "add" } else { "replace" };
+        let _ = app.run("library.select", json!({"ids": group, "mode": mode}));
+    }
+}
+
+/// Paint only: independent of selection and Cull press routing.
+struct GroupHeadingPaint {
+    label: String,
+    count: String,
+    select: Rect,
+    action: Rect,
+    editorial: bool,
+    pinned: bool,
+    hovered: bool,
+}
+
+fn paint_group_heading(app: &LightcraftApp, ui: &egui::Ui, r: Rect, paint: GroupHeadingPaint) {
+    let GroupHeadingPaint { label, count, select, action, editorial, pinned, hovered } = paint;
+    let t = Tokens::get(ui.ctx());
     let p = ui.painter();
     if pinned {
         p.rect_filled(r, 0.0, crate::theme::ShellPalette::current(ui.ctx()).background);
@@ -1011,20 +1045,6 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
         Tokens::role(ui, TypeRole::Label),
         t.accent,
     );
-    if app.session.view_updating() {
-        return;
-    }
-    if cull.is_some_and(|resp| resp.clicked()) {
-        let group = eligible_stop_frames(app, &ids[run.start..(run.start + run.count).min(ids.len())]);
-        if !group.is_empty() {
-            let _ = app.run("view.cull", json!({"ids":group,"name":crate::i18n::date_group_label(&run.key,false)}));
-        }
-    } else if resp.is_some_and(|resp| resp.clicked()) {
-        let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
-        let m = ui.input(|i| i.modifiers);
-        let mode = if m.command || m.shift { "add" } else { "replace" };
-        let _ = app.run("library.select", json!({"ids": group, "mode": mode}));
-    }
 }
 
 /// A large-grid section is only part of a date run. Never caption a partial count as

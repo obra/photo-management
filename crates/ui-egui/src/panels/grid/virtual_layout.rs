@@ -56,7 +56,7 @@ impl Sections {
             .map(|start| {
                 let n = (ids.len() - start).min(SECTION);
                 let rows = (n as f64 / per_row).ceil();
-                let height = (rows * (target + gap + if key.square { 0.0 } else { super::CAPTION_H })
+                let height = (rows * (target + gap + if key.square { 0.0 } else { f64::from(super::CAPTION_H) })
                     + if key.date.is_some() && key.by != GroupBy::None { 48.0 } else { 4.0 })
                 .max(1.0);
                 Part { height, measured: None, used: 0 }

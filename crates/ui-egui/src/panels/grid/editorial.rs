@@ -226,7 +226,7 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if idx.as_ref().is_none_or(|i| i.generation != generation || !Arc::ptr_eq(&i.ids, &ids) || i.date != date || !i.scope.matches(&app.session)) {
         *idx = Some(Index::new(&app.session, generation, ids, date));
     }
-    let i = idx.as_mut().unwrap();
+    let Some(i) = idx.as_mut() else { return };
     if host::live(ui) && !ui.ctx().will_discard() {
         i.advance(&app.session);
     }
