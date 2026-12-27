@@ -515,3 +515,21 @@ fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
     assert_eq!(h.app.ui.workstation(), Workstation::Develop);
     assert_eq!(h.app.ui.right, RightPanel::Crop, "F8 restores the exact hidden tool");
 }
+
+#[test]
+fn workspace_shell_palette_contrast() {
+    use crate::theme::{ShellPalette, ThemeKind};
+    use craft::theme::{Rgba, contrast_ratio};
+    let contrast = |ink: egui::Color32, bg: egui::Color32| contrast_ratio(Rgba::from(ink), Rgba::from(bg));
+    for kind in ThemeKind::ALL {
+        let p = ShellPalette::for_kind(kind);
+        for bg in [p.background,p.chrome,p.field,p.control,p.hover,p.pressed,p.selected] {
+            assert!(contrast(p.text,bg)>=4.5,"{kind:?} text against {bg:?}");
+            assert!(contrast(p.muted,bg)>=4.5,"{kind:?} muted against {bg:?}");
+            assert!(contrast(p.focus,bg)>=3.0,"{kind:?} focus against {bg:?}");
+            assert!(contrast(p.edge,bg)>=3.0,"{kind:?} edge against {bg:?}");
+        }
+        assert!(contrast(p.active,p.selected)>=4.5);
+        assert!(contrast(p.on_accent,p.accent)>=4.5);
+    }
+}
