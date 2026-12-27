@@ -170,8 +170,7 @@ mod tests {
     use super::*;
     use lightcraft_catalog::{Op, Photo, Source};
 
-    #[test]
-    fn destination_index_advances_in_bounded_slices_and_keeps_the_first_exact_shown_rank() {
+    fn date_index_fixture() -> (Session, Arc<[PhotoId]>) {
         let mut session = Session::new();
         // Deliberately use an interleaved display order, like a hand-made
         // stack can produce: first appearance, not sorted date arithmetic.
@@ -204,7 +203,12 @@ mod tests {
             ops.push(Op::AddPhoto { photo: Box::new(p) });
         }
         session.commit("Date index metadata fixture", Op::Batch { ops }).unwrap();
-        let ids: Arc<[PhotoId]> = visible.into();
+        (session, visible.into())
+    }
+
+    #[test]
+    fn destination_index_advances_in_bounded_slices_and_keeps_the_first_exact_shown_rank() {
+        let (mut session, ids) = date_index_fixture();
         let mut index = Index::new(&session, ViewMode::PhotoGrid, 0, 0, ids.clone(), SortKey::CaptureDate);
         assert_eq!(index.at, 0);
         assert!(index.rows.is_empty(), "constructing an index does not read metadata");
