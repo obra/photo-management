@@ -725,3 +725,157 @@ fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
         assert!(hit.interact_rect.height() >= rect.height() - 1.0, "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
     }
 }
+
+/// Two close authored capture sequences, represented by the same-folder
+/// temporal facts the splitter sees, never by a manually joined stack.
+fn nearby_photos(tag: &str, n: usize) -> (SyntheticLibrary, crate::LightcraftApp, Vec<lightcraft_catalog::PhotoId>) {
+    let lib = SyntheticLibrary::with_photos(tag, n);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for (index, &id) in ids.iter().enumerate() {
+        let ms = if index < 3 { index * 100 } else { 1421 + (index - 3) * 100 };
+        let captured = format!("2026-01-01T10:00:{:02}.{:03}", ms / 1000, ms % 1000);
+        app.session.catalog.apply(lightcraft_catalog::Op::SetCaptured { id, captured: Some(captured) }).unwrap();
+    }
+    (lib, app, ids)
+}
+
+#[test]
+fn inferred_cull_discloses_actual_reject_scope_at_desktop_widths() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let (lib, mut app, ids) = nearby_photos("cull-inferred-scope", 7);
+    app.session.catalog.apply(Op::SetFlag { id: ids[0], flag: Flag::Pick }).unwrap();
+    app.session.catalog.apply(Op::SetFlag { id: ids[1], flag: Flag::Reject }).unwrap();
+    // An unlinked RAW/JPEG exposure must not be counted as an implicit
+    // rejection. The seventh ordinary photo is outside this frozen run.
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpg = app.session.catalog.alloc_photo_id();
+    for (id, name, format, kind) in [(raw, "Protected.NEF", "NEF", MediaKind::Raw), (jpg, "Protected.JPG", "JPEG", MediaKind::Image)] {
+        let path = lib.paths()[0].parent().unwrap().join(name);
+        let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, name, format, 64, 48, "2026-01-01T10:00:01.900");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T10:00:01.900".into());
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    assert!(!app.session.catalog.settings().pairs);
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap(); // no fabricated decision-quality image
+    }
+    let mut scope = ids[..6].to_vec();
+    scope.extend([raw, jpg]);
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":scope})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.run().stops().why(0), lightcraft_cull::stops::Why::Burst);
+    let plan = cull.plan(&h.app.session.catalog).unwrap();
+    assert!(plan.was_rejected);
+    assert_eq!(plan.reject, ids[2..6].iter().map(|id| id.0).collect::<Vec<_>>());
+    assert!(plan.left_out.contains(&raw.0) && plan.left_out.contains(&ids[6].0));
+    assert_eq!(plan.also_kept, vec![ids[0].0]);
+    for (w, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
+        h.size = egui::vec2(w, height);
+        for _ in 0..4 {
+            h.step();
+        }
+        let text = h.painted_text();
+        assert!(text.iter().any(|s| s == "Inferred time group"), "{text:?}");
+        assert!(text.iter().any(|s| s.contains("Keep + reject 4")), "{text:?}");
+        access_text(&h, "not a verified shutter burst");
+        let (_, keep) = access_node(&h, "cull:keep");
+        let label = keep.label().unwrap_or("");
+        assert!(label.contains("previously rejected") && label.contains("reject 4 other shown undecided exposures"), "{label}");
+        assert!(keep.supports_action(egui::accesskit::Action::Focus) && keep.supports_action(egui::accesskit::Action::Click));
+        for widget in ["cull:keep", "cull:skip", "cull:more"] {
+            let rect = crate::control::widget_rect(&h.app, widget).unwrap();
+            assert!(
+                rect.is_positive() && rect.right() <= w && rect.bottom() <= height && rect.top() >= h.app.canvas_rect.unwrap().bottom(),
+                "{widget} {rect:?}"
+            );
+        }
+    }
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);
+    assert!(h.app.cull_view.armed.is_some(), "unread Keep must still arm, not decide");
+    assert_eq!(h.app.session.catalog.photo(ids[0]).unwrap().flag, Flag::Pick);
+    assert_eq!(h.app.session.catalog.photo(ids[1]).unwrap().flag, Flag::Reject);
+    assert!(ids[2..].iter().chain([&raw, &jpg]).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn inferred_group_split_is_an_exact_structural_action_and_undoable() {
+    let (lib, app, ids) = nearby_photos("cull-inferred-split", 6);
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[3]}));
+    let old = super::target(&h.app).unwrap();
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[0]}));
+    super::split_before_frame(&mut h.app, old); // stale staged target must not split
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().counts().stops, 1);
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
+    h.step();
+    assert!(crate::control::widget_hit(&h.app, "cull:split-before-frame").is_none(), "no split before the first shown frame");
+    key(&mut h, "Escape");
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[3]}));
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);
+    assert!(h.app.cull_view.armed.is_some());
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT)["ok"], true);
+    h.step();
+    assert!(h.painted_text().iter().any(|s| s == "Split before this frame"));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:split-before-frame"}), TIMEOUT)["ok"], true);
+    h.step();
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.staged(), Some(ids[3].0));
+    assert_eq!(cull.run().counts().stops, 2);
+    assert_eq!(cull.plan(&h.app.session.catalog).unwrap().reject.len(), 2);
+    assert!(h.app.cull_view.armed.is_none(), "split disarms the older Keep");
+    assert!(h.painted_text().iter().any(|s| s.contains("Keep + reject 2")));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    key(&mut h, "Backspace");
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.run().counts().stops, 1);
+    assert_eq!(cull.staged(), Some(ids[3].0));
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn bracket_and_single_cull_do_not_claim_implicit_rejections() {
+    use lightcraft_catalog::Op;
+    let (_lib, mut app, ids) = nearby_photos("cull-keep-bracket-count", 3);
+    for (id, bias) in ids.iter().copied().zip([-1.0, 0.0, 1.0]) {
+        let mut meta = app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.exposure_bias = Some(bias);
+        app.session.catalog.apply(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    let mut h = Headless::new(app, [1100.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    h.step();
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.run().stops().why(0), lightcraft_cull::stops::Why::Bracket);
+    assert_eq!(cull.plan(&h.app.session.catalog).unwrap().exposures.len(), 2);
+    let (_, keep) = access_node(&h, "cull:keep");
+    assert!(keep.label().is_some_and(|s| s.contains("2 other shown undecided bracket exposures") && !s.contains("reject")));
+    assert!(h.painted_text().iter().any(|s| s.starts_with("Keep bracket")));
+    assert!(!h.painted_text().iter().any(|s| s.contains("Inferred time group") || s.contains("Keep + reject")));
+
+    let singleton = SyntheticLibrary::new("cull-keep-single-count");
+    let mut h = Headless::new(singleton.app(), [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({})).unwrap();
+    key(&mut h, "Enter");
+    h.step();
+    let (_, keep) = access_node(&h, "cull:keep");
+    assert!(keep.label().is_some_and(|s| s.contains("Keep selected exposure") && !s.contains("reject")));
+    assert!(!h.painted_text().iter().any(|s| s.contains("Inferred time group") || s.contains("Keep + reject")));
+}
