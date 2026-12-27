@@ -191,3 +191,33 @@ legacy/new ops, bounded decompression and crash/compatibility fixtures. No on-di
 encoding was changed. Any eventual codec requires its own format version after other
 currently planned archive safety format changes; do not reuse one version for two
 incompatible features.
+
+## Measured exact-alpha metadata inventory and Cull scale (27 Dec 2026)
+
+An alternating Linux x86-64 native CLI A/B compared the recovery-fixed
+`9caee45e2219d7c2e00077548a4071563239dc20` baseline with the borrowed-path
+inventory change at `eeeb524f524014f42f155e95de36eeffa1716119` (PR #14).
+All 100 isolated 100,000-physical-record synthetic catalog processes and 740
+command replies passed accounting oracles, with paired and matched unpaired
+layouts. Five matched rounds, eight repeats per condition (first excluded
+from warm medians): folder, volume, and flag storage grouping was 19.5–36.2%
+faster across the six conditions; every matched round improved. Absolute peak
+process RSS during storage grouping fell approximately 16–17 MiB, and
+approximate baseline-adjusted grouping overhead fell from 42–43 to 8–9 MiB.
+Catalog-open RSS itself rose about 17 MiB; a separate 18-process `/proc`
+resident-memory probe isolated the difference to clean file-backed executable
+pages. Anonymous resident memory stayed within 0.1 MiB; this was not observed
+catalog/heap growth. The cause of differing executable residency was not
+established. These are metadata-only results, not original-file I/O or
+reclaimable-space measurements.
+
+On the same optimized executable, a 250,000-physical-record mixed RAW/JPEG
+synthetic catalog passed 21/21 checks: 150,000 exposed records, 100,000 hidden
+companions, and 37,500 four-frame Cull stops. Fresh segmented catalog first
+response median was 490 ms (three runs, no OS cache flush); Cull freeze was
+190 ms. A 500,000-record run was skipped before allocation by the fixture's
+local disk-staging reserve guard. That is not a product limit, nor is this
+an extrapolation to a million or five million records, real archive media,
+operating-system GUI responsiveness, or physical verification. The current
+catalog-only inventory runs on the requested background worker; these
+measurements do not justify relaxing any physical archive pilot bound.
