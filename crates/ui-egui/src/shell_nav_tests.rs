@@ -681,6 +681,9 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
         let selection = app.session.selection.clone();
         let view = app.ui.view;
         let sitting = app.run("cull.state", json!({})).unwrap();
+        assert_eq!(sitting["active"], true, "the frozen run remains present from {workspace:?}");
+        assert!(sitting["run"].is_u64());
+        assert!(app.session.active().is_some());
         for id in routes {
             assert!(!crate::menus::ui_enabled(&app, id), "{id} is disabled in menu");
             assert_eq!(native_command_policy(&app, id), NativeCommand::Blocked, "{id}");
