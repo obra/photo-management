@@ -1202,7 +1202,8 @@ mod native {
                     // resolving the click. The control protocol itself still
                     // refuses a stale, clipped, or covered press/release.
                     let at = target.center();
-                    assert_eq!(h.request("ui.move", json!({"x":at.x,"y":at.y}), t)["ok"], true);
+                    let r = h.request("ui.move", json!({"x":at.x,"y":at.y}), t);
+                    assert_eq!(r["ok"], true, "archive pointer to {id}: {r}");
                     assert!(h.settle(t));
                     let (current_room, current_target) = geometry(h);
                     if (current_room, current_target) == (room, target)
@@ -1214,9 +1215,11 @@ mod native {
                     continue;
                 }
                 assert!(room.is_positive(), "archive must have a visible scroll viewport");
-                assert_eq!(h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t)["ok"], true);
+                let r = h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t);
+                assert_eq!(r["ok"], true, "archive scroll pointer for {id}: {r}");
                 let dy = (room.center().y - target.center().y).clamp(-300.0, 300.0);
-                assert_eq!(h.request("ui.scroll", json!({"dy":dy}), t)["ok"], true);
+                let r = h.request("ui.scroll", json!({"dy":dy}), t);
+                assert_eq!(r["ok"], true, "archive scroll for {id}: {r}");
                 assert!(h.settle(t), "archive scroll settles before the next gesture");
             }
             panic!("archive control {id} never became visible");
@@ -1246,15 +1249,27 @@ mod native {
             session.execute("photo.rate", &json!({"ids":[1],"rating":5})).unwrap();
             let result = session.execute("library.backupNow", &json!({"directory":backup})).unwrap();
             let point = result["backup"]["point"].as_str().unwrap().to_owned();
+            assert_eq!(session.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":1}));
+            // Switching the still-live source session would retry its blocked
+            // sidecar and correctly present a modal "XMP sidecars not written"
+            // notice. This fixture represents a fresh destination opening an
+            // external backup, not a user switching away from the live source.
+            session.close_library().unwrap();
+            drop(session);
+            assert!(tmp.path().join("receipt.xmp").is_dir());
+            let mut session = lightcraft_engine::Session::new().with_fs();
             session.open_library(&destination, false).unwrap();
 
             let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1100.0, 750.0], 1.0);
             h.app.run("archive.open", json!({})).unwrap();
             let t = Duration::from_secs(10);
             assert!(h.settle(t));
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:backups"}), t)["ok"], true);
+            assert!(!crate::panels::notices::blocks_input(&h.app), "fresh destination unexpectedly has a blocking notice: {:?}", h.app.notices);
+            let r = h.request("ui.clickWidget", json!({"id":"archive:backups"}), t);
+            assert_eq!(r["ok"], true, "archive:backups: {r}");
             click_archive_control(&mut h, "archive:backupFolder");
-            assert_eq!(h.request("ui.text", json!({"text":backup.to_string_lossy()}), t)["ok"], true);
+            let r = h.request("ui.text", json!({"text":backup.to_string_lossy()}), t);
+            assert_eq!(r["ok"], true, "archive:backupFolder text: {r}");
             click_archive_control(&mut h, "archive:listBackups");
             click_archive_control(&mut h, &format!("archive:point:backup:{point}"));
             assert_eq!(h.app.archive_ui.point, point);
