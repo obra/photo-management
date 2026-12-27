@@ -177,6 +177,90 @@ fn paired_library_header_counts_visible_exposures_and_selected_records_separatel
     }
 }
 
+// The placeholder of a genuinely painted photo must still have the actual
+// theme-aware active ring. Check paint, not just SelectionState.
+fn header_card_strokes(h: &crate::headless::Headless, id: lightcraft_catalog::PhotoId) -> Vec<(f32, egui::Color32)> {
+    let name = format!("thumb:{}", id.0);
+    let cell = h.app.widgets.iter().find(|(w, _)| w == &name).expect("actual visible card").1;
+    assert!(h.app.canvas_rect.expect("grid drawn").intersects(cell));
+    h.view
+        .painted_shapes()
+        .iter()
+        .filter_map(|s| match s {
+            egui::epaint::Shape::Rect(r)
+                if r.stroke.width > 0.0 && r.stroke_kind == egui::StrokeKind::Outside && (r.rect.center() - cell.center()).length() < 0.5 =>
+            {
+                Some((r.stroke.width, r.stroke.color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_header_active_ring(h: &crate::headless::Headless, id: lightcraft_catalog::PhotoId) {
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    assert_eq!(h.app.selection_state(id), lightcraft_engine::SelectionState::Active);
+    assert_eq!(header_card_strokes(h, id), vec![(3.0, t.ring_active), (1.0, t.ring_inner)]);
+}
+
+/// Empty ordered IDs have a real, action-bearing active fallback. Changing
+/// only that active ID must also invalidate the warm summary's cached totals.
+#[test]
+fn active_only_selection_header_counts_the_implicit_fallback() {
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, other]) = paired_header_app(false);
+    for (active, inactive, expected) in [
+        (raw, other, "1 exposure selected · 1 record · 614918 B · 2 photos"),
+        (other, raw, "1 selected · 20000 B · 2 photos"),
+        (raw, other, "1 exposure selected · 1 record · 614918 B · 2 photos"),
+    ] {
+        header_command(&mut h, "library.select", json!({"ids":[],"active":active}));
+        assert_header(&mut h, expected);
+        assert!(h.app.session.selection.ids.is_empty(), "the header must not manufacture ordered IDs");
+        assert_eq!(h.app.session.selection.active, Some(active));
+        assert_eq!(h.app.session.selected(), vec![active]);
+        assert_eq!(h.app.session.visible_selected(), vec![active]);
+        assert_header_active_ring(&h, active);
+        assert!(header_card_strokes(&h, inactive).is_empty(), "the previously active card has no ring");
+        assert!(!h.app.widgets.iter().any(|(w, _)| w == &format!("thumb:{}", jpeg.0)), "companion remains folded");
+        assert_pair_marks(&h, ids);
+    }
+}
+
+/// The visible active cursor can be separate from the exact ordered selection.
+/// It is visibly active, but cannot be counted as an action-bearing record.
+#[test]
+fn hidden_original_selection_header_distinguishes_a_separate_active_exposure() {
+    use serde_json::json;
+    let (mut h, ids @ [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.select", json!({"ids":[jpeg],"active":raw}));
+    assert_header(&mut h, "1 hidden original selected");
+    let painted = h.painted_text();
+    let header = painted.iter().find(|s| s.contains("1 hidden original selected")).expect("actual selection header");
+    assert!(header.contains("active exposure") && header.contains("25180 B") && header.contains("2 photos"), "{header}");
+    assert!(!header.contains("1 exposure selected") && !header.contains("614918 B") && !header.contains("640098 B"), "{header}");
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+    assert_eq!(h.app.session.selection.active, Some(raw));
+    assert_eq!(h.app.session.selected(), vec![jpeg], "active cursor is not an implicit target with nonempty ordered IDs");
+    assert!(h.app.session.visible_selected().is_empty(), "hidden exact selection must not become a visible gesture target");
+    assert_header_active_ring(&h, raw);
+    assert!(header_card_strokes(&h, other).is_empty());
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == &format!("thumb:{}", jpeg.0)), "companion remains folded");
+    assert_pair_marks(&h, ids);
+
+    // The exact same physical selection, with the active cursor also hidden.
+    // Do not keep stale wording for a visible active exposure.
+    header_command(&mut h, "library.select", json!({"ids":[jpeg],"active":jpeg}));
+    assert_header(&mut h, "1 hidden original selected · 25180 B · 2 photos");
+    assert!(!h.painted_text().iter().any(|s| s.contains("active exposure") && s.contains("hidden original selected")));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+    assert_eq!(h.app.session.selection.active, Some(jpeg));
+    assert_eq!(h.app.session.selected(), vec![jpeg]);
+    assert!(h.app.session.visible_selected().is_empty());
+    assert!(header_card_strokes(&h, raw).is_empty());
+    assert_pair_marks(&h, ids);
+}
+
 /// Reuse the same warm header while a real capture-time edit splits and rejoins
 /// the pair. The recorded byte sum and exact selected RAW remain unchanged.
 #[test]
