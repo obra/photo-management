@@ -38,9 +38,8 @@ fn wb_selector_button_in_compare_opens_detail_like_w() {
     // Opening Color may register its picker below the current dock viewport.
     // Reveal it with the real wheel before demanding a real pointer click.
     let reachable = |h: &Headless| {
-        crate::control::widget_rect(&h.app, "icon:wbPicker").is_some_and(|r| {
-            crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "icon:wbPicker"), r.center())
-        })
+        crate::control::widget_rect(&h.app, "icon:wbPicker")
+            .is_some_and(|r| crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "icon:wbPicker"), r.center()))
     };
     if !reachable(&h) {
         let at = crate::control::widget_rect(&h.app, "panel:right_panel").unwrap().center();
