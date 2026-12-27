@@ -469,6 +469,112 @@ pub(super) fn next_face(app: &mut LightcraftApp) {
 mod tests {
     use super::*;
 
+
+    /// Paint the real production reading widget in the same native headless
+    /// theme and accessibility context as the app, not a test-only score model.
+    fn paint_meter(about: About, cue: Cue, theme: crate::theme::ThemeKind, face: bool) -> [Color32; 3] {
+        use crate::headless::HeadlessView;
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, theme);
+        view.ctx.enable_accesskit();
+        let id = if face { "cull:face:1:cue:eyes" } else { "cull:meter:focus" };
+        let draw = |ui: &mut Ui| {
+            if face {
+                badge(ui, 1, "eyes", about, cue);
+            } else {
+                detail_row(ui, about, cue);
+            }
+        };
+        let mut bound = None;
+        let expected = format!("{}: {}", tr(words::name(about)), tr(words::cue(about, cue)));
+        let mut spoken = false;
+        for i in 0..3 {
+            view.run(HeadlessView::raw_input(vec2(260.0, 140.0), 1.0, i as f64 / 60.0, vec![]), draw);
+            bound = crate::widgets::take_registry(&view.ctx).into_iter().find(|(name, _)| name == id).map(|(_, r)| r);
+            if let Some(update) = &view.accesskit {
+                spoken |= update.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(&expected)));
+            }
+        }
+        let bound = bound.expect("a real meter response must be registered");
+        assert!(spoken, "the meter must speak the full reading: {expected}");
+        assert!(bound.is_positive());
+        let colors = meter_colors(&view, bound);
+        if cue == Cue::none(Gap::SmallPicture) || (face && cue == Cue::is(Level::Poor)) {
+            assert_meter_hover(&mut view, bound.center(), draw, &expected);
+        }
+        colors
+    }
+
+    fn assert_meter_hover(view: &mut crate::headless::HeadlessView, point: egui::Pos2, mut draw: impl FnMut(&mut Ui), expected: &str) {
+        use crate::headless::HeadlessView;
+        let mut shown = false;
+        for i in 0..10 {
+            let events = if i == 0 { vec![egui::Event::PointerMoved(point)] } else { vec![] };
+            view.run(HeadlessView::raw_input(vec2(260.0, 140.0), 1.0, 1.0 + i as f64 * 0.25, events), &mut draw);
+            shown |= view.painted_text().iter().any(|s| s.contains(expected));
+        }
+        assert!(shown, "actual hover must disclose the full reading: {expected}");
+    }
+
+    fn meter_colors(view: &crate::headless::HeadlessView, bound: Rect) -> [Color32; 3] {
+        // Rectangular segment geometry must exist in actual painter output;
+        // then read each segment's center from the CPU-rasterized frame. A
+        // colored dot or a full-width tint cannot satisfy this contract.
+        let mut segments = Vec::new();
+        for shape in view.painted_shapes() {
+            if let egui::Shape::Rect(s) = shape
+                && bound.expand(1.0).contains_rect(s.rect)
+                && s.rect.width() >= 4.0 && s.rect.width() < bound.width() * 0.5
+                && (4.0..=20.0).contains(&s.rect.height())
+                && !segments.contains(&s.rect)
+            {
+                segments.push(s.rect);
+            }
+        }
+        segments.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let segments: [Rect; 3] = segments.try_into().expect("three actual distinct rectangular bands");
+        assert!(segments.windows(2).all(|pair| {
+            pair[0].right() <= pair[1].left() && (pair[0].center().y - pair[1].center().y).abs() < 1.0
+                && (pair[0].width() - pair[1].width()).abs() < 1.0
+        }), "{segments:?}");
+        let image = view.paint(&std::collections::HashMap::new());
+        segments.map(|segment| {
+            let p = segment.center();
+            let (x, y) = (p.x.floor() as usize, p.y.floor() as usize);
+            assert!(x < image.size[0] && y < image.size[1], "{segment:?}");
+            image.pixels[y * image.size[0] + x]
+        })
+    }
+
+    fn assert_meter_bands(about: About, theme: crate::theme::ThemeKind, face: bool) {
+        let empty = paint_meter(about, Cue::none(Gap::NoRead), theme, face);
+        assert!(empty.iter().all(|c| *c == empty[0]), "unread is not a poor grade");
+        for gap in Gap::ALL {
+            assert_eq!(paint_meter(about, Cue::none(gap), theme, face), empty, "{about:?} {gap:?}: abstention never fills a band");
+        }
+        for (level, filled) in [(Level::Poor, 1), (Level::Fair, 2), (Level::Good, 3)] {
+            let colors = paint_meter(about, Cue::is(level), theme, face);
+            for i in 0..3 {
+                assert_eq!(colors[i] != empty[i], i < filled, "{about:?} {level:?}: three categorical bands, no score invented");
+            }
+        }
+    }
+
+    #[test]
+    fn actual_whole_photo_meters_draw_three_ordinal_bands_and_abstain_without_filling() {
+        use crate::theme::ThemeKind;
+        for theme in [ThemeKind::Paper, ThemeKind::Charcoal] {
+            assert_meter_bands(About::Focus, theme, false);
+        }
+    }
+
+    #[test]
+    fn actual_face_meter_keeps_tentative_wording_and_never_grades_unknown() {
+        // The eyes' Poor reading is explicitly "Eyes may be closed", not
+        // a blink classifier. All gap reasons must still be spoken verbatim.
+        assert_meter_bands(About::Eyes, crate::theme::ThemeKind::Charcoal, true);
+    }
+
     #[test]
     fn face_setup_distinguishes_detector_from_recognition_and_unavailable_runtime() {
         assert_eq!(detector_setup(&json!({"runtime":false,"dir":"models"})), None);
@@ -506,6 +612,11 @@ mod tests {
         h.app.run("view.cull", json!({})).unwrap();
         assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
         assert!(h.step_until(timeout, |h| h.app.widgets.iter().any(|(id, r)| id == "cull:faceSetup" && r.is_positive())));
+        let painted = h.painted_text();
+        assert!(!painted.iter().any(|s| s.contains("Whole-photo readings can still be available.")));
+        assert!(!painted.iter().any(|s| s.contains("Face readings need a separate, optional detector.")));
+        // The actionable setup remains real even when its explanatory prose
+        // is moved to hover / Settings.
         assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:faceSetup"}), timeout)["ok"], true);
         assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "faces"));
         let list = h.app.session.execute("faces.models.list", &json!({})).unwrap();
@@ -536,6 +647,7 @@ mod tests {
             assert_eq!(read["faces"], "analyzed");
             assert_eq!(read["summary"]["faces"].as_array().unwrap().len(), 1);
             let mut h = Headless::new(app, [width, height], 1.0);
+            h.view.ctx.enable_accesskit();
             let timeout = Duration::from_secs(20);
             h.app.run("view.cull", json!({})).unwrap();
             assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
@@ -546,34 +658,40 @@ mod tests {
             assert!(face.left() >= stage.right(), "face card overlapped by the stage: {face:?} {stage:?}");
             assert!(face.right() <= width && face.bottom() <= height, "face card outside the window: {face:?}");
             assert!(stage.width() >= width * 0.60, "the photo remains dominant: {stage:?}");
-            // Inspect the actual painted glyph bounds, not just the face crop's widget.
-            // A horizontally clipped card can keep its crop visible while silently
-            // losing most of its status cues outside the rail.
-            let prefixes = [About::Eyes, About::FaceSharpness, About::Facing, About::FaceLight].map(|about| format!("{} · ", tr(words::name(about))));
-            let painted_cues = |h: &Headless| {
-                prefixes
-                    .iter()
-                    .filter_map(|prefix| {
-                        h.view.shapes.iter().find_map(|shape| match &shape.shape {
-                            egui::Shape::Text(t) if t.galley.text().starts_with(prefix.as_str()) => {
-                                Some((egui::Rect::from_min_size(t.pos, t.galley.size()), shape.clip_rect))
-                            }
-                            _ => None,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert!(h.step_until(timeout, |h| painted_cues(h).len() == prefixes.len()), "four visible face cue labels required");
-            for (text, clip) in painted_cues(&h) {
-                assert!(
-                    text.is_positive() && text.left() >= stage.right() && text.right() <= width && text.bottom() <= height,
-                    "face cue outside rail: {text:?}"
-                );
-                assert!(clip.expand(1.0).contains_rect(text), "face cue clipped: {text:?} in {clip:?}");
+            // The intentional visual change is labels + meters instead of
+            // sentence badges. Keep the old actual clipped-glyph witness, and
+            // strengthen it with each meter's genuine visible hit and AX words.
+            let cues = [("eyes", About::Eyes), ("sharpness", About::FaceSharpness),
+                ("facing", About::Facing), ("light", About::FaceLight)];
+            assert!(h.step_until(timeout, |h| cues.iter().all(|(key, _)| {
+                crate::control::widget_rect(&h.app, &format!("cull:face:1:cue:{key}")).is_some_and(|r| r.is_positive())
+            })), "four real face meters required");
+            for (key, about) in cues {
+                assert_face_meter_in_rail(&h, stage, width, height, key, about);
             }
             assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:face:1"}), timeout)["ok"], true);
             assert!(h.app.cull_view.zoom, "real face card click must zoom the photo");
         }
+    }
+
+    fn assert_face_meter_in_rail(h: &crate::headless::Headless, stage: Rect, width: f32, height: f32, key: &str, about: About) {
+        let id = format!("cull:face:1:cue:{key}");
+        let meter = crate::control::widget_rect(&h.app, &id).expect("actual meter rectangle");
+        assert!(meter.is_positive() && meter.left() >= stage.right() && meter.right() <= width && meter.bottom() <= height, "{id}: {meter:?}");
+        let hit = crate::control::widget_hit(&h.app, &id).expect("actual meter response");
+        assert!(hit.interact_rect.expand(1.0).contains_rect(meter), "clipped {id}: {hit:?}");
+        let text = tr(words::name(about));
+        let painted = h.view.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                (meter.expand(1.0).contains_rect(r)).then_some((r, shape.clip_rect))
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing painted, compact {text} label inside {meter:?}"));
+        assert!(painted.1.expand(1.0).contains_rect(painted.0), "face cue clipped: {painted:?}");
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let node = &tree.update().nodes.iter().find(|(node_id, _)| *node_id == hit.id.accesskit_id()).expect("real meter AX node").1;
+        assert!(node.label().or(node.value()).is_some_and(|s| s.starts_with(&format!("{text}: "))), "{node:?}");
     }
 
     #[test]
