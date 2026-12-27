@@ -181,6 +181,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         })
         .show(ui, app);
+    // The title callback can change focus, a route, or the warning in this
+    // pass. Reconcile the reservation on a fresh pass even without more input.
+    if show_context != crate::panels::topbar::context_row_needed(app, ui) {
+        ui.ctx().request_repaint();
+    }
 }
 
 #[cfg(test)]
