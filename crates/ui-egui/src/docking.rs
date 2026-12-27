@@ -1906,6 +1906,128 @@ mod tests {
         Workspace::new(Layout::new(Some(root), Vec::new()))
     }
 
+
+    #[test]
+    fn library_projection_preserves_locked_floated_saved_layout() {
+        use crate::{control::widget_rect, headless::Headless, state::{RightPanel, Workstation}};
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-docks");
+        let mut app = lib.app();
+        app.ui.right = RightPanel::Edit;
+        let mut workspace = docked(277.0, 321.0);
+        set_visible(&mut workspace, Panel::Waveform, true).unwrap();
+        apply(&mut workspace, Action::move_beside(Panel::Presets, Panel::Library, DockPlacement::tab(None))).unwrap();
+        apply(&mut workspace, Action::float(Panel::Tools, rect4([48.0, 180.0, 321.0, 480.0]))).unwrap();
+        workspace.saved = Some(workspace.layout().clone());
+        publish_visibility(&mut app, &workspace);
+        workspace.locked = true;
+        app.ui.docking = Some(workspace.clone());
+        let before = (app.ui.right, app.ui.right_hidden, app.ui.presets, app.ui.scopes.clone(), app.ui.left_width, app.ui.right_width);
+        let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("lens.grid", json!({})).unwrap();
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+        for width in [1440.0, 1100.0, 1025.0] {
+            h.size.x = width;
+            for _ in 0..5 { h.step(); }
+            assert_eq!(h.app.ui.docking.as_ref(), Some(&workspace));
+            assert_eq!((h.app.ui.right, h.app.ui.right_hidden, h.app.ui.presets, h.app.ui.scopes.clone(), h.app.ui.left_width, h.app.ui.right_width), before);
+            for id in ["panel:right_panel", "panel:waveform", "icon:edit", "icon:presets", "slider:light.exposure"] {
+                assert!(widget_rect(&h.app, id).is_none(), "{width}: {id} is not drawn");
+                assert!(crate::control::widget_hit(&h.app, id).is_none(), "{width}: hidden {id} has no hit");
+            }
+            assert!(!drawn_exposed(&h.app, Panel::Tools));
+            assert!(drawn_exposed(&h.app, Panel::Library));
+            assert!(!drawn_exposed(&h.app, Panel::Waveform));
+            assert!(exposed(&h.app, Panel::Tools), "the floating editor remains saved");
+            assert!(h.app.canvas_rect.unwrap().right() > width - 20.0, "no blank right rail");
+        }
+        h.size.x = 1440.0;
+        h.app.run("workspace.develop", json!({})).unwrap();
+        for _ in 0..5 { h.step(); }
+        assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&workspace));
+        assert_eq!(h.app.ui.right, RightPanel::Edit);
+        assert!(widget_rect(&h.app, "panel:right_panel").is_some());
+        assert!(widget_rect(&h.app, "icon:edit").is_some());
+    }
+
+    #[test]
+    fn library_projection_keeps_explicit_info_keywords() {
+        use crate::{control::widget_rect, headless::Headless, state::{RightPanel, Workstation}};
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-info");
+        let mut h = Headless::new(lib.app(), [1100.0, 750.0], 1.0);
+        h.app.run("workspace.develop", json!({})).unwrap();
+        h.app.run("lens.grid", json!({})).unwrap();
+        let selection = h.app.session.selection.clone();
+        let source = h.app.session.source;
+        for (command, expected) in [("panel.info", RightPanel::Info), ("panel.keywords", RightPanel::Keywords), ("panel.keywords", RightPanel::Info), ("panel.info", RightPanel::Edit)] {
+            h.app.run(command, json!({})).unwrap();
+            for _ in 0..5 { h.step(); }
+            assert_eq!(h.app.ui.right, expected);
+            assert_eq!(h.app.ui.workstation(), Workstation::Library);
+            assert_eq!(widget_rect(&h.app, "panel:right_panel").is_some(), expected != RightPanel::Edit);
+            assert!(widget_rect(&h.app, "icon:edit").is_none());
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(h.app.session.source, source);
+        }
+        h.app.run("workspace.develop", json!({})).unwrap();
+        for _ in 0..5 { h.step(); }
+        assert!(widget_rect(&h.app, "panel:right_panel").is_some());
+        assert!(widget_rect(&h.app, "icon:edit").is_some());
+    }
+
+    #[test]
+    fn projected_dock_topology_actions_cannot_retarget_canonical() {
+        let mut app = app_with_widths();
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        app.ui.right = crate::state::RightPanel::Edit;
+        let mut canonical = default_workspace();
+        apply(&mut canonical, Action::move_beside(Panel::Presets, Panel::Library, DockPlacement::tab(None))).unwrap();
+        let projection = projected_workspace(&app, &canonical).unwrap().unwrap();
+        for action in [
+            Action::resize_column(Panel::Library, 360.0),
+            Action::resize_split(Vec::new(), SplitSize::FixedSecond(360.0)),
+            Action::move_beside(Panel::Library, Panel::Canvas, DockPlacement::Split(DockSide::End)),
+            Action::close(Panel::Presets),
+        ] {
+            assert!(projected_action(&canonical, &projection, action).is_err());
+        }
+        let ordinary = default_workspace();
+        let projection = projected_workspace(&app, &ordinary).unwrap().unwrap();
+        let action = projected_action(&ordinary, &projection, Action::resize_column(Panel::Library, 360.0)).unwrap();
+        let mut resized = ordinary.clone();
+        apply(&mut resized, action).unwrap();
+        assert_eq!(columns(&resized, DockEdge::Start), [(360.0, vec![vec![Panel::Library]])]);
+        assert_eq!(columns(&resized, DockEdge::End), columns(&ordinary, DockEdge::End));
+    }
+
+    #[test]
+    fn library_projection_resizes_and_toggles_the_actual_independent_sidebar() {
+        use crate::{control::widget_rect, headless::Headless};
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-resize");
+        let mut app = lib.app();
+        app.ui.left_panel = true;
+        app.ui.right = crate::state::RightPanel::Edit;
+        let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+        h.app.run("lens.grid", json!({})).unwrap();
+        for _ in 0..5 { h.step(); }
+        let before = h.app.ui.left_width;
+        let right = h.app.ui.right_width;
+        let edge = widget_rect(&h.app, "panel:left_panel").unwrap().right() - 2.0;
+        let r = h.request("ui.drag", json!({"x":edge,"y":500.0,"toX":edge+50.0,"toY":500.0,"steps":12}), std::time::Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(h.app.ui.left_width > before + 40.0, "actual sidebar resize was applied");
+        assert_eq!(h.app.ui.right_width, right);
+        h.app.run("view.leftPanel", json!({})).unwrap();
+        for _ in 0..3 { h.step(); }
+        assert!(widget_rect(&h.app, "panel:left_panel").is_none());
+        h.app.run("view.leftPanel", json!({})).unwrap();
+        for _ in 0..3 { h.step(); }
+        assert!(widget_rect(&h.app, "panel:left_panel").is_some());
+        assert!(widget_rect(&h.app, "panel:right_panel").is_none());
+    }
+
     #[test]
     fn a_target_named_in_merged_columns_is_not_taken_for_the_saved_layout() {
         let saved = default_workspace();

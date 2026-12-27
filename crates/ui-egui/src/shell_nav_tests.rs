@@ -375,3 +375,66 @@ fn same_detail_workstation_invalidates_pending_control() {
     assert_eq!(h.app.session.active(), Some(active));
     assert_eq!(flags(&h.app), old);
 }
+
+
+#[test]
+fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
+    use crate::{control::widget_rect, state::{Dialog, RightPanel, Workstation, Zoom}};
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("quiet-library-tools", 2, [512, 384]);
+    let mut h = Headless::new(lib.app(), [1200.0, 900.0], 1.0);
+    let id = h.app.session.active().unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("mask.add", json!({"kind":"linear","start":[0.4,0.25],"end":[0.6,0.75]})).unwrap();
+    let initial = h.app.session.develop_of(id).unwrap();
+    for (right, tool) in [(RightPanel::Crop, ""), (RightPanel::Masking, "brush"), (RightPanel::Remove, "remove"), (RightPanel::Edit, "wbPicker"), (RightPanel::Edit, "tat:hue"), (RightPanel::Edit, "colorRange")] {
+        h.app.ui.view = ViewMode::Detail;
+        h.app.ui.workstation_intent = Some(Workstation::Develop);
+        h.app.ui.right = right;
+        h.app.ui.tool = tool.into();
+        h.app.ui.zoom = Zoom::Fit;
+        h.app.run("lens.loupe", json!({})).unwrap();
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+        assert!(h.step_until(wait, |h| widget_rect(&h.app, "canvas:image").is_some_and(|r| r.width() > 100.0)));
+        for _ in 0..3 { h.step(); }
+        let r = widget_rect(&h.app, "canvas:image").unwrap();
+        let at = r.center();
+        let before = h.app.session.develop_of(id).unwrap();
+        assert_eq!(before, initial);
+        let reply = h.request("ui.drag", json!({"x":at.x-30.0,"y":at.y,"toX":at.x+30.0,"toY":at.y+40.0,"steps":8}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reply = h.request("ui.click", json!({"x":at.x,"y":at.y}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.step();
+        assert_eq!(h.app.session.develop_of(id).unwrap(), before, "parked {right:?}/{tool} does not handle canvas input");
+        assert_eq!(h.app.ui.right, right);
+        assert_ne!(h.app.ui.zoom, Zoom::Fit, "a Library click uses ordinary zoom, not the hidden tool");
+        assert_eq!(h.app.session.active(), Some(id));
+        assert!(!h.app.session.catalog.photo(id).unwrap().deleted);
+        let reply = h.request("ui.key", json!({"key":"Enter"}), wait);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.develop_of(id).unwrap(), before, "Enter cannot finish a parked tool");
+        assert_eq!(h.app.ui.right, right);
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    }
+    h.app.ui.right = RightPanel::Masking;
+    h.app.ui.tool = "brush".into();
+    h.step();
+    let reply = h.request("ui.key", json!({"key":"Delete"}), wait);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { .. })), "Delete is the photo's confirmation, not the parked mask's delete");
+    assert_eq!(h.app.session.develop_of(id).unwrap(), initial);
+    assert!(!h.app.session.catalog.photo(id).unwrap().deleted);
+    h.app.run("view.back", json!({})).unwrap();
+    h.app.ui.right = RightPanel::Crop;
+    h.app.ui.tool.clear();
+    h.step();
+    let reply = h.request("ui.key", json!({"key":"X"}), wait);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, lightcraft_catalog::Flag::Reject);
+    assert_eq!(h.app.session.develop_of(id).unwrap(), initial);
+    h.app.run("workspace.develop", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.ui.right, RightPanel::Crop);
+    for _ in 0..3 { h.step(); }
+    assert!(widget_rect(&h.app, "panel:right_panel").is_some(), "Develop restores the editor");
+}
