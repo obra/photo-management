@@ -808,3 +808,82 @@ fn collided_serial_with_no_qualified_alias_preserves_model_only_grouping() {
     c.apply(undo).unwrap();
     assert_camera_groups(&c, &[vec![1, 2], vec![3]]);
 }
+
+/// All three matching counters have exactly the same normalized make (known or
+/// absent). The competing row has the other make state and same known model.
+fn compatible_make_fixture(candidate_make_missing: bool, competing_serial: &str) -> (Catalog, Photo) {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300)] {
+        let name = format!("IMG_{:04}.JPG", 99 + id);
+        let mut p = camera_lane_shot(id, &name, "authored", serial, subsec, false);
+        if candidate_make_missing {
+            p.meta.make.clear();
+        }
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    assert_camera_groups(&c, &[vec![1, 2, 3]]);
+    let mut competitor = camera_lane_shot(4, "DSC_7777.JPG", "authored", competing_serial, 200, false);
+    if !candidate_make_missing {
+        competitor.meta.make.clear();
+    }
+    (c, competitor)
+}
+
+#[test]
+fn nearby_competing_body_with_compatible_missing_make_vetoes_a_positive_alias() {
+    for candidate_make_missing in [false, true] {
+        let (mut c, competitor) = compatible_make_fixture(candidate_make_missing, "two");
+        let undo = c.apply(Op::AddPhoto { photo: Box::new(competitor) }).unwrap();
+        // Either absent-make direction is ambiguous. An absent EXIF make
+        // cannot establish that the nearby competitor took another model.
+        assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4]]);
+        c.apply(undo).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3]]);
+    }
+}
+
+#[test]
+fn distant_compatible_missing_make_competitor_only_vetoes_after_a_local_edit() {
+    for candidate_make_missing in [false, true] {
+        let (mut c, mut competitor) = compatible_make_fixture(candidate_make_missing, "two");
+        competitor.captured = Some("2026-04-03T13:00:00.200+00:00".into());
+        c.apply(Op::AddPhoto { photo: Box::new(competitor) }).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3], vec![4]]);
+        let undo = c.apply(Op::SetCaptured { id: PhotoId(4), captured: Some("2026-04-03T12:00:00.200+00:00".into()) }).unwrap();
+        assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4]]);
+        c.apply(undo).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3], vec![4]]);
+    }
+}
+
+#[test]
+fn compatible_missing_make_observation_of_the_same_body_does_not_veto() {
+    for candidate_make_missing in [false, true] {
+        let (mut c, same) = compatible_make_fixture(candidate_make_missing, "one");
+        c.apply(Op::AddPhoto { photo: Box::new(same) }).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    }
+}
+
+#[test]
+fn compatible_missing_make_does_not_split_a_model_only_group_without_positive_counter_evidence() {
+    for candidate_make_missing in [false, true] {
+        let mut c = Catalog::new();
+        for (id, name, serial) in [(1, "IMG_0100.JPG", ""), (2, "IMG_0100.jpeg", ""), (3, "IMG_0100.TIF", "one")] {
+            let mut p = camera_lane_shot(id, name, "authored", serial, 0, false);
+            if candidate_make_missing {
+                p.meta.make.clear();
+            }
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        assert_camera_groups(&c, &[vec![1, 2], vec![3]]);
+        let mut competitor = camera_lane_shot(4, "DSC_7777.JPG", "authored", "two", 200, false);
+        if !candidate_make_missing {
+            competitor.meta.make.clear();
+        }
+        c.apply(Op::AddPhoto { photo: Box::new(competitor) }).unwrap();
+        // Duplicate counters and no fractional witness in the exact pattern
+        // mean no positive alias. Compatible missing make is only a veto.
+        assert_camera_groups(&c, &[vec![1, 2], vec![3], vec![4]]);
+    }
+}
