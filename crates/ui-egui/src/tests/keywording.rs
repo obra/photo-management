@@ -932,6 +932,33 @@ fn an_offer_out_of_sight_is_not_taken() {
     assert!(none_has(&h, &ids, "Places|Portugal|Lisbon"), "{:?}", keywords_of(&h, ids[0]));
 }
 
+// The very short synthetic viewport can have an outer dock scroll as well as the inner
+// Keywords scroll. Add Keywords reveals the field in the inner pane, but the outer pane
+// may also move it. Use real wheel input to finish revealing it before the pointer test.
+fn reveal_offer_test_field(h: &mut Headless, window: egui::Rect) {
+    let reachable = |h: &Headless| {
+        let field = rect(h, "field:keyword");
+        window.contains_rect(field)
+            && crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "field:keyword"), field.center())
+    };
+    if reachable(h) {
+        return;
+    }
+    ask(h, "ui.key", json!({"key": "K", "cmd": true}));
+    assert!(crate::panels::keywording::field_focused(&h.view.ctx), "Add Keywords focuses the box");
+    for _ in 0..4 {
+        if reachable(h) {
+            break;
+        }
+        let room = rect(h, "panel:right_panel").intersect(window);
+        assert!(room.is_positive() && room.height() >= 20.0, "the pane has a visible wheel target: {room:?}");
+        let field = rect(h, "field:keyword");
+        let dy = if field.center().y < room.center().y { 20.0 } else { -20.0 };
+        ask(h, "ui.move", json!({"x": room.center().x, "y": room.bottom() - 20.0}));
+        ask(h, "ui.scroll", json!({"dy": dy}));
+    }
+}
+
 // Given a window too short for the offers under the box, they never cover the box being typed
 // in: they go where there is more room and show as many lines as fit there.
 #[test]
@@ -949,13 +976,7 @@ fn offers_never_cover_the_box() {
         // window. Reveal it with the same Add Keywords shortcut a photographer can use, then
         // still require a genuine, visible pointer target before typing. Never click offscreen.
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, height));
-        let field = rect(&h, "field:keyword");
-        if !window.contains_rect(field)
-            || !crate::control::widget_target_visible(&h.view.ctx, crate::control::widget_hit(&h.app, "field:keyword"), field.center())
-        {
-            ask(&mut h, "ui.key", json!({"key": "K", "cmd": true}));
-            assert!(crate::panels::keywording::field_focused(&h.view.ctx), "{height}: Add Keywords focuses the box");
-        }
+        reveal_offer_test_field(&mut h, window);
         let field = rect(&h, "field:keyword");
         assert!(field.is_positive() && window.contains_rect(field), "{height}: the box is visible in the window: {field:?}");
         assert!(
