@@ -108,16 +108,107 @@ class SmokeTests(unittest.TestCase):
                     smoke.extract_bundle(a, out, SOURCE)
                 self.assertFalse((out / "escape").exists())
 
+    @staticmethod
+    def toolbar_ax(include_sidebar=True):
+        # Structured witness from one native AXWindow traversal. These are
+        # test data, not fabricated runtime proof: nodeIndex is the traversal
+        # position and ancestors are ordered root-to-parent.
+        def node(index, role, title, ancestors):
+            return {"nodeIndex": index, "role": role, "title": title,
+                    "description": "", "help": "", "ancestorIndices": ancestors}
+        buttons = [node(i + 2, "AXButton", name, [0, 1])
+                   for i, name in enumerate(("Library", "Review", "Develop", "Archive"))]
+        outside = [node(7, "AXRadioButton", "Library", [0, 6])] if include_sidebar else []
+        return {
+            "windowVended": True, "stillFrontmost": True, "truncated": False,
+            "ambiguousAncestry": False, "incomplete": False, "axErrors": {},
+            "foreignNodesRejected": 0, "nodeCount": 12,
+            "menuLabels": ["Apple", "Teststrip", *sorted(smoke.MENU_NAMES)],
+            "toolbars": [node(1, "AXToolbar", "Workspaces", [0]),
+                         node(8, "AXToolbar", "Bottom bar", [0])],
+            "workspaceButtons": buttons + outside, "outsideWorkspaceButtons": outside,
+            "workspaceScope": {"toolbarIndices": [1], "inside": [2, 3, 4, 5],
+                               "outside": [7] if include_sidebar else []}
+        }
+
     def test_actual_ax_targets_must_be_unique_and_complete(self):
-        ax = {"windowVended": True, "stillFrontmost": True, "truncated": False,
-              "menuLabels": sorted(smoke.MENU_NAMES),
-              "workspaceButtons": [{"role": "AXButton", "title": n} for n in smoke.NAMES]}
+        ax = self.toolbar_ax(include_sidebar=False)
         self.assertTrue(smoke.valid_workspace(ax))
-        self.assertFalse(smoke.valid_workspace({**ax, "stillFrontmost": False}))
-        self.assertFalse(smoke.valid_workspace({**ax, "truncated": True}))
-        self.assertFalse(smoke.valid_workspace({**ax, "incomplete": True, "axErrors": {"AXChildren:-25204": 1}}))
-        self.assertFalse(smoke.valid_workspace({**ax, "menuLabels": []}))
-        self.assertFalse(smoke.valid_workspace({**ax, "workspaceButtons": ax["workspaceButtons"] + [ax["workspaceButtons"][0]]}))
+        for key, value in (
+            ("windowVended", False), ("stillFrontmost", False),
+            ("truncated", True), ("ambiguousAncestry", True),
+            ("incomplete", True), ("axErrors", {"AXChildren:-25204": 1}),
+            ("foreignNodesRejected", 1), ("menuLabels", []),
+            ("menuLabels", sorted(smoke.MENU_NAMES) + ["File"]),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(smoke.valid_workspace({**ax, key: value}))
+
+    def test_matching_sidebar_label_is_allowed_only_with_structural_witness(self):
+        ax = self.toolbar_ax()
+        self.assertTrue(smoke.valid_workspace(ax), "sidebar RadioButton is not the workspace checkbox")
+        self.assertFalse(smoke.valid_workspace({**ax, "workspaceScope": None}))
+        self.assertFalse(smoke.valid_workspace({**ax, "outsideWorkspaceButtons": []}))
+        # A captured report from the old whole-window helper contains only
+        # flat matches and toolbar names: it cannot witness subtree ancestry.
+        flat = [{"role": n["role"], "title": n["title"], "description": n["description"]}
+                for n in ax["workspaceButtons"]]
+        self.assertFalse(smoke.valid_workspace({**ax, "workspaceButtons": flat}))
+        no_sidebar = self.toolbar_ax(include_sidebar=False)
+        no_sidebar.pop("workspaceScope")
+        self.assertFalse(smoke.valid_workspace(no_sidebar), "flat exact names alone don't prove toolbar scope")
+
+    def test_duplicate_inside_toolbar_still_fails(self):
+        ax = self.toolbar_ax()
+        duplicate = {**ax["workspaceButtons"][0], "nodeIndex": 9}
+        ax["workspaceButtons"].append(duplicate)
+        ax["workspaceScope"]["inside"].append(9)
+        self.assertFalse(smoke.valid_workspace(ax), "not merely label de-duplication")
+
+    def test_absent_fake_or_ambiguous_workspaces_toolbar_fails(self):
+        ax = self.toolbar_ax()
+        self.assertFalse(smoke.valid_workspace({**ax, "toolbars": [ax["toolbars"][1]]}))
+        wrong = {**ax["toolbars"][0], "role": "AXGroup"}
+        self.assertFalse(smoke.valid_workspace({**ax, "toolbars": [wrong, ax["toolbars"][1]]}))
+        duplicate = {**ax["toolbars"][0], "nodeIndex": 9}
+        self.assertFalse(smoke.valid_workspace({**ax, "toolbars": ax["toolbars"] + [duplicate]}))
+        wrong_name = {**ax["toolbars"][0], "title": "Workspaces (other)"}
+        self.assertFalse(smoke.valid_workspace({**ax, "toolbars": [wrong_name, ax["toolbars"][1]]}))
+
+    def test_scope_must_partition_actual_matches_by_unique_ancestry(self):
+        for mutation in ("outside_as_inside", "omit_outside", "wrong_toolbar",
+                         "duplicate_index", "ambiguous_label", "outside_falsely_claimed"):
+            ax = self.toolbar_ax()
+            with self.subTest(mutation=mutation):
+                if mutation == "outside_as_inside":
+                    ax["workspaceScope"] = {"toolbarIndices": [1], "inside": [2, 3, 4, 7], "outside": [5]}
+                elif mutation == "omit_outside":
+                    ax["workspaceScope"]["outside"] = []
+                elif mutation == "wrong_toolbar":
+                    ax["workspaceScope"]["toolbarIndices"] = [8]
+                elif mutation == "duplicate_index":
+                    ax["workspaceButtons"][-1]["nodeIndex"] = 2
+                elif mutation == "ambiguous_label":
+                    ax["workspaceButtons"][0]["description"] = "Review"
+                else:
+                    ax["workspaceButtons"][-1]["ancestorIndices"] = [0, 1]
+                self.assertFalse(smoke.valid_workspace(ax))
+
+    def test_swift_ax_tree_and_press_use_the_same_real_workspace_subtree(self):
+        source = Path(smoke.__file__).with_name("macos_gui_probe.swift").read_text()
+        ax = source.split('case "ax":', 1)[1].split('case "press":', 1)[0]
+        press = source.split('case "press":', 1)[1].split('case "key":', 1)[0]
+        self.assertIn("parentIndex", source)
+        self.assertIn("ancestorIndices", source)
+        self.assertIn("outsideWorkspaceButtons", ax)
+        self.assertIn("let scope = workspaceScope(t.nodes)", ax)
+        self.assertIn("let scope = workspaceScope(t.nodes)", press)
+        self.assertIn("scope.inside", press)
+        self.assertIn("scope.toolbarIndices.count == 1", press)
+        self.assertNotIn("let matches = t.nodes.filter", press)
+        self.assertIn("AXUIElementPerformAction", press)
+        self.assertIn("actualOwner == pid", press)
+        self.assertIn("exactProcess() != nil", press)
 
     def test_status_never_equates_blocked_with_pass(self):
         checks = {"window": {"status": "PASS"}, "ax": {"status": "NOT_RUN"}}
