@@ -4279,6 +4279,23 @@ impl Session {
         positions
     }
 
+    /// Borrow the existing visible-rank index for the exact published list.
+    /// Presentation-only callers must not allocate a million-entry gesture
+    /// index just to describe the selection in a header.
+    pub fn cached_visible_positions_for(&self, ids: &Arc<[PhotoId]>) -> Option<Arc<HashMap<PhotoId, usize>>> {
+        let (generation, published) = if self.stop_folds.active {
+            (self.stop_folds.generation, &self.stop_folds.ids)
+        } else if self.narrow.is_some() {
+            (self.narrowed_gen, &self.narrowed)
+        } else {
+            (self.visible_gen, &self.visible)
+        };
+        if !Arc::ptr_eq(ids, published) {
+            return None;
+        }
+        self.gesture_members.as_ref().filter(|(g, _)| *g == generation).map(|(_, positions)| positions.clone())
+    }
+
     /// The single exposure represented by each gesture target, with duplicates removed.
     pub(crate) fn gesture_leads(&mut self, p: &Value) -> Result<Vec<PhotoId>> {
         let mut ids = self.gesture_targets(p)?;

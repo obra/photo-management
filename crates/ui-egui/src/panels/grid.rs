@@ -8,6 +8,7 @@ mod folder_header_flow_tests;
 mod folder_header_sdk_flow_tests;
 #[cfg(test)]
 mod header_tests;
+mod selection_summary;
 mod virtual_grid;
 mod virtual_layout;
 
@@ -99,7 +100,7 @@ pub struct GridCache {
     /// What was read of each photo of the list last shown.
     read: Option<ListRead>,
     large: Option<virtual_grid::VirtualGrid>,
-    selection_size: Option<(u64, u64, u64, usize, u64, usize)>,
+    selection_summary: selection_summary::Cache,
     stop_badges: HashMap<PhotoId, Option<StopBadge>>,
     stop_badge_key: Option<(u64, u64, u64)>,
 }
@@ -320,46 +321,6 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
     rest.get(..n).unwrap_or(&[])
 }
 
-fn selected_file_size(app: &mut LightcraftApp, ui: &mut egui::Ui, sel_n: usize) -> String {
-    if sel_n > 0 {
-        let cat = &app.session.catalog;
-        let generation = app.session.selection.ids.generation();
-        let library = app.session.library_generation();
-        let rev = cat.revision;
-        let cached = app.caches.grid.selection_size.filter(|(l, g, r, _, _, _)| {
-            *l == library
-                && *g == generation
-                && (*r == rev
-                    || cat
-                        .aspects_since(*r)
-                        .is_some_and(|a| !a.any_of(lightcraft_catalog::Aspects::FILE.with(lightcraft_catalog::Aspects::PRESENCE))))
-        });
-        let (next, mut bytes, mut unknown) = cached.map(|(_, _, _, i, b, u)| (i, b, u)).unwrap_or((0, 0, 0));
-        let end = if sel_n <= 4096 { sel_n } else { (next + 1024).min(sel_n) };
-        for id in &app.session.selection.ids[next..end] {
-            let n = cat.photo(*id).map_or(0, |p| p.file_size);
-            bytes = bytes.saturating_add(n);
-            unknown += usize::from(n == 0);
-        }
-        app.caches.grid.selection_size = Some((library, generation, rev, end, bytes, unknown));
-        if end < sel_n {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-            "Counting sizes…".to_owned()
-        } else {
-            let size = if bytes >= 1 << 30 {
-                format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-            } else if bytes >= 1 << 20 {
-                format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
-            } else {
-                format!("{bytes} B")
-            };
-            if unknown > 0 { format!("{size} known ({unknown} sizes unknown)") } else { size }
-        }
-    } else {
-        String::new()
-    }
-}
-
 /// Resolve the pending visible-card return against the ordinary grid's measured
 /// layout. A user input wins over it and cancels any stale active-follow glide.
 fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], limit: f32, user_input: bool) -> (Option<f32>, bool) {
@@ -400,19 +361,14 @@ fn sticky_contact_header<'a>(headers: &[Rect], runs: &'a [DateRun], viewport: Re
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
-    let sel_n = app.session.selection.ids.len();
-    let selection_size = selected_file_size(app, ui, sel_n);
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     let total = app.session.source_total();
     let counted = super::chips::count_text(ids.len(), total, !chips.is_empty());
     let cnt = if app.session.view_updating() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
         crate::i18n::tr_format!("{counted} · Updating…", counted = counted)
-    } else if sel_n > 0 {
-        let with_size = format!("{selection_size} · {counted}");
-        crate::i18n::tr_format!("{sel_n} selected · {counted}", sel_n = sel_n, counted = with_size)
     } else {
-        counted
+        app.caches.grid.selection_summary.text(&app.session, ui.ctx(), &ids, &counted)
     };
     match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
         Some(b) => {
@@ -2438,7 +2394,7 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if Row::new(crate::i18n::tr("Delete Permanently")).show(ui) {
             let _ = app.run("photo.deletePermanently", json!({}));
         }
-    } else if Row::new(crate::i18n::tr("Delete Photo")).named("button:contextDeletePhoto").show(ui) {
+    } else if Row::new(crate::i18n::tr("Move to Recently Deleted…")).named("button:contextDeletePhoto").show(ui) {
         let _ = crate::menubar::run_item(app, "photo.delete", json!({}));
     }
 }
