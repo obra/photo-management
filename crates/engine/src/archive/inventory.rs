@@ -43,13 +43,15 @@ struct Counts {
 }
 
 #[derive(Default)]
-struct Group {
+struct Group<'catalog> {
     count: Counts,
-    paths: BTreeMap<String, u64>,
+    // These keys borrow exact paths from the immutable catalog for this report.
+    // Only the owned counts leave the accumulator.
+    paths: BTreeMap<&'catalog str, u64>,
 }
 
-impl Group {
-    fn add(&mut self, p: &Photo) {
+impl<'catalog> Group<'catalog> {
+    fn add(&mut self, p: &'catalog Photo) {
         let c = &mut self.count;
         c.photos += 1;
         c.virtual_copies += u64::from(p.copy_of.is_some());
@@ -60,7 +62,7 @@ impl Group {
         };
         c.logical_bytes = c.logical_bytes.saturating_add(p.file_size);
         // Exact spelling, never collapse case on a potentially case-sensitive disk.
-        self.paths.entry(path.clone()).and_modify(|size| *size = (*size).max(p.file_size)).or_insert(p.file_size);
+        self.paths.entry(path.as_str()).and_modify(|size| *size = (*size).max(p.file_size)).or_insert(p.file_size);
     }
 
     fn finish(mut self) -> Counts {
@@ -131,7 +133,7 @@ fn volumes_from(
             }
         }
     }
-    let mut groups = BTreeMap::<Root, Group>::new();
+    let mut groups = BTreeMap::<Root, Group<'_>>::new();
     for p in catalog.photos().filter(|p| !p.local) {
         groups.entry(root(p, imports)).or_default().add(p);
     }
@@ -252,7 +254,7 @@ fn storage_from(
     mark: &impl Fn(&Path) -> Option<String>,
 ) -> Value {
     let mut total = Group::default();
-    let mut groups = BTreeMap::<String, Group>::new();
+    let mut groups = BTreeMap::<String, Group<'_>>::new();
     let mut paths = BTreeMap::new();
     for p in catalog.photos().filter(|p| !p.local) {
         if inspect.is_some()
@@ -442,19 +444,124 @@ mod tests {
         assert_eq!(offline["observed"]["missingAtRecordedPath"], 0);
     }
 
+    // The memory contract for the metadata accumulator: it must not allocate
+    // another copy of a path already owned by its immutable source photo.
+    #[test]
+    fn group_keys_borrow_the_catalog_owned_path_allocation() {
+        let p = Photo::new(
+            lightcraft_catalog::PhotoId(1),
+            Source::File { path: "/archive/very-long-original-file-name.jpg".into() },
+            "very-long-original-file-name.jpg",
+            "JPEG",
+            20,
+            20,
+            "2026-01-01",
+        );
+        let Source::File { path } = &p.source else { panic!("fixture must be a file") };
+        let mut group = Group::default();
+        group.add(&p);
+        assert_eq!(group.paths.len(), 1);
+        assert_eq!(group.paths.keys().next().unwrap().as_ptr(), path.as_ptr(), "the accumulator must borrow the stored path");
+    }
+
+    // The same stored path can occur in several flag groups with different
+    // recorded sizes. Global and per-group maxima must remain independent.
+    #[test]
+    fn metadata_only_storage_and_volumes_preserve_exact_paths_and_group_overlap() {
+        use lightcraft_catalog::{Flag, Op, PhotoId};
+        let mut catalog = Catalog::new();
+        let file = |id, path: &str, size, flag| {
+            let name = path.rsplit('/').next().unwrap_or("synthetic.jpg");
+            let mut p = Photo::new(PhotoId(id), Source::File { path: path.into() }, name, "JPEG", 20, 20, "2026-01-01");
+            p.ingest = Some(7);
+            p.file_size = size;
+            p.flag = flag;
+            p
+        };
+        let original = file(1, "/archive/Café.jpg", 10, Flag::Pick);
+        let mut copy = file(2, "/archive/Café.jpg", 40, Flag::Pick);
+        copy.copy_of = Some(original.id);
+        let mut deleted = file(3, "/archive/Café.jpg", 70, Flag::Reject);
+        deleted.deleted = true;
+        let mut local = file(9, "/archive/Café.jpg", 1000, Flag::None);
+        local.local = true;
+        let mut demo = Photo::new(PhotoId(10), Source::Demo { scene: 1 }, "demo", "JPEG", 20, 20, "2026-01-01");
+        demo.file_size = 999; // Non-file lengths are not recorded-path bytes.
+        for p in [
+            original,
+            copy,
+            deleted,
+            file(4, "/archive/Café.jpg", 0, Flag::None),
+            file(5, "/archive/café.jpg", 5, Flag::Pick),          // Case must stay distinct.
+            file(6, "/archive/Cafe\u{301}.jpg", 0, Flag::Reject), // Decomposed Unicode stays distinct.
+            file(7, "/archive/Unknown.jpg", 0, Flag::Reject),
+            file(8, "/archive/Unknown.jpg", 0, Flag::None),
+            local,
+            demo,
+        ] {
+            catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let imports = BTreeMap::from([(
+            7,
+            ingest::ArchiveMarks { stamp: "2026-01-01".into(), roots: BTreeMap::from([("/archive".into(), "volume:archive".into())]) },
+        )]);
+        let no_inspection = |_: &Path| -> Option<String> { panic!("metadata-only report must not inspect files") };
+        let storage = storage_from(&catalog, &imports, GroupBy::Flag, None, &no_inspection);
+        let total = &storage["total"];
+        assert_eq!(
+            total,
+            &json!({"photos":9,"virtualCopies":1,"recentlyDeleted":1,"nonFile":1,"logicalBytes":125,
+                "distinctPaths":4,"recordedPathBytes":75,"unknownSizePaths":2})
+        );
+        let by_flag = |flag| storage["groups"].as_array().unwrap().iter().find(|group| group["key"] == flag).unwrap()["counts"].clone();
+        assert_eq!(
+            by_flag("pick"),
+            json!({"photos":3,"virtualCopies":1,"recentlyDeleted":0,"nonFile":0,"logicalBytes":55,
+                "distinctPaths":2,"recordedPathBytes":45,"unknownSizePaths":0})
+        );
+        assert_eq!(
+            by_flag("reject"),
+            json!({"photos":3,"virtualCopies":0,"recentlyDeleted":1,"nonFile":0,"logicalBytes":70,
+                "distinctPaths":3,"recordedPathBytes":70,"unknownSizePaths":2})
+        );
+        assert_eq!(
+            by_flag("none"),
+            json!({"photos":3,"virtualCopies":0,"recentlyDeleted":0,"nonFile":1,"logicalBytes":0,
+                "distinctPaths":2,"recordedPathBytes":0,"unknownSizePaths":2})
+        );
+        assert!(storage["physicalBytes"].is_null() && storage["reclaimableBytes"].is_null() && storage["metadataInspection"].is_null());
+        let volumes = volumes_from(&catalog, &imports, false, &[], &no_inspection);
+        assert_eq!(volumes["catalogOnly"], true);
+        assert_eq!(volumes["inspected"], false);
+        let volumes = volumes["volumes"].as_array().unwrap();
+        assert_eq!(volumes.len(), 2);
+        let files = volumes.iter().find(|v| v["volumeId"] == "volume:archive").unwrap();
+        assert_eq!(files["status"], "notChecked");
+        assert_eq!(
+            files["counts"],
+            json!({"photos":8,"virtualCopies":1,"recentlyDeleted":1,"nonFile":0,"logicalBytes":125,
+                "distinctPaths":4,"recordedPathBytes":75,"unknownSizePaths":2})
+        );
+        let non_file = volumes.iter().find(|v| v["volumeId"].is_null()).unwrap();
+        assert_eq!(non_file["status"], "unknown");
+        assert_eq!(non_file["counts"]["photos"], 1);
+        assert_eq!(non_file["counts"]["nonFile"], 1);
+    }
+
     #[test]
     fn repeated_catalog_paths_do_not_count_as_repeated_files() {
+        let mut original =
+            Photo::new(lightcraft_catalog::PhotoId(1), Source::File { path: "/archive/a.jpg".into() }, "a.jpg", "JPEG", 20, 20, "2026-01-01");
+        original.file_size = 10;
+        let mut copy = original.clone();
+        copy.id = lightcraft_catalog::PhotoId(2);
+        copy.copy_of = Some(original.id);
+        let unknown =
+            Photo::new(lightcraft_catalog::PhotoId(3), Source::File { path: "/archive/b.jpg".into() }, "b.jpg", "JPEG", 20, 20, "2026-01-01");
         let mut group = Group::default();
-        let mut p = Photo::new(lightcraft_catalog::PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 20, 20, "2026-01-01");
-        p.source = Source::File { path: "/archive/a.jpg".into() };
-        p.file_size = 10;
-        group.add(&p);
-        p.copy_of = Some(p.id);
-        group.add(&p);
-        p.copy_of = None;
-        p.source = Source::File { path: "/archive/b.jpg".into() };
-        p.file_size = 0;
-        group.add(&p);
+        for p in [&original, &copy, &unknown] {
+            group.add(p);
+        }
         let c = group.finish();
         assert_eq!(
             (c.photos, c.virtual_copies, c.logical_bytes, c.distinct_paths, c.recorded_path_bytes, c.unknown_size_paths),
