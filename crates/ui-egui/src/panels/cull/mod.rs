@@ -159,7 +159,7 @@ impl Default for State {
             resumed: false,
             reads: true,
             background_faces: false,
-            hints: true,
+            hints: false,
             details: false,
             zoom: false,
             center: egui::pos2(0.5, 0.5),
@@ -1307,15 +1307,14 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             compact_stop_nav(app, ui);
         }
         let mut pos = format!("{} / {}", s.pos.photo, s.pos.photos);
-        if !one_stop {
-            pos.push_str(&format!("   ·   {} {} / {}", tr("Stop"), s.pos.stop, s.pos.stops));
-        }
         if solitary {
             pos.push_str(&format!("   ·   {}", tr("Single exposure")));
-        } else {
-            pos.push_str(&format!("   ·   {} {} / {}", tr("Frame"), s.pos.frame, s.pos.frames));
         }
-        ui.label(RichText::new(pos).size(12.0).strong());
+        // Stop and frame are navigated in their photographic strips. Keep
+        // their exact positions available without repeating both counters.
+        let spoken = format!("{pos}   ·   {} {} / {}   ·   {} {} / {}", tr("Stop"), s.pos.stop, s.pos.stops, tr("Frame"), s.pos.frame, s.pos.frames);
+        let response = ui.label(RichText::new(pos).size(12.0).strong()).on_hover_text(&spoken);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
         let progress = egui::ProgressBar::new(p.clamp(0.0, 1.0)).desired_width(100.0).desired_height(5.0).fill(selection_color(ui.ctx()));
         ui.add(progress);
         ui.label(RichText::new(format!("{done}/{} {}", s.counts.photos, tr("decided"))).small().color(t.text_label));

@@ -285,7 +285,7 @@ impl Default for AppSettings {
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
             startup_view: StartupView::Last,
-            cull_key_hints: true,
+            cull_key_hints: false,
             confirm_delete: true,
             ask_before_move: true,
             close_dialogs_outside: false,
