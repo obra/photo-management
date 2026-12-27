@@ -17,7 +17,7 @@ pub(crate) struct Anchor {
 /// Ordered selection has an allocation generation, so even away-and-back
 /// selection changes cannot make old paint authoritative.
 #[derive(Clone)]
-struct Scope {
+pub(crate) struct Scope {
     library: u64,
     source: LibrarySource,
     folder: Option<String>,
@@ -35,7 +35,7 @@ impl Scope {
     fn smart(s: &Session) -> Option<&Filter> {
         if let LibrarySource::Album(id) = s.source { s.catalog.album(id)?.smart.as_deref() } else { None }
     }
-    fn new(s: &Session) -> Self {
+    pub(crate) fn new(s: &Session) -> Self {
         Self {
             library: s.library_generation(),
             source: s.source,
@@ -51,7 +51,7 @@ impl Scope {
             active: s.selection.active,
         }
     }
-    fn matches(&self, s: &Session) -> bool {
+    pub(crate) fn matches(&self, s: &Session) -> bool {
         self.library == s.library_generation()
             && self.source == s.source
             && self.folder == s.library_folder
@@ -76,6 +76,10 @@ pub(crate) struct Presentation {
     anchor: Option<Anchor>,
     visible_active: bool,
     attempted: bool,
+    /// A deliberate date destination may not follow a different layout the
+    /// way an ordinary Review return can resolve its previous visible ID.
+    exact_destination: bool,
+    attempts: u8,
 }
 
 #[derive(Default)]
@@ -97,7 +101,7 @@ pub(crate) enum Restore {
     Anchor(Anchor),
 }
 
-fn unobstructed(app: &LightcraftApp) -> bool {
+pub(crate) fn unobstructed(app: &LightcraftApp) -> bool {
     app.ui.dialog.is_none()
         && !crate::library_open::blocks_input(app)
         && !crate::panels::library_problem::blocks_dialog_input(app)
@@ -138,6 +142,8 @@ pub(crate) fn begin_grid(app: &mut LightcraftApp, ui: &egui::Ui, generation: u64
         anchor: None,
         visible_active: false,
         attempted: false,
+        exact_destination: false,
+        attempts: 0,
     });
 }
 
@@ -185,7 +191,25 @@ pub(crate) fn complete(app: &mut LightcraftApp, ctx: &egui::Context, mut paint: 
     p.visible_active &= p.scope.active.is_some_and(visible);
     p.anchor = p.anchor.filter(|anchor| visible(anchor.id));
     if p.attempted {
-        app.contact_sheet.pending = None;
+        let date_not_visible = app
+            .contact_sheet
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.exact_destination && pending.anchor.is_some_and(|anchor| !visible(anchor.id)));
+        if date_not_visible {
+            // The closing popup can still obscure its destination for one
+            // accepted pass. Retry only a bounded number of real paints.
+            if let Some(pending) = &mut app.contact_sheet.pending {
+                pending.attempts += 1;
+                if pending.attempts >= 3 {
+                    anchor_unavailable(app);
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            app.contact_sheet.pending = None;
+        }
     }
     app.contact_sheet.accepted = paint.filter(|p| p.anchor.is_some());
 }
@@ -222,9 +246,35 @@ pub(crate) fn queue_return(app: &mut LightcraftApp) {
     app.contact_sheet.pending = place.filter(|p| p.scope.matches(&app.session));
 }
 
+/// Queue an explicit non-filtering viewport destination from a live date
+/// picker. Never accept an ambiguous rank or a published replacement list.
+pub(crate) fn queue_destination(app: &mut LightcraftApp, generation: u64, anchor: Anchor) -> bool {
+    if !app.ui.view.is_grid() || !unobstructed(app) || app.session.view_updating() || !anchor.y.is_finite() {
+        return false;
+    }
+    let (now, ids) = app.session.visible_layout_shared();
+    if now != generation || ids.get(anchor.rank) != Some(&anchor.id) || app.session.view_updating() {
+        return false;
+    }
+    app.contact_sheet.accepted = None;
+    app.contact_sheet.excursion = None;
+    app.contact_sheet.pending = Some(Presentation {
+        scope: Arc::new(Scope::new(&app.session)),
+        view: app.ui.view,
+        revision: app.ui.workstation_revision,
+        generation,
+        anchor: Some(anchor),
+        visible_active: false,
+        attempted: false,
+        exact_destination: true,
+        attempts: 0,
+    });
+    true
+}
+
 pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
     let Some(p) = app.contact_sheet.pending.as_ref() else { return Restore::None };
-    if p.view != app.ui.view || !p.scope.matches(&app.session) {
+    if p.view != app.ui.view || !p.scope.matches(&app.session) || (p.exact_destination && p.revision != app.ui.workstation_revision) {
         app.contact_sheet.pending = None;
         return Restore::None;
     }
@@ -235,6 +285,10 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
     if let Some(pass) = &mut app.contact_sheet.pass
         && let Some(anchor) = p.anchor
     {
+        if p.exact_destination && pass.generation != p.generation {
+            app.contact_sheet.pending = None;
+            return Restore::UserInput;
+        }
         pass.attempted = true;
         return Restore::Anchor(anchor);
     }
@@ -251,16 +305,29 @@ pub(crate) fn cancel_restore(app: &mut LightcraftApp) {
 /// The photo no longer belongs to this exact visible source. Fall back to
 /// normal navigation rather than revealing a missing/hidden member.
 pub(crate) fn anchor_unavailable(app: &mut LightcraftApp) {
+    let date = app.contact_sheet.pending.as_ref().is_some_and(|p| p.exact_destination);
     cancel_restore(app);
     if let Some(ctx) = app.tasks.repaint.clone() {
-        app.toast(&ctx, crate::i18n::tr("The previous contact-sheet photo is no longer visible."));
+        app.toast(
+            &ctx,
+            crate::i18n::tr(if date {
+                "The date destination is no longer visible."
+            } else {
+                "The previous contact-sheet photo is no longer visible."
+            }),
+        );
     }
 }
 
 /// A route/filter/selection command can change away and back before any
 /// paint. Reconcile both before and after each command, not just on a frame.
 pub(crate) fn reconcile(app: &mut LightcraftApp) {
+    let blocked = !unobstructed(app);
+    app.caches.grid.reconcile_date_jump(&app.session, app.ui.view, app.ui.workstation_revision, blocked);
     let state = &mut app.contact_sheet;
+    if state.pending.as_ref().is_some_and(|p| p.exact_destination && (p.view != app.ui.view || p.revision != app.ui.workstation_revision)) {
+        state.pending = None;
+    }
     for place in [&mut state.pass, &mut state.accepted, &mut state.excursion, &mut state.pending] {
         if place.as_ref().is_some_and(|p| !p.scope.matches(&app.session)) {
             *place = None;
@@ -294,6 +361,8 @@ mod tests {
             anchor: Some(Anchor { id: PhotoId(1), rank: 0, y: 20.0 }),
             visible_active: false,
             attempted: false,
+            exact_destination: false,
+            attempts: 0,
         };
         // The return was queued, but the new view is waiting for its first
         // accepted grid pass (e.g. a worker still owns current layout).

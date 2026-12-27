@@ -1,5 +1,8 @@
 //! Photo Grid (justified rows) and Square Grid. Virtualized: only visible cells request thumbnails.
 
+mod date_jump;
+#[cfg(test)]
+mod date_jump_flow_tests;
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
 #[cfg(test)]
@@ -101,8 +104,19 @@ pub struct GridCache {
     read: Option<ListRead>,
     large: Option<virtual_grid::VirtualGrid>,
     selection_summary: selection_summary::Cache,
+    date_jump: date_jump::Cache,
     stop_badges: HashMap<PhotoId, Option<StopBadge>>,
     stop_badge_key: Option<(u64, u64, u64)>,
+}
+
+impl GridCache {
+    pub(crate) fn reconcile_date_jump(&mut self, session: &lightcraft_engine::Session, view: ViewMode, revision: u64, blocked: bool) {
+        if blocked {
+            self.date_jump.invalidate();
+        } else {
+            self.date_jump.reconcile(session, view, revision);
+        }
+    }
 }
 
 /// What the grid read of each photo of a list, position by position: its own date group (a
@@ -358,6 +372,35 @@ fn sticky_contact_header<'a>(headers: &[Rect], runs: &'a [DateRun], viewport: Re
     Some((run, hr))
 }
 
+fn draw_source_header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, generation: u64, ids: &Arc<[PhotoId]>) {
+    match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
+        Some(b) => {
+            if host::live(ui) && !ui.ctx().will_discard() {
+                app.caches.grid.date_jump.dismiss(ui.ctx());
+            }
+            let local = app.caches.grid.local(&app.session.catalog, ids, generation);
+            if let Some(n) = local {
+                folder_header(app, ui, &b, ids, n, cnt);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                folder_header(app, ui, &b, ids, 0, &format!("{cnt} · Counting folder photos…"));
+            }
+        }
+        None => {
+            if let Some(date) =
+                date_jump::date_key(&app.session).filter(|_| !ids.is_empty() && !app.session.view_updating() && ui.available_width() >= 340.0)
+            {
+                library_header_date(app, ui, cnt, generation, ids, date);
+            } else {
+                if host::live(ui) && !ui.ctx().will_discard() {
+                    app.caches.grid.date_jump.dismiss(ui.ctx());
+                }
+                library_header(app, ui, cnt);
+            }
+        }
+    }
+}
+
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_layout_shared();
     // header: source title + count
@@ -370,20 +413,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         app.caches.grid.selection_summary.text(&app.session, ui.ctx(), &ids, &counted)
     };
-    match app.session.browse.clone().filter(|_| app.session.source == lightcraft_engine::LibrarySource::Folder) {
-        Some(b) => {
-            let local = app.caches.grid.local(&app.session.catalog, &ids, generation);
-            if let Some(n) = local {
-                folder_header(app, ui, &b, &ids, n, &cnt);
-            } else {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
-                folder_header(app, ui, &b, &ids, 0, &format!("{cnt} · Counting folder photos…"));
-            }
-        }
-        None => {
-            library_header(app, ui, &cnt);
-        }
-    }
+    draw_source_header(app, ui, &cnt, generation, &ids);
     super::chips::show(app, ui, &chips);
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
@@ -1586,10 +1616,41 @@ fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and
 /// the photo count.
 fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
+    library_header_layout(app, ui, cnt, 0.0).0
+}
+
+fn library_header_date(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, generation: u64, ids: &Arc<[PhotoId]>, date: SortKey) {
+    let label = crate::i18n::tr("Jump to date");
+    let width = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE).size().x.ceil() + 28.0;
+    let (_, button) = library_header_layout(app, ui, cnt, width);
+    // The header rectangle was already allocated; a separate child paints
+    // within it without advancing the parent cursor or changing the viewport.
+    let enabled = crate::contact_sheet::unobstructed(app);
+    let mut child = ui
+        .new_child(egui::UiBuilder::new().id_salt("grid-date-jump-button").max_rect(button).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let response = child
+        .add_enabled(enabled, egui::Button::new(label).min_size(vec2(width, 28.0)))
+        .on_hover_text(crate::i18n::tr("Go to a date without filtering photos"));
+    crate::widgets::register_response("grid:jump-date", response.rect, &response);
+    if !host::live(ui) || ui.ctx().will_discard() {
+        return;
+    }
+    if !enabled {
+        app.caches.grid.date_jump.dismiss(ui.ctx());
+        return;
+    }
+    let frame = date_jump::Frame { view: app.ui.view, revision: app.ui.workstation_revision, generation, ids, date };
+    if let Some(anchor) = app.caches.grid.date_jump.show(ui, &response, &app.session, frame) {
+        crate::contact_sheet::queue_destination(app, generation, anchor);
+    }
+}
+
+fn library_header_layout(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
     let t = Tokens::get(ui.ctx());
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     ui.painter().rect_filled(hr, 0.0, t.canvas);
     let full = crate::i18n::source_title(&app.session);
+    let reserve = if jump_width > 0.0 { jump_width + 16.0 } else { 0.0 };
     // the title gives way to the count: a long album or folder name is trimmed, in full on hover;
     // a count wider than all but the title's ellipsis (a narrow centre pane) is cut, as a Local
     // folder's is, and reads in full on hover
@@ -1599,8 +1660,8 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
         .size()
         .x
         .ceil()
-        .min((hr.width() - 96.0).max(0.0).floor());
-    let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
+        .min((hr.width() - 96.0 - reserve).max(0.0).floor());
+    let room = (hr.width() - 20.0 - count_w - 36.0 - reserve).max(0.0);
     let font = Tokens::role(ui, TypeRole::Heading);
     let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
     let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
@@ -1615,7 +1676,8 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     crate::widgets::register_with_tooltip(ui, "grid:title", title_rect, (title != full).then_some(full.as_str()));
     crate::widgets::register(ui, "grid:count", count.rect);
     craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
-    hr
+    let jump = Rect::from_min_size(pos2(count_box.left() - 8.0 - jump_width, hr.center().y - 14.0), vec2(jump_width, 28.0));
+    (hr, jump)
 }
 
 /// The line under "No photos in this folder". It names Include subfolders only while the
