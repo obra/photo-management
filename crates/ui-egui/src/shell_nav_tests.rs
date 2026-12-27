@@ -88,7 +88,7 @@ fn workspace_switcher_actual_geometry_and_accesskit() {
     assert!(crate::menubar::run_item(&mut h.app, "lens.cull", json!({})).is_err());
     assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
     // Actual modal close route, not a synthetic state replacement.
-    h.app.run("view.back",json!({})).unwrap();
+    h.app.run("view.back", json!({})).unwrap();
     h.step();
     assert!(h.app.ui.dialog.is_none());
     assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Develop);
@@ -559,35 +559,72 @@ fn workspace_shell_palette_contrast() {
     }
 }
 
-
 #[test]
 fn workspace_archive_roundtrip_fences_prior_native_and_pending_task_press() {
     use crate::state::Workstation;
-    let lib=crate::tests::fixtures::SyntheticLibrary::new("workspace-archive-fence");
-    let mut h=Headless::new(lib.app(),[1100.0,700.0],1.0);
-    h.app.run("lens.grid",json!({})).unwrap();
-    let selected=h.app.session.selection.clone();
-    let wait=std::time::Duration::from_secs(10);
-    assert!(h.step_until(wait,|h|crate::control::widget_rect(&h.app,"workspace:develop").is_some()));
-    let (tx,rx)=std::sync::mpsc::channel();
-    h.app.admit_gesture(&h.view.ctx.clone(),"ui.clickWidget".into(),json!({"id":"workspace:develop"}),tx).unwrap();
-    h.app.run("archive.open",json!({})).unwrap();
-    h.app.run("view.back",json!({})).unwrap();
-    assert!(h.step_until(wait,|h|h.app.pending_gestures.is_empty()));
-    assert_eq!(rx.try_recv().unwrap()["ok"],false);
-    assert_eq!(h.app.ui.workstation(),Workstation::Library);
-    let at=crate::control::widget_rect(&h.app,"workspace:develop").unwrap().center();
+    let lib = crate::tests::fixtures::SyntheticLibrary::new("workspace-archive-fence");
+    let mut h = Headless::new(lib.app(), [1100.0, 700.0], 1.0);
+    h.app.run("lens.grid", json!({})).unwrap();
+    let selected = h.app.session.selection.clone();
+    let wait = std::time::Duration::from_secs(10);
+    assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "workspace:develop").is_some()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), json!({"id":"workspace:develop"}), tx).unwrap();
+    h.app.run("archive.open", json!({})).unwrap();
+    h.app.run("view.back", json!({})).unwrap();
+    assert!(h.step_until(wait, |h| h.app.pending_gestures.is_empty()));
+    assert_eq!(rx.try_recv().unwrap()["ok"], false);
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    let at = crate::control::widget_rect(&h.app, "workspace:develop").unwrap().center();
     h.events.push(egui::Event::PointerMoved(at));
     h.step();
-    h.events.push(egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE});
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     h.step();
-    assert!(h.view.ctx.input(|i|i.pointer.any_down()));
-    h.app.run("archive.open",json!({})).unwrap();
-    h.app.run("view.back",json!({})).unwrap();
-    h.events.push(egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE});
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+    h.app.run("archive.open", json!({})).unwrap();
+    h.app.run("view.back", json!({})).unwrap();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     h.step();
-    assert_eq!(h.app.ui.workstation(),Workstation::Library,"old raw press is fenced");
-    assert_eq!(h.app.session.selection,selected);
-    assert_eq!(h.request("ui.clickWidget",json!({"id":"workspace:develop"}),wait)["ok"],true);
-    assert_eq!(h.app.ui.workstation(),Workstation::Develop,"a fresh deliberate click still works");
+    assert_eq!(h.app.ui.workstation(), Workstation::Library, "old raw press is fenced");
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:develop"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop, "a fresh deliberate click still works");
+}
+
+#[test]
+fn workspace_review_selected_task_has_no_restart_and_search_return_is_not_keep() {
+    use crate::state::Workstation;
+    use lightcraft_catalog::Flag;
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("shell-review-fit", 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Shell review fixture"})).unwrap();
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    for (width, height, old_w, old_h) in [(1440.0, 900.0, 776.0, 582.0), (1100.0, 700.0, 509.33, 382.0), (1025.0, 700.0, 509.33, 382.0)] {
+        h.size = egui::vec2(width, height);
+        assert!(h.step_until(wait, |h| h.app.image_rect.is_some_and(|r| r.width() > 100.0)));
+        for _ in 0..4 {
+            h.step();
+        }
+        let image = h.app.image_rect.unwrap();
+        // Baseline is exact published eeeb's real authored six-frame 4:3
+        // stage with identical viewport and no dialog. This synthetic
+        // fixture is also six frames and 4:3. No unlike-aspect comparison.
+        assert!(image.width() >= old_w - (old_w * 0.02_f32).max(4.0), "{width}: {image:?}");
+        assert!(image.height() >= old_h - (old_h * 0.02_f32).max(4.0), "{height}: {image:?}");
+        let before = h.app.run("cull.state", json!({})).unwrap();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"lens:cull"}), wait)["ok"], true);
+        let after = h.app.run("cull.state", json!({})).unwrap();
+        for key in ["run", "photo", "place", "plan", "scope"] {
+            assert_eq!(before[key], after[key], "selected Review must not restart run");
+        }
+    }
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), wait)["ok"], true);
+    assert_eq!(h.request("ui.key", json!({"key":"Enter"}), wait)["ok"], true);
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    assert!(h.app.cull_view.armed.is_none());
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
