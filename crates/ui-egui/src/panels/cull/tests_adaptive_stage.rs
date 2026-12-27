@@ -271,3 +271,75 @@ fn solitary_paired_exposure_keeps_exact_companion_file_inspection() {
     assert_eq!((run.serial, run.staged()), (serial, Some(raw.0)));
     assert_eq!(marks(&h), physical, "inspection changed no physical marks");
 }
+
+/// Removing the duplicate singleton thumbnail must not remove the current
+/// exposure's decision/rating badge. A real painted dock label, with actual
+/// glyph bounds and a spoken status/rating, replaces that lost information.
+fn assert_single_decision_status(h: &Headless, decision: &str, stars: u8) {
+    let stage = rect(h, "cull:stage");
+    let star_text = format!("{stars}★");
+    let star_words = format!("{stars} stars");
+    let has_rating = |s: &str| s.replace(' ', "").contains(&star_text) || s.contains(&star_words);
+    let shape = h.view.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text().contains(decision) && has_rating(t.galley.text()) => Some((t, shape.clip_rect)),
+        _ => None,
+    });
+    let (text, clip) = shape.unwrap_or_else(|| panic!("missing painted current decision {decision} and {stars} stars: {:?}", h.painted_text()));
+    let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+    assert!(
+        !text.galley.elided
+            && bounds.is_positive()
+            && bounds.left() >= 0.0
+            && bounds.right() <= h.size.x
+            && bounds.top() >= stage.bottom()
+            && bounds.bottom() <= h.size.y
+            && clip.expand(1.0).contains_rect(bounds),
+        "current decision/rating must be visibly in the dock, not clipped: {bounds:?} in {clip:?}, stage {stage:?}"
+    );
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+    assert!(
+        tree.update().nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(decision) && s.contains(&star_words))),
+        "one actual accessible current exposure label must speak {decision}, {star_words}"
+    );
+}
+
+#[test]
+fn solitary_stage_preserves_current_decision_and_rating_without_the_thumbnail() {
+    let lib = SyntheticLibrary::with_photos("adaptive-stage-status", 4);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("photo.flag", json!({"id":ids[0],"flag":"pick"})).unwrap();
+    app.run("photo.flag", json!({"id":ids[1],"flag":"reject"})).unwrap();
+    for (&id, rating) in ids.iter().zip([2, 3, 4, 5]) {
+        app.run("photo.rate", json!({"id":id,"rating":rating})).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    go(&mut h, ids[2]);
+    let physical = marks(&h);
+    let selection = h.app.session.selection.clone();
+    let partition = frozen_partition(&h);
+    let serial = snapshot(&h).target.run;
+    assert_eq!(partition, ids.iter().map(|id| vec![id.0]).collect::<Vec<_>>());
+    // Space is the real keyboard skip, not a fabricated flag. Revisiting it
+    // must display "Skipped", distinct from an ordinary undecided exposure.
+    key(&mut h, "Space");
+    go(&mut h, ids[2]);
+    assert!(snapshot(&h).frames[0].skipped);
+    for (width, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
+        h.size = egui::vec2(width, height);
+        for (id, decision, stars) in [(ids[0], "Picked", 2), (ids[1], "Rejected", 3), (ids[2], "Skipped", 4), (ids[3], "Undecided", 5)] {
+            go(&mut h, id);
+            assert_no_stack_rail(&h, id);
+            assert_single_decision_status(&h, decision, stars);
+            assert_eq!(snapshot(&h).target.run, serial);
+            assert_eq!(marks(&h), physical, "navigation/skip leaves physical flags and ratings alone");
+        }
+    }
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(frozen_partition(&h), partition);
+}
