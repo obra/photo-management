@@ -286,6 +286,17 @@ pub(crate) fn target(app: &LightcraftApp) -> Option<Target> {
 }
 
 pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    enter_with_policy(app, p, false)
+}
+
+/// The persistent Review task is a resume affordance, unlike an explicit
+/// named/ID-based Cull command. A different source requires a new, explicit
+/// sitting; retain the old cursor and present the existing restart card.
+pub(crate) fn enter_source_lens(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    enter_with_policy(app, p, true)
+}
+
+fn enter_with_policy(app: &mut LightcraftApp, p: &Value, source_lens: bool) -> Result<Value, String> {
     // Starting from an existing open source may resume its place. A restart is
     // explicit, not implied by merely returning to the lens.
     let from_grid = app.ui.view.is_grid();
@@ -295,7 +306,8 @@ pub(crate) fn enter(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     params["observedOnly"] = json!(true);
     // Returning to Cull must show its explicit restart offer for a stale
     // legacy grouping, rather than silently replacing the run or bouncing to Grid.
-    let stale = params["restart"] != true && app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog));
+    let stale = params["restart"] != true
+        && (app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog)) || (source_lens && source_mismatch(app)));
     let response = if stale { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
     let serial = response["run"].as_u64().unwrap_or_default();
     let hints = app.ui.settings.cull_key_hints;

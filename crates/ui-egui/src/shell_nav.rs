@@ -382,7 +382,8 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             }
             let source_only = params.get("ids").is_none() && params.get("id").is_none() && params["sourceOnly"] == true;
             let old = app.session.cull_run.as_ref().map(|run| run.serial);
-            match app.run("view.cull", params) {
+            let entered = if source_only { crate::panels::cull::enter_source_lens(app, &params) } else { app.run("view.cull", params) };
+            match entered {
                 Ok(v) => {
                     // New Review may start at the selected card ONLY if it was
                     // visibly painted in this exact source. A compatible

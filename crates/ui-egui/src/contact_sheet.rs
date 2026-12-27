@@ -88,6 +88,9 @@ pub(crate) struct State {
 
 pub(crate) enum Restore {
     None,
+    /// A valid ticket is waiting for the current grid geometry. Retain the
+    /// viewport until the first live pass; do not consume the ticket.
+    Deferred,
     /// The photographer scrolled on the returned contact sheet. Do not jump
     /// to the active photo before applying that input.
     UserInput,
@@ -180,6 +183,7 @@ pub(crate) fn complete(app: &mut LightcraftApp, ctx: &egui::Context, mut paint: 
         hit.enabled && r.is_positive() && crate::control::widget_target_visible(ctx, Some(hit), r.center())
     };
     p.visible_active &= p.scope.active.is_some_and(visible);
+    p.anchor = p.anchor.filter(|anchor| visible(anchor.id));
     if p.attempted {
         app.contact_sheet.pending = None;
     }
@@ -234,7 +238,7 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
             return Restore::Anchor(anchor);
         }
     }
-    Restore::None
+    Restore::Deferred
 }
 
 pub(crate) fn cancel_restore(app: &mut LightcraftApp) {

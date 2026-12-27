@@ -197,7 +197,7 @@ impl VirtualGrid {
                     follow
                 }
             }
-            crate::contact_sheet::Restore::UserInput => Follow::Stay,
+            crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred => Follow::Stay,
             crate::contact_sheet::Restore::None => follow,
         };
         if pin.is_none() {

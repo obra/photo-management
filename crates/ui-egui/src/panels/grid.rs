@@ -365,7 +365,7 @@ fn selected_file_size(app: &mut LightcraftApp, ui: &mut egui::Ui, sel_n: usize) 
 fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], limit: f32, user_input: bool) -> (Option<f32>, bool) {
     match crate::contact_sheet::restore(app, user_input) {
         crate::contact_sheet::Restore::None => (None, false),
-        crate::contact_sheet::Restore::UserInput => (None, true),
+        crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred => (None, true),
         crate::contact_sheet::Restore::Anchor(anchor) => {
             // A rank hint alone may point at a different photo. This ordinary
             // layout has at most 4096 cells; resolve only an exact visible ID.
