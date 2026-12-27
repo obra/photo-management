@@ -695,6 +695,121 @@ fn review_only_reserves_context_for_actual_search_or_temporary_banner() {
     assert!((h.app.canvas_rect.unwrap().top() - idle).abs() <= 1.0);
 }
 
+fn review_partition(app: &LightcraftApp) -> Vec<Vec<u64>> {
+    let run = app.session.cull_run.as_ref().unwrap().run();
+    (0..run.stops().len()).map(|i| run.stops().frames(i).to_vec()).collect()
+}
+
+fn review_physical_marks(
+    app: &LightcraftApp,
+) -> Vec<(lightcraft_catalog::PhotoId, lightcraft_catalog::Flag, u8, Option<lightcraft_catalog::ColorLabel>)> {
+    let mut marks = app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label)).collect::<Vec<_>>();
+    marks.sort_unstable_by_key(|m| m.0);
+    marks
+}
+
+fn review_source_action(h: &mut Headless, method: &str, params: serde_json::Value) {
+    let wait = std::time::Duration::from_secs(20);
+    let r = h.request(method, params, wait);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+    assert!(h.settle(wait), "{method} did not settle");
+}
+
+fn assert_review_resume_preserved(h: &mut Headless, original: &serde_json::Value, partition: &[Vec<u64>]) {
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "scope", "shown", "hidden"] {
+        assert_eq!(state[key], original[key], "a mismatched source silently changed {key}");
+    }
+    assert_eq!(review_partition(&h.app), partition, "the old frozen partition remains intact");
+}
+
+fn review_mismatch_requires_explicit_restart(use_filter: bool) {
+    use crate::state::Workstation;
+    let tag = if use_filter { "review-mismatch-filter" } else { "review-mismatch-source" };
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions(tag, 6, [640, 480]);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    for id in &ids[..2] {
+        app.run("photo.flag", json!({"id":id.0,"flag":"pick"})).unwrap();
+        app.run("photo.rate", json!({"id":id.0,"rating":3})).unwrap();
+    }
+    app.run("photo.label", json!({"id":ids[2].0,"label":"blue"})).unwrap();
+    app.run("photo.flag", json!({"id":ids[2].0,"flag":"reject"})).unwrap();
+    let marks = review_physical_marks(&app);
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    review_source_action(&mut h, "engine.execute", json!({"command":"view.photoGrid"}));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    let started = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(started["shown"], 6);
+    let original = h.app.run("cull.go", json!({"photo":ids[2].0,"run":started["run"],"libraryGeneration":started["libraryGeneration"]})).unwrap();
+    assert_eq!(original["photo"], ids[2].0);
+    let partition = review_partition(&h.app);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    let (command, change, reset) = if use_filter {
+        ("library.filter", json!({"rating":3,"wait":true}), json!({"rating":0,"wait":true}))
+    } else {
+        ("library.source", json!({"kind":"picks"}), json!({"kind":"all"}))
+    };
+    review_source_action(&mut h, "engine.execute", json!({"command":command,"params":change}));
+    assert_eq!(h.app.session.visible_cloned().len(), 2);
+    let selected = h.app.session.selection.clone();
+    let source = h.app.session.source;
+    let filter = h.app.session.filter.clone();
+    assert_review_resume_preserved(&mut h, &original, &partition);
+
+    // This is the same source-only task control a photographer uses, not an
+    // explicit named selection or a synthetic restart command.
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Review);
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert!(crate::panels::cull::source_mismatch(&h.app));
+    assert!(h.painted_text().iter().any(|s| s.contains("Source or filters changed")), "real restart-offer heading");
+    assert!(h.painted_text().iter().any(|s| s.contains("Cull this source")), "real explicit restart action");
+    assert!(crate::control::widget_rect(&h.app, "cull:keep").is_none(), "cannot decide against the old membership");
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone()), (source, filter.clone()));
+    assert_eq!(review_physical_marks(&h.app), marks);
+
+    // An unmodified Return is the displayed mismatch card's explicit Restart,
+    // not Keep. It must create the new two-member source without a decision.
+    review_source_action(&mut h, "ui.key", json!({"key":"Enter"}));
+    let fresh = h.app.run("cull.state", json!({})).unwrap();
+    assert_ne!(fresh["run"], original["run"]);
+    assert_eq!(fresh["shown"], 2);
+    let mut members = review_partition(&h.app).into_iter().flatten().collect::<Vec<_>>();
+    members.sort_unstable();
+    let mut expected = ids[..2].iter().map(|id| id.0).collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(members, expected, "explicit restart freezes only the new source");
+    assert!(!crate::panels::cull::source_mismatch(&h.app));
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!((h.app.session.source, h.app.session.filter.clone()), (source, filter));
+    assert_eq!(review_physical_marks(&h.app), marks);
+
+    // A deliberate explicit named-ID Review remains the legacy new-run route,
+    // even when the previous source-based Review no longer matches this grid.
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    review_source_action(&mut h, "engine.execute", json!({"command":command,"params":reset}));
+    assert_eq!(h.app.session.visible_cloned().len(), 6);
+    let selected = h.app.session.selection.clone();
+    let explicit = h.app.run("view.cull", json!({"ids":[ids[3].0],"name":"Explicit named selection"})).unwrap();
+    assert_ne!(explicit["run"], fresh["run"]);
+    assert_eq!(explicit["shown"], 1);
+    assert_eq!(review_partition(&h.app), vec![vec![ids[3].0]]);
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(review_physical_marks(&h.app), marks);
+}
+
+#[test]
+fn workspace_review_source_mismatch_preserves_old_run_until_explicit_restart() {
+    review_mismatch_requires_explicit_restart(false);
+}
+
+#[test]
+fn workspace_review_filter_mismatch_preserves_old_run_until_explicit_restart() {
+    review_mismatch_requires_explicit_restart(true);
+}
+
 fn closed_menu(nodes: &[crate::menubar::MenuNode]) {
     use crate::menubar::MenuNode;
     for node in nodes {

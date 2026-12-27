@@ -380,12 +380,42 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
             if params.get("ids").is_none() && params.get("id").is_none() {
                 params["sourceOnly"] = json!(true);
             }
-            match app.run("view.cull", params) {
-                Ok(v) => Ok(v),
+            let source_only = params.get("ids").is_none() && params.get("id").is_none() && params["sourceOnly"] == true;
+            let old = app.session.cull_run.as_ref().map(|run| run.serial);
+            let entered = if source_only { crate::panels::cull::enter_source_lens(app, &params) } else { app.run("view.cull", params) };
+            match entered {
+                Ok(v) => {
+                    // New Review may start at the selected card ONLY if it was
+                    // visibly painted in this exact source. A compatible
+                    // existing run keeps its own independent cursor.
+                    let selected = crate::contact_sheet::selected_entry(app);
+                    let target = app.session.cull_run.as_ref().and_then(|run| {
+                        let selected = selected?;
+                        (source_only
+                            && old != Some(run.serial)
+                            && run.run().observed_only()
+                            && app.session.catalog.shown_for(selected) == selected
+                            && run.run().shows(selected.0)
+                            && run.staged() != Some(selected.0))
+                        .then_some((run.serial, selected))
+                    });
+                    if let Some((run, photo)) = target {
+                        let generation = app.session.library_generation();
+                        if let Ok(moved) = app.run("cull.go", json!({"photo":photo.0,"run":run,"libraryGeneration":generation}))
+                            && moved["photo"] == photo.0
+                        {
+                            return Some(app.run("cull.state", json!({})));
+                        }
+                    }
+                    Ok(v)
+                }
                 Err(e) => fallback(app, &e),
             }
         }
         "lens.grid" => {
+            if app.ui.view == ViewMode::Cull {
+                crate::contact_sheet::queue_return(app);
+            }
             app.ui.view = app.ui.grid();
             Ok(json!({"view":"grid"}))
         }

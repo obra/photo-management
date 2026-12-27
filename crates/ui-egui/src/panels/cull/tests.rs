@@ -13,6 +13,44 @@ fn key(h: &mut Headless, key: &str) {
 }
 
 #[test]
+fn actual_escape_leaves_board_for_stage_then_returns_to_same_square_grid() {
+    use crate::state::ViewMode;
+    let lib = SyntheticLibrary::with_photos("cull-escape-route", 3);
+    let mut h = Headless::new(lib.app(), [1200.0, 800.0], 1.0);
+    let r = h.request("engine.execute", json!({"command":"view.squareGrid"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(TIMEOUT, |h| h.app.ui.view == ViewMode::SquareGrid && h.app.widgets.iter().any(|(id, _)| id == "lens:cull")));
+    assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid);
+    let selection = h.app.session.selection.clone();
+    let ids = h.app.session.visible_cloned();
+    let click = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":id}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    click(&mut h, "lens:cull");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Start && h.app.widgets.iter().any(|(id, _)| id == "cull:start")));
+    click(&mut h, "cull:start");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Stage && h.app.widgets.iter().any(|(id, _)| id == "cull:keep")));
+    let before = h.app.run("cull.state", json!({})).unwrap();
+    click(&mut h, "cull:board");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Board
+        && h.app.widgets.iter().any(|(id, _)| matches!(id.as_str(), "cull:board:back" | "cull:board:emptyBack"))));
+    key(&mut h, "Escape");
+    assert_eq!(h.app.ui.view, ViewMode::Cull, "the first Escape does not leave Review");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage, "the actual Board Escape returns to Stage");
+    assert!(h.step_until(TIMEOUT, |h| h.app.widgets.iter().any(|(id, _)| id == "cull:keep")));
+    key(&mut h, "Escape");
+    assert_eq!(h.app.ui.view, ViewMode::SquareGrid, "Stage Escape returns to the original grid presentation");
+    assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid);
+    assert_eq!(h.app.session.selection, selection);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "scope", "shown"] {
+        assert_eq!(after[key], before[key], "navigation changed {key}");
+    }
+}
+
+#[test]
 fn entering_cull_does_not_decide_and_return_on_unread_only_arms() {
     // An absent original cannot acquire a decision-quality image, even if the
     // machine has had time to try. No shortcut must touch a flag here.

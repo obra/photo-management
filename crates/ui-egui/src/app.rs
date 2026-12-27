@@ -89,6 +89,7 @@ impl LightcraftApp {
             session,
             ui: UiState::default(),
             cull_view: Default::default(),
+            contact_sheet: Default::default(),
             exposure_inspection: None,
             services,
             renderer: render::Renderer::default(),
@@ -410,6 +411,7 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        crate::contact_sheet::reconcile(self);
         self.check_face_editor();
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
@@ -501,6 +503,7 @@ impl LightcraftApp {
         self.ui.note_right();
         self.ui.note_grid();
         self.selection_changes();
+        crate::contact_sheet::reconcile(self);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
         self.end_stale_mask_preview();
