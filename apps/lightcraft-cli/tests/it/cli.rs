@@ -652,14 +652,17 @@ fn fresh_loaded_snapshot_starts_in_quiet_library() {
     let image = tmp("fresh-library.png");
     std::fs::write(
         &script,
-        format!("{}\n{}\n{}\n",
-            json!({"method": "ui.settle"}),
-            json!({"method": "ui.inspect"}),
-            json!({"method": "ui.widgets"})),
-    ).unwrap();
+        format!("{}\n{}\n{}\n", json!({"method": "ui.settle"}), json!({"method": "ui.inspect"}), json!({"method": "ui.widgets"})),
+    )
+    .unwrap();
     let output = Command::new(binary())
-        .args(["snapshot", "--demo", "--script"]).arg(&script).args(["-o"]).arg(&image)
-        .args(["--size", "1440x900"]).output().unwrap();
+        .args(["snapshot", "--demo", "--script"])
+        .arg(&script)
+        .args(["-o"])
+        .arg(&image)
+        .args(["--size", "1440x900"])
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let replies: Vec<Value> = String::from_utf8_lossy(&output.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(replies.len(), 3);
