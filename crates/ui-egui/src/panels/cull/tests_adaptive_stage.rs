@@ -374,7 +374,11 @@ fn solitary_stage_preserves_current_decision_and_rating_without_the_thumbnail() 
 // the older whole-sitting stop carousel. Exercise actual painted pictures,
 // real pointer/keyboard controls and the frozen decision scope.
 fn grouped_worktable(tag: &str) -> (SyntheticLibrary, Headless, Vec<PhotoId>) {
-    let lib = SyntheticLibrary::with_dimensions(tag, 8, [960, 640]);
+    grouped_worktable_dimensions(tag, [960, 640])
+}
+
+fn grouped_worktable_dimensions(tag: &str, dimensions: [usize; 2]) -> (SyntheticLibrary, Headless, Vec<PhotoId>) {
+    let lib = SyntheticLibrary::with_dimensions(tag, 8, dimensions);
     let mut app = lib.app();
     app.ui.settings.gpu = false;
     let mut ids = app.session.visible_cloned();
@@ -817,4 +821,131 @@ fn grouped_wide_worktable_matches_reference_photo_contact_band_and_action_anchor
     assert_eq!(snapshot(&h).target, target);
     assert_eq!(frozen_partition(&h), partition);
     assert_eq!(marks(&h), physical);
+}
+
+/// A wide Review is a coherent photo worktable, including actual source,
+/// group, contextual inspection, native actions, palette and shortcut chips.
+/// Verify the real state and physical hits, not a separately drawn concept.
+#[test]
+fn wide_review_chrome_matches_the_mock_hierarchy_and_routes_real_controls() {
+    let (_lib, mut h, ids) = grouped_worktable("review-chrome-fidelity");
+    let photo = h.app.image_rect.unwrap();
+    let snapshot_before = snapshot(&h);
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let selection = h.app.session.selection.clone();
+    let near = |a: f32, b: f32, d: f32| (a - b).abs() <= d;
+    let group = real_worktable_hit(&h, "cull:stop:2");
+    assert!(near(group.center().y, 79.0, 4.0) && near(group.left(), 612.0, 4.0), "header group: {group:?}");
+    for name in ["cull:back", "cull:board", "cull:compare", "cull:more"] {
+        let hit = real_worktable_hit(&h, name);
+        assert!(near(hit.center().y, 79.0, 4.0) && !hit.intersects(photo));
+    }
+    let reads = real_worktable_hit(&h, "cull:reads-toggle");
+    assert!(near(reads.left(), 1249.0, 3.0) && near(reads.top(), 119.0, 3.0) && near(reads.width(), 167.0, 3.0) && near(reads.height(), 35.0, 3.0));
+    let zoom = real_worktable_hit(&h, "cull:zoom");
+    assert!(near(zoom.left(), 1305.0, 3.0) && near(zoom.top(), 188.0, 3.0) && !zoom.intersects(photo) && !reads.intersects(photo));
+    let text = h.painted_text();
+    for phrase in
+        ["FRAME 3 OF 6 SHOWN", "Preview available", "Group 2 of 3", "Manual group", "Reversible · no files moved or deleted", "1 Already picked"]
+    {
+        assert!(text.iter().any(|v| v == phrase), "missing actual visual context {phrase:?}: {text:?}");
+    }
+    assert!(text.iter().any(|v| v == &snapshot_before.frame_name));
+    let current = h.app.session.catalog.photo(PhotoId(snapshot_before.target.photo)).unwrap();
+    let metadata = format!("{} · {} × {}", current.format.to_uppercase(), current.width, current.height);
+    assert!(text.iter().any(|v| v == &metadata));
+    let recommendation = h
+        .app
+        .cull_view
+        .verdict
+        .as_ref()
+        .filter(|v| !v.early && !snapshot_before.bracket)
+        .and_then(|v| match (&v.best, v.reason) {
+            (lightcraft_reads::Best::Clear(i), lightcraft_reads::Reason::Sharper { .. } | lightcraft_reads::Reason::OthersHaveIssues { .. })
+                if *i < v.frames.len() =>
+            {
+                Some(*i)
+            }
+            _ => None,
+        })
+        .and_then(|i| snapshot_before.frames.iter().find(|f| f.index == i))
+        .map_or_else(|| "No recommendation shown".to_owned(), |f| format!("Recommended frame {}", f.index + 1));
+    assert!(text.iter().any(|v| v == &recommendation));
+
+    assert!(!text.iter().any(|v| v.contains("0 Left alone") || v.contains("0 Already picked") || v == "Faces" || v == "Whole photo"));
+    assert!(access_contains(&h, "Technical reads · Closed"));
+    assert!(access_contains(&h, "Other existing decisions and hidden or protected exposures are left alone."));
+    let keep = real_worktable_hit(&h, "cull:keep");
+    let shapes = h.view.painted_shapes();
+    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
+    assert!(
+        shapes.iter().any(|s| matches!(s,egui::epaint::Shape::Rect(r) if r.rect==keep && r.fill==palette.accent)),
+        "real Keep carries the soft mint editorial role"
+    );
+    assert!(
+        shapes
+            .iter()
+            .any(|s| matches!(s,egui::epaint::Shape::Rect(r) if keep.contains_rect(r.rect) && near(r.rect.height(),20.0,0.1) && r.stroke.width>0.0)),
+        "actual distinct shortcut chip"
+    );
+    assert!(text.iter().any(|v| v == "Keep this + reject 3"));
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+    assert_eq!(h.app.image_rect.unwrap(), photo, "open inspector preserves actual photograph");
+    assert!(!real_worktable_hit(&h, "cull:faceSetup").intersects(photo));
+    key(&mut h, "/");
+    assert!(!h.app.cull_view.reads);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:zoom"}));
+    assert!(h.app.cull_view.zoom, "real side button invokes scoped zoom");
+    let fallback = real_worktable_hit(&h, "cull:zoom");
+    assert!(fallback.top() >= real_worktable_hit(&h, "cull:keep").top() - 1.0, "zoomed image gains matte, same control falls back to dock");
+    key(&mut h, "Z");
+    assert!(!h.app.cull_view.zoom);
+    assert_eq!(h.app.image_rect.unwrap(), photo);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:stop:2"}));
+    assert_eq!(snapshot(&h).target.photo, ids[1].0);
+    go(&mut h, ids[3]);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:compare"}));
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    // Real More exposes the preserved Backlog route instead of duplicating
+    // separate labels in the sparse header. Click outside to dismiss.
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:more"}));
+    assert!(egui::Popup::is_any_open(&h.view.ctx));
+    real_worktable_hit(&h, "cull:backlog");
+    ask(&mut h, "ui.click", json!({"x":100,"y":350}));
+    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    assert_eq!(snapshot(&h).target, snapshot_before.target);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(marks(&h), physical);
+}
+
+#[test]
+fn wide_review_panorama_and_compact_fallback_keep_inspection_reachable_without_covering_photo() {
+    let (_lib, mut h, ids) = grouped_worktable_dimensions("review-chrome-panorama", [1920, 640]);
+    let before = marks(&h);
+    let photo = h.app.image_rect.unwrap();
+    assert!(photo.width() > 1000.0);
+    for name in ["cull:reads-toggle", "cull:zoom"] {
+        let hit = real_worktable_hit(&h, name);
+        assert!(hit.top() >= real_worktable_hit(&h, "cull:keep").top() - 1.0 && !hit.intersects(photo));
+        assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == name).count(), 1);
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    let opened = h.app.image_rect.unwrap();
+    assert!((opened.center().x - 720.0).abs() <= 2.0);
+    assert!(!real_worktable_hit(&h, "cull:faceSetup").intersects(opened));
+    key(&mut h, "/");
+    assert_eq!(h.app.image_rect.unwrap(), photo);
+    for (w, height) in [(1100.0, 700.0), (1025.0, 700.0)] {
+        h.size = egui::vec2(w, height);
+        go(&mut h, ids[3]);
+        assert_whole_horizontal_siblings(&h, &ids[1..7], 0);
+        let reads = real_worktable_hit(&h, "cull:reads-toggle");
+        assert!(reads.top() >= real_worktable_hit(&h, "cull:keep").top() - 1.0);
+    }
+    assert_eq!(marks(&h), before);
 }

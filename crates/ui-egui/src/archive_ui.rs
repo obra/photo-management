@@ -1094,6 +1094,47 @@ mod native {
         use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
 
         #[test]
+        fn review_archive_status_requires_explicit_current_inspected_snapshot() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-archive-status", 3, [640, 480]);
+            let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+            let ids = h.app.session.visible_cloned();
+            h.app.run("view.cull", json!({"ids":ids})).unwrap();
+            h.step();
+            h.step();
+            let archive_text = |h: &Headless| h.painted_text().into_iter().filter(|s| s.starts_with("Archive")).collect::<Vec<_>>();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            // Synthetic cached engine response, not a claimed actual drive probe.
+            // Same root status schema as archive.volumes; the chrome must not
+            // start a probe merely by drawing or invent status for unknown.
+            let report = |inspected: bool| {
+                json!({"inspected":inspected,"volumes":[
+                    {"root":"/fixture/a","volumeId":"volume:a","status":"offline"},
+                    {"root":"/fixture/b","volumeId":"volume:b","status":"unknown"},
+                    {"root":"/fixture/c","volumeId":"volume:c","status":"online"}
+                ]})
+            };
+            h.app.archive_ui.generation = Some(h.app.session.library_generation());
+            h.app.archive_ui.drives = Some(Inventory { revision: h.app.session.catalog.revision, value: report(false) });
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            h.app.archive_ui.drives.as_mut().unwrap().value = report(true);
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive · 1 offline"]);
+            h.app.archive_ui.drives.as_mut().unwrap().revision = h.app.session.catalog.revision.wrapping_sub(1);
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            h.app.archive_ui.drives.as_mut().unwrap().revision = h.app.session.catalog.revision;
+            h.app.archive_ui.generation = None;
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            assert!(h.app.archive_ui.job.is_none(), "Review never probes drives itself");
+        }
+
+        #[test]
         fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
             let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("archive-owns-input", 2);
             let mut app = lib.on_disk_app();
