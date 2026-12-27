@@ -365,14 +365,20 @@ mod tests {
         assert_eq!(verified["pendingXmpInPoint"], 1);
         assert_eq!(s.catalog.xmp_pending(first_id), Some(latest), "verification does not retire the source intent");
         s.close_library().unwrap();
+        // close_library saves the live session; switching that same session
+        // retries its old library's pending writes before adopting the fresh
+        // catalog. End the source session while the blocker still exists.
+        drop(s);
 
         // The new destination opts into automatic mirroring, and the original is now
         // reachable with a free sidecar slot. Restoring old metadata must NOT queue
         // the historical mirror, even in this otherwise writable fixture.
         std::fs::rename(&blocked, tmp.path().join("blocker-removed")).unwrap();
-        assert!(first.is_file() && !blocked.exists());
+        let mut s = Session::new().with_fs();
         s.open_library(&fresh, false).unwrap();
         s.execute("library.xmpPreferences", &json!({"autoWrite":true,"naming":"full","regionFrame":"stored"})).unwrap();
+        assert_eq!(s.catalog.pending_xmp().count(), 0, "the fresh destination has no existing requests");
+        assert!(first.is_file() && !blocked.exists(), "the historical target is reachable and unwritten immediately before restore");
         let restored = s.execute("library.restoreBackup", &json!({"directory":backup,"point":point,"confirm":true})).unwrap();
         assert_eq!(restored["retiredPendingXmpFromPoint"], 1);
         assert_eq!(restored["catalogOnly"], true);
@@ -385,6 +391,8 @@ mod tests {
         assert_eq!(s.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":0}));
         assert!(!blocked.exists(), "restoring a historical intent did not publish a sidecar");
         s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
         s.open_library(&fresh, false).unwrap();
         assert_eq!(s.catalog.pending_xmp().count(), 0);
         assert_eq!(s.execute("library.retrySidecars", &json!({})).unwrap(), json!({"written":0,"waiting":0}));

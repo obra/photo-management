@@ -1170,12 +1170,50 @@ mod native {
         fn reveal_archive_control(h: &mut Headless, id: &str) {
             use crate::control::{widget_hit, widget_rect, widget_target_visible};
             let t = Duration::from_secs(10);
-            for _ in 0..30 {
-                let room = widget_rect(&h.app, "archive:scrollRoom").expect("actual archive scroll viewport");
+            assert!(h.settle(t), "archive layout settles before locating {id}");
+            let geometry = |h: &Headless| {
+                let body = widget_rect(&h.app, "dialog:body").expect("actual dialog body");
+                let room = widget_rect(&h.app, "archive:scrollRoom").expect("actual archive scroll viewport").intersect(body);
                 let target = widget_rect(&h.app, id).expect("actual archive control is laid out");
-                if room.contains(target.center()) && widget_target_visible(&h.view.ctx, widget_hit(&h.app, id), target.center()) {
-                    return;
+                (room, target)
+            };
+            let visible = |h: &Headless, room: egui::Rect, target: egui::Rect| {
+                room.contains(target.center()) && widget_target_visible(&h.view.ctx, widget_hit(&h.app, id), target.center())
+            };
+            for _ in 0..30 {
+                // Headless::settle waits for work, not necessarily egui's
+                // smoothed wheel delta or the dialog's new measured geometry.
+                // Require the actual clip and control rect to settle, as well.
+                let mut last = geometry(h);
+                let mut stable = 0;
+                for _ in 0..240 {
+                    h.step();
+                    let now = geometry(h);
+                    stable = if now == last && !h.view.ctx.input(|i| i.is_scrolling()) { stable + 1 } else { 0 };
+                    last = now;
+                    if stable >= 3 {
+                        break;
+                    }
                 }
+                assert!(stable >= 3, "archive geometry for {id} did not settle: {last:?}");
+                let (room, target) = last;
+                if visible(h, room, target) {
+                    // Let the real pointer reach the current target before
+                    // resolving the click. The control protocol itself still
+                    // refuses a stale, clipped, or covered press/release.
+                    let at = target.center();
+                    assert_eq!(h.request("ui.move", json!({"x":at.x,"y":at.y}), t)["ok"], true);
+                    assert!(h.settle(t));
+                    let (current_room, current_target) = geometry(h);
+                    if (current_room, current_target) == (room, target)
+                        && !h.view.ctx.input(|i| i.is_scrolling())
+                        && visible(h, current_room, current_target)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                assert!(room.is_positive(), "archive must have a visible scroll viewport");
                 assert_eq!(h.request("ui.move", json!({"x":room.center().x,"y":room.center().y}), t)["ok"], true);
                 let dy = (room.center().y - target.center().y).clamp(-300.0, 300.0);
                 assert_eq!(h.request("ui.scroll", json!({"dy":dy}), t)["ok"], true);
@@ -1212,14 +1250,15 @@ mod native {
 
             let mut h = Headless::new(LightcraftApp::new(session, Services::default()), [1100.0, 750.0], 1.0);
             h.app.run("archive.open", json!({})).unwrap();
-            h.step();
-            h.step();
-            h.app.archive_ui.tab = Tab::Backups;
-            h.app.archive_ui.directory = backup.to_string_lossy().into_owned();
-            h.app.archive_ui.point = point.clone();
-            h.app.archive_ui.point_external = true;
-            h.step();
-            h.step();
+            let t = Duration::from_secs(10);
+            assert!(h.settle(t));
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:backups"}), t)["ok"], true);
+            click_archive_control(&mut h, "archive:backupFolder");
+            assert_eq!(h.request("ui.text", json!({"text":backup.to_string_lossy()}), t)["ok"], true);
+            click_archive_control(&mut h, "archive:listBackups");
+            click_archive_control(&mut h, &format!("archive:point:backup:{point}"));
+            assert_eq!(h.app.archive_ui.point, point);
+            assert!(h.app.archive_ui.point_external);
             click_archive_control(&mut h, "archive:previewPoint");
             h.step();
             h.step();
