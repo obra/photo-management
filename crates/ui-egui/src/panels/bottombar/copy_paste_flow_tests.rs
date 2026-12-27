@@ -157,10 +157,13 @@ impl Review {
         ui["dialog"] = json!(self.app.ui.dialog);
         ui["toast"] = json!(self.app.ui.toast);
         ui["compare"] = json!(self.app.ui.compare);
+        ui["workstationIntent"] = json!(self.app.ui.workstation_intent.map(|intent| format!("{intent:?}")));
         let mut ui_rest = self.app.ui.clone();
         ui_rest.dialog = None;
         ui_rest.toast = None;
         ui_rest.compare = None;
+        // The transient task intent is predicted separately above; the rest remains exact.
+        ui_rest.workstation_intent = None;
         ui_rest.view = ViewMode::PhotoGrid;
         json!({"uiRest":format!("{ui_rest:?}"),"catalog":s.catalog,"revision":s.catalog.revision,"undo":Self::history(&s.undo),"redo":Self::history(&s.redo),
             "commits":s.commits(),"journal":s.journal,"recent":s.recent_keywords,"ui":ui,
@@ -442,12 +445,14 @@ impl Review {
         let mut next = self.stable.clone();
         next["ui"]["view"] = json!(ViewMode::Compare);
         next["ui"]["compare"] = json!([a, b]);
+        next["ui"]["workstationIntent"] = json!("Library");
         next["selection"] = json!({"ids":[a,b],"active":b});
         next["previousActive"] = json!(a);
         next["journal"].as_array_mut().unwrap().push(json!(["library.select",{"ids":[a,b],"active":b}]));
         self.expect(next);
         self.app.run("view.compare", json!({})).unwrap();
         self.accept("entered-genuine-compare");
+        assert_eq!(self.app.ui.workstation(), crate::state::Workstation::Library);
         assert_eq!(self.app.ui.compare, Some((a, b)));
         assert_eq!(self.app.session.active(), Some(PhotoId(b)));
     }
