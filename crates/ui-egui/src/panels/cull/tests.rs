@@ -576,9 +576,13 @@ fn cull_accesskit_controls_and_decided_context_are_real_and_safe() {
 /// Both side panels remain available at the accepted desktop widths.
 #[test]
 fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
-    let lib = SyntheticLibrary::new("cull-compact-layout");
-    let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
-    h.app.run("view.cull", json!({})).unwrap();
+    // Both rails are necessary for a real group, rather than a singleton.
+    let lib = SyntheticLibrary::with_photos("cull-compact-layout", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
     for (width, height, fraction) in [(1440.0, 900.0, 0.60), (1100.0, 700.0, 0.55), (1025.0, 700.0, 0.55)] {
         h.size = egui::vec2(width, height);
@@ -594,6 +598,207 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
         assert!(h.app.cull_view.reads, "compact width must not turn off readings");
         let text = h.painted_text();
         assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
+    }
+}
+
+/// Test the actual reserved stage and real controls, not the proposed dock's
+/// implementation constants. One total stop needs no duplicate thumbnail row;
+/// three stops still need their existing photographic navigator.
+#[test]
+fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_controls() {
+    use egui::accesskit::{Action, Role};
+
+    let lib = SyntheticLibrary::with_photos("cull-one-stop-dock", 6);
+    let mut one = lib.app();
+    let mut three = lib.app();
+    let mut ids = one.session.visible_cloned();
+    ids.sort_unstable();
+    assert_eq!(three.session.visible_cloned().len(), ids.len());
+    one.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    for pair in ids.chunks_exact(2) {
+        three.run("stack.group", json!({"ids":pair,"top":pair[0],"collapsed":false})).unwrap();
+    }
+    // Both fixtures are unread on purpose: a navigation gesture or resize must
+    // never accidentally authorize a decision.
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut one = Headless::new(one, [1440.0, 900.0], 1.0);
+    let mut three = Headless::new(three, [1440.0, 900.0], 1.0);
+    for h in [&mut one, &mut three] {
+        h.view.ctx.enable_accesskit();
+        h.app.run("view.cull", json!({"ids":ids})).unwrap();
+        key(h, "Enter");
+        h.app.cull_view.hints = true;
+        for _ in 0..4 {
+            h.step();
+        }
+    }
+    assert_eq!(super::snapshot(&one.app).unwrap().pos.stops, 1);
+    assert_eq!(super::snapshot(&three.app).unwrap().pos.stops, 3);
+
+    let dock_rect = |h: &Headless, name: &str| {
+        let rect = crate::control::widget_rect(&h.app, name).unwrap_or_else(|| panic!("missing {name}"));
+        let hit = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing real {name} response"));
+        let stage = h.app.canvas_rect.expect("actual reserved stage");
+        assert!(
+            rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
+            "{name}: {rect:?} stage {stage:?}"
+        );
+        assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "disabled or clipped {name}: {rect:?}, {:?}", hit.interact_rect);
+        rect
+    };
+    for (width, height) in [(1440.0, 900.0), (1100.0, 700.0), (1025.0, 700.0)] {
+        for h in [&mut one, &mut three] {
+            h.size = egui::vec2(width, height);
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+        let single = one.app.canvas_rect.unwrap();
+        let multi = three.app.canvas_rect.unwrap();
+        assert!(
+            (single.top() - multi.top()).abs() <= 1.0 && (single.width() - multi.width()).abs() <= 1.0,
+            "same header and rails: {single:?}, {multi:?}"
+        );
+        assert!(single.height() - multi.height() >= 44.0, "duplicate stop row still costs stage height: {single:?}, {multi:?}");
+        assert!(single.width() >= width * 0.55);
+        assert!(one.app.cull_view.reads);
+        access_text(&one, "CURRENT STACK");
+        access_text(&one, "Faces");
+        access_text(&one, "0/6 decided");
+        for id in [
+            "cull:stop:1",
+            "cull:previous-stop",
+            "cull:next-stop",
+            "cull:keep",
+            "cull:skip",
+            "cull:pick",
+            "cull:reject",
+            "cull:clear",
+            "cull:more",
+            "cull:undo",
+            "cull:scope",
+            "cull:auto",
+        ] {
+            dock_rect(&one, id);
+        }
+        let stop = dock_rect(&one, "cull:stop:1");
+        let scope = dock_rect(&one, "cull:scope");
+        assert!(
+            stop.height() < 44.0 && (stop.center().y - scope.center().y).abs() <= 10.0,
+            "single stop must be a compact navigator in the progress row: {stop:?}, {scope:?}"
+        );
+        let (_, selected) = access_node(&one, "cull:stop:1");
+        assert_eq!(selected.role(), Role::ListItem);
+        assert_eq!(selected.is_selected(), Some(true));
+        assert!(selected.label().is_some_and(|s| s.contains("Stop 1") && s.contains("6 photos")), "{selected:?}");
+        assert!(selected.supports_action(Action::Click));
+        for (id, label) in [("cull:previous-stop", "Previous stop"), ("cull:next-stop", "Next stop"), ("cull:keep", "Keep"), ("cull:skip", "Skip")] {
+            let (_, node) = access_node(&one, id);
+            assert_eq!(node.role(), Role::Button);
+            assert!(node.label().is_some_and(|s| s.contains(label)) && node.supports_action(Action::Click), "{id}: {node:?}");
+        }
+        // Multi-stop thumbnail navigator retains its full representative tiles,
+        // all three visible targets, and remains above the decision row.
+        let keep = dock_rect(&three, "cull:keep");
+        for id in ["cull:stop:1", "cull:stop:2", "cull:stop:3"] {
+            let rect = dock_rect(&three, id);
+            assert!(rect.height() >= 44.0 && rect.bottom() <= keep.top(), "{id}: {rect:?}, Keep {keep:?}");
+        }
+        assert!(crate::control::widget_hit(&one.app, "cull:stop:2").is_none());
+    }
+
+    let click = |h: &mut Headless, id: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":id}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    };
+    let first = one.app.session.cull_run.as_ref().unwrap().staged();
+    key(&mut one, "Down");
+    let second = one.app.session.cull_run.as_ref().unwrap().staged();
+    assert_ne!(first, second);
+    key(&mut one, "Enter");
+    assert!(one.app.cull_view.armed.is_some(), "unread Keep arms, never decides");
+    click(&mut one, "cull:stop:1");
+    assert!(one.app.cull_view.armed.is_none());
+    assert_eq!(one.app.session.cull_run.as_ref().unwrap().staged(), first, "compact current stop retains cull.go landing semantics");
+    click(&mut one, "cull:previous-stop");
+    assert_eq!(one.app.session.cull_run.as_ref().unwrap().staged(), first, "previous from first stop is the edge");
+    assert_eq!(one.app.cull_view.mode, Mode::Stage);
+    click(&mut one, "cull:next-stop");
+    assert_eq!(one.app.cull_view.mode, Mode::End, "next from sole stop still finishes the sitting");
+
+    click(&mut three, "cull:stop:2");
+    assert_eq!(super::snapshot(&three.app).unwrap().pos.stop, 2);
+    key(&mut three, "Left");
+    assert_eq!(super::snapshot(&three.app).unwrap().pos.stop, 1);
+    key(&mut three, "Right");
+    assert_eq!(super::snapshot(&three.app).unwrap().pos.stop, 2);
+    for h in [&one, &three] {
+        assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    }
+}
+
+#[test]
+fn single_paired_stop_dock_preserves_mixed_originals_badge_and_progress() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::new("cull-one-stop-mixed");
+    let mut app = lib.app();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    let make = |id, name: &str, format, kind, flag| {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 6000, 4000, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p.flag = flag;
+        p
+    };
+    app.session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::AddPhoto { photo: Box::new(make(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject)) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick)) },
+            ],
+        })
+        .unwrap();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":[raw.0,jpeg.0]})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
+    for hints in [true, false] {
+        h.app.cull_view.hints = hints;
+        for _ in 0..4 {
+            h.step();
+        }
+        let snapshot = super::snapshot(&h.app).unwrap();
+        assert_eq!(snapshot.pos.stops, 1);
+        assert_eq!(snapshot.pos.photos, 1);
+        assert_eq!(snapshot.target.photo, raw.0);
+        access_text(&h, "Mixed decisions");
+        access_text(&h, "1/1 decided");
+        let stage = h.app.canvas_rect.unwrap();
+        let stop = crate::control::widget_rect(&h.app, "cull:stop:1").unwrap();
+        assert!(stop.height() < 44.0, "one exposure needs only the compact navigator: {stop:?}");
+        for id in ["cull:companions", "cull:stop:1", "cull:previous-stop", "cull:next-stop", "cull:keep", "cull:undo", "cull:scope", "cull:auto"] {
+            let rect = crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+            let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("missing real {id} response"));
+            assert!(
+                rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
+                "{id}: {rect:?}"
+            );
+            assert!(hit.interact_rect.expand(1.0).contains_rect(rect), "clipped {id}: {rect:?}, {:?}", hit.interact_rect);
+        }
+        let r = h.request("ui.clickWidget", json!({"id":"cull:stop:1"}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
     }
 }
 

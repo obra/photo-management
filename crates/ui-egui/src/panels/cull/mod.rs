@@ -16,6 +16,8 @@ mod pictures;
 mod reads;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_adaptive_stage;
 
 pub(crate) use keys::{default_key as scoped_default, handle_keys, run as run_view_key};
 
