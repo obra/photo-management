@@ -408,6 +408,104 @@ fn the_keyword_repair_writes_the_sidecar_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Merely rating a file must not turn its browsing fallback into a real
+/// capture clock, either on reread or when rebuilding from its sidecar.
+#[test]
+fn fallback_date_is_not_written_to_xmp_or_promoted_on_reread() {
+    use lightcraft_catalog::CaptureProvenance;
+    let src = temp_dir("fallback-date-xmp");
+    let path = src.join("scan.png");
+    write_png(&path, 71);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = only(&s);
+    let before = s.catalog.photo(id).unwrap().captured.clone();
+    assert!(before.is_some());
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    let sidecar = src.join("scan.xmp");
+    let packet = std::fs::read_to_string(&sidecar).unwrap();
+    let read = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
+    assert_eq!(read.captured, None, "a routine rating must not mint EXIF capture evidence");
+    assert_eq!(read.rating, Some(4));
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured, before);
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    let mut rebuilt = Session::new().with_fs();
+    rebuilt.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let again = rebuilt.catalog.photo(only(&rebuilt)).unwrap();
+    assert_eq!(again.captured, before, "the browsing date remains available");
+    assert_eq!(again.capture_provenance, CaptureProvenance::FileModified);
+    assert_eq!(again.rating, 4);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn fallback_date_does_not_overwrite_genuine_external_xmp_capture() {
+    use lightcraft_catalog::CaptureProvenance;
+    let src = temp_dir("fallback-external-xmp-date");
+    let path = src.join("scan.png");
+    write_png(&path, 72);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    let sidecar = src.join("scan.xmp");
+    let genuine = "1987-06-05T04:03:02";
+    std::fs::write(
+        &sidecar,
+        lightcraft_meta::write_xmp(
+            &lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso(genuine), ..Default::default() },
+            None,
+        ),
+    )
+    .unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+    let packet = std::fs::read_to_string(&sidecar).unwrap();
+    let read = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
+    assert_eq!(read.captured.as_deref(), Some(genuine), "unrelated XMP writes preserve external capture metadata");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured.as_deref(), Some(genuine));
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::RecordedMetadata);
+    // Human correction still writes, and undo restores the actual previous date.
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time":"1988-07-06T05:04:03"})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1988-07-06"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::RecordedMetadata);
+    let packet = std::fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().captured.as_deref(), Some(genuine));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn undo_capture_edit_to_file_fallback_removes_the_written_xmp_date() {
+    use lightcraft_catalog::CaptureProvenance;
+    let src = temp_dir("fallback-xmp-undo");
+    let path = src.join("scan.png");
+    write_png(&path, 73);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = only(&s);
+    let before = s.catalog.photo(id).unwrap().captured.clone();
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time":"1987-06-05T04:03:02"})).unwrap();
+    let sidecar = src.join("scan.xmp");
+    assert!(std::fs::read_to_string(&sidecar).unwrap().contains("1987-06-05"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured, before);
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    let packet = std::fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().captured, None);
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().captured, before);
+    assert_eq!(s.catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Edit Capture Time is written to the sidecar with auto-write on, like every other change the
 /// sidecar carries: another app sees the corrected time, and so does a library rebuilt from the
 /// sidecars for a file with no capture time of its own (a time embedded in the file is kept over

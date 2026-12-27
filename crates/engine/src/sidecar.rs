@@ -428,8 +428,11 @@ const GPS_SAME_DEGREES: f64 = 1e-7;
 /// sidecar (Read Metadata from File, an import, Synchronize Folder's look for news, a catalogue
 /// import) comes here, so all of them agree on what the photo ends with.
 pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
-    if p.captured.is_none() {
-        p.captured = sc.captured.clone();
+    if (p.captured.is_none() || p.capture_provenance.clock_untrusted())
+        && let Some(captured) = &sc.captured
+    {
+        p.captured = Some(captured.clone());
+        p.capture_provenance = lightcraft_catalog::CaptureProvenance::RecordedMetadata;
     }
     if let Some(r) = sc.rating {
         p.rating = r;
@@ -1065,7 +1068,9 @@ pub fn sidecar_packet_with(
         // one a reject was read from); a rated reject keeps its stars, the reject in `lc:flag`
         rating: Some(if p.flag == Flag::Reject && p.rating == 0 { -1 } else { p.rating.min(5) as i8 }),
         label: p.label.map(|l| cat.label_name(l)),
-        capture_time: p.captured.as_deref().and_then(lightcraft_meta::DateTime::parse_iso),
+        // A filesystem date is useful to browse but must not be written back
+        // as camera metadata (a re-read would turn it into a capture clock).
+        capture_time: p.captured.as_deref().filter(|_| !p.capture_provenance.clock_untrusted()).and_then(lightcraft_meta::DateTime::parse_iso),
         gps: p.meta.gps.map(|(latitude, longitude)| lightcraft_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
@@ -2078,7 +2083,9 @@ impl Session {
             Op::SetMeta { id, meta: Box::new(q.meta.clone()) },
         ];
         if q.captured != p.captured {
-            ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
+            ops.push(Op::capture_with_provenance(id, q.captured.clone(), q.capture_provenance));
+        } else if q.capture_provenance != p.capture_provenance {
+            ops.push(Op::SetCaptureProvenance { id, captured: q.captured.clone(), provenance: q.capture_provenance });
         }
         if q.sidecar_read_profile != p.sidecar_read_profile {
             ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
@@ -2939,6 +2946,20 @@ mod tests {
         d.masks.push(lightcraft_develop::Mask { id: 1, ..Default::default() });
         p.develop = Arc::new(d);
         p
+    }
+
+    #[test]
+    fn provenance_only_does_not_queue_metadata_write() {
+        let id = PhotoId(1);
+        let date = Some("2026-01-14T05:58:48".to_string());
+        let mut ids = Vec::new();
+        op_photos(
+            &Op::SetCaptureProvenance { id, captured: date.clone(), provenance: lightcraft_catalog::CaptureProvenance::RecordedMetadata },
+            &mut ids,
+        );
+        assert!(ids.is_empty(), "learning the source of an unchanged displayed time must not create an automatic mirror intent");
+        op_photos(&Op::capture_with_provenance(id, date, lightcraft_catalog::CaptureProvenance::UserDeclared), &mut ids);
+        assert_eq!(ids, vec![id], "an actual user date edit keeps its existing mirror behavior");
     }
 
     #[test]

@@ -916,7 +916,7 @@ mod tests {
         s.compact_library().unwrap();
         let root = path.parent().unwrap().parent().unwrap().to_path_buf();
         let snap: Value = serde_json::from_slice(&std::fs::read(root.join("catalog.snap")).unwrap()).unwrap();
-        assert_eq!(snap["version"], 1004);
+        assert_eq!(snap["version"], serde_json::json!(lightcraft_catalog::journal::VERSION));
         assert_eq!(snap["photos"], 2002);
         assert!(snap["files"].as_array().is_some_and(|files| !files.is_empty()), "a segmented manifest");
         let old = super::super::preview(&mut s, Some(BTreeSet::from([PhotoId(1)]))).unwrap()["plan"].as_str().unwrap().to_owned();

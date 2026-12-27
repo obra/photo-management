@@ -413,7 +413,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
     let keywords = catalog.export_keywords(&m.keywords);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
-    out.capture_time = photo.captured.as_deref().and_then(DateTime::parse_iso);
+    // A known filesystem fallback is not an EXIF capture timestamp.
+    out.capture_time = photo.captured.as_deref().filter(|_| !photo.capture_provenance.clock_untrusted()).and_then(DateTime::parse_iso);
     out.rating = (photo.rating > 0).then_some(photo.rating as i8);
     // Pixels are exported upright: orientation is baked in.
     out.orientation = Some(lightcraft_meta::Orientation::Normal);

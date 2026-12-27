@@ -215,6 +215,9 @@ struct LaneCandidate {
 
 impl LaneCandidate {
     fn new(photo: &Photo, shot: &Shot) -> Option<Self> {
+        if shot.clock_untrusted {
+            return None;
+        }
         let scope = CameraScope::new(photo, shot, CameraModel::new(photo)?)?;
         let clock = lane_clock(photo)?;
         Self::with_clock(photo, shot, scope, clock)
@@ -338,6 +341,12 @@ fn known_evidence(catalog: &Catalog, columns: &Columns, shots: &[Shot], missing:
             // Missing make says nothing. Retain an observed make so a later
             // incompatible nonempty make is still detected for the serial.
             first.make.clone_from(&model.make);
+        }
+        // Serial/model metadata remains collision evidence, but a filesystem
+        // clock proves neither proximity nor a consecutive capture. Exclude
+        // it before ALL exact and compatible-make time index inserts.
+        if shot.clock_untrusted {
+            continue;
         }
         let Some(scope) = CameraScope::new(photo, shot, model) else { continue };
         let model_scope = scope.without_make();
@@ -506,6 +515,7 @@ impl Columns {
         Some(Shot {
             key: chunk.ids.get(i)?.0,
             at_ms: time.map(|(at, _)| at),
+            clock_untrusted: bits & bit::CLOCK_UNTRUSTED != 0,
             body: *chunk.body.get(i)?,
             folder: self.folders.first(*chunk.folder.get(i)?),
             number: columns::parts(chunk.text_of(i)).next().and_then(file_number),

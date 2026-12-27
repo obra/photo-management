@@ -442,3 +442,27 @@ fn look_alike_hashes_need_something_to_look_at() {
     assert!(!looks_alike(picture, picture.rotate_left(9)));
     assert!(!looks_alike(0, 0) && !looks_alike(u64::MAX, u64::MAX));
 }
+
+#[test]
+fn fallback_clock_dates_are_order_only_not_automatic_grouping_evidence() {
+    let a = Shot { body: 1, folder: 1, ..shot(1, 100) };
+    let b = Shot { body: 1, folder: 1, clock_untrusted: true, bias_thirds: Some(-3), ..shot(2, 250) };
+    let c = Shot { body: 1, folder: 1, clock_untrusted: true, bias_thirds: Some(0), ..shot(3, 400) };
+    let d = Shot { body: 1, folder: 2, clock_untrusted: true, bias_thirds: Some(3), ..shot(4, 550) };
+    let partition = split(&[d, b, a, c], &Rules::default(), &|_, _| Some(true));
+    assert_eq!(partition.len(), 4, "clock fallback does not create pace, bracket, look-alike timing or folder continuation");
+    assert_eq!(partition.all(), &[1, 2, 3, 4], "the fallback still determines chronology");
+    assert_eq!(partition.when(1), Some(lightcraft_cull::stops::When::At(250)));
+    let by_hand = [Shot { hand: Some(4), ..b }, Shot { hand: Some(4), ..c }];
+    let partition = split(&by_hand, &Rules::default(), &|_, _| None);
+    assert_eq!(partition.len(), 1);
+    assert_eq!(partition.why(0), Why::ByHand);
+}
+
+#[test]
+fn fallback_rows_do_not_count_against_a_real_camera_seconds_tie() {
+    let shots: Vec<_> = (1..=6).map(|id| Shot { clock_untrusted: id > 2, ..shot(id, 100) }).collect();
+    let partition = split(&shots, &Rules { max_at_once: 2, ..Default::default() }, &|_, _| None);
+    assert_eq!(partition.frames(0), &[1, 2], "only two photos actually have capture timing evidence");
+    assert_eq!(partition.len(), 5);
+}

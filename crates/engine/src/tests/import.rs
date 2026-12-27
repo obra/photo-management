@@ -9580,6 +9580,7 @@ fn mtime_only_import_is_not_a_camera_burst(command: &str) {
         assert_eq!(stops.stacks(), 0);
         for p in session.catalog.photos() {
             assert_eq!(p.captured.as_deref(), Some(CLOCK), "existing date fallback for browsing is retained");
+            assert_eq!(p.capture_provenance, lightcraft_catalog::CaptureProvenance::FileModified);
         }
     };
     assert_singles(&s);
@@ -9623,8 +9624,68 @@ fn embedded_capture_clock_not_file_mtime_controls_real_burst() {
     s.execute("ingest.start", &json!({"paths": [a, b], "wait": true})).unwrap();
     assert_eq!(s.catalog.photos().count(), 2);
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() == Some("2026-04-03T12:00:00")));
+    assert!(s.catalog.photos().all(|p| p.capture_provenance == lightcraft_catalog::CaptureProvenance::RecordedMetadata));
     assert_eq!(s.catalog.stops().len(), 1, "genuine capture metadata still supports the existing grouping");
     assert_eq!(s.catalog.stops().why(0), lightcraft_cull::stops::Why::Burst);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copy, Local promotion, Recently Deleted restore, explicit time editing and
+/// compaction must not reinterpret a stored file fallback as recorded metadata.
+#[test]
+fn capture_provenance_survives_copy_promotion_restore_and_time_edit() {
+    use lightcraft_catalog::{CaptureProvenance, PhotoId};
+    let dir = temp_dir("capture-provenance-copy-local-restore");
+    let lib = dir.join("catalog");
+    let copy = dir.join("photos/copy.png");
+    let browse = dir.join("photos/browse.png");
+    write_png(&copy, 41);
+    write_png(&browse, 42);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [copy], "mode": "copy"})).unwrap();
+    let copied = PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(Path::new(s.catalog.photo(copied).unwrap().library_file().unwrap()).starts_with(lib.join("Originals")));
+    let r = s.execute("library.import", &json!({"paths": [browse], "local": true})).unwrap();
+    let browsed = PhotoId(r["imported"][0].as_u64().unwrap());
+    let assert_fallback = |session: &Session, id| {
+        let p = session.catalog.photo(id).unwrap();
+        assert_eq!(p.captured.as_deref(), Some(CLOCK));
+        assert_eq!(p.capture_provenance, CaptureProvenance::FileModified);
+    };
+    assert_fallback(&s, copied);
+    assert_fallback(&s, browsed);
+    assert!(s.catalog.photo(browsed).unwrap().local);
+    let r = s.execute("library.import", &json!({"paths": [browse]})).unwrap();
+    assert_eq!(r["imported"], json!([browsed.0]), "{r}");
+    assert!(!s.catalog.photo(browsed).unwrap().local);
+    assert_fallback(&s, browsed);
+    s.execute("photo.delete", &json!({"ids": [browsed.0]})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.catalog.photo(browsed).unwrap().deleted);
+    assert_fallback(&s, browsed);
+    let r = s.execute("library.import", &json!({"paths": [browse]})).unwrap();
+    assert_eq!(r["restored"], json!([browsed.0]), "{r}");
+    assert_fallback(&s, browsed);
+    s.execute("photo.setCaptureTime", &json!({"ids": [browsed.0], "time":"2026-03-01T10:15:00"})).unwrap();
+    let p = s.catalog.photo(browsed).unwrap();
+    assert_eq!(p.captured.as_deref(), Some("2026-03-01T10:15:00"));
+    assert_eq!(p.capture_provenance, CaptureProvenance::UserDeclared);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_fallback(&s, browsed);
+    s.compact_library().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut cold = Session::new().with_fs();
+    cold.open_library(&lib, false).unwrap();
+    assert_fallback(&cold, copied);
+    assert_fallback(&cold, browsed);
+    assert!(!cold.catalog.photo(browsed).unwrap().deleted);
+    cold.close_library().unwrap();
+    drop(cold);
+    let _ = std::fs::remove_dir_all(dir);
 }

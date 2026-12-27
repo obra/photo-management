@@ -1680,6 +1680,13 @@ fn apply_caption(p: &mut Photo, src: &CatalogPhoto) {
     }
 }
 
+fn apply_capture_time(p: &mut Photo, capture_time: &str) {
+    if p.captured.as_deref() != Some(capture_time) {
+        p.capture_provenance = lightcraft_catalog::CaptureProvenance::Unknown;
+    }
+    p.captured = Some(capture_time.into());
+}
+
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -1922,7 +1929,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
         let capture_time = text(&src.image, "captureTime");
         if lightcraft_catalog::dates::iso_seconds(capture_time).is_some() {
-            p.captured = Some(capture_time.into());
+            apply_capture_time(&mut p, capture_time);
         } else if !capture_time.is_empty() {
             warnings.push(format!("image {} capture time {capture_time:?} is not a date and was left out", src.source_id));
         }
@@ -1977,6 +1984,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if let Some(c) = p.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_none()) {
             warnings.push(format!("image {} library capture time {c:?} is not a date and was cleared", src.source_id));
             p.captured = None;
+            p.capture_provenance = lightcraft_catalog::CaptureProvenance::Unknown;
         }
         // Only virtual-copy masters, and library photos more than one row resolves to, need a second owned photo while
         // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
@@ -2008,7 +2016,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetFlag { id: p.id, flag: p.flag },
                 Op::SetLabel { id: p.id, label: p.label },
                 Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
-                Op::SetCaptured { id: p.id, captured: p.captured.clone() },
+                Op::capture_with_provenance(p.id, p.captured.clone(), p.capture_provenance),
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
             ops.extend(
