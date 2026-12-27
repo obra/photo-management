@@ -711,3 +711,83 @@ fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
     assert_eq!(h.app.session.selection, selection);
     assert_eq!(marks(&h), physical, "resize, scroll and scope never decide a physical original");
 }
+
+/// Exact wide design anchors are measured from actual stage geometry and
+/// actual textured/lettered paint shapes, not a separately fabricated overlay.
+#[test]
+fn grouped_wide_worktable_matches_reference_photo_contact_band_and_action_anchors() {
+    let (_lib, mut h, ids) = grouped_worktable("worktable-wide-reference-anchors");
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let target = snapshot(&h).target;
+    let near = |a: f32, b: f32, tolerance: f32| (a - b).abs() <= tolerance;
+    let photo = h.app.image_rect.expect("real settled rendered photograph");
+    assert!(
+        near(photo.left(), 269.0, 2.0) && near(photo.top(), 101.0, 2.0) && near(photo.width(), 902.0, 3.0) && near(photo.height(), 601.0, 2.0),
+        "architect's centered wide image: {photo:?}"
+    );
+    let keep = real_worktable_hit(&h, "cull:keep");
+    assert!(
+        near(keep.left(), 24.0, 2.0) && near(keep.top(), 844.0, 2.0) && near(keep.width(), 204.0, 3.0) && near(keep.height(), 40.0, 2.0),
+        "actual wide Keep: {keep:?}"
+    );
+    let shapes = h.view.painted_shapes();
+    let all_cards: Vec<_> = ids[1..7].iter().map(|id| real_worktable_hit(&h, &format!("cull:frame:{}", id.0))).collect();
+    for (ordinal, card) in all_cards.iter().enumerate() {
+        let preview = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::epaint::Shape::Rect(s) if s.brush.is_some() && card.contains_rect(s.rect) => Some(s.rect),
+                _ => None,
+            })
+            .expect("each displayed sibling has a real textured rectangle");
+        assert!(
+            near(preview.top(), 719.0, 2.0) && near(preview.width(), 106.0, 2.0) && near(preview.height(), 71.0, 2.0),
+            "actual sibling preview: {preview:?}"
+        );
+        let ordinal = format!("{:02}", ordinal + 1);
+        let caption = shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::epaint::Shape::Text(t) if t.galley.job.text == ordinal && card.contains(t.visual_bounding_rect().center()) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("real external ordinal caption in the card");
+        assert!(caption.top() > preview.bottom() && near(caption.bottom(), 807.0, 4.0), "external caption: {caption:?}");
+    }
+    assert!(near((all_cards[0].left() + all_cards[5].right()) / 2.0, 720.0, 2.0));
+    assert!(
+        shapes.iter().any(|shape| matches!(shape, egui::epaint::Shape::LineSegment { points, .. }
+        if near(points[0].y, 825.0, 2.0) && near(points[1].y, 825.0, 2.0) && (points[1].x - points[0].x).abs() > 1300.0)),
+        "actual action divider"
+    );
+    let previous = real_worktable_hit(&h, "cull:previous-stop");
+    let next = real_worktable_hit(&h, "cull:next-stop");
+    assert!(
+        previous.left() >= 1325.0 && near(previous.top(), 751.0, 2.0) && next.left() > previous.left() && (32.0..=36.0).contains(&previous.height()),
+        "separate right navigation {previous:?}, {next:?}"
+    );
+    for name in ["cull:skip", "cull:pick", "cull:reject", "cull:clear", "cull:more", "cull:undo", "cull:scope", "cull:auto", "cull:reads-toggle"] {
+        real_worktable_hit(&h, name);
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    let opened = h.app.image_rect.unwrap();
+    assert!((opened.center() - photo.center()).length() <= 2.0 && (opened.size() - photo.size()).length() <= 2.0);
+    assert!(!real_worktable_hit(&h, "cull:faceSetup").intersects(opened));
+    key(&mut h, "/");
+    // Hidden scope is a nonphoto disclosure. The actual hidden originals
+    // never regain clickable sibling nodes or authorization.
+    super::action(&mut h.app, "cull.scope", json!({"scope":"undecided"}));
+    go(&mut h, ids[3]);
+    assert_eq!(snapshot(&h).hidden, 2);
+    assert!(h.painted_text().iter().any(|t| t == "2 hidden"));
+    assert!(h.painted_text().iter().any(|t| t == "Left unchanged"));
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", ids[1].0)).is_none());
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", ids[6].0)).is_none());
+    assert_eq!(snapshot(&h).keep_scope.unwrap().rejects, 3);
+    assert_eq!(snapshot(&h).target, target);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(marks(&h), physical);
+}
