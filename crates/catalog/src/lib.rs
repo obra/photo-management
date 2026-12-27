@@ -250,6 +250,13 @@ pub enum Op {
         id: PhotoId,
         captured: Option<String>,
     },
+    /// Evidence about the exact current displayed date, without changing the
+    /// date or scheduling a metadata sidecar write. Format version 1005.
+    SetCaptureProvenance {
+        id: PhotoId,
+        captured: Option<String>,
+        provenance: CaptureProvenance,
+    },
     /// Assisted culling scores.
     SetAnalysis {
         id: PhotoId,
@@ -1471,7 +1478,7 @@ impl Catalog {
                 }
                 self.changes.now = now;
             }
-            Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
+            Op::SetCaptured { .. } | Op::SetCaptureProvenance { .. } => self.changes.now = Aspects::CAPTURED,
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } | Op::SetStopHint { .. } => self.changes.now = Aspects::ANALYSIS,
@@ -1516,6 +1523,9 @@ impl Catalog {
             Op::AddPhoto { mut photo } => {
                 if self.photos.contains_key(&photo.id) {
                     return Err(CatalogError::Invalid(format!("photo {:?} exists", photo.id)));
+                }
+                if photo.captured.is_none() && !photo.capture_provenance.is_unknown() {
+                    return Err(CatalogError::Invalid("capture evidence requires a date".into()));
                 }
                 photo.trim_history();
                 let id = photo.id;
@@ -1803,7 +1813,25 @@ impl Catalog {
                     return Err(CatalogError::Invalid(format!("not a date: {c}")));
                 }
                 let p = self.photo_mut(id)?;
-                Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
+                let changed = p.captured != captured;
+                let old = std::mem::replace(&mut p.captured, captured);
+                if changed && !p.capture_provenance.is_unknown() {
+                    let provenance = std::mem::take(&mut p.capture_provenance);
+                    // Old SetCaptured records never assert evidence about a
+                    // new date. Undo reinstates the old date and its evidence
+                    // in one reversible batch, even for this legacy operation.
+                    Op::Batch { ops: vec![Op::SetCaptured { id, captured: old.clone() }, Op::SetCaptureProvenance { id, captured: old, provenance }] }
+                } else {
+                    Op::SetCaptured { id, captured: old }
+                }
+            }
+            Op::SetCaptureProvenance { id, captured, provenance } => {
+                let p = self.photo_mut(id)?;
+                if p.captured != captured || (captured.is_none() && !provenance.is_unknown()) {
+                    return Err(CatalogError::Invalid("capture evidence must describe the current date".into()));
+                }
+                let old = std::mem::replace(&mut p.capture_provenance, provenance);
+                Op::SetCaptureProvenance { id, captured, provenance: old }
             }
             Op::Relink { id, file_name, source, format, kind } => {
                 if let Some(p) = self.photos.get(&id) {
@@ -2074,6 +2102,10 @@ impl Catalog {
                 changed.push(format!("photo {} was filed as {}", p.id.0, id.0));
                 Arc::make_mut(p).id = *id;
             }
+            if p.captured.is_none() && !p.capture_provenance.is_unknown() {
+                Arc::make_mut(p).capture_provenance = CaptureProvenance::Unknown;
+                changed.push(format!("photo {}: capture evidence with no date was cleared", id.0));
+            }
             if p.history.len() > HISTORY_LIMIT {
                 let n = Arc::make_mut(p).trim_history();
                 changed.push(format!("photo {}: {n} History step(s) beyond the newest {HISTORY_LIMIT} dropped", id.0));
@@ -2253,6 +2285,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetLabel { .. }
         | Op::SetMeta { .. }
         | Op::SetCaptured { .. }
+        | Op::SetCaptureProvenance { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
         | Op::SetAnalysis { .. }

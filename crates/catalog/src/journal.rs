@@ -117,6 +117,7 @@
 //! | 1002 | confirmed named people imported without face geometry | `Meta.confirmed_people` |
 //! | 1003 | durable automatic XMP outbox and generation acknowledgements | `Catalog.xmp_intents`, `Op::SetXmpIntent` |
 //! | 1004 | dedicated managed Copy publication provenance | `Photo.managed_copy` |
+//! | 1005 | distinguish camera timing evidence from filesystem dates | `Photo.capture_provenance`, `Op::SetCaptureProvenance` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -218,7 +219,8 @@ const STOP_HINT_FORMAT_VERSION: u32 = 1001;
 const CONFIRMED_PEOPLE_FORMAT_VERSION: u32 = 1002;
 const XMP_OUTBOX_FORMAT_VERSION: u32 = 1003;
 const MANAGED_COPY_FORMAT_VERSION: u32 = 1004;
-pub const VERSION: u32 = MANAGED_COPY_FORMAT_VERSION;
+const CAPTURE_PROVENANCE_FORMAT_VERSION: u32 = 1005;
+pub const VERSION: u32 = CAPTURE_PROVENANCE_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -1838,10 +1840,13 @@ impl Journal {
         let people = behind < CONFIRMED_PEOPLE_FORMAT_VERSION;
         let xmp_outbox = behind < XMP_OUTBOX_FORMAT_VERSION;
         let managed_copy = behind < MANAGED_COPY_FORMAT_VERSION;
+        let capture_evidence = behind < CAPTURE_PROVENANCE_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetXmpIntent { .. } if xmp_outbox => return true,
+                Op::SetCaptureProvenance { .. } if capture_evidence => return true,
+                Op::AddPhoto { photo } if capture_evidence && !photo.capture_provenance.is_unknown() => return true,
                 Op::AddPhoto { photo } if managed_copy && photo.managed_copy.is_some() => return true,
                 Op::AddPhoto { photo } if people && !photo.meta.confirmed_people.is_empty() => return true,
                 Op::SetMeta { meta, .. } if people && !meta.confirmed_people.is_empty() => return true,
@@ -1872,7 +1877,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents or managed Copy publication provenance"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents, managed Copy publication or capture date provenance"
             )));
         }
         let t0 = web_time::Instant::now();

@@ -323,7 +323,9 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // it and the relink with it
         let captured = info.captured.as_deref().filter(|c| lightcraft_catalog::dates::iso_seconds(c).is_some());
         if let Some(captured) = captured.filter(|_| never_read && ph.captured.is_none()) {
-            ops.push(Op::SetCaptured { id, captured: Some(captured.to_string()) });
+            let provenance =
+                if info.capture_provenance.is_unknown() { lightcraft_catalog::CaptureProvenance::RecordedMetadata } else { info.capture_provenance };
+            ops.push(Op::capture_with_provenance(id, Some(captured.to_string()), provenance));
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
         ops.extend(convert::reload_wb_op(ph, &info, camera, same_path));

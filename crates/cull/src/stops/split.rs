@@ -83,6 +83,7 @@ struct Item {
     /// The camera and the folder; for photos in a hand-made stack, the stack.
     lane: u64,
     at: i64,
+    clock_untrusted: bool,
     /// `u32::MAX` when the name has no number: after those that have.
     number: u32,
     /// The counter started over just before this one.
@@ -97,6 +98,7 @@ impl Item {
         Item {
             lane,
             at: moment(shot),
+            clock_untrusted: shot.clock_untrusted,
             number: shot.number.unwrap_or(u32::MAX),
             turned: false,
             hint: shot.hint,
@@ -167,7 +169,7 @@ fn typed_dates(items: &[Item], rules: &Rules) -> Vec<Range<usize>> {
     let mut typed = Vec::new();
     let mut from = 0;
     for tied in items.chunk_by(|a, b| a.lane == b.lane && a.at == b.at) {
-        if tied.len() > rules.max_at_once.max(1) && dated(tied[0].at) {
+        if dated(tied[0].at) && tied.iter().filter(|item| !item.clock_untrusted).count() > rules.max_at_once.max(1) {
             typed.push(from..from + tied.len());
         }
         from += tied.len();
@@ -255,7 +257,7 @@ impl Splitter<'_> {
     /// What ties item `i` to the one before it, in a stack that began at `start`.
     fn tie(&mut self, start: usize, i: usize) -> Option<Tie> {
         let (before, item) = (self.items[i - 1], self.items[i]);
-        if self.begins(&item) || !self.in_reach(i) {
+        if self.begins(&item) || !self.in_reach(i) || before.clock_untrusted || item.clock_untrusted {
             return None;
         }
         let pause = item.at.saturating_sub(before.at);
@@ -327,7 +329,7 @@ impl Splitter<'_> {
             let Some(shots) = self.items.get(from..from + frames) else { return false };
             let pauses = || shots.windows(2).map(|pair| pair[1].at.saturating_sub(pair[0].at));
             let one_go = shots.windows(2).all(|pair| pair[0].lane == pair[1].lane && !self.begins(&pair[1]));
-            if !one_go || pauses().any(|pause| pause > slow_bracket(self.rules)) {
+            if !one_go || shots.iter().any(|shot| shot.clock_untrusted) || pauses().any(|pause| pause > slow_bracket(self.rules)) {
                 return false;
             }
             let mut biases = [0i32; 9];
@@ -459,6 +461,8 @@ fn runs_on(items: &[Item], group: &Group, next: &Group, rules: &Rules) -> bool {
     let first = &items[(next.last + 1 - next.frames) as usize];
     let numbers = first.number == last.number.saturating_add(1) || (last.number == LAST_NUMBER && first.number <= 1);
     first.lane != last.lane
+        && !first.clock_untrusted
+        && !last.clock_untrusted
         && first.hint == Hint::None
         && dated(last.at)
         && dated(first.at)

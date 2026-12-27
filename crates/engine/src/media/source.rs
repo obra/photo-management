@@ -482,6 +482,7 @@ pub struct ProbeInfo {
     pub kind: MediaKind,
     pub file_size: u64,
     pub captured: Option<String>,
+    pub capture_provenance: lightcraft_catalog::CaptureProvenance,
     /// The file's modification time (ISO 8601, the clock of [`crate::import::system_clock`]): the
     /// capture date of a file whose metadata has none, as Lightroom does (exports saved without
     /// metadata would otherwise all land under "Unknown Date").

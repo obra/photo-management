@@ -173,7 +173,8 @@ impl Columns {
     }
 
     fn agree(&self, a: &Row, b: &Row) -> bool {
-        same_time(a.captured, b.captured) && same_shape(a.facts.bits, b.facts.bits) && self.same_camera(a, b)
+        let time = |r: &Row| if r.facts.bits & facts::bit::CLOCK_UNTRUSTED != 0 { 0 } else { r.captured };
+        same_time(time(a), time(b)) && same_shape(a.facts.bits, b.facts.bits) && self.same_camera(a, b)
     }
 
     fn same_camera(&self, a: &Row, b: &Row) -> bool {

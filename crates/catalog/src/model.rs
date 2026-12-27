@@ -433,6 +433,10 @@ pub struct Photo {
     /// ISO 8601 local capture time.
     #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub captured: Option<String>,
+    /// The provenance of the displayed capture date, not a second timestamp.
+    /// Older records did not preserve where that date came from.
+    #[serde(default, skip_serializing_if = "CaptureProvenance::is_unknown")]
+    pub capture_provenance: CaptureProvenance,
     pub imported: String,
     #[serde(default, skip_serializing_if = "crate::shared::blank")]
     pub meta: Meta,
@@ -555,6 +559,34 @@ pub struct Photo {
     /// whether the user changed anything since (see [`crate::local`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_baseline: Option<u64>,
+}
+
+/// What actually established the displayed capture date. An unknown legacy
+/// date is not silently reclassified from a matching filesystem timestamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureProvenance {
+    #[default]
+    Unknown,
+    RecordedMetadata,
+    FileModified,
+    UserDeclared,
+}
+
+impl CaptureProvenance {
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+
+    /// A known filesystem fallback is useful to browse, not camera timing
+    /// evidence. Legacy Unknown keeps its prior behavior pending explicit repair.
+    pub fn clock_untrusted(self) -> bool {
+        self == Self::FileModified
+    }
+
+    pub fn recorded_metadata(captured: Option<&str>) -> Self {
+        if captured.is_some() { Self::RecordedMetadata } else { Self::Unknown }
+    }
 }
 
 /// The person's word on where automatic stacks begin (docs/design.md, *Stops*).
@@ -682,6 +714,7 @@ impl Photo {
             height,
             file_size: 0,
             captured: None,
+            capture_provenance: CaptureProvenance::Unknown,
             imported: imported.to_string(),
             meta: Meta::default(),
             rating: 0,

@@ -824,7 +824,12 @@ fn fill_missing_meta_for(
         ops.push(Op::SetMeta { id, meta: Box::new(m) });
     }
     if ph.captured.is_none() && info.captured.is_some() {
-        ops.push(Op::SetCaptured { id, captured: info.captured.clone() });
+        let provenance = if info.capture_provenance.is_unknown() {
+            lightcraft_catalog::CaptureProvenance::recorded_metadata(info.captured.as_deref())
+        } else {
+            info.capture_provenance
+        };
+        ops.push(Op::capture_with_provenance(id, info.captured.clone(), provenance));
     }
     ops
 }
@@ -1336,7 +1341,10 @@ mod tests {
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert_eq!((meta.camera.as_str(), meta.lens.as_str(), meta.aperture), ("Canon EOS R6 Mark III", "RF24-105mm", Some(6.3)));
         assert_eq!((meta.title.as_str(), meta.iso), ("Mine", Some(800)), "set fields are kept");
-        assert!(matches!(ops.get(1), Some(Op::SetCaptured { captured: Some(_), .. })));
+        assert!(matches!(ops.get(1), Some(Op::Batch { ops }) if
+        matches!(ops.as_slice(), [Op::SetCaptured { captured: Some(_), .. }, Op::SetCaptureProvenance {
+            provenance: lightcraft_catalog::CaptureProvenance::RecordedMetadata, ..
+        }])));
         // nothing missing → nothing to do
         ph.meta = (**meta).clone();
         ph.captured = Some("2026-10-04T08:16:11".into());

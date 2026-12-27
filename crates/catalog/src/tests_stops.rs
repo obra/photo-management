@@ -61,6 +61,7 @@ fn shots(c: &Catalog) -> Vec<Shot> {
         Shot {
             key: p.id.0,
             at_ms: time.map(|(at, _)| at),
+            clock_untrusted: p.capture_provenance == crate::CaptureProvenance::FileModified,
             body: numbered(&mut bodies.0, &mut bodies.1, format!("{:?} {body}", p.kind == MediaKind::Video), row.body),
             folder: numbered(&mut folders.0, &mut folders.1, folder, columns.folders.first(row.folder)),
             number: digits.map(|run| run[run.len().saturating_sub(9)..].parse().unwrap()),
@@ -158,6 +159,9 @@ fn scalar_inputs(photos: &[&Arc<Photo>], shots: &[Shot]) -> (BTreeMap<ScalarPatt
         let Some(model) = scalar_model(photo) else { continue };
         if let Some(body) = body {
             evidence.known_models.entry(body).or_default().push(model.clone());
+        }
+        if photo.capture_provenance == crate::CaptureProvenance::FileModified {
+            continue;
         }
         let Some(scope) = scalar_scope(photo, shot, model) else { continue };
         let Some((subsecond, offset)) = scalar_clock(photo) else { continue };
@@ -898,5 +902,63 @@ fn compatible_missing_make_does_not_split_a_model_only_group_without_positive_co
         // Duplicate counters and no fractional witness in the exact pattern
         // mean no positive alias. Compatible missing make is only a veto.
         assert_camera_groups(&c, &[vec![1, 2], vec![3], vec![4]]);
+    }
+}
+
+#[test]
+fn file_clock_neither_qualifies_missing_camera_alias_nor_creates_competing_body() {
+    use crate::CaptureProvenance::{FileModified, RecordedMetadata};
+    let mut c = intermittent_serial_catalog();
+    // Same counter as a true capture, but only a filesystem date. If it enters
+    // the candidate component, its duplicate counter blocks the true alias.
+    let mut missing = camera_lane_shot(5, "IMG_0101.PNG", "authored", "", 200, false);
+    missing.capture_provenance = FileModified;
+    c.apply(Op::AddPhoto { photo: Box::new(missing) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+    // An unrelated known body has a different counter pattern. Its filesystem
+    // timestamp must not be treated as evidence of a nearby competing camera.
+    let mut known = camera_lane_shot(6, "DSC_7777.JPG", "authored", "two", 225, false);
+    known.capture_provenance = FileModified;
+    let captured = known.captured.clone();
+    c.apply(Op::AddPhoto { photo: Box::new(known) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5], vec![6]]);
+    // Real clock evidence, identified without changing the display timestamp,
+    // invalidates the cached lane map; undo restores the prior qualification.
+    let undo = c.apply(Op::SetCaptureProvenance { id: PhotoId(6), captured, provenance: RecordedMetadata }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5], vec![6]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5], vec![6]]);
+}
+
+#[test]
+fn file_clock_does_not_erase_body_model_collision_evidence() {
+    let mut c = intermittent_serial_catalog();
+    // A real incompatible body/model observation must still be considered
+    // even when its capture clock is not suitable for proximity inference.
+    let mut collision = camera_lane_shot(5, "DSC_7777.JPG", "elsewhere", "one", 225, false);
+    collision.capture_provenance = crate::CaptureProvenance::FileModified;
+    collision.meta.make = "Different vendor".into();
+    collision.meta.camera = "Different model".into();
+    let undo = c.apply(Op::AddPhoto { photo: Box::new(collision) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+}
+
+#[test]
+fn file_clock_never_enters_compatible_make_veto_halo() {
+    use crate::CaptureProvenance::{FileModified, RecordedMetadata};
+    for candidate_make_missing in [false, true] {
+        let (mut c, mut competitor) = compatible_make_fixture(candidate_make_missing, "two");
+        competitor.capture_provenance = FileModified;
+        let captured = competitor.captured.clone();
+        c.apply(Op::AddPhoto { photo: Box::new(competitor) }).unwrap();
+        // In both directions the compatible-make halo ignores the untrusted
+        // date. Only a real clock is evidence of a competing nearby body.
+        assert_camera_groups(&c, &[vec![1, 2, 3], vec![4]]);
+        let undo = c.apply(Op::SetCaptureProvenance { id: PhotoId(4), captured, provenance: RecordedMetadata }).unwrap();
+        assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4]]);
+        c.apply(undo).unwrap();
+        assert_camera_groups(&c, &[vec![1, 2, 3], vec![4]]);
     }
 }

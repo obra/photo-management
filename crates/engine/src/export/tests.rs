@@ -1089,6 +1089,25 @@ fn graphic_watermark_is_placed_scaled_and_blended() {
 }
 
 #[test]
+fn rendered_export_never_promotes_a_filesystem_date_to_capture_metadata() {
+    use lightcraft_catalog::{CaptureProvenance, Catalog};
+    let stamp = "2026-09-30T14:05:09";
+    let mut p = named("SCAN.png");
+    p.captured = Some(stamp.into());
+    let c = Catalog::new();
+    let o = ExportOptions::default();
+    for provenance in
+        [CaptureProvenance::FileModified, CaptureProvenance::Unknown, CaptureProvenance::RecordedMetadata, CaptureProvenance::UserDeclared]
+    {
+        p.capture_provenance = provenance;
+        let m = export_metadata(&p, &c, &o).unwrap();
+        let expected = if provenance == CaptureProvenance::FileModified { None } else { lightcraft_meta::DateTime::parse_iso(stamp) };
+        assert_eq!(m.capture_time, expected, "{provenance:?}");
+        assert_eq!(p.captured.as_deref(), Some(stamp), "internal browsing date remains unchanged");
+    }
+}
+
+#[test]
 fn naming_and_params() {
     let o = ExportOptions::from_json(&serde_json::json!({"format": "jpg", "quality": 150, "longEdge": 2048, "naming": "{name}-{seq}"}));
     assert_eq!(o.format, ExportFormat::Jpeg);

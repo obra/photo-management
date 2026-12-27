@@ -22,6 +22,8 @@ pub struct Shot {
     pub key: Key,
     /// When it was taken, in milliseconds on the camera's own clock. `None` when the file does not say.
     pub at_ms: Option<i64>,
+    /// The stated time places this shot in the walk, but is not capture-clock evidence.
+    pub clock_untrusted: bool,
     /// Which camera: one number for each serial, or make and model where there is no serial.
     pub body: u32,
     pub folder: u32,

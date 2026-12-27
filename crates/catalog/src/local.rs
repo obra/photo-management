@@ -81,14 +81,16 @@ pub fn folder_of(p: &Photo) -> Option<String> {
 }
 
 impl Photo {
-    /// A hash of everything about the photo except [`Photo::local_baseline`] itself and the lens lookup's
+    /// A hash of everything about the photo except capture provenance, [`Photo::local_baseline`] itself and the lens lookup's
     /// bookkeeping ([`Photo::lens_checked`]: a lookup that found nothing changed nothing the user did).
     pub fn fingerprint(&self) -> u64 {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
-        let r = if self.local_baseline.is_some() || !self.lens_checked.is_empty() {
+        let r = if self.local_baseline.is_some() || !self.lens_checked.is_empty() || !self.capture_provenance.is_unknown() {
             let mut p = self.clone();
             p.local_baseline = None;
             p.lens_checked.clear();
+            // Learning provenance alone is not a user edit on a Local photo.
+            p.capture_provenance = crate::CaptureProvenance::Unknown;
             serde_json::to_writer(&mut h, &p)
         } else {
             serde_json::to_writer(&mut h, self)
@@ -332,6 +334,17 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
 }
 
 impl Op {
+    /// A displayed date and its evidence are one journal record and one undo
+    /// step. SetCaptured alone stays compatible with older unclassified logs.
+    pub fn capture_with_provenance(id: PhotoId, captured: Option<String>, provenance: crate::CaptureProvenance) -> Op {
+        if captured.is_none() || provenance.is_unknown() {
+            // An actual change made with the old operation clears old
+            // evidence. No need for a new-format op for an unclassified date.
+            return Op::SetCaptured { id, captured };
+        }
+        Op::Batch { ops: vec![Op::SetCaptured { id, captured: captured.clone() }, Op::SetCaptureProvenance { id, captured, provenance }] }
+    }
+
     /// Every photo the op refers to.
     pub fn photo_ids(&self, out: &mut impl FnMut(PhotoId)) {
         match self {
@@ -349,6 +362,7 @@ impl Op {
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
             | Op::SetCaptured { id, .. }
+            | Op::SetCaptureProvenance { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetStopHint { id, .. }
             | Op::SetFileFacts { id, .. }

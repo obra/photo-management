@@ -814,6 +814,7 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
             Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } | Op::SetLibrarySettings { .. } => 1001,
             Op::SetXmpIntent { .. } => 1003,
+            Op::SetCaptureProvenance { .. } => 1005,
         }
     }
     /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`, and `Catalog.settings`; v30: `DevelopSettings.infrared`.
@@ -826,8 +827,8 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 1004;
-    let newest = since(&Catalog::ack_xmp(PhotoId(1), 1));
+    const NEWEST_FIELDS: u32 = 1005;
+    let newest = since(&Op::SetCaptureProvenance { id: PhotoId(1), captured: None, provenance: crate::CaptureProvenance::Unknown });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -2247,9 +2248,87 @@ fn managed_copy_publication_requires_durable_format_1004_before_appending() {
     let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!(report.upgraded_from, Some(1003));
     assert!(journal.managed_copy_format_ready());
-    assert_eq!(snapshot_version(&files), 1004);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
     journal.append(&[op]).unwrap();
     drop(journal);
     let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
     assert_eq!(catalog.photo(id).unwrap().managed_copy.as_deref(), Some(&proof));
+}
+
+/// A v1004 stored timestamp (including an exact mtime coincidence) has no
+/// durable provenance. A deferred upgrade must not append either an unknown
+/// operation or a new serialized field an older reader would drop.
+#[test]
+fn capture_evidence_waits_for_1005_and_legacy_dates_are_not_guessed() {
+    let (mut base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let old = Some("2026-01-14T05:58:48+00:00".to_string());
+    base.apply(Op::SetCaptured { id, captured: old.clone() }).unwrap();
+    // Even an ordinary recorded file modification fact conveys no capture
+    // evidence for a catalog created before the provenance field existed.
+    base.apply(Op::SetFileFacts { id, modified: Some(1_768_370_328_000), quick_hash: None, content_hash: None }).unwrap();
+    let store = MemStore::new();
+    store.set(SNAPSHOT, snap_at(1004, &base, ""));
+    let blocked = Refusing { files: store.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    assert_eq!(catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::Unknown);
+    assert_eq!(catalog.photo(id).unwrap().captured, old);
+    let evidence = Op::SetCaptureProvenance { id, captured: old.clone(), provenance: CaptureProvenance::FileModified };
+    let mut added = Photo::new(catalog.alloc_photo_id(), Source::File { path: "/authored/new.jpg".into() }, "new.jpg", "JPEG", 48, 32, "2026-01-14");
+    added.captured = old.clone();
+    added.capture_provenance = CaptureProvenance::FileModified;
+    let added_id = added.id;
+    let add = Op::AddPhoto { photo: Box::new(added) };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&evidence)));
+    assert!(journal.needs_snapshot_for(&[Op::Batch { ops: vec![add.clone()] }]));
+    assert!(journal.append(std::slice::from_ref(&evidence)).is_err());
+    assert!(journal.append(std::slice::from_ref(&add)).is_err());
+    assert_eq!(snapshot_version(&store), 1004);
+    // A regular older-compatible op is still writable with the upgrade deferred.
+    journal.append(&[Op::SetRating { id, rating: 3 }]).unwrap();
+    drop(journal);
+    let (mut journal, catalog, report) = Journal::open(Box::new(store.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(1004));
+    assert_eq!(snapshot_version(&store), u64::from(VERSION));
+    assert_eq!(catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::Unknown);
+    assert_eq!(catalog.photo(id).unwrap().rating, 3);
+    journal.append(&[evidence, add]).unwrap();
+    drop(journal);
+    let (_, catalog, _) = Journal::open(Box::new(store)).unwrap();
+    for id in [id, added_id] {
+        assert_eq!(catalog.photo(id).unwrap().captured, old);
+        assert_eq!(catalog.photo(id).unwrap().capture_provenance, CaptureProvenance::FileModified);
+    }
+}
+
+#[test]
+fn capture_provenance_change_and_undo_are_exact_and_stale_evidence_is_refused() {
+    let (mut c, _, _) = legacy_parts();
+    let id = c.photos().next().unwrap().id;
+    let old = Some("2026-01-14T05:58:48".to_string());
+    let new = Some("2026-01-14T06:00:00".to_string());
+    c.apply(Op::capture_with_provenance(id, old.clone(), CaptureProvenance::FileModified)).unwrap();
+    let before = c.to_snapshot();
+    let undo = c.apply(Op::capture_with_provenance(id, new.clone(), CaptureProvenance::UserDeclared)).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured, new);
+    assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
+    let redo = c.apply(undo).unwrap();
+    assert_eq!(c.to_snapshot(), before, "date and provenance restore together");
+    c.apply(redo).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured, new);
+    assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
+
+    let revision = c.revision;
+    assert!(c.apply(Op::SetCaptureProvenance { id, captured: old.clone(), provenance: CaptureProvenance::FileModified }).is_err());
+    assert_eq!(c.revision, revision);
+    assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
+
+    // The older operation's exact behavior stays representable: it cannot
+    // assert capture evidence for a new date, and undo restores old evidence.
+    let undo = c.apply(Op::SetCaptured { id, captured: old.clone() }).unwrap();
+    assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::Unknown);
+    c.apply(undo).unwrap();
+    assert_eq!(c.photo(id).unwrap().captured, new);
+    assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
 }

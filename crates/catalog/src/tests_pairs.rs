@@ -24,7 +24,8 @@ pub(crate) fn time_parts(t: Option<&str>) -> Vec<u32> {
 }
 
 fn agree(raw: &Photo, other: &Photo) -> bool {
-    let (a, b) = (time_parts(raw.captured.as_deref()), time_parts(other.captured.as_deref()));
+    let parts = |p: &Photo| if p.capture_provenance.clock_untrusted() { Vec::new() } else { time_parts(p.captured.as_deref()) };
+    let (a, b) = (parts(raw), parts(other));
     let times = a.iter().zip(&b).all(|(a, b)| a == b);
     let serial = |p: &Photo| Some(p.meta.serial_number.trim().to_lowercase()).filter(|s| s.chars().any(|c| c != '0'));
     let camera = |p: &Photo| p.meta.camera.trim().to_lowercase();
@@ -316,4 +317,25 @@ fn exposure_flag_order_follows_a_hidden_companion_edit() {
     assert_eq!(c.query(&f, &sort), vec![PhotoId(1), PhotoId(3)]);
     list.refresh(&c, None);
     assert_eq!(list.photos().as_slice(), &[PhotoId(1), PhotoId(3)]);
+}
+
+#[test]
+fn known_filesystem_fallback_is_not_contrary_capture_time_for_same_exposure() {
+    let mut raw = file(1, "same.nef");
+    raw.capture_provenance = CaptureProvenance::RecordedMetadata;
+    let mut jpeg = file(2, "same.jpg");
+    jpeg.captured = Some("2026-04-03T10:00:00".into());
+    jpeg.capture_provenance = CaptureProvenance::RecordedMetadata;
+    let mut c = library(vec![raw, jpeg]);
+    assert_eq!(c.companion_of(PhotoId(2)), None, "conflicting genuine capture dates are contrary evidence");
+    let date = c.photo(PhotoId(2)).unwrap().captured.clone();
+    let inverse = c.apply(Op::SetCaptureProvenance { id: PhotoId(2), captured: date.clone(), provenance: CaptureProvenance::FileModified }).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)), "same-stem pair is not split by a known fallback date");
+    assert_eq!(c.photo(PhotoId(2)).unwrap().captured, date, "displayed fallback stays as stored");
+    assert_eq!(c.photos().count(), 2);
+    assert_eq!(c.stops().photos(), 1);
+    assert_eq!(Catalog::from_snapshot(&c.to_snapshot()).unwrap().companion_of(PhotoId(2)), Some(PhotoId(1)));
+    c.apply(inverse).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), None);
+    assert_eq!(c.stops().photos(), 2);
 }

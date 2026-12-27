@@ -666,6 +666,7 @@ impl Prepared {
                     file: Some(Box::new(FileFacts {
                         meta: info.meta,
                         captured: info.captured,
+                        capture_provenance: info.capture_provenance,
                         orientation: info.orientation,
                         stated_orientation: info.stated_orientation,
                         sidecar,
@@ -952,14 +953,36 @@ pub(crate) fn import_sidecar(
             (embedded, external) => embedded.or(external),
         }
     };
-    if info.captured.is_none() {
-        info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
-    }
-    let has_capture = info.captured.is_some();
-    if !has_capture {
-        info.captured = info.file_modified.clone();
-    }
+    let has_capture = resolve_capture_provenance(info, sidecar.as_ref().and_then(|sc| sc.captured.as_deref()));
     (sidecar, has_capture)
+}
+
+/// Classify exactly at the transition from an extracted metadata date
+/// to a browsing fallback. A fallback carried by a reused probe never
+/// becomes recorded metadata merely by being nonempty.
+fn resolve_capture_provenance(info: &mut ProbeInfo, sidecar_captured: Option<&str>) -> bool {
+    use lightcraft_catalog::CaptureProvenance;
+    if (info.captured.is_none() || info.capture_provenance.clock_untrusted())
+        && let Some(captured) = sidecar_captured
+    {
+        info.captured = Some(captured.to_string());
+        info.capture_provenance = CaptureProvenance::RecordedMetadata;
+    }
+    let has_capture = info.captured.is_some() && !info.capture_provenance.clock_untrusted();
+    if has_capture {
+        // ProbeInfo::captured, before the fallback below, describes embedded
+        // file metadata or the sidecar just read. Custom/native probes can
+        // still leave their provenance at the default.
+        if info.capture_provenance.is_unknown() {
+            info.capture_provenance = CaptureProvenance::RecordedMetadata;
+        }
+    } else {
+        if info.captured.is_none() {
+            info.captured = info.file_modified.clone();
+        }
+        info.capture_provenance = if info.captured.is_some() { CaptureProvenance::FileModified } else { CaptureProvenance::Unknown };
+    }
+    has_capture
 }
 
 impl ImportJob {
@@ -1382,6 +1405,7 @@ impl ImportJob {
                     file: Some(Box::new(FileFacts {
                         meta: info.meta,
                         captured: info.captured,
+                        capture_provenance: info.capture_provenance,
                         orientation: info.orientation,
                         stated_orientation: info.stated_orientation,
                         sidecar,
@@ -1397,6 +1421,7 @@ impl ImportJob {
                     let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
                     q.captured = info.captured.clone();
+                    q.capture_provenance = info.capture_provenance;
                     q.meta = info.meta.clone();
                     if let Some(sc) = &sidecar {
                         // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)

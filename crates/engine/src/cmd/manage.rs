@@ -234,6 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     let mut ops = Vec::new();
+                    let mut changed = Vec::new();
                     let mut out = Vec::new();
                     let mut out_of_range = 0usize;
                     let mut unreadable = 0usize;
@@ -254,7 +255,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         };
                         out.push(json!(new));
                         if s.catalog.photo(*id).and_then(|p| p.captured.as_deref()) != Some(new.as_str()) {
-                            ops.push(Op::SetCaptured { id: *id, captured: Some(new) });
+                            ops.push(Op::capture_with_provenance(*id, Some(new), lightcraft_catalog::CaptureProvenance::UserDeclared));
+                            changed.push(*id);
                         }
                     }
                     if out_of_range > 0 {
@@ -262,8 +264,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     let n = ops.len();
                     if n > 0 {
-                        let changed: Vec<_> =
-                            ops.iter().filter_map(|op| if let Op::SetCaptured { id, .. } = op { Some(*id) } else { None }).collect();
                         s.commit("Edit Capture Time", Op::Batch { ops })?;
                         // once it landed: the sidecars, written after the command, and an undo follow
                         // LightCraft's capture time (Session::captured_edited)

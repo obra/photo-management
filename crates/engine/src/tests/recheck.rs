@@ -235,6 +235,8 @@ fn rejected_recheck_does_not_supersede_an_older_reload() {
     let mut another = (*before).clone();
     another.id = x.s.catalog.alloc_photo_id();
     another.captured = None;
+    // The synthetic record has not yet read a capture date from its own file.
+    another.capture_provenance = lightcraft_catalog::CaptureProvenance::Unknown;
     another.source = lightcraft_catalog::Source::File { path: x.dir.join("other.orf").to_string_lossy().into() };
     let other_id = another.id;
     x.s.commit("Add", Op::AddPhoto { photo: Box::new(another) }).unwrap();
@@ -270,6 +272,8 @@ fn partly_rolled_back_recheck_supersedes_reads_only_for_retained_changes() {
         photo.meta.camera = KELVIN_CAMERA.into();
         photo.as_shot_wb = wb;
         photo.captured = None;
+        // The synthetic record has not yet read a capture date from its own file.
+        photo.capture_provenance = lightcraft_catalog::CaptureProvenance::Unknown;
         let id = photo.id;
         x.s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         id

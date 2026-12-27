@@ -311,9 +311,10 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
 /// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
 /// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
+    let FileFacts { meta, captured, capture_provenance, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
+    p.capture_provenance = if p.captured.is_some() { capture_provenance } else { lightcraft_catalog::CaptureProvenance::Unknown };
     *kept = apply_import_defaults_with(s, p, camera_detail.as_ref());
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
@@ -530,6 +531,7 @@ fn ready_duplicate(
         file: Some(Box::new(FileFacts {
             meta: ready.info.meta,
             captured: ready.info.captured,
+            capture_provenance: ready.info.capture_provenance,
             orientation: ready.info.orientation,
             stated_orientation: ready.info.stated_orientation,
             sidecar: ready.sidecar,
@@ -941,6 +943,7 @@ pub fn photo_in_place(
     let file = FileFacts {
         meta: info.meta,
         captured: info.captured,
+        capture_provenance: info.capture_provenance,
         orientation: info.orientation,
         stated_orientation: info.stated_orientation,
         sidecar,
@@ -1108,6 +1111,7 @@ pub fn commit_batch(
                     FileFacts {
                         meta: info.meta,
                         captured: info.captured,
+                        capture_provenance: info.capture_provenance,
                         orientation: info.orientation,
                         stated_orientation: info.stated_orientation,
                         sidecar,

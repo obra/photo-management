@@ -20,6 +20,8 @@ pub(crate) mod bit {
     pub(crate) const GPS: u32 = 1 << 11;
     /// Has a face, named or not.
     pub(crate) const FACES: u32 = 1 << 12;
+    /// Displayed date is a known filesystem fallback, not camera time.
+    pub(crate) const CLOCK_UNTRUSTED: u32 = 1 << 13;
     /// [`super::shape`], from here up.
     pub(crate) const SHAPE_AT: u32 = 16;
 }
@@ -50,6 +52,7 @@ impl Facts {
             (p.stop_hint == StopHint::Join, bit::JOIN),
             (crate::rules::valid_gps(m.gps).is_some(), bit::GPS),
             (m.regions.iter().any(|r| r.kind == RegionKind::Face), bit::FACES),
+            (p.capture_provenance.clock_untrusted(), bit::CLOCK_UNTRUSTED),
         ];
         let bits = marks.into_iter().filter(|(on, _)| *on).fold(0, |all, (_, b)| all | b);
         Facts {
