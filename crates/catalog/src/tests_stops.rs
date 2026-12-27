@@ -494,6 +494,25 @@ fn no_inferred_camera_alias_across_different_counter_patterns_or_nonconsecutive_
 }
 
 #[test]
+fn inferred_missing_body_break_starts_a_new_stop_at_the_explicit_split() {
+    let mut c = Catalog::new();
+    for (id, serial, subsec) in [(1, "one", 0), (2, "", 150), (3, "one", 300), (4, "", 450)] {
+        add_camera_shot(&mut c, id, serial, subsec);
+    }
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    // The user is splitting the inferred burst *before* row 2, rather
+    // than peeling row 2 out and accidentally rejoining across the split.
+    let undo = c.apply(Op::SetStopHint { id: PhotoId(2), hint: StopHint::Break }).unwrap();
+    assert_camera_groups(&c, &[vec![1], vec![2, 3, 4]]);
+    let join_undo = c.apply(Op::SetStopHint { id: PhotoId(2), hint: StopHint::Join }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    c.apply(join_undo).unwrap();
+    assert_camera_groups(&c, &[vec![1], vec![2, 3, 4]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+}
+
+#[test]
 fn raw_jpeg_pairs_are_single_exposures_even_when_camera_body_serial_is_missing() {
     let mut c = Catalog::new();
     for linked in [false, true] {
