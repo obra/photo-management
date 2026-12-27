@@ -1,6 +1,6 @@
 //! The stops kept up to date, and what is counted of them, beside the ones made anew from the photos themselves.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveDateTime};
@@ -74,7 +74,182 @@ fn shots(c: &Catalog) -> Vec<Shot> {
             hand: hand.map(|stack| stack.0 as u32),
         }
     };
-    photos.iter().map(|p| shot(p)).collect()
+    let mut shots: Vec<_> = photos.iter().map(|p| shot(p)).collect();
+    scalar_camera_lanes(c, &photos, &mut shots);
+    shots
+}
+
+/// Independent, deliberately simple reference for the derived automatic camera lanes.
+/// Work from the visible Photo records and scalar shot facts. Unlike the production
+/// range index and cached map, use complete grouping, pairwise model checks, and a
+/// linear search of every known sample for every component. No production lane code.
+type ScalarModel = (String, String);
+type ScalarScope = (u32, ScalarModel);
+type ScalarPattern = (ScalarScope, String, String, usize);
+
+struct ScalarCandidate {
+    row: usize,
+    time: i64,
+    number: u32,
+    subsecond: bool,
+    offset: Option<i32>,
+    body: Option<u32>,
+}
+
+fn scalar_model(p: &Photo) -> Option<ScalarModel> {
+    (!matches!(p.kind, MediaKind::Video) && !p.meta.camera.trim().is_empty())
+        .then(|| (p.meta.make.trim().to_lowercase(), p.meta.camera.trim().to_lowercase()))
+}
+
+fn scalar_scope(p: &Photo, shot: &Shot, model: ScalarModel) -> Option<ScalarScope> {
+    let Source::File { path } = &p.source else { return None };
+    let last = path.rsplit_once(['/', '\\'])?.1;
+    (!matches!(last, "" | "." | "..")).then_some((shot.folder, model))
+}
+
+fn scalar_clock(p: &Photo) -> Option<(bool, Option<i32>)> {
+    let text = p.captured.as_deref()?.trim();
+    let prefix = text.get(..19)?;
+    // A real, complete capture clock, not the permissive browsing date key.
+    if prefix.bytes().enumerate().any(|(i, b)| {
+        let separator = match i {
+            4 | 7 => Some(b'-'),
+            10 => Some(b'T'),
+            13 | 16 => Some(b':'),
+            _ => None,
+        };
+        separator.map_or(!b.is_ascii_digit(), |want| b != want)
+    }) {
+        return None;
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some((parsed.timestamp_subsec_millis() != 0, Some(parsed.offset().local_minus_utc())));
+    }
+    NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|parsed| (parsed.and_utc().timestamp_subsec_millis() != 0, None))
+}
+
+fn scalar_pattern(p: &Photo, scope: ScalarScope) -> Option<(ScalarPattern, u32)> {
+    let stem = p.file_name.rsplit_once('.').map_or(p.file_name.as_str(), |(stem, _)| stem);
+    let digits = stem.split(|ch: char| !ch.is_ascii_digit()).rfind(|run| !run.is_empty())?;
+    if digits.len() > 9 || digits.len() == stem.len() {
+        return None;
+    }
+    let at = stem.rfind(digits)?;
+    let suffix = &stem[at + digits.len()..];
+    Some(((scope, stem[..at].to_lowercase(), suffix.to_lowercase(), digits.len()), digits.parse().ok()?))
+}
+
+fn scalar_incompatible(models: &[ScalarModel]) -> bool {
+    models.iter().enumerate().any(|(i, a)| models[..i].iter().any(|b| a.1 != b.1 || (!a.0.is_empty() && !b.0.is_empty() && a.0 != b.0)))
+}
+
+#[derive(Default)]
+struct ScalarEvidence {
+    known_models: BTreeMap<u32, Vec<ScalarModel>>,
+    known_clock: Vec<(ScalarScope, i64, u32)>,
+}
+
+fn scalar_inputs(photos: &[&Arc<Photo>], shots: &[Shot]) -> (BTreeMap<ScalarPattern, Vec<ScalarCandidate>>, ScalarEvidence) {
+    let mut patterns: BTreeMap<ScalarPattern, Vec<ScalarCandidate>> = BTreeMap::new();
+    let mut evidence = ScalarEvidence::default();
+    for (row, (photo, shot)) in photos.iter().zip(shots.iter()).enumerate() {
+        let serial = photo.meta.serial_number.trim();
+        let body = (!serial.chars().all(|ch| ch == '0')).then_some(shot.body);
+        let Some(model) = scalar_model(photo) else { continue };
+        if let Some(body) = body {
+            evidence.known_models.entry(body).or_default().push(model.clone());
+        }
+        let Some(scope) = scalar_scope(photo, shot, model) else { continue };
+        let Some((subsecond, offset)) = scalar_clock(photo) else { continue };
+        let Some(time) = shot.at_ms else { continue };
+        if let Some(body) = body {
+            evidence.known_clock.push((scope.clone(), time, body));
+        }
+        if let Some((pattern, number)) = scalar_pattern(photo, scope) {
+            patterns.entry(pattern).or_default().push(ScalarCandidate { row, time, number, subsecond, offset, body });
+        }
+    }
+    (patterns, evidence)
+}
+
+fn scalar_camera_lanes(c: &Catalog, photos: &[&Arc<Photo>], shots: &mut [Shot]) {
+    let (patterns, evidence) = scalar_inputs(photos, shots);
+    let rules = c.settings().stop_rules();
+    let gap = rules.gap_ms.clamp(0, 2_000);
+    let mut isolated = u32::MAX;
+    let floor = c.columns().pools.body.len();
+    for ((scope, ..), mut candidates) in patterns {
+        if candidates.iter().all(|candidate| candidate.body.is_some()) {
+            continue;
+        }
+        candidates.sort_by_key(|candidate| (candidate.time, candidate.number, shots[candidate.row].key));
+        let mut start = 0;
+        while start < candidates.len() {
+            let mut end = start + 1;
+            while end < candidates.len() && candidates[end].time - candidates[end - 1].time <= gap {
+                end += 1;
+            }
+            scalar_component(&candidates[start..end], &scope, &evidence, &rules, shots, &mut isolated, floor);
+            start = end;
+        }
+    }
+}
+
+fn scalar_component(
+    rows: &[ScalarCandidate],
+    scope: &ScalarScope,
+    evidence: &ScalarEvidence,
+    rules: &lightcraft_cull::stops::Rules,
+    shots: &mut [Shot],
+    isolated: &mut u32,
+    floor: usize,
+) {
+    let gap = rules.gap_ms.clamp(0, 2_000);
+    let local: BTreeSet<u32> = evidence
+        .known_clock
+        .iter()
+        .filter(|(other_scope, time, _)| {
+            other_scope == scope && (rows[0].time.saturating_sub(gap)..=rows[rows.len() - 1].time.saturating_add(gap)).contains(time)
+        })
+        .map(|(_, _, body)| *body)
+        .collect();
+    let alias = scalar_positive_alias(rows, &local, rules);
+    let ambiguous = local.len() > 1 || alias.is_some_and(|body| evidence.known_models.get(&body).is_some_and(|models| scalar_incompatible(models)));
+    for row in rows.iter().filter(|row| row.body.is_none()) {
+        let shot = &mut shots[row.row];
+        if ambiguous {
+            // Allocate in canonical pattern/time order, even for a row with
+            // manual authority, to keep the splitter's ephemeral tie order.
+            if (*isolated as usize) >= floor {
+                if shot.hand.is_none() && shot.hint == Hint::None {
+                    shot.body = *isolated;
+                }
+                *isolated = isolated.saturating_sub(1);
+            }
+        } else if let Some(body) = alias
+            && shot.hand.is_none()
+        {
+            // Keep the actual explicit Break/Join hint on this camera.
+            shot.body = body;
+        }
+    }
+}
+
+fn scalar_positive_alias(rows: &[ScalarCandidate], local: &BTreeSet<u32>, rules: &lightcraft_cull::stops::Rules) -> Option<u32> {
+    if local.len() != 1 {
+        return None;
+    }
+    let body = *local.first()?;
+    let first = rows.first()?;
+    let last = rows.last()?;
+    let consecutive = rows.iter().enumerate().all(|(i, row)| row.number == first.number + i as u32);
+    (rows.iter().any(|row| row.body == Some(body))
+        && rows.len() <= rules.max_frames
+        && last.time - first.time <= rules.max_span_ms
+        && rows.iter().any(|row| row.subsecond)
+        && rows.iter().all(|row| row.offset == first.offset)
+        && consecutive)
+        .then_some(body)
 }
 
 fn frames(stops: &Stops) -> Vec<Vec<Key>> {
@@ -594,4 +769,42 @@ fn serial_pool_collision_between_incompatible_camera_models_cannot_gain_missing_
     assert_camera_groups(&c, &[vec![1, 3, 4], vec![2]]);
     c.apply(undo).unwrap();
     assert_camera_groups(&c, &[vec![1, 2, 3]]);
+}
+
+#[test]
+fn a_missing_make_is_not_an_incompatible_known_camera() {
+    let mut c = intermittent_serial_catalog();
+    let mut other = camera_lane_shot(5, "DSC_7777.JPG", "elsewhere", "one", 0, false);
+    other.meta.make.clear();
+    other.captured = Some("2026-04-03T13:00:00.000+00:00".into());
+    c.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+
+    // Two distinct *known* makes for this model and serial are incompatible,
+    // even when another record of that serial has an unknown make.
+    let mut conflicting = camera_lane_shot(6, "DSC_8888.JPG", "elsewhere", "one", 0, false);
+    conflicting.meta.make = "Another vendor".into();
+    conflicting.captured = Some("2026-04-03T14:00:00.000+00:00".into());
+    let undo = c.apply(Op::AddPhoto { photo: Box::new(conflicting) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 3], vec![2], vec![4], vec![5], vec![6]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4], vec![5]]);
+}
+
+#[test]
+fn collided_serial_with_no_qualified_alias_preserves_model_only_grouping() {
+    let mut c = Catalog::new();
+    // Duplicate counters and no nonzero fraction: no positive sequence alias
+    // was available even before a known serial collision became apparent.
+    for (id, name, serial) in [(1, "IMG_0100.JPG", ""), (2, "IMG_0100.jpeg", ""), (3, "IMG_0100.TIF", "one")] {
+        c.apply(Op::AddPhoto { photo: Box::new(camera_lane_shot(id, name, "authored", serial, 0, false)) }).unwrap();
+    }
+    assert_camera_groups(&c, &[vec![1, 2], vec![3]]);
+    let mut other = camera_lane_shot(4, "DSC_7777.JPG", "authored", "one", 0, false);
+    other.meta.make = "Different vendor".into();
+    other.meta.camera = "Different model".into();
+    let undo = c.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2], vec![3, 4]]);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2], vec![3]]);
 }

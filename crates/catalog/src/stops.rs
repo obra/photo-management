@@ -8,7 +8,7 @@
 //! A stack made by hand is one stop when at least two of its photos are in the library; with fewer there is nothing to
 //! keep together, and the photo that is left goes where the clock puts it (a raw stacked with its own JPEG is such a one).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lightcraft_cull::Key;
@@ -157,11 +157,41 @@ fn serial_missing(photo: &Photo) -> bool {
     !photo.meta.serial_number.trim().chars().any(|c| c != '0')
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct LanePattern {
-    folder: u32,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CameraModel {
     make: String,
     model: String,
+}
+
+impl CameraModel {
+    fn new(photo: &Photo) -> Option<Self> {
+        if photo.kind == MediaKind::Video || photo.meta.camera.trim().is_empty() {
+            return None;
+        }
+        Some(Self { make: photo.meta.make.trim().to_lowercase(), model: photo.meta.camera.trim().to_lowercase() })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CameraScope {
+    folder: u32,
+    model: CameraModel,
+}
+
+impl CameraScope {
+    fn new(photo: &Photo, shot: &Shot, model: CameraModel) -> Option<Self> {
+        let Source::File { path } = &photo.source else { return None };
+        let at = path.rfind(['/', '\\'])? + 1;
+        if matches!(&path[at..], "" | "." | "..") {
+            return None;
+        }
+        Some(Self { folder: shot.folder, model })
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LanePattern {
+    scope: CameraScope,
     prefix: String,
     suffix: String,
     width: usize,
@@ -179,25 +209,15 @@ struct LaneCandidate {
 
 impl LaneCandidate {
     fn new(photo: &Photo, shot: &Shot) -> Option<Self> {
-        if photo.kind == MediaKind::Video || photo.meta.camera.trim().is_empty() {
-            return None;
-        }
-        let Source::File { path } = &photo.source else { return None };
-        let at = path.rfind(['/', '\\'])? + 1;
-        if matches!(&path[at..], "" | "." | "..") {
-            return None;
-        }
-        let (fractional, offset) = lane_clock(photo)?;
+        let scope = CameraScope::new(photo, shot, CameraModel::new(photo)?)?;
+        let clock = lane_clock(photo)?;
+        Self::with_clock(photo, shot, scope, clock)
+    }
+
+    fn with_clock(photo: &Photo, shot: &Shot, scope: CameraScope, (fractional, offset): (bool, Option<i32>)) -> Option<Self> {
         let (prefix, suffix, width, number) = counter_pattern(&photo.file_name)?;
         Some(Self {
-            pattern: LanePattern {
-                folder: shot.folder,
-                make: photo.meta.make.trim().to_lowercase(),
-                model: photo.meta.camera.trim().to_lowercase(),
-                prefix,
-                suffix,
-                width,
-            },
+            pattern: LanePattern { scope, prefix, suffix, width },
             key: photo.id,
             at: shot.at_ms?,
             number,
@@ -208,11 +228,117 @@ impl LaneCandidate {
     }
 }
 
+/// Known actual-camera evidence independent of filenames.
+#[derive(Default)]
+struct KnownTimeline {
+    samples: Vec<KnownSample>,
+}
+
+struct KnownSample {
+    at: i64,
+    body: u32,
+    /// First following index with a different body, or len. Enables distinct
+    /// body range checks without rescanning a dense interval for each filename pattern.
+    same_until: usize,
+}
+
+#[derive(PartialEq, Eq)]
+enum NearbyBodies {
+    None,
+    One(u32),
+    Many,
+}
+
+impl KnownTimeline {
+    fn push(&mut self, at: i64, body: u32) {
+        self.samples.push(KnownSample { at, body, same_until: 0 });
+    }
+
+    fn finish(&mut self) {
+        self.samples.sort_unstable_by_key(|sample| (sample.at, sample.body));
+        let mut until = self.samples.len();
+        for i in (0..self.samples.len()).rev() {
+            if self.samples.get(i + 1).is_some_and(|next| next.body != self.samples[i].body) {
+                until = i + 1;
+            }
+            self.samples[i].same_until = until;
+        }
+    }
+
+    fn nearby(&self, start: i64, end: i64) -> NearbyBodies {
+        let lo = self.samples.partition_point(|sample| sample.at < start);
+        let hi = self.samples.partition_point(|sample| sample.at <= end);
+        if lo >= hi {
+            NearbyBodies::None
+        } else if self.samples[lo].same_until < hi {
+            NearbyBodies::Many
+        } else {
+            NearbyBodies::One(self.samples[lo].body)
+        }
+    }
+}
+
+#[derive(Default)]
+struct LaneEvidence {
+    timelines: BTreeMap<CameraScope, KnownTimeline>,
+    /// The legacy body interner keys known serials without the make/model. Never
+    /// extend a body whose serial names incompatible visible camera models.
+    incompatible: HashSet<u32>,
+}
+
+impl LaneEvidence {
+    fn nearby(&self, scope: &CameraScope, start: i64, end: i64) -> NearbyBodies {
+        self.timelines.get(scope).map_or(NearbyBodies::None, |timeline| timeline.nearby(start, end))
+    }
+}
+
+/// Index actual camera identities across all visible known rows. All valid clocks
+/// in a relevant camera scope enter the time index, regardless of filename/counter.
+/// Only rows with matching counter patterns enter positive sequence inference.
+fn known_evidence(catalog: &Catalog, columns: &Columns, shots: &[Shot], missing: &[LaneCandidate]) -> (LaneEvidence, Vec<LaneCandidate>) {
+    let patterns: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern).collect();
+    let scopes: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern.scope).collect();
+    let mut evidence = LaneEvidence::default();
+    let mut models: HashMap<u32, CameraModel> = HashMap::new();
+    let mut known = Vec::new();
+    for shot in shots.iter().filter(|shot| columns.pools.body.get(shot.body).starts_with('#')) {
+        let Some(photo) = catalog.photo(PhotoId(shot.key)) else { continue };
+        let Some(model) = CameraModel::new(photo) else { continue };
+        let first = models.entry(shot.body).or_insert_with(|| model.clone());
+        if first.model != model.model || (!first.make.is_empty() && !model.make.is_empty() && first.make != model.make) {
+            evidence.incompatible.insert(shot.body);
+        } else if first.make.is_empty() {
+            // Missing make says nothing. Retain an observed make so a later
+            // incompatible nonempty make is still detected for the serial.
+            first.make.clone_from(&model.make);
+        }
+        let Some(scope) = CameraScope::new(photo, shot, model) else { continue };
+        if !scopes.contains(&scope) {
+            continue;
+        }
+        let Some(at) = shot.at_ms else { continue };
+        let Some(clock) = lane_clock(photo) else { continue };
+        evidence.timelines.entry(scope.clone()).or_default().push(at, shot.body);
+        if let Some(candidate) = LaneCandidate::with_clock(photo, shot, scope, clock)
+            && patterns.contains(&candidate.pattern)
+        {
+            known.push(candidate);
+        }
+    }
+    evidence.timelines.values_mut().for_each(KnownTimeline::finish);
+    (evidence, known)
+}
+
 /// A purely derived override: a missing body may be attached to one observed camera,
 /// or in an ambiguous local sequence isolated instead of forming a spurious third camera.
+enum LaneBody {
+    Inferred(u32),
+    Isolated(u32),
+}
+
 #[derive(Default)]
 struct Lanes {
-    bodies: HashMap<PhotoId, u32>,
+    bodies: HashMap<PhotoId, LaneBody>,
     /// A currently visible missing-serial candidate, whether or not it has enough evidence.
     /// Later camera metadata may change this candidate's entire component.
     missing: bool,
@@ -228,15 +354,7 @@ impl Lanes {
             return Self::default();
         }
 
-        // Other models/paths/counter patterns need not enter the sorted working set.
-        let patterns: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern).collect();
-        let known: Vec<_> = shots
-            .iter()
-            .filter(|shot| columns.pools.body.get(shot.body).starts_with('#'))
-            .filter_map(candidate)
-            .filter(|entry| patterns.contains(&entry.pattern))
-            .collect();
-        drop(patterns);
+        let (evidence, known) = known_evidence(catalog, columns, shots, &missing);
         let mut candidates = missing;
         candidates.extend(known);
         candidates.sort_unstable_by(|a, b| a.pattern.cmp(&b.pattern).then_with(|| (a.at, a.number, a.key).cmp(&(b.at, b.number, b.key))));
@@ -249,29 +367,35 @@ impl Lanes {
         let floor = columns.pools.body.len();
         let mut next_isolated = u32::MAX;
         for component in candidates.chunk_by(|a, b| a.pattern == b.pattern && b.at.saturating_sub(a.at) <= gap) {
-            lanes.component(component, &rules, floor, &mut next_isolated);
+            lanes.component(component, &rules, &evidence, floor, &mut next_isolated);
         }
         lanes
     }
 
-    fn component(&mut self, component: &[LaneCandidate], rules: &lightcraft_cull::stops::Rules, floor: usize, next_isolated: &mut u32) {
-        let first_body = component.iter().find_map(|entry| entry.body);
-        let Some(body) = first_body else { return };
-        let unknown = component.iter().filter(|entry| entry.body.is_none());
-        if component.iter().any(|entry| entry.body.is_some_and(|other| other != body)) {
-            // Without one identifiable camera, two unknowns must not become a third body.
-            for entry in unknown {
-                if (*next_isolated as usize) < floor {
-                    break;
-                }
-                self.bodies.insert(entry.key, *next_isolated);
-                let Some(next) = next_isolated.checked_sub(1) else { break };
-                *next_isolated = next;
-            }
-            return;
-        }
+    fn component(
+        &mut self,
+        component: &[LaneCandidate],
+        rules: &lightcraft_cull::stops::Rules,
+        evidence: &LaneEvidence,
+        floor: usize,
+        next_isolated: &mut u32,
+    ) {
         let Some(first) = component.first() else { return };
         let Some(last) = component.last() else { return };
+        let gap = rules.gap_ms.clamp(0, MAX_LANE_GAP_MS);
+        let nearby = evidence.nearby(&first.pattern.scope, first.at.saturating_sub(gap), last.at.saturating_add(gap));
+        if nearby == NearbyBodies::Many {
+            // Different local serials make these missing identities ambiguous,
+            // even when neither known filename is in this exact pattern.
+            self.isolate(component, floor, next_isolated);
+            return;
+        }
+        // A nearby actual camera alone is not positive evidence: its counter
+        // must be in this exact component, not merely in the same folder.
+        let Some(body) = component.iter().find_map(|entry| entry.body) else { return };
+        if nearby != NearbyBodies::One(body) {
+            return;
+        }
         // Do not split a long or ambiguous component into chunks that could hide competing
         // evidence. Duplicate numbers, skipped counters, mixed clock offsets, and a missing
         // fractional clock witness all abstain; ordinary model-only grouping remains unchanged.
@@ -283,19 +407,42 @@ impl Lanes {
         {
             return;
         }
-        for entry in unknown {
-            self.bodies.insert(entry.key, body);
+        // A collided serial interner lane cannot gain a missing member.
+        // Only isolate for this global ambiguity if the local sequence would
+        // otherwise qualify for an alias; don't split pre-existing model-only
+        // groups that lack positive sequence evidence in the first place.
+        if evidence.incompatible.contains(&body) {
+            self.isolate(component, floor, next_isolated);
+            return;
+        }
+        for entry in component.iter().filter(|entry| entry.body.is_none()) {
+            self.bodies.insert(entry.key, LaneBody::Inferred(body));
+        }
+    }
+
+    fn isolate(&mut self, component: &[LaneCandidate], floor: usize, next_isolated: &mut u32) {
+        for entry in component.iter().filter(|entry| entry.body.is_none()) {
+            if (*next_isolated as usize) < floor {
+                break;
+            }
+            self.bodies.insert(entry.key, LaneBody::Isolated(*next_isolated));
+            let Some(next) = next_isolated.checked_sub(1) else { break };
+            *next_isolated = next;
         }
     }
 
     fn apply(&self, shot: &mut Shot) {
-        // Do not redirect a person's explicit Join (or Break) or a hand-made stack.
-        // The inferred metadata evidence itself is independent of those choices.
-        if shot.hint == Hint::None
-            && shot.hand.is_none()
-            && let Some(body) = self.bodies.get(&PhotoId(shot.key))
-        {
-            shot.body = *body;
+        // Keep a positively inferred camera identity on explicit Join and Break
+        // rows so those hints affect the camera's actual adjacent frames. Isolation
+        // is only an automatic abstention, not evidence of a different camera;
+        // explicit hints there retain the ordinary underlying model lane. A
+        // hand-made stack remains separate and its body is not overridden.
+        if shot.hand.is_none() {
+            match self.bodies.get(&PhotoId(shot.key)) {
+                Some(LaneBody::Inferred(body)) => shot.body = *body,
+                Some(LaneBody::Isolated(body)) if shot.hint == Hint::None => shot.body = *body,
+                _ => {}
+            }
         }
     }
 }
