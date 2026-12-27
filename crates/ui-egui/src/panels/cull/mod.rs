@@ -118,6 +118,17 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
         }
     }
 }
+/// Changes in the actual target, scope or contact strip geometry deserve
+/// a new anchor. An ordinary wheel pass with the same context does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SiblingAnchor {
+    photo: u64,
+    scope: Scope,
+    shown: usize,
+    fit_width: u32,
+    cell_width: u32,
+}
+
 /// View-only state, not part of a library or undo history.
 pub(crate) struct State {
     pub(crate) mode: Mode,
@@ -129,6 +140,8 @@ pub(crate) struct State {
     serial: u64,
     resumed: bool,
     reads: bool,
+    reads_explicit: bool,
+    reads_grouped: bool,
     background_faces: bool,
     hints: bool,
     details: bool,
@@ -145,6 +158,7 @@ pub(crate) struct State {
     calendar: calendar::Calendar,
     busy: bool,
     rail_photo: Option<u64>,
+    sibling_anchor: Option<SiblingAnchor>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -158,6 +172,8 @@ impl Default for State {
             serial: 0,
             resumed: false,
             reads: true,
+            reads_explicit: false,
+            reads_grouped: false,
             background_faces: false,
             hints: false,
             details: false,
@@ -174,6 +190,7 @@ impl Default for State {
             calendar: calendar::Calendar::default(),
             busy: false,
             rail_photo: None,
+            sibling_anchor: None,
         }
     }
 }
@@ -635,7 +652,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     } else if app.cull_view.mode == Mode::Board {
         board::show(app, ui);
     } else {
-        let base_dock = if app.cull_view.hints || app.cull_view.message.is_some() { 158.0 } else { 132.0 };
+        let grouped = grouped_stage(app, &s);
+        // A new grouped worktable defaults to the photograph; a deliberate
+        // disclosure choice persists while walking this sitting. Singletons
+        // and other review modes retain their established default.
+        if grouped != app.cull_view.reads_grouped {
+            if !app.cull_view.reads_explicit {
+                app.cull_view.reads = !grouped;
+            }
+            app.cull_view.reads_grouped = grouped;
+        }
+        let base_dock = if grouped {
+            grouped_dock_height(ui.available_width()) + if app.cull_view.hints || app.cull_view.message.is_some() { 26.0 } else { 0.0 }
+        } else if app.cull_view.hints || app.cull_view.message.is_some() {
+            158.0
+        } else {
+            132.0
+        };
         // Only a paired exposure adds a dock row. Budget its actual small-text
         // height and the inter-row gap rather than clipping the progress/actions.
         let companion_row = if companion_decisions(app, PhotoId(s.target.photo)).is_some() {
@@ -645,7 +678,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         };
         // With one total stop, the compact navigator lives in the progress
         // row. No second thumbnail of the already staged exposure is needed.
-        let stop_row = if s.pos.stops == 1 { 49.0 } else { 0.0 };
+        let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
         egui::Panel::bottom("cull-bottom").exact_size(base_dock + companion_row - stop_row).frame(frame).show(ui, |ui| bottom(app, ui, &s));
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
@@ -655,13 +688,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         let read_width = if compact { 220.0 } else { 292.0 };
         // A single exposure needs no duplicate contact thumbnail. A real
         // group, even with only one shown frame, retains its scope and rail.
-        if !solitary_stage(app, &s) {
+        if !grouped && !solitary_stage(app, &s) {
             egui::Panel::left("cull-rail").exact_size(rail_width).frame(frame).show(ui, |ui| rail(app, ui, &s));
         }
-        if app.cull_view.reads && ui.available_width() > read_width + 300.0 {
+        if !grouped && app.cull_view.reads && ui.available_width() > read_width + 300.0 {
             egui::Panel::right("cull-reads").exact_size(read_width).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| pictures::stage(app, ui, &s));
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
+            if grouped {
+                grouped_worktable(app, ui, &s);
+            } else {
+                pictures::stage(app, ui, &s);
+            }
+        });
     }
     app.cull_view.textures.finish();
     app.renderer.evict_thumbs(&Default::default());
@@ -694,6 +733,10 @@ fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool) -> bool 
     named_control(ui, id, text, tip, primary, None)
 }
 fn named_control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, name: Option<&str>) -> bool {
+    named_control_height(ui, id, text, tip, primary, name, 30.0)
+}
+
+fn named_control_height(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, name: Option<&str>, height: f32) -> bool {
     let t = Tokens::get(ui.ctx());
     let (fill, ink, stroke) = if primary {
         let (selection, ink) = selection_colors(t, ui.visuals().dark_mode);
@@ -705,7 +748,7 @@ fn named_control(ui: &mut Ui, id: &str, text: &str, tip: &str, primary: bool, na
         .fill(fill)
         .stroke(stroke)
         .corner_radius(6.0)
-        .min_size(vec2(if primary { 122.0 } else { 36.0 }, 30.0));
+        .min_size(vec2(if primary { 122.0 } else { 36.0 }, height));
     let response = ui.add(button).on_hover_text(tr(tip));
     if let Some(name) = name {
         crate::widgets::screen_reader_name(ui.ctx(), response.id, name);
@@ -1004,38 +1047,151 @@ fn rail(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     }
     scroll.show_rows(ui, height, s.frames.len(), |ui, range| {
         for frame in &s.frames[range] {
-            let selected = frame.id == s.target.photo;
-            let standing = app
-                .cull_view
-                .verdict
-                .as_ref()
-                .filter(|v| {
-                    use lightcraft_reads::Reason;
-                    !v.early
-                        && !s.bracket
-                        && matches!(
-                            v.reason,
-                            Reason::Sharper { .. } | Reason::OthersHaveIssues { .. } | Reason::TooClose { .. } | Reason::FocusMoved { .. }
-                        )
-                })
-                .and_then(|v| v.frames.get(frame.index))
-                .and_then(|f| f.standing)
-                .filter(|v| v.is_finite());
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
-            pictures::rail_tile(app, ui, rect, frame, selected, standing);
-            let decision = tr(frame_decision(frame));
-            let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
-            if frame.best {
-                spoken.push_str(&format!(" · {}", tr("Recommended")));
-            }
-            if frame.stars > 0 {
-                spoken.push_str(&format!(" · {} {}", frame.stars, tr("stars")));
-            }
-            crate::widgets::announce_cell(&resp, &spoken, selected);
-            crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
-            if release_pointer_focus(&resp.on_hover_text(spoken)).clicked() {
-                action(app, "cull.go", json!({"photo":frame.id}));
-            }
+            sibling_cell(app, ui, s, frame, rect, resp);
+        }
+    });
+}
+/// Grouped Stage alone uses a single current-sibling worktable.  No
+/// separate rail or run-representative thumbnail carousel is needed.
+fn grouped_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
+    app.cull_view.mode == Mode::Stage && !solitary_stage(app, s) && s.target.photo != 0
+}
+
+fn grouped_strip_height(width: f32) -> f32 {
+    if width >= 1200.0 { 64.0 } else { 56.0 }
+}
+
+fn grouped_dock_height(width: f32) -> f32 {
+    // Panel::exact_size includes the 8pt frame margin on both sides.
+    // Budget the sibling row, 40pt Keep, 30pt navigation, two 3pt row
+    // gaps, both frame margins and a small rounding allowance.
+    grouped_strip_height(width) + 40.0 + 30.0 + 24.0
+}
+
+/// The drawer lives inside the worktable's right matte, not an outside
+/// right panel that shifts the center. If the image needs the horizontal
+/// space (wide photos/smaller viewports), reserve matching side gutters.
+fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let available = ui.available_rect_before_wrap();
+    let read_width = if available.width() >= 1200.0 { 244.0 } else { 200.0 };
+    let show_reads = app.cull_view.reads && available.width() > 2.0 * read_width + 240.0;
+    let photo = if show_reads { available.shrink2(vec2(read_width, 0.0)) } else { available };
+    let mut stage = ui.new_child(egui::UiBuilder::new().id_salt("grouped-stage").max_rect(photo));
+    stage.shrink_clip_rect(photo);
+    pictures::stage(app, &mut stage, s);
+    if show_reads {
+        let drawer = egui::Rect::from_min_max(egui::pos2(available.right() - read_width, available.top()), available.right_bottom());
+        let t = Tokens::get(ui.ctx());
+        ui.painter().rect_filled(drawer, 0.0, t.chrome);
+        ui.painter().vline(drawer.left(), drawer.y_range(), egui::Stroke::new(1.0, t.divider));
+        let inside = drawer.shrink(8.0);
+        let mut reads_ui = ui.new_child(egui::UiBuilder::new().id_salt("grouped-reads").max_rect(inside));
+        reads_ui.shrink_clip_rect(inside);
+        reads::show(app, &mut reads_ui, s);
+    }
+}
+
+fn sibling_cell(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, frame: &Frame, rect: egui::Rect, resp: egui::Response) {
+    let selected = frame.id == s.target.photo;
+    let standing = app
+        .cull_view
+        .verdict
+        .as_ref()
+        .filter(|v| {
+            use lightcraft_reads::Reason;
+            !v.early
+                && !s.bracket
+                && matches!(v.reason, Reason::Sharper { .. } | Reason::OthersHaveIssues { .. } | Reason::TooClose { .. } | Reason::FocusMoved { .. })
+        })
+        .and_then(|v| v.frames.get(frame.index))
+        .and_then(|f| f.standing)
+        .filter(|v| v.is_finite());
+    pictures::rail_tile(app, ui, rect, frame, selected, standing);
+    let decision = tr(frame_decision(frame));
+    let mut spoken = format!("{} · {} · {}", frame.index + 1, frame.name, decision);
+    if frame.best {
+        spoken.push_str(&format!(" · {}", tr("Recommended")));
+    }
+    if frame.stars > 0 {
+        spoken.push_str(&format!(" · {} {}", frame.stars, tr("stars")));
+    }
+    crate::widgets::announce_cell(&resp, &spoken, selected);
+    crate::widgets::register_response(format!("cull:frame:{}", frame.id), rect, &resp);
+    if release_pointer_focus(&resp.on_hover_text(spoken)).clicked() {
+        action(app, "cull.go", json!({"photo":frame.id}));
+    }
+}
+
+/// Scope is independent from frame count. Paint only actual shown exposure
+/// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
+/// a continuous contact strip, not a second collection of run stops.
+fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+    let width = ui.available_width();
+    let height = grouped_strip_height(width);
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let t = Tokens::get(ui.ctx());
+    let scope_width = (width * 0.20).min(152.0);
+    let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
+    let cell_width = if width >= 1200.0 { 100.0 } else { 90.0 };
+    let gap = 5.0;
+    let content_width = s.frames.len() as f32 * (cell_width + gap) - gap;
+    let available = (width - 2.0 * (scope_width + gap)).max(1.0);
+    let fit_width = content_width.max(1.0).min(available);
+    let overflow = content_width > available;
+    let strip_rect = egui::Rect::from_center_size(row.center(), vec2(fit_width, height));
+    let mut scope = ui.new_child(egui::UiBuilder::new().id_salt("grouped-scope").max_rect(scope_rect));
+    scope.shrink_clip_rect(scope_rect);
+    scope.spacing_mut().item_spacing.y = 1.0;
+    let label = format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
+    scope.label(RichText::new(label).small().strong().color(t.text_label));
+    if s.bracket {
+        scope.label(RichText::new(tr("Exposure bracket")).small().color(t.caution));
+    } else if s.why == Why::Burst {
+        let explanation = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
+        let response = scope.label(RichText::new(tr("Inferred time group")).small().color(t.text_label)).on_hover_text(explanation);
+        crate::widgets::screen_reader_name(scope.ctx(), response.id, explanation);
+    }
+    if overflow {
+        scope.label(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label));
+    }
+    let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("grouped-siblings").max_rect(strip_rect));
+    strip.shrink_clip_rect(strip_rect);
+    // Keep the reserved height even when content is shorter, so a floating
+    // horizontal scrollbar remains below the actual cell hit targets.
+    let mut scroll = egui::ScrollArea::horizontal().id_salt("cull-sibling-scroll").auto_shrink([false, false]);
+    if overflow {
+        scroll = scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+    } else {
+        scroll = scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    }
+    if !overflow {
+        scroll = scroll.horizontal_scroll_offset(0.0);
+    }
+    let anchor = SiblingAnchor {
+        photo: s.target.photo,
+        scope: s.scope,
+        shown: s.frames.len(),
+        fit_width: fit_width.round() as u32,
+        cell_width: cell_width as u32,
+    };
+    if app.cull_view.sibling_anchor != Some(anchor) {
+        app.cull_view.sibling_anchor = Some(anchor);
+        if overflow && let Some(index) = s.frames.iter().position(|f| f.id == s.target.photo) {
+            let offset = (index as f32 * (cell_width + gap) + cell_width * 0.5 - fit_width * 0.5).clamp(0.0, content_width - fit_width);
+            scroll = scroll.horizontal_scroll_offset(offset);
+        }
+    }
+    scroll.show_viewport(&mut strip, |ui, vp| {
+        let cell_height = if overflow { height - 12.0 } else { height };
+        let (content, _) = ui.allocate_exact_size(vec2(content_width.max(1.0), cell_height), egui::Sense::hover());
+        let advance = cell_width + gap;
+        let first = (vp.left() / advance).floor().max(0.0) as usize;
+        let last = ((vp.right() / advance).ceil().max(0.0) as usize).min(s.frames.len());
+        for (i, frame) in s.frames.iter().enumerate().take(last).skip(first) {
+            let rect = egui::Rect::from_min_size(content.left_top() + vec2(i as f32 * advance, 0.0), vec2(cell_width, cell_height));
+            let resp = ui.interact(rect, ui.scope_id().with(("cull-frame", frame.id)), egui::Sense::click());
+            sibling_cell(app, ui, s, frame, rect, resp);
         }
     });
 }
@@ -1073,14 +1229,15 @@ fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
 /// The one-stop version has the same real navigation responses and exact
 /// cull.go destination as the photo strip. Clicking the current stop can still
 /// return to its landing frame; next still ends the sitting at its edge.
-fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui) {
+fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     if named_control(ui, "previous-stop", "‹", "Previous stop (Left)", false, Some(tr("Previous stop"))) {
         action(app, "cull.previousStop", json!({}));
     }
-    let n = app.session.cull_run.as_ref().map_or(0, |c| c.run().stops().frames(0).len());
+    let current = s.pos.stop.saturating_sub(1);
+    let n = app.session.cull_run.as_ref().map_or(0, |c| c.run().stops().frames(current).len());
     let t = Tokens::get(ui.ctx());
-    let label = format!("{} 1/1", tr("Stop"));
-    let spoken = format!("{} 1 · {n} {}", tr("Stop"), tr(if n == 1 { "photo" } else { "photos" }));
+    let label = format!("{} {}/{}", tr("Stop"), s.pos.stop, s.pos.stops);
+    let spoken = format!("{} {} · {n} {}", tr("Stop"), s.pos.stop, tr(if n == 1 { "photo" } else { "photos" }));
     let response = ui.add(
         egui::Button::new(RichText::new(label).size(12.0).strong().color(t.text))
             .fill(t.cell_selected)
@@ -1089,9 +1246,9 @@ fn compact_stop_nav(app: &mut LightcraftApp, ui: &mut Ui) {
             .min_size(vec2(64.0, 30.0)),
     );
     crate::widgets::announce_cell(&response, &spoken, true);
-    crate::widgets::register_response("cull:stop:1", response.rect, &response);
+    crate::widgets::register_response(format!("cull:stop:{}", s.pos.stop), response.rect, &response);
     if release_pointer_focus(&response.on_hover_text(spoken)).clicked() {
-        action(app, "cull.go", json!({"stop":0}));
+        action(app, "cull.go", json!({"stop":current}));
     }
     if named_control(ui, "next-stop", "›", "Next stop (Right)", false, Some(tr("Next stop"))) {
         action(app, "cull.nextStop", json!({}));
@@ -1260,11 +1417,14 @@ fn solitary_status(ui: &mut Ui, frame: &Frame) {
 
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 5.0;
+    let grouped = grouped_stage(app, s);
+    ui.spacing_mut().item_spacing.y = if grouped { 3.0 } else { 5.0 };
     let roomy = ui.available_width() >= 1150.0;
     let one_stop = s.pos.stops == 1;
     let solitary = solitary_stage(app, s);
-    if !one_stop {
+    if grouped {
+        sibling_strip(app, ui, s);
+    } else if !one_stop {
         stop_strip(app, ui, s);
     }
     if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
@@ -1276,7 +1436,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     }
     ui.horizontal(|ui| {
         let (label, name) = keep_words(app, s);
-        if named_control(ui, "keep", &label, &name, true, Some(&name)) {
+        if named_control_height(ui, "keep", &label, &name, true, Some(&name), if grouped { 40.0 } else { 30.0 }) {
             commit_return(app);
         }
         key_control(app, ui, "cullView.skip", "Skip", false);
@@ -1288,6 +1448,13 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             key_control(app, ui, "cullView.compare", "Compare", false);
             let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
             key_control(app, ui, "cullView.zoom", zoom, false);
+        }
+        if grouped {
+            let label = keyed(app, "Reads", "cullView.reads");
+            let name = format!("{} · {}", tr("Technical reads"), tr(if app.cull_view.reads { "Open" } else { "Closed" }));
+            if named_control(ui, "reads-toggle", &label, &name, false, Some(&name)) {
+                let _ = keys::run(app, "cullView.reads");
+            }
         }
         actions_menu(app, ui, s);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1303,8 +1470,8 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     ui.horizontal(|ui| {
         let done = s.counts.picked + s.counts.rejected;
         let p = if s.counts.photos == 0 { 0.0 } else { done as f32 / s.counts.photos as f32 };
-        if one_stop {
-            compact_stop_nav(app, ui);
+        if one_stop || grouped {
+            compact_stop_nav(app, ui, s);
         }
         let mut pos = format!("{} / {}", s.pos.photo, s.pos.photos);
         if solitary {

@@ -584,6 +584,8 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
     let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
     h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
+    assert!(!h.app.cull_view.reads, "grouped worktable default is quiet");
+    key(&mut h, "/");
     for (width, height, fraction) in [(1440.0, 900.0, 0.60), (1100.0, 700.0, 0.55), (1025.0, 700.0, 0.55)] {
         h.size = egui::vec2(width, height);
         for _ in 0..4 {
@@ -597,7 +599,13 @@ fn compact_cull_keeps_the_photo_stage_dominant_at_desktop_widths() {
         }
         assert!(h.app.cull_view.reads, "compact width must not turn off readings");
         let text = h.painted_text();
-        assert!(text.iter().any(|s| s == "Faces") && text.iter().any(|s| s == "CURRENT STACK"), "both rails still render at {width}: {text:?}");
+        assert!(
+            text.iter().any(|s| s == "Faces") && text.iter().any(|s| s.contains("3 shown · 0 hidden")),
+            "reads and exact scope still render at {width}: {text:?}"
+        );
+        for id in &ids {
+            dock_control_rect(&h, &format!("cull:frame:{}", id.0));
+        }
     }
 }
 
@@ -701,7 +709,7 @@ fn assert_compact_stop_navigation(one: &Headless) {
     use egui::accesskit::{Action, Role};
 
     assert!(one.app.cull_view.reads);
-    access_text(one, "CURRENT STACK");
+    access_text(one, "6 shown · 0 hidden");
     access_text(one, "Faces");
     access_text(one, "0/6 decided");
     for id in [
@@ -739,13 +747,18 @@ fn assert_compact_stop_navigation(one: &Headless) {
 }
 
 fn assert_multi_stop_navigation(three: &Headless) {
-    // Multi-stop thumbnail navigator retains its full representative tiles,
-    // all three visible targets, and remains above the decision row.
+    let s = super::snapshot(&three.app).unwrap();
     let keep = dock_control_rect(three, "cull:keep");
-    for id in ["cull:stop:1", "cull:stop:2", "cull:stop:3"] {
-        let rect = dock_control_rect(three, id);
-        assert!(rect.height() >= 44.0 && rect.bottom() <= keep.top(), "{id}: {rect:?}, Keep {keep:?}");
+    let current = format!("cull:stop:{}", s.pos.stop);
+    let stop = dock_control_rect(three, &current);
+    assert!(stop.height() < 44.0);
+    assert_eq!(three.app.widgets.iter().filter(|(id, _)| id.starts_with("cull:stop:")).count(), 1);
+    for frame in &s.frames {
+        let rect = dock_control_rect(three, &format!("cull:frame:{}", frame.id));
+        assert!(rect.height() >= 48.0 && rect.bottom() <= keep.top(), "{rect:?} Keep {keep:?}");
     }
+    dock_control_rect(three, "cull:previous-stop");
+    dock_control_rect(three, "cull:next-stop");
 }
 
 /// Test the actual reserved stage and real controls, not the proposed dock's
@@ -775,6 +788,9 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
         h.app.run("view.cull", json!({"ids":ids})).unwrap();
         key(h, "Enter");
         h.app.cull_view.hints = true;
+        if !h.app.cull_view.reads {
+            key(h, "/");
+        }
         for _ in 0..4 {
             h.step();
         }
@@ -795,7 +811,7 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
             (single.top() - multi.top()).abs() <= 1.0 && (single.width() - multi.width()).abs() <= 1.0,
             "same header and rails: {single:?}, {multi:?}"
         );
-        assert!(single.height() - multi.height() >= 44.0, "duplicate stop row still costs stage height: {single:?}, {multi:?}");
+        assert!((single.height() - multi.height()).abs() <= 1.0, "group count should not add a second thumbnail row: {single:?}, {multi:?}");
         assert!(single.width() >= width * 0.55);
         assert_compact_stop_navigation(&one);
         assert_multi_stop_navigation(&three);
@@ -821,7 +837,7 @@ fn single_stop_dock_recovers_stage_height_without_losing_navigation_or_decision_
     click(&mut one, "cull:next-stop");
     assert_eq!(one.app.cull_view.mode, Mode::End, "next from sole stop still finishes the sitting");
 
-    click(&mut three, "cull:stop:2");
+    click(&mut three, "cull:next-stop");
     assert_eq!(super::snapshot(&three.app).unwrap().pos.stop, 2);
     key(&mut three, "Left");
     assert_eq!(super::snapshot(&three.app).unwrap().pos.stop, 1);
@@ -1058,7 +1074,7 @@ fn six_frame_contact_rail_is_fully_visible_with_collapsed_activity_at_1440() {
         let widget = format!("cull:frame:{}", id.0);
         let rect = crate::control::widget_rect(&h.app, &widget).expect("all six actual rail cards fit");
         let hit = crate::control::widget_hit(&h.app, &widget).expect("card has a real response");
-        assert!(hit.interact_rect.height() >= rect.height() - 1.0, "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
+        assert!(hit.interact_rect.expand(1.0).contains_rect(rect), "fully visible card {widget}: {rect:?}, {:?}", hit.interact_rect);
     }
 }
 

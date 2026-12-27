@@ -59,6 +59,7 @@ fn toggle(app: &mut LightcraftApp, id: &str) -> bool {
         }
         "cullView.reads" => {
             app.cull_view.reads = !app.cull_view.reads;
+            app.cull_view.reads_explicit = true;
         }
         "cullView.backgroundFaces" => {
             app.cull_view.background_faces = !app.cull_view.background_faces;
