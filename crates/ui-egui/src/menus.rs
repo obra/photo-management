@@ -28,7 +28,17 @@ fn thumb_size_view(app: &LightcraftApp) -> bool {
     matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::People)
 }
 
+/// A menu/keyboard toggle cannot change a diagnostic that is parked in a different
+/// workstation. Explicit parameterized control commands may still configure the
+/// saved Develop preferences through their ordinary API.
+pub(crate) fn parked_diagnostic(app: &LightcraftApp, id: &str) -> bool {
+    !app.ui.editor_task() && matches!(id, "view.histogram" | "view.vectorscope" | "view.waveform" | "view.softProof")
+}
+
 pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
+    if parked_diagnostic(app, id) {
+        return false;
+    }
     match id {
         "workspace.develop" => crate::shell_nav::can_develop(app),
         "library.selectOnlyActive" => app.session.active().is_some(),

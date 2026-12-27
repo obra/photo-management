@@ -1327,6 +1327,9 @@ fn says_refusal(id: &str) -> bool {
 
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
+    if crate::menus::parked_diagnostic(app, id) {
+        return;
+    }
     // a slideshow: Space pauses / resumes
     if id == "view.zoomToggle" && app.ui.slideshow.is_some() {
         if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
@@ -1658,6 +1661,9 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
+    if crate::menus::parked_diagnostic(app, f) {
+        return true;
+    }
     if !app.ui.editor_task()
         && matches!(
             f,

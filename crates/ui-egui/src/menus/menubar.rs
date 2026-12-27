@@ -591,6 +591,9 @@ fn item(id: &str, params: Value, label: impl Into<String>, shortcut: Option<&str
 /// Checked state of toggles and radio items.
 pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     let u = &app.ui;
+    if crate::menus::parked_diagnostic(app, id) {
+        return Some(false);
+    }
     let panel = |p: RightPanel| Some(u.right == p && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools));
     match id {
         "develop.autoSync" => Some(app.session.auto_sync),
@@ -1258,6 +1261,9 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if crate::menus::parked_diagnostic(app, id) {
+        return Err(crate::i18n::tr("Open Develop to use this diagnostic.").to_owned());
+    }
     let mut params = if params.is_null() { json!({}) } else { params };
     if let Some(r) = crate::panels::cull::menu_decision(app, id, &params) {
         return r;
@@ -1337,7 +1343,10 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    if crate::menus::parked_diagnostic(app, id)
+        || crate::panels::notices::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || crate::library_open::blocks_input(app)
     {
         return NativeCommand::Blocked;
     }

@@ -24,10 +24,7 @@ fn locked_close_error() -> String {
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
-    let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools)
-        || (app.ui.workstation() == crate::state::Workstation::Library
-            && app.ui.right.is_edit_tool()
-            && app.ui.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::Tools)));
+    let exposed = crate::docking::tools_exposed_for_toggle(app);
     if p.is_edit_tool() && app.ui.workstation() == crate::state::Workstation::Library && app.ui.right == p {
         // The same selected tool is parked while browsing. An explicit edit
         // key opens Develop, rather than closing the saved editor preference.
@@ -1297,7 +1294,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
                 }
                 return Some(app.run("workspace.develop", json!({})).map(|_| json!({"open": true})));
             }
-            if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            if app.ui.right != RightPanel::None && crate::docking::tools_exposed_for_toggle(app) {
                 if workspace_locked(app) {
                     return Some(Err(locked_close_error()));
                 }

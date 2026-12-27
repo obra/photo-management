@@ -1293,6 +1293,18 @@ fn projected_action(canonical: &Workspace, drawn: &Workspace, action: Action<Pan
     }
 }
 
+/// Metadata toggles act on what the Library projection actually shows. Parked
+/// edit choices, however, still need to survive an explicit metadata toggle.
+pub(crate) fn tools_exposed_for_toggle(app: &crate::LightcraftApp) -> bool {
+    if app.ui.workstation() == crate::state::Workstation::Library {
+        if !app.ui.right.is_edit_tool() {
+            return drawn_exposed(app, Panel::Tools);
+        }
+        return exposed(app, Panel::Tools) || app.ui.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&Panel::Tools));
+    }
+    exposed(app, Panel::Tools)
+}
+
 pub(crate) fn exposed(app: &crate::LightcraftApp, panel: Panel) -> bool {
     app.ui.docking.as_ref().is_none_or(|workspace| exposed_in(workspace, panel))
 }
@@ -1315,7 +1327,7 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     } else {
         None
     };
-    if let Some(panel) = panel {
+    if let Some(panel) = panel.filter(|&panel| panel != Panel::Tools || workspace_panel_visible(app, panel)) {
         let mut workspace = current(app);
         sync(&mut workspace, app)?;
         reveal(&mut workspace, panel)?;
@@ -1908,16 +1920,50 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // `ui.dock` as a command's are, then the panel bodies' requests.
     let actions = if stale_press { Vec::new() } else { output.actions };
     let requested = if stale_press { Vec::new() } else { output.requested };
-    for action in actions.into_iter().chain(requested) {
-        let action = if drawing_projection { projected_action(&rendered, &fit, action) } else { Ok(action) };
+    apply_rendered_actions(app, ui.ctx(), &rendered, &fit, drawing_projection, actions.into_iter().chain(requested));
+    remember_rendered(ui.ctx(), app, &fit, route);
+}
+
+/// The renderer's actions all refer to the same draw. A successful projected action
+/// may collapse the canonical root, switch tabs or change widths. Stop on its first
+/// canonical change; a later anonymous split path must be interpreted by a fresh draw.
+fn apply_rendered_actions(
+    app: &mut crate::LightcraftApp,
+    ctx: &egui::Context,
+    rendered: &Workspace,
+    fit: &Workspace,
+    drawing_projection: bool,
+    actions: impl IntoIterator<Item = Action<Panel>>,
+) {
+    for action in actions {
+        let structural = matches!(
+            action,
+            Action::Close { .. }
+                | Action::CloseGroup { .. }
+                | Action::CloseWindow { .. }
+                | Action::Activate { .. }
+                | Action::Reveal { .. }
+                | Action::SetMinimized { .. }
+                | Action::SetIconic { .. }
+        );
+        let action = if drawing_projection { projected_action(rendered, fit, action) } else { Ok(action) };
         if let Err(error) = action
             .and_then(|action| serde_json::to_value(action).map_err(|error| error.to_string()))
             .and_then(|action| command_impl(app, false, &json!({"action": action}), true))
         {
             app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
         }
+        if drawing_projection && app.ui.docking.as_ref() != Some(rendered) {
+            if structural {
+                cancel_gestures(ctx);
+                if ctx.input(|i| i.pointer.any_down()) {
+                    ctx.data_mut(|data| data.insert_temp(stale_press_key(), true));
+                }
+            }
+            ctx.request_repaint();
+            break;
+        }
     }
-    remember_rendered(ui.ctx(), app, &fit, route);
 }
 
 /// Where [`show`] keeps the workspace as its pass left it, its own actions applied.
@@ -2245,11 +2291,13 @@ mod tests {
         let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
         h.app.run("workspace.develop", json!({})).unwrap();
         h.app.run("lens.grid", json!({})).unwrap();
-        for command in ["panel.info", "panel.keywords"] {
+        for (index, command) in ["panel.info", "panel.keywords"].into_iter().enumerate() {
             h.app.run(command, json!({})).unwrap();
             let current = h.app.ui.right;
-            h.app.run("ui.dock", json!({"operation":"open","panel":"presets"})).unwrap();
-            h.app.run("ui.dock", json!({"operation":"move","panel":"presets","target":"tools","zone":"center"})).unwrap();
+            if index == 0 {
+                h.app.run("ui.dock", json!({"operation":"open","panel":"presets"})).unwrap();
+                h.app.run("ui.dock", json!({"operation":"move","panel":"presets","target":"tools","zone":"center"})).unwrap();
+            }
             h.app.run("ui.dock", json!({"operation":"activate","panel":"presets"})).unwrap();
             for _ in 0..5 {
                 h.step();
@@ -2274,6 +2322,10 @@ mod tests {
         h.app.run("view.rightPanel", json!({})).unwrap();
         assert_eq!(h.app.ui.right, RightPanel::None, "F8 hides the actually visible metadata pane");
         assert_eq!(h.app.ui.right_hidden, RightPanel::Info);
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(widget_rect(&h.app, "panel:right_panel").is_none());
         h.app.run("view.rightPanel", json!({})).unwrap();
         assert_eq!(h.app.ui.right, RightPanel::Info);
         assert_eq!(h.app.ui.workstation(), Workstation::Library);
@@ -2281,14 +2333,61 @@ mod tests {
 
     #[test]
     fn library_projection_native_scope_checks_do_not_claim_parked_scopes_are_visible() {
-        use crate::state::{Scope, ViewMode};
-        let mut app = app_with_widths();
-        app.ui.view = ViewMode::PhotoGrid;
-        for (command, scope) in [("view.waveform", Scope::Waveform), ("view.vectorscope", Scope::Vectorscope)] {
-            app.ui.scopes.turn_on(scope);
-            assert_eq!(crate::menus::menubar::checked(&app, command), Some(false));
-            assert!(app.ui.scopes.is_on(scope), "the check state does not rewrite canonical preferences");
+        use crate::{
+            control::widget_rect,
+            headless::Headless,
+            menus::menubar::{self, MenuNode, NativeCommand},
+            state::{Scope, Workstation},
+        };
+        fn menu_state(nodes: &[MenuNode], command: &str) -> Option<(bool, Option<bool>)> {
+            nodes.iter().find_map(|node| match node {
+                MenuNode::Item { id, enabled, checked, .. } if id == command => Some((*enabled, *checked)),
+                MenuNode::Submenu { children, .. } => menu_state(children, command),
+                _ => None,
+            })
         }
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("quiet-library-diagnostics");
+        let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+        h.app.run("workspace.develop", json!({})).unwrap();
+        h.app.run("view.scopePlace", json!({"scope":"waveform","place":"column"})).unwrap();
+        h.app.run("view.waveform", json!({"show":true})).unwrap();
+        h.app.run("view.vectorscope", json!({"show":true})).unwrap();
+        h.app.run("view.histogram", json!({"show":true})).unwrap();
+        h.app.run("view.softProof", json!({"on":true})).unwrap();
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(drawn_exposed(&h.app, Panel::Waveform));
+        assert!(widget_rect(&h.app, "panel:waveform").is_some());
+        let canonical = h.app.ui.docking.clone();
+        let saved = h.app.ui.scopes.clone();
+        let get_state = |app: &crate::LightcraftApp, command| menubar::menu_bar(app).iter().find_map(|(_, nodes)| menu_state(nodes, command));
+        for command in ["view.waveform", "view.vectorscope", "view.histogram", "view.softProof"] {
+            assert_eq!(get_state(&h.app, command), Some((true, Some(true))), "Develop exposes {command}");
+        }
+        h.app.run("lens.loupe", json!({})).unwrap();
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(h.app.ui.workstation(), Workstation::Library);
+        for command in ["view.waveform", "view.vectorscope", "view.histogram", "view.softProof"] {
+            assert_eq!(get_state(&h.app, command), Some((false, Some(false))), "Library parks {command}");
+            // A menu activation queued by AppKit while Develop was shown must not change the saved layout.
+            assert_eq!(menubar::run_native_command(&mut h.app, command, Value::Null), NativeCommand::Blocked);
+            assert!(menubar::run_item(&mut h.app, command, Value::Null).is_err(), "in-window menu uses the same guard");
+        }
+        assert!(widget_rect(&h.app, "panel:waveform").is_none());
+        assert_eq!(h.app.ui.docking, canonical);
+        assert_eq!(h.app.ui.scopes, saved);
+        assert!(h.app.ui.histogram && h.app.ui.soft_proof);
+        h.app.run("workspace.develop", json!({})).unwrap();
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(h.app.ui.docking, canonical);
+        assert_eq!(h.app.ui.scopes, saved);
+        assert!(h.app.ui.scopes.is_on(Scope::Waveform));
+        assert!(widget_rect(&h.app, "panel:waveform").is_some());
     }
 
     #[test]
