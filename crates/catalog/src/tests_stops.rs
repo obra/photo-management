@@ -232,3 +232,148 @@ fn photos_that_say_only_the_day_are_stops_of_their_own() {
     }
     assert_eq!(frames(&c.stops()), [vec![1], vec![2], vec![3], vec![4, 5, 6]]);
 }
+
+/// Like an on-disk snapshot just deserialized and assigned a session's unique
+/// revision range by Session::open_library: old change history is unknown.
+/// All photos are authored metadata; no source files exist or are read.
+fn rebased_stop_fixture() -> Catalog {
+    let mut catalog = Catalog::new();
+    for (id, capture) in [(2, "2026-01-01T10:00:00"), (3, "2026-01-01T10:00:15"), (5, "2026-01-01T10:00:40")] {
+        let name = format!("IMG_{id:04}.JPG");
+        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("/authored-stop-cache/{name}") }, &name, "JPEG", 1200, 800, capture);
+        p.captured = Some(capture.into());
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let mut loaded: Catalog = serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+    loaded.revision = 1 << 32;
+    assert!(loaded.photos_changed_since(loaded.revision, crate::stops::READS).is_none(), "load rebase deliberately leaves prior history unknown");
+    loaded
+}
+
+fn assert_stop_cache_reused(c: &Catalog, before: &Arc<Stops>, generation: u64) {
+    for _ in 0..4 {
+        assert_eq!(c.stops_generation(), generation, "unchanged stop partition must not be reconstructed");
+        assert!(Arc::ptr_eq(before, &c.stops()), "reuse exact derived partition, not just equivalent frames");
+    }
+}
+
+#[test]
+fn rebased_loaded_catalog_reuses_exact_stops_without_known_history() {
+    let c = rebased_stop_fixture();
+    let (first, generation) = c.stops_now();
+    assert_eq!(frames(&first), [vec![2], vec![3], vec![5]]);
+    assert_stop_cache_reused(&c, &first, generation);
+    // Reuse is not permission to treat history since a rebase as known.
+    assert!(c.photos_changed_since(c.revision, crate::stops::READS).is_none());
+}
+
+#[test]
+fn stop_snapshot_reuse_does_not_skip_changed_epoch_rules_or_columns() {
+    let mut c = rebased_stop_fixture();
+    let (first, first_generation) = c.stops_now();
+    assert_stop_cache_reused(&c, &first, first_generation);
+
+    // Unknown history across a second external revision conservatively
+    // rebuilds once, even with the same photos; do not broad-follow it.
+    c.revision += 1 << 32;
+    let (rebased, rebased_generation) = c.stops_now();
+    assert!(!Arc::ptr_eq(&first, &rebased) && rebased_generation > first_generation);
+    assert_eq!(frames(&rebased), frames(&first));
+    assert_stop_cache_reused(&c, &rebased, rebased_generation);
+
+    // A stop-rule edit must not reuse a partition built for old rules.
+    let new_settings = LibrarySettings { stack_gap_ms: 20_000, ..*c.settings() };
+    c.apply(Op::SetLibrarySettings { settings: new_settings }).unwrap();
+    let (ruled, ruled_generation) = c.stops_now();
+    assert_eq!(ruled.rules(), &new_settings.stop_rules());
+    assert!(!Arc::ptr_eq(&rebased, &ruled) && ruled_generation > rebased_generation);
+    assert_eq!(frames(&ruled), frames(&anew(&c, &HashMap::new())));
+    assert_ne!(frames(&ruled), frames(&rebased), "fixture must exercise actual new stop grouping");
+    assert_stop_cache_reused(&c, &ruled, ruled_generation);
+
+    // Add PhotoId(1) below the first allocated row (2), not an existing
+    // reserved gap. This is a valid lower ID, e.g. an Undo restoration.
+    // Columns::append cannot insert before the first ID and must rebuild.
+    let columns_before = c.columns().generation;
+    let mut p =
+        Photo::new(PhotoId(1), Source::File { path: "/authored-stop-cache/extra.JPG".into() }, "extra.JPG", "JPEG", 1200, 800, "2026-01-02T10:00:00");
+    p.captured = Some("2026-01-02T10:00:00".into());
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let (changed, changed_generation) = c.stops_now();
+    assert_ne!(c.columns().generation, columns_before, "fixture forces columns rebuild");
+    assert!(changed_generation > ruled_generation && !Arc::ptr_eq(&ruled, &changed));
+    assert_eq!(frames(&changed), frames(&anew(&c, &HashMap::new())));
+    assert_stop_cache_reused(&c, &changed, changed_generation);
+}
+
+#[test]
+fn stop_snapshot_reuse_does_not_ignore_changed_look_inputs_at_same_revision() {
+    let mut c = rebased_stop_fixture();
+    // Make the ordinary change history known without editing any stop inputs.
+    c.apply(Op::SetFlag { id: PhotoId(2), flag: Flag::Pick }).unwrap();
+    let (first, generation) = c.stops_now();
+    let revision = c.revision;
+    assert_stop_cache_reused(&c, &first, generation);
+
+    // These are synthetic pre-supplied look codes, not computed from media.
+    let inputs = [(PhotoId(2), 0x5555_5555_5555_5555u64), (PhotoId(3), 0x5555_5555_5555_5555u64)];
+    c.add_look_hashes(&inputs);
+    let (joined, joined_generation) = c.stops_now();
+    let known: HashMap<PhotoId, u64> = inputs.into_iter().collect();
+    assert_eq!(c.revision, revision, "look inputs do not advance catalog revision");
+    assert_eq!(frames(&joined), frames(&anew(&c, &known)));
+    assert_ne!(frames(&joined), frames(&first), "new look input changes actual grouping");
+    assert!(joined_generation > generation);
+    assert_stop_cache_reused(&c, &joined, joined_generation);
+
+    c.remove_look_hash(PhotoId(3));
+    let (split, split_generation) = c.stops_now();
+    assert_eq!(c.revision, revision);
+    assert_eq!(frames(&split), frames(&first));
+    assert!(split_generation > joined_generation);
+    assert_stop_cache_reused(&c, &split, split_generation);
+}
+
+#[test]
+fn unchanged_odd_stack_snapshot_reuses_but_mutation_still_rebuilds() {
+    let mut c = rebased_stop_fixture();
+    // Model a damaged legacy snapshot with one member in two stacks, before
+    // derived columns are built. Normal commands refuse this topology.
+    for (stack, members) in [(1, vec![PhotoId(2), PhotoId(3)]), (2, vec![PhotoId(3), PhotoId(5)])] {
+        let id = StackId(stack);
+        c.stacks.insert(id, Stack { id, photos: members, collapsed: false });
+    }
+    assert!(c.columns().odd_stacks);
+    let (first, generation) = c.stops_now();
+    assert_stop_cache_reused(&c, &first, generation);
+
+    c.apply(Op::SetCaptured { id: PhotoId(5), captured: Some("2026-01-03T10:00:00".into()) }).unwrap();
+    let (changed, changed_generation) = c.stops_now();
+    assert!(c.columns().odd_stacks);
+    assert!(!Arc::ptr_eq(&first, &changed) && changed_generation > generation, "after an odd-stack mutation retain conservative full rebuild");
+    assert_stop_cache_reused(&c, &changed, changed_generation);
+}
+
+#[test]
+fn rebased_stop_snapshot_tracks_replaced_look_inputs_and_independent_clones() {
+    let c = rebased_stop_fixture();
+    let (first, generation) = c.stops_now();
+    let known = HashMap::from([(PhotoId(2), 0x5555_5555_5555_5555u64), (PhotoId(3), 0x5555_5555_5555_5555u64)]);
+    c.set_look_hashes(Arc::new(known.clone()));
+    let (joined, joined_generation) = c.stops_now();
+    assert_ne!(frames(&joined), frames(&first));
+    assert!(joined_generation > generation);
+    assert_eq!(frames(&joined), frames(&anew(&c, &known)));
+    assert_stop_cache_reused(&c, &joined, joined_generation);
+    // A new map object containing the same look input is not a new partition.
+    c.set_look_hashes(Arc::new(known.clone()));
+    assert_stop_cache_reused(&c, &joined, joined_generation);
+
+    let mut branch = c.clone();
+    assert_stop_cache_reused(&branch, &joined, joined_generation);
+    branch.apply(Op::SetCaptured { id: PhotoId(3), captured: Some("2026-02-01T10:00:00".into()) }).unwrap();
+    let changed = branch.stops();
+    assert_eq!(frames(&changed), frames(&anew(&branch, &known)));
+    assert_ne!(frames(&changed), frames(&joined));
+    assert_stop_cache_reused(&c, &joined, joined_generation);
+}
