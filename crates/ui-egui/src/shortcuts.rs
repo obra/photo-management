@@ -1327,7 +1327,7 @@ fn says_refusal(id: &str) -> bool {
 
 /// Run a fixed alias (a second key for a command).
 fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: serde_json::Value) {
-    if crate::menus::parked_diagnostic(app, id) {
+    if crate::menus::parked_diagnostic(app, id) || crate::shell_nav::navigation_blocked(app, id) {
         return;
     }
     // a slideshow: Space pauses / resumes
@@ -1340,6 +1340,9 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     // in the library grid, Space opens the active photo in Detail, as in Lightroom Classic (issue
     // #4417); there it toggles the zoom again. Z, Toggle Zoom's own key, keeps toggling.
     if id == "view.zoomToggle" && library_grid(app) && !app.ui.fullscreen && app.session.active().is_some() {
+        if crate::shell_nav::navigation_blocked(app, "view.detail") {
+            return;
+        }
         // fitted to the window, whatever the zoom was left at (it is shared with Detail)
         app.ui.zoom = crate::state::Zoom::Fit;
         fire_command(app, ctx, "view.detail", false);
@@ -1372,6 +1375,9 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
 
 /// Run one fired command.
 fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) {
+    if crate::shell_nav::navigation_blocked(app, f) {
+        return;
+    }
     // a slideshow: ←/→ step (a cut)
     if app.ui.slideshow.is_some() && matches!(f, "library.next" | "library.previous") {
         let _ = app.run(if f == "library.next" { "slideshow.next" } else { "slideshow.previous" }, json!({}));

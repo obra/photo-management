@@ -59,7 +59,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if ui.available_width() >= 323.0 + 12.0 + PILL_W {
                         let editing = app.ui.editor_task();
                         for &(id, icon, mode, tip) in VIEW_MODES.iter().filter(|(_, _, mode, _)| !editing || !mode.is_grid()) {
-                            if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, true, tip).clicked() {
+                            let enabled = !crate::shell_nav::navigation_blocked(app, local_view_command(id));
+                            if icon_button(ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, enabled, tip).clicked() {
                                 local_view(app, id);
                             }
                         }
@@ -552,12 +553,25 @@ fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     }
 }
 
+fn local_view_command(id: &str) -> &'static str {
+    match id {
+        "photoGrid" => "view.photoGrid",
+        "squareGrid" => "view.squareGrid",
+        "detail" => "view.detail",
+        "compare" => "lens.compare",
+        "survey" => "view.survey",
+        _ => unreachable!("unknown local presentation"),
+    }
+}
+
 fn local_view(app: &mut LightcraftApp, id: &str) {
     // The presentation-only comparison does not select a pair for the
     // photographer. The older explicit view.compare API/shortcut still
     // retains its established pair-selection behavior.
-    let command = if id == "compare" { "lens.compare".into() } else { format!("view.{id}") };
-    let _ = app.run(&command, json!({}));
+    let command = local_view_command(id);
+    if !crate::shell_nav::navigation_blocked(app, command) {
+        let _ = app.run(command, json!({}));
+    }
 }
 
 fn explore_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut Option<(&'static str, serde_json::Value)>) {
@@ -604,6 +618,7 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     Menu::new(crate::i18n::tr("View")).id_salt("view-options-menu").opened_by(opener, Trigger::Click).show(ui, |ui, _| {
         let editing = app.ui.editor_task();
         for &(id, _, mode, label) in VIEW_MODES.iter().filter(|(_, _, mode, _)| !editing || !mode.is_grid()) {
+            let enabled = enabled && !crate::shell_nav::navigation_blocked(app, local_view_command(id));
             let row = MenuItem::new(crate::i18n::tr(label).replace('&', "&&")).id_salt(("view-mode", id)).check(app.ui.view == mode).enabled(enabled);
             let out = row.show(ui);
             if !measuring(ui) && enabled && out.ran {
@@ -629,7 +644,9 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     if let Some(id) = view {
         local_view(app, id);
     }
-    if let Some((command, params)) = pick {
+    if let Some((command, params)) = pick
+        && !crate::shell_nav::navigation_blocked(app, command)
+    {
         let _ = app.run(command, params);
     }
 }

@@ -146,8 +146,6 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let bar = Rect::from_min_max(pos2(full.left() - f32::from(left), full.top()), pos2(full.right() + 12.0, full.bottom()));
             if app.integrated_titlebar {
                 window_handle(ui, bar);
-            } else {
-                register(ui, TITLEBAR_REGION, bar);
             }
             scoped_title(ui, full, "unified-task-toolbar", |ui| {
                 crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"));
@@ -413,7 +411,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, fr: Rec
         // drawn inside a 14 pt badge: an exact size, not a type role
         ui.painter().text(c, Align2::CENTER_CENTER, active.to_string(), t.semibold(9.5), t.canvas);
     }
-    if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) {
+    if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) && !crate::shell_nav::navigation_blocked(app, "view.filterBar") {
         let _ = app.run("view.filterBar", json!({}));
     }
 }

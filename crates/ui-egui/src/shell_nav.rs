@@ -32,7 +32,48 @@ pub(crate) struct State {
 /// a blocking library operation. The legacy direct control commands retain
 /// their existing semantics; the UI and menu boundaries use this policy.
 pub(crate) fn navigation_blocked(app: &LightcraftApp, id: &str) -> bool {
-    (LENSES.iter().any(|(command, _, _)| *command == id) || matches!(id, "workspace.develop" | "archive.open"))
+    // Old native menu IDs (and the shortcuts bound to them) are still
+    // real route owners. Do not equate an old View command with a harmless
+    // toggle: Compare can choose a pair and Cull can start a new sitting.
+    let route = LENSES.iter().any(|(command, _, _)| *command == id)
+        || matches!(
+            id,
+            "workspace.develop"
+                | "archive.open"
+                | "lens.cullImport"
+                | "view.photoGrid"
+                | "view.squareGrid"
+                | "view.gridToggle"
+                | "view.detail"
+                | "view.compare"
+                | "view.survey"
+                | "view.cull"
+                | "view.reference"
+                | "view.people"
+                | "view.person"
+                | "view.map"
+                | "panel.map"
+                | "photo.showInMap"
+                | "view.gridInfo"
+                | "view.timeline"
+                | "view.filterBar"
+                | "tool.keywordPainter"
+                | "panel.edit"
+                | "panel.crop"
+                | "panel.remove"
+                | "panel.masking"
+                | "panel.redeye"
+                | "panel.negative"
+                | "panel.profiles"
+                | "panel.presets"
+                | "view.rightPanel"
+                | "view.colorMixer"
+                | "view.visualizeSpots"
+                | "photo.convertNegative"
+        )
+        || id.starts_with("section.");
+    // view.back intentionally remains the ordinary modal dismissal route.
+    route
         && (app.ui.dialog.is_some()
             || crate::library_open::blocks_input(app)
             || crate::panels::library_problem::blocks_dialog_input(app)
