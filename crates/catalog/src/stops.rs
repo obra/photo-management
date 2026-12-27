@@ -8,7 +8,7 @@
 //! A stack made by hand is one stop when at least two of its photos are in the library; with fewer there is nothing to
 //! keep together, and the photo that is left goes where the clock puts it (a raw stacked with its own JPEG is such a one).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lightcraft_cull::Key;
@@ -16,9 +16,12 @@ use lightcraft_cull::stops::{Hint, Shot, Stops, looks_alike, split};
 
 use crate::columns::facts::bit;
 use crate::columns::{self, Chunk, Columns, ROWS, TimeKey, in_library};
-use crate::{Aspects, Catalog, PhotoId, StackId};
+use crate::{Aspects, Catalog, MediaKind, Photo, PhotoId, Source, StackId};
 
 const DAY_MS: i64 = 86_400_000;
+// A missing serial is inferred only across the ordinary short camera burst gap.
+const MAX_LANE_GAP_MS: i64 = 2_000;
+const LANE_READS: Aspects = Aspects::CAPTURED.with(Aspects::FILE).with(Aspects::META).with(Aspects::PRESENCE);
 /// No stack made by hand.
 const NO_HAND: u32 = u32::MAX;
 
@@ -50,6 +53,8 @@ struct Made {
     columns: u64,
     /// The catalog's when these were its stops.
     revision: u64,
+    /// Temporary effective bodies, never written into a photo's metadata or the columns.
+    lanes: Arc<Lanes>,
 }
 
 impl Clone for Kept {
@@ -108,6 +113,191 @@ fn file_number(name: &str) -> Option<u32> {
     // (of a longer number, such as a time, the end)
     let digits = stem.get(start.max(end.saturating_sub(9))..end)?;
     Some(digits.iter().fold(0, |n, b| n * 10 + u32::from(b - b'0')))
+}
+
+/// A filename counter with its exact (case-insensitive) prefix, suffix and width.
+/// Reject very long digit runs instead of treating their last nine digits as a camera's counter.
+fn counter_pattern(name: &str) -> Option<(String, String, usize, u32)> {
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let bytes = stem.as_bytes();
+    let end = bytes.iter().rposition(u8::is_ascii_digit)? + 1;
+    let start = bytes[..end].iter().rposition(|b| !b.is_ascii_digit()).map_or(0, |at| at + 1);
+    let width = end - start;
+    if !(1..=9).contains(&width) || (start == 0 && end == stem.len()) {
+        return None;
+    }
+    Some((stem[..start].to_lowercase(), stem[end..].to_lowercase(), width, stem[start..end].parse().ok()?))
+}
+
+/// Unlike the displayed clock, inference only uses a complete, valid capture timestamp.
+/// The catalog has no persisted capture provenance yet: nonzero subseconds somewhere in
+/// the connected sequence are required below as additional evidence against copied mtimes.
+/// Retain the offset (if present) to abstain at a clock-basis discontinuity.
+fn lane_clock(photo: &Photo) -> Option<(bool, Option<i32>)> {
+    let time = photo.captured.as_deref()?.trim();
+    let bytes = time.as_bytes();
+    if bytes.len() < 19
+        || !bytes[..19].iter().enumerate().all(|(i, b)| match i {
+            4 | 7 => *b == b'-',
+            10 => *b == b'T',
+            13 | 16 => *b == b':',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    if let Ok(clock) = chrono::DateTime::parse_from_rfc3339(time) {
+        return Some((clock.timestamp_subsec_millis() > 0, Some(clock.offset().local_minus_utc())));
+    }
+    let clock = chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    Some((clock.and_utc().timestamp_subsec_millis() > 0, None))
+}
+
+fn serial_missing(photo: &Photo) -> bool {
+    !photo.meta.serial_number.trim().chars().any(|c| c != '0')
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LanePattern {
+    folder: u32,
+    make: String,
+    model: String,
+    prefix: String,
+    suffix: String,
+    width: usize,
+}
+
+struct LaneCandidate {
+    pattern: LanePattern,
+    key: PhotoId,
+    at: i64,
+    number: u32,
+    body: Option<u32>,
+    fractional: bool,
+    offset: Option<i32>,
+}
+
+impl LaneCandidate {
+    fn new(photo: &Photo, shot: &Shot) -> Option<Self> {
+        if photo.kind == MediaKind::Video || photo.meta.camera.trim().is_empty() {
+            return None;
+        }
+        let Source::File { path } = &photo.source else { return None };
+        let at = path.rfind(['/', '\\'])? + 1;
+        if matches!(&path[at..], "" | "." | "..") {
+            return None;
+        }
+        let (fractional, offset) = lane_clock(photo)?;
+        let (prefix, suffix, width, number) = counter_pattern(&photo.file_name)?;
+        Some(Self {
+            pattern: LanePattern {
+                folder: shot.folder,
+                make: photo.meta.make.trim().to_lowercase(),
+                model: photo.meta.camera.trim().to_lowercase(),
+                prefix,
+                suffix,
+                width,
+            },
+            key: photo.id,
+            at: shot.at_ms?,
+            number,
+            body: (!serial_missing(photo)).then_some(shot.body),
+            fractional,
+            offset,
+        })
+    }
+}
+
+/// A purely derived override: a missing body may be attached to one observed camera,
+/// or in an ambiguous local sequence isolated instead of forming a spurious third camera.
+#[derive(Default)]
+struct Lanes {
+    bodies: HashMap<PhotoId, u32>,
+    /// A currently visible missing-serial candidate, whether or not it has enough evidence.
+    /// Later camera metadata may change this candidate's entire component.
+    missing: bool,
+}
+
+impl Lanes {
+    fn infer(catalog: &Catalog, columns: &Columns, shots: &[Shot]) -> Self {
+        let candidate = |shot: &Shot| LaneCandidate::new(catalog.photo(PhotoId(shot.key))?, shot);
+        // The overwhelmingly common no-candidate case does not allocate a sorted index of
+        // the whole library. Look only at currently visible model-only lanes first.
+        let missing: Vec<_> = shots.iter().filter(|shot| columns.pools.body.get(shot.body).starts_with('=')).filter_map(candidate).collect();
+        if missing.is_empty() {
+            return Self::default();
+        }
+
+        // Other models/paths/counter patterns need not enter the sorted working set.
+        let patterns: BTreeSet<_> = missing.iter().map(|entry| &entry.pattern).collect();
+        let known: Vec<_> = shots
+            .iter()
+            .filter(|shot| columns.pools.body.get(shot.body).starts_with('#'))
+            .filter_map(candidate)
+            .filter(|entry| patterns.contains(&entry.pattern))
+            .collect();
+        drop(patterns);
+        let mut candidates = missing;
+        candidates.extend(known);
+        candidates.sort_unstable_by(|a, b| a.pattern.cmp(&b.pattern).then_with(|| (a.at, a.number, a.key).cmp(&(b.at, b.number, b.key))));
+
+        let rules = catalog.settings.stop_rules();
+        let gap = rules.gap_ms.clamp(0, MAX_LANE_GAP_MS);
+        let mut lanes = Self { missing: true, ..Default::default() };
+        // These temporary isolated bodies must not collide with any interned real body.
+        // Rebuild them whenever camera/clock/file/presence evidence changes.
+        let floor = columns.pools.body.len();
+        let mut next_isolated = u32::MAX;
+        for component in candidates.chunk_by(|a, b| a.pattern == b.pattern && b.at.saturating_sub(a.at) <= gap) {
+            lanes.component(component, &rules, floor, &mut next_isolated);
+        }
+        lanes
+    }
+
+    fn component(&mut self, component: &[LaneCandidate], rules: &lightcraft_cull::stops::Rules, floor: usize, next_isolated: &mut u32) {
+        let first_body = component.iter().find_map(|entry| entry.body);
+        let Some(body) = first_body else { return };
+        let unknown = component.iter().filter(|entry| entry.body.is_none());
+        if component.iter().any(|entry| entry.body.is_some_and(|other| other != body)) {
+            // Without one identifiable camera, two unknowns must not become a third body.
+            for entry in unknown {
+                if (*next_isolated as usize) < floor {
+                    break;
+                }
+                self.bodies.insert(entry.key, *next_isolated);
+                let Some(next) = next_isolated.checked_sub(1) else { break };
+                *next_isolated = next;
+            }
+            return;
+        }
+        let Some(first) = component.first() else { return };
+        let Some(last) = component.last() else { return };
+        // Do not split a long or ambiguous component into chunks that could hide competing
+        // evidence. Duplicate numbers, skipped counters, mixed clock offsets, and a missing
+        // fractional clock witness all abstain; ordinary model-only grouping remains unchanged.
+        if component.len() > rules.max_frames
+            || last.at.saturating_sub(first.at) > rules.max_span_ms
+            || !component.iter().any(|entry| entry.fractional)
+            || !component.iter().all(|entry| entry.offset == first.offset)
+            || !component.windows(2).all(|pair| pair[1].number == pair[0].number.saturating_add(1))
+        {
+            return;
+        }
+        for entry in unknown {
+            self.bodies.insert(entry.key, body);
+        }
+    }
+
+    fn apply(&self, shot: &mut Shot) {
+        // Do not redirect a person's explicit Join (or Break) or a hand-made stack.
+        // The inferred metadata evidence itself is independent of those choices.
+        if shot.hint == Hint::None
+            && shot.hand.is_none()
+            && let Some(body) = self.bodies.get(&PhotoId(shot.key))
+        {
+            shot.body = *body;
+        }
+    }
 }
 
 impl Columns {
@@ -226,14 +416,17 @@ impl Catalog {
             Some(looks_alike(hash(a)?, hash(b)?))
         };
         let followed = state.made.take().and_then(|made| self.follow_stops(made, hashed, &alike));
-        let (stops, changed) = followed.unwrap_or_else(|| (Arc::new(self.split_stops(&alike)), true));
+        let (stops, changed, lanes) = followed.unwrap_or_else(|| {
+            let (stops, lanes) = self.split_stops(&alike);
+            (Arc::new(stops), true, Arc::new(lanes))
+        });
         state.generation += u64::from(changed);
-        state.made = Some(Made { stops: stops.clone(), columns: columns.generation, revision: self.revision });
+        state.made = Some(Made { stops: stops.clone(), columns: columns.generation, revision: self.revision, lanes });
         (stops, state.generation)
     }
 
     /// `made` after the ops since, and whether they came out differently. `None`: too much changed, or nobody knows what.
-    fn follow_stops(&self, made: Made, hashed: Vec<PhotoId>, alike: &dyn Fn(Key, Key) -> Option<bool>) -> Option<(Arc<Stops>, bool)> {
+    fn follow_stops(&self, made: Made, hashed: Vec<PhotoId>, alike: &dyn Fn(Key, Key) -> Option<bool>) -> Option<(Arc<Stops>, bool, Arc<Lanes>)> {
         let columns = self.columns();
         if made.columns != columns.generation || *made.stops.rules() != self.settings.stop_rules() {
             return None;
@@ -245,15 +438,24 @@ impl Catalog {
         // deterministic until an actual input changes; keep the conservative
         // rebuild below for mutations.
         if made.revision == self.revision && hashed.is_empty() {
-            return Some((made.stops, false));
+            return Some((made.stops, false, made.lanes));
         }
         if columns.odd_stacks {
+            return None;
+        }
+        // Effective bodies depend on their neighbors. Until bounded component patching is
+        // implemented, rebuild once on relevant edits only when an old or newly changed
+        // visible missing-serial candidate exists. Look-only updates reuse the lane map.
+        if made.revision != self.revision
+            && self.photo_aspects_since(made.revision)?.any_of(LANE_READS)
+            && (made.lanes.missing || self.new_lane_candidate(made.revision, columns)?)
+        {
             return None;
         }
         let mut changed = self.photos_changed_since(made.revision, READS)?;
         changed.extend(hashed);
         if changed.is_empty() {
-            return Some((made.stops, false));
+            return Some((made.stops, false, made.lanes));
         }
         // (whether a stack made by hand counts depends on how many of its photos are there)
         let stacks: std::collections::HashSet<StackId> = changed.iter().filter_map(|id| self.stack_id_of(*id)).collect();
@@ -266,11 +468,24 @@ impl Catalog {
         let facts = |key: Key| {
             let id = PhotoId(key);
             let row = columns.row_of(id)?;
-            columns.shot(&mut clock.borrow_mut(), columns.chunks.get(row / ROWS)?, row % ROWS, self.hand_of(id))
+            let mut shot = columns.shot(&mut clock.borrow_mut(), columns.chunks.get(row / ROWS)?, row % ROWS, self.hand_of(id))?;
+            made.lanes.apply(&mut shot);
+            Some(shot)
         };
         let mut stops = made.stops;
         let patches = Arc::make_mut(&mut stops).replace(&keys, &facts, alike);
-        Some((stops, !patches.is_empty()))
+        Some((stops, !patches.is_empty(), made.lanes))
+    }
+
+    fn new_lane_candidate(&self, revision: u64, columns: &Columns) -> Option<bool> {
+        let mut clock = Clock::default();
+        let changed = self.photos_changed_since(revision, LANE_READS)?;
+        Some(changed.into_iter().any(|id| {
+            let Some(photo) = self.photo(id).filter(|photo| serial_missing(photo)) else { return false };
+            let Some(row) = columns.row_of(id) else { return false };
+            let Some(chunk) = columns.chunks.get(row / ROWS) else { return false };
+            columns.shot(&mut clock, chunk, row % ROWS, None).is_some_and(|shot| LaneCandidate::new(photo, &shot).is_some())
+        }))
     }
 
     /// The number of the hand-made stack that keeps `id` together with another photo the library shows.
@@ -281,7 +496,7 @@ impl Catalog {
         (stack.photos.iter().filter(shown).take(2).count() == 2).then(|| hand(stack.id))
     }
 
-    fn split_stops(&self, alike: &dyn Fn(Key, Key) -> Option<bool>) -> Stops {
+    fn split_stops(&self, alike: &dyn Fn(Key, Key) -> Option<bool>) -> (Stops, Lanes) {
         let t = web_time::Instant::now();
         let columns = self.columns();
         let hands = self.hands();
@@ -297,9 +512,14 @@ impl Catalog {
             }
             shots
         });
-        let stops = split(&shots.concat(), &self.settings.stop_rules(), alike);
+        let mut shots = shots.concat();
+        let lanes = Lanes::infer(self, columns, &shots);
+        for shot in &mut shots {
+            lanes.apply(shot);
+        }
+        let stops = split(&shots, &self.settings.stop_rules(), alike);
         log::info!("catalog: {} stops of {} photos made in {:.1} ms", stops.len(), stops.photos(), t.elapsed().as_secs_f64() * 1e3);
-        stops
+        (stops, lanes)
     }
 
     /// [`Catalog::hand_of`] by row; empty when nothing is stacked by hand.
