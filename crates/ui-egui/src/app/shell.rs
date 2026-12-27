@@ -116,6 +116,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Reservations use intrinsic frame/content metrics. Running legacy panels to measure would
     // register phantom hits and handle real input twice, at different origins.
     let host_style = ui.style().clone();
+    crate::search_assist::clear_idle(app, ui);
+    let show_context = crate::panels::topbar::context_row_needed(app, ui);
     AppShell::new(WindowKey::main())
         .screen_mode(Bind::given(ScreenMode::Standard))
         .allow_reveal(false)
@@ -136,7 +138,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // and diagnostics wrap to their own height and reserve room for both
         // rails and canvas. Measuring with the title's fixed rect clips them.
         .top(
-            Slot::new("lightcraft.source-nav").size(SlotSize::Content).label(crate::i18n::tr("Source and search context")),
+            Slot::new("lightcraft.source-nav").size(SlotSize::Content).visible(show_context).label(crate::i18n::tr("Source and search context")),
             |_| None,
             |ui, _cx, app| {
                 ui.set_style(host_style.clone());

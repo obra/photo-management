@@ -173,14 +173,28 @@ fn suggestions(ui: &mut egui::Ui, answer: Option<&Answer>, text: &str, recent: &
     replace
 }
 
+/// Share the exact visibility decision with the shell reservation. A content-sized
+/// slot with no children otherwise retains its previous/default measured height.
+pub(crate) fn visible_for_frame(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let wanted = !app.ui.search.is_empty() || crate::text_field::focused(ctx, "field:search");
+    let gesture = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    // Dropping focus on the pointer press must not remove the row before that
+    // press/release can reach a filter control. An idle pass can hide it.
+    wanted || (app.search_assist.visible && gesture)
+}
+
+/// If the entire slot is hidden, its draw callback cannot retire the idle latch.
+pub(crate) fn clear_idle(app: &mut LightcraftApp, ui: &egui::Ui) {
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && !visible_for_frame(app, ui.ctx()) {
+        app.search_assist.visible = false;
+    }
+}
+
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let focused = crate::text_field::focused(ui.ctx(), "field:search");
     let text = app.ui.search.clone();
     let wanted = !text.is_empty() || focused;
-    let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
-    // Dropping focus on the pointer press must not remove the row before that
-    // press/release can reach a filter control. An idle pass can hide it.
-    let visible = wanted || (app.search_assist.visible && pointer_gesture);
+    let visible = visible_for_frame(app, ui.ctx());
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
         app.search_assist.visible = visible;
         if wanted {

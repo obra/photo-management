@@ -26,7 +26,10 @@ fn window_handle(ui: &mut egui::Ui, bar: Rect) {
 /// active count, and the right-side action icons.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     show_title(app, ui);
-    egui::Panel::top("legacy-source-and-lens").frame(egui::Frame::NONE).show(ui, |ui| show_below_title(app, ui));
+    crate::search_assist::clear_idle(app, ui);
+    if context_row_needed(app, ui) {
+        egui::Panel::top("legacy-source-and-lens").frame(egui::Frame::NONE).show(ui, |ui| show_below_title(app, ui));
+    }
 }
 
 /// Workstation and local search controls share the real native titlebar.
@@ -343,6 +346,20 @@ fn secondary_row(app: &mut LightcraftApp, ui: &mut egui::Ui, plan: &ToolbarLayou
             draw_aux(app, ui, &Tokens::get(ui.ctx()), &inner, &mut row);
         }
     });
+}
+
+/// An empty SDK content slot retains its old measured height. Only reserve
+/// Review context when it actually has supplemental controls, search or a warning.
+pub(crate) fn context_row_needed(app: &LightcraftApp, ui: &egui::Ui) -> bool {
+    if app.ui.workstation() != crate::state::Workstation::Review {
+        return true;
+    }
+    let plan = toolbar_layout(app, ui);
+    (!app.native_menu && !plan.menu_here)
+        || plan.aux_below
+        || crate::search_assist::visible_for_frame(app, ui.ctx())
+        || !lightcraft_catalog::search::problems(&app.session.filter.text).is_empty()
+        || app.library_problem.as_ref().is_some_and(|p| p.dismissed)
 }
 
 /// Full-width content-height source, search assistance and diagnostics;
