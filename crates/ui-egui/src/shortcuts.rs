@@ -1532,7 +1532,11 @@ fn fire_flag_key(app: &mut LightcraftApp, f: &str) -> bool {
 /// outlives its view (it is saved, and stays while the grid, a comparison or the full-screen preview is
 /// shown, where no tool can act), so everywhere but the single-photo view there is none.
 fn tool_panel(app: &LightcraftApp) -> crate::state::RightPanel {
-    if app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen { app.ui.right } else { crate::state::RightPanel::None }
+    if app.ui.editor_task() && app.ui.view == crate::state::ViewMode::Detail && !app.ui.fullscreen {
+        app.ui.right
+    } else {
+        crate::state::RightPanel::None
+    }
 }
 
 /// Whether the tool on screen takes the Delete key, so it never reaches the photo.
@@ -1654,6 +1658,14 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
+    if !app.ui.editor_task()
+        && matches!(
+            f,
+            "view.maskOverlay" | "view.cropOverlay" | "view.maskOverlayColor" | "view.cropOverlayOrientation" | "view.maskPins" | "view.toolOverlay"
+        )
+    {
+        return true;
+    }
     match f {
         // X is both reject (library) and swap crop aspect (crop tool). When both bindings fire,
         // swap once: twice would put the crop straight back (issue #1866).

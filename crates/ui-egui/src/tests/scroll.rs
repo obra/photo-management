@@ -277,7 +277,7 @@ fn notch(h: &mut Headless, dy: f32) {
 
 /// A tall Edit panel used to rebuild every slider in the dock's measuring pass, even when only the grid moved.
 #[test]
-fn docked_edit_sliders_replay_while_the_grid_scrolls() {
+fn parked_edit_sliders_do_not_build_while_the_library_grid_scrolls() {
     use crate::widgets::slider_builds;
 
     let initial = slider_builds();
@@ -287,10 +287,9 @@ fn docked_edit_sliders_replay_while_the_grid_scrolls() {
     assert_eq!(result["ok"], true, "{result}");
     assert!(h.settle(SETTLE));
     let settled = slider_builds();
-    assert!(settled > initial, "Edit built no sliders");
-    let panel = widget(&h, "panel:right_panel");
+    assert_eq!(settled, initial, "Library should not build parked Edit sliders");
+    assert!(widget_opt(&h, "panel:right_panel").is_none());
     let point = widget(&h, "grid:scroll").center();
-    assert!(!panel.contains(point));
     let before = grid_y(&h);
     h.request("ui.move", json!({"x": point.x, "y": point.y}), T);
     notch(&mut h, -1.0);
@@ -299,7 +298,10 @@ fn docked_edit_sliders_replay_while_the_grid_scrolls() {
     h.step();
     assert!(grid_y(&h) > before, "the grid did not scroll");
     assert_eq!(slider_builds(), settled, "scrolling the grid rebuilt Edit sliders");
-    assert!(panel.contains_rect(widget(&h, "slider:light.exposure")));
+    assert!(widget_opt(&h, "slider:light.exposure").is_none());
+    h.app.run("workspace.develop", json!({})).unwrap();
+    assert!(h.settle(SETTLE));
+    assert!(slider_builds() > settled, "Develop builds the restored editor");
 }
 
 #[test]
@@ -311,6 +313,7 @@ fn tools_flyout_fills_the_dock_until_given_a_height() {
 
     let services = Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    app.ui.view = crate::state::ViewMode::Detail;
     app.run("ui.dock.reset", json!({})).unwrap();
     app.run("ui.dock", json!({"action": Action::set_iconic(Panel::Tools, true)})).unwrap();
     app.ui = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();

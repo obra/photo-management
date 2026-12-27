@@ -24,13 +24,14 @@ fn locked_close_error() -> String {
 fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str) -> Result<Value, String> {
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
-    let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools)
+        || (app.ui.workstation() == crate::state::Workstation::Library
+            && app.ui.right.is_edit_tool()
+            && app.ui.docking.as_ref().is_some_and(|workspace| workspace.layout().contains(&crate::docking::Panel::Tools)));
     if p.is_edit_tool() && app.ui.workstation() == crate::state::Workstation::Library && app.ui.right == p {
         // The same selected tool is parked while browsing. An explicit edit
         // key opens Develop, rather than closing the saved editor preference.
-        app.try_end_drag()?;
-        app.ui.view = ViewMode::Detail;
-        app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
+        app.run("workspace.develop", json!({}))?;
         return Ok(Value::Null);
     }
     if app.ui.refuses_panel_toggle(p, exposed) {
@@ -269,6 +270,9 @@ fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate:
     if p.get("selectArea") != Some(&Value::Bool(true)) {
         return Ok(());
     }
+    if !app.ui.editor_task() {
+        return Err(crate::i18n::tr("Open Develop to select the scope area.").to_owned());
+    }
     if app.ui.fullscreen {
         return Err(format!("{command}: `selectArea` is not available in full screen"));
     }
@@ -484,6 +488,9 @@ fn scope_result(app: &LightcraftApp, scope: crate::state::Scope, set: impl serde
 
 /// Whether `scope` is the tab in front under the histogram, or showing in its dock panel.
 fn scope_in_front(app: &LightcraftApp, scope: crate::state::Scope) -> bool {
+    if !app.ui.editor_task() {
+        return false;
+    }
     if crate::panels::scopes::placed(app, scope) {
         crate::panels::scopes::docked_exposed(app).contains(&scope)
     } else {
@@ -553,6 +560,9 @@ fn scope_front_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
         .get("scope")
         .and_then(|s| serde_json::from_value::<crate::state::Scope>(s.clone()).ok())
         .ok_or_else(|| format!("{COMMAND}: `scope` must be vectorscope or waveform"))?;
+    if !app.ui.editor_task() {
+        return Err(crate::i18n::tr("Open Develop to show the scope.").to_owned());
+    }
     let docked = crate::panels::scopes::placed(app, scope);
     let on = if docked { app.ui.scopes.is_on(scope) } else { app.ui.scopes.bring_to_front(scope) };
     if !on {
@@ -1271,6 +1281,22 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
         "view.rightPanel" => {
             // Classic's F8: hide the right panel, and bring back the same one next time (Edit when
             // none was hidden). Hiding a tool ends it, as closing its panel does.
+            // From Library, F8 is an explicit request to open the parked editor,
+            // not to close invisible saved controls.
+            if app.ui.workstation() == crate::state::Workstation::Library
+                && (app.ui.right.is_edit_tool()
+                    || (app.ui.right == RightPanel::None && (app.ui.right_hidden == RightPanel::None || app.ui.right_hidden.is_edit_tool())))
+            {
+                if app.ui.right == RightPanel::None && crate::shell_nav::can_develop(app) {
+                    // The explicit F8 route must also restore a previously closed tool, rather
+                    // than replacing it with Edit. Preflight before changing any state.
+                    if let Err(error) = app.try_end_drag() {
+                        return Some(Err(error));
+                    }
+                    show_right_panel(app, false);
+                }
+                return Some(app.run("workspace.develop", json!({})).map(|_| json!({"open": true})));
+            }
             if app.ui.right != RightPanel::None && crate::docking::exposed(app, crate::docking::Panel::Tools) {
                 if workspace_locked(app) {
                     return Some(Err(locked_close_error()));
@@ -1601,6 +1627,9 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"color": format!("#{r:02x}{g:02x}{b:02x}"), "opacity": app.ui.mask_overlay_opacity}))
         }
         "brush.smaller" | "brush.larger" | "brush.featherLess" | "brush.featherMore" => {
+            if !app.ui.editor_task() {
+                return Some(Err(crate::i18n::tr("Open Develop to adjust the brush.").to_owned()));
+            }
             let (k, df) = match id {
                 "brush.smaller" => (1.0 / 1.2, 0.0),
                 "brush.larger" => (1.2, 0.0),
@@ -1882,7 +1911,7 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to the panel before it
             use RightPanel::*;
-            if app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
+            if app.ui.editor_task() && app.ui.dialog.is_none() && matches!(app.ui.right, Crop | Remove | RedEye | Masking | Negative) {
                 // (nothing to go back to would close the Tools panel, which a locked workspace keeps)
                 if app.ui.refuses_panel_toggle(app.ui.right, true) {
                     return Some(Err(locked_close_error()));

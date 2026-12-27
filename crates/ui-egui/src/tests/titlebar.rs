@@ -175,6 +175,8 @@ fn full_screen_moves_the_left_buttons_into_the_traffic_lights_space() {
 #[test]
 fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
     let mut h = integrated();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    play(&mut h);
     let bar = widget(&h, crate::panels::topbar::TITLEBAR_REGION);
     let empty = empty_spot(&h);
     let hover = |h: &mut Headless, p: egui::Pos2| {
@@ -199,6 +201,8 @@ fn a_panel_floating_over_the_bar_keeps_the_window_from_moving() {
 #[test]
 fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
     let mut h = integrated();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    play(&mut h);
     let p = empty_spot(&h);
     let params = json!({"operation": "float", "panel": "tools", "rect": [380.0, 4.0, 780.0, 500.0]});
     let r = h.request("engine.execute", json!({"command": "ui.dock", "params": params}), T);

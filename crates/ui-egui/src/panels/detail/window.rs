@@ -102,7 +102,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let job = if v.before { job } else { super::view_edits(app, job) };
     // the After window is proofed like the whole-frame render under it; the Before side is
     // never proofed (its whole-frame render isn't either)
-    let proof = app.ui.soft_proof.then_some(app.ui.proof);
+    let proof = (app.ui.editor_task() && app.ui.soft_proof).then_some(app.ui.proof);
     let job = job.with_overlay(overlay).with_proof(if v.before { None } else { proof });
     // keyed as the renderer keys the texture (a display profile changes the key)
     let job = app.renderer.job_for(v.slot, job);

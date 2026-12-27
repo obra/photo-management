@@ -591,7 +591,7 @@ fn item(id: &str, params: Value, label: impl Into<String>, shortcut: Option<&str
 /// Checked state of toggles and radio items.
 pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
     let u = &app.ui;
-    let panel = |p: RightPanel| Some(u.right == p);
+    let panel = |p: RightPanel| Some(u.right == p && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools));
     match id {
         "develop.autoSync" => Some(app.session.auto_sync),
         "view.photoCounts" => Some(u.show_counts),
@@ -613,7 +613,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "map.showLocations" => Some(u.map.navigator_open),
         "view.reference" => Some(u.view == ViewMode::Reference),
         "view.leftPanel" => Some(u.left_panel),
-        "view.rightPanel" => Some(u.right != RightPanel::None),
+        "view.rightPanel" => Some(u.right != RightPanel::None && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools)),
         "view.allPanels" => Some(u.all_panels_hidden()),
         "view.faceBoxes" => Some(u.face_boxes),
         "view.focusPoint" => Some(u.settings.focus_point),
@@ -660,7 +660,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "panel.info" => panel(RightPanel::Info),
         "panel.keywords" => panel(RightPanel::Keywords),
         "panel.bursts" => panel(RightPanel::Bursts),
-        "panel.presets" => Some(u.presets),
+        "panel.presets" => Some(u.presets && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Presets)),
         "library.toggleAutoWriteXmp" => Some(app.session.xmp.auto_write),
         _ => None,
     }

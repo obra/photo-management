@@ -23,7 +23,11 @@ use craft::ui::menu::{Menu, MenuItem};
 
 impl LightcraftApp {
     pub(crate) fn mask_preview_photo(&self) -> Option<&lightcraft_catalog::Photo> {
-        if self.ui.view != crate::state::ViewMode::Detail || self.ui.right != crate::state::RightPanel::Masking || self.ui.fullscreen {
+        if !self.ui.editor_task()
+            || self.ui.view != crate::state::ViewMode::Detail
+            || self.ui.right != crate::state::RightPanel::Masking
+            || self.ui.fullscreen
+        {
             return None;
         }
         self.session.catalog.photo(self.session.active()?).filter(|photo| !photo.develop.masks.is_empty()).map(AsRef::as_ref)

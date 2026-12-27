@@ -1565,7 +1565,7 @@ impl LightcraftApp {
             widgets::take_escape(ctx);
         }
         // (nor does a rectangle outlive its button where the photo isn't drawn to end it)
-        if esc || self.ui.tool != "colorRange" || (!down && !released) {
+        if esc || !self.ui.editor_task() || self.ui.tool != "colorRange" || (!down && !released) {
             if dragging {
                 self.gesture = None;
             }

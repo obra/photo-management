@@ -140,6 +140,13 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         app.ui.dragging_control = None;
         app.ui.dragging_interaction = None;
         app.drop_cancel_requested = true;
+        if after == Workstation::Library {
+            // Temporary diagnostics/hover work do not belong to the newly
+            // displayed photo. Keep persisted panel choices and committed recipe.
+            app.hover_preview = None;
+            app.ui.masks_hidden = None;
+            app.ui.scope_region.selecting = false;
+        }
     }
     if (before != after || review_covered)
         && let Some(ctx) = &app.tasks.repaint
@@ -147,6 +154,33 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         use craft::behavior::CancelReason;
         craft::ui::runtime::drag::cancel(ctx, CancelReason::HostChanged);
         craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
+        if after == Workstation::Library {
+            crate::widgets::drop_value_nudge(ctx);
+            // Focus on a hidden slider, editor panel or canvas tool cannot own
+            // the next Library keyboard event. Preserve unrelated top controls.
+            let focused = ctx.memory(|m| m.focused());
+            let rec = craft::ui::runtime::focus::focused_rec(ctx);
+            let point = rec
+                .as_ref()
+                .and_then(|r| ctx.read_response(r.stop.root))
+                .or_else(|| focused.and_then(|id| ctx.read_response(id)))
+                .map(|r| r.rect.center());
+            let hidden = point.is_some_and(|at| {
+                ["panel:right_panel", "panel:waveform", "panel:vectorscope", "icon:edit", "icon:crop", "icon:remove", "icon:masking"]
+                    .into_iter()
+                    .any(|id| crate::control::widget_rect(app, id).is_some_and(|rect| rect.contains(at)))
+            });
+            if hidden || crate::canvas_keys::has_focus(ctx) || crate::widgets::slider_has_focus(ctx) {
+                ctx.memory_mut(|m| {
+                    if let Some(rec) = rec {
+                        m.surrender_focus(rec.stop.root);
+                    }
+                    if let Some(id) = focused {
+                        m.surrender_focus(id);
+                    }
+                });
+            }
+        }
         // A real host press has no PendingGesture. Use the same existing
         // reset-before-input lifecycle as a modal barrier or canceled
         // synthetic press, so a late release cannot be a new-task click.

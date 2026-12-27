@@ -19,7 +19,8 @@ struct Nudges {
 }
 
 fn available(app: &LightcraftApp) -> bool {
-    app.ui.right == crate::state::RightPanel::Edit
+    app.ui.editor_task()
+        && app.ui.right == crate::state::RightPanel::Edit
         && !app.ui.fullscreen
         && app.ui.section_open("light")
         && !app.ui.section_folded("light")

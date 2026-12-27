@@ -40,7 +40,8 @@ fn available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
 }
 
 fn tools_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    !app.ui.fullscreen
+    app.ui.editor_task()
+        && !app.ui.fullscreen
         && app.ui.dialog.is_none()
         && app.ui.name_edit.is_none()
         && app.recording_shortcut.is_none()

@@ -28,6 +28,9 @@ pub struct SpaceHand {
 
 /// A tool on the photo takes the primary click and drag, so Space has to lend them to the view.
 pub(crate) fn tool_owns_pointer(app: &LightcraftApp) -> bool {
+    if !app.ui.editor_task() {
+        return false;
+    }
     // the full-screen preview shows no tool overlays, but a picker still takes its click there
     let panel = !app.ui.fullscreen && matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
     let picker = matches!(app.ui.tool.as_str(), "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray")
@@ -74,7 +77,7 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// still draw, without the pointer. `main` is the pane the photo `img` is laid out in; `before`
 /// the Before pane of a side-by-side or stacked view with its photo, where a press there acts.
 pub(crate) fn interact(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, main: (Rect, Rect), before: Option<(Rect, Rect)>) {
-    if app.space_hand.is_none() {
+    if app.space_hand.is_none() || !app.ui.editor_task() {
         return;
     }
     let resp = ui.interact(canvas, egui::Id::unique("loupe-hand"), Sense::click_and_drag());

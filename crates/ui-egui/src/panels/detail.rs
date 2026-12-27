@@ -215,7 +215,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     brief_info(app, ui.ctx(), id);
     let d = (*photo.develop).clone();
     // Hide the mask handles along with their effects. Full-screen preview hides all tools.
-    let right = if fullscreen || app.mask_effects_hidden() { RightPanel::None } else { app.ui.right };
+    let right = if fullscreen || app.mask_effects_hidden() || !app.ui.editor_task() { RightPanel::None } else { app.ui.right };
     let crop_tool = right == RightPanel::Crop;
     let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
     let aspect = frame.aspect() as f32;
@@ -353,7 +353,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let turn = transformed.then_some((crop_pan, crop_angle));
     let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
-    if app.ui.soft_proof && !fullscreen {
+    if app.ui.editor_task() && app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, canvas);
     }
     let (shown, painted);
@@ -565,7 +565,7 @@ pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>)
 
 /// A fine grid while a transform (geometry) slider is dragged, to judge verticals.
 fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
-    if app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
+    if app.ui.editor_task() && app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
         let n = 12;
         let stroke = Stroke::new(1.0, Tokens::get(p.ctx()).mark(70));
         for i in 1..n {
@@ -598,7 +598,7 @@ fn face_boxes(
     let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
     // while the name box is open and recognition is not set up, the box offers the next step
     let setup = if app.ui.name_edit.is_some() { super::faces::setup(app, ui.ctx()) } else { super::faces::Setup::Running };
-    let movable = !matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
+    let movable = !app.ui.editor_task() || !matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
     let regions = RegionContext { photo, orient: d.orientation, hints: hints.as_deref(), people: &people, setup, movable };
     match region_overlay(ui, p, map, &regions, &mut app.ui.name_edit) {
         Some(RegionEdit::SetUp) => {
@@ -1083,7 +1083,7 @@ fn visible_texture_aspect(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings,
 fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) -> bool {
     lightcraft_engine::gpu::handles(
         lightcraft_pipeline::OutputDepth::U8,
-        app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
+        app.ui.editor_task() && app.ui.soft_proof && lightcraft_pipeline::proof_profile(app.ui.proof.profile).is_some(),
         overlay,
     ) && lightcraft_engine::gpu::ready()
         && lightcraft_engine::gpu::available()
@@ -1162,6 +1162,19 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
+    // Browsing the same Detail canvas must not route the pointer or keyboard
+    // into the hidden developer (even if its saved tool is still armed).
+    if !app.ui.editor_task() {
+        point_pick::forget_focus(ui);
+        app.wb_loupe = Default::default();
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let (img, pane) = match (tv.split, v.areas.first(), pointer) {
+            (true, Some(before), Some(q)) if before.contains(q) => (v.before_img, *before),
+            _ => (v.img_rect, v.main_area),
+        };
+        click_zoom_and_pan(app, resp, img, pane);
+        return;
+    }
     let (map, d) = (tv.map, tv.d);
     if !general_route(tv.right, &app.ui.tool) {
         point_pick::forget_focus(ui);
@@ -1290,7 +1303,7 @@ fn request_camera_full(
         .textures
         .get(&Slot::Main)
         .is_some_and(|t| t.photo == photo.id && t.quick.is_none_or(|q| q == lightcraft_engine::media::QuickSource::Cached));
-    let altered = main_up && (app.ui.soft_proof || overlay != lightcraft_pipeline::Overlay::None);
+    let altered = main_up && ((app.ui.editor_task() && app.ui.soft_proof) || overlay != lightcraft_pipeline::Overlay::None);
     let job = if zoomed && !altered && app.session.embedded_thumb_is_final(photo) {
         app.session.embedded_full_job(photo.id, edge, main_up.then_some(apply_crop))
     } else {
@@ -1444,7 +1457,7 @@ fn loupe_request_job(
 /// The after image, its zoomed windows and the scopes must agree on what the eyes hide.
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
-    let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
+    let job = job.with_hidden_grading(if app.ui.editor_task() { app.ui.grading_hidden_for(id) } else { [false; 4] });
     if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
@@ -1453,7 +1466,7 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
     let (id, interacting, fit_px, overlay) = (a.id, a.interacting, a.fit_px, a.overlay);
     if let Some(job) = app.session.loupe_job(id, rw.max(8), rh.max(8), a.with_crop) {
         let job = loupe_request_job(app, job, interacting, fit_px);
-        let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
+        let job = job.with_overlay(overlay).with_proof((app.ui.editor_task() && app.ui.soft_proof).then_some(app.ui.proof));
         let job = view_edits(app, job);
         app.renderer.request(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
@@ -1489,6 +1502,9 @@ thread_local! {
 /// Hovering a preset or profile: the photo with that look, shown instead of the loupe render once
 /// it is ready (nothing is committed). The key of its render and the label to show.
 fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) -> Option<(u64, String)> {
+    if !app.ui.editor_task() {
+        return None;
+    }
     match app.hover_preview.clone() {
         Some(h) if !a.interacting && !app.mask_effects_hidden() => {
             app.session.preview_job(a.id, sw.max(8), sh.max(8), a.with_crop, &h.settings).map(|job| {
@@ -1739,6 +1755,9 @@ fn prefetch_slot(at: usize) -> Slot {
 /// What the user is doing, for the background preparation: editing (a tool panel open), else
 /// culling a folder or browsing the library.
 pub fn prep_mode(app: &LightcraftApp) -> lightcraft_engine::prep::Mode {
+    if !app.ui.editor_task() {
+        return lightcraft_engine::prep::Mode::of(&app.session);
+    }
     match app.ui.right {
         RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye | RightPanel::Negative => {
             lightcraft_engine::prep::Mode::Develop
@@ -1862,6 +1881,11 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     if app.ui.fullscreen {
         return Overlay::None;
     }
+    if !app.ui.editor_task() {
+        // Explicit, read-only clipping warnings remain a viewing preference;
+        // the parked editing tool does not supply diagnostic mask/spot ranges.
+        return if app.ui.show_clipping { Overlay::ClipWarnings } else { Overlay::None };
+    }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask
     if app.ui.right == RightPanel::Edit
         && app.ui.alt_held
@@ -1922,7 +1946,8 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
     if !resp.dragged() && !resp.hovered() {
         return;
     }
-    let cursor = match app.ui.tool.as_str() {
+    let tool = if app.ui.editor_task() { app.ui.tool.as_str() } else { "" };
+    let cursor = match tool {
         "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {

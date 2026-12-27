@@ -127,6 +127,7 @@ pub(super) fn focused_point(ui: &egui::Ui, map: &CanvasMap) -> Option<(Pos2, (f6
 pub(super) fn forget_focus(ui: &egui::Ui) {
     ui.data_mut(|d| d.remove_temp::<(String, f64, f64)>(place_key()));
     ui.data_mut(|d| d.remove_temp::<String>(focused_key()));
+    ui.data_mut(|d| d.remove_temp::<(String, u8)>(retry_key()));
 }
 
 /// After the picker whose cursor had the focus has ended (a pick, or Escape), focus goes back to

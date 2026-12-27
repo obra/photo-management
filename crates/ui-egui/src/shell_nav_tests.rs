@@ -376,26 +376,38 @@ fn same_detail_workstation_invalidates_pending_control() {
     assert_eq!(flags(&h.app), old);
 }
 
-
 #[test]
 fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
-    use crate::{control::widget_rect, state::{Dialog, RightPanel, Workstation, Zoom}};
+    use crate::{
+        control::widget_rect,
+        state::{Dialog, RightPanel, Workstation, Zoom},
+    };
     let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("quiet-library-tools", 2, [512, 384]);
     let mut h = Headless::new(lib.app(), [1200.0, 900.0], 1.0);
     let id = h.app.session.active().unwrap();
     let wait = std::time::Duration::from_secs(20);
     h.app.run("mask.add", json!({"kind":"linear","start":[0.4,0.25],"end":[0.6,0.75]})).unwrap();
     let initial = h.app.session.develop_of(id).unwrap();
-    for (right, tool) in [(RightPanel::Crop, ""), (RightPanel::Masking, "brush"), (RightPanel::Remove, "remove"), (RightPanel::Edit, "wbPicker"), (RightPanel::Edit, "tat:hue"), (RightPanel::Edit, "colorRange")] {
+    for (right, tool) in [
+        (RightPanel::Crop, ""),
+        (RightPanel::Masking, "brush"),
+        (RightPanel::Remove, "remove"),
+        (RightPanel::Edit, "wbPicker"),
+        (RightPanel::Edit, "tat:hue"),
+        (RightPanel::Edit, "colorRange"),
+    ] {
         h.app.ui.view = ViewMode::Detail;
         h.app.ui.workstation_intent = Some(Workstation::Develop);
         h.app.ui.right = right;
         h.app.ui.tool = tool.into();
         h.app.ui.zoom = Zoom::Fit;
+        h.app.ui.zoom_anim = false;
         h.app.run("lens.loupe", json!({})).unwrap();
         assert_eq!(h.app.ui.workstation(), Workstation::Library);
         assert!(h.step_until(wait, |h| widget_rect(&h.app, "canvas:image").is_some_and(|r| r.width() > 100.0)));
-        for _ in 0..3 { h.step(); }
+        for _ in 0..3 {
+            h.step();
+        }
         let r = widget_rect(&h.app, "canvas:image").unwrap();
         let at = r.center();
         let before = h.app.session.develop_of(id).unwrap();
@@ -435,6 +447,16 @@ fn library_projection_parked_tools_cannot_edit_from_pointer_or_delete() {
     h.app.run("workspace.develop", json!({})).unwrap();
     assert_eq!(h.app.ui.workstation(), Workstation::Develop);
     assert_eq!(h.app.ui.right, RightPanel::Crop);
-    for _ in 0..3 { h.step(); }
+    for _ in 0..3 {
+        h.step();
+    }
     assert!(widget_rect(&h.app, "panel:right_panel").is_some(), "Develop restores the editor");
+    h.app.run("view.rightPanel", json!({})).unwrap();
+    assert_eq!(h.app.ui.right, RightPanel::None);
+    h.app.run("lens.loupe", json!({})).unwrap();
+    assert!(h.app.run("view.waveform", json!({"show":true,"selectArea":true})).is_err());
+    assert!(!h.app.ui.scope_region.selecting);
+    h.app.run("view.rightPanel", json!({})).unwrap();
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert_eq!(h.app.ui.right, RightPanel::Crop, "F8 restores the exact hidden tool");
 }

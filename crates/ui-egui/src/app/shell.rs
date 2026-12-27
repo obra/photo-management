@@ -97,6 +97,10 @@ pub(super) fn prepare(app: &LightcraftApp, ctx: &egui::Context) {
     set_input(ctx, input);
 }
 
+fn show_editor_strip(app: &LightcraftApp) -> bool {
+    app.ui.editor_task()
+}
+
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // The window's shell is never content to measure: a caller's measuring run (a test that measures the whole UI)
     // draws nothing here, so no region registers or claims its id twice in the pass.
@@ -138,14 +142,14 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             },
         )
         .end(
-            Slot::new("lightcraft.tools").visible(app.ui.view != crate::state::ViewMode::Cull).label(crate::i18n::tr("Tool strip")),
+            Slot::new("lightcraft.tools").visible(show_editor_strip(app)).label(crate::i18n::tr("Tool strip")),
             |_| None,
             |ui, cx, app| {
                 if craft::ui::runtime::measure::active(ui.ctx()) {
                     return;
                 }
                 ui.set_style(host_style.clone());
-                if app.ui.view != crate::state::ViewMode::Cull {
+                if show_editor_strip(app) {
                     crate::panels::strip::show_in_shell(app, ui, cx.env.direction().is_rtl());
                 }
             },

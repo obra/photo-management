@@ -967,6 +967,12 @@ impl UiState {
         &mut self.lens_lookup_ids
     }
 
+    /// Whether parked developer controls may receive editing input. This is a
+    /// task policy, not a change to the persisted active panel/tool preference.
+    pub(crate) fn editor_task(&self) -> bool {
+        self.workstation() == Workstation::Develop
+    }
+
     pub fn workstation(&self) -> Workstation {
         Workstation::for_view(self.view, self.workstation_intent)
     }
