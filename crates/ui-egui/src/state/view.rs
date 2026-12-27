@@ -22,6 +22,35 @@ pub enum ViewMode {
     Map,
 }
 
+/// The task being performed, distinct from its existing presentation mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workstation {
+    Library,
+    Review,
+    Develop,
+}
+
+impl Workstation {
+    /// Legacy files store a ViewMode, not a task. Keep that mapping independent
+    /// of dock preferences (including a closed editing panel).
+    pub(crate) fn for_view(view: ViewMode, intent: Option<Self>) -> Self {
+        match view {
+            ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::People | ViewMode::Map => Self::Library,
+            ViewMode::Cull => Self::Review,
+            ViewMode::Reference => Self::Develop,
+            ViewMode::Detail | ViewMode::Compare | ViewMode::Survey => match intent {
+                Some(task @ (Self::Library | Self::Develop)) => task,
+                _ if view == ViewMode::Detail => Self::Develop,
+                _ => Self::Library,
+            },
+        }
+    }
+
+    pub(crate) fn ambiguous(view: ViewMode) -> bool {
+        matches!(view, ViewMode::Detail | ViewMode::Compare | ViewMode::Survey)
+    }
+}
+
 /// Independent of the main view. The two windows still share a library and selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

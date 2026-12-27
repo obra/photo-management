@@ -242,6 +242,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "@Lenses",
             "archive.open",
+            "workspace.develop",
             "---",
             "view.photoGrid",
             "view.squareGrid",

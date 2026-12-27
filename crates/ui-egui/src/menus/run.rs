@@ -25,6 +25,14 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
     // toggled off: back to exactly what the right column showed before (in the same frame: no flash, no jump),
     // closed when it was closed (note 21)
     let exposed = crate::docking::exposed(app, crate::docking::Panel::Tools);
+    if p.is_edit_tool() && app.ui.workstation() == crate::state::Workstation::Library && app.ui.right == p {
+        // The same selected tool is parked while browsing. An explicit edit
+        // key opens Develop, rather than closing the saved editor preference.
+        app.try_end_drag()?;
+        app.ui.view = ViewMode::Detail;
+        app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
+        return Ok(Value::Null);
+    }
     if app.ui.refuses_panel_toggle(p, exposed) {
         return Err(locked_close_error());
     }
@@ -36,8 +44,9 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
         app.toast(ctx, crate::i18n::tr_format!("{name} Off", name = crate::i18n::tr(name)));
     } else {
         app.toast(ctx, crate::i18n::tr_format!("{name} On", name = crate::i18n::tr(name)));
-        if p.is_edit_tool() && !matches!(app.ui.view, ViewMode::Detail) {
+        if p.is_edit_tool() {
             app.ui.view = ViewMode::Detail;
+            app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
         }
     }
     if !tool_restored && p != RightPanel::Masking && !picker_alive(&app.ui.tool) {
@@ -1629,7 +1638,12 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.visualizeSpots" => {
             // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
-            if app.ui.right == RightPanel::Remove {
+            let from_library = app.session.active().is_some() && app.ui.workstation() == crate::state::Workstation::Library;
+            if from_library {
+                app.ui.view = ViewMode::Detail;
+                app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
+            }
+            if app.ui.right == RightPanel::Remove && !from_library {
                 app.ui.visualize_spots = !app.ui.visualize_spots;
             } else {
                 app.ui.right = RightPanel::Remove;
@@ -1739,7 +1753,10 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.edit" => panel(app, ctx, RightPanel::Edit, "Edit"),
         "panel.profiles" => {
             // toggles between the profile browser and the Edit panel it belongs to
-            app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+            app.ui.right = if app.ui.workstation() == crate::state::Workstation::Develop
+                && app.ui.right == RightPanel::Profiles
+                && crate::docking::exposed(app, crate::docking::Panel::Tools)
+            {
                 RightPanel::Edit
             } else {
                 RightPanel::Profiles
@@ -1847,6 +1864,11 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "panel.activity" => panel(app, ctx, RightPanel::Activity, "History"),
         "panel.bursts" => panel(app, ctx, RightPanel::Bursts, "Bursts"),
         "panel.presets" => {
+            if app.ui.presets && app.ui.workstation() == crate::state::Workstation::Library {
+                app.ui.view = ViewMode::Detail;
+                app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
+                return Some(Ok(Value::Null));
+            }
             let closing = app.ui.presets && crate::docking::exposed(app, crate::docking::Panel::Presets);
             if closing && workspace_locked(app) {
                 return Some(Err(locked_close_error()));
@@ -1902,6 +1924,10 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             crate::panels::negative::put_selector_away(app);
             if app.ui.right != RightPanel::Edit {
                 app.ui.right = RightPanel::Edit;
+            }
+            if app.session.active().is_some() && app.ui.workstation() == crate::state::Workstation::Library {
+                app.ui.view = ViewMode::Detail;
+                app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
             }
             if solo == Some(true) {
                 app.ui.solo_section(sec);
@@ -1977,6 +2003,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     // Crop & Geometry with Guided Upright on, ready to draw guides
                     app.ui.right = RightPanel::Crop;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     let guided = app
                         .session
                         .active()
@@ -2003,6 +2030,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     app.ui.tool = "brush".into();
                 }
                 // a gradient placed at once, as ever: the result is `mask.add`'s (`activeMask`). No tool is left
@@ -2010,6 +2038,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 "linear" | "radial" if !draw => {
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     app.ui.tool.clear();
                     return Some(app.session.execute("mask.add", &json!({"kind": tool})).map_err(|e| e.to_string()));
                 }
@@ -2025,6 +2054,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.right = RightPanel::Masking;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     app.ui.tool = draw_op.map_or_else(|| format!("draw:{tool}"), |op| format!("draw:{tool}:{op}"));
                     ctx.data_mut(|d| d.remove::<egui::Pos2>(crate::panels::detail::gradient_press()));
                     // a press already down (a gradient's key in the middle of a Brush stroke) draws nothing:
@@ -2041,11 +2071,13 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 "wbPicker" => {
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     app.ui.tool = "wbPicker".into();
                 }
                 "mixerPicker" => {
                     app.ui.right = RightPanel::Edit;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     app.ui.tool = "mixerPicker".into();
                 }
                 "negBase" | "negGray" => {
@@ -2063,6 +2095,7 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.end_drag();
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
+                    app.ui.workstation_intent = Some(crate::state::Workstation::Develop);
                     // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
                     if app.ui.slideshow.is_some() {
                         crate::panels::slideshow::end(app);
@@ -2679,9 +2712,9 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         // Through `slideshow::end`: it also releases the held slide textures. Clearing the
         // two fields directly left every rendered slide in the renderer.
         crate::panels::slideshow::end(app);
-    } else if !app.ui.tool.is_empty() {
+    } else if app.ui.workstation() == crate::state::Workstation::Develop && !app.ui.tool.is_empty() {
         app.ui.tool.clear();
-    } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
+    } else if app.ui.workstation() == crate::state::Workstation::Develop && app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
         // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back
         panel(app, ctx, RightPanel::Crop, "Crop, Rotate, Geometry")?;
     } else if app.ui.view == ViewMode::People && app.ui.person_page.is_some() {

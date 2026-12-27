@@ -49,6 +49,7 @@ impl Target {
 #[derive(Default)]
 pub(crate) struct Presentation {
     context: Option<Target>,
+    workstation_revision: u64,
     shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
     stage: Option<(Target, bool)>,
     board_rows: Vec<(u32, Vec<u64>)>,
@@ -71,6 +72,9 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
     let Some(context) = p.context else {
         return;
     };
+    if p.workstation_revision != app.ui.workstation_revision {
+        return; // a prior Review/Archive route cannot provide current readiness
+    }
     let valid = app.ui.view == ViewMode::Cull
         && !hidden
         && app.session.library_generation() == context.generation
@@ -478,9 +482,22 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
         _ => action(app, "cull.commit", json!({})),
     }
 }
+/// Only transient UI input/ready proof is invalidated. The frozen run,
+/// scope, observed decisions and current cursor stay in the engine.
+pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    app.cull_view.armed = None;
+    app.cull_view.displayed = None;
+    app.cull_view.displayed_ready = false;
+    app.cull_view.presentation = Presentation::default();
+    // Also fence a presentation already captured by the host but not yet
+    // applied, including Archive opened and closed before another frame.
+    app.ui.workstation_revision = app.ui.workstation_revision.wrapping_add(1);
+}
+
 pub(crate) fn back(app: &mut LightcraftApp) {
     app.cull_view.armed = None;
     if matches!(app.cull_view.mode, Mode::Stage | Mode::Start | Mode::End | Mode::Backlog) {
+        clear_route_input(app);
         app.ui.view = app.ui.grid();
         app.cull_view.textures.clear();
     } else {
@@ -561,7 +578,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
     let Some(s) = snapshot(app) else { return };
-    app.cull_view.presentation = Presentation { context: Some(s.target), ..Default::default() };
+    app.cull_view.presentation = Presentation { context: Some(s.target), workstation_revision: app.ui.workstation_revision, ..Default::default() };
     if s.target.photo != 0 && matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
         pictures::warm_stage_texture(app, ui.ctx(), PhotoId(s.target.photo));
     }

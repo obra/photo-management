@@ -416,6 +416,7 @@ impl LightcraftApp {
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
         let view_before = self.ui.view;
+        let workstation_before = self.ui.workstation();
         if id == "library.select"
             && panels::compare::culling(self)
             && params.get("mode").and_then(Value::as_str).is_some_and(|mode| mode != "replace")
@@ -494,6 +495,7 @@ impl LightcraftApp {
         if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
             self.ui.tool.clear();
         }
+        crate::shell_nav::after_view_command(self, id, workstation_before, view_before, r.is_ok());
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();

@@ -3,7 +3,7 @@
 use crate::{
     LightcraftApp,
     i18n::{tr, tr_format},
-    state::ViewMode,
+    state::{ViewMode, Workstation},
 };
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _};
@@ -28,7 +28,112 @@ pub(crate) struct State {
     account_key: String,
     error: Option<String>,
 }
+fn develop_refusal(app: &LightcraftApp) -> Option<&'static str> {
+    if app.ui.dialog.is_some()
+        || crate::library_open::blocks_input(app)
+        || crate::panels::library_problem::blocks_dialog_input(app)
+        || crate::panels::notices::blocks_input(app)
+    {
+        return Some("Close the open window before entering Develop.");
+    }
+    if !app.session.active().is_some_and(|id| crate::panels::compare::live(app, id)) {
+        return Some("Choose a photo in the library to develop it.");
+    }
+    if app.ui.docking.as_ref().is_some_and(|w| w.locked && !app.ui.right.is_edit_tool() && !w.layout().contains(&crate::docking::Panel::Tools)) {
+        return Some("Unlock the workspace to open the editing panel.");
+    }
+    None
+}
+
+/// Capability used by both the native menu and the new explicit task command.
+pub(crate) fn can_develop(app: &LightcraftApp) -> bool {
+    develop_refusal(app).is_none()
+}
+
+fn enter_develop(app: &mut LightcraftApp) -> Result<Value, String> {
+    if let Some(why) = develop_refusal(app) {
+        return Err(tr(why).into());
+    }
+    // Finish a live edit before changing the task. A rejected write is a
+    // refusal, not permission to hide it behind an apparently successful route.
+    app.try_end_drag()?;
+    if !app.ui.right.is_edit_tool() {
+        // Reuse the existing explicit panel route when no editing panel is
+        // parked. Reveal is allowed to refuse (e.g. a locked saved layout);
+        // restore only the UI preferences if it does.
+        let previous = app.ui.clone();
+        if let Err(e) = app.run("panel.edit", json!({})) {
+            app.ui = previous;
+            return Err(e);
+        }
+    }
+    // If a valid editor was parked, don't activate/rearrange its dock group
+    // or toggle it closed. Returning to Develop restores the saved layout.
+    if app.ui.slideshow.is_some() {
+        crate::panels::slideshow::end(app);
+    }
+    app.ui.fullscreen = false;
+    app.ui.view = ViewMode::Detail;
+    app.ui.workstation_intent = Some(Workstation::Develop);
+    Ok(json!({"view":"detail","workspace":"develop"}))
+}
+
+/// Keep the old command IDs/selection effects. Only the UI task intent
+/// follows a successful explicit route; unrelated/nested commands never
+/// reclassify a browsing Detail by inspecting which editing dock is saved.
+pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Workstation, before_view: ViewMode, succeeded: bool) {
+    if succeeded && Workstation::ambiguous(app.ui.view) {
+        let local = if before == Workstation::Develop { Workstation::Develop } else { Workstation::Library };
+        match id {
+            "lens.loupe" => app.ui.workstation_intent = Some(Workstation::Library),
+            "lens.compare" | "view.compare" | "view.survey" | "view.detail" => app.ui.workstation_intent = Some(local),
+            "view.back" if before_view != app.ui.view => app.ui.workstation_intent = Some(local),
+            "workspace.develop" | "view.colorMixer" | "panel.profiles" | "photo.convertNegative" => {
+                app.ui.workstation_intent = Some(Workstation::Develop);
+            }
+            "view.rightPanel" if app.ui.view == ViewMode::Detail && app.ui.right.is_edit_tool() => {
+                // F8 reopening an editor is an explicit editor route; F8
+                // closing it does not leave Develop.
+                app.ui.workstation_intent = Some(Workstation::Develop);
+            }
+            "panel.presets" if app.ui.view == ViewMode::Detail && app.ui.presets => {
+                app.ui.workstation_intent = Some(Workstation::Develop);
+            }
+            "view.softProof" if app.ui.soft_proof => {
+                app.ui.workstation_intent = Some(Workstation::Develop);
+            }
+            _ => {}
+        }
+    }
+    let after = app.ui.workstation();
+    app.ui.note_workstation_change(before);
+    if before == Workstation::Review && (after != before || (id == "archive.open" && succeeded)) {
+        crate::panels::cull::clear_route_input(app);
+    }
+    if before != after {
+        // End a pre-existing gesture rather than let its next update/release
+        // land in a different task. Saved dock layout and current tool choice
+        // are not closed or rewritten here.
+        app.cancel_brush_gesture();
+        app.end_drag();
+        app.gesture = None;
+        app.space_hand = None;
+        app.ui.dragging_control = None;
+        app.ui.dragging_interaction = None;
+        app.drop_cancel_requested = true;
+        if let Some(ctx) = &app.tasks.repaint {
+            use craft::behavior::CancelReason;
+            craft::ui::runtime::drag::cancel(ctx, CancelReason::HostChanged);
+            craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
+            ctx.request_repaint();
+        }
+    }
+}
+
 pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "workspace.develop" {
+        return Some(enter_develop(app));
+    }
     if id == "archive.open" {
         app.ui.dialog = Some(crate::state::Dialog::Archive);
         return Some(Ok(json!({"dialog":"archive"})));
