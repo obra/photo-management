@@ -784,10 +784,9 @@ fn snapshot_defaults_to_cpu_without_gpu_environment_overrides() {
     assert_eq!((decoded.width, decoded.height), (480, 320));
 }
 
-/// Issue #136: `app.gpu {enabled: true, wait: false}` answers
-/// at once while the device is still being created: enabled, and nothing known yet (`null`), instead
-/// of waiting for the driver. It starts creating the device (off the calling thread), so this test
-/// touches the GPU driver and skips when the environment turns the GPU off.
+/// Issue #136: `app.gpu {enabled: true, wait: false}` never waits for the driver. The real worker
+/// may finish before the reply, particularly when no adapter exists. The deterministic held-gate
+/// test below proves the pending path; this CLI test permits only truthful pending or settled shapes.
 #[test]
 fn enabling_the_gpu_without_waiting_answers_before_the_device_exists() {
     if std::env::var("LIGHTCRAFT_GPU").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
@@ -815,7 +814,22 @@ fn enabling_the_gpu_without_waiting_answers_before_the_device_exists() {
     let gpu = &replies[0]["result"];
     assert_eq!(gpu["enabled"], true, "{gpu}");
     for field in ["available", "adapter", "reason"] {
-        assert_eq!(gpu[field], Value::Null, "{field} is not known while the device is created: {gpu}");
+        assert!(gpu.get(field).is_some(), "missing {field}: {gpu}");
+    }
+    match &gpu["available"] {
+        Value::Null => {
+            assert_eq!(gpu["adapter"], Value::Null, "{gpu}");
+            assert_eq!(gpu["reason"], Value::Null, "{gpu}");
+        }
+        Value::Bool(true) => {
+            assert!(gpu["adapter"].as_str().is_some_and(|s| !s.is_empty()), "{gpu}");
+            assert_eq!(gpu["reason"], Value::Null, "{gpu}");
+        }
+        Value::Bool(false) => {
+            assert_eq!(gpu["adapter"], Value::Null, "{gpu}");
+            assert!(gpu["reason"].as_str().is_some_and(|s| !s.is_empty()), "{gpu}");
+        }
+        _ => panic!("invalid GPU availability: {gpu}"),
     }
 }
 

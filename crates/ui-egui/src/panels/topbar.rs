@@ -409,7 +409,15 @@ fn draw_review_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
         (measure(tr(crate::shell_nav::TASKS[i].1), 14.0) + 32.0).max(if wide { if i == 2 { 116.0 } else { 108.0 } } else { 76.0 })
     });
     let mut archive = (measure(&archive_label, 12.0) + 32.0).max(if wide { 128.0 } else { 68.0 });
-    let mut finish = (measure(tr("Finish for now"), 13.0) + 32.0).max(if wide { 166.0 } else { 124.0 });
+    let compare_return = crate::panels::cull::title_return_context(app, ui);
+    // Reference right margin is 30pt; the actual title room ends at 24pt.
+    // Reserve the six additional points in the same width calculation.
+    let return_width = (measure(tr("Return to frame"), 13.0) + 28.0).max(169.0);
+    let mut finish = if compare_return.is_some() {
+        return_width + 6.0
+    } else {
+        (measure(tr("Finish for now"), 13.0) + 32.0).max(if wide { 166.0 } else { 124.0 })
+    };
     let menu = if app.native_menu { 0.0 } else { 48.0 + GAP };
     let warning = if app.session.unsaved().is_some() { HIT + GAP } else { 0.0 };
     let tab_gap = if wide { 12.0 } else { GAP };
@@ -485,6 +493,12 @@ fn draw_review_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
     }
     if !app.native_menu {
         crate::menubar::show_review_menu(app, ui, at(menu_start, 48.0, 38.0));
+    }
+    if let Some(pair) = compare_return
+        && finish >= return_width + 6.0
+    {
+        crate::panels::cull::draw_title_return(app, ui, at(finish_start, return_width, 34.0), pair);
+        return;
     }
     let finish_tip = if finish_save_problem(app).is_some() {
         tr("Resolve the unsaved changes before leaving Review.")

@@ -632,7 +632,7 @@ fn wide_compare_matches_reference_photographs_regions_and_decision_anchors() {
         ("cull:ab-stage-candidate", [925.0, 804.0, 125.0, 44.0]),
         ("cull:ab-pick-active", [1061.0, 804.0, 125.0, 44.0]),
         ("cull:ab-keep", [1197.0, 804.0, 215.0, 44.0]),
-        ("cull:ab-return", [1248.0, 68.0, 164.0, 34.0]),
+        ("cull:ab-return", [1241.0, 13.0, 169.0, 34.0]),
     ] {
         assert_ab_reference_rect(&h, name, expected);
         assert!(enabled(&h, name), "{name} must be a real enabled control");
@@ -650,4 +650,86 @@ fn wide_compare_matches_reference_photographs_regions_and_decision_anchors() {
     assert!(all_open(&h, &ids));
     assert_eq!(staged(&h), active);
     assert_eq!(h.app.session.selection, selection);
+}
+
+fn assert_wide_title_return(h: &Headless) {
+    let name = "cull:ab-return";
+    let control = rect(h, name);
+    assert!(control.top() >= 0.0 && control.bottom() <= 60.0, "actual Return is in the real shared title: {control:?}");
+    assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == name).count(), 1);
+    assert!(crate::control::widget_rect(&h.app, "review:finish").is_none());
+    assert!(enabled(h, name));
+    ax_id(h, name);
+}
+
+fn reopen_pair(h: &mut Headless) {
+    key(h, "B");
+    assert!(h.step_until(WAIT, |h| enabled(h, "cull:ab-keep")));
+    assert_wide_title_return(h);
+}
+
+#[test]
+fn wide_title_return_uses_real_pointer_ax_and_focused_enter_without_decisions() {
+    let (_lib, mut h, ids) = opened("ab-title-navigation");
+    let active = staged(&h);
+    let selection = h.app.session.selection.clone();
+    let serial = h.app.session.cull_run.as_ref().unwrap().serial;
+    assert_wide_title_return(&h);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:ab-return"}));
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert!(h.step_until(WAIT, |h| enabled(h, "review:finish")));
+    reopen_pair(&mut h);
+    let node = ax_id(&h, "cull:ab-return");
+    ax_click(&mut h, node);
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    reopen_pair(&mut h);
+    focus_ab(&mut h, "cull:ab-return");
+    key(&mut h, "Enter");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert_eq!(staged(&h), active);
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert_eq!(h.app.session.selection, selection);
+    assert!(all_open(&h, &ids));
+}
+
+#[test]
+fn wide_title_return_retires_stale_pointer_and_ax_on_modal_and_compact_aba() {
+    let (_lib, mut h, ids) = opened("ab-title-aba");
+    let active = staged(&h);
+    let selection = h.app.session.selection.clone();
+    let at = rect(&h, "cull:ab-return").center();
+    let old_ax = ax_id(&h, "cull:ab-return");
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    pointer(&mut h, at, true);
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    let (req, _) = crate::control::ControlRequest::new("ui.dialog.cancel", json!({}));
+    let ctx = h.view.ctx.clone();
+    assert!(matches!(crate::control::handle(&mut h.app,&ctx,&req),crate::control::Outcome::Done(reply) if reply["ok"] == true));
+    pointer(&mut h, at, false);
+    assert_eq!(h.app.cull_view.mode, Mode::AB);
+    assert!(h.step_until(WAIT, |h| super::ab::ready(&h.app) && enabled(h, "cull:ab-keep")));
+    let current = ax_id(&h, "cull:ab-return");
+    assert_ne!(old_ax, current);
+    ax_click(&mut h, old_ax);
+    assert_eq!(h.app.cull_view.mode, Mode::AB);
+    // Title and body both use the same command, never the same input owner.
+    let at = rect(&h, "cull:ab-return").center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    pointer(&mut h, at, true);
+    h.size = egui::vec2(1025.0, 700.0);
+    h.step();
+    let body = rect(&h, "cull:ab-return");
+    assert!(body.top() >= 60.0 && body.right() <= 1025.0);
+    assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "cull:ab-return").count(), 1);
+    pointer(&mut h, body.center(), false);
+    assert_eq!(h.app.cull_view.mode, Mode::AB);
+    ax_click(&mut h, current);
+    assert_eq!(h.app.cull_view.mode, Mode::AB);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:ab-return"}));
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert_eq!(staged(&h), active);
+    assert_eq!(h.app.session.selection, selection);
+    assert!(all_open(&h, &ids));
 }

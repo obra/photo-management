@@ -42,3 +42,58 @@ fn dropping_the_app_waits_for_a_warm_up_that_is_in_flight() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), "dropped");
     dropping.join().unwrap();
 }
+
+/// A fresh process keeps GPU globals private to this test. Hold a real warm-up gate and announce
+/// an unfinished window device so no GPU driver is needed and completion cannot race.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_query_without_wait_returns_while_warm_up_is_held() {
+    const CHILD: &str = "TESTSTRIP_TEST_GPU_QUERY_HOLD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::gpu_warm_up::gpu_query_without_wait_returns_while_warm_up_is_held", "--nocapture"])
+            .env(CHILD, "1")
+            .env("LIGHTCRAFT_GPU", "1")
+            .env_remove("LIGHTCRAFT_GPU_BACKEND")
+            .env_remove("WGPU_BACKEND")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    use lightcraft_engine::gpu;
+    use serde_json::{Value, json};
+    gpu::set_window_device_pending(true);
+    gpu::set_enabled(false);
+    let hold = gpu::hold_warm_up_for_test().expect("a real warm-up gate in flight");
+    assert!(!gpu::ready());
+    assert!(!gpu::wait_warm_up(Duration::ZERO));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let query = std::thread::spawn(move || {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+        app.ui.settings.gpu = false;
+        let mut h = crate::headless::Headless::new(app, [480.0, 320.0], 1.0);
+        started_tx.send(()).unwrap();
+        let reply = h.request("engine.execute", json!({"command":"app.gpu","params":{"enabled":true,"wait":false}}), Duration::from_secs(10));
+        reply_tx.send(reply).unwrap();
+        let _ = release_rx.recv();
+    });
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let reply = reply_rx.recv_timeout(Duration::from_secs(10)).expect("wait:false must answer before the held warm-up finishes");
+    assert_eq!(reply["ok"], true, "{reply}");
+    let result = &reply["result"];
+    assert_eq!(result["enabled"], true, "{result}");
+    for field in ["available", "adapter", "reason"] {
+        assert_eq!(result.get(field), Some(&Value::Null), "{field}: {result}");
+    }
+    assert!(!gpu::ready(), "the device must still be pending");
+    assert!(!gpu::wait_warm_up(Duration::ZERO), "the real warm-up gate must still be held");
+    drop(hold);
+    assert!(gpu::wait_warm_up(Duration::ZERO));
+    release_tx.send(()).unwrap();
+    query.join().unwrap();
+    gpu::set_enabled(false);
+    gpu::set_window_device_pending(false);
+}

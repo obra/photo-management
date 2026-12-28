@@ -15,7 +15,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Pair {
+pub(crate) struct Pair {
     target: Target,
     candidate: u64,
     revision: u64,
@@ -66,6 +66,8 @@ pub(super) struct State {
     revision: u64,
     displayed: Option<Proof>,
     press: Option<(Proof, Gesture, Rect)>,
+    return_press: Option<(Pair, ViewportKey, ReturnOwner, Rect)>,
+    title_return_pass: Option<(u64, Pair)>,
     pub(super) reads: bool,
 }
 impl State {
@@ -73,6 +75,8 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
         self.displayed = None;
         self.press = None;
+        self.return_press = None;
+        self.title_return_pass = None;
     }
 }
 
@@ -84,10 +88,52 @@ pub(super) fn pair(app: &LightcraftApp, s: &Snapshot) -> Option<Pair> {
     if app.cull_view.mode != Mode::AB || s.target.photo == 0 {
         return None;
     }
-    let active = s.target.photo;
-    let champion = app.cull_view.champion.filter(|id| *id != active && s.frames.iter().any(|f| f.id == *id));
-    let candidate = champion.or_else(|| s.frames.iter().find(|f| f.id != active).map(|f| f.id))?;
-    Some(Pair { target: s.target, candidate, revision: app.cull_view.ab.revision, workstation: app.ui.workstation_revision })
+    pair_for_target(app, s.target, s.frames.iter().map(|f| f.id))
+}
+
+fn pair_for_target(app: &LightcraftApp, target: Target, ids: impl Iterator<Item = u64>) -> Option<Pair> {
+    let champion = app.cull_view.champion.filter(|id| *id != target.photo);
+    let mut candidate = None;
+    for id in ids.filter(|id| *id != target.photo) {
+        candidate.get_or_insert(id);
+        if champion.is_none() || champion == Some(id) {
+            candidate = Some(id);
+            break;
+        }
+    }
+    Some(Pair { target, candidate: candidate?, revision: app.cull_view.ab.revision, workstation: app.ui.workstation_revision })
+}
+
+/// The title needs the same exact candidate as the body but never a second
+/// materialization of its frame list or a calculated rejection plan.
+fn navigation_pair(app: &LightcraftApp) -> Option<Pair> {
+    if app.ui.view != crate::state::ViewMode::Cull || app.cull_view.mode != Mode::AB || covered(app) || source_mismatch(app) {
+        return None;
+    }
+    let cull = app.session.cull_run.as_ref()?;
+    let generation = app.session.library_generation();
+    if app.cull_view.serial != cull.serial || app.cull_view.generation != generation {
+        return None;
+    }
+    let photo = cull.staged().filter(|p| *p != 0)?;
+    let run = cull.run();
+    let ids = run
+        .stops()
+        .frames(run.place().stop as usize)
+        .iter()
+        .copied()
+        .filter(|id| run.shows(*id) && app.session.catalog.photo(PhotoId(*id)).is_some());
+    pair_for_target(app, Target { generation, run: cull.serial, photo }, ids)
+}
+
+/// Only replace Finish in a spacious real Review title. Compact and
+/// non-paired screens retain their old title and body return controls.
+pub(crate) fn title_return_context(app: &LightcraftApp, ui: &Ui) -> Option<Pair> {
+    let screen = ui.ctx().content_rect();
+    if !ui.is_enabled() || screen.width() < 1380.0 || screen.height() < 840.0 || ui.ctx().input(|i| i.viewport().visible() == Some(false)) {
+        return None;
+    }
+    navigation_pair(app)
 }
 
 pub(super) fn covered(app: &LightcraftApp) -> bool {
@@ -417,6 +463,64 @@ fn decision(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, rect: Rect, gestur
     activated
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ReturnOwner {
+    Title,
+    Body,
+    Tiny,
+}
+
+fn title_owns_return(app: &LightcraftApp, ui: &Ui, pair: Pair) -> bool {
+    app.cull_view.ab.title_return_pass == Some((ui.ctx().cumulative_pass_nr(), pair))
+}
+
+/// One real navigation response, scoped to the pair, viewport, actual
+/// owner and geometry. This is not a photo decision and needs no image
+/// proof; it still cannot borrow a down or an AX target from a retired UI.
+fn return_control(app: &mut LightcraftApp, ui: &mut Ui, rect: Rect, pair: Pair, owner: ReturnOwner) -> bool {
+    let viewport = viewport_key(ui.ctx());
+    let geometry = [rect.left().to_bits(), rect.top().to_bits(), rect.width().to_bits(), rect.height().to_bits()];
+    let live = ui.is_enabled()
+        && !covered(app)
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+        && ui.ctx().input(|i| i.viewport().visible() != Some(false));
+    let response =
+        button(ui, rect, ("return", (identity(pair), &viewport, owner, geometry)), tr("Return to frame"), tr("Return to frame"), live, false);
+    if owner == ReturnOwner::Title && response.enabled() && live {
+        app.cull_view.ab.title_return_pass = Some((ui.ctx().cumulative_pass_nr(), pair));
+    }
+    let pressed = ui.ctx().input(|i| i.pointer.primary_pressed());
+    if !response.enabled() || !live || ui.ctx().will_discard() || !(pressed || response.clicked()) || navigation_pair(app) != Some(pair) {
+        return false;
+    }
+    if pressed && !response.clicked() && response.is_pointer_button_down_on() {
+        app.cull_view.ab.return_press = Some((pair, viewport, owner, response.interact_rect));
+    }
+    if !response.clicked() {
+        return false;
+    }
+    let owns =
+        !widgets::pointer_clicked(&response)
+            || app.cull_view.ab.return_press.as_ref().is_some_and(|(old, size, old_owner, hit)| {
+                *old == pair && *size == viewport && *old_owner == owner && *hit == response.interact_rect
+            })
+            || ordered_pointer_click(&response);
+    super::release_pointer_focus(&response);
+    if owns {
+        app.cull_view.ab.return_press = None;
+        back(app);
+    }
+    owns
+}
+
+pub(crate) fn draw_title_return(app: &mut LightcraftApp, ui: &mut Ui, rect: Rect, pair: Pair) {
+    // An earlier real shell task may have changed the route in this pass.
+    if title_return_context(app, ui) == Some(pair) {
+        return_control(app, ui, rect, pair, ReturnOwner::Title);
+    }
+}
+
 fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pair, inner: Rect, top: f32) -> bool {
     let palette = ShellPalette::current(ui.ctx());
     let t = Tokens::get(ui.ctx());
@@ -438,9 +542,7 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pair, inner:
     let title_painter = ui.painter().with_clip_rect(Rect::from_min_max(pos2(inner.left(), title_top), pos2(title_right, title_top + 21.0)));
     let line = widgets::one_line(&title_painter, &s.name, t.font(13.0), palette.muted, title_width);
     title_painter.galley(pos2(inner.left(), title_top), line, palette.muted);
-    let back_button = button(ui, back_rect, ("return", (identity(pair), "return")), tr("Return to frame"), tr("Return to frame"), true, false);
-    if super::release_pointer_focus(&back_button).clicked() && !ui.ctx().will_discard() {
-        back(app);
+    if !title_owns_return(app, ui, pair) && return_control(app, ui, back_rect, pair, ReturnOwner::Body) {
         return false;
     }
     let zoom_rect = back_rect.translate(vec2(-176.0, 45.0));
@@ -671,9 +773,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pai
         }
         ui.painter().text(inner.center(), Align2::CENTER_CENTER, tr("Enlarge window to compare"), Tokens::get(ui.ctx()).font(14.0), palette.text);
         let home = Rect::from_center_size(inner.center() + vec2(0.0, 36.0), vec2(156.0, 36.0));
-        let r = button(ui, home, ("return", identity(pair)), tr("Return to frame"), tr("Return to frame"), true, false);
-        if super::release_pointer_focus(&r).clicked() && !ui.ctx().will_discard() {
-            back(app);
+        if !title_owns_return(app, ui, pair) {
+            return_control(app, ui, home, pair, ReturnOwner::Tiny);
         }
         return;
     }
