@@ -992,11 +992,30 @@ mod issue1771 {
 
     #[test]
     fn issue1771_open_file_menu_keeps_enter() {
-        for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
+        for (view, wide) in [(ViewMode::PhotoGrid, false), (ViewMode::SquareGrid, false), (ViewMode::PhotoGrid, true)] {
             let mut h = grid(view);
-            assert_eq!(h.request("ui.clickWidget", json!({"id":"menu:File"}), std::time::Duration::from_secs(20))["ok"], true);
-            h.step();
-            assert!(craft::ui::menu::bar::is_open(&h.view.ctx), "File menu open before Enter");
+            let t = std::time::Duration::from_secs(20);
+            if wide {
+                assert_eq!(h.request("ui.resize", json!({"width":1440,"height":900}), t)["ok"], true);
+                h.step();
+                h.step();
+                // The wide default has the actual File submenu in Menu,
+                // rather than a second hidden menubar.
+                assert_eq!(h.request("ui.clickWidget", json!({"id":"menu:all"}), t)["ok"], true);
+                assert_eq!(h.request("ui.hoverWidget", json!({"id":"menusub:File"}), t)["ok"], true);
+                assert!(
+                    h.step_until(t, |h| crate::control::widget_hit(&h.app, "menuitem:file.addPhotos").is_some()),
+                    "real File submenu items before Enter"
+                );
+                assert!(
+                    craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys),
+                    "File overlay open before Enter"
+                );
+            } else {
+                assert_eq!(h.request("ui.clickWidget", json!({"id":"menu:File"}), t)["ok"], true);
+                h.step();
+                assert!(craft::ui::menu::bar::is_open(&h.view.ctx), "File menu open before Enter");
+            }
             key(&mut h, "Enter", false);
             assert_eq!(h.app.ui.view, view);
             assert_eq!(h.app.session.active(), Some(PhotoId(2)));

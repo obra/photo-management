@@ -63,6 +63,18 @@ use sections::{SECTION_GAP, missing_count, pinned_header, section, section_drag,
 /// Draw the My Photos sidebar: title and open-library name, the scrollable sources, albums,
 /// folders and sections, with the section visibility menu on the title.
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    show_body(app, ui, false);
+}
+
+/// Used only by the simple, independent wide Library projection.
+pub(crate) fn show_editorial(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let key = egui::Id::unique("editorial-sidebar-rows");
+    ui.data_mut(|d| d.insert_temp(key, true));
+    show_body(app, ui, true);
+    ui.data_mut(|d| d.remove_temp::<bool>(key));
+}
+
+fn show_body(app: &mut LightcraftApp, ui: &mut egui::Ui, quiet: bool) {
     if !rows::measuring(ui) {
         clear_focused_folder(ui.ctx());
     }
@@ -78,15 +90,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let frame = egui::Frame::NONE
         .fill(if editorial { palette.chrome } else { t.chrome })
         .stroke(egui::Stroke::new(1.0, if editorial { palette.divider } else { t.divider }))
-        .inner_margin(egui::Margin::same(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular as i8));
+        .inner_margin(egui::Margin::same(if quiet { 17 } else { craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular as i8 }));
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // the title offers the sections' menu too: where hidden sections come back from
-        sidebar_title(app, ui);
+        if quiet {
+            quiet_title(app, ui);
+        } else {
+            sidebar_title(app, ui);
+        }
         let counts = app.caches.counts(&app.session.catalog);
         let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
         let rejects=counts.rejects;
-        egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        let max_height = if quiet { (ui.available_height() - 64.0).max(0.0) } else { f32::INFINITY };
+        egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).max_height(max_height).show_viewport(ui, |ui, viewport| {
             #[cfg(test)]
             ui.data_mut(|d| d.insert_temp(egui::Id::unique("left-scroll-test-clip"), ui.clip_rect()));
             drag_auto_scroll(app, ui);
@@ -135,6 +152,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 crate::state::ViewMode::Map => Some("places"),
                 _ => chosen,
             };
+            if quiet {
+                let mut primary = vec![
+                    SideRow::new("all", "layout_grid", crate::i18n::tr("All photographs")).count(Some(total)),
+                    SideRow::new("recentlyAdded", "clock", crate::i18n::tr("Recent imports")),
+                    SideRow::new("picks", "flag", crate::i18n::tr("Picked")).count(Some(picks)),
+                    SideRow::new("people", "image", crate::i18n::tr("People")),
+                    SideRow::new("places", "globe", crate::i18n::tr("Places")),
+                ];
+                // Show a real missing-file warning whenever it is reported, or keep
+                // Missing Photos selected at zero. Its row is already conditional on
+                // the background count/current source above, and has the exact count.
+                // Other secondary sources remain quiet unless selected.
+                primary.extend(sources.into_iter().filter(|r| {
+                    r.key == "missing" || chosen.is_some_and(|key| matches!(key, "notCulled" | "rejects" | "recentlyDeleted") && r.key == key)
+                }));
+                sources = primary;
+            }
             let spec = SideSpec::new("sources", crate::i18n::tr("Library"), app.ui.show_counts).flat().selected(chosen);
             let out = side_list(ui, spec, sources);
             if out.focused_key.is_some() {
@@ -149,7 +183,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     };
                 }
             }
-            import_source_rows(app, ui);
+            if !quiet || matches!(src, LibrarySource::Import(_)) { import_source_rows(app, ui); }
             if src == LibrarySource::Missing && missing > 0 && kde_mount {
                 ui.scope(|ui| {
                     ui.set_max_width(viewport.width());
@@ -201,7 +235,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let mut placed: Vec<PlacedSection> = Vec::with_capacity(shown.len());
             let mut source_heading = false;
             for s in shown {
-                if editorial && s != SidebarSection::Albums && !source_heading {
+                if quiet && s != SidebarSection::Albums && !source_heading {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(crate::i18n::tr("Sources").to_uppercase()).color(palette.muted).size(11.0).strong());
                     source_heading = true;
@@ -252,7 +286,65 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // a drag the lists started this frame is adopted at once
             sections::adopt_drags(app, ui);
         });
+        if quiet {
+            quiet_archive_footer(app, ui);
+        }
     });
+}
+
+fn quiet_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let p = crate::theme::ShellPalette::current(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
+    let target = crate::panels::detail::host::target(
+        ui,
+        ("editorial-sidebar", "show-controls"),
+        r,
+        crate::panels::detail::host::Target::new(crate::i18n::tr("Show all Library controls"))
+            .tooltip(crate::panels::settings::open_library_name(app).unwrap_or_default()),
+    );
+    let heading = crate::i18n::tr("Library").to_uppercase();
+    ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, heading, Tokens::get(ui.ctx()).semibold(11.0), p.muted);
+    crate::widgets::register_response("sidebarTitle", r, &target.response);
+    if target.has_focus() {
+        // This control belongs to the sidebar, not to the selected photo's folder.
+        if !rows::measuring(ui) && ui.is_enabled() {
+            set_focused_folder(ui.ctx(), FocusedFolder::Leaf);
+        }
+        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.5, p.focus), egui::StrokeKind::Inside);
+    }
+    if target.clicked() && !ui.ctx().will_discard() && !crate::shell_nav::navigation_blocked(app, "view.libraryControls") {
+        let _ = app.run("view.libraryControls", json!({}));
+    }
+}
+
+fn quiet_archive_footer(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let p = crate::theme::ShellPalette::current(ui.ctx());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), egui::Sense::hover());
+    ui.painter().hline(r.x_range(), r.top() + 1.0, egui::Stroke::new(1.0, p.divider));
+    let button = Rect::from_min_size(r.left_bottom() - vec2(0.0, 40.0), vec2(r.width(), 36.0));
+    if let Some(status) = crate::archive_ui::toolbar_status(app) {
+        ui.painter().text(r.left_top() + vec2(10.0, 13.0), Align2::LEFT_CENTER, status, Tokens::get(ui.ctx()).font(11.0), p.muted);
+    }
+    let label = crate::i18n::tr("Archive health");
+    let response =
+        crate::panels::detail::host::target(ui, ("editorial-sidebar", "archive-health"), button, crate::panels::detail::host::Target::new(label));
+    ui.painter().text(
+        button.left_center() + vec2(10.0, 0.0),
+        Align2::LEFT_CENTER,
+        format!("{label} →"),
+        Tokens::get(ui.ctx()).semibold(13.0),
+        p.active,
+    );
+    crate::widgets::register_response("sidebar:archive-health", button, &response.response);
+    if response.has_focus() {
+        if !rows::measuring(ui) && ui.is_enabled() {
+            set_focused_folder(ui.ctx(), FocusedFolder::Leaf);
+        }
+        ui.painter().rect_stroke(button, 4.0, egui::Stroke::new(1.5, p.focus), egui::StrokeKind::Inside);
+    }
+    if response.clicked() && !ui.ctx().will_discard() {
+        let _ = crate::shell_nav::activate_task(app, "archive.open");
+    }
 }
 
 /// The row that held keyboard focus in the Library sidebar on the last live pass.

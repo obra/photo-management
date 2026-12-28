@@ -377,6 +377,20 @@ fn editorial_title_subtitle_and_caption_have_actual_distinct_painted_rows() {
     let count = rect(&h, "grid:count");
     assert!(title.bottom() < count.top(), "two distinct lines: {title:?} {count:?}");
     near(title.left(), count.left(), "subtitle shares title left edge");
+    let text_bounds = |text: &str, box_rect: Rect| {
+        h.view
+            .painted_shapes()
+            .into_iter()
+            .find_map(|shape| {
+                let egui::epaint::Shape::Text(t) = shape else { return None };
+                let ink = t.visual_bounding_rect();
+                (t.galley.text() == text && box_rect.contains(ink.center())).then_some(ink)
+            })
+            .expect("actual body title/subtitle ink")
+    };
+    let title_ink = text_bounds(TITLE, title);
+    let count_ink = text_bounds("12 photographs · 12 original files", count);
+    assert!(title_ink.bottom() < count_ink.top(), "title and subtitle ink must not overlap: {title_ink:?} {count_ink:?}");
     let viewport = rect(&h, "grid:scroll");
     let id = h
         .app
@@ -415,15 +429,13 @@ fn has_ink(h: &Headless, text: &str) -> bool {
     })
 }
 
-#[test]
-fn editorial_source_count_and_review_card_use_the_actual_source_and_staged_photo() {
-    let (_fixture, mut h) = gallery("editorial-source-resume", "paper");
-    let physical = physical_marks(&h);
+fn assert_editorial_source_controls(h: &mut Headless) {
+    let physical = physical_marks(h);
     assert!(h.step_until(WAIT, |h| has_ink(h, "12 photographs · 12 original files")));
-    assert!(has_ink(&h, "COLLECTION"));
-    let scope = rect(&h, "grid:scope");
-    let filters = rect(&h, "grid:filters");
-    let review = rect(&h, "grid:review-collection");
+    assert!(has_ink(h, "COLLECTION"));
+    let scope = rect(h, "grid:scope");
+    let filters = rect(h, "grid:filters");
+    let review = rect(h, "grid:review-collection");
     assert!(scope.right() < filters.left() && filters.right() < review.left());
     assert!(scope.height() >= 34.0 && filters.height() >= 34.0 && review.height() >= 34.0);
     let tree = h.view.accesskit.as_ref().expect("actual native accessibility tree");
@@ -435,20 +447,26 @@ fn editorial_source_count_and_review_card_use_the_actual_source_and_staged_photo
     }
     // The scope dropdown owns an actual filter command, not merely a
     // decorative copy of the mock's selection. No flag/file changes.
-    command(&mut h, "library.filter", json!({"flag":"pick"}));
+    command(h, "library.filter", json!({"flag":"pick"}));
     assert!(h.app.session.visible_cloned().is_empty());
-    click(&mut h, "grid:scope");
+    click(h, "grid:scope");
     assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, "grid:scope-clear").is_some()));
-    click(&mut h, "grid:scope-clear");
+    click(h, "grid:scope-clear");
     assert_eq!(h.app.session.filter, Default::default());
     assert_eq!(h.app.session.visible_cloned().len(), 12);
-    assert_eq!(physical_marks(&h), physical);
+    assert_eq!(physical_marks(h), physical);
     let initially_open = h.app.ui.filter_bar;
-    click(&mut h, "grid:filters");
+    click(h, "grid:filters");
     assert_eq!(h.app.ui.filter_bar, !initially_open);
-    click(&mut h, "grid:filters");
+    click(h, "grid:filters");
     assert_eq!(h.app.ui.filter_bar, initially_open);
-    assert_eq!(physical_marks(&h), physical);
+    assert_eq!(physical_marks(h), physical);
+}
+
+#[test]
+fn editorial_source_count_and_review_card_use_the_actual_source_and_staged_photo() {
+    let (_fixture, mut h) = gallery("editorial-source-resume", "paper");
+    assert_editorial_source_controls(&mut h);
     let selection = h.app.session.selection.clone();
     click(&mut h, "grid:review-collection");
     assert_eq!(h.app.ui.view, ViewMode::Cull);
@@ -494,8 +512,136 @@ fn editorial_date_count_does_not_mistake_collapsed_cards_for_photographs() {
     ids.sort_unstable();
     command(&mut h, "stack.group", json!({"ids": &ids[0..3], "top":ids[0], "collapsed":true}));
     let physical = physical_marks(&h);
-    let expected = "· 12 photographs · 1 group";
+    // Editorial columns intentionally omit only the leading visual separator;
+    // the real count and group are unchanged in both the ink and full AX name.
+    let expected = "12 photographs · 1 group";
     assert!(h.step_until(WAIT, |h| has_ink(h, expected)), "date count must reflect the real members and group");
+    let hit = crate::control::widget_hit(&h.app, "group:2026-01").expect("real group header");
+    let id = hit.id.accesskit_id();
+    let tree =
+        craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual native accessibility tree");
+    assert!(
+        tree.update()
+            .nodes
+            .iter()
+            .any(|(key, node)| *key == id && node.label().or(node.value()).is_some_and(|label| label.contains("· 12 photographs · 1 group"))),
+        "the accessible group header preserves the exact real exposure and stack count"
+    );
     assert!(h.app.session.visible_layout_shared().1.len() < 12);
     assert_eq!(physical_marks(&h), physical);
+}
+
+#[test]
+fn wide_editorial_ink_is_display_serif_and_exact_date_action_is_in_the_footer() {
+    let (_fixture, mut h) = gallery("library-editorial-ink-and-calendar", "paper");
+    let jump = rect(&h, "grid:jump-date");
+    let viewport = rect(&h, "grid:scroll");
+    assert!(jump.top() >= viewport.bottom() - 1.0 && jump.height() >= 48.0, "calendar belongs to the actual timeline");
+    let hit = crate::control::widget_hit(&h.app, "grid:jump-date").expect("real date control");
+    assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), jump.center()));
+    let accent = crate::theme::ShellPalette::current(&h.view.ctx).accent;
+    let text: Vec<_> =
+        h.view.painted_shapes().into_iter().filter_map(|shape| if let egui::epaint::Shape::Text(t) = shape { Some(t) } else { None }).collect();
+    let title =
+        text.iter().find(|t| t.galley.text() == TITLE && t.visual_bounding_rect().center().x > viewport.left()).expect("actual collection title ink");
+    assert!(title.galley.job.sections.iter().any(|s| s.format.font_id.size >= 48.0), "editorial display title uses full-size light serif");
+    let date = text.iter().find(|t| t.galley.text() == "Review this date →").expect("actual date CTA ink");
+    assert_eq!(date.override_text_color.unwrap_or(date.fallback_color), accent, "date action uses the same editorial accent");
+    assert!(date.visual_bounding_rect().right() <= viewport.right() - 24.0);
+    let before = physical_marks(&h);
+    let selection = h.app.session.selection.clone();
+    click(&mut h, "grid:review-date:2026-01");
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(state["counts"]["photos"], 12, "real date action freezes the actual chapter");
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(physical_marks(&h), before);
+}
+
+/// Real authored pixels: sacrificial red/blue edge strips and one 40×40
+/// cyan square. The outer strip disappears only in Fill, while the square
+/// remains geometrically square in both views (UV crop, never stretch).
+fn fill_fixture() -> SyntheticLibrary {
+    let lib = SyntheticLibrary::with_dimensions("library-bounded-preview-fill", 4, [160, 100]);
+    let data: Vec<[u8; 4]> = (0..160 * 100)
+        .map(|i| {
+            let (x, y) = (i % 160, i / 160);
+            if x < 8 {
+                [230, 25, 25, 255]
+            } else if x >= 152 {
+                [25, 25, 230, 255]
+            } else if (60..100).contains(&x) && (30..70).contains(&y) {
+                [25, 225, 225, 255]
+            } else {
+                [30, 145, 40, 255]
+            }
+        })
+        .collect();
+    for (i, path) in lib.paths().iter().enumerate() {
+        let mut unique = data.clone();
+        unique[0][0] = 220 + i as u8;
+        let img = lightcraft_raster::Rgba8 { width: 160, height: 100, data: unique };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(path, &png).unwrap();
+    }
+    lib
+}
+
+fn rgb_at(image: &ColorImage, p: Pos2) -> [u8; 4] {
+    image.pixels[p.y.round() as usize * image.size[0] + p.x.round() as usize].to_array()
+}
+
+fn assert_square_marker(image: &ColorImage, card: Rect) {
+    let cyan = |p: Pos2| {
+        let [r, g, b, _] = rgb_at(image, p);
+        g > r.saturating_add(70) && b > r.saturating_add(70)
+    };
+    let h = ((card.left().ceil() as i32)..(card.right().floor() as i32)).filter(|x| cyan(pos2(*x as f32, card.center().y))).count();
+    let v = ((card.top().ceil() as i32)..(card.bottom().floor() as i32)).filter(|y| cyan(pos2(card.center().x, *y as f32))).count();
+    assert!(h > 10 && v > 10 && h.abs_diff(v) <= 3, "actual cyan marker must stay square, got {h}×{v}");
+}
+
+#[test]
+fn editorial_fill_is_a_real_bounded_preview_crop_and_fit_switch_restores_the_edges() {
+    let lib = fill_fixture();
+    let mut app = lib.on_disk_app();
+    app.ui.view = ViewMode::PhotoGrid;
+    app.ui.left_panel = true;
+    app.ui.right = RightPanel::None;
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let id = h.app.session.visible_cloned()[0];
+    let before = physical_marks(&h);
+    let selection = h.app.session.selection.clone();
+    let crop = h.app.session.catalog.photo(id).unwrap().develop.crop.geometry.rect;
+    let history = h.app.session.catalog.photo(id).unwrap().history.len();
+    let filled = format!("grid:filled:{}", id.0);
+    assert!(
+        h.step_until(WAIT, |h| h.app.renderer.thumb(id).is_some() && crate::control::widget_rect(&h.app, &filled).is_some()),
+        "actual decoded preview center-fill"
+    );
+    let card = rect(&h, &filled);
+    assert!((card.width() / card.height() - 4.0 / 3.0).abs() < 0.01);
+    let image = h.paint();
+    let left = rgb_at(&image, pos2(card.left() + card.width() * 0.025, card.center().y));
+    let right = rgb_at(&image, pos2(card.right() - card.width() * 0.025, card.center().y));
+    assert!(left[1] > left[0] && right[1] > right[2], "Fill removes only the authored extreme edge strips");
+    assert_square_marker(&image, card);
+
+    click(&mut h, "icon:viewOptions");
+    click(&mut h, "grid:framing-fit");
+    let cell = format!("thumb:{}", id.0);
+    assert!(h.step_until(WAIT, |h| crate::control::widget_rect(&h.app, &filled).is_none()
+        && crate::control::widget_rect(&h.app, &cell).is_some_and(|r| (r.width() / r.height() - 1.6).abs() < 0.01)));
+    let card = rect(&h, &cell);
+    let image = h.paint();
+    let left = rgb_at(&image, pos2(card.left() + card.width() * 0.025, card.center().y));
+    let right = rgb_at(&image, pos2(card.right() - card.width() * 0.025, card.center().y));
+    assert!(left[0] > left[1].saturating_add(70) && right[2] > right[1].saturating_add(70), "Fit restores both real source edges");
+    assert_square_marker(&image, card);
+    assert_eq!(physical_marks(&h), before);
+    assert_eq!(h.app.session.selection, selection);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.crop.geometry.rect, crop);
+    assert_eq!(photo.history.len(), history);
 }

@@ -142,10 +142,10 @@ fn title_pointer_covered(ctx: &egui::Context, bar: Rect) -> bool {
     positions.into_iter().any(|p| bar.contains(p) && crate::docking::floating_window_at(ctx, p))
 }
 
-fn scoped_title(ui: &mut egui::Ui, room: Rect, salt: &str, mut draw: impl FnMut(&mut egui::Ui)) {
+fn scoped_title(ui: &mut egui::Ui, room: Rect, salt: &str, rounded: bool, mut draw: impl FnMut(&mut egui::Ui)) {
     use craft::ui::contract::Pad;
     use craft::ui::layout_components::Stack;
-    let scope = ShellPalette::scope(ui.ctx());
+    let scope = ShellPalette::scope(ui.ctx(), rounded);
     Stack::new().id_salt(salt).pad(Pad::None).theme(scope).show_at_taking_room(ui, room, |ui, _| {
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             draw(ui);
@@ -162,15 +162,31 @@ fn review(app: &LightcraftApp) -> bool {
     app.ui.workstation() == crate::state::Workstation::Review
 }
 
+/// The quiet titlebar makes the collection header's actual Filters button
+/// the direct route. Share its minimum dimensions instead of hiding the old
+/// toolbar's filter before the body can make room for its replacement.
+pub(crate) const LIBRARY_REFERENCE_MIN_WIDTH: f32 = 1240.0;
+pub(crate) const LIBRARY_BODY_CONTROLS_MIN_WIDTH: f32 = 1000.0;
+
 /// A full-width editorial collection has room for a calm, single-row
 /// header. The compact/non-grid paths keep their proven full controls;
 /// the photographer can also explicitly reveal all controls on demand.
 pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // Conservatively reserve each visible dock's saved width and its divider.
+    // A temporarily narrowed/iconic/floating dock may leave more body room,
+    // but a full toolbar is always preferable to losing the only direct Filter.
+    let left = if app.ui.left_panel { app.ui.left_width + 8.0 } else { 0.0 };
+    let right = if app.ui.right != crate::state::RightPanel::None && !app.ui.right.is_edit_tool() { app.ui.right_width + 8.0 } else { 0.0 };
+    let width = ctx.content_rect().width();
     app.ui.workstation() == crate::state::Workstation::Library
         && app.ui.view == crate::state::ViewMode::PhotoGrid
-        && ctx.content_rect().width() >= 1200.0
+        && width >= LIBRARY_REFERENCE_MIN_WIDTH
+        && width - left - right >= LIBRARY_BODY_CONTROLS_MIN_WIDTH
         && ctx.content_rect().height() >= 700.0
         && !app.session.catalog.is_empty()
+        // A browsed Local folder uses its own path/actions header instead of
+        // the collection header. Keep the one direct toolbar Filter there.
+        && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
         && !app.shell_nav.library_controls_open
 }
 
@@ -618,7 +634,7 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if app.integrated_titlebar {
                 window_handle(ui, bar);
             }
-            scoped_title(ui, full, "unified-task-toolbar", |ui| {
+            scoped_title(ui, full, "unified-task-toolbar", quiet, |ui| {
                 if app.integrated_titlebar && title_pointer_covered(ui.ctx(), bar) {
                     ui.disable();
                 }
@@ -804,7 +820,7 @@ fn secondary_row(app: &mut LightcraftApp, ui: &mut egui::Ui, plan: &ToolbarLayou
     let room = outer.shrink2(vec2(10.0, 0.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(ui.clip_rect().intersect(room));
-    scoped_title(&mut child, room, "supplemental-toolbar", |ui| {
+    scoped_title(&mut child, room, "supplemental-toolbar", false, |ui| {
         let mut row = Row::new(ui, room);
         if menu {
             let width = if plan.aux_below { 48.0 } else { plan.menu.min(room.width()) };
@@ -854,7 +870,7 @@ pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let room = outer.shrink2(vec2(24.0, 0.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(ui.clip_rect().intersect(room));
-            scoped_title(&mut child, room, "review-find-row", |ui| {
+            scoped_title(&mut child, room, "review-find-row", true, |ui| {
                 let mut row = Row::new(ui, room);
                 search_field(app, ui, &t, row.take((room.width() - HIT - GAP).clamp(64.0, 340.0), 32.0));
                 filter_button(app, ui, &t, row.take(HIT, HIT));

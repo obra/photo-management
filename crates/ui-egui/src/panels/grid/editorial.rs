@@ -15,13 +15,13 @@ use lightcraft_engine::Session;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
-    let wide = ui.ctx().content_rect().width() >= 1240.0;
+    let wide = ui.ctx().content_rect().width() >= crate::panels::topbar::LIBRARY_REFERENCE_MIN_WIDTH;
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), if wide { 114.0 } else { 94.0 }), Sense::hover());
     let p = ShellPalette::current(ui.ctx());
     let inset = gallery_inset(ui.ctx(), false);
     ui.painter().rect_filled(hr, 0.0, p.background);
     let x = hr.left() + inset;
-    let controls = wide && hr.width() >= 1000.0;
+    let controls = wide && hr.width() >= crate::panels::topbar::LIBRARY_BODY_CONTROLS_MIN_WIDTH;
     let edge = hr.right() - inset;
     let y = hr.top() + if wide { 63.0 } else { 48.0 };
     let review = Rect::from_min_size(pos2(edge - 166.0, y), vec2(166.0, 36.0));
@@ -31,15 +31,16 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     // at wide sizes instead of competing for the collection title.
     let jump = Rect::from_min_size(pos2(edge - jump_width, hr.top() + 18.0), vec2(jump_width, 28.0));
     let right = if jump_width > 0.0 { jump.left() - 12.0 } else { edge };
+    let right = if controls { right.min(scope.left() - 12.0) } else { right };
     let room = (right - x).max(0.0);
     let full = crate::i18n::source_title(&app.session);
     let collection = if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) { "COLLECTION" } else { "LIBRARY" };
-    let eyebrow_y = hr.top() + if wide { 16.0 } else { 8.0 };
-    ui.painter().text(pos2(x, eyebrow_y), Align2::LEFT_TOP, crate::i18n::tr(collection), Tokens::role(ui, TypeRole::Caption), p.muted);
-    let font = editorial_font(if wide { 40.0 } else { 32.0 });
+    let eyebrow_y = hr.top() + if wide { 18.0 } else { 8.0 };
+    ui.painter().text(pos2(x, eyebrow_y), Align2::LEFT_TOP, crate::i18n::tr(collection), Tokens::get(ui.ctx()).semibold(10.0), p.muted);
+    let font = editorial_font(if wide { 49.0 } else { 39.0 });
     let title = widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), p.text).size().x);
     let title_rect = ui.painter().with_clip_rect(hr.intersect(ui.clip_rect())).text(
-        pos2(x, hr.top() + if wide { 35.0 } else { 23.0 }),
+        pos2(x, hr.top() + if wide { 32.0 } else { 20.0 }),
         Align2::LEFT_TOP,
         &title,
         font,
@@ -76,7 +77,9 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         }
     });
     let count_right = if controls { scope.left() - 12.0 } else { edge };
-    let count_box = Rect::from_min_max(pos2(x, hr.bottom() - 29.0), pos2(count_right, hr.bottom() - 5.0));
+    // Keep the taller editorial title's entire logical line separate from
+    // the subtitle, without increasing the header or moving the contact sheet.
+    let count_box = Rect::from_min_max(pos2(x, hr.bottom() - 26.0), pos2(count_right, hr.bottom() - 2.0));
     let label = egui::Label::new(egui::RichText::new(source_count.as_str()).font(Tokens::role(ui, TypeRole::Label)).color(p.muted))
         .truncate()
         .show_tooltip_when_elided(false);
@@ -144,6 +147,19 @@ fn header_button(app: &LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, l
     response
 }
 
+pub(super) fn date_heading(key: &str) -> String {
+    if crate::i18n::language() == crate::i18n::Locale::En
+        && key.len() == 10
+        && lightcraft_catalog::dates::weekday(key).is_some()
+        && let Some(day) = key.get(8..10).and_then(|s| s.parse::<u32>().ok())
+        && let Some(month) = key.get(..7)
+        && let Some((name, year)) = crate::i18n::date_group_label(month, false).rsplit_once(' ')
+    {
+        return format!("{name} {day}, {year}");
+    }
+    crate::i18n::date_group_label(key, false)
+}
+
 pub(super) fn caption_rect(photo: Rect) -> Rect {
     Rect::from_min_max(pos2(photo.left(), photo.bottom() + 2.0), pos2(photo.right(), photo.bottom() + CAPTION_H))
 }
@@ -168,16 +184,19 @@ pub(super) fn paint_caption(app: &LightcraftApp, painter: &egui::Painter, photo:
             _ => "",
         }
     };
-    let status_w = if status.is_empty() { 0.0 } else { p.layout_no_wrap(status.to_owned(), font.clone(), palette.muted).size().x + 8.0 };
+    let status_font = if app.session.catalog.exposure_flag(photo.id) == Flag::Pick { Tokens::get(p.ctx()).semibold(11.0) } else { font.clone() };
+    let status_w = if status.is_empty() { 0.0 } else { p.layout_no_wrap(status.to_owned(), status_font.clone(), palette.muted).size().x + 8.0 };
     // At tiny zoom don't crowd out the filename: the existing image overlay
     // continues to represent the exact mixed/decision marks.
     let status_w = if status_w < rect.width() / 2.0 { status_w } else { 0.0 };
-    let name = widgets::elide_head(name, (rect.width() - status_w).max(0.0), |s| p.layout_no_wrap(s.to_owned(), font.clone(), palette.text).size().x);
     let selected = app.selection_state(photo.id) == lightcraft_engine::SelectionState::Active;
-    p.text(rect.left_center(), Align2::LEFT_CENTER, name, font.clone(), if selected { palette.accent } else { palette.text });
+    let chosen_font = if selected { Tokens::get(p.ctx()).semibold(11.0) } else { font.clone() };
+    let name =
+        widgets::elide_head(name, (rect.width() - status_w).max(0.0), |s| p.layout_no_wrap(s.to_owned(), chosen_font.clone(), palette.text).size().x);
+    p.text(rect.left_center(), Align2::LEFT_CENTER, name, chosen_font, if selected { palette.accent } else { palette.text });
     if status_w > 0.0 {
         let color = if app.session.catalog.exposure_flag(photo.id) == Flag::Pick { palette.accent } else { palette.muted };
-        p.text(rect.right_center(), Align2::RIGHT_CENTER, status, font, color);
+        p.text(rect.right_center(), Align2::RIGHT_CENTER, status, status_font, color);
     }
 }
 
@@ -220,6 +239,9 @@ pub(super) fn resume(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
     let palette = ShellPalette::current(ui.ctx());
     let p = ui.painter().clone();
     p.rect_filled(r, 5.0, palette.selected);
+    if host::live(ui) && !ui.ctx().will_discard() {
+        widgets::register_geometry(ui.ctx(), "grid:resume-card", r);
+    }
     let progress = (total.saturating_sub(to_go)) as f32 / total as f32;
     let button = Rect::from_min_size(pos2(r.right() - 174.0, r.center().y - 18.0), vec2(158.0, 36.0));
     let preview = Rect::from_min_size(pos2(r.left() + 10.0, r.center().y - 30.0), vec2(90.0, 60.0));
@@ -411,15 +433,17 @@ impl Index {
         self.plot = Some(Plot { slots, step, start, end, bins, max });
     }
 }
-pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
     let palette = ShellPalette::current(ui.ctx());
-    ui.painter().rect_filled(r, 0.0, palette.background);
+    // The timeline is footer chrome, not part of the photographic canvas.
+    ui.painter().rect_filled(r, 0.0, palette.chrome);
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, palette.divider));
     let inset = gallery_inset(ui.ctx(), false);
     let controls = Rect::from_min_max(pos2(r.right() - 184.0, r.top()), r.right_bottom());
     crate::panels::bottombar::library_ribbon_controls(app, ui, controls);
-    let area = Rect::from_min_max(pos2(r.left() + inset + 114.0, r.top() + 5.0), pos2(controls.left() - 10.0, r.bottom() - 5.0));
+    let label_width = if ribbon_jump { 161.0 } else { 114.0 };
+    let area = Rect::from_min_max(pos2(r.left() + inset + label_width, r.top() + 5.0), pos2(controls.left() - 10.0, r.bottom() - 5.0));
     if area.width() <= 4.0 || !area.is_positive() {
         return;
     }
@@ -434,7 +458,10 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         SortKey::EditDate => "Edit timeline",
         _ => "Capture timeline",
     };
-    p.text(pos2(r.left() + inset, r.top() + 19.0), Align2::LEFT_CENTER, crate::i18n::tr(title), caption.clone(), palette.text);
+    let text_at = pos2(r.left() + inset, r.top() + if ribbon_jump { 14.0 } else { 19.0 });
+    let title = crate::i18n::tr(title);
+    let title = if ribbon_jump { title.to_uppercase() } else { title.to_owned() };
+    p.text(text_at, Align2::LEFT_CENTER, title, if ribbon_jump { Tokens::get(ui.ctx()).semibold(10.0) } else { caption.clone() }, palette.text);
     if !contact_sheet::unobstructed(app) {
         return;
     }
@@ -442,6 +469,10 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (content_generation, _) = app.session.visible_content_shared();
     if app.session.view_updating() || ids.is_empty() {
         return;
+    }
+    if ribbon_jump {
+        let jump = Rect::from_min_max(pos2(r.left() + inset, r.top() + 4.0), pos2(area.left() - 12.0, r.bottom() - 4.0));
+        date_jump_button(app, ui, jump, generation, &ids, date);
     }
     let current =
         contact_sheet::presented_anchor(app, generation).and_then(|a| month_number(&app.session.catalog.date_group(a.id, date, GroupBy::Month)));
@@ -472,6 +503,12 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         return;
     };
     let label = if i.exposures { "catalog photos" } else { "visible cards" };
+    if ribbon_jump {
+        let first = plot.start.div_euclid(12);
+        let last = plot.end.div_euclid(12);
+        let years = if first == last { first.to_string() } else { format!("{first}–{last}") };
+        p.text(pos2(r.left() + inset, r.top() + 41.0), Align2::LEFT_CENTER, years, editorial_font(23.0), palette.text);
+    }
     let span = plot.end - plot.start + 1;
     let px = area.width() / span as f32;
     let baseline = area.top() + 30.0;
@@ -488,7 +525,7 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if active {
             p.rect_filled(tick.shrink2(vec2(0.0, 1.0)), 2.0, palette.selected);
         }
-        p.rect_filled(bar, 1.0, if active { palette.accent } else { palette.muted });
+        p.rect_filled(bar, 1.0, if active { palette.accent } else { palette.muted.gamma_multiply(0.68) });
         if host::live(ui)
             && let Some(anchor) = b.anchor
         {
@@ -519,6 +556,27 @@ pub(super) fn ribbon(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         p.text(pos2(x, area.bottom()), Align2::LEFT_BOTTOM, year.to_string(), caption.clone(), palette.muted);
     }
     if let Some(anchor) = destination {
+        contact_sheet::queue_destination(app, generation, anchor);
+    }
+}
+
+fn date_jump_button(app: &mut LightcraftApp, ui: &mut egui::Ui, jump: Rect, generation: u64, ids: &Arc<[PhotoId]>, date: SortKey) {
+    if !host::live(ui) || ui.ctx().will_discard() {
+        return;
+    }
+    let response = host::target(
+        ui,
+        ("timeline-date-jump", app.session.library_generation(), app.ui.workstation_revision, generation),
+        jump,
+        host::Target::new(crate::i18n::tr("Jump to date")),
+    );
+    widgets::register_response("grid:jump-date", jump, &response);
+    if response.has_focus() || response.hovered() {
+        let palette = ShellPalette::current(ui.ctx());
+        ui.painter().rect_stroke(jump, 4.0, Stroke::new(1.0, if response.has_focus() { palette.focus } else { palette.divider }), StrokeKind::Inside);
+    }
+    let frame = date_jump::Frame { view: app.ui.view, revision: app.ui.workstation_revision, generation, ids, date };
+    if let Some(anchor) = app.caches.grid.date_jump.show(ui, &response.response, &app.session, frame) {
         contact_sheet::queue_destination(app, generation, anchor);
     }
 }

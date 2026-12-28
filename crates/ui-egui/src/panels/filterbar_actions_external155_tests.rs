@@ -33,15 +33,41 @@ fn filtered(width: f32) -> (Headless, Vec<u64>) {
     (h, all)
 }
 
+/// Wide quiet Library moved the source-account text from the old shell
+/// action row into the actual collection heading. Check the current
+/// painted count and its registered bounds, not a removed redundant button
+/// nor the mere presence of the asynchronous placeholder.
+fn current_filtered_account_painted(h: &Headless) -> bool {
+    // All three filterbar::tests::fixture_in records are Source::Demo.
+    // There is one shown record, three source photographs, and zero distinct
+    // stored original paths. A generated demo scene is not an original file.
+    if crate::panels::topbar::library_reference(&h.app, &h.view.ctx) {
+        let Some(bounds) = crate::control::widget_rect(&h.app, "grid:count") else {
+            return false;
+        };
+        h.view.painted_shapes().iter().any(|shape| {
+            matches!(shape, egui::Shape::Text(text)
+                if text.galley.job.text == "1 shown · 3 photographs · 0 original files in source"
+                    && bounds.contains(text.pos + text.galley.rect.center().to_vec2()))
+        })
+    } else {
+        // The compact/unquiet route still has the actual shell account action.
+        h.app.widgets.iter().any(|(w, _)| w == "account:hidden")
+    }
+}
+
 /// Press and release on separate frames: the SDK must not run the action on press, or run twice on release.
 fn pointer(h: &mut Headless, widget: &str, before_release: impl Fn(&Headless)) {
     // This test exercises press/release semantics, not a pending worker's geometry.
     // The separate asynchronous rect test covers the worker transition itself.
     assert!(
         h.step_until(std::time::Duration::from_secs(20), |h| {
-            h.app.widgets.iter().any(|(w, _)| w == "search:remove:0") && h.app.widgets.iter().any(|(w, _)| w == "account:hidden")
+            h.app.ui.filter_bar && h.app.widgets.iter().any(|(w, _)| w == "search:remove:0") && current_filtered_account_painted(h)
         }),
-        "actual current search and source counts arrive"
+        "actual current search and source counts arrive at width {}; count bounds {:?}, painted account text {:?}",
+        h.view.ctx.content_rect().width(),
+        crate::control::widget_rect(&h.app, "grid:count"),
+        h.view.painted_text().into_iter().filter(|s| s.contains("photographs") || s.contains("original files")).collect::<Vec<_>>()
     );
     let before = response(h, widget);
     let at = h.app.widgets.iter().find(|(id, _)| id == widget).unwrap().1.center();

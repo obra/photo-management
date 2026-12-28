@@ -5,6 +5,7 @@ function Write-FontLicences([string] $Destination, [string] $InterLicence, [stri
   $parts.Add("Teststrip font licences`n")
   $parts.Add([IO.File]::ReadAllText($InterLicence))
   $parts.Add([IO.File]::ReadAllText((Join-Path (Split-Path $InterLicence) "OFL-NotoSerif.txt")))
+  $parts.Add([IO.File]::ReadAllText((Join-Path (Split-Path $InterLicence) "OFL-CormorantGaramond.txt")))
   if ($CraftFontsDir) {
     $manifest = Join-Path $CraftFontsDir 'fonts\manifest.txt'
     $licences = Get-Content -LiteralPath $manifest | ForEach-Object {

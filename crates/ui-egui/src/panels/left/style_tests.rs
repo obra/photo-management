@@ -201,3 +201,99 @@ fn library_people_sidebar_row_runs_existing_view_command() {
     assert!(h.settle(TIMEOUT));
     assert_eq!(h.app.ui.view, crate::state::ViewMode::People);
 }
+
+#[test]
+fn editorial_sidebar_reference_routes_and_clean_header_use_real_input() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("editorial-sidebar-real", 12);
+    let mut app = lib.app();
+    app.ui.right = crate::state::RightPanel::Edit;
+    app.ui.left_panel = true;
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("lens.grid", json!({})).unwrap();
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "source:all").is_some()));
+    let initial = h.app.ui.docking.clone();
+    let rows = ["source:all", "source:recentlyAdded", "source:picks", "source:people", "source:places"];
+    let rects: Vec<_> = rows.iter().map(|id| widget(&h, id)).collect();
+    assert!(rects[0].top() >= 105.0 && rects[0].top() <= 115.0, "first real row starts under the editorial heading, not two dock bars");
+    for pair in rects.windows(2) {
+        assert!((pair[1].center().y - pair[0].center().y - 36.0).abs() < 1.5);
+    }
+    assert!(h.painted_text().iter().any(|t| t == "LIBRARY"));
+    let field = widget(&h, "field:search");
+    assert!(
+        h.view.painted_shapes().iter().any(|shape| matches!(shape,
+            egui::epaint::Shape::Rect(r) if r.rect.intersect(field).area() > field.area()*0.8 && r.corner_radius.nw >= 5
+        )),
+        "the actual search shell is rounded, not a decorative outline"
+    );
+    assert!(!h.painted_text().iter().any(|t| t == "Recently Deleted"), "non-primary sources are on demand in the wide Library");
+    let click = |h: &mut Headless, id: &str| {
+        let reply = h.request("ui.clickWidget", json!({"id":id}), TIMEOUT);
+        assert_eq!(reply["ok"], true, "{id}: {reply}");
+        for _ in 0..3 {
+            h.step();
+        }
+    };
+    click(&mut h, "source:picks");
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::Picks);
+    click(&mut h, "source:all");
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::All);
+    let archive = crate::control::widget_hit(&h.app, "sidebar:archive-health").expect("a real footer action");
+    assert!(archive.interact_rect.top() > 815.0);
+    let tree = h.view.accesskit.as_ref().expect("native AX");
+    let node = &tree.nodes.iter().find(|(id, _)| *id == archive.id.accesskit_id()).unwrap().1;
+    assert_eq!(node.role(), egui::accesskit::Role::Button);
+    assert_eq!(node.label(), Some("Archive health"));
+    click(&mut h, "sidebar:archive-health");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+    h.app.run("view.back", json!({})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.docking, initial);
+    click(&mut h, "sidebarTitle");
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "source:recentlyDeleted"));
+    click(&mut h, "source:recentlyDeleted");
+    assert_eq!(h.app.session.source, lightcraft_engine::LibrarySource::RecentlyDeleted);
+    assert_eq!(h.app.ui.docking, initial, "revealing full routes never reconfigures Develop docks");
+    h.app.run("view.libraryControls", json!({})).unwrap();
+    h.app.session.execute("library.source", &json!({"kind":"all"})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    let before = h.app.ui.left_width;
+    let other_width = h.app.ui.right_width;
+    let edge = widget(&h, "panel:left_panel").right() - 2.0;
+    let reply = h.request("ui.drag", json!({"x":edge,"y":500.0,"toX":edge+45.0,"toY":500.0,"steps":12}), TIMEOUT);
+    assert_eq!(reply["ok"], true, "{reply}");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.app.ui.left_width > before + 35.0, "actual divider transfers to canonical width");
+    assert_eq!(h.app.ui.right_width, other_width);
+    let resized = h.app.ui.docking.clone();
+    assert_eq!(h.request("ui.resize", json!({"width":1100,"height":800}), TIMEOUT)["ok"], true);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "source:recentlyDeleted"));
+    assert_eq!(h.app.ui.docking, resized);
+    assert_eq!(h.request("ui.resize", json!({"width":1440,"height":900}), TIMEOUT)["ok"], true);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.docking, resized);
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "source:recentlyDeleted"));
+    let id = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids":[id],"active":id})).unwrap();
+    h.app.run("workspace.develop", json!({})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.app.run("lens.grid", json!({})).unwrap();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(h.app.ui.docking, resized, "parked editor topology survives route transfer and window resize");
+}

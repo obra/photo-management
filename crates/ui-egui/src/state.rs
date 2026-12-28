@@ -491,6 +491,9 @@ pub struct UiState {
     pub zoom_anim: bool,
     pub before_after: BeforeAfter,
     pub thumb_size: f32,
+    /// Presentation only: bounded center-fill in a wide editorial PhotoGrid.
+    /// Compact PhotoGrid, SquareGrid, second-window overview and Loupe fit originals.
+    pub grid_fill_cards: bool,
     /// Import review thumbnail size in points, independent of the library grid.
     pub import_thumb_size: f32,
     /// Open Edit sections by id.
@@ -1175,6 +1178,7 @@ impl Default for UiState {
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
+            grid_fill_cards: true,
             import_thumb_size: crate::import::THUMB_SIZE_DEFAULT,
             open_sections: vec!["light".into()],
             open_flyouts: vec![],

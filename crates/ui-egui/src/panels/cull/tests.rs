@@ -323,9 +323,101 @@ fn board_pointer_gesture_and_return_same_batch_cannot_commit_yesterdays_row() {
     assert!(outside(&h));
 }
 
+fn check_board_item(h: &Headless, name: &str, ordinal: usize, photo: u64) -> egui::accesskit::NodeId {
+    use egui::accesskit::{Action, Role};
+    let (id, node) = access_node(h, name);
+    let full = format!("Review stack {ordinal} of 13");
+    assert_eq!(node.role(), Role::ListItem);
+    assert!(
+        node.label().is_some_and(|label| {
+            label.contains(&full) && label.contains(&h.app.session.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().file_name)
+        }),
+        "{node:?}"
+    );
+    assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(
+        tree.update().nodes.iter().filter(|(_, n)| n.role() == Role::Group && n.label() == Some(full.as_str())).count(),
+        1,
+        "one actual accessible card group for the logical row"
+    );
+    id
+}
+
+fn check_board_apply(h: &Headless, stop: u32, ordinal: usize) -> egui::accesskit::NodeId {
+    use egui::accesskit::Role;
+    let (id, node) = access_node(h, &format!("cull:board:apply:{stop}"));
+    assert_eq!(node.role(), Role::Button);
+    assert!(node.label().is_some_and(|label| label.contains(&format!("Review stack {ordinal} of 13"))));
+    id
+}
+
+fn assert_accesskit_board_exact_apply(
+    h: &mut Headless,
+    ids: &[lightcraft_catalog::PhotoId],
+    row6: &[u64],
+    f: usize,
+    apply6: egui::accesskit::NodeId,
+) {
+    use egui::accesskit::Action;
+    let row = |h: &Headless, stop: u32| h.app.cull_view.board["rows"].as_array()?.iter().find(|row| row["stop"] == stop).cloned();
+    let ready = |h: &Headless, stop| crate::control::widget_hit(&h.app, &format!("cull:board:apply:{stop}")).is_some_and(|hit| hit.enabled);
+    let all_open = |h: &Headless| ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    let keep = row(h, 6).unwrap()["keep"].as_array().unwrap().clone();
+    if keep.contains(&json!(row6[1 - f])) {
+        let (other, _) = access_node(h, &format!("cull:board:6:{}", row6[1 - f]));
+        access_action(h, Action::Click, other);
+    }
+    assert!(h.step_until(TIMEOUT, |h| ready(h, 6)));
+    assert_eq!(row(h, 6).unwrap()["keep"], json!([row6[f]]));
+    access_action(h, Action::Focus, apply6);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, apply6);
+    access_action(h, Action::Click, apply6);
+    assert!(h.step_until(TIMEOUT, |h| { h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[f])).unwrap().flag == Flag::Pick }));
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[1 - f])).unwrap().flag, Flag::Reject);
+    assert!(ids.iter().filter(|id| !row6.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    key(h, "Backspace");
+    assert!(h.step_until(TIMEOUT, all_open));
+}
+
+fn assert_continuous_board_pointer_apply_and_undo(
+    h: &mut Headless,
+    ids: &[lightcraft_catalog::PhotoId],
+    frames: &[u64],
+    state_before: &serde_json::Value,
+) {
+    let input = |h: &mut Headless, method: &str, args: serde_json::Value| {
+        let r = h.request(method, args, TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let all_open = |h: &Headless| ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    input(h, "ui.clickWidget", json!({"id":"cull:board:apply:0"}));
+    assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[1])).unwrap().flag == Flag::Pick));
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[0])).unwrap().flag, Flag::Reject);
+    assert!(ids.iter().filter(|id| !frames.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    assert_eq!(h.app.cull_view.mode, Mode::Board);
+    assert_eq!(h.app.cull_view.board["firstRow"], 0);
+    key(h, "Backspace");
+    assert!(h.step_until(TIMEOUT, all_open));
+    assert_eq!(h.app.cull_view.mode, Mode::Board, "Undo must not return to Stage");
+    assert_eq!(h.app.cull_view.board["firstRow"], 0);
+    let state_after = h.app.run("cull.state", json!({})).unwrap();
+    for name in ["run", "photo", "place", "scope", "shown"] {
+        assert_eq!(state_before[name], state_after[name]);
+    }
+    // Keyboard navigation can go beyond the former page without changing
+    // flags or sending a stale row Apply. Actual visible row follows focus.
+    for _ in 0..7 {
+        key(h, "Down");
+    }
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["firstRow"].as_u64().is_some_and(|x| x > 0)));
+    assert!(all_open(h));
+}
+
 #[test]
 fn continuous_board_accesskit_uses_absolute_positions_and_stable_exact_focus() {
-    use egui::accesskit::{Action, Role};
+    use egui::accesskit::Action;
     let lib = SyntheticLibrary::with_photos("board-accessible-absolute-focus", 26);
     let mut app = lib.on_disk_app();
     let mut ids = app.session.visible_cloned();
@@ -359,35 +451,10 @@ fn continuous_board_accesskit_uses_absolute_positions_and_stable_exact_focus() {
     let old_keep = row(&h, 6).unwrap()["keep"].as_array().unwrap().clone();
     let f = row6.iter().position(|id| !old_keep.contains(&json!(id))).expect("one frame not yet chosen");
     let sixth_name = format!("cull:board:6:{}", row6[f]);
-    let check_item = |h: &Headless, name: &str, ordinal: usize, photo: u64| {
-        let (id, node) = access_node(h, name);
-        let full = format!("Review stack {ordinal} of 13");
-        assert_eq!(node.role(), Role::ListItem);
-        assert!(
-            node.label().is_some_and(|label| {
-                label.contains(&full) && label.contains(&h.app.session.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().file_name)
-            }),
-            "{node:?}"
-        );
-        assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
-        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
-        assert_eq!(
-            tree.update().nodes.iter().filter(|(_, n)| n.role() == Role::Group && n.label() == Some(full.as_str())).count(),
-            1,
-            "one actual accessible card group for the logical row"
-        );
-        id
-    };
-    let check_apply = |h: &Headless, stop: u32, ordinal: usize| {
-        let (id, node) = access_node(h, &format!("cull:board:apply:{stop}"));
-        assert_eq!(node.role(), Role::Button);
-        assert!(node.label().is_some_and(|label| label.contains(&format!("Review stack {ordinal} of 13"))));
-        id
-    };
-    let tile5 = check_item(&h, &fifth_name, 6, row5[1]);
-    let tile6 = check_item(&h, &sixth_name, 7, row6[f]);
-    let apply5 = check_apply(&h, 5, 6);
-    let apply6 = check_apply(&h, 6, 7);
+    let tile5 = check_board_item(&h, &fifth_name, 6, row5[1]);
+    let tile6 = check_board_item(&h, &sixth_name, 7, row6[f]);
+    let apply5 = check_board_apply(&h, 5, 6);
+    let apply6 = check_board_apply(&h, 6, 7);
     assert_ne!(tile5, tile6);
     assert_ne!(apply5, apply6);
     assert!(!h.painted_text().iter().any(|s| s.contains("Review stack 6 of 13") || s.contains("Review stack 7 of 13")));
@@ -413,8 +480,8 @@ fn continuous_board_accesskit_uses_absolute_positions_and_stable_exact_focus() {
     input(&mut h, "ui.scroll", json!({"dy":-4000.0,"source":"trackpad"}));
     assert!(h.step_until(TIMEOUT, |h| painted(h, 12)));
     let tail = frames(&h, 12);
-    let tail_id = check_item(&h, &format!("cull:board:12:{}", tail[0]), 13, tail[0]);
-    let tail_apply = check_apply(&h, 12, 13);
+    let tail_id = check_board_item(&h, &format!("cull:board:12:{}", tail[0]), 13, tail[0]);
+    let tail_apply = check_board_apply(&h, 12, 13);
     assert!(![tile5, tile6, apply5, apply6].contains(&tail_id));
     assert!(![tile5, tile6, apply5, apply6].contains(&tail_apply));
     assert!(crate::control::widget_hit(&h.app, &sixth_name).is_none());
@@ -430,27 +497,12 @@ fn continuous_board_accesskit_uses_absolute_positions_and_stable_exact_focus() {
     assert!(h.step_until(TIMEOUT, |h| painted(h, 0)));
     input(&mut h, "ui.scroll", json!({"dy":-1260.0,"source":"trackpad"}));
     assert!(h.step_until(TIMEOUT, |h| painted(h, 5) && painted(h, 6)));
-    assert_eq!(check_item(&h, &fifth_name, 6, row5[1]), tile5);
-    assert_eq!(check_item(&h, &sixth_name, 7, row6[f]), tile6);
-    assert_eq!(check_apply(&h, 5, 6), apply5);
-    assert_eq!(check_apply(&h, 6, 7), apply6);
+    assert_eq!(check_board_item(&h, &fifth_name, 6, row5[1]), tile5);
+    assert_eq!(check_board_item(&h, &sixth_name, 7, row6[f]), tile6);
+    assert_eq!(check_board_apply(&h, 5, 6), apply5);
+    assert_eq!(check_board_apply(&h, 6, 7), apply6);
     assert!(all_open(&h));
-    let keep = row(&h, 6).unwrap()["keep"].as_array().unwrap().clone();
-    if keep.contains(&json!(row6[1 - f])) {
-        let (other, _) = access_node(&h, &format!("cull:board:6:{}", row6[1 - f]));
-        access_action(&mut h, Action::Click, other);
-    }
-    assert!(h.step_until(TIMEOUT, |h| ready(h, 6)));
-    assert_eq!(row(&h, 6).unwrap()["keep"], json!([row6[f]]));
-    access_action(&mut h, Action::Focus, apply6);
-    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
-    assert_eq!(tree.update().focus, apply6);
-    access_action(&mut h, Action::Click, apply6);
-    assert!(h.step_until(TIMEOUT, |h| { h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[f])).unwrap().flag == Flag::Pick }));
-    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[1 - f])).unwrap().flag, Flag::Reject);
-    assert!(ids.iter().filter(|id| !row6.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
-    key(&mut h, "Backspace");
-    assert!(h.step_until(TIMEOUT, all_open));
+    assert_accesskit_board_exact_apply(&mut h, &ids, &row6, f, apply6);
 }
 
 #[test]
@@ -490,6 +542,13 @@ fn actual_continuous_board_scroll_preserves_draft_and_only_applies_a_fully_visib
     let ready = |h: &Headless| crate::control::widget_hit(&h.app, "cull:board:apply:0").is_some_and(|hit| hit.enabled);
     assert!(h.step_until(TIMEOUT, ready));
     let view = crate::control::widget_rect(&h.app, "cull:board:scroll").expect("real continuous viewport");
+    let apply_rect = crate::control::widget_rect(&h.app, "cull:board:apply:0").expect("row-local action");
+    let first_tile = crate::control::widget_rect(&h.app, &format!("cull:board:0:{}", frames[0])).expect("first visible photo");
+    let second_tile = crate::control::widget_rect(&h.app, &format!("cull:board:0:{}", frames[1])).expect("second visible photo");
+    let contact_strip = apply_rect.union(first_tile).union(second_tile);
+    assert!((contact_strip.center().x - view.center().x).abs() <= 24.0, "sparse group should be centered: {contact_strip:?} in {view:?}");
+    assert!(contact_strip.width() <= view.width() * 0.7, "no full-width sparse group");
+    assert!(first_tile.height() >= 210.0 && second_tile.height() >= 210.0, "decision-size thumbnails, not a mostly-empty card");
     let at = view.center();
     let input = |h: &mut Headless, method: &str, args: serde_json::Value| {
         let r = h.request(method, args, TIMEOUT);
@@ -517,27 +576,7 @@ fn actual_continuous_board_scroll_preserves_draft_and_only_applies_a_fully_visib
     assert_ne!(h.app.cull_view.board["window"], first["window"]);
     assert_eq!(row0(&h).unwrap()["keep"], json!([frames[1]]));
     assert!(all_open(&h));
-    input(&mut h, "ui.clickWidget", json!({"id":"cull:board:apply:0"}));
-    assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[1])).unwrap().flag == Flag::Pick));
-    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[0])).unwrap().flag, Flag::Reject);
-    assert!(ids.iter().filter(|id| !frames.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
-    assert_eq!(h.app.cull_view.mode, Mode::Board);
-    assert_eq!(h.app.cull_view.board["firstRow"], 0);
-    key(&mut h, "Backspace");
-    assert!(h.step_until(TIMEOUT, all_open));
-    assert_eq!(h.app.cull_view.mode, Mode::Board, "Undo must not return to Stage");
-    assert_eq!(h.app.cull_view.board["firstRow"], 0);
-    let state_after = h.app.run("cull.state", json!({})).unwrap();
-    for name in ["run", "photo", "place", "scope", "shown"] {
-        assert_eq!(state_before[name], state_after[name]);
-    }
-    // Keyboard navigation can go beyond the former page without changing
-    // flags or sending a stale row Apply. Actual visible row follows focus.
-    for _ in 0..7 {
-        key(&mut h, "Down");
-    }
-    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["firstRow"].as_u64().is_some_and(|x| x > 0)));
-    assert!(all_open(&h));
+    assert_continuous_board_pointer_apply_and_undo(&mut h, &ids, &frames, &state_before);
 }
 
 #[test]

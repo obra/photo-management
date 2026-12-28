@@ -1570,8 +1570,20 @@ fn source_account_counts_distinct_catalog_original_paths_not_virtual_copies() {
     assert_eq!(initial["photos"], 2);
     assert_eq!(initial["companionsFolded"], 1);
     assert_eq!(initial["originalFiles"], 2);
+    // Direct fixture insertion, unlike import, does not establish a
+    // selection. Create the copy through the enabled real command on the
+    // exact shown RAW lead, not on an implicitly selected unrelated photo.
+    let selected = s.execute("library.select", &json!({"ids":[raw.0],"active":raw.0})).unwrap();
+    assert_eq!(selected["selected"], 1);
+    assert_eq!(s.selection.ids.as_slice(), &[raw]);
+    assert_eq!(s.selection.active, Some(raw));
     let copy = s.execute("photo.virtualCopy", &json!({"ids":[raw.0]})).unwrap();
-    assert!(copy["ids"][0].as_u64().is_some());
+    assert_eq!(copy["ids"].as_array().unwrap().len(), 1);
+    let copy_id = PhotoId(copy["ids"][0].as_u64().unwrap());
+    assert_ne!(copy_id, raw);
+    let virtual_copy = s.catalog.photo(copy_id).unwrap();
+    assert_eq!(virtual_copy.copy_of, Some(raw));
+    assert_eq!(virtual_copy.library_file(), Some("/pair/frame.NEF"));
     let account = s.execute("library.account", &json!({})).unwrap();
     assert_eq!(account["photos"], 3);
     assert_eq!(account["originalFiles"], 2, "the virtual copy shares the same stored path");

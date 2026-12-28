@@ -74,6 +74,37 @@ fn window_stops(board: &Board) -> Vec<u32> {
     board.rows().iter().map(|row| row.stop).collect()
 }
 
+fn assert_window_retains_drafts(board: &mut Board, run: &mut Run) {
+    let before = *run.counts();
+    assert!(board.point_at(61));
+    board.keep_only(run);
+    assert_eq!(board.rows()[5].keep, [60, 61]);
+    assert!(board.rows()[5].chosen);
+    assert!(board.plan_visible_row(run, 5).is_none(), "unread row is never ready");
+    board.on_screen(run, 5);
+    assert!(board.plan_visible_row(run, 5).is_some());
+
+    // Scroll across the former six-row boundary, choose another draft, and
+    // return. The old row must not count as a currently presented row.
+    assert!(board.set_window(run, 12, 6));
+    assert_eq!(board.window_start(), Some(12));
+    assert_eq!(window_stops(board), [12, 13, 14, 15, 16, 17]);
+    assert!(!board.point_at(61));
+    assert!(board.plan_visible_row(run, 5).is_none());
+    assert!(board.point_at(131));
+    board.keep_only(run);
+    assert!(board.set_window(run, 0, 6));
+    assert_eq!(window_stops(board), [0, 1, 2, 3, 4, 5]);
+    let row = &board.rows()[5];
+    assert!(row.chosen && !row.on_screen);
+    assert_eq!(row.keep, [60, 61], "the exact user's draft survives navigation");
+    assert!(board.plan_visible_row(run, 5).is_none());
+    assert_eq!(run.counts().picked, before.picked);
+    assert_eq!(run.counts().rejected, before.rejected);
+    assert_eq!(run.mark(61), Some(Mark::None));
+    assert_eq!(run.mark(131), Some(Mark::None));
+}
+
 #[test]
 fn continuous_window_retains_exact_drafts_and_requires_current_row_presentation() {
     let mut run = run_of(&[3; 20]);
@@ -84,34 +115,7 @@ fn continuous_window_retains_exact_drafts_and_requires_current_row_presentation(
     assert_eq!(board.window_start(), Some(0));
     assert_eq!(board.stacks(), 20);
     assert_eq!(window_stops(&board), [0, 1, 2, 3, 4, 5]);
-    let before = *run.counts();
-    assert!(board.point_at(61));
-    board.keep_only(&run);
-    assert_eq!(board.rows()[5].keep, [60, 61]);
-    assert!(board.rows()[5].chosen);
-    assert!(board.plan_visible_row(&run, 5).is_none(), "unread row is never ready");
-    board.on_screen(&mut run, 5);
-    assert!(board.plan_visible_row(&run, 5).is_some());
-
-    // Scroll across the former six-row boundary, choose another draft, and
-    // return. The old row must not count as a currently presented row.
-    assert!(board.set_window(&run, 12, 6));
-    assert_eq!(board.window_start(), Some(12));
-    assert_eq!(window_stops(&board), [12, 13, 14, 15, 16, 17]);
-    assert!(!board.point_at(61));
-    assert!(board.plan_visible_row(&run, 5).is_none());
-    assert!(board.point_at(131));
-    board.keep_only(&run);
-    assert!(board.set_window(&run, 0, 6));
-    assert_eq!(window_stops(&board), [0, 1, 2, 3, 4, 5]);
-    let row = &board.rows()[5];
-    assert!(row.chosen && !row.on_screen);
-    assert_eq!(row.keep, [60, 61], "the exact user's draft survives navigation");
-    assert!(board.plan_visible_row(&run, 5).is_none());
-    assert_eq!(run.counts().picked, before.picked);
-    assert_eq!(run.counts().rejected, before.rejected);
-    assert_eq!(run.mark(61), Some(Mark::None));
-    assert_eq!(run.mark(131), Some(Mark::None));
+    assert_window_retains_drafts(&mut board, &mut run);
 
     board.on_screen(&mut run, 5);
     // Reading the same logical viewport again is not scrolling. Its

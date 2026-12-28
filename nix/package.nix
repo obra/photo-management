@@ -178,7 +178,7 @@ rustPlatform.buildRustPackage {
     doc=$out/share/doc/teststrip
     install -Dm644 -t "$doc" \
       README.md LICENSE-MIT LICENSE-APACHE NOTICE \
-      assets/ATTRIBUTION.md assets/fonts/OFL-Inter.txt assets/fonts/OFL-NotoSerif.txt
+      assets/ATTRIBUTION.md assets/fonts/OFL-Inter.txt assets/fonts/OFL-NotoSerif.txt assets/fonts/OFL-CormorantGaramond.txt
   ''
   + lib.optionalString (craft-fonts != null) ''
     for lic in ${toString craft-fonts}/fonts/*/OFL.txt; do

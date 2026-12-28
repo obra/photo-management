@@ -654,6 +654,7 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     }
     let mut pick: Option<(&'static str, serde_json::Value)> = None;
     let mut view = None;
+    let mut framing = None;
     Menu::new(crate::i18n::tr("View")).id_salt("view-options-menu").opened_by(opener, Trigger::Click).show(ui, |ui, _| {
         let editing = app.ui.editor_task();
         for &(id, _, mode, label, command) in VIEW_MODES.iter().filter(|(_, _, mode, _, _)| !editing || !mode.is_grid()) {
@@ -662,6 +663,16 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
             let out = row.show(ui);
             if !measuring(ui) && enabled && out.ran {
                 view = Some(command);
+            }
+        }
+        if !editing && app.ui.view == ViewMode::PhotoGrid {
+            Divider::horizontal().show(ui);
+            MenuItem::heading(crate::i18n::tr("Wide contact sheet")).show(ui);
+            if sort_choice(ui, "grid:framing-fit", "Fit photos (show full frame)", !app.ui.grid_fill_cards, enabled) {
+                framing = Some(false);
+            }
+            if sort_choice(ui, "grid:framing-fill", "Fill cards (cropped previews)", app.ui.grid_fill_cards, enabled) {
+                framing = Some(true);
             }
         }
         Divider::horizontal().show(ui);
@@ -682,6 +693,10 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
     });
     if let Some(command) = view {
         local_view(app, command);
+    }
+    if let Some(fill) = framing {
+        crate::panels::grid::set_fill_cards(app, fill);
+        ui.ctx().request_repaint();
     }
     if let Some((command, params)) = pick
         && !crate::shell_nav::navigation_blocked(app, command)

@@ -119,6 +119,7 @@ pub(super) struct GridFrame<'a> {
     pub(super) generation: u64,
     pub(super) ids: Arc<[PhotoId]>,
     pub(super) square: bool,
+    pub(super) style: super::GalleryStyle,
     pub(super) target: f32,
     pub(super) date: Option<SortKey>,
     pub(super) by: GroupBy,
@@ -149,7 +150,7 @@ impl VirtualGrid {
     }
 
     pub(super) fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, frame: GridFrame<'_>) {
-        let GridFrame { generation, ids, square, target, date, by, pages } = frame;
+        let GridFrame { generation, ids, square, style, target, date, by, pages } = frame;
         let library = app.session.library_generation();
         if self.library != library {
             *self = Self::default();
@@ -164,7 +165,7 @@ impl VirtualGrid {
         let h = f64::from(area.height().max(1.0));
         let inset = super::gallery_inset(ui.ctx(), square);
         let width = (area.width() - 2.0 * inset).max(1.0);
-        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by, inset: inset.to_bits() };
+        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by, inset: inset.to_bits(), style };
         let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
         let rebuild = self.sections.as_ref().is_none_or(|s| s.key != key);
         let mut sections = if rebuild {
@@ -293,7 +294,7 @@ impl VirtualGrid {
                     crate::contact_sheet::record_cell(app, id, at, y, painted);
                     visible.insert(id);
                     let stack = app.session.catalog.stack_of(id).map(|st| (st.id, st.position(id).unwrap_or(0)));
-                    cell(app, &mut child, id, r, CellView { square, onscreen, ppp, stack });
+                    cell(app, &mut child, id, r, CellView { square, style, onscreen, ppp, stack });
                 }
             }
             for (run, rect) in m.runs.iter().zip(&m.layout.headers) {
@@ -619,6 +620,10 @@ mod tests {
     use std::time::Duration;
 
     fn fixture(n: u64) -> Headless {
+        fixture_with_widths(n, [1200, 400, 3200])
+    }
+
+    fn fixture_with_widths(n: u64, widths: [u32; 3]) -> Headless {
         let mut s = lightcraft_engine::Session::new();
         let ops = (1..=n)
             .map(|i| {
@@ -628,7 +633,7 @@ mod tests {
                     Source::File { path: format!("/teststrip-synthetic-grid/{name}") },
                     &name,
                     "JPEG",
-                    [1200, 400, 3200][i as usize % 3],
+                    widths[i as usize % 3],
                     800,
                     "2026-01-01T00:00:00",
                 );
@@ -839,14 +844,28 @@ mod tests {
             assert!(after.is_positive(), "the gallery must remain visible");
             let hit = crate::control::widget_hit(&h.app, "grid:resume").expect("genuine compatible source Resume");
             assert!(hit.enabled && hit.interact_rect.is_positive(), "Resume is a real enabled control");
+            // The virtual scroll rect excludes its 76pt rail. Resume spans the
+            // whole gallery body *above* both photos and rail.
+            let card = crate::control::widget_rect(&h.app, "grid:resume-card").expect("painted Resume card");
+            let inset = super::super::gallery_inset(&h.view.ctx, false);
+            let row = card.expand2(vec2(inset, 4.0));
             assert!(
-                hit.interact_rect.left() >= before.left() - 1.0
-                    && hit.interact_rect.right() <= before.right() + 1.0
-                    && hit.interact_rect.top() >= before.top() - 1.0
-                    && hit.interact_rect.bottom() <= after.top() + 1.0,
-                "Resume must occupy only the new row and cannot overlap the gallery: {hit:?}"
+                (row.left() - before.left()).abs() <= 1.0
+                    && (row.right() - (before.right() + RAIL)).abs() <= 1.0
+                    && (row.height() - 82.0).abs() <= 1.0
+                    && (row.top() - before.top()).abs() <= 1.0
+                    && row.bottom() <= after.top() + 1.0,
+                "Resume must occupy only the new row above photos and rail: before={before:?}, row={row:?}, after={after:?}"
             );
-            assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "Resume is unclipped");
+            let painted_button = crate::control::widget_rect(&h.app, "grid:resume").expect("painted Resume button");
+            assert!(
+                (painted_button.size() - vec2(158.0, 36.0)).length() <= 1.0
+                    && card.contains_rect(painted_button)
+                    && (painted_button.min - hit.interact_rect.min).length() <= 1.0
+                    && (painted_button.max - hit.interact_rect.max).length() <= 1.0,
+                "Resume must be wholly inside its card and unclipped: card={card:?}, button={painted_button:?}, hit={hit:?}"
+            );
+            assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "Resume is visible");
         } else {
             assert!(crate::control::widget_hit(&h.app, "grid:resume").is_none(), "SquareGrid has no Resume row");
             assert!((after.min - before.min).length() <= 1.0 && (after.max - before.max).length() <= 1.0, "same window and grid geometry");
@@ -913,6 +932,41 @@ mod tests {
         assert!((after.1 - before.1).abs() <= 1.0, "return displaced anchor {before:?} → {after:?}");
         assert!(!review_grid_contains(&h, active), "return cannot follow the offscreen selection");
         assert_review_anchor_stays_idle(&mut h, &ids, before);
+    }
+
+    #[test]
+    fn changing_the_real_framing_menu_keeps_the_exact_virtual_photo_anchor_and_selection() {
+        let t = Duration::from_secs(30);
+        let mut h = fixture_with_widths(5000, [1280, 1440, 3200]);
+        h.size = vec2(1440.0, 900.0);
+        let r = h.request("ui.set", json!({"thumbSize":480.0,"leftPanel":false,"right":"none"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, ViewMode::PhotoGrid);
+        let (_, ids) = h.app.session.visible_layout_shared();
+        let active = ids[ids.len() / 2];
+        let r = h.request("engine.execute", json!({"command":"library.select","params":{"ids":[active.0],"active":active.0}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, ViewMode::PhotoGrid);
+        scroll_review_grid_away(&mut h, t, ViewMode::PhotoGrid, active);
+        let (generation, _) = h.app.session.visible_layout_shared();
+        assert!(h.step_until(t, |h| crate::contact_sheet::presented_anchor(&h.app, generation).is_some()));
+        let anchor = crate::contact_sheet::presented_anchor(&h.app, generation).unwrap();
+        let prior = cell(&h, anchor.id).expect("actual painted anchor");
+        assert!(prior.intersect(review_grid_clip(&h)).is_positive());
+        let offset = prior.top() - review_grid_clip(&h).top();
+        let selection = h.app.session.selection.clone();
+        let marks = review_marks(&h);
+        let r = h.request("ui.clickWidget", json!({"id":"icon:viewOptions"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let r = h.request("ui.clickWidget", json!({"id":"grid:framing-fit"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        settle_review_grid(&mut h, t, ViewMode::PhotoGrid);
+        let after = cell(&h, anchor.id).expect("fit retains the exact painted anchor, not offscreen active");
+        assert!(after.intersect(review_grid_clip(&h)).is_positive());
+        assert!((after.top() - review_grid_clip(&h).top() - offset).abs() <= 1.0);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(review_marks(&h), marks);
+        assert!(!review_grid_contains(&h, active));
     }
 
     #[test]

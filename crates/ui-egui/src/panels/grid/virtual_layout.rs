@@ -5,7 +5,7 @@ use egui::Rect;
 use lightcraft_catalog::{Catalog, DateRun, GroupBy, PhotoId, SortKey};
 use std::sync::Arc;
 
-use super::{GridLayout, GridStats, gallery_gap, layout, shape_of};
+use super::{GridLayout, GridStats, gallery_gap, shape_of};
 
 /// One row cannot wrap across a virtual section boundary. 256 bounds the maximum
 /// work on a new section even for a million-photo day or an undated list.
@@ -21,6 +21,7 @@ pub(super) struct LayoutKey {
     pub date: Option<SortKey>,
     pub by: GroupBy,
     pub inset: u32,
+    pub style: super::GalleryStyle,
 }
 
 #[derive(Clone)]
@@ -114,13 +115,14 @@ impl Sections {
         }
         let spans: Vec<_> = runs.iter().map(|r| (r.start, r.count)).collect();
         let measured = Arc::new(Measured {
-            layout: layout(
+            layout: super::layout_with_style(
                 &aspects,
                 &spans,
                 f32::from_bits(self.key.width),
                 f32::from_bits(self.key.target),
                 self.key.square,
                 f32::from_bits(self.key.inset),
+                self.key.style,
             ),
             runs,
         });
@@ -199,6 +201,7 @@ mod tests {
             date: None,
             by: GroupBy::None,
             inset: 4.0f32.to_bits(),
+            style: super::super::GalleryStyle::Natural,
         };
         let mut sections = Sections::new(key, ids);
         let mut stats = GridStats::default();
@@ -226,6 +229,7 @@ mod tests {
             date: None,
             by: GroupBy::None,
             inset: 4.0f32.to_bits(),
+            style: super::super::GalleryStyle::Natural,
         };
         let mut sections = Sections::new(key, ids);
         assert!(sections.total() > f64::from(1u32 << 24));

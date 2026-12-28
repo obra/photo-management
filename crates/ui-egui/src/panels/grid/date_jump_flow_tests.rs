@@ -135,6 +135,34 @@ fn enter_and_return(h: &mut Headless, view: ViewMode, selection: &lightcraft_eng
     review
 }
 
+fn assert_date_picker_location(h: &Headless, view: ViewMode, size: [f32; 2], before_viewport: Rect) {
+    let jump = crate::control::widget_rect(&h.app, JUMP).expect("real exact-date destination");
+    if view == ViewMode::PhotoGrid && size[0] >= 1240.0 {
+        assert!(
+            jump.is_positive() && jump.top() >= before_viewport.bottom() - 1.0 && jump.bottom() <= size[1],
+            "wide calendar is the actual footer timeline label"
+        );
+    } else {
+        assert!(jump.is_positive() && jump.bottom() <= before_viewport.top() + 1.0, "compact calendar stays in existing header");
+    }
+}
+
+fn assert_returned_date_geometry(h: &Headless, view: ViewMode, before_viewport: Rect, target: PhotoId, active: PhotoId, jump_y: f32) {
+    let returned = onscreen(h, target).expect("Review return preserves the actual newly accepted date destination");
+    assert!((returned.top() - viewport(h).top() - jump_y).abs() <= 1.0, "Review return displaced the date anchor");
+    assert!(onscreen(h, active).is_none(), "Review return must not follow the active photo");
+    if view == ViewMode::PhotoGrid {
+        // A genuine resume card now occupies the 82pt body row. The
+        // accepted date anchor is unchanged relative to the real viewport.
+        let returned_viewport = viewport(h);
+        assert!((returned_viewport.top() - before_viewport.top() - 82.0).abs() <= 6.0);
+        assert!((returned_viewport.max - before_viewport.max).length() <= 1.0);
+        assert!(crate::control::widget_hit(&h.app, "grid:resume").is_some());
+    } else {
+        same_viewport(before_viewport, viewport(h));
+    }
+}
+
 fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let (_lib, mut h, ids) = fixture(tag, view, size);
     let without_date = viewport(&h);
@@ -165,8 +193,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let before_viewport = viewport(&h);
     same_viewport(without_date, before_viewport);
     let initial_scroll = h.app.grid_scroll.expect("small grid scroll");
-    let header = crate::control::widget_rect(&h.app, JUMP).expect("date destination in existing header");
-    assert!(header.is_positive() && header.bottom() <= before_viewport.top() + 1.0, "control must be outside photo viewport");
+    assert_date_picker_location(&h, view, size, before_viewport);
     click(&mut h, JUMP);
     // This fixture has one year, so direct month choices can be shown
     // without a first year-expansion interaction.
@@ -192,19 +219,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     assert!((idle.top() - viewport(&h).top() - jump_y).abs() <= 1.0);
 
     let review = enter_and_return(&mut h, view, &selection);
-    let returned = onscreen(&h, target).expect("Review return preserves the actual newly accepted date destination");
-    assert!((returned.top() - viewport(&h).top() - jump_y).abs() <= 1.0, "Review return displaced the date anchor");
-    assert!(onscreen(&h, active).is_none(), "Review return must not follow the active photo");
-    if view == ViewMode::PhotoGrid {
-        // A genuine resume card now occupies the 82pt body row. The
-        // accepted date anchor is unchanged relative to the real viewport.
-        let returned_viewport = viewport(&h);
-        assert!((returned_viewport.top() - before_viewport.top() - 82.0).abs() <= 6.0);
-        assert!((returned_viewport.max - before_viewport.max).length() <= 1.0);
-        assert!(crate::control::widget_hit(&h.app, "grid:resume").is_some());
-    } else {
-        same_viewport(before_viewport, viewport(&h));
-    }
+    assert_returned_date_geometry(&h, view, before_viewport, target, active, jump_y);
     same_library(&before, &library_state(&mut h));
     assert_eq!(h.app.session.selection, selection);
     assert_eq!(h.app.session.visible_cloned(), visible);

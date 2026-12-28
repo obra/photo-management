@@ -988,8 +988,19 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
     assert!(error.contains("no subfolders"), "{error}");
 
-    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
+    // A footer action likewise must not borrow the selected folder's command authority.
     use craft::ui::runtime::focus;
+    if let Some((_, hit)) = h.app.widget_hits.iter().find(|(id, _)| id == "sidebar:archive-health") {
+        let id = hit.id;
+        focus::request(&h.view.ctx, focus::FocusTarget::Id(id));
+        frames(&mut h);
+        assert!(focus::is_focused(&h.view.ctx, id), "Archive health holds focus");
+        let response = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+        assert_eq!(response["ok"], false, "the Archive control is not a folder: {response}");
+        assert!(has(&h, "source:libfolder:/2025/01/RAW"), "Archive focus must leave /2025 expanded");
+    }
+
+    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
     for button in ["icon:albumNew", "icon:keywordNew"] {
         let id = h.app.widget_hits.iter().find(|(id, _)| id == button).unwrap().1.id;
         focus::request(&h.view.ctx, focus::FocusTarget::Id(id));

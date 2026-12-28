@@ -52,7 +52,7 @@ impl Viewport {
     fn geometry(&mut self, area: Rect, shell_size: egui::Vec2) {
         if self.area != Some(area) || self.shell_size != Some(shell_size) {
             self.invalidate();
-            let stride = if area.width() >= 730.0 { WIDE_STRIDE } else { NARROW_STRIDE };
+            let stride = if area.width() - 16.0 >= WIDE_STRIP { WIDE_STRIDE } else { NARROW_STRIDE };
             self.scroll = self.scroll / self.stride * stride;
             self.stride = stride;
             self.height = f64::from(area.height().max(1.0));
@@ -227,7 +227,7 @@ fn ready(app: &LightcraftApp, row: &Value) -> bool {
 
 /// The existing decision and a board keep are distinct things. A prior pick
 /// is protected by the engine; a prior reject may have been explicitly chosen
-/// for a new keep, but is still a reject until the page commits.
+/// for a new keep, but is still a reject until the row commits.
 fn tile_status(actual: Option<Mark>, selected: bool, proposed: bool, chosen: bool) -> (&'static str, &'static str) {
     match actual {
         Some(Mark::Pick) => ("Picked", "Already picked · protected"),
@@ -242,7 +242,15 @@ fn tile_status(actual: Option<Mark>, selected: bool, proposed: bool, chosen: boo
 
 const GAP: f32 = 8.0;
 const MIN_HEIGHT: f32 = 118.0;
-const MAX_HEIGHT: f32 = 174.0;
+const MAX_HEIGHT: f32 = 198.0;
+const COMPACT_MAX_HEIGHT: f32 = 174.0;
+const STRIP_METADATA: f32 = 170.0;
+const STRIP_GUTTER: f32 = 14.0;
+// Child placement/size is rounded by egui before interaction and painting.
+// Give the real subclip a little physical slack inside the logical row,
+// never a tolerance in the completed-row containment check.
+const STRIP_PAINT_PAD: f32 = 2.0;
+const WIDE_STRIP: f32 = 730.0;
 
 #[derive(Debug)]
 struct ContactSheet {
@@ -264,6 +272,10 @@ fn tile_width(aspect: f32, height: f32) -> f32 {
 /// otherwise show a contiguous window around the keyboard cursor. A window
 /// is never treated as a fully presented row.
 fn contact_sheet(aspects: &[f32], available: f32, cursor: usize) -> ContactSheet {
+    contact_sheet_at_height(aspects, available, cursor, MAX_HEIGHT)
+}
+
+fn contact_sheet_at_height(aspects: &[f32], available: f32, cursor: usize, maximum: f32) -> ContactSheet {
     let measure = |span: &[f32], h: f32| span.iter().map(|&a| tile_width(a, h)).sum::<f32>() + GAP * span.len().saturating_sub(1) as f32;
     let mut start = 0;
     let mut end = aspects.len();
@@ -289,7 +301,7 @@ fn contact_sheet(aspects: &[f32], available: f32, cursor: usize) -> ContactSheet
     }
     let span = &aspects[start..end];
     let mut low = MIN_HEIGHT;
-    let mut high = MAX_HEIGHT;
+    let mut high = maximum;
     for _ in 0..10 {
         let mid = (low + high) * 0.5;
         if measure(span, mid) <= available {
@@ -300,6 +312,33 @@ fn contact_sheet(aspects: &[f32], available: f32, cursor: usize) -> ContactSheet
     }
     ContactSheet { start, widths: span.iter().map(|&a| tile_width(a, low)).collect(), height: low }
 }
+/// A row paints only its actual content span. Sparse groups do not occupy
+/// the whole desktop with a large decorative card. The fixed logical slot
+/// still governs clipping and completed-paint authority.
+struct StripLayout {
+    left: f32,
+    content_width: f32,
+    wide: bool,
+    sheet: ContactSheet,
+}
+
+fn strip_paint_clip(row_clip: Rect, child: Rect) -> Rect {
+    row_clip.intersect(child.expand(STRIP_PAINT_PAD))
+}
+
+fn strip_layout(aspects: &[f32], available: f32, cursor: usize) -> StripLayout {
+    let available = available.max(0.0);
+    let wide = available >= WIDE_STRIP;
+    let sheet = if wide {
+        contact_sheet(aspects, available - STRIP_METADATA - STRIP_GUTTER, cursor)
+    } else {
+        contact_sheet_at_height(aspects, available, cursor, COMPACT_MAX_HEIGHT)
+    };
+    let pictures = sheet.widths.iter().sum::<f32>() + GAP * sheet.widths.len().saturating_sub(1) as f32;
+    let content_width = if wide { STRIP_METADATA + STRIP_GUTTER + pictures.max(230.0) } else { pictures.max(280.0) }.min(available);
+    StripLayout { left: (available - content_width) * 0.5, content_width, wide, sheet }
+}
+
 pub(super) fn open(app: &mut LightcraftApp) {
     let p = contextual(app, json!({}));
     if let Some(reply) = command(app, "cull.boardWindow", p) {
@@ -631,21 +670,23 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui) {
 fn oversized_row(app: &mut LightcraftApp, ui: &mut Ui, stop: u64, total: u64, row_index: usize, position: &str) {
     let t = Tokens::get(ui.ctx());
     let active = app.cull_view.board_cursor.0 == row_index;
-    egui::Frame::NONE
-        .fill(t.chrome)
-        .stroke(Stroke::new(1.0, if active { t.ring_selected } else { t.divider }))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(16.0).strong().color(t.text));
-            ui.label(RichText::new(format!("{total} {}", tr("frames in frozen stack"))).color(t.text_dim));
-            ui.label(tr("Open the stack to review its frames."));
-            let tip = "Inspect the entire stack (G)";
-            if control_named(ui, &format!("cull:board:open:{stop}"), "Open stack", tip, true, false, &format!("{position} · {}", tr(tip))) {
-                open_oversized_stack(app, stop);
-            }
-        });
+    let available = ui.max_rect().shrink2(vec2(8.0, 6.0));
+    let width = available.width().min(460.0);
+    let strip = Rect::from_min_size(egui::pos2(available.center().x - width * 0.5, available.top()), vec2(width, available.height()));
+    let mut body = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id().with("large-stack-summary")).max_rect(strip));
+    body.set_clip_rect(ui.clip_rect().intersect(strip));
+    body.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(16.0).strong().color(t.text));
+    body.label(RichText::new(format!("{total} {}", tr("frames in frozen stack"))).color(t.text_dim));
+    let tip = "Inspect the entire stack (G)";
+    if control_named(&mut body, &format!("cull:board:open:{stop}"), "Open stack", tip, true, false, &format!("{position} · {}", tr(tip))) {
+        open_oversized_stack(app, stop);
+    }
+    // Navigation summary, never a partial decision strip.
+    body.painter().hline(
+        strip.left()..=strip.right(),
+        body.min_rect().bottom() + 6.0,
+        Stroke::new(1.0, if active { t.ring_selected } else { t.divider }),
+    );
 }
 
 fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize, full_row: bool, position: &str) {
@@ -674,166 +715,153 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
         .collect();
     let mut all = false;
     let mut apply = false;
-    let card = egui::Frame::NONE
-        .fill(t.chrome)
-        .stroke(Stroke::new(1.0, if active { t.ring_selected } else { t.divider }))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.push_id(("board-row", stop), |ui| {
-                let wide = ui.available_width() >= 700.0;
-                let mut info = |app: &mut LightcraftApp, ui: &mut Ui| {
-                    ui.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(16.0).strong().color(t.text));
-                    if let (Some(first), Some(last)) = (names.first(), names.last()) {
-                        let name = if first == last { first.clone() } else { format!("{first} – {last}") };
-                        ui.add(egui::Label::new(RichText::new(&name).size(12.0).color(t.text_label)).truncate())
-                            .on_hover_text(format!("{}: {name}", tr("Capture order")));
-                    }
-                    ui.label(RichText::new(format!("{} {} · {} {}", ids.len(), tr("shown"), kept.len(), tr("keeps"))).size(13.0).color(t.text_dim));
-                    if seen_count < ids.len() {
-                        ui.label(RichText::new(tr("Review all frames")).size(12.0).color(t.text_dim)).on_hover_text(format!(
-                            "{} / {} {}",
-                            seen_count,
-                            ids.len(),
-                            tr("decision pictures seen")
-                        ));
-                    }
-                    if hidden > 0 {
-                        ui.label(RichText::new(format!("{hidden} {}", tr("hidden · left alone"))).size(12.0).color(t.caution));
-                    }
-                    let tip = "Keep selected; reject other eligible undecided frames. Hidden and protected files stay unchanged. Return applies the focused row.";
-                    if control_named(
-                        ui,
-                        &format!("cull:board:apply:{stop}"),
-                        "Keep + reject",
-                        tip,
-                        full_row && ready(app, row),
-                        true,
-                        &format!("{position} · {}", tr(tip)),
-                    ) {
-                        apply = true;
-                    }
-                    let tip = "Inspect the entire stack (G)";
-                    if control_named(
-                        ui,
-                        &format!("cull:board:open:{stop}"),
-                        "Open stack",
-                        tip,
-                        !ids.is_empty(),
-                        false,
-                        &format!("{position} · {}", tr(tip)),
-                    ) {
-                        let at = if active { current.min(ids.len().saturating_sub(1)) } else { 0 };
-                        if let Some(id) = ids.get(at) {
-                            open_stack(app, *id);
-                        }
-                    }
-                };
-                let mut pictures = |app: &mut LightcraftApp, ui: &mut Ui| {
-                    let sheet = contact_sheet(&aspects, ui.available_width(), if active { current } else { 0 });
-                    all = sheet.complete(ids.len());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = GAP;
-                        for (offset, &width) in sheet.widths.iter().enumerate() {
-                            let f = sheet.start + offset;
-                            let id = ids[f];
-                            let selected = kept.contains(&id);
-                            let focus = app.cull_view.board_cursor == (row_index, f);
-                            let (rect, _) = ui.allocate_exact_size(vec2(width, sheet.height + 24.0), egui::Sense::hover());
-                            // Horizontal contact-sheet windows also move:
-                            // never recycle a position-based id for another photo.
-                            let response = ui.interact(rect, ui.scope_id().with(("board-photo", id)), egui::Sense::click());
-                            let image = Rect::from_min_max(rect.min + vec2(3.0, 3.0), rect.max - vec2(3.0, 23.0));
-                            ui.painter().rect_filled(rect, 5.0, t.canvas);
-                            if ui.is_rect_visible(image) {
-                                all &= super::pictures::board_image(app, ui, id, image);
-                            } else {
-                                all = false;
-                            }
-                            ui.painter().rect_stroke(
-                                rect,
-                                5.0,
-                                Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { t.star } else { t.divider }),
-                                StrokeKind::Inside,
-                            );
-                            if focus {
-                                ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
-                            }
-                            let actual = app.session.cull_run.as_ref().and_then(|run| run.run().mark(id));
-                            let (caption, detail) = tile_status(actual, selected, proposed == Some(id), row["chosen"] == true);
-                            let color = match actual {
-                                Some(Mark::Pick) => t.pick,
-                                Some(Mark::Reject) => t.reject,
-                                _ if selected => t.star,
-                                _ => t.text_dim,
-                            };
-                            let label = format!("{} · {}", f + 1, tr(caption));
-                            let line = crate::widgets::one_line(ui.painter(), &label, FontId::proportional(12.0), color, rect.width() - 12.0);
-                            ui.painter().galley(rect.left_bottom() + vec2(6.0, -20.0), line, color);
-                            crate::widgets::announce_cell(&response, format!("{position} · {} {} · {} · {}", tr("Photo"), f + 1, names[f], tr(detail)), selected);
-                            if ui.is_rect_visible(rect) {
-                                crate::widgets::register_response(format!("cull:board:{stop}:{id}"), rect, &response);
-                            }
-                            let response = response.on_hover_text(format!("{} · {}", names[f], tr(detail)));
-                            if super::release_pointer_focus(&response).clicked() && ui.clip_rect().contains_rect(rect) && !ui.ctx().will_discard() {
-                                app.cull_view.board_cursor = (row_index, f);
-                                choose(app, id, false);
-                            }
-                        }
-                    });
-                    if !sheet.complete(ids.len()) {
-                        let label = if sheet.widths.is_empty() {
-                            tr("Open the stack for decision-sized pictures.").to_owned()
-                        } else {
-                            format!(
-                                "{} {}–{} / {} · {}",
-                                tr("Showing"),
-                                sheet.start + 1,
-                                sheet.start + sheet.widths.len(),
-                                ids.len(),
-                                tr("Open stack to see the rest")
-                            )
-                        };
-                        ui.label(RichText::new(label).size(12.0).color(t.caution));
-                    }
-                };
-                if wide {
-                    // A normal vertical Separator fills the *available* cross
-                    // axis of the ScrollArea, not the height of its neighbors.
-                    // That used to enlarge every card to the entire viewport.
-                    // Start both children at zero requested height and paint
-                    // the divider only between their measured content bounds.
-                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        let metadata = ui
-                            .allocate_ui_with_layout(vec2(158.0, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                ui.set_width(158.0);
-                                info(app, ui);
-                            })
-                            .response
-                            .rect;
-                        ui.add_space(8.0);
-                        let strip = ui
-                            .allocate_ui_with_layout(vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                pictures(app, ui);
-                            })
-                            .response
-                            .rect;
-                        let x = (metadata.right() + strip.left()) * 0.5;
-                        let top = metadata.top().min(strip.top());
-                        let bottom = metadata.bottom().max(strip.bottom());
-                        if bottom > top {
-                            ui.painter().vline(x, top..=bottom, Stroke::new(1.0, t.divider));
-                        }
-                    });
-                } else {
-                    info(app, ui);
-                    ui.add_space(4.0);
-                    pictures(app, ui);
+    let interior = ui.max_rect().shrink2(vec2(8.0, 6.0));
+    if !interior.is_positive() {
+        return;
+    }
+    let layout = strip_layout(&aspects, interior.width(), if active { current } else { 0 });
+    let wide = layout.wide;
+    let strip = Rect::from_min_size(interior.left_top() + vec2(layout.left, 0.0), vec2(layout.content_width, interior.height()));
+    let mut info = |app: &mut LightcraftApp, ui: &mut Ui| {
+        ui.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(15.0).strong().color(t.text));
+        if let (Some(first), Some(last)) = (names.first(), names.last()) {
+            let name = if first == last { first.clone() } else { format!("{first} – {last}") };
+            ui.add(egui::Label::new(RichText::new(&name).size(12.0).color(t.text_label)).truncate())
+                .on_hover_text(format!("{}: {name}", tr("Capture order")));
+        }
+        let summary = format!("{} {} · {} {}", ids.len(), tr("frames"), kept.len(), tr("keeps"));
+        ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(t.text_dim)).truncate()).on_hover_text(format!(
+            "{} / {} {}",
+            seen_count,
+            ids.len(),
+            tr("decision pictures seen")
+        ));
+        if hidden > 0 {
+            ui.label(RichText::new(format!("{hidden} {}", tr("hidden · left alone"))).size(12.0).color(t.caution));
+        }
+        let mut buttons = |ui: &mut Ui| {
+            let tip =
+                "Keep selected; reject other eligible undecided frames. Hidden and protected files stay unchanged. Return applies the focused row.";
+            if control_named(
+                ui,
+                &format!("cull:board:apply:{stop}"),
+                "Keep + reject",
+                tip,
+                full_row && ready(app, row),
+                true,
+                &format!("{position} · {}", tr(tip)),
+            ) {
+                apply = true;
+            }
+            let tip = "Inspect the entire stack (G)";
+            if control_named(ui, &format!("cull:board:open:{stop}"), "Open stack", tip, !ids.is_empty(), false, &format!("{position} · {}", tr(tip)))
+            {
+                let at = if active { current.min(ids.len().saturating_sub(1)) } else { 0 };
+                if let Some(id) = ids.get(at) {
+                    open_stack(app, *id);
                 }
-            });
+            }
+        };
+        if wide {
+            buttons(ui);
+        } else {
+            ui.horizontal_wrapped(buttons);
+        }
+    };
+    let mut pictures = |app: &mut LightcraftApp, ui: &mut Ui| {
+        let sheet = &layout.sheet;
+        all = sheet.complete(ids.len());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for (offset, &width) in sheet.widths.iter().enumerate() {
+                let f = sheet.start + offset;
+                let id = ids[f];
+                let selected = kept.contains(&id);
+                let focus = app.cull_view.board_cursor == (row_index, f);
+                let (rect, _) = ui.allocate_exact_size(vec2(width, sheet.height + 24.0), egui::Sense::hover());
+                // Horizontal contact-sheet windows also move:
+                // never recycle a position-based id for another photo.
+                let response = ui.interact(rect, ui.scope_id().with(("board-photo", id)), egui::Sense::click());
+                let image = Rect::from_min_max(rect.min + vec2(3.0, 3.0), rect.max - vec2(3.0, 23.0));
+                ui.painter().rect_filled(rect, 5.0, t.canvas);
+                all &= ui.clip_rect().contains_rect(rect);
+                if ui.is_rect_visible(image) {
+                    all &= super::pictures::board_image(app, ui, id, image);
+                } else {
+                    all = false;
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    5.0,
+                    Stroke::new(if selected { 2.5 } else { 1.0 }, if selected { t.star } else { t.divider }),
+                    StrokeKind::Inside,
+                );
+                if focus {
+                    ui.painter().rect_stroke(rect.expand(2.0), 6.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
+                }
+                let actual = app.session.cull_run.as_ref().and_then(|run| run.run().mark(id));
+                let (caption, detail) = tile_status(actual, selected, proposed == Some(id), row["chosen"] == true);
+                let color = match actual {
+                    Some(Mark::Pick) => t.pick,
+                    Some(Mark::Reject) => t.reject,
+                    _ if selected => t.star,
+                    _ => t.text_dim,
+                };
+                let label = if actual == Some(Mark::None) && !selected { (f + 1).to_string() } else { format!("{} · {}", f + 1, tr(caption)) };
+                let line = crate::widgets::one_line(ui.painter(), &label, FontId::proportional(12.0), color, rect.width() - 12.0);
+                ui.painter().galley(rect.left_bottom() + vec2(6.0, -20.0), line, color);
+                crate::widgets::announce_cell(&response, format!("{position} · {} {} · {} · {}", tr("Photo"), f + 1, names[f], tr(detail)), selected);
+                if ui.is_rect_visible(rect) {
+                    crate::widgets::register_response(format!("cull:board:{stop}:{id}"), rect, &response);
+                }
+                let response = response.on_hover_text(format!("{} · {}", names[f], tr(detail)));
+                if super::release_pointer_focus(&response).clicked() && ui.clip_rect().contains_rect(rect) && !ui.ctx().will_discard() {
+                    app.cull_view.board_cursor = (row_index, f);
+                    choose(app, id, false);
+                }
+            }
         });
-    let fully_visible = full_row && ui.clip_rect().contains_rect(card.response.rect) && !ui.ctx().will_discard();
+        if !sheet.complete(ids.len()) {
+            let label = if sheet.widths.is_empty() {
+                tr("Open the stack for decision-sized pictures.").to_owned()
+            } else {
+                format!(
+                    "{} {}–{} / {} · {}",
+                    tr("Showing"),
+                    sheet.start + 1,
+                    sheet.start + sheet.widths.len(),
+                    ids.len(),
+                    tr("Open stack to see the rest")
+                )
+            };
+            ui.add(egui::Label::new(RichText::new(&label).size(12.0).color(t.caution)).truncate()).on_hover_text(label);
+        }
+    };
+    // Explicit child geometry preserves stable row identities across
+    // virtual windows; there is no background card or full-width divider.
+    let meta_width = if wide { STRIP_METADATA } else { strip.width() };
+    let meta = Rect::from_min_size(strip.min, vec2(meta_width, strip.height()));
+    let mut metadata = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id().with(("strip-info", stop))).max_rect(meta));
+    metadata.set_clip_rect(strip_paint_clip(ui.clip_rect(), meta));
+    metadata.set_width(meta_width);
+    info(app, &mut metadata);
+    let image_area = if wide {
+        Rect::from_min_max(strip.min + vec2(STRIP_METADATA + STRIP_GUTTER, 0.0), strip.max)
+    } else {
+        Rect::from_min_max(egui::pos2(strip.left(), metadata.min_rect().bottom() + 4.0), strip.max)
+    };
+    if image_area.is_positive() {
+        let mut photos = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id().with(("strip-photos", stop))).max_rect(image_area));
+        photos.set_clip_rect(strip_paint_clip(ui.clip_rect(), image_area));
+        photos.set_width(image_area.width());
+        pictures(app, &mut photos);
+        all &= photos.clip_rect().contains_rect(photos.min_rect());
+    }
+    // A local hairline separates neighboring groups. The frame-selection
+    // focus ring remains on the actual photo rather than on a giant card.
+    ui.painter().hline(strip.left()..=strip.right(), strip.bottom(), Stroke::new(1.0, if active { t.ring_selected } else { t.divider }));
+    let fully_visible =
+        full_row && ui.clip_rect().contains_rect(strip) && metadata.clip_rect().contains_rect(metadata.min_rect()) && !ui.ctx().will_discard();
     if apply && fully_visible && all && app.cull_view.mode == Mode::Board {
         app.cull_view.board_cursor = (row_index, current.min(ids.len().saturating_sub(1)));
         apply_row(app, row);
@@ -1078,6 +1106,43 @@ mod tests {
         let tiny = contact_sheet(&[1.5], 85.0, 0);
         assert!(tiny.widths.is_empty());
         assert!(!tiny.complete(1));
+    }
+
+    #[test]
+    fn child_rounding_slack_is_a_real_subclip_not_a_visibility_tolerance() {
+        let row = Rect::from_min_size(egui::pos2(14.0, 162.0), vec2(1398.0, 242.0));
+        let child = Rect::from_min_size(egui::pos2(512.013, 168.0), vec2(522.075, 230.0));
+        // Typical fractional content span, with a widget rectangle rounded
+        // outwards by layout. The actual padded clip covers it.
+        let rounded = Rect::from_min_max(egui::pos2(512.0, 168.0), egui::pos2(1034.125, 390.0));
+        assert!(!child.contains_rect(rounded));
+        assert!(strip_paint_clip(row, child).contains_rect(rounded));
+        // The same widget partially offscreen still cannot be observed.
+        let clipped = Rect::from_min_max(egui::pos2(14.0, 250.0), row.max);
+        assert!(!strip_paint_clip(clipped, child).contains_rect(rounded));
+        assert!(row.contains_rect(strip_paint_clip(row, child)));
+    }
+
+    #[test]
+    fn sparse_contact_strip_is_centered_and_four_landscapes_fit() {
+        let width = 1370.0;
+        let pair = strip_layout(&[1.5; 2], width, 0);
+        assert!(pair.sheet.complete(2));
+        assert!(pair.sheet.height >= 180.0);
+        assert!(pair.content_width < width * 0.70, "do not paint a full-width panel around two photographs");
+        assert!((pair.left * 2.0 + pair.content_width - width).abs() < 1.0, "sparse strip is centered");
+        let four = strip_layout(&[1.5; 4], width, 0);
+        assert!(four.sheet.complete(4));
+        assert!(four.left >= 0.0);
+        assert!(four.content_width <= width);
+        let long = strip_layout(&[1.5; 25], width, 17);
+        assert!(!long.sheet.complete(25));
+        assert!((long.sheet.start..long.sheet.start + long.sheet.widths.len()).contains(&17));
+        assert!(long.content_width <= width);
+        let compact = strip_layout(&[1.5; 3], 460.0, 2);
+        assert!(compact.content_width <= 460.0);
+        assert!(compact.sheet.height <= 174.0);
+        assert!(compact.left >= 0.0);
     }
 
     #[test]

@@ -257,8 +257,12 @@ pub fn section_drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection, r: Rect, rows: usize, pinned: bool) -> HeaderOutcome {
     let id = section.id();
     let editorial = app.ui.view == crate::state::ViewMode::PhotoGrid;
-    let title = crate::i18n::tr(if editorial && section == SidebarSection::Albums { "Collections" } else { section.title() });
-    let title = if editorial { title.to_uppercase() } else { title.to_owned() };
+    let spoken = crate::i18n::tr(if editorial && section == SidebarSection::Albums { "Collections" } else { section.title() });
+    let title = if editorial && (!super::rows::editorial_rows(ui.ctx()) || section == SidebarSection::Albums) {
+        spoken.to_uppercase()
+    } else {
+        spoken.to_owned()
+    };
     let widget = if pinned { "sidebarSectionPinned" } else { "sidebarSection" };
     let button = header_button(app, section);
     // the list takes the header but for the room the button keeps at the visible edge
@@ -273,6 +277,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
     let note = (!open && rows > 0 && app.ui.show_counts && room_for_count).then(|| rows.to_string());
     let mut row = SideRow::new(format!("section:{id}"), "folder", title)
+        .spoken(spoken)
         .no_icon()
         .strong()
         // Compact Title is the SDK’s closest semibold size to the old 13.5 pt section label.

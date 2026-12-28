@@ -32,6 +32,14 @@ pub(super) const LIBFOLDER_REVEALED: &str = "libfolder-revealed";
 /// default 30 pt slot. The 13 pt body line and 18 pt icon still fit; this also sizes empty hints.
 pub(super) const ROW_HEIGHT: f32 = 29.0;
 
+pub(super) fn editorial_rows(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("editorial-sidebar-rows"))).unwrap_or(false)
+}
+
+fn intended_height(ui: &egui::Ui) -> f32 {
+    if editorial_rows(ui.ctx()) { 36.0 } else { ROW_HEIGHT }
+}
+
 /// The deepest a tree of folders is followed: a catalog or a disk that loops must not run away.
 pub(super) const MAX_DEPTH: usize = 64;
 
@@ -645,14 +653,16 @@ struct SideRows {
     /// The keys of every row the caller passed, when a long list builds only the rows in view.
     all_keys: Option<std::collections::HashSet<String>>,
     stamp: u64,
+    height: f32,
 }
 
 impl SideRows {
-    fn new(rows: Vec<SideRow>, all_keys: Option<std::collections::HashSet<String>>) -> Self {
+    fn new(rows: Vec<SideRow>, all_keys: Option<std::collections::HashSet<String>>, height: f32) -> Self {
         let index = rows.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         rows.hash(&mut hasher);
-        SideRows { rows, index, all_keys, stamp: hasher.finish() }
+        height.to_bits().hash(&mut hasher);
+        SideRows { rows, index, all_keys, stamp: hasher.finish(), height }
     }
 
     /// Whether the list has a row `key`, built in this frame or left out of the window.
@@ -695,7 +705,7 @@ impl ItemSource<String> for SideRows {
     fn size_hint(&self, at: usize) -> SizeHint {
         match self.rows[at].fill {
             Some(height) => SizeHint::Height(height as f32),
-            None if self.rows[at].register && self.rows[at].detail.is_none() => SizeHint::Height(ROW_HEIGHT),
+            None if self.rows[at].register && self.rows[at].detail.is_none() => SizeHint::Height(self.height),
             None => SizeHint::Auto,
         }
     }
@@ -854,13 +864,18 @@ fn window(ui: &egui::Ui, total: usize, top: f32, height: f32, reveal: Option<usi
 /// How tall a list's rows are: the last one it showed, or [`ROW_HEIGHT`] before the first. `salt`
 /// tells one list's rows from another's.
 pub(super) fn row_height(ui: &egui::Ui, salt: &str) -> f32 {
-    ui.data(|d| d.get_temp::<f32>(egui::Id::unique(("side-row-height", salt.to_owned())))).unwrap_or(ROW_HEIGHT).max(1.0)
+    if editorial_rows(ui.ctx()) {
+        return intended_height(ui);
+    }
+    let editorial = editorial_rows(ui.ctx());
+    ui.data(|d| d.get_temp::<f32>(egui::Id::unique(("side-row-height", salt.to_owned(), editorial)))).unwrap_or_else(|| intended_height(ui)).max(1.0)
 }
 
 /// Remember how tall the row a list showed first is, for [`row_height`] and for the room a windowed
 /// list stands in for the rows it left out.
 pub(super) fn note_row_height(ui: &egui::Ui, salt: &str, height: f32) {
-    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("side-row-height", salt.to_owned())), height));
+    let editorial = editorial_rows(ui.ctx());
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("side-row-height", salt.to_owned(), editorial)), height));
 }
 
 /// The rows of a list of `total` to build this pass, and the room the rest stand in as plain space
@@ -974,7 +989,8 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
-    let source = SideRows::new(rows, all_keys);
+    let height = intended_height(ui);
+    let source = SideRows::new(rows, all_keys, height);
     // Keep virtual rows outside the framework container. Including their spacers in its
     // measured height can pass the size guard even though the visible rows themselves fit.
     if above > 0.0 {
@@ -985,16 +1001,15 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     let out = if source.rows.iter().any(|row| row.register) {
         let origin = ui.cursor().min;
         let width = ui.available_width();
-        let rows_high = source.rows.len() as f32 * ROW_HEIGHT;
+        let rows_high = source.rows.len() as f32 * height;
         let out = library_rows(ui, salt, vec2(width, rows_high), draw).unwrap_or_default();
         if !measuring(ui)
             && let Some(at) = want.and_then(|want| source.rows.iter().position(|row| row.id.to_lowercase() == want))
         {
             // Source rows have real fixed slots even when the SDK culls their paint. Use the actual slot
             // if it was published, otherwise the same allocation that places it when scrolled into view.
-            let row = out
-                .rect_of(&source.rows[at].key)
-                .unwrap_or_else(|| Rect::from_min_size(origin + vec2(0.0, at as f32 * ROW_HEIGHT), vec2(width, ROW_HEIGHT)));
+            let row =
+                out.rect_of(&source.rows[at].key).unwrap_or_else(|| Rect::from_min_size(origin + vec2(0.0, at as f32 * height), vec2(width, height)));
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(REVEAL_RECT), Some(row)));
         }
         out

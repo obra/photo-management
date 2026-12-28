@@ -719,7 +719,11 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
     #[cfg(not(target_arch = "wasm32"))]
     {
         fonts.font_data.insert("NotoSerif".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSerif-Regular.ttf"))));
-        let mut editorial = vec!["NotoSerif".to_owned()];
+        fonts.font_data.insert(
+            "CormorantGaramond".into(),
+            Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/CormorantGaramond-Regular.ttf"))),
+        );
+        let mut editorial = vec!["CormorantGaramond".to_owned(), "NotoSerif".to_owned()];
         editorial.extend(prop.iter().cloned());
         fonts.families.insert(FontFamily::Name(FONT_EDITORIAL.into()), editorial);
     }
@@ -951,7 +955,7 @@ impl ShellPalette {
     /// Existing host/high-contrast style remains in charge when requested.
     /// The scoped SDK theme applies to real controls (including focus and
     /// popups), without recoloring any photo or persisted editor setting.
-    pub(crate) fn scope(ctx: &egui::Context) -> craft::ui::runtime::env::ThemeScope {
+    pub(crate) fn scope(ctx: &egui::Context, rounded: bool) -> craft::ui::runtime::env::ThemeScope {
         use craft::theme::{ColorToken as C, Contrast, Rgba, ThemeDef};
         use craft::ui::runtime::env::ThemeScope;
         use craft::ui::style::StyleCx;
@@ -988,12 +992,32 @@ impl ShellPalette {
                 Some(Arc::new(theme))
             })
         });
+        static ROUNDED: std::sync::LazyLock<[Option<Arc<ThemeDef>>; 4]> = std::sync::LazyLock::new(|| {
+            ThemeKind::ALL.map(|kind| {
+                let at = ThemeKind::ALL.iter().position(|&k| k == kind)?;
+                let mut theme = SHELL[at].as_ref()?.as_ref().clone();
+                theme.id = craft::theme::ThemeId::parse(&format!("teststrip.shell.rounded.{}", kind.id())).ok()?;
+                theme.shape = Some(craft::theme::ShapeSeed {
+                    radius: Some(craft::theme::RadiusSet { sm: 3.0, control: 6.0, surface: 8.0, window: 8.0, panel: 0.0, button: 6.0, pill: 999.0 }),
+                    radius_offset: None,
+                    button_radius: Some(6.0),
+                    edge: None,
+                    knob: None,
+                    wells: None,
+                });
+                Some(Arc::new(theme))
+            })
+        });
         let scope = ThemeScope::new();
         if StyleCx::with_root(ctx, |cx| cx.contrast() == Contrast::High) {
             return scope;
         }
         let kind = current(ctx).unwrap_or_default();
-        ThemeKind::ALL.iter().position(|&k| k == kind).and_then(|index| SHELL[index].clone()).map_or(scope.clone(), |theme| scope.theme(theme))
+        ThemeKind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .and_then(|index| if rounded { ROUNDED[index].clone() } else { SHELL[index].clone() })
+            .map_or(scope.clone(), |theme| scope.theme(theme))
     }
 }
 
