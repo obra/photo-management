@@ -1416,4 +1416,63 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, scanRevisions, ordersDone, ordering, saveError} — collects finished photos and queues work until the next call (refillMs defaults to 50 and is limited to 50–250 ms). Pace limits
+            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, scanRevisions, ordersDone, ordering, saveError} — collects finished photos and queues work until the next call (refillMs defaults to 50 and is limited to 50–250 ms). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). It also takes in the order of the unnamed faces (`ordersDone` counts the finished ones, so ask `faces.unnamed` again when it changes; `ordering` says one is being worked out); `scanRevisions` is how many of the catalog's revisions were the scan adding faces. Inactive (only `active`, `ordersDone`, `ordering` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
+            super::always,
+            imp::pump
+        ),
+        cmd!(
+            "faces.evaluate",
+            "Evaluate Face Recognition",
+            [],
+            None,
+            "{budgetMs?: 0, burstSecs?: 5, margin?, thresholds?: [..], scope?: \"visible\"} → {queries, top1, sweep: [{threshold, suggested, correct, precision, recall}]} — leave-one-out over your named faces: each is ranked against the others (ignoring shots within burstSecs of it) to show how well the chosen model recognises people in *your* photos and which threshold to trust. Faces not yet embedded are done within budgetMs (`faces.index` does them all); counts only",
+            super::always,
+            imp::evaluate
+        ),
+        cmd!(
+            query "faces.unnamed",
+            "Unnamed Faces",
+            [],
+            None,
+            "{limit?: 600, scope?: \"view\", wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            super::always,
+            unnamed
+        ),
+        cmd!(
+            "faces.nameFaces",
+            "Name Faces",
+            [],
+            None,
+            "{faces: [{photo, index, expectedRegion?}], name, expectedRevision?} → {named, photos} — name (or clear) a distinct batch of face regions as one undoable step; any invalid or stale target refuses the entire batch; optional expectedRegion is the complete Region shown earlier and expectedRevision is the catalog revision; no sidecar write",
+            super::always,
+            name_faces
+        ),
+        cmd!(
+            query "faces.person",
+            "Faces of a Person",
+            [],
+            None,
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
+            super::always,
+            person
+        ),
+        cmd!(
+            "faces.setName",
+            "Name Face",
+            [],
+            None,
+            "{id?, index, name, expectedRegion?, expectedRevision?} — name a Face region (null or empty clears it); optional expectedRegion is the complete Region shown earlier and expectedRevision is the catalog revision; stale target refused; undoable; no sidecar write",
+            super::always,
+            set_name
+        ),
+        cmd!(
+            "faces.renamePerson",
+            "Rename Person",
+            [],
+            None,
+            "{from, to, merge?: bool} → {faces, photos, from, to, merged} — give every in-library face of `from` the name `to` (trimmed, any capitalization), one undo step; refused when `to` is already someone else unless `merge` is true, which combines the two; the sidecar is not touched",
+            super::always,
+            rename_person
+        ),
+    ]
+}
