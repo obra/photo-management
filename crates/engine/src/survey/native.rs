@@ -498,19 +498,78 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
     })
 }
 
-fn dispatch(s: &mut Session) {
-    let mut inspected = 0;
-    while s.survey.flight.len() < MAX_IN_FLIGHT && inspected < s.survey.pending.len() {
-        let Some(w) = s.survey.pending.pop_front() else { break };
-        s.survey.queued.remove(&w.id);
-        let Some(p) = s.catalog.photo(w.id) else { continue };
-        let vol = volume(&p.source);
-        if (shareable(p) && s.faces.in_flight.contains(&w.id)) || s.survey.flight.values().filter(|f| f.volume == vol).count() >= MAX_PER_VOLUME {
-            s.survey.pending.push_back(w);
-            s.survey.queued.insert(w.id);
-            inspected += 1;
+fn can_dispatch(flights: &HashMap<PhotoId, Flight>, volume: &str, face_busy: bool) -> bool {
+    !face_busy && flights.values().filter(|f| f.volume == volume).count() < MAX_PER_VOLUME
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DispatchEligibility {
+    Blocked,
+    Retired,
+    Ready(String),
+}
+
+/// Pick the first available exact interactive target, otherwise the first
+/// dispatchable item in existing priority order. Blocked items keep their place.
+/// A blocked focus item is checked only once per selection, and the accepted
+/// volume is carried into Flight without another mount-table lookup.
+fn take_next_want(
+    pending: &mut VecDeque<Want>,
+    focus: &[PhotoId],
+    mut resolve: impl FnMut(&Want) -> DispatchEligibility,
+) -> Option<(Want, DispatchEligibility)> {
+    let mut checked = [None, None];
+    for (slot, id) in focus.iter().take(2).enumerate() {
+        let Some(at) = pending.iter().position(|w| w.id == *id) else { continue };
+        if checked.contains(&Some(at)) {
             continue;
         }
+        checked[slot] = Some(at);
+        let eligibility = resolve(&pending[at]);
+        if eligibility != DispatchEligibility::Blocked {
+            return pending.remove(at).map(|w| (w, eligibility));
+        }
+    }
+    for at in 0..pending.len() {
+        if checked.contains(&Some(at)) {
+            continue;
+        }
+        let eligibility = resolve(&pending[at]);
+        if eligibility != DispatchEligibility::Blocked {
+            return pending.remove(at).map(|w| (w, eligibility));
+        }
+    }
+    None
+}
+
+fn queue_focus(s: &mut Session, focus: &[PhotoId]) {
+    for &id in focus.iter().take(2).rev() {
+        queue(s, Want { id, edge: CULL_EDGE, class: Class::Run, priority: 5 }, true);
+    }
+}
+
+fn dispatch(s: &mut Session, focus: &[PhotoId]) {
+    while s.survey.flight.len() < MAX_IN_FLIGHT {
+        let next = {
+            let catalog = &s.catalog;
+            let flights = &s.survey.flight;
+            let faces = &s.faces.in_flight;
+            take_next_want(&mut s.survey.pending, focus, |w| {
+                let Some(p) = catalog.photo(w.id).filter(|p| p.in_library() && !p.is_video()) else {
+                    return DispatchEligibility::Retired;
+                };
+                if flights.contains_key(&w.id) || (shareable(p) && faces.contains(&w.id)) {
+                    return DispatchEligibility::Blocked;
+                }
+                let resolved = volume(&p.source);
+                if can_dispatch(flights, &resolved, false) { DispatchEligibility::Ready(resolved) } else { DispatchEligibility::Blocked }
+            })
+        };
+        let Some((w, eligibility)) = next else { break };
+        s.survey.queued.remove(&w.id);
+        let DispatchEligibility::Ready(vol) = eligibility else {
+            continue; // retired catalog row; no flight or original decode
+        };
         let prior = s.media.availability.for_prefetch();
         let visible = std::mem::replace(&mut s.media.availability, prior);
         let made = make_job(s, w);
@@ -529,7 +588,6 @@ fn dispatch(s: &mut Session) {
             s.survey.errors.insert(w.id, (k, e.to_string(), Instant::now()));
             s.survey.failed += 1;
         }
-        inspected = 0;
     }
 }
 
@@ -732,6 +790,10 @@ impl Session {
     }
 
     pub fn survey_pump(&mut self, pause: bool) -> bool {
+        self.survey_pump_focused(pause, &[])
+    }
+
+    pub(crate) fn survey_pump_focused(&mut self, pause: bool, focus: &[PhotoId]) -> bool {
         follow(self);
         collect(self);
         collect_verdict(self);
@@ -781,8 +843,11 @@ impl Session {
             } else {
                 self.survey.import_watermark = self.catalog.photos_before(None).next().map(|p| p.id).or(Some(PhotoId(0)));
             }
+            // Queue exact current targets after collecting completions but
+            // before dispatch. The focus slice only lives for this pump.
+            queue_focus(self, focus);
             fill(self);
-            dispatch(self);
+            dispatch(self, focus);
         }
         let active =
             self.survey.scan.is_some() || !self.survey.pending.is_empty() || !self.survey.flight.is_empty() || self.survey.verdict_job.is_some();
@@ -1051,6 +1116,160 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn want(id: u64, priority: u8) -> Want {
+        Want { id: PhotoId(id), edge: CULL_EDGE, class: Class::Keep, priority }
+    }
+
+    fn pending_ids(pending: &VecDeque<Want>) -> Vec<u64> {
+        pending.iter().map(|w| w.id.0).collect()
+    }
+
+    #[test]
+    fn blocked_foreground_never_rotates_behind_same_volume_archive() {
+        let mut pending = VecDeque::from([want(1, 5), want(2, 4), want(3, 1), want(4, 0)]);
+        let mut flights = HashMap::from([
+            (PhotoId(90), Flight { volume: "A".into(), since: Instant::now() }),
+            (PhotoId(91), Flight { volume: "A".into(), since: Instant::now() }),
+        ]);
+        let volume_of = |id: PhotoId| if id == PhotoId(4) { "B" } else { "A" };
+        // Same-volume high + low blocked; a different volume may progress.
+        let resolve = |w: &Want| {
+            let vol = volume_of(w.id);
+            if can_dispatch(&flights, vol, false) { DispatchEligibility::Ready(vol.into()) } else { DispatchEligibility::Blocked }
+        };
+        let picked = take_next_want(&mut pending, &[], resolve);
+        assert_eq!(picked.map(|(w, e)| (w.id, e)), Some((PhotoId(4), DispatchEligibility::Ready("B".into()))));
+        assert_eq!(pending_ids(&pending), vec![1, 2, 3]);
+        assert!(take_next_want(&mut pending, &[], resolve).is_none());
+        assert_eq!(pending_ids(&pending), vec![1, 2, 3], "fully blocked tick must be nonmutating");
+        flights.remove(&PhotoId(90));
+        assert_eq!(
+            take_next_want(&mut pending, &[], |w| {
+                let vol = volume_of(w.id);
+                if can_dispatch(&flights, vol, false) { DispatchEligibility::Ready(vol.into()) } else { DispatchEligibility::Blocked }
+            })
+            .map(|(w, e)| (w.id, e)),
+            Some((PhotoId(1), DispatchEligibility::Ready("A".into())))
+        );
+        assert_eq!(pending_ids(&pending), vec![2, 3]);
+    }
+
+    #[test]
+    fn face_block_skips_without_demoting_and_current_pair_has_exact_order() {
+        let mut pending = VecDeque::from([want(10, 5), want(11, 4), want(12, 4), want(13, 1)]);
+        let flights = HashMap::new();
+        // Active 12 + champion 11 must precede older p5 even when they came
+        // from ordinary warm queue. While active's shared face job is running,
+        // the champion remains eligible; do not start another active decode.
+        let focus = [PhotoId(12), PhotoId(11)];
+        assert_eq!(
+            take_next_want(&mut pending, &focus, |w| {
+                if can_dispatch(&flights, "A", w.id == PhotoId(12)) { DispatchEligibility::Ready("A".into()) } else { DispatchEligibility::Blocked }
+            })
+            .map(|(w, _)| w.id),
+            Some(PhotoId(11))
+        );
+        assert_eq!(pending_ids(&pending), vec![10, 12, 13]);
+        assert_eq!(take_next_want(&mut pending, &focus, |_| DispatchEligibility::Ready("A".into())).map(|(w, _)| w.id), Some(PhotoId(12)));
+        assert_eq!(pending_ids(&pending), vec![10, 13]);
+        // Next tick's different focus replaces the old one, not accumulated.
+        assert_eq!(take_next_want(&mut pending, &[PhotoId(13)], |_| DispatchEligibility::Ready("A".into())).map(|(w, _)| w.id), Some(PhotoId(13)));
+        assert_eq!(take_next_want(&mut pending, &[], |_| DispatchEligibility::Ready("A".into())).map(|(w, _)| w.id), Some(PhotoId(10)));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn accepted_volume_is_resolved_once_and_carried_into_flight() {
+        let mut pending = VecDeque::from([want(1, 5)]);
+        let mut flights = HashMap::from([
+            (PhotoId(90), Flight { volume: "A".into(), since: Instant::now() }),
+            (PhotoId(91), Flight { volume: "B".into(), since: Instant::now() }),
+            (PhotoId(92), Flight { volume: "B".into(), since: Instant::now() }),
+        ]);
+        let calls = std::cell::Cell::new(0);
+        let fake_mount = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 0 { "A" } else { "B" }
+        };
+        let Some((w, DispatchEligibility::Ready(vol))) = take_next_want(&mut pending, &[PhotoId(1)], |_| {
+            let vol = fake_mount();
+            if can_dispatch(&flights, vol, false) { DispatchEligibility::Ready(vol.into()) } else { DispatchEligibility::Blocked }
+        }) else {
+            panic!("A has exactly one spare flight")
+        };
+        assert_eq!(calls.get(), 1, "do not resolve accepted mount twice");
+        assert_eq!(vol, "A");
+        flights.insert(w.id, Flight { volume: vol, since: Instant::now() });
+        assert_eq!(flights.values().filter(|f| f.volume == "A").count(), MAX_PER_VOLUME);
+        assert_eq!(flights.values().filter(|f| f.volume == "B").count(), MAX_PER_VOLUME);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn blocked_focus_is_resolved_once_per_selection_but_rechecked_next_pump() {
+        let mut pending = VecDeque::from([want(1, 5)]);
+        let flights = HashMap::from([
+            (PhotoId(90), Flight { volume: "A".into(), since: Instant::now() }),
+            (PhotoId(91), Flight { volume: "A".into(), since: Instant::now() }),
+        ]);
+        let calls = std::cell::Cell::new(0);
+        let resolve = |_: &Want| {
+            let n = calls.get();
+            calls.set(n + 1);
+            let vol = if n == 0 { "A" } else { "B" };
+            if can_dispatch(&flights, vol, false) { DispatchEligibility::Ready(vol.into()) } else { DispatchEligibility::Blocked }
+        };
+        assert!(take_next_want(&mut pending, &[PhotoId(1), PhotoId(1)], resolve).is_none());
+        assert_eq!(calls.get(), 1, "no focus fallback/repeated focus re-probe");
+        assert_eq!(pending_ids(&pending), vec![1]);
+        assert_eq!(
+            take_next_want(&mut pending, &[PhotoId(1)], resolve).map(|(w, e)| (w.id, e)),
+            Some((PhotoId(1), DispatchEligibility::Ready("B".into())))
+        );
+        assert_eq!(calls.get(), 2, "next pump resolves again, never stale cached eligibility");
+        pending.push_back(want(2, 5));
+        assert_eq!(
+            take_next_want(&mut pending, &[], |_| DispatchEligibility::Retired).map(|(w, e)| (w.id, e)),
+            Some((PhotoId(2), DispatchEligibility::Retired))
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn explicit_focus_requests_coalesce_with_pending_and_flight() {
+        let dir = crate::tests_xmp::temp_dir("survey-focus-coalesces");
+        let a = dir.join("a.jpg");
+        let b = dir.join("b.jpg");
+        fixture(&a, 1);
+        fixture(&b, 53);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        follow(&mut s);
+        for &id in &ids {
+            queue(&mut s, Want { id, edge: CULL_EDGE, class: Class::Keep, priority: 1 }, false);
+        }
+        let first = ids[0];
+        let second = ids[1];
+        s.survey.flight.insert(second, Flight { volume: "A".into(), since: Instant::now() });
+        // Simulate the dispatcher's existing invariant: an in-flight job is
+        // no longer pending. Focus must not recreate it.
+        s.survey.pending.retain(|w| w.id != second);
+        s.survey.queued.remove(&second);
+        queue_focus(&mut s, &[first, second]);
+        queue_focus(&mut s, &[first, second]);
+        assert_eq!(s.survey.pending.len(), 1);
+        assert_eq!(s.survey.pending[0].id, first);
+        assert_eq!(s.survey.pending[0].priority, 5);
+        assert_eq!(s.survey.pending[0].edge, CULL_EDGE);
+        assert_eq!(s.survey.queued.len(), 1);
+        assert_eq!(s.survey.flight.len(), 1);
+        assert_eq!(s.survey_decision_stamp(first), None, "queueing is not painting");
+        assert!(s.survey.flight.remove(&second).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn fixture(path: &Path, shift: usize) {
         let (width, height) = (1728, 1152);
         let data = (0..width * height)
