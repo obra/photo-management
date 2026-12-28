@@ -23,6 +23,7 @@ mod tests_ab;
 #[cfg(test)]
 mod tests_adaptive_stage;
 
+pub(crate) use ab::{draw_title_return, title_return_context};
 pub(crate) use keys::{default_key as scoped_default, handle_keys, run as run_view_key};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

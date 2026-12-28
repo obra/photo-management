@@ -615,6 +615,18 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // Only one separator, at the actual Archive shell boundary; keep the
     // SDK title and modal owner.
     dialog = archive_dialog_title_rule(dialog, archive_masthead);
+    // Real SDK modal-owned title room, not another interactive area on the
+    // disabled window behind the sheet. Compact/browser paths keep the
+    // existing body action; the OS titlebar remains the host's.
+    let archive_title_backup = matches!(dlg, Dialog::Archive)
+        && screen.width() >= 1320.0
+        && screen.height() >= 800.0
+        && app.session.library.as_ref().is_some_and(|l| l.on_disk);
+    if archive_title_backup {
+        let caption = crate::i18n::tr("Back up catalog…");
+        let width = (host.painter().layout_no_wrap(caption.to_owned(), t.font(14.0), t.text).size().x + 28.0).max(169.0);
+        dialog = dialog.title_room(width + 12.0);
+    }
     if !footer.buttons.is_empty() {
         let (buttons, can_now, picked) = (&mut footer.buttons, &can_now, &picked);
         let (ok, primary, copy) = (footer.ok, footer.primary, footer.copy);
@@ -671,47 +683,69 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     } else {
         Vec::new()
     };
-    let output = dialog
-        .show(host, |ui, body_cx| {
-            let body_clip = foreground.map_or(ui.clip_rect(), |_| body_cx.rect.intersect(ui.clip_rect()));
-            let body_max = foreground.map_or(body_max, |_| body_clip.height().max(1.0));
-            let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-            if real {
-                shown_layer.set(Some(ui.layer_id()));
-                // The body's visible part, between the title and the footer.
-                crate::widgets::register_geometry(ui.ctx(), "dialog:body", body_clip);
-            }
-            if import {
-                // The review is as large as its window (it can be resized): its body takes the width the dialog gives
-                // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
-                // It sizes its photo grid to the room the window's body has, not to the endless height of a scrolling
-                // body; the body itself still scrolls what goes on below (an opened recipe).
-                let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
-                let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
-                crate::import::note_body_room(ui, room);
-            } else if foreground.is_some() {
-                ui.set_clip_rect(body_clip);
-                ui.set_max_width(body_clip.width().max(1.0));
-            } else {
-                ui.set_min_width(width);
-                ui.set_max_width(max_width);
-            }
-            ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
-            archive_masthead_boundary(ui, foreground, body_clip, archive_masthead, real);
-            // (the import review and Print size their own lists to the dialog)
-            fit_lists(ui, !import && !print && foreground.is_none(), body_max, |ui| {
-                dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg)
-            });
-            if import {
-                crate::import::note_dialog_bottom(ui);
-            }
-            if real {
-                content_w = ui.min_rect().width();
-                content_h = ui.min_rect().height();
-            }
-            can_now.set(Some(can_confirm(app, &dlg, informational)));
-        })
-        .output;
+    let show_dialog = |host: &mut egui::Ui| {
+        dialog
+            .show(host, |ui, body_cx| {
+                let body_clip = foreground.map_or(ui.clip_rect(), |_| body_cx.rect.intersect(ui.clip_rect()));
+                let body_max = foreground.map_or(body_max, |_| body_clip.height().max(1.0));
+                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                if real {
+                    shown_layer.set(Some(ui.layer_id()));
+                    // The body's visible part, between the title and the footer.
+                    crate::widgets::register_geometry(ui.ctx(), "dialog:body", body_clip);
+                }
+                if import {
+                    // The review is as large as its window (it can be resized): its body takes the width the dialog gives
+                    // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
+                    // It sizes its photo grid to the room the window's body has, not to the endless height of a scrolling
+                    // body; the body itself still scrolls what goes on below (an opened recipe).
+                    let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
+                    let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
+                    crate::import::note_body_room(ui, room);
+                } else if foreground.is_some() {
+                    ui.set_clip_rect(body_clip);
+                    ui.set_max_width(body_clip.width().max(1.0));
+                } else {
+                    ui.set_min_width(width);
+                    ui.set_max_width(max_width);
+                }
+                ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
+                archive_masthead_boundary(ui, foreground, body_clip, archive_masthead, real);
+                // (the import review and Print size their own lists to the dialog)
+                let archive_slot = if archive_title_backup { FrameworkDialog::title_slot(body_cx, ui) } else { None };
+                fit_lists(ui, !import && !print && foreground.is_none(), body_max, |ui| {
+                    if matches!(dlg, Dialog::Archive) {
+                        crate::archive_ui::body_with_title(app, ui, body_max, archive_slot);
+                    } else {
+                        dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg);
+                    }
+                });
+                if import {
+                    crate::import::note_dialog_bottom(ui);
+                }
+                if real {
+                    content_w = ui.min_rect().width();
+                    content_h = ui.min_rect().height();
+                }
+                can_now.set(Some(can_confirm(app, &dlg, informational)));
+            })
+            .output
+    };
+    // The compact SDK ruled-title control row is 24pt. In the one wide
+    // Archive modal which reserves an action, use its genuine flat title
+    // strip (30pt compact, 36pt comfortable). Scope only this dialog;
+    // reserve the same actual modal layer and never draw outside its slot.
+    let output = if archive_title_backup {
+        craft::ui::runtime::env::with_env(
+            host,
+            |env| {
+                env.values.set(craft::ui::dialog::DialogHeaderLook::Flat);
+            },
+            show_dialog,
+        )
+    } else {
+        show_dialog(host)
+    };
     if !withheld.is_empty() {
         ctx.input_mut(|input| input.events.extend(withheld));
     }

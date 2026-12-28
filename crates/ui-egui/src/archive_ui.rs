@@ -1726,7 +1726,47 @@ mod native {
         }
     }
 
-    fn overview_header(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
+    /// A title action selects the existing Backups review, never executes a
+    /// backup. The SDK owns the modal layer and reserved title focus stop.
+    fn title_backup(state: &mut State, app: &LightcraftApp, ui: &mut egui::Ui, slot: craft::ui::dialog::TitleSlot) -> bool {
+        let caption = tr("Back up catalog…");
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        let width = (ui.painter().layout_no_wrap(caption.to_owned(), t.font(14.0), p.text).size().x + 28.0).max(169.0);
+        let room = slot.rect();
+        // The SDK decides the actual title height. Do not draw past it or
+        // truncate a translated action: the ordinary body button remains.
+        if room.width() < width + 12.0 || room.height() < 28.0 {
+            return false;
+        }
+        slot.hold(ui, |ui, room| {
+            let height = room.height().min(34.0);
+            let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+            let x = if rtl { room.left() + 12.0 } else { room.right() - 12.0 - width };
+            let rect = egui::Rect::from_min_size(egui::pos2(x, room.center().y - height / 2.0), egui::vec2(width, height));
+            let geometry = [rect.left().to_bits(), rect.top().to_bits(), rect.width().to_bits(), rect.height().to_bits()];
+            let live = ui.is_enabled() && !measuring(ui) && matches!(app.ui.dialog, Some(crate::state::Dialog::Archive));
+            let owner = egui::Id::unique(("archive-title-backups", app.session.library_generation(), app.ui.workstation_revision, geometry));
+            let shown = Button::new(caption.to_owned())
+                .id(owner)
+                .enabled(live)
+                .tooltip(caption.to_owned())
+                .painted("")
+                .variant(overview_action_variant(ui.ctx(), false))
+                .show_at(ui, rect);
+            register(ui, "archive:overviewBackups", &shown.response);
+            if !measuring(ui) {
+                let ink = if live { p.text } else { p.muted };
+                ui.painter().text(shown.response.rect.center(), egui::Align2::CENTER_CENTER, caption, t.font(14.0), ink);
+            }
+            if live && !ui.ctx().will_discard() && shown.clicked() {
+                state.tab = Tab::Backups;
+            }
+        });
+        true
+    }
+
+    fn overview_header(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts, header_backup: bool) {
         let title = |ui: &mut egui::Ui| {
             let t = crate::theme::Tokens::get(ui.ctx());
             let p = crate::theme::ShellPalette::current(ui.ctx());
@@ -1735,15 +1775,17 @@ mod native {
         let backup = if ui.available_width() >= 540.0 {
             ui.horizontal(|ui| {
                 title(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    overview_action(ui, "archive:overviewBackups", "Back up catalog…", true, 168.0, 36.0, false)
-                })
-                .inner
+                !header_backup
+                    && ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            overview_action(ui, "archive:overviewBackups", "Back up catalog…", true, 168.0, 36.0, false)
+                        })
+                        .inner
             })
             .inner
         } else {
             title(ui);
-            button(ui, "archive:overviewBackups", "Back up catalog…", true)
+            !header_backup && button(ui, "archive:overviewBackups", "Back up catalog…", true)
         };
         if backup {
             state.tab = Tab::Backups;
@@ -1762,7 +1804,7 @@ mod native {
         }
     }
 
-    fn overview(state: &mut State, ui: &mut egui::Ui, generation: u64, revision: u64) -> Option<Action> {
+    fn overview(state: &mut State, ui: &mut egui::Ui, generation: u64, revision: u64, header_backup: bool) -> Option<Action> {
         let facts = overview_facts(state, generation, revision);
         let wide = ui.available_width() >= 640.0;
         let inset = if wide { 26 } else { 8 };
@@ -1771,7 +1813,7 @@ mod native {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 let reference = archive_reference_spacing(ui);
-                overview_header(state, ui, facts);
+                overview_header(state, ui, facts, header_backup);
                 if reference {
                     ui.add_space(11.0);
                 }
@@ -1792,7 +1834,7 @@ mod native {
             .inner
     }
 
-    fn detail(state: &mut State, app: &LightcraftApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<Action> {
+    fn detail(state: &mut State, app: &LightcraftApp, ui: &mut egui::Ui, rect: egui::Rect, header_backup: bool) -> Option<Action> {
         if state.tab == Tab::Overview {
             ui.painter().rect_filled(rect, 0.0, archive_canvas_surface(ui.ctx()));
         }
@@ -1808,7 +1850,7 @@ mod native {
         let scroll =
             egui::ScrollArea::vertical().id_salt(("archive-detail-scroll", state.tab)).max_height(room).auto_shrink([false, false]).show(ui, |ui| {
                 match state.tab {
-                    Tab::Overview => overview(state, ui, app.session.library_generation(), app.session.catalog.revision),
+                    Tab::Overview => overview(state, ui, app.session.library_generation(), app.session.catalog.revision, header_backup),
                     Tab::Drives => state.drives(ui, app.session.catalog.revision),
                     Tab::Health => state.health(ui, &selected),
                     Tab::Storage => state.storage(ui, app.session.catalog.revision),
@@ -1824,15 +1866,22 @@ mod native {
     }
 
     pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32) {
+        body_with_title(app, ui, body_max, None);
+    }
+
+    pub(crate) fn body_with_title(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32, slot: Option<craft::ui::dialog::TitleSlot>) {
         let Some((sidebar, room)) = split_body(ui, body_max) else { return };
         let mut state = std::mem::take(&mut app.archive_ui);
         if !measuring(ui) {
             state.follow(app.session.library_generation());
             state.poll_inventory(app, ui.ctx());
         }
-        sections(&mut state, ui, sidebar);
         let native = app.session.library.as_ref().is_some_and(|l| l.on_disk);
-        let action = detail(&mut state, app, ui, room);
+        // This is the same State and Backups page as the compact body
+        // control. When a real title slot exists it is the only quick action.
+        let header_backup = native && slot.is_some_and(|slot| title_backup(&mut state, app, ui, slot));
+        sections(&mut state, ui, sidebar);
+        let action = detail(&mut state, app, ui, room, header_backup);
         if !native {
             app.archive_ui = state;
             return;
@@ -2015,9 +2064,13 @@ mod native {
             assert!((overview.left() - 13.0).abs() <= 4.0 && (overview.height() - 36.0).abs() <= 1.0);
             assert!((overview.top() - 117.0).abs() <= 12.0 && (drives.top() - overview.top() - 45.0).abs() <= 2.0);
             assert!((root.left() - 269.0).abs() <= 8.0 && (root.top() - 171.0).abs() <= 20.0 && root.width() >= 1100.0);
+            let modal = archive_workspace_rect(h, "dialog:window");
             assert!(
-                backup.width() >= 166.0 && backup.height() >= 34.0 && (backup.right() - root.right()).abs() <= 8.0 && backup.bottom() <= root.top()
+                backup.width() >= 166.0 && backup.height() >= 28.0 && modal.contains_rect(backup) && backup.bottom() <= body.top(),
+                "the actual Backup action belongs to the real modal title: {backup:?} vs {body:?}"
             );
+            assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "archive:overviewBackups").count(), 1);
+            assert!((backup.right() - root.right()).abs() <= 24.0);
             assert!((counts.center().y - locations.center().y).abs() <= 4.0);
             assert!(counts.left().min(locations.left()) > root.center().x && counts.intersect(locations).area() <= 0.0);
             assert!(counts.height() >= 32.0 && locations.height() >= 32.0);
@@ -2065,6 +2118,87 @@ mod native {
                 assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
                 assert_eq!(workspace_physical(&h), physical);
             }
+        }
+
+        fn backup_action_ax(h: &Headless) -> egui::accesskit::NodeId {
+            let hit = crate::control::widget_hit(&h.app, "archive:overviewBackups").expect("actual Backup action");
+            let id = hit.id.accesskit_id();
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AX tree");
+            let node = &tree.update().nodes.iter().find(|(key, _)| *key == id).expect("real Backup node").1;
+            assert_eq!(node.role(), egui::accesskit::Role::Button);
+            assert!(node.supports_action(egui::accesskit::Action::Click));
+            assert!(node.label().is_some_and(|v| v.contains("Back up catalog")));
+            let r = archive_workspace_rect(h, "archive:overviewBackups");
+            assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center()));
+            id
+        }
+
+        fn click_backup_ax(h: &mut Headless, id: egui::accesskit::NodeId) {
+            h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            }));
+            h.step();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+        }
+
+        fn backup_pointer(h: &mut Headless, at: egui::Pos2, pressed: bool) {
+            h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+
+        #[test]
+        fn archive_title_backup_is_modal_scoped_and_has_one_real_compact_fallback() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-title-backup", 3, [640, 480]);
+            let mut h = Headless::new(lib.on_disk_app(), [1440.0, 900.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
+            let physical = workspace_physical(&h);
+            let undo = h.app.session.undo.len();
+            let journal = h.app.session.journal.clone();
+            workspace_click(&mut h, "archive:open");
+            assert_archive_foreground(&h, "Library");
+            assert_wide_archive_reference(&h);
+            let old = backup_action_ax(&h);
+            let at = archive_workspace_rect(&h, "archive:overviewBackups").center();
+            h.events.push(egui::Event::PointerMoved(at));
+            h.step();
+            backup_pointer(&mut h, at, true);
+            // Close and reopen the same modal without another paint. The
+            // title action belongs to the old workstation revision.
+            h.app.run("view.back", json!({})).unwrap();
+            h.app.run("archive.open", json!({})).unwrap();
+            backup_pointer(&mut h, at, false);
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.archive_ui.tab, Tab::Overview);
+            let current = backup_action_ax(&h);
+            assert_ne!(old, current);
+            click_backup_ax(&mut h, old);
+            assert_eq!(h.app.archive_ui.tab, Tab::Overview);
+            click_backup_ax(&mut h, current);
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups);
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "archive:overview");
+            h.size = egui::vec2(1025.0, 700.0);
+            h.step();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let fallback = archive_workspace_rect(&h, "archive:overviewBackups");
+            assert!(archive_workspace_rect(&h, "archive:scrollRoom").contains_rect(fallback));
+            assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "archive:overviewBackups").count(), 1);
+            backup_action_ax(&h);
+            workspace_click(&mut h, "archive:overviewBackups");
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups);
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "button:dialogOk");
+            assert!(h.app.ui.dialog.is_none());
+            assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+            assert_eq!(workspace_physical(&h), physical);
+            assert_eq!(h.app.session.journal, journal);
+            assert_eq!(h.app.session.undo.len(), undo);
         }
 
         fn assert_archive_no_implicit_work(h: &Headless) {
@@ -2943,7 +3077,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::{State, body, toolbar_status};
+pub(crate) use native::{State, body, body_with_title, toolbar_status};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
@@ -2951,6 +3085,11 @@ pub(crate) struct State;
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn body(_: &mut LightcraftApp, ui: &mut egui::Ui, _: f32) {
     ui.label(tr("Archive tools are available in the native desktop app."));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn body_with_title(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32, _: Option<craft::ui::dialog::TitleSlot>) {
+    body(app, ui, body_max);
 }
 
 #[cfg(target_arch = "wasm32")]
