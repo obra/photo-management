@@ -257,6 +257,12 @@ pub(super) fn test_forget_group_plan(app: &mut LightcraftApp) {
     }
 }
 
+// The near-full desktop worktable can match the reference anchors. Smaller
+// or inspector-constrained bodies keep their existing responsive geometry.
+fn reference_wide(inner: Rect) -> bool {
+    inner.width() >= 1320.0 && inner.height() >= 780.0
+}
+
 fn button(
     ui: &mut Ui,
     rect: Rect,
@@ -274,12 +280,16 @@ fn button(
     child.shrink_clip_rect(rect);
     let response = child.add_enabled(
         enabled,
-        egui::Button::new(egui::RichText::new(text).size(13.0).color(if primary { palette.on_accent } else { palette.text }))
-            .fill(if primary { palette.accent } else { palette.control })
-            .stroke(egui::Stroke::new(1.0, palette.divider))
-            .corner_radius(6.0)
-            .truncate()
-            .min_size(rect.size()),
+        egui::Button::new(egui::RichText::new(text).size(if rect.height() >= 44.0 { 14.0 } else { 13.0 }).color(if primary {
+            palette.on_accent
+        } else {
+            palette.text
+        }))
+        .fill(if primary { palette.accent } else { palette.control })
+        .stroke(egui::Stroke::new(1.0, palette.divider))
+        .corner_radius(6.0)
+        .truncate()
+        .min_size(rect.size()),
     );
     widgets::screen_reader_name(ui.ctx(), response.id, spoken);
     widgets::register_response(format!("cull:ab-{id}"), response.rect, &response);
@@ -412,11 +422,22 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pair, inner:
     let t = Tokens::get(ui.ctx());
     let width = inner.width();
     let back_rect = Rect::from_min_size(pos2(inner.right() - 164.0, top + 8.0), vec2(164.0, 34.0));
-    let heading = pos2(inner.left(), top + 8.0);
-    ui.painter().text(heading, Align2::LEFT_TOP, tr("Compare two frames"), t.semibold(22.0), palette.text);
-    let title_painter = ui.painter().with_clip_rect(Rect::from_min_max(pos2(inner.left(), top + 38.0), pos2(back_rect.left() - 8.0, top + 59.0)));
-    let line = widgets::one_line(&title_painter, &s.name, t.font(13.0), palette.muted, (width - 180.0).max(1.0));
-    title_painter.galley(pos2(inner.left(), top + 38.0), line, palette.muted);
+    let wide = reference_wide(inner);
+    let heading = pos2(inner.left(), top + if wide { 14.0 } else { 8.0 });
+    ui.painter().text(heading, Align2::LEFT_TOP, tr("Compare two frames"), t.semibold(if wide { 21.0 } else { 22.0 }), palette.text);
+    // At the reference subtitle baseline the real linked/detail controls
+    // occupy the same row. Clip the run name before the linked label.
+    let title_top = top + if wide { 51.0 } else { 38.0 };
+    let title_right = if wide {
+        let linked_width = ui.painter().layout_no_wrap(tr("Linked view").to_owned(), t.font(13.0), palette.muted).size().x;
+        (back_rect.left() - 176.0 - 14.0 - linked_width - 12.0).max(inner.left() + 1.0)
+    } else {
+        back_rect.left() - 8.0
+    };
+    let title_width = if wide { (title_right - inner.left()).max(1.0) } else { (width - 180.0).max(1.0) };
+    let title_painter = ui.painter().with_clip_rect(Rect::from_min_max(pos2(inner.left(), title_top), pos2(title_right, title_top + 21.0)));
+    let line = widgets::one_line(&title_painter, &s.name, t.font(13.0), palette.muted, title_width);
+    title_painter.galley(pos2(inner.left(), title_top), line, palette.muted);
     let back_button = button(ui, back_rect, ("return", (identity(pair), "return")), tr("Return to frame"), tr("Return to frame"), true, false);
     if super::release_pointer_focus(&back_button).clicked() && !ui.ctx().will_discard() {
         back(app);
@@ -454,30 +475,37 @@ struct PanePicture<'a> {
     uv: Rect,
     detail: Option<Rect>,
     pic: Option<&'a super::pictures::Painted>,
+    wide: bool,
 }
 
 fn pane(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pane: PanePicture<'_>) -> Option<super::pictures::ComparisonPaint> {
-    let PanePicture { id, active, area, zoom, uv, detail, pic } = pane;
+    let PanePicture { id, active, area, zoom, uv, detail, pic, wide } = pane;
     let frame = s.frames.iter().find(|f| f.id == id)?;
     let p = ShellPalette::current(ui.ctx());
     let text = format!("{:02} / {}", frame.index + 1, tr(if active { "Active frame" } else { "Candidate" }));
     let color = if active { p.active } else { p.text };
     let t = Tokens::get(ui.ctx());
-    let heading = ui.painter().text(area.left_top() - vec2(0.0, 8.0), Align2::LEFT_BOTTOM, &text, t.semibold(15.0), color);
+    let heading = ui.painter().text(area.left_top() - vec2(0.0, if wide { 14.0 } else { 8.0 }), Align2::LEFT_BOTTOM, &text, t.semibold(15.0), color);
     let response = ui.interact(heading, ui.scope_id().with(("ab-pane-heading", id)), egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{text}, {}", frame.name)));
     widgets::screen_reader_name(ui.ctx(), response.id, &format!("{text}, {}", frame.name));
     let rendered = super::pictures::comparison_image(app, ui, id, area, zoom, uv, pic);
     if active {
-        ui.painter().rect_stroke(area.expand(2.0), 3.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+        let border = if wide { Rect::from_min_max(area.min - vec2(0.0, 3.0), area.max + vec2(0.0, 2.0)) } else { area.expand(2.0) };
+        ui.painter().rect_stroke(
+            border,
+            if wide { 4.0 } else { 3.0 },
+            egui::Stroke::new(if wide { 2.0 } else { 1.5 }, p.accent),
+            egui::StrokeKind::Inside,
+        );
     }
     if let Some(region) = detail {
         let crop = Rect::from_min_size(area.left_bottom() + vec2(8.0, 14.0), vec2(90.0, 90.0));
         super::pictures::comparison_excerpt(ui, id, crop, region, pic);
         let x = crop.right() + 16.0;
         let caption = if pic.is_some_and(|pic| pic.decision_ready()) { tr("Matching region") } else { tr("Region unavailable") };
-        ui.painter().text(pos2(x, crop.top() + 20.0), Align2::LEFT_CENTER, caption, t.font(14.0), p.text);
-        let line = widgets::one_line(ui.painter(), &frame.name, t.font(12.0), p.muted, (area.right() - x).max(1.0));
+        ui.painter().text(pos2(x, crop.top() + if wide { 22.0 } else { 20.0 }), Align2::LEFT_CENTER, caption, t.font(14.0), p.text);
+        let line = widgets::one_line(ui.painter(), &frame.name, t.font(if wide { 13.0 } else { 12.0 }), p.muted, (area.right() - x).max(1.0));
         ui.painter().galley(pos2(x, crop.top() + 38.0), line, p.muted);
         if pic.is_some_and(|pic| pic.decision_ready()) {
             ui.painter().text(pos2(x, crop.top() + 72.0), Align2::LEFT_CENTER, tr("Preview crop"), t.font(12.0), p.muted);
@@ -542,20 +570,37 @@ fn inspect_pane(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, id: u64, paint
     inspection_key(app) != old
 }
 
+fn reference_footer_widths(ui: &Ui, inner: Rect, keep_label: &str) -> Option<[f32; 3]> {
+    if !reference_wide(inner) {
+        return None;
+    }
+    let p = ShellPalette::current(ui.ctx());
+    let t = Tokens::get(ui.ctx());
+    let measure = |label: &str, minimum: f32| (ui.painter().layout_no_wrap(label.to_owned(), t.font(14.0), p.text).size().x + 16.0).max(minimum);
+    let widths = [measure(keep_label, 215.0), measure(tr("Pick active"), 125.0), measure(tr("Stage candidate"), 125.0)];
+    // Widen for real translated/scope text rather than truncate critical
+    // action scope to the illustrative reference's fixed English widths.
+    (widths.iter().sum::<f32>() + 142.0 <= inner.width()).then_some(widths)
+}
+
 fn footer(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pair, inner: Rect) {
     let p = ShellPalette::current(ui.ctx());
     let t = Tokens::get(ui.ctx());
-    let y = inner.bottom() - 62.0;
-    ui.painter().hline(inner.x_range(), y - 15.0, egui::Stroke::new(1.0, p.divider));
-    let at = |right: f32, w: f32| Rect::from_min_size(pos2(right - w, y), vec2(w, 42.0));
-    let keep = at(inner.right(), 212.0);
-    let pick = at(keep.left() - 12.0, 142.0);
-    let stage = at(pick.left() - 12.0, 150.0);
     let (keep_label, keep_spoken) = keep_words(app, s);
+    let widths = reference_footer_widths(ui, inner, &keep_label);
+    let wide = widths.is_some();
+    let [keep_width, pick_width, stage_width] = widths.unwrap_or([212.0, 142.0, 150.0]);
+    let y = inner.bottom() - if wide { 96.0 } else { 62.0 };
+    ui.painter().hline(inner.x_range(), y - if wide { 18.0 } else { 15.0 }, egui::Stroke::new(1.0, p.divider));
+    let at = |right: f32, w: f32| Rect::from_min_size(pos2(right - w, y), vec2(w, if wide { 44.0 } else { 42.0 }));
+    let gap = if wide { 11.0 } else { 12.0 };
+    let keep = at(inner.right(), keep_width);
+    let pick = at(keep.left() - gap, pick_width);
+    let stage = at(pick.left() - gap, stage_width);
     let Some(frame) = s.frames.iter().find(|f| f.id == s.target.photo) else { return };
     let count = format!("{} {:02}", tr("Active frame"), frame.index + 1);
     if stage.left() - inner.left() > 110.0 {
-        ui.painter().text(pos2(inner.left(), y + 21.0), Align2::LEFT_CENTER, count, t.font(14.0), p.text);
+        ui.painter().text(pos2(inner.left(), y + if wide { 13.0 } else { 21.0 }), Align2::LEFT_CENTER, count, t.font(14.0), p.text);
     }
     let candidate = s.frames.iter().find(|f| f.id == pair.candidate).map_or("", |f| f.name.as_str());
     let stage_name = format!("{}: {candidate}", tr("Stage candidate, without deciding"));
@@ -635,7 +680,8 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pai
     if !header(app, ui, s, pair, inner, top) {
         return;
     }
-    let content_top = top + 112.0;
+    let wide = reference_wide(inner);
+    let content_top = top + if wide { 121.0 } else { 112.0 };
     let with_regions = outer.height() >= 780.0 && inner.width() >= 940.0;
     let content_bottom = outer.bottom() - if with_regions { 240.0 } else { 108.0 };
     let mid = inner.center().x;
@@ -643,7 +689,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pai
     let right = Rect::from_min_max(pos2(mid + 10.0, content_top), pos2(inner.right(), content_bottom));
     ui.painter().vline(
         mid,
-        (content_top - 24.0)..=(content_bottom + if with_regions { 108.0 } else { 34.0 }),
+        (content_top - if wide { 36.0 } else { 24.0 })
+            ..=(content_bottom
+                + if wide && with_regions {
+                    126.0
+                } else if with_regions {
+                    108.0
+                } else {
+                    34.0
+                }),
         egui::Stroke::new(1.0, palette.divider),
     );
     let zoom = app.cull_view.zoom;
@@ -653,8 +707,10 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, pair: Pai
     let uv = super::pictures::comparison_window(ui, textures, left, zoom, app.cull_view.center);
     let center = if zoom { uv.center() } else { app.cull_view.center };
     let detail = with_regions.then(|| super::pictures::comparison_region(textures, center));
-    let candidate_paint = pane(app, ui, s, PanePicture { id: pair.candidate, active: false, area: left, zoom, uv, detail, pic: candidate.as_ref() });
-    let active_paint = pane(app, ui, s, PanePicture { id: pair.target.photo, active: true, area: right, zoom, uv, detail, pic: active.as_ref() });
+    let candidate_paint =
+        pane(app, ui, s, PanePicture { id: pair.candidate, active: false, area: left, zoom, uv, detail, pic: candidate.as_ref(), wide });
+    let active_paint =
+        pane(app, ui, s, PanePicture { id: pair.target.photo, active: true, area: right, zoom, uv, detail, pic: active.as_ref(), wide });
     // Input is evaluated after painting both with the same immutable region.
     // A change retires the previous exact decision authority; the next paint
     // must complete the two newly framed images before the footer can act.

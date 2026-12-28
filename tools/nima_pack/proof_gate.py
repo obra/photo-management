@@ -29,9 +29,17 @@ def read_bounded_json(path):
 
 def inspect_run(data, jobs, source, run):
     require(re.fullmatch(r"[0-9a-f]{40}", source) is not None and run > 0, "invalid exact qualification identity")
+    dispatch = data.get("event") == "workflow_dispatch" and data.get("head_branch") == "main"
+    explicit_ref = (data.get("event") == "create" and data.get("head_branch") == f"dot/nima-qualify-{source}"
+                    and (data.get("actor") or {}).get("login") == "obra"
+                    and (data.get("triggering_actor") or {}).get("login") == "obra")
+    # REST workflow run metadata can include the workflow ref after @.
+    # Accept only the exact branch associated with the already-checked event.
+    branch = data.get("head_branch")
+    paths = {WORKFLOW, f"{WORKFLOW}@{branch}", f"{WORKFLOW}@refs/heads/{branch}"}
     require(data.get("id") == run and data.get("head_sha") == source
-            and data.get("head_branch") == "main" and data.get("event") == "workflow_dispatch"
-            and data.get("path") == WORKFLOW and data.get("status") == "completed"
+            and (dispatch or explicit_ref)
+            and data.get("path") in paths and data.get("status") == "completed"
             and data.get("conclusion") == "success"
             and data.get("repository", {}).get("full_name") == REPO
             and data.get("head_repository", {}).get("full_name") == REPO,

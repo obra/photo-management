@@ -58,6 +58,44 @@ class ProofGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.inspect_run(workflow_run(),bad,HEAD,RUN)
 
+    def test_provider_workflow_path_may_carry_only_its_exact_ref_suffix(self):
+        manual = workflow_run()
+        for suffix in ("", "@main", "@refs/heads/main"):
+            self.assertEqual(gate.inspect_run({**manual, "path": gate.WORKFLOW + suffix}, jobs(), HEAD, RUN), 1)
+        branch = f"dot/nima-qualify-{HEAD}"
+        created = {**manual, "event": "create", "head_branch": branch,
+                   "actor": {"login": "obra"}, "triggering_actor": {"login": "obra"}}
+        for suffix in ("", "@" + branch, "@refs/heads/" + branch):
+            self.assertEqual(gate.inspect_run({**created, "path": gate.WORKFLOW + suffix}, jobs(), HEAD, RUN), 1)
+        for bad in ("@main", "@other", "@refs/tags/" + branch, "@" + branch + "-extra"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.inspect_run({**created, "path": gate.WORKFLOW + bad}, jobs(), HEAD, RUN)
+
+    def test_only_owner_created_exact_current_main_qualification_ref(self):
+        data = workflow_run()
+        data.update(event="create", head_branch=f"dot/nima-qualify-{HEAD}",
+                    actor={"login": "obra"}, triggering_actor={"login": "obra"})
+        self.assertEqual(gate.inspect_run(data, jobs(), HEAD, RUN), 1)
+        for key, value in (
+            ("head_branch", "main"),
+            ("head_branch", "dot/nima-qualify-" + "b" * 40),
+            ("head_branch", f"dot/nima-qualify-{HEAD}-extra"),
+            ("head_branch", f"dot/nima-embed-{HEAD}-{RUN}"),
+            ("head_branch", f"refs/tags/dot/nima-qualify-{HEAD}"),
+            ("event", "push"),
+            ("event", "pull_request_target"),
+            ("event", "workflow_dispatch"),
+            ("actor", {"login": "someone-else"}),
+            ("actor", {}),
+            ("triggering_actor", {"login": "someone-else"}),
+            ("triggering_actor", {}),
+            ("head_sha", "b" * 40),
+            ("head_repository", {"full_name": "fork/photo-management"}),
+            ("repository", {"full_name": "fork/photo-management"}),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                gate.inspect_run({**data, key: value}, jobs(), HEAD, RUN)
+
     def test_only_exact_allowlisted_reports_with_frozen_positive_result(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)/"mac"

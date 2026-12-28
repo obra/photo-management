@@ -1,8 +1,11 @@
 name: Optional local NIMA qualification (no model publication)
 
 # Explicit main-only, repository-scoped data/model proof. No normal push/PR
-# trigger and no binary/weight upload. Review result before embedding enable.
+# trigger and no binary/weight upload. An owner-created exact-main request ref
+# is the second explicit operator interface; no other ref runs a job.
+# Review result before embedding enable.
 on:
+  create:
   workflow_dispatch:
     inputs:
       qualify_pinned_model:
@@ -15,16 +18,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: aesthetic-model-qualification-${{ github.ref }}
+  group: aesthetic-model-qualification-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   native-reference:
     if: >-
       github.repository == 'obra/photo-management' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.qualify_pinned_model
+      (
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main' && inputs.qualify_pinned_model) ||
+        (github.event_name == 'create' && github.event.ref_type == 'branch' &&
+         github.actor == 'obra' && github.triggering_actor == 'obra' &&
+         github.event.ref == format('dot/nima-qualify-{0}', github.sha) &&
+         github.ref == format('refs/heads/dot/nima-qualify-{0}', github.sha))
+      )
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -48,8 +56,26 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
     steps:
+      - name: Require exact current main (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == obra/photo-management ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ "$GITHUB_REF" == refs/heads/main ]] ;;
+            create)
+              [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_ACTOR" == obra && "$GITHUB_TRIGGERING_ACTOR" == obra ]]
+              [[ "$GITHUB_REF" == "refs/heads/dot/nima-qualify-$GITHUB_SHA" ]]
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -73,6 +99,11 @@ jobs:
           cargo test --locked --release --target ${{ matrix.target }} -p lightcraft-faces --lib
           aesthetic::ci_reference::tests::pinned_nima_ci_reference_qualification
           -- --ignored --exact --nocapture
+      - name: Require current main before artifact upload (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - name: Publish qualification reports only (no model, images, HDF5, package)
         uses: actions/upload-artifact@v4
         with:

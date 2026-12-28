@@ -24,6 +24,8 @@ import tarfile
 import tempfile
 import time
 
+from nima_pack.request import resolve_run_id
+
 LEGAL = {
     "ALPHA.txt", "ATTRIBUTION.md", "BUILD-SOURCE.txt", "ICON-LICENSE.txt",
     "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "OFL-Inter.txt", "OFL-NotoSerif.txt", "OFL-CormorantGaramond.txt", "README.md",
@@ -56,15 +58,26 @@ def within(path: Path, root: Path) -> bool:
     return path.resolve().is_relative_to(root.resolve())
 
 
-def runner_root(environ: dict[str, str], system: str, machine: str) -> Path:
+def runner_root(environ: dict[str, str], system: str, machine: str, *, embedded_nima=False) -> Path:
     """Fail closed outside the authorized standard Apple Silicon CI job."""
     require(system == "darwin" and machine == "arm64", "requires native macOS arm64")
     require(environ.get("GITHUB_ACTIONS") == "true" and environ.get("GITHUB_REPOSITORY") == "obra/photo-management",
             "runs only in the repository's GitHub Actions job")
     require(environ.get("RUNNER_OS") == "macOS" and environ.get("RUNNER_ARCH") == "ARM64"
             and environ.get("RUNNER_ENVIRONMENT") == "github-hosted", "requires standard GitHub-hosted macOS runner")
-    require(environ.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch")
-            and environ.get("GITHUB_REF") == "refs/heads/main", "only trusted main push/dispatch")
+    ordinary = (environ.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch")
+                and environ.get("GITHUB_REF") == "refs/heads/main")
+    explicit_ref = False
+    if embedded_nima and environ.get("GITHUB_EVENT_NAME") == "create":
+        expected_workflow = ("obra/photo-management/.github/workflows/aesthetic-embedded-native.yml@"
+                             + environ.get("GITHUB_REF", ""))
+        if environ.get("GITHUB_WORKFLOW_REF") == expected_workflow:
+            try:
+                resolve_run_id(environ, "")
+                explicit_ref = True
+            except ValueError:
+                pass
+    require(ordinary or explicit_ref, "only trusted main push/dispatch or explicit embedded request")
     require(bool(environ.get("RUNNER_TEMP")), "missing RUNNER_TEMP")
     root = Path(environ["RUNNER_TEMP"]).resolve(strict=True)
     require(root.is_dir() and root != Path.home() and root != Path("/"), "invalid runner temporary directory")
@@ -575,7 +588,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True, help="new proof directory inside RUNNER_TEMP")
     args = parser.parse_args()
     try:
-        root = runner_root(dict(os.environ), sys.platform, platform.machine())
+        root = runner_root(dict(os.environ), sys.platform, platform.machine(), embedded_nima=args.embedded_nima)
         require(args.source == os.environ.get("GITHUB_SHA"), "declared source differs from trusted main event")
         workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
         require(within(args.archive, workspace) and not args.archive.is_symlink(), "archive outside runner checkout")

@@ -83,6 +83,33 @@ class SmokeTests(unittest.TestCase):
                 with self.assertRaises(smoke.ProbeError):
                     smoke.runner_root(settings, system, machine)
 
+    def test_only_explicit_embedded_owner_created_source_ref(self):
+        with tempfile.TemporaryDirectory() as root:
+            ref = f"refs/heads/dot/nima-embed-{SOURCE}-1234"
+            env = dict(GITHUB_ACTIONS="true", GITHUB_REPOSITORY="obra/photo-management",
+                       RUNNER_OS="macOS", RUNNER_ARCH="ARM64", RUNNER_ENVIRONMENT="github-hosted",
+                       GITHUB_REF=ref, GITHUB_SHA=SOURCE, GITHUB_REF_TYPE="branch", GITHUB_ACTOR="obra",
+                       GITHUB_TRIGGERING_ACTOR="obra", GITHUB_EVENT_NAME="create", RUNNER_TEMP=root,
+                       GITHUB_WORKFLOW_REF="obra/photo-management/.github/workflows/aesthetic-embedded-native.yml@" + ref)
+            self.assertEqual(smoke.runner_root(env, "darwin", "arm64", embedded_nima=True),
+                             Path(root).resolve())
+            with self.assertRaises(smoke.ProbeError):
+                smoke.runner_root(env, "darwin", "arm64")
+            for key, value in (
+                ("GITHUB_SHA", "2" * 40),
+                ("GITHUB_REF", f"refs/tags/dot/nima-embed-{SOURCE}-1234"),
+                ("GITHUB_REF", f"refs/heads/dot/nima-qualify-{SOURCE}"),
+                ("GITHUB_REF", f"refs/heads/dot/nima-embed-{SOURCE}-0"),
+                ("GITHUB_REF", f"refs/heads/dot/nima-embed-{SOURCE}-01"),
+                ("GITHUB_REF_TYPE", "tag"),
+                ("GITHUB_ACTOR", "other"),
+                ("GITHUB_TRIGGERING_ACTOR", "other"),
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_WORKFLOW_REF", "wrong"),
+            ):
+                with self.subTest(key=key, value=value), self.assertRaises(smoke.ProbeError):
+                    smoke.runner_root({**env, key: value}, "darwin", "arm64", embedded_nima=True)
+
     def test_exact_safe_package(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

@@ -2,8 +2,10 @@ name: Explicit optional embedded NIMA native alpha
 
 # No model or changed runtime in ordinary pushes/builds. This dispatch
 # publishes the explicit native alpha variant, and only if a previous exact-
-# source qualification run proved both supported platforms. No release/tag.
+# source qualification run proved both supported platforms. Owner-created exact
+# main request ref is the second explicit operator interface. No release/tag.
 on:
+  create:
   workflow_dispatch:
     inputs:
       qualification_run_id:
@@ -21,31 +23,59 @@ permissions:
   actions: read
 
 concurrency:
-  group: aesthetic-embedded-native-${{ github.ref }}
+  group: aesthetic-embedded-native-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   prerequisite:
     if: >-
       github.repository == 'obra/photo-management' &&
-      github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.publish_embedded_alpha
+      (
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == 'refs/heads/main' && inputs.publish_embedded_alpha) ||
+        (github.event_name == 'create' && github.event.ref_type == 'branch' &&
+         github.actor == 'obra' && github.triggering_actor == 'obra' &&
+         github.ref == format('refs/heads/{0}', github.event.ref) &&
+         startsWith(github.ref, format('refs/heads/dot/nima-embed-{0}-', github.sha)))
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 8
-    env:
-      RUN_ID: ${{ inputs.qualification_run_id }}
     steps:
+      - name: Require exact current main (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == obra/photo-management ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ "$GITHUB_REF" == refs/heads/main ]] ;;
+            create)
+              [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_ACTOR" == obra && "$GITHUB_TRIGGERING_ACTOR" == obra ]]
+              [[ "$GITHUB_REF" =~ ^refs/heads/dot/nima-embed-$GITHUB_SHA-[1-9][0-9]{0,19}$ ]]
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Resolve explicit qualification run ID
+        id: request
+        env:
+          DISPATCH_RUN_ID: ${{ inputs.qualification_run_id }}
+        shell: bash
+        run: python tools/nima_pack/request.py >> "$GITHUB_OUTPUT"
       - name: Identify prior exact trusted workflow run (read only)
         id: prior
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.request.outputs.run_id }}
         shell: bash
         run: |
           [[ "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
@@ -57,17 +87,19 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: obra/photo-management
-          run-id: ${{ inputs.qualification_run_id }}
-          name: teststrip-nima-qualification-report-linux-x86_64-${{ inputs.qualification_run_id }}-${{ steps.prior.outputs.attempt }}
+          run-id: ${{ steps.request.outputs.run_id }}
+          name: teststrip-nima-qualification-report-linux-x86_64-${{ steps.request.outputs.run_id }}-${{ steps.prior.outputs.attempt }}
           path: ${{ runner.temp }}/nima-linux-report
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           repository: obra/photo-management
-          run-id: ${{ inputs.qualification_run_id }}
-          name: teststrip-nima-qualification-report-macos-arm64-${{ inputs.qualification_run_id }}-${{ steps.prior.outputs.attempt }}
+          run-id: ${{ steps.request.outputs.run_id }}
+          name: teststrip-nima-qualification-report-macos-arm64-${{ steps.request.outputs.run_id }}-${{ steps.prior.outputs.attempt }}
           path: ${{ runner.temp }}/nima-mac-report
       - name: Require both actual native and independent authored report gates
+        env:
+          RUN_ID: ${{ steps.request.outputs.run_id }}
         shell: bash
         run: >-
           python tools/nima_pack/proof_gate.py --source "$GITHUB_SHA" --run "$RUN_ID"
@@ -102,8 +134,26 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
     steps:
+      - name: Require exact current main (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == obra/photo-management ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ "$GITHUB_REF" == refs/heads/main ]] ;;
+            create)
+              [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_ACTOR" == obra && "$GITHUB_TRIGGERING_ACTOR" == obra ]]
+              [[ "$GITHUB_REF" =~ ^refs/heads/dot/nima-embed-$GITHUB_SHA-[1-9][0-9]{0,19}$ ]]
+              ;;
+            *) exit 1 ;;
+          esac
+          test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -124,6 +174,7 @@ jobs:
         run: |
           python -m unittest discover -s tools -p test_autobuild.py
           python -m unittest discover -s tools -p test_nima_proof_gate.py
+          python -m unittest discover -s tools -p test_nima_request.py
           python -m unittest discover -s tools -p test_macos_native_gui_smoke.py
       - name: Fresh pinned conversion and independent numerical proof on this package runner
         timeout-minutes: 12
@@ -156,6 +207,11 @@ jobs:
           --binaries target/${{ matrix.target }}/release
           --out dist/nima-autobuild --source "$GITHUB_SHA"
           --nima-data-dir "$RUNNER_TEMP/teststrip-nima/data"
+      - name: Require current main before artifact upload (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
         with:
           name: teststrip-alpha-nima-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -163,6 +219,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - name: Require current main before artifact upload (read only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: test "$(gh api repos/obra/photo-management/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
       - name: Upload separate model numerical/provenance evidence only
         uses: actions/upload-artifact@v4
         with:
