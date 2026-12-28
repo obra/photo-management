@@ -57,6 +57,9 @@ pub fn measure(input: &Input) -> Frame {
     out.summary.look = hash(&small).unwrap_or(0);
     out.outline = Outline::new(&small);
     out.noise = scales.noise;
+    if input.source != crate::Source::Unknown {
+        out.summary.set_noise_proxy(scales.noise_proxy);
+    }
     let sharp = w.max(h) >= SMALLEST;
     if sharp {
         let mut row = Row::default();
@@ -138,4 +141,183 @@ fn detail(out: &mut Frame) {
         out.summary.local[i / 4] |= band << (2 * (i % 4));
     }
     out.summary.detail = pack((found.len() >= FEW).then(|| rank(&mut found, 0.9)));
+}
+
+#[cfg(test)]
+mod noise_proxy_receipt_tests {
+    use super::*;
+
+    fn block_image(w: usize, h: usize, middle: i32, amplitude: u8) -> Vec<u8> {
+        let mut state = 12435u32;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for _ in 0..w * h {
+            // Deterministic authored fixture noise, not a file fingerprint.
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let signed = ((state >> 24) as i32) - 128;
+            let v = (middle + signed * i32::from(amplitude) / 128).clamp(0, 255) as u8;
+            rgb.extend([v; 3]);
+        }
+        rgb
+    }
+
+    fn read(w: usize, h: usize, rgb: &[u8]) -> Summary {
+        measure(&Input { rgb, width: w, height: h, source: crate::Source::File, ..Input::default() }).summary().clone()
+    }
+
+    #[test]
+    fn quiet_midtones_distinguish_quantized_zero_from_missing() {
+        let (w, h) = (1024, 512);
+        let clean = read(w, h, &block_image(w, h, 128, 0));
+        let clipped = read(w, h, &block_image(w, h, 255, 0));
+        let dark = read(w, h, &block_image(w, h, 8, 2));
+        assert_eq!(clean.noise_proxy(), Some(0.0));
+        assert_eq!(clipped.noise_proxy(), None);
+        assert_eq!(dark.noise_proxy(), None);
+    }
+
+    #[test]
+    fn measured_noise_proxy_increases_and_round_trips() {
+        let (w, h) = (1024, 512);
+        let low = read(w, h, &block_image(w, h, 128, 6));
+        let high = read(w, h, &block_image(w, h, 128, 28));
+        assert!(low.noise_proxy().is_some_and(|v| v > 0.0));
+        assert!(matches!((low.noise_proxy(),high.noise_proxy()),(Some(a),Some(b)) if b > a));
+        let mut bytes = Vec::new();
+        high.write(&mut bytes);
+        let mut input = &bytes[..];
+        let decoded = Summary::read(&mut input);
+        assert_eq!(decoded, Ok(Some(high)));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn low_resolution_still_has_no_focus_and_invalid_input_no_floor() {
+        let p = read(512, 256, &block_image(512, 256, 128, 16));
+        assert_eq!(p.detail(), None);
+        assert!(p.noise_proxy().is_some_and(|v| v > 0.0));
+        let verdict = crate::verdict_stored(&[Some(&p)]);
+        assert_eq!(verdict.frames[0].focus.gap, Some(crate::Gap::SmallPicture));
+        let missing = read(1024, 512, &[]);
+        assert_eq!(missing.noise_proxy(), None);
+        let too_few_ordinary_blocks = read(64, 64, &block_image(64, 64, 128, 16));
+        assert_eq!(too_few_ordinary_blocks.noise_proxy(), None);
+        let pixels = block_image(512, 256, 128, 16);
+        let unknown = measure(&Input { rgb: &pixels, width: 512, height: 256, source: crate::Source::Unknown, ..Input::default() });
+        assert_eq!(unknown.summary().noise_proxy(), None);
+    }
+
+    #[test]
+    fn version_two_legacy_zero_remains_current_and_preserves_other_fields() {
+        let s = read(1024, 512, &block_image(1024, 512, 128, 12));
+        assert_eq!(VERSION, 2);
+        assert!(s.noise_proxy().is_some());
+        let mut legacy = s.clone();
+        // Historical v2 writer left this reserved byte 0; all other fields
+        // are current v2 values. Author this record instead of reading user data.
+        legacy.noise = 0;
+        let mut bytes = Vec::new();
+        legacy.write(&mut bytes);
+        let mut input = &bytes[..];
+        let parsed = Summary::read(&mut input).ok().flatten();
+        assert!(parsed.as_ref().is_some_and(Summary::is_current));
+        assert_eq!(parsed.as_ref().and_then(Summary::noise_proxy), None);
+        assert_eq!(parsed, Some(legacy.clone()));
+        assert!(input.is_empty());
+        let mut restored = legacy;
+        restored.noise = s.noise;
+        assert_eq!(restored, s);
+    }
+
+    #[test]
+    fn near_zero_noise_proxy_has_distinct_codes_and_invalid_is_unknown() {
+        let mut s = Summary::default();
+        assert_eq!(s.noise_proxy(), None);
+        s.set_noise_proxy(Some(0.0));
+        assert_eq!(s.noise, 1);
+        assert_eq!(s.noise_proxy(), Some(0.0));
+        s.set_noise_proxy(Some(0.0000005));
+        assert_eq!(s.noise, 1);
+        assert_eq!(s.noise_proxy(), Some(0.0)); // a positive input may quantize to zero
+        s.set_noise_proxy(Some(0.000001));
+        assert_eq!(s.noise, 2);
+        assert!(s.noise_proxy().is_some_and(|v| v > 0.0));
+        let mut previous = 0.0;
+        for n in [0.00005f32, 0.0002, 0.0005, 0.001, 0.002, 0.01, 0.25] {
+            s.set_noise_proxy(Some(n));
+            let decoded = s.noise_proxy();
+            assert!(decoded.is_some_and(|x| x > previous && (x - n).abs() <= 0.001));
+            previous = decoded.unwrap_or(0.0);
+        }
+        let mut previous = -1.0;
+        for code in 1..=255u8 {
+            s.noise = code;
+            let decoded = s.noise_proxy();
+            assert!(decoded.is_some_and(|v| v > previous && v <= 0.25));
+            previous = decoded.unwrap_or(-1.0);
+        }
+        assert_eq!(s.noise_proxy(), Some(0.25));
+        for n in [Some(f32::NAN), Some(f32::INFINITY), Some(-0.1), Some(0.251), None] {
+            s.set_noise_proxy(n);
+            assert_eq!(s.noise_proxy(), None);
+            assert_eq!(s.noise, 0);
+        }
+    }
+
+    #[test]
+    fn authored_noiseless_checkerboard_has_positive_high_frequency_proxy() {
+        let (w, h) = (1024, 512);
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = if (i % w + i / w) % 2 == 0 { 120 } else { 136 };
+                [v; 3]
+            })
+            .collect();
+        let s = read(w, h, &rgb);
+        // Exact deterministic mixed second derivative, not stochastic noise.
+        assert!(s.noise_proxy().is_some_and(|v| (0.10..0.11).contains(&v)));
+    }
+
+    #[test]
+    fn independent_frozen_v2_binary_record_zero_is_unknown() {
+        // Encoded independently of the new writer: v2 header, 88-byte body.
+        // [source File, bias unavailable, 1024x512, look zero, singles, grids, no faces].
+        let mut bytes = vec![2, 0, 88, 0, 2, 128, 0, 4, 0, 2];
+        bytes.extend([0; 8]);
+        bytes.extend([0, 128, 190, 128, 3, 2, 4, 1, 0, 0, 200, 100, 0]);
+        bytes.extend([100; 24]);
+        bytes.extend([85; 12]);
+        bytes.extend([21; 24]);
+        bytes.push(0);
+        let mut input = &bytes[..];
+        let parsed = Summary::read(&mut input).ok().flatten();
+        assert!(parsed.as_ref().is_some_and(Summary::is_current));
+        assert_eq!(parsed.as_ref().and_then(Summary::noise_proxy), None);
+        assert_eq!(parsed.as_ref().map(Summary::size), Some((1024, 512)));
+        assert_eq!(parsed.as_ref().map(|s| (s.middle, s.bright, s.detail, s.noise)), Some((128, 190, 100, 0)));
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn new_diagnostic_byte_is_inert_for_stored_and_full_verdicts() {
+        let (w, h) = (1024, 512);
+        let mut pixels = block_image(w, h, 128, 8);
+        for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let contrast = if (x / 23 + y / 27) % 2 == 0 { 40 } else { -40 };
+            for p in pixel {
+                *p = (i32::from(*p) + contrast).clamp(0, 255) as u8;
+            }
+        }
+        let a = measure(&Input { rgb: &pixels, width: w, height: h, source: crate::Source::File, ..Input::default() });
+        let varied: Vec<u8> = pixels.iter().map(|x| (i32::from(*x) * 3 / 4 + 32) as u8).collect();
+        let b = measure(&Input { rgb: &varied, width: w, height: h, source: crate::Source::File, ..Input::default() });
+        let (mut old_a, mut old_b) = (a.clone(), b.clone());
+        old_a.summary.noise = 0; // authored legacy byte only; all ranking evidence retained
+        old_b.summary.noise = 0;
+        assert_eq!(
+            crate::verdict_stored(&[Some(a.summary()), Some(b.summary())]),
+            crate::verdict_stored(&[Some(old_a.summary()), Some(old_b.summary())])
+        );
+        assert_eq!(crate::verdict(&[&a, &b]), crate::verdict(&[&old_a, &old_b]));
+    }
 }

@@ -2,7 +2,9 @@ use crate::face::{Face, Pose};
 use crate::input::{Rect, Source};
 use serde::{Deserialize, Serialize};
 
-/// The version of everything measured here. Numbers from different versions are never compared; raise it when any of them changes.
+/// Version of comparable measurements and record layout. Raise when these change.
+/// The formerly unused v2 noise byte is now optional diagnostic evidence only;
+/// zero in an older v2 record remains unavailable and does not invalidate it.
 pub const VERSION: u16 = 2;
 
 /// Cells of the coarse grid of detail kept for later, across and down.
@@ -21,6 +23,9 @@ pub struct Summary {
     pub(crate) size: [u16; 2],
     /// 0 for none.
     pub(crate) look: u64,
+    /// Optional quiet-tenth high-frequency response proxy, 0=unavailable;
+    /// codes 1..255 pack sqrt(0..0.25 of upright rendered luma white); code 1
+    /// is quantized zero, not proof of no noise. Not used for ranking.
     pub(crate) noise: u8,
     /// Brightness: the middle of the picture's, of its brightest tenth, and of the subject's.
     pub(crate) middle: u8,
@@ -204,6 +209,17 @@ impl Summary {
 
     pub(crate) fn set_bias(&mut self, bias: Option<i8>) {
         self.bias = bias.map_or(NO_BIAS, |b| b.max(NO_BIAS + 1));
+    }
+
+    /// Quiet-tenth high-frequency response in upright rendered 8-bit sRGB luma,
+    /// normalized by white. Texture and resampling can also raise it.
+    /// Neither a mathematical lower bound nor a calibrated sensor-noise score.
+    pub fn noise_proxy(&self) -> Option<f32> {
+        unpack_to(self.noise, 0.5).map(|v| v * v)
+    }
+
+    pub(crate) fn set_noise_proxy(&mut self, value: Option<f32>) {
+        self.noise = pack_to(value.filter(|v| (0.0..=0.25).contains(v)).map(f32::sqrt), 0.5);
     }
 
     pub fn detail(&self) -> Option<f32> {

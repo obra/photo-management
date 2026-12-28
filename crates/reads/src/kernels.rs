@@ -101,13 +101,15 @@ pub(crate) struct Scales {
     pub coarse: Plane,
     /// Grain, as a fraction of white. JPEG flattens quiet areas, so this is what the noise is at least.
     pub noise: f32,
+    /// Diagnostic only: quiet-tenth high-frequency proxy when enough ordinary-luminance blocks exist.
+    pub noise_proxy: Option<f32>,
 }
 
 impl Scales {
     pub fn new(fine: Plane) -> Self {
-        let noise = noise(&fine);
+        let (noise, noise_proxy) = noise(&fine);
         let coarse = smooth(&shrink(&fine, 2));
-        Self { fine, coarse, noise }
+        Self { fine, coarse, noise, noise_proxy }
     }
 
     /// The piece at `x`, `y` of `w` by `h` half-size pixels.
@@ -119,7 +121,11 @@ impl Scales {
             let data = (y0 * k..y1 * k).flat_map(|y| &p.row(y as isize)[x0 * k..x1 * k]).copied().collect();
             Plane { w: (x1 - x0) * k, h: (y1 - y0) * k, data }
         };
-        Part { scales: Scales { fine: cut(&self.fine, 2), coarse: cut(&self.coarse, 1), noise: self.noise }, left, top }
+        Part {
+            scales: Scales { fine: cut(&self.fine, 2), coarse: cut(&self.coarse, 1), noise: self.noise, noise_proxy: self.noise_proxy },
+            left,
+            top,
+        }
     }
 
     /// Smallest squared coarse gradient, in raw units, that is an edge and not grain.
@@ -237,7 +243,7 @@ fn sobel(rows: [&[i16]; 5], smooth: &mut [i16], slope: &mut [i16], gx: &mut [i16
 }
 
 /// Grain from the quietest tenth of 32 px blocks, by the response to a kernel that ignores ramps and straight edges.
-fn noise(p: &Plane) -> f32 {
+fn noise(p: &Plane) -> (f32, Option<f32>) {
     const BLOCK: usize = 32;
     let across = p.w.saturating_sub(2) / BLOCK;
     let mut found: Vec<f32> = Vec::with_capacity(across * (p.h / BLOCK));
@@ -273,14 +279,16 @@ fn noise(p: &Plane) -> f32 {
             }
         }
     }
-    if found.len() < 10 {
+    let supported = found.len() >= 10;
+    if !supported {
         found.append(&mut dark);
     }
     if found.is_empty() {
-        return 0.0;
+        return (0.0, None);
     }
     let tenth = found.len() / 10;
     let (_, v, _) = found.select_nth_unstable_by(tenth, f32::total_cmp);
     let mean = *v / (BLOCK * BLOCK / 2) as f32;
-    (std::f32::consts::FRAC_PI_2).sqrt() * mean / 6.0 / WHITE
+    let estimate = (std::f32::consts::FRAC_PI_2).sqrt() * mean / 6.0 / WHITE;
+    (estimate, supported.then_some(estimate))
 }

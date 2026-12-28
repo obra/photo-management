@@ -961,7 +961,9 @@ impl Session {
                 return json!({"id":id,"status":"forgotten"});
             }
             if let Some(e) = res.store.get(id, k) {
-                return json!({"id":id,"status":"measured","faces":e.faces,"boxes":e.boxes,"source":e.source,"look":e.summary.look(),"summary":e.summary,"storeWritable":res.store.writable()});
+                let noise_proxy =
+                    e.summary.noise_proxy().map(|value| json!({"value":value,"unit":"fractionOfRenderedLumaWhite","estimate":"quietTenthResponse"}));
+                return json!({"id":id,"status":"measured","faces":e.faces,"boxes":e.boxes,"source":e.source,"look":e.summary.look(),"summary":e.summary,"noiseProxy":noise_proxy,"storeWritable":res.store.writable()});
             }
         }
         if let Some((old, why, _)) = self.survey.errors.get(&id).filter(|(old, _, at)| *old == k && at.elapsed().as_secs() < 30) {
@@ -1068,6 +1070,54 @@ mod tests {
             assert!(start.elapsed().as_secs() < 60, "survey did not finish");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn measured_noise_proxy_is_typed_and_legacy_zero_is_unknown() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("survey-noise-proxy");
+        let path = dir.join("checker.jpg");
+        let (width, height) = (512, 256);
+        let data = (0..width * height)
+            .map(|i| {
+                let v = if (i % width + i / width) % 2 == 0 { 120 } else { 136 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let image = lightcraft_raster::Rgba8 { width, height, data };
+        let jpeg = lightcraft_preview::encode_jpeg(&image).ok_or("authored checker JPEG")?;
+        std::fs::write(&path, jpeg).map_err(|e| e.to_string())?;
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths":[path],"mode":"add"})).map_err(|e| e.to_string())?;
+        let id = s.catalog.photos().next().ok_or("authored photo")?.id;
+        s.survey_scan(Some(vec![id]), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        let fresh = s.survey_of(id);
+        assert_eq!(fresh["status"], "measured");
+        assert_eq!(fresh["noiseProxy"]["estimate"], "quietTenthResponse");
+        assert_eq!(fresh["noiseProxy"]["unit"], "fractionOfRenderedLumaWhite");
+        assert!(fresh["noiseProxy"]["value"].as_f64().is_some_and(|v| (0.0..=0.25).contains(&v)));
+        let recipe = key(s.catalog.photo(id).ok_or("authored recipe")?);
+        {
+            let store = &s.survey.resources.as_ref().ok_or("survey resources")?.store;
+            let mut entry = (*store.get(id, recipe).ok_or("authored entry")?).clone();
+            let mut legacy = serde_json::to_value(&entry.summary).map_err(|e| e.to_string())?;
+            legacy["noise"] = json!(0);
+            entry.summary = serde_json::from_value(legacy).map_err(|e| e.to_string())?;
+            store.put(id, entry).map_err(|e| e.to_string())?;
+        }
+        let old = s.survey_of(id);
+        assert_eq!(old["status"], "measured");
+        assert!(old.get("noiseProxy").is_some_and(Value::is_null));
+        // No newly requested work: this is an optional diagnostic on a known entry.
+        assert_eq!(s.survey_of(PhotoId(u64::MAX)), Value::Null);
+        s.survey_forget(id).map_err(|e| e.to_string())?;
+        let forgotten = s.survey_of(id);
+        assert_eq!(forgotten["status"], "forgotten");
+        assert!(forgotten.get("noiseProxy").is_none());
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
     }
     #[test]
     fn explicit_aesthetic_interest_reuses_ordinary_survey_decode_and_never_marks_photos() -> Result<(), String> {
