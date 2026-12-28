@@ -346,15 +346,74 @@ mod native {
         register(ui, id, &shown.response);
         !measuring(ui) && shown.clicked()
     }
-    fn section_button(ui: &mut egui::Ui, id: &str, label: &str, selected: bool) -> bool {
-        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 38.0));
+    fn archive_section_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+        craft::theme::Variant::GHOST.resolve(tokens).radius(craft::theme::RadiusStep::Control)
+    }
+
+    fn archive_action_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+        use craft::theme::{RadiusStep, States, Variant};
+        let c = &tokens.color;
+        let mut look = Variant::SECONDARY.resolve(tokens).radius(RadiusStep::Control).edge(States::new(
+            c.line.divider,
+            c.line.control_edge,
+            c.line.control_edge,
+            c.line.divider,
+        ));
+        look.fill = States::new(c.surface.sunken, c.state.hover, c.state.pressed, c.state.disabled_fill);
+        look
+    }
+
+    fn archive_primary_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+        craft::theme::Variant::PRIMARY.resolve(tokens).radius(craft::theme::RadiusStep::Control)
+    }
+
+    const ARCHIVE_PRIMARY_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
+        craft::ui::buttons::button::ButtonStyleKey,
+    >("teststrip.archive-primary", archive_primary_look));
+    const ARCHIVE_SECTION_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
+        craft::ui::buttons::button::ButtonStyleKey,
+    >("teststrip.archive-section", archive_section_look));
+    const ARCHIVE_ACTION_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
+        craft::ui::buttons::button::ButtonStyleKey,
+    >("teststrip.archive-action", archive_action_look));
+
+    fn overview_action(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, min_width: f32, height: f32, primary: bool) -> bool {
+        let t = crate::theme::Tokens::get(ui.ctx());
         let palette = crate::theme::ShellPalette::current(ui.ctx());
-        let mut button = Button::new(tr(label).to_owned())
+        let ink = if primary && enabled && ui.is_enabled() {
+            palette.on_accent
+        } else if enabled && ui.is_enabled() {
+            palette.text
+        } else {
+            palette.muted
+        };
+        let caption = tr(label);
+        let width = (ui.painter().layout_no_wrap(caption.to_owned(), t.font(14.0), ink).size().x + 28.0).max(min_width);
+        // On a translated or compact page let the established natural-size,
+        // wrapped control remain in flow, rather than truncating its action.
+        if width > ui.available_width() + 1.0 {
+            return button(ui, id, label, enabled);
+        }
+        let (_, rect) = ui.allocate_space(egui::vec2(width.min(ui.available_width()), height));
+        let shown = Button::new(caption.to_owned())
             .id_salt(id)
-            .selected(selected)
-            .tooltip(tr(label).to_owned())
+            .enabled(enabled)
+            .tooltip(caption.to_owned())
             .painted("")
-            .variant(craft::theme::Variant::GHOST);
+            .variant(if primary && enabled { ARCHIVE_PRIMARY_LOOK } else { ARCHIVE_ACTION_LOOK })
+            .show_at(ui, rect);
+        register(ui, id, &shown.response);
+        if !measuring(ui) {
+            ui.painter().text(shown.response.rect.center(), egui::Align2::CENTER_CENTER, caption, t.font(14.0), ink);
+        }
+        enabled && !measuring(ui) && shown.clicked()
+    }
+
+    fn section_button(ui: &mut egui::Ui, id: &str, label: &str, selected: bool) -> bool {
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 36.0));
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        let mut button =
+            Button::new(tr(label).to_owned()).id_salt(id).selected(selected).tooltip(tr(label).to_owned()).painted("").variant(ARCHIVE_SECTION_LOOK);
         if selected && !craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.contrast() == craft::theme::Contrast::High) {
             button = button.tint(craft::theme::Rgba::from(palette.selected));
         }
@@ -1208,6 +1267,9 @@ mod native {
         }
         let body = egui::Rect::from_min_size(available.min, egui::vec2(available.width(), available.height().min(body_max)));
         ui.allocate_rect(body, egui::Sense::hover());
+        if !measuring(ui) {
+            crate::widgets::register_geometry(ui.ctx(), "archive:workspaceBody", body);
+        }
         let sidebar_width = (body.width() * 0.27).min(222.0);
         let gap = 12.0_f32.min(body.width() * 0.03);
         let split = body.left() + sidebar_width;
@@ -1224,17 +1286,39 @@ mod native {
         child
     }
 
+    fn section_rows(state: &mut State, ui: &mut egui::Ui, wide: bool) {
+        ui.spacing_mut().item_spacing.y = 9.0;
+        if wide {
+            let t = crate::theme::Tokens::get(ui.ctx());
+            let p = crate::theme::ShellPalette::current(ui.ctx());
+            ui.add_space(24.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new(tr("Archive").to_uppercase()).font(t.semibold(12.0)).color(p.muted));
+            });
+            ui.add_space(4.0);
+        }
+        for (tab, id, label) in TABS {
+            if section_button(ui, id, label, state.tab == tab) {
+                state.tab = tab;
+            }
+        }
+    }
+
     fn sections(state: &mut State, ui: &mut egui::Ui, rect: egui::Rect) {
+        let wide = rect.width() >= 200.0 && rect.height() >= 500.0;
+        if wide {
+            ui.painter().rect_filled(rect, 0.0, crate::theme::ShellPalette::current(ui.ctx()).field);
+        }
         let mut nav = workspace_column(ui, "archive-sections", rect);
-        nav.spacing_mut().item_spacing.y = 7.0;
         crate::widgets::announce_region_at(&nav, egui::accesskit::Role::Toolbar, tr("Archive sections"), rect);
         // Only the navigation column scrolls here. The detail column and
         // modal-authority Return footer remain independently positioned.
         egui::ScrollArea::vertical().id_salt("archive-sections-scroll").max_height(rect.height()).auto_shrink([false, false]).show(&mut nav, |ui| {
-            for (tab, id, label) in TABS {
-                if section_button(ui, id, label, state.tab == tab) {
-                    state.tab = tab;
-                }
+            if wide {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(5, 0)).show(ui, |ui| section_rows(state, ui, true));
+            } else {
+                section_rows(state, ui, false);
             }
         });
     }
@@ -1292,7 +1376,7 @@ mod native {
             Some(n) if caution && n > 0 => t.caution,
             _ => palette.text,
         };
-        ui.label(egui::RichText::new(overview_number(value)).size(30.0).strong().color(ink));
+        ui.label(egui::RichText::new(overview_number(value)).font(t.semibold(30.0)).color(ink));
         ui.label(tr(label));
     }
 
@@ -1300,7 +1384,8 @@ mod native {
         let wide = ui.available_width() >= 574.0;
         let card = overview_card(ui, |ui| {
             if wide {
-                ui.set_min_height(82.0);
+                ui.set_min_height(78.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
             }
             let entries = [
                 (facts.roots.map(|r| r.matching), "Matching roots", false),
@@ -1336,28 +1421,83 @@ mod native {
 
     fn overview_count_actions(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) -> Option<Action> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if button(
-                ui,
-                "archive:overviewLoadCounts",
-                if facts.records.is_some() { "Refresh recorded counts" } else { "Load catalog counts" },
-                state.job.is_none(),
-            ) {
-                action = Some(Action::Inventory(ArchiveInventoryRequest::Storage { by: state.group, inspect_paths: None }, JobKind::Storage));
-            }
-            if button(ui, "archive:overviewCheckLocations", "Check location identities", state.job.is_none()) {
-                action = Some(Action::Inventory(ArchiveInventoryRequest::Volumes { inspect: true, candidates: vec![] }, JobKind::Drives));
-            }
-        });
+        let counts = if facts.records.is_some() { "Refresh recorded counts" } else { "Load catalog counts" };
+        if overview_action(ui, "archive:overviewLoadCounts", counts, state.job.is_none(), 0.0, 34.0, facts.records.is_none()) {
+            action = Some(Action::Inventory(ArchiveInventoryRequest::Storage { by: state.group, inspect_paths: None }, JobKind::Storage));
+        }
+        if overview_action(ui, "archive:overviewCheckLocations", "Check location identities", state.job.is_none(), 0.0, 34.0, false) {
+            action = Some(Action::Inventory(ArchiveInventoryRequest::Volumes { inspect: true, candidates: vec![] }, JobKind::Drives));
+        }
         action
     }
 
-    fn overview_attention(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
-        ui.label(egui::RichText::new(tr("Needs attention")).size(20.0).strong());
+    fn overview_section_title(ui: &mut egui::Ui, text: &str) {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        ui.label(egui::RichText::new(tr(text)).font(t.semibold(20.0)).color(p.text));
+    }
+
+    fn overview_attention_header(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) -> Option<Action> {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        let measure = |label: &str| ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(14.0), p.text).size().x + 28.0;
+        let title_width = ui.painter().layout_no_wrap(tr("Needs attention").to_owned(), t.semibold(20.0), p.text).size().x;
+        let counts_width = measure(if facts.records.is_some() { "Refresh recorded counts" } else { "Load catalog counts" });
+        let actions_width = counts_width + measure("Check location identities");
+        let spacing = ui.spacing().item_spacing.x * 4.0;
+        if ui.available_width() >= (title_width + actions_width + spacing + 24.0).max(720.0) {
+            ui.horizontal(|ui| {
+                overview_section_title(ui, "Needs attention");
+                // Leave the actual action pair in the same row, aligned with
+                // real card right edges rather than underneath the dashboard.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| overview_count_actions(state, ui, facts)).inner
+            })
+            .inner
+        } else {
+            let action = ui.horizontal_wrapped(|ui| overview_count_actions(state, ui, facts)).inner;
+            overview_section_title(ui, "Needs attention");
+            action
+        }
+    }
+
+    /// A real status card and its existing navigation-only action. The text
+    /// remains full and can wrap, while the 44pt action column hugs the right
+    /// edge on a wide page; narrow pages retain both in ordinary flow.
+    fn overview_card_action(ui: &mut egui::Ui, id: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        let action_width = (ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(14.0), p.text).size().x + 28.0).max(170.0);
         overview_card(ui, |ui| {
+            if ui.available_width() >= (action_width + 270.0).max(520.0) {
+                ui.horizontal_top(|ui| {
+                    let left = (ui.available_width() - action_width - 18.0).max(1.0);
+                    ui.allocate_ui_with_layout(egui::vec2(left, 68.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_max_width(left);
+                        ui.set_min_width(left);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        content(ui);
+                    });
+                    ui.add_space((18.0 - ui.spacing().item_spacing.x * 2.0).max(0.0));
+                    ui.allocate_ui_with_layout(egui::vec2(action_width, 68.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        overview_action(ui, id, label, true, action_width, 44.0, false)
+                    })
+                    .inner
+                })
+                .inner
+            } else {
+                content(ui);
+                overview_action(ui, id, label, true, 0.0, 34.0, false)
+            }
+        })
+        .inner
+    }
+
+    fn overview_attention(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
+        if overview_card_action(ui, "archive:overviewLocations", "Show locations…", |ui| {
             match facts.roots {
                 None => {
-                    ui.label(tr("Location identity not assessed"));
+                    ui.strong(tr("Location identity not assessed"));
                 }
                 Some(_) if facts.locations == Some(0) => {
                     ui.label(tr("No recorded locations"));
@@ -1392,10 +1532,9 @@ mod native {
                     tr("unresolved or unreadable in inspected subset")
                 ));
             }
-            if button(ui, "archive:overviewLocations", "Show locations…", true) {
-                state.tab = Tab::Drives;
-            }
-        });
+        }) {
+            state.tab = Tab::Drives;
+        }
     }
 
     fn overview_coverage(ui: &mut egui::Ui, paths: PathFacts) {
@@ -1435,19 +1574,18 @@ mod native {
     }
 
     fn overview_files(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
-        overview_card(ui, |ui| {
+        if overview_card_action(ui, "archive:overviewPaths", "Inspect paths…", |ui| {
             ui.strong(tr("File path inspection"));
             if let Some(paths) = facts.paths {
                 overview_coverage(ui, paths);
             } else {
                 ui.label(tr("Not assessed"));
             }
-            if button(ui, "archive:overviewPaths", "Inspect paths…", true) {
-                // Navigate to the existing bounded metadata control. No
-                // inspection, verification or original read on this click.
-                state.tab = Tab::Storage;
-            }
-        });
+        }) {
+            // Navigate to the existing bounded metadata control. No
+            // inspection, verification or original read on this click.
+            state.tab = Tab::Storage;
+        }
     }
 
     fn overview_catalog_point(state: &State, ui: &mut egui::Ui, generation: u64) {
@@ -1481,7 +1619,7 @@ mod native {
     }
 
     fn overview_backups(state: &State, ui: &mut egui::Ui, generation: u64) {
-        ui.label(egui::RichText::new(tr("Backups")).size(20.0).strong());
+        overview_section_title(ui, "Backups");
         if ui.available_width() >= 540.0 {
             ui.columns(2, |columns| {
                 overview_card(&mut columns[0], |ui| {
@@ -1520,13 +1658,17 @@ mod native {
 
     fn overview_header(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
         let title = |ui: &mut egui::Ui| {
-            ui.label(egui::RichText::new(tr("Your archive")).size(34.0).strong());
+            let t = crate::theme::Tokens::get(ui.ctx());
+            let p = crate::theme::ShellPalette::current(ui.ctx());
+            ui.label(egui::RichText::new(tr("Your archive")).font(t.semibold(34.0)).color(p.text));
         };
         let backup = if ui.available_width() >= 540.0 {
             ui.horizontal(|ui| {
                 title(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| button(ui, "archive:overviewBackups", "Back up catalog…", true))
-                    .inner
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    overview_action(ui, "archive:overviewBackups", "Back up catalog…", true, 168.0, 36.0, false)
+                })
+                .inner
             })
             .inner
         } else {
@@ -1552,14 +1694,15 @@ mod native {
 
     fn overview(state: &mut State, ui: &mut egui::Ui, generation: u64, revision: u64) -> Option<Action> {
         let facts = overview_facts(state, generation, revision);
-        let inset = if ui.available_width() >= 640.0 { 26 } else { 8 };
+        let wide = ui.available_width() >= 640.0;
+        let inset = if wide { 26 } else { 8 };
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(inset, 14))
+            .inner_margin(egui::Margin::symmetric(inset, if wide { 20 } else { 14 }))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 overview_header(state, ui, facts);
                 overview_root_card(ui, facts);
-                let action = overview_count_actions(state, ui, facts);
+                let action = overview_attention_header(state, ui, facts);
                 overview_attention(state, ui, facts);
                 overview_files(state, ui, facts);
                 overview_backups(state, ui, generation);
@@ -1770,6 +1913,76 @@ mod native {
                     node.is_selected() == Some(tab == current) || node.toggled() == Some(if tab == current { Toggled::True } else { Toggled::False }),
                     "actual accessibility must distinguish the active Archive section: {id} {node:?}"
                 );
+            }
+        }
+
+        /// Measured desktop anchors from the approved 1440×900 Archive
+        /// concept, with the real idle (not fictitious assessed) evidence.
+        fn assert_wide_archive_reference(h: &Headless) {
+            let body = archive_workspace_rect(h, "archive:workspaceBody");
+            let overview = archive_workspace_rect(h, "archive:overview");
+            let drives = archive_workspace_rect(h, "archive:drives");
+            let root = archive_workspace_rect(h, "archive:overviewRootCard");
+            let counts = archive_workspace_rect(h, "archive:overviewLoadCounts");
+            let locations = archive_workspace_rect(h, "archive:overviewCheckLocations");
+            let backup = archive_workspace_rect(h, "archive:overviewBackups");
+            assert!((body.top() - 59.0).abs() <= 4.0, "actual masthead/body boundary {body:?}");
+            assert!(
+                h.painted_text().iter().any(|s| s.contains("teststrip") && s.contains("Archive")),
+                "real SDK title includes app brand and Archive"
+            );
+            assert!(h.painted_text().iter().any(|s| s == "ARCHIVE"), "visible navigation section title");
+            assert!((overview.left() - 13.0).abs() <= 4.0 && (overview.height() - 36.0).abs() <= 1.0);
+            assert!((overview.top() - 117.0).abs() <= 12.0 && (drives.top() - overview.top() - 45.0).abs() <= 2.0);
+            assert!((root.left() - 269.0).abs() <= 8.0 && (root.top() - 171.0).abs() <= 20.0 && root.width() >= 1100.0);
+            assert!(
+                backup.width() >= 166.0 && backup.height() >= 34.0 && (backup.right() - root.right()).abs() <= 8.0 && backup.bottom() <= root.top()
+            );
+            assert!((counts.center().y - locations.center().y).abs() <= 4.0);
+            assert!(counts.left().min(locations.left()) > root.center().x && counts.intersect(locations).area() <= 0.0);
+            assert!(counts.height() >= 32.0 && locations.height() >= 32.0);
+            let show = archive_workspace_rect(h, "archive:overviewLocations");
+            let inspect = archive_workspace_rect(h, "archive:overviewPaths");
+            for (id, r) in [("archive:overviewLocations", show), ("archive:overviewPaths", inspect)] {
+                let hit = crate::control::widget_hit(&h.app, id).expect("actual overview action");
+                assert!(r.width() >= 166.0 && r.height() >= 42.0 && (r.right() - (root.right() - 16.0)).abs() <= 8.0, "{id} {r:?}");
+                assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center()));
+            }
+            assert!(show.bottom() < inspect.top());
+        }
+
+        #[test]
+        fn wide_archive_reference_uses_real_anchored_controls_without_implicit_work() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-reference-overview", 3, [640, 480]);
+            let mut h = Headless::new(lib.on_disk_app(), [1440.0, 900.0], 1.0);
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
+            let physical = workspace_physical(&h);
+            for theme in ["paper", "charcoal"] {
+                h.app.run("view.theme", json!({"theme":theme})).unwrap();
+                assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+                workspace_click(&mut h, "archive:open");
+                assert_archive_foreground(&h, "Library");
+                assert_archive_pinned_sections(&h, Tab::Overview);
+                assert_wide_archive_reference(&h);
+                assert_archive_no_implicit_work(&h);
+                workspace_click(&mut h, "archive:overviewLocations");
+                assert_eq!(h.app.archive_ui.tab, Tab::Drives);
+                assert_archive_no_implicit_work(&h);
+                workspace_click(&mut h, "archive:overview");
+                workspace_click(&mut h, "archive:overviewPaths");
+                assert_eq!(h.app.archive_ui.tab, Tab::Storage);
+                assert_archive_no_implicit_work(&h);
+                workspace_click(&mut h, "archive:overview");
+                workspace_click(&mut h, "archive:overviewBackups");
+                assert_eq!(h.app.archive_ui.tab, Tab::Backups);
+                assert_archive_no_implicit_work(&h);
+                workspace_click(&mut h, "archive:overview");
+                workspace_click(&mut h, "button:dialogOk");
+                assert!(h.app.ui.dialog.is_none());
+                assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+                assert_eq!(workspace_physical(&h), physical);
             }
         }
 

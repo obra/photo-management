@@ -471,6 +471,28 @@ impl Footer {
     }
 }
 
+/// The independent Archive foreground gets a real SDK dialog title, not
+/// a simulated set of active workspace buttons under the modal owner.
+fn archive_title(dlg: &Dialog, screen: egui::Rect, title_bar: Option<egui::Rect>, title: &str) -> (bool, String) {
+    let masthead = matches!(dlg, Dialog::Archive) && title_bar.is_none() && screen.width() >= 1000.0 && screen.height() >= 650.0;
+    let title = crate::i18n::tr(title);
+    (masthead, if masthead { format!("teststrip  /  {title}") } else { title.to_owned() })
+}
+
+fn archive_dialog_title_rule(dialog: craft::ui::dialog::Dialog<'_>, masthead: bool) -> craft::ui::dialog::Dialog<'_> {
+    if masthead { dialog.title_rule(false) } else { dialog }
+}
+
+fn archive_masthead_boundary(ui: &mut egui::Ui, foreground: Option<egui::Rect>, body_clip: egui::Rect, masthead: bool, real: bool) {
+    if masthead && let Some(rect) = foreground {
+        let y = (rect.top() + 59.0).max(ui.cursor().top()).min(body_clip.bottom());
+        ui.add_space((y - ui.cursor().top()).max(0.0));
+        if real {
+            ui.painter().hline(body_clip.x_range(), y, egui::Stroke::new(1.0, crate::theme::ShellPalette::current(ui.ctx()).divider));
+        }
+    }
+}
+
 /// The generic dialog in one framework `Dialog`: the body is `dialog_content`, the footer the Cancel/confirm pair,
 /// Escape and Enter are the framework's, and the open state is `app.ui.dialog`.
 /// The framework dialog's padding on both sides of its body, together.
@@ -508,6 +530,10 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let screen = ctx.content_rect();
     let title_bar = title_bar_band(app);
     let title = dialog_title(app, &dlg);
+    // In an independent wide foreground, let Archive own a quiet branded
+    // title row. When the native title band already carries the app brand
+    // above it, or on a compact viewport, retain the normal dialog title.
+    let (archive_masthead, dialog_name) = archive_title(&dlg, screen, title_bar, &title);
     // Archive and explicit shared-path repair occupy the foreground while
     // retaining the existing modal authority and SDK confirmation footer.
     let foreground = matches!(dlg, Dialog::Archive | Dialog::RelinkGroup { .. }).then(|| below_title_bar(screen, title_bar));
@@ -578,7 +604,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let mut close = false;
     let mut content_w = 0.0f32;
     let mut content_h = 0.0f32;
-    let mut dialog = FrameworkDialog::new(crate::i18n::tr(&title).to_owned())
+    let mut dialog = FrameworkDialog::new(dialog_name)
         .id(id)
         .opened(Bind::bound(&mut open))
         .enabled(!raw_blocked)
@@ -586,6 +612,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         // The dialog's own name field takes the focus when it opens (`dialog_field`); a dialog without one opens with
         // nothing focused, so the first Tab reaches its first control, as before.
         .initial_focus(craft::ui::runtime::focus::Initial::Keep);
+    // Only one separator, at the actual Archive shell boundary; keep the
+    // SDK title and modal owner.
+    dialog = archive_dialog_title_rule(dialog, archive_masthead);
     if !footer.buttons.is_empty() {
         let (buttons, can_now, picked) = (&mut footer.buttons, &can_now, &picked);
         let (ok, primary, copy) = (footer.ok, footer.primary, footer.copy);
@@ -668,6 +697,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 ui.set_max_width(max_width);
             }
             ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
+            archive_masthead_boundary(ui, foreground, body_clip, archive_masthead, real);
             // (the import review and Print size their own lists to the dialog)
             fit_lists(ui, !import && !print && foreground.is_none(), body_max, |ui| {
                 dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg)

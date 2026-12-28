@@ -614,6 +614,51 @@ mod tests {
         assert_eq!(source(&h.app, independent), other);
     }
 
+    // A registered row rectangle and painted_text alone do not establish that
+    // the summary's glyphs were visible: the SDK body/footer can clip them.
+    fn repair_summary_ink(shape: &egui::Shape, clip: egui::Rect, words: &str, out: &mut Vec<(egui::Rect, egui::Rect, bool)>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == words => {
+                out.push((text.visual_bounding_rect(), clip, text.galley.elided));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    repair_summary_ink(shape, clip, words, out);
+                }
+            }
+            egui::Shape::PaintChunk(chunk) => {
+                for child in chunk.iter() {
+                    repair_summary_ink(&child.shape, clip.intersect(child.clip_rect), words, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_repair_summary_visible(h: &Headless, count: usize, unchanged: usize) {
+        let rect = |id| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+        let body = rect("dialog:body");
+        let rows = rect("repair:rows");
+        let confirm = rect("button:dialogOk");
+        let allowed = egui::Rect::from_min_max(
+            egui::pos2(body.left(), rows.bottom().max(body.top())),
+            egui::pos2(body.right(), body.bottom().min(confirm.top())),
+        );
+        for words in [format!("{count} record{} selected", if count == 1 { "" } else { "s" }), format!("{unchanged} unchanged")] {
+            let mut matches = Vec::new();
+            for shape in &h.view.shapes {
+                repair_summary_ink(&shape.shape, shape.clip_rect, &words, &mut matches);
+            }
+            assert!(
+                matches.iter().any(|(ink, clip, elided)| !*elided
+                    && ink.is_positive()
+                    && allowed.expand(1.0).contains_rect(*ink)
+                    && clip.expand(1.0).contains_rect(*ink)),
+                "complete summary {words:?} not visible: ink/actual clip/elided {matches:?}, available above pinned footer {allowed:?}, body {body:?}, rows {rows:?}"
+            );
+        }
+    }
+
     fn assert_archive_repair_foreground_geometry_and_labels(h: &Headless, independent: u64) {
         let geometry = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
         let screen = h.view.ctx.content_rect();
@@ -671,10 +716,12 @@ mod tests {
         assert_eq!(review["identityVerified"], false);
         assert!(selected.is_empty());
         assert_archive_repair_foreground_geometry_and_labels(&h, independent);
+        assert_repair_summary_visible(&h, 0, 2);
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
         assert!(h.painted_text().iter().any(|t| t == "1 unchanged"));
+        assert_repair_summary_visible(&h, 1, 1);
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, original), old);
         assert_eq!(source(&h.app, copy), new);
@@ -727,8 +774,7 @@ mod tests {
         assert_eq!(source(&h.app, id.0), old);
     }
 
-    #[test]
-    fn archive_repair_compact_review_keeps_real_controls_and_exact_empty_selection() {
+    fn repair_compact_visibility_case(size: [f32; 2], scale: f32) {
         let dir = tempfile::tempdir().unwrap();
         let old = picture_in(&dir.path().join("old"), 10);
         let new = dir.path().join("candidate.png").to_string_lossy().into_owned();
@@ -736,7 +782,7 @@ mod tests {
         session.execute("library.import", &json!({"paths":[old],"mode":"add"})).unwrap();
         let id = session.active().unwrap().0;
         std::fs::rename(&old, &new).unwrap();
-        let mut h = Headless::new(LightcraftApp::new(session, Default::default()), [600.0, 400.0], 1.5);
+        let mut h = Headless::new(LightcraftApp::new(session, Default::default()), size, scale);
         h.view.ctx.enable_accesskit();
         h.app.run("photo.locateGroup", json!({"id":id,"path":new})).unwrap();
         assert!(h.settle(SETTLE));
@@ -748,15 +794,27 @@ mod tests {
         assert!(h.view.ctx.content_rect().contains_rect(ok) && h.view.ctx.content_rect().contains_rect(cancel));
         assert!(comparison.is_positive() && comparison.bottom() <= rows.top() && rows.bottom() <= ok.top());
         assert!(rows.height() >= 30.0, "comparison must leave room for actual records: {rows:?}");
+        assert_repair_summary_visible(&h, 0, 1);
         let check = format!("check:relinkGroup:{id}");
         let hit = crate::control::widget_hit(&h.app, &check).unwrap();
         assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(h.request("ui.clickWidget", json!({"id":check}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
+        assert_repair_summary_visible(&h, 1, 0);
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, id), old);
         assert!(std::path::Path::new(&new).is_file());
+    }
+
+    #[test]
+    fn archive_repair_compact_review_keeps_real_controls_and_exact_empty_selection() {
+        repair_compact_visibility_case([600.0, 400.0], 1.5);
+    }
+
+    #[test]
+    fn archive_repair_tiny_review_keeps_one_scrollable_record_and_the_full_summary() {
+        repair_compact_visibility_case([400.0, 300.0], 2.0);
     }
 
     #[test]
@@ -789,6 +847,7 @@ mod tests {
         let footer = rect(&h, "button:dialogOk").unwrap();
         let cancel = rect(&h, "button:dialogCancel").unwrap();
         let first_rect = rect(&h, &first).unwrap();
+        assert_repair_summary_visible(&h, 0, 128);
         assert!(first_rect.is_positive() && first_rect.bottom() < footer.top());
         assert!(h.view.ctx.content_rect().contains_rect(footer) && h.view.ctx.content_rect().contains_rect(cancel));
         assert!(!rect(&h, &last).is_some_and(|r| r.is_positive()), "off-screen checkbox cannot expose a hit rectangle");
@@ -805,6 +864,7 @@ mod tests {
         assert!(bottom.bottom() <= footer.top() && h.view.ctx.content_rect().contains_rect(footer));
         assert_eq!(h.request("ui.clickWidget", json!({"id":last}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
+        assert_repair_summary_visible(&h, 1, 127);
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, last_id), new);
         assert_eq!(source(&h.app, original), old, "the other 127 records remain at the original path");

@@ -207,25 +207,29 @@ fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Val
             candidate: true,
         },
     ];
-    let scroll = egui::ScrollArea::vertical().id_salt("relinkGroupComparison").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-        if let Some(error) = error {
-            ui.add(egui::Label::new(error).wrap().selectable(true));
-        }
-        if !wide {
-            ui.small(tr("Files and sidecars stay in place. Edit → Undo restores the old links."));
-        }
-        if wide {
-            ui.columns(2, |columns| {
-                for (column, card) in columns.iter_mut().zip(cards) {
-                    path_card(column, card, preview_height);
+    let scroll =
+        egui::ScrollArea::vertical().id_salt("relinkGroupComparison").max_height(height).min_scrolled_height(0.0).auto_shrink([false, false]).show(
+            ui,
+            |ui| {
+                if let Some(error) = error {
+                    ui.add(egui::Label::new(error).wrap().selectable(true));
                 }
-            });
-        } else {
-            for card in cards {
-                path_card(ui, card, preview_height);
-            }
-        }
-    });
+                if !wide {
+                    ui.small(tr("Files and sidecars stay in place. Edit → Undo restores the old links."));
+                }
+                if wide {
+                    ui.columns(2, |columns| {
+                        for (column, card) in columns.iter_mut().zip(cards) {
+                            path_card(column, card, preview_height);
+                        }
+                    });
+                } else {
+                    for card in cards {
+                        path_card(ui, card, preview_height);
+                    }
+                }
+            },
+        );
     if real(ui) {
         crate::widgets::register_geometry(ui.ctx(), "repair:comparison", scroll.inner_rect.intersect(ui.clip_rect()));
     }
@@ -266,6 +270,50 @@ fn record_row(app: &LightcraftApp, ui: &mut egui::Ui, record: &Value, selected: 
     });
 }
 
+fn summary_words(count: usize, unchanged: usize) -> [egui::WidgetText; 2] {
+    [
+        egui::RichText::new(crate::i18n::tr_format!("{count} record{} selected", crate::i18n::plural_s(count), count = count)).strong().into(),
+        crate::i18n::tr_format!("{unchanged} unchanged", unchanged = unchanged).into(),
+    ]
+}
+
+/// Reserve the actual localized summary layout in the visible body, before allocating the scrolling records.
+/// Reserve its worst case across selection changes so clicking a checkbox cannot move that checkbox under the pointer.
+fn summary_height(ui: &egui::Ui, total: usize) -> f32 {
+    let [selected, unchanged] = summary_words(total.max(2), total);
+    let width = ui.available_width().max(1.0);
+    let spacing = ui.spacing().item_spacing;
+    let row = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    let measure = |text: egui::WidgetText, wrap| text.into_galley(ui, Some(wrap), width, egui::TextStyle::Body).size();
+    let a = measure(selected.clone(), egui::TextWrapMode::Extend);
+    let b = measure(unchanged.clone(), egui::TextWrapMode::Extend);
+    let labels = if a.x + spacing.x + b.x <= width {
+        row.max(a.y).max(b.y)
+    } else {
+        row.max(measure(selected, egui::TextWrapMode::Wrap).y) + spacing.y + row.max(measure(unchanged, egui::TextWrapMode::Wrap).y)
+    };
+    (labels + 10.0).ceil()
+}
+
+fn selection_summary(ui: &mut egui::Ui, rect: egui::Rect, count: usize, total: usize) {
+    // The summary is an independent body-bottom region, not ordinary layout
+    // after the scroll area. Its own clip keeps the text above the SDK footer.
+    let mut summary =
+        ui.new_child(egui::UiBuilder::new().id_salt("relinkGroupSummary").max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    summary.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let divider = crate::theme::ShellPalette::current(ui.ctx()).divider;
+    summary.painter().hline(rect.x_range(), rect.top() + 1.0, egui::Stroke::new(1.0, divider));
+    summary.add_space(4.0);
+    summary.horizontal_wrapped(|ui| {
+        for label in summary_words(count, total.saturating_sub(count)) {
+            ui.label(label);
+        }
+    });
+    if real(ui) {
+        crate::widgets::register_geometry(ui.ctx(), "repair:summary", rect);
+    }
+}
+
 fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
     let Dialog::RelinkGroup { library, review, selected, error } = dialog else { return };
     let top = ui.cursor().top();
@@ -286,33 +334,43 @@ fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body
     // Keep both independent scrolling regions and the summary (outside
     // either scroll) reachable at compact scale. Comparison cannot consume
     // the record list, nor can long paths move the SDK confirmation footer.
+    let total = rows(review).count();
+    let footer_height = summary_height(ui, total);
     let room = remaining(ui, top, body_max);
     let target = if wide { (room * 0.63).min(390.0) } else { (room * 0.45).min(130.0) };
-    let reserved = if wide { 148.0 } else { 94.0 };
-    let height = target.min((room - reserved).max(12.0)).max(1.0);
+    // At 400×300 the two scroll areas otherwise compete for egui's default
+    // 64pt minimum. Reserve one full record row, its heading and gaps,
+    // plus the measured summary before allocating the comparison.
+    let row_min = ui.spacing().interact_size.y.max(22.0) + 14.0;
+    let heading = ui.text_style_height(&egui::TextStyle::Body).max(if wide { 20.0 } else { 14.0 });
+    let for_list = footer_height + row_min + heading + 3.0 * ui.spacing().item_spacing.y;
+    let reserved = (if wide { 148.0_f32 } else { 94.0 }).max(for_list);
+    let height = target.min((room - reserved).max(1.0)).max(1.0);
     comparison(app, ui, *library, review, wide, height, error.as_deref());
     ui.label(
         egui::RichText::new(tr(if wide { "Which catalog records should point to this file?" } else { "Select catalog records" }))
             .size(if wide { 20.0 } else { 14.0 })
             .strong(),
     );
-    let summary_height = if ui.available_width() < 240.0 { 54.0 } else { 34.0 };
-    let room = (remaining(ui, top, body_max) - summary_height).max(1.0);
-    let scroll = egui::ScrollArea::vertical().id_salt("relinkGroupRows").max_height(room).auto_shrink([false, false]).show(ui, |ui| {
-        for record in rows(review) {
-            record_row(app, ui, record, selected, current && error.is_none(), wide);
-        }
-    });
+    let visible = remaining(ui, top, body_max);
+    let summary_height = footer_height.min(visible);
+    let body_bottom = ui.cursor().top() + visible;
+    let available = ui.available_rect_before_wrap();
+    let summary_rect =
+        egui::Rect::from_min_max(egui::pos2(available.left(), body_bottom - summary_height), egui::pos2(available.right(), body_bottom));
+    let room = (summary_rect.top() - ui.cursor().top() - ui.spacing().item_spacing.y).max(1.0);
+    let scroll = egui::ScrollArea::vertical().id_salt("relinkGroupRows").max_height(room).min_scrolled_height(0.0).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            for record in rows(review) {
+                record_row(app, ui, record, selected, current && error.is_none(), wide);
+            }
+        },
+    );
     if real(ui) {
         crate::widgets::register_geometry(ui.ctx(), "repair:rows", scroll.inner_rect.intersect(ui.clip_rect()));
     }
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        let count = selected.len();
-        let unchanged = rows(review).count().saturating_sub(count);
-        ui.strong(crate::i18n::tr_format!("{count} record{} selected", crate::i18n::plural_s(count), count = count));
-        ui.label(crate::i18n::tr_format!("{unchanged} unchanged", unchanged = unchanged));
-    });
+    selection_summary(ui, summary_rect, selected.len(), total);
 }
 
 pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
