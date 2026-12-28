@@ -346,6 +346,26 @@ mod native {
         register(ui, id, &shown.response);
         !measuring(ui) && shown.clicked()
     }
+    /// The archive's Paper reference intentionally has white raised cards
+    /// and nav against a nearly neutral canvas. Keep this local to Archive
+    /// and leave host high-contrast and alternate themes authoritative.
+    fn archive_normal_paper(ctx: &egui::Context) -> bool {
+        crate::theme::current(ctx) == Some(crate::theme::ThemeKind::Paper)
+            && !craft::ui::style::StyleCx::with_root(ctx, |cx| cx.contrast() == craft::theme::Contrast::High)
+    }
+
+    fn archive_card_surface(ctx: &egui::Context) -> egui::Color32 {
+        if archive_normal_paper(ctx) { egui::Color32::WHITE } else { crate::theme::ShellPalette::current(ctx).field }
+    }
+
+    fn archive_canvas_surface(ctx: &egui::Context) -> egui::Color32 {
+        if archive_normal_paper(ctx) { egui::Color32::from_rgb(247, 247, 243) } else { crate::theme::ShellPalette::current(ctx).background }
+    }
+
+    fn archive_reference_spacing(ui: &egui::Ui) -> bool {
+        ui.available_width() >= 960.0 && ui.ctx().content_rect().height() >= 800.0
+    }
+
     fn archive_section_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
         craft::theme::Variant::GHOST.resolve(tokens).radius(craft::theme::RadiusStep::Control)
     }
@@ -367,6 +387,31 @@ mod native {
         craft::theme::Variant::PRIMARY.resolve(tokens).radius(craft::theme::RadiusStep::Control)
     }
 
+    fn archive_paper_action_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+        let mut look = archive_action_look(tokens);
+        look.fill.rest = craft::theme::Rgba::rgb(236, 237, 231);
+        look
+    }
+
+    fn archive_paper_primary_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+        use craft::theme::{Rgba, States};
+        let mut look = archive_primary_look(tokens);
+        let palette = crate::theme::ShellPalette::for_kind(crate::theme::ThemeKind::Paper);
+        look.fill = States::new(Rgba::from(palette.accent), Rgba::from(palette.active), Rgba::from(palette.focus), look.fill.disabled);
+        look
+    }
+
+    const ARCHIVE_PAPER_PRIMARY_LOOK: craft::theme::Variant =
+        craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<craft::ui::buttons::button::ButtonStyleKey>(
+            "teststrip.archive-paper-primary",
+            archive_paper_primary_look,
+        ));
+    const ARCHIVE_PAPER_ACTION_LOOK: craft::theme::Variant =
+        craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<craft::ui::buttons::button::ButtonStyleKey>(
+            "teststrip.archive-paper-action",
+            archive_paper_action_look,
+        ));
+
     const ARCHIVE_PRIMARY_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
         craft::ui::buttons::button::ButtonStyleKey,
     >("teststrip.archive-primary", archive_primary_look));
@@ -376,6 +421,15 @@ mod native {
     const ARCHIVE_ACTION_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
         craft::ui::buttons::button::ButtonStyleKey,
     >("teststrip.archive-action", archive_action_look));
+
+    fn overview_action_variant(ctx: &egui::Context, primary: bool) -> craft::theme::Variant {
+        match (archive_normal_paper(ctx), primary) {
+            (true, true) => ARCHIVE_PAPER_PRIMARY_LOOK,
+            (true, false) => ARCHIVE_PAPER_ACTION_LOOK,
+            (false, true) => ARCHIVE_PRIMARY_LOOK,
+            (false, false) => ARCHIVE_ACTION_LOOK,
+        }
+    }
 
     fn overview_action(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, min_width: f32, height: f32, primary: bool) -> bool {
         let t = crate::theme::Tokens::get(ui.ctx());
@@ -400,7 +454,7 @@ mod native {
             .enabled(enabled)
             .tooltip(caption.to_owned())
             .painted("")
-            .variant(if primary && enabled { ARCHIVE_PRIMARY_LOOK } else { ARCHIVE_ACTION_LOOK })
+            .variant(overview_action_variant(ui.ctx(), primary && enabled))
             .show_at(ui, rect);
         register(ui, id, &shown.response);
         if !measuring(ui) {
@@ -415,7 +469,8 @@ mod native {
         let mut button =
             Button::new(tr(label).to_owned()).id_salt(id).selected(selected).tooltip(tr(label).to_owned()).painted("").variant(ARCHIVE_SECTION_LOOK);
         if selected && !craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.contrast() == craft::theme::Contrast::High) {
-            button = button.tint(craft::theme::Rgba::from(palette.selected));
+            let selected = if archive_normal_paper(ui.ctx()) { egui::Color32::from_rgb(227, 238, 232) } else { palette.selected };
+            button = button.tint(craft::theme::Rgba::from(selected));
         }
         let shown = button.show_at(ui, rect);
         register(ui, id, &shown.response);
@@ -1308,7 +1363,7 @@ mod native {
     fn sections(state: &mut State, ui: &mut egui::Ui, rect: egui::Rect) {
         let wide = rect.width() >= 200.0 && rect.height() >= 500.0;
         if wide {
-            ui.painter().rect_filled(rect, 0.0, crate::theme::ShellPalette::current(ui.ctx()).field);
+            ui.painter().rect_filled(rect, 0.0, archive_card_surface(ui.ctx()));
         }
         let mut nav = workspace_column(ui, "archive-sections", rect);
         crate::widgets::announce_region_at(&nav, egui::accesskit::Role::Toolbar, tr("Archive sections"), rect);
@@ -1358,7 +1413,7 @@ mod native {
     fn overview_card<T>(ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui) -> T) -> egui::InnerResponse<T> {
         let palette = crate::theme::ShellPalette::current(ui.ctx());
         egui::Frame::NONE
-            .fill(palette.field)
+            .fill(archive_card_surface(ui.ctx()))
             .stroke(egui::Stroke::new(1.0, palette.divider))
             .corner_radius(8.0)
             .inner_margin(egui::Margin::same(16))
@@ -1366,6 +1421,12 @@ mod native {
                 ui.set_min_width(ui.available_width());
                 show(ui)
             })
+    }
+
+    fn overview_card_label(ui: &mut egui::Ui, text: impl Into<String>) {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let p = crate::theme::ShellPalette::current(ui.ctx());
+        ui.label(egui::RichText::new(text).font(t.semibold(16.0)).color(p.text));
     }
 
     fn overview_metric(ui: &mut egui::Ui, value: Option<u64>, label: &str, caution: bool) {
@@ -1467,19 +1528,23 @@ mod native {
         let t = crate::theme::Tokens::get(ui.ctx());
         let p = crate::theme::ShellPalette::current(ui.ctx());
         let action_width = (ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(14.0), p.text).size().x + 28.0).max(170.0);
+        let row_height = if archive_reference_spacing(ui) { 78.0 } else { 68.0 };
         overview_card(ui, |ui| {
+            if row_height > 68.0 {
+                ui.set_min_height(66.0);
+            }
             if ui.available_width() >= (action_width + 270.0).max(520.0) {
                 ui.horizontal_top(|ui| {
                     let left = (ui.available_width() - action_width - 18.0).max(1.0);
-                    ui.allocate_ui_with_layout(egui::vec2(left, 68.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(left, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_max_width(left);
                         ui.set_min_width(left);
                         ui.spacing_mut().item_spacing.y = 5.0;
                         content(ui);
                     });
                     ui.add_space((18.0 - ui.spacing().item_spacing.x * 2.0).max(0.0));
-                    ui.allocate_ui_with_layout(egui::vec2(action_width, 68.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                        ui.add_space(12.0);
+                    ui.allocate_ui_with_layout(egui::vec2(action_width, row_height), egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.add_space((row_height - 44.0) * 0.5);
                         overview_action(ui, id, label, true, action_width, 44.0, false)
                     })
                     .inner
@@ -1497,7 +1562,7 @@ mod native {
         if overview_card_action(ui, "archive:overviewLocations", "Show locations…", |ui| {
             match facts.roots {
                 None => {
-                    ui.strong(tr("Location identity not assessed"));
+                    overview_card_label(ui, tr("Location identity not assessed"));
                 }
                 Some(_) if facts.locations == Some(0) => {
                     ui.label(tr("No recorded locations"));
@@ -1506,7 +1571,7 @@ mod native {
                     ui.label(tr("No root identity issues reported"));
                 }
                 Some(roots) => {
-                    ui.strong(format!("{} {}", roots.displaced + roots.unresolved, tr("root groups need review")));
+                    overview_card_label(ui, format!("{} {}", roots.displaced + roots.unresolved, tr("root groups need review")));
                     // Root issue counts are displayed from the exact snapshot.
                     // Resolve the rows in Locations where every full path and
                     // mark is available; no speculative repair per path.
@@ -1575,7 +1640,7 @@ mod native {
 
     fn overview_files(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
         if overview_card_action(ui, "archive:overviewPaths", "Inspect paths…", |ui| {
-            ui.strong(tr("File path inspection"));
+            overview_card_label(ui, tr("File path inspection"));
             if let Some(paths) = facts.paths {
                 overview_coverage(ui, paths);
             } else {
@@ -1589,7 +1654,7 @@ mod native {
     }
 
     fn overview_catalog_point(state: &State, ui: &mut egui::Ui, generation: u64) {
-        ui.strong(tr("Catalog restore point"));
+        overview_card_label(ui, tr("Catalog restore point"));
         match overview_backup(state, generation) {
             CatalogPoint::Unassessed => {
                 ui.heading(tr("Not assessed"));
@@ -1613,7 +1678,7 @@ mod native {
     }
 
     fn overview_originals(ui: &mut egui::Ui) {
-        ui.strong(tr("Originals backup"));
+        overview_card_label(ui, tr("Originals backup"));
         ui.heading(tr("Not assessed"));
         ui.small(tr("A catalog restore point is not an originals backup."));
     }
@@ -1621,6 +1686,10 @@ mod native {
     fn overview_backups(state: &State, ui: &mut egui::Ui, generation: u64) {
         overview_section_title(ui, "Backups");
         if ui.available_width() >= 540.0 {
+            let old_gap = ui.spacing().item_spacing.x;
+            if archive_reference_spacing(ui) {
+                ui.spacing_mut().item_spacing.x = 15.0;
+            }
             ui.columns(2, |columns| {
                 overview_card(&mut columns[0], |ui| {
                     ui.set_min_height(104.0);
@@ -1631,6 +1700,7 @@ mod native {
                     overview_originals(ui);
                 });
             });
+            ui.spacing_mut().item_spacing.x = old_gap;
         } else {
             overview_card(ui, |ui| overview_catalog_point(state, ui, generation));
             overview_card(ui, overview_originals);
@@ -1700,11 +1770,21 @@ mod native {
             .inner_margin(egui::Margin::symmetric(inset, if wide { 20 } else { 14 }))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
+                let reference = archive_reference_spacing(ui);
                 overview_header(state, ui, facts);
+                if reference {
+                    ui.add_space(11.0);
+                }
                 overview_root_card(ui, facts);
+                if reference {
+                    ui.add_space(4.0);
+                }
                 let action = overview_attention_header(state, ui, facts);
                 overview_attention(state, ui, facts);
                 overview_files(state, ui, facts);
+                if reference {
+                    ui.add_space(12.0);
+                }
                 overview_backups(state, ui, generation);
                 overview_receipt(state, ui, generation);
                 action
@@ -1714,7 +1794,7 @@ mod native {
 
     fn detail(state: &mut State, app: &LightcraftApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<Action> {
         if state.tab == Tab::Overview {
-            ui.painter().rect_filled(rect, 0.0, crate::theme::ShellPalette::current(ui.ctx()).background);
+            ui.painter().rect_filled(rect, 0.0, archive_canvas_surface(ui.ctx()));
         }
         let mut detail = workspace_column(ui, "archive-detail", rect);
         let ui = &mut detail;

@@ -582,3 +582,72 @@ fn linked_inspection_has_real_native_keyboard_and_ax_controls_at_compact_size() 
     assert_eq!(staged(&h), active);
     assert!(all_open(&h, &ids));
 }
+
+fn assert_ab_reference_rect(h: &Headless, name: &str, at: [f32; 4]) {
+    let r = rect(h, name);
+    let actual = [r.left(), r.top(), r.width(), r.height()];
+    assert!(actual.iter().zip(at).all(|(a, b)| (*a - b).abs() <= 2.0), "{name}: actual {actual:?}, expected {at:?}");
+}
+
+fn assert_ab_reference_paint(h: &Headless) {
+    let shapes = h.view.painted_shapes();
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
+    let p = crate::theme::ShellPalette::current(&h.view.ctx);
+    assert!(
+        shapes.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { points, stroke }
+            if near(points[0].y, 786.0) && near(points[1].y, 786.0)
+                && (points[1].x - points[0].x).abs() >= 1380.0 && stroke.color == p.divider)),
+        "actual full-width decision divider"
+    );
+    assert!(
+        shapes.iter().any(|s| matches!(s, egui::epaint::Shape::Rect(r)
+            if near(r.rect.left(), 730.0) && near(r.rect.right(), 1412.0)
+                && near(r.rect.top(), 178.0) && near(r.rect.bottom(), 662.0)
+                && near(r.stroke.width, 2.0) && r.stroke.color == p.accent)),
+        "actual active photo border"
+    );
+    for (label, y) in [("Compare two frames", 74.0), ("Authored comparison", 111.0)] {
+        let text = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing actual painted {label}"));
+        assert!(near(text.pos.x, 28.0) && near(text.pos.y, y), "{label}: actual anchor {:?}", text.pos);
+    }
+}
+
+#[test]
+fn wide_compare_matches_reference_photographs_regions_and_decision_anchors() {
+    let (_lib, mut h, ids) = opened_with(SyntheticLibrary::with_dimensions("ab-reference-wide", 4, [1194, 958]));
+    let active = staged(&h);
+    let candidate = PhotoId(super::snapshot(&h.app).unwrap().frames.iter().find(|f| f.id != active.0).unwrap().id);
+    let selection = h.app.session.selection.clone();
+    for (id, photo_x, region_x) in [(candidate, 70.0, 36.0), (active, 772.0, 738.0)] {
+        assert_ab_reference_rect(&h, &format!("cull:ab-image:{}", id.0), [photo_x, 181.0, 597.0, 479.0]);
+        assert_ab_reference_rect(&h, &format!("cull:ab-region:{}", id.0), [region_x, 674.0, 90.0, 90.0]);
+    }
+    for (name, expected) in [
+        ("cull:ab-stage-candidate", [925.0, 804.0, 125.0, 44.0]),
+        ("cull:ab-pick-active", [1061.0, 804.0, 125.0, 44.0]),
+        ("cull:ab-keep", [1197.0, 804.0, 215.0, 44.0]),
+        ("cull:ab-return", [1248.0, 68.0, 164.0, 34.0]),
+    ] {
+        assert_ab_reference_rect(&h, name, expected);
+        assert!(enabled(&h, name), "{name} must be a real enabled control");
+    }
+    assert_ab_reference_paint(&h);
+    assert!(h.painted_text().iter().any(|s| s == "Stage candidate"));
+    assert!(h.painted_text().iter().any(|s| s == "Pick active"));
+    assert!(h.painted_text().iter().all(|s| !s.contains("100%")));
+    // Compact body retains its old control geometry and actual linked UVs.
+    h.size = egui::vec2(1025.0, 700.0);
+    h.step();
+    assert!(h.step_until(WAIT, |h| enabled(h, "cull:ab-keep")));
+    assert_ab_reference_rect(&h, "cull:ab-keep", [797.0, 638.0, 212.0, 42.0]);
+    assert_eq!(paint_pair(&h, [candidate, active], "image")[0].1, paint_pair(&h, [candidate, active], "image")[1].1);
+    assert!(all_open(&h, &ids));
+    assert_eq!(staged(&h), active);
+    assert_eq!(h.app.session.selection, selection);
+}
