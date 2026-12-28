@@ -44,6 +44,18 @@ fn onscreen(h: &Headless, id: PhotoId) -> Option<Rect> {
     (actual.is_positive() && hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), actual.center())).then_some(rect)
 }
 
+// Headless::settle waits for 12 quiet frames (0.2 simulated seconds), not
+// egui's scroll-to-active animation (up to 0.3s at the default motion
+// setting). Fast/cached thumbnail work may leave that animation in flight.
+// Establish the real test precondition through normal UI frames, without
+// moving the offset ourselves or disabling motion.
+fn settle_active_follow(h: &mut Headless) {
+    let glide = f64::from(h.view.ctx.global_style().scroll_animation.duration.max);
+    let deadline = h.time() + glide;
+    assert!(h.step_until(WAIT, |h| h.time() > deadline), "bounded simulated scroll animation");
+    assert!(h.settle(WAIT), "settling the actual viewport after the active-follow glide");
+}
+
 fn marks(h: &Headless) -> Vec<(PhotoId, Flag, u8, Option<ColorLabel>)> {
     let mut out: Vec<_> = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label)).collect();
     out.sort_unstable_by_key(|m| m.0);
@@ -131,6 +143,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     assert_nondate_inactive(&h);
     command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}));
     command(&mut h, "library.select", json!({"ids":[ids[23].0,ids[22].0],"active":ids[23].0}));
+    settle_active_follow(&mut h);
     let before = library_state(&mut h);
     let selection = h.app.session.selection.clone();
     let visible = h.app.session.visible_cloned();
@@ -141,7 +154,13 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
         visible.iter().find(|&&id| h.app.session.catalog.photo(id).unwrap().captured.as_deref().unwrap().starts_with("2026-02")),
         Some(&target)
     );
-    assert!(onscreen(&h, active).is_some(), "active must actually begin on screen");
+    assert!(
+        onscreen(&h, active).is_some(),
+        "active must actually begin on screen: scroll {:?}, viewport {:?}, active hit {:?}",
+        h.app.grid_scroll,
+        viewport(&h),
+        crate::control::widget_hit(&h.app, &format!("thumb:{}", active.0))
+    );
     assert!(onscreen(&h, target).is_none(), "target month must begin outside the viewport");
     let before_viewport = viewport(&h);
     same_viewport(without_date, before_viewport);
@@ -205,9 +224,7 @@ fn modal_dismisses_date_picker_and_closed_grid_does_not_index() {
     let (_lib, mut h, ids) = fixture("date-jump-modal", ViewMode::PhotoGrid, [1280.0, 800.0]);
     command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}));
     command(&mut h, "library.select", json!({"ids":[ids[23].0],"active":ids[23].0}));
-    for _ in 0..4 {
-        h.step();
-    }
+    settle_active_follow(&mut h);
     assert!(h.app.caches.grid.date_jump.test_scanned().is_none(), "closed date picker must not create an index");
     let original = library_state(&mut h);
     let physical = marks(&h);
