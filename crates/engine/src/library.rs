@@ -1154,6 +1154,8 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        // Retire transient crop authority even if the resource operation fails.
+        let _ = crate::crop_suggest::invalidate_subject_lease(self);
         let LibraryPlace { stores, folder, mut lock, reused } = self.library_at(dir.as_ref())?;
         if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, Some(folder)) {
             if reused && let Some(lib) = self.library.as_mut() {
@@ -1168,6 +1170,8 @@ impl Session {
     /// the operation; refuse to mend the currently open library rather than race its own writer.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_mended_library(&mut self, path: &Path) -> Result<&LoadReport> {
+        // Retire transient crop authority even if the resource operation fails.
+        let _ = crate::crop_suggest::invalidate_subject_lease(self);
         let dir = resolve_dir(path)?;
         if self.library.as_ref().is_some_and(|l| same_dir(&l.dir, &dir)) {
             return Err(EngineError::Other("Open a different library before mending this one".into()));
@@ -1561,6 +1565,7 @@ impl Session {
         maintenance: bool,
         prepare: impl FnOnce(&mut Self) -> Result<ReadLibrary>,
     ) -> Result<()> {
+        let _ = crate::crop_suggest::invalidate_subject_lease(self);
         // Cancel before changing any session state. If an unlink is already
         // in progress, leave the current library intact and allow a retry.
         // The cancel flag is stored only once no later step can refuse the switch, with the
@@ -2137,6 +2142,8 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        // Retire transient crop authority even if the resource operation fails.
+        let _ = crate::crop_suggest::invalidate_subject_lease(self);
         self.closing_snapshot()?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.archive_verify {
