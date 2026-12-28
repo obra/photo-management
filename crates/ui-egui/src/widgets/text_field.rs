@@ -72,6 +72,7 @@ impl TextFieldResponse {
 /// A one-line or multi-line text field, registered under a widget id for the control channel.
 pub struct TextField<'a> {
     widget: &'a str,
+    interaction_id: Option<egui::Id>,
     text: &'a mut String,
     multiline: bool,
     hint: Option<String>,
@@ -227,8 +228,12 @@ struct Memo {
 
 /// Whether the field had an unfinished edit on the immediately preceding egui pass.
 pub(crate) fn was_editing(ctx: &egui::Context, widget: &str) -> bool {
+    was_editing_id(ctx, id(widget))
+}
+
+fn was_editing_id(ctx: &egui::Context, id: egui::Id) -> bool {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<Memo>(id(widget).with("memo")).is_some_and(|memo| memo.editing && memo.pass.checked_add(1) == Some(pass)))
+    ctx.data(|d| d.get_temp::<Memo>(id.with("memo")).is_some_and(|memo| memo.editing && memo.pass.checked_add(1) == Some(pass)))
 }
 
 /// Registers the field's real placed rect for automation, and its edit menu's items (`{widget}:cut`, `:copy`,
@@ -282,6 +287,7 @@ impl<'a> TextField<'a> {
     pub fn singleline(widget: &'a str, text: &'a mut String) -> Self {
         TextField {
             widget,
+            interaction_id: None,
             text,
             multiline: false,
             hint: None,
@@ -304,6 +310,13 @@ impl<'a> TextField<'a> {
     /// The command must still address its original target after the view changes.
     pub fn saves_with(mut self, save: impl FnOnce(&str) -> Option<Save> + 'a) -> Self {
         self.saves = Some(Box::new(save));
+        self
+    }
+
+    /// Bind interaction, focus and edit memory to a deferred target instance
+    /// while preserving the stable automation alias supplied at construction.
+    pub(crate) fn interaction_id(mut self, id: egui::Id) -> Self {
+        self.interaction_id = Some(id);
         self
     }
 
@@ -359,7 +372,7 @@ impl<'a> TextField<'a> {
     }
 
     fn show_with_height(self, ui: &mut Ui, height: Option<f32>) -> TextFieldResponse {
-        let id = id(self.widget);
+        let id = self.interaction_id.unwrap_or_else(|| id(self.widget));
         let pass = ui.ctx().cumulative_pass_nr();
         let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         if self.begin_edit && real {
@@ -419,7 +432,7 @@ impl<'a> TextField<'a> {
         // The field's own Cut / Copy / Paste menu takes the focus while it is open, but the edit goes on under it: the
         // typing stays, and Esc closes only the menu.
         let editing =
-            ending.is_none() && (has_focus(ui.ctx(), id) || (real && was_editing(ui.ctx(), widget) && edit_menu_open(ui.ctx(), record.as_deref())));
+            ending.is_none() && (has_focus(ui.ctx(), id) || (real && was_editing_id(ui.ctx(), id) && edit_menu_open(ui.ctx(), record.as_deref())));
         if real {
             ui.data_mut(|d| d.insert_temp(id.with("memo"), Memo { editing, pass }));
         }

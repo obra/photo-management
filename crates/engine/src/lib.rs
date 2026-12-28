@@ -992,6 +992,21 @@ pub struct Session {
     pub apple_photos_background: bool,
 }
 
+/// Process-local authority for a displayed face. The token is never serialized,
+/// and pointer identity is intentionally distinct from equality of its unit value.
+#[derive(Clone, Debug)]
+pub struct FaceMutationLease {
+    identity: std::sync::Arc<()>,
+    generation: u64,
+}
+
+impl PartialEq for FaceMutationLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+impl Eq for FaceMutationLease {}
+
 impl Default for Session {
     fn default() -> Self {
         Session::new()
@@ -1010,6 +1025,15 @@ impl Session {
 
     pub fn library_generation(&self) -> u64 {
         self.library_generation
+    }
+
+    pub fn face_mutation_lease(&self) -> FaceMutationLease {
+        FaceMutationLease { identity: self.library_identity.clone(), generation: self.library_generation }
+    }
+
+    /// Validate immediately before executing a guarded mutation on this same owner.
+    pub fn accepts_face_mutation_lease(&self, lease: &FaceMutationLease) -> bool {
+        lease.generation == self.library_generation && std::sync::Arc::ptr_eq(&lease.identity, &self.library_identity)
     }
 
     pub fn new() -> Session {

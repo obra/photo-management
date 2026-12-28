@@ -11,6 +11,10 @@ pub(crate) type Key = (u64, usize);
 
 pub(crate) struct Face {
     pub key: Key,
+    // Full displayed identity and the catalog instance/time it came from.
+    pub region: lightcraft_meta::Region,
+    pub revision: u64,
+    pub library: crate::FaceMutationLease,
     pub rect: Rect,
     pub view: Rect,
     pub embedding: Arc<[f32]>,
@@ -70,6 +74,7 @@ impl Candidate {
 pub(crate) struct Suggestions {
     pub name: String,
     pub tag: String,
+    pub library: Option<crate::FaceMutationLease>,
     pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
     gallery: Vec<Face>,
@@ -86,6 +91,7 @@ impl Suggestions {
         Self {
             name,
             tag,
+            library: None,
             index_edits: 0,
             stamp: None,
             gallery: Vec::new(),
@@ -264,15 +270,33 @@ impl Suggestions {
 }
 
 fn same_face(a: &Face, b: &Face) -> bool {
-    a.rect == b.rect && Arc::ptr_eq(&a.embedding, &b.embedding)
+    a.library == b.library && a.region == b.region && a.rect == b.rect && Arc::ptr_eq(&a.embedding, &b.embedding)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_lease() -> crate::FaceMutationLease {
+        static LEASE: std::sync::OnceLock<crate::FaceMutationLease> = std::sync::OnceLock::new();
+        LEASE.get_or_init(|| crate::Session::new().face_mutation_lease()).clone()
+    }
+
     fn face(id: u64, embedding: Arc<[f32]>) -> Face {
-        Face { key: (id, 0), rect: Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 }, view: Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, embedding }
+        Face {
+            key: (id, 0),
+            region: lightcraft_meta::Region {
+                rect: Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+            },
+            revision: 1,
+            library: test_lease(),
+            rect: Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
+            view: Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 },
+            embedding,
+        }
     }
 
     #[test]

@@ -1349,3 +1349,42 @@ fn converting_to_dng_keeps_the_faces() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[test]
+fn people_row_lease_cannot_cross_library_or_revision_even_with_equal_ids_and_regions() {
+    let mut s = Session::with_demo();
+    let mut other = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    let (oa, ob) = two_photos(&other);
+    assert_eq!((a, b), (oa, ob));
+    for sess in [&mut s, &mut other] {
+        set_regions(sess, a, vec![region(0.1, None), region(0.1, None)]);
+        set_regions(sess, b, vec![region(0.5, Some("Ann"))]);
+    }
+    let list = s.execute("faces.unnamed", &json!({})).unwrap();
+    let row = list["faces"].as_array().unwrap().iter().find(|r| r["photo"] == a.0 && r["index"] == 1).unwrap();
+    let expected = row["expectedRegion"].clone();
+    assert_eq!(expected, serde_json::to_value(region(0.1, None)).unwrap());
+    let rev = s.catalog.revision;
+    assert_eq!(row["expectedRevision"], rev);
+    let lease = s.face_mutation_lease();
+    assert!(s.accepts_face_mutation_lease(&lease));
+    let person = s.execute("faces.person", &json!({"name":"Ann"})).unwrap();
+    assert_eq!(person["confirmed"][0]["expectedRegion"], serde_json::to_value(region(0.5, Some("Ann"))).unwrap());
+    let mut call = json!({"id":a.0,"index":1,"name":"Wrong","expectedRegion":expected,"expectedRevision":rev});
+    assert!(!other.accepts_face_mutation_lease(&lease));
+    // Successful close changes identity without advancing generation; model this exact
+    // boundary directly to isolate the lease contract independent of disk IO.
+    s.library_identity = std::sync::Arc::new(());
+    assert!(!s.accepts_face_mutation_lease(&lease));
+    assert!(s.accepts_face_mutation_lease(&s.face_mutation_lease()));
+    // Remove index 0 then add a byte-for-byte equal metadata region at the end:
+    // region equality alone is insufficient, revision is the lease.
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, a, vec![region(0.1, None), region(0.1, None)]);
+    assert!(s.execute("faces.setName", &call).is_err());
+    call["expectedRevision"] = json!(s.catalog.revision);
+    assert!(s.execute("faces.setName", &call).is_ok());
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions[1].name.as_deref(), Some("Wrong"));
+    assert!(s.catalog.photo(a).unwrap().meta.regions[0].name.is_none());
+}

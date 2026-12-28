@@ -134,7 +134,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     // the unnamed faces of what the view shows now, asked for first: a selection that left the view's scope (its
     // source or filter changed while the view stayed open) is dropped before the box below can name it
-    let unnamed = super::unnamed::faces(app, now);
+    let unnamed = super::unnamed::faces(app, now, super::detail::host::live(ui));
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
     if app.caches.faces_ordering {

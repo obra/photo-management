@@ -769,6 +769,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    // UiState replacement discards the old unnamed selection;
+                    // the displayed cohort and captured press must not survive it.
+                    if before_view == crate::state::ViewMode::People || app.ui.view == crate::state::ViewMode::People {
+                        crate::panels::unnamed::retire_route(app);
+                    }
                     crate::shell_nav::after_view_command(app, "ui.set", before_workstation, before_view, true);
                     app.end_stale_mask_preview();
                     if right_changed {

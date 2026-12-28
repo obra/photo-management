@@ -418,6 +418,7 @@ impl LightcraftApp {
         let toast_before = self.ui.toast.clone();
         let source_before = self.session.source;
         let view_before = self.ui.view;
+        let unnamed_before = view_before == state::ViewMode::People && self.ui.person_page.is_none();
         let workstation_before = self.ui.workstation();
         if id == "library.select"
             && panels::compare::culling(self)
@@ -500,6 +501,10 @@ impl LightcraftApp {
             self.ui.tool.clear();
         }
         crate::shell_nav::after_view_command(self, id, workstation_before, view_before, r.is_ok());
+        let unnamed_after = self.ui.view == state::ViewMode::People && self.ui.person_page.is_none();
+        if unnamed_before != unnamed_after || (unnamed_before && id == "archive.open" && r.is_ok()) {
+            panels::unnamed::retire_route(self);
+        }
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
