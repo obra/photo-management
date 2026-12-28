@@ -617,6 +617,8 @@ pub struct Session {
     grouped_relink_serial: u64,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
+    subject_crop_generation: u64,
+    subject_crop_lease: Option<crop_suggest::SubjectLease>,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
@@ -1016,6 +1018,8 @@ impl Session {
             grouped_relink_plan: None,
             grouped_relink_serial: 0,
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
+            subject_crop_generation: 0,
+            subject_crop_lease: None,
             auto_sync: false,
             kept_own_profile: Default::default(),
             names_wb: false,
@@ -1374,6 +1378,9 @@ impl Session {
             }
         }
         self.depth -= 1;
+        if self.active() != was_active || self.library_generation != command_library {
+            let _ = crop_suggest::invalidate_subject_lease(self);
+        }
         // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
         // included, must not leave its request to fill a later mask that takes the same id)
         if self.depth == 0 {

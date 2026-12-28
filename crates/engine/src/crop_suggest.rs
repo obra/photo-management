@@ -21,6 +21,7 @@ pub struct Job {
     render: RenderJob,
     photo: Arc<Photo>,
     target: Target,
+    subject_issue: Option<SubjectIssue>,
     aspect: f64,
     keep: f64,
 }
@@ -31,6 +32,7 @@ pub struct Suggestions {
     pub faces: usize,
     /// Why there are no safe choices.
     pub reason: Option<&'static str>,
+    subject_issue: Option<SubjectIssue>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -45,10 +47,30 @@ pub struct Choice {
 
 /// The render key covers the source and edits. The recorded face boxes also
 /// constrain the choice, even though changing them doesn't change the pixels.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Target {
     photo: u64,
     edit: String,
+    /// Omitted for the existing path so its exact wire shape and UI cache key
+    /// are unchanged. This is an explicit caller selection, not detection.
+    #[serde(rename = "subjectIntent", skip_serializing_if = "Option::is_none")]
+    subject_intent: Option<SubjectIntent>,
+}
+
+/// The chosen box uses the same EXIF-oriented source coordinates as a stored
+/// face rectangle (before user rotate/flip, crop, lens or perspective).
+/// Remember the effective ratio and trim so applying a proposal can validate
+/// it against the same explicit constraints, never a different choice.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SubjectIntent {
+    rect: [f64; 4],
+    aspect: f64,
+    max_trim: f64,
+}
+
+fn subject_rect_valid([x0, y0, x1, y1]: [f64; 4]) -> bool {
+    [x0, y0, x1, y1].into_iter().all(|v| v.is_finite() && (0.0..=1.0).contains(&v)) && x0 < x1 && y0 < y1
 }
 
 /// Current inputs to a suggestion, including corrections that can arrive
@@ -61,7 +83,7 @@ pub fn target(s: &Session, photo: &Photo) -> Target {
         let r = face.rect;
         key.u64(r.x0.to_bits()).u64(r.y0.to_bits()).u64(r.x1.to_bits()).u64(r.y1.to_bits());
     }
-    Target { photo: photo.id.0, edit: key.finish().to_string() }
+    Target { photo: photo.id.0, edit: key.finish().to_string(), subject_intent: None }
 }
 
 /// Automatic lateral CA is estimated from decoded pixels, even if it is
@@ -114,6 +136,22 @@ impl AutoCa {
 
 impl Job {
     pub fn prepare(s: &mut Session, id: PhotoId, aspect: Option<f64>, max_trim: f64) -> Result<Self, String> {
+        Self::prepare_with_subject(s, id, aspect, max_trim, None)
+    }
+
+    pub fn prepare_with_subject(
+        s: &mut Session,
+        id: PhotoId,
+        aspect: Option<f64>,
+        max_trim: f64,
+        subject_rect: Option<[f64; 4]>,
+    ) -> Result<Self, String> {
+        if subject_rect.is_some() {
+            invalidate_subject_lease(s)?;
+        }
+        if subject_rect.is_some_and(|r| !subject_rect_valid(r)) {
+            return Err("subjectRect needs ordered finite [x0,y0,x1,y1] in 0..1 with positive area".into());
+        }
         if !(0.0..=0.8).contains(&max_trim) {
             return Err("maxTrim must be a fraction from 0 to 0.8".into());
         }
@@ -134,17 +172,45 @@ impl Job {
         if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&aspect) {
             return Err("Crop suggestions need an aspect ratio between 1:20 and 20:1".into());
         }
+        // Capture exact explicit request ownership before preparing/running the
+        // detached render. The legacy target is still created as before.
+        let issue = subject_rect.map(|rect| {
+            let mut request = target(s, &photo);
+            request.subject_intent = Some(SubjectIntent { rect, aspect, max_trim });
+            SubjectIssue {
+                generation: s.subject_crop_generation,
+                request,
+                revision: s.catalog.revision,
+                library_identity: s.library_identity.clone(),
+            }
+        });
         let mut render = s.render_job(id, PREVIEW, PREVIEW, false, false).ok_or("Cannot prepare the photo preview")?;
         // An embedded reduced DNG image isn't the photo the exporter uses.
         // Decode the original at preview size, including when AI is enabled.
         if AutoCa::enabled(&render) && matches!(&render.source,SourceRef::Loaded(src) | SourceRef::Fit{from:src,..} if src.reduced) {
             render.source = s.media.source_ref_uncached(&photo, render.level);
         }
-        Ok(Self { render, target: target(s, &photo), photo, aspect, keep: 1.0 - max_trim })
+        if issue.as_ref().is_some_and(|issued| !issued.matches(s, id)) {
+            return Err(SUBJECT_EXPIRED.into());
+        }
+        let target = issue.as_ref().map_or_else(|| target(s, &photo), |issued| issued.request.clone());
+        Ok(Self { render, target, subject_issue: issue, photo, aspect, keep: 1.0 - max_trim })
     }
 
     pub fn run(mut self) -> Result<Suggestions, String> {
         let photo = self.photo;
+        // A sampled nonlinear perimeter and green-channel inverse cannot prove
+        // an all-channel containment bound. First explicit slice only supports
+        // affine geometry; ordinary suggestions retain their existing policy.
+        let d = &photo.develop;
+        let check_frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, false, photo.embedded_lens.as_deref());
+        if self.target.subject_intent.is_some()
+            && (check_frame.warp.is_some()
+                || AutoCa::enabled(&self.render)
+                || (self.render.settings.section_enabled("optics") && self.render.settings.optics.lens_profile))
+        {
+            return Err("Selected-subject crop is unavailable with moving lens/perspective correction or automatic CA".into());
+        }
         let ca = AutoCa::prepare(&mut self.render, &photo)?;
         let img = self.render.run().rendered?.image;
         let d = &photo.develop;
@@ -156,15 +222,25 @@ impl Job {
         let straight = base.output_to_source(w, h, 1.0, 1.0).inverse().ok_or("Invalid photo dimensions")? * frame.out_to_oriented(1, 1);
         let preview = straight.inverse().ok_or("Invalid crop transform")?;
         let faces = face_bounds(&photo, &frame, straight)?;
+        let selected = self
+            .target
+            .subject_intent
+            .as_ref()
+            .map(|intent| mapped_region_bounds(as_rect(intent.rect), &frame, straight, "Cannot map the selected subject to this view"))
+            .transpose()?;
         let detail = Detail::measure(&img, straight);
         let mut choices = Vec::new();
         let best = crop_fit_angle(w, h, angle, Some(self.aspect));
         let reason = if best.rect.area() + 1e-9 < self.keep {
             Some("This aspect ratio would remove too much of the photo.")
-        } else if detail.cells.is_empty() && faces.is_none() {
+        } else if detail.cells.is_empty() && faces.is_none() && selected.is_none() {
             Some("No detail or face regions to frame.")
         } else {
-            let candidates = detail.rank(best, (w, h), self.keep, faces);
+            let candidates = match selected {
+                None => detail.rank(best, (w, h), self.keep, faces),
+                Some(subject) => detail.rank_for_subject(best, (w, h), self.keep, faces, Some(subject)),
+            };
+            let explicit_required = selected.map(|subject| faces.map_or(subject, |f| f.union(&subject)));
             let mut corrected = (frame.warp.is_some() || ca.is_some()).then(|| (**d).clone());
             for rect in candidates {
                 if similar(rect, current.rect) || choices.iter().any(|c: &Choice| similar(rect, as_rect(c.rect))) {
@@ -183,6 +259,16 @@ impl Job {
                     if (actual.area() - rect.area()).abs() > 1e-8 {
                         continue;
                     }
+                    // An explicit subject choice must not slide to another equal-area
+                    // crop or clip the selected/recorded subject during correction.
+                    if explicit_required.is_some_and(|required| {
+                        actual.intersect(&required) != required
+                            || [actual.x0 - rect.x0, actual.y0 - rect.y0, actual.x1 - rect.x1, actual.y1 - rect.y1]
+                                .into_iter()
+                                .any(|d| d.abs() > 1e-8)
+                    }) {
+                        continue;
+                    }
                 }
                 let outline = rect.corners().map(|p| {
                     let p = preview.apply(p);
@@ -193,11 +279,109 @@ impl Job {
                     break;
                 }
             }
-            choices.is_empty().then_some("No other crop keeps the subject and enough of the photo.")
+            choices.is_empty().then_some(if selected.is_some() {
+                "No other safe crop keeps the selected subject, recorded faces and enough of the photo."
+            } else {
+                "No other crop keeps the subject and enough of the photo."
+            })
         };
         let faces = photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).count();
-        Ok(Suggestions { preview: img, choices, faces, reason })
+        Ok(Suggestions { preview: img, choices, faces, reason, subject_issue: self.subject_issue })
     }
+}
+
+/// One privately issued, bounded set of at most three choices. The wire
+/// token deliberately contains no legacy owner fields, so removing fields
+/// cannot downgrade it to an ordinary suggestion. Manual crop remains manual.
+pub(crate) struct SubjectLease {
+    issued: SubjectIssue,
+    choices: Vec<Choice>,
+}
+
+/// Private snapshot taken before the detached preview job starts. An opening
+/// identity is a resource token (pointer equality), not a path or content hash.
+#[derive(Clone)]
+struct SubjectIssue {
+    generation: u64,
+    request: Target,
+    revision: u64,
+    library_identity: Arc<()>,
+}
+
+const SUBJECT_EXPIRED: &str = "The selected-subject choice expired. Request new crop suggestions";
+
+impl SubjectIssue {
+    fn matches(&self, s: &Session, id: PhotoId) -> bool {
+        if self.generation != s.subject_crop_generation
+            || self.revision != s.catalog.revision
+            || !Arc::ptr_eq(&self.library_identity, &s.library_identity)
+            || s.active() != Some(id)
+        {
+            return false;
+        }
+        let Some(photo) = s.catalog.photo(id) else { return false };
+        let mut live = target(s, photo);
+        live.subject_intent = self.request.subject_intent.clone();
+        live == self.request
+    }
+}
+
+pub(crate) fn invalidate_subject_lease(s: &mut Session) -> Result<(), String> {
+    s.subject_crop_lease = None;
+    s.subject_crop_generation = s.subject_crop_generation.saturating_add(1);
+    if s.subject_crop_generation == u64::MAX {
+        return Err("Subject crop generation exhausted".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn issue_subject_lease(s: &mut Session, id: PhotoId, result: &Suggestions) -> Result<serde_json::Value, String> {
+    let issued = result.subject_issue.as_ref().ok_or(SUBJECT_EXPIRED)?;
+    if !issued.matches(s, id)
+        || result.choices.len() > 3
+        || result.choices.iter().any(|choice| choice.target != issued.request)
+        || s.subject_crop_lease.is_some()
+    {
+        return Err(SUBJECT_EXPIRED.into());
+    }
+    let generation = issued.generation;
+    let choices = &result.choices;
+    // The owner and selected intent remain private; expose no legacy guard.
+    let result: Vec<_> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            serde_json::json!({
+                "rect": c.rect, "kept": c.kept, "outline": c.outline,
+                "suggestionFor": {"subjectLease": generation.to_string(), "choice": i, "session": s.crop_session.to_string()}
+            })
+        })
+        .collect();
+    s.subject_crop_lease = Some(SubjectLease { issued: issued.clone(), choices: choices.clone() });
+    Ok(serde_json::json!(result))
+}
+
+pub fn guarded_subject_rect(s: &mut Session, id: PhotoId, params: &serde_json::Value, guard: &serde_json::Value) -> Result<[f64; 4], String> {
+    const STALE: &str = SUBJECT_EXPIRED;
+    let lease = s.subject_crop_lease.as_ref().ok_or(STALE)?;
+    if !lease.issued.matches(s, id) {
+        return Err(STALE.into());
+    }
+    let index = guard.get("choice").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or(STALE)?;
+    if *guard != serde_json::json!({"subjectLease": lease.issued.generation.to_string(), "choice": index, "session": s.crop_session.to_string()}) {
+        return Err(STALE.into());
+    }
+    if params.get("initialAspect").is_some() {
+        return Err("An explicit subject crop does not set an initial aspect lock; request the desired aspect directly".into());
+    }
+    let candidate = lease.choices.get(index).ok_or(STALE)?;
+    let rect: [f64; 4] = serde_json::from_value(params["rect"].clone()).map_err(|_| STALE)?;
+    if !candidate.rect.into_iter().zip(rect).all(|(a, b)| (a - b).abs() <= 1e-12)
+        || !params.get("kept").is_some_and(|v| v.as_f64().is_some_and(|n| (n - candidate.kept).abs() <= 1e-12))
+    {
+        return Err(STALE.into());
+    }
+    Ok(candidate.rect)
 }
 
 fn as_rect([x0, y0, x1, y1]: [f64; 4]) -> Rect {
@@ -212,21 +396,33 @@ fn similar(a: Rect, b: Rect) -> bool {
 /// Honor existing face regions, including those recorded by faces.detect. Map
 /// the perimeter through any lens and perspective correction as well as rotation.
 fn face_bounds(photo: &Photo, frame: &Frame, straight: Affine) -> Result<Option<Rect>, String> {
-    let map = frame.for_mask(true).mask_to_out(1, 1);
     let mut bounds: Option<Rect> = None;
     for face in photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face) {
-        let corners = frame.orient.map_norm_rect(face.rect).corners();
-        for (i, p) in corners.iter().enumerate() {
-            for j in 0..8 {
-                let v = p.lerp(corners[(i + 1) % 4], f64::from(j) / 8.0);
-                let out = map(v).ok_or("Cannot map the face regions to this view")?;
-                let q = straight.apply(out);
-                let r = Rect::new(q.x, q.y, q.x, q.y);
-                bounds = Some(bounds.map_or(r, |b| b.union(&r)));
-            }
-        }
+        let r = mapped_region_bounds(face.rect, frame, straight, "Cannot map the face regions to this view")?;
+        bounds = Some(bounds.map_or(r, |b| b.union(&r)));
     }
     Ok(bounds)
+}
+
+/// Both real recorded regions and explicit user selections use the same
+/// pre-edit normalized source frame and the existing perimeter mapping.
+fn mapped_region_bounds(rect: Rect, frame: &Frame, straight: Affine, error: &str) -> Result<Rect, String> {
+    let map = frame.for_mask(true).mask_to_out(1, 1);
+    let corners = frame.orient.map_norm_rect(rect).corners();
+    let mut bounds: Option<Rect> = None;
+    for (i, p) in corners.iter().enumerate() {
+        for j in 0..8 {
+            let v = p.lerp(corners[(i + 1) % 4], f64::from(j) / 8.0);
+            let out = map(v).ok_or(error)?;
+            let q = straight.apply(out);
+            if !q.x.is_finite() || !q.y.is_finite() {
+                return Err(error.into());
+            }
+            let r = Rect::new(q.x, q.y, q.x, q.y);
+            bounds = Some(bounds.map_or(r, |b| b.union(&r)));
+        }
+    }
+    bounds.ok_or_else(|| error.into())
 }
 
 #[derive(Default)]
@@ -271,14 +467,22 @@ impl Detail {
 
     /// Sample several sizes and positions. Protect faces and a localized detail
     /// patch, prefer retaining detail, then bring the subject close to a third.
-    fn rank(&self, best: CropGeometry, (w, h): (f64, f64), keep: f64, faces: Option<Rect>) -> Vec<Rect> {
+    fn rank(&self, best: CropGeometry, dims: (f64, f64), keep: f64, faces: Option<Rect>) -> Vec<Rect> {
+        self.rank_for_subject(best, dims, keep, faces, None)
+    }
+
+    fn rank_for_subject(&self, best: CropGeometry, (w, h): (f64, f64), keep: f64, faces: Option<Rect>, explicit: Option<Rect>) -> Vec<Rect> {
         let mass = self.cells.iter().map(|(_, m)| *m).sum::<f64>().max(1.0);
-        let subject = faces.map(|r| r.center()).unwrap_or_else(|| {
+        let subject = explicit.or(faces).map(|r| r.center()).unwrap_or_else(|| {
             let x = self.cells.iter().map(|(p, m)| p.x * m).sum::<f64>() / mass;
             let y = self.cells.iter().map(|(p, m)| p.y * m).sum::<f64>() / mass;
             Point::new(x, y)
         });
-        let required = [faces, self.compact].into_iter().flatten().reduce(|a, b| a.union(&b));
+        // A selected subject displaces the heuristic compact-detail hard
+        // constraint, but can never displace recorded faces. Contrast remains
+        // a soft scoring input; with no explicit intent everything is unchanged.
+        let required = [faces, explicit.or(self.compact)].into_iter().flatten().reduce(|a, b| a.union(&b));
+        let contrast_weight = if explicit.is_some() { 0.12 } else { 3.0 };
         let mut ranked = Vec::new();
         let min = (keep / best.rect.area()).sqrt().min(1.0);
         for size in 0..=6 {
@@ -297,7 +501,7 @@ impl Detail {
                     let lost = self.cells.iter().filter(|(p, _)| !r.contains(*p)).map(|(_, m)| *m).sum::<f64>() / mass;
                     let third = |t: f64| ((t - 0.5).abs() - 1.0 / 6.0).abs();
                     let distance = third((subject.x - left) / cw) + third((subject.y - top) / ch);
-                    ranked.push((lost * 3.0 + distance + 0.12 * r.area(), r));
+                    ranked.push((lost * contrast_weight + distance + 0.12 * r.area(), r));
                 }
             }
         }
@@ -671,5 +875,277 @@ mod tests {
         }
         assert_eq!(s.develop_of(id).unwrap(), d);
         assert_eq!(s.undo.len(), saved);
+    }
+    /// A small bright/contrasty patch on the left and a user-selected plain
+    /// region on the right. The contrast path alone never knows the latter
+    /// is the intended subject. These are authored fixture pixels, not a detector.
+    fn subject_fixture(faces: &[Rect]) -> (Session, PhotoId, Arc<lightcraft_raster::Rgb32f>) {
+        subject_fixture_in(Session::new(), faces)
+    }
+
+    fn subject_fixture_in(mut s: Session, faces: &[Rect]) -> (Session, PhotoId, Arc<lightcraft_raster::Rgb32f>) {
+        use lightcraft_catalog::{Op, Source};
+        let (w, h) = (320, 240);
+        let image = Arc::new(lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+            if (20..95).contains(&x) && (60..145).contains(&y) {
+                if (x / 4 + y / 4) % 2 == 0 { [0.85, 0.60, 0.20] } else { [0.02, 0.03, 0.04] }
+            } else {
+                [0.045, 0.07, 0.09]
+            }
+        }));
+        let id = PhotoId(1);
+        let mut p = Photo::new(
+            id,
+            Source::File { path: "authored-subject.png".into() },
+            "authored-subject.png",
+            "PNG",
+            w as u32,
+            h as u32,
+            "2026-01-01T00:00:00",
+        );
+        p.meta.regions.extend(faces.iter().map(|r| lightcraft_meta::Region { rect: *r, kind: RegionKind::Face, name: None, description: None }));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.media.insert(id, SourceLevel::Full, image.clone());
+        s.media.insert(id, SourceLevel::Thumb, image.clone());
+        s.execute("library.select", &json!({"ids":[id.0],"active":id.0})).unwrap();
+        (s, id, image)
+    }
+
+    fn assert_subject_choices(result: &serde_json::Value, required: Rect, (w, h): (f64, f64)) {
+        let choices = result["suggestions"].as_array().unwrap();
+        assert!(!choices.is_empty(), "{result}");
+        for choice in choices {
+            let rect = as_rect(serde_json::from_value(choice["rect"].clone()).unwrap());
+            assert_eq!(rect.intersect(&required), required, "{choice}");
+            assert_eq!(rect.intersect(&Rect::UNIT), rect);
+            assert!((rect.scale(w, h).aspect() - 1.0).abs() < 1e-7);
+            assert!(rect.area() >= 0.55 - 1e-8);
+            assert!((choice["kept"].as_f64().unwrap() - rect.area()).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn selected_subject_keeps_plain_subject_not_compact_contrast_distractor() {
+        let (mut s, id, _) = subject_fixture(&[]);
+        let subject = [0.76, 0.38, 0.92, 0.68];
+        let subject_rect = as_rect(subject);
+        let plain = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45})).unwrap();
+        let choices = plain["suggestions"].as_array().unwrap();
+        assert!(!choices.is_empty());
+        assert!(
+            choices.iter().all(|q| as_rect(serde_json::from_value(q["rect"].clone()).unwrap()).intersect(&subject_rect) != subject_rect),
+            "{plain}"
+        );
+        let before = s.develop_of(id).unwrap();
+        let history = s.undo.len();
+        let explicit = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":subject})).unwrap();
+        assert_subject_choices(&explicit, subject_rect, (320.0, 240.0));
+        assert_eq!(explicit["applyCommand"], "crop.applySubjectSuggestion");
+        let guard = &explicit["suggestions"][0]["suggestionFor"];
+        assert!(guard.get("subjectLease").is_some());
+        assert!(guard.get("edit").is_none() && guard.get("photo").is_none());
+        assert_eq!(s.develop_of(id).unwrap(), before);
+        assert_eq!(s.undo.len(), history);
+        // Invalid rectangles are never clamped/sorted/ignored.
+        for bad in [
+            json!([0.76, 0.38, 0.70, 0.68]),
+            json!([-0.1, 0.2, 0.9, 0.4]),
+            json!([0.3, 0.2, 1.01, 0.4]),
+            json!([0.3, 0.2, 0.9]),
+            json!({"x0":0.2}),
+            json!(null),
+            json!([0.3, 0.2, 0.9, "bad"]),
+        ] {
+            assert!(s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":bad})).is_err());
+        }
+        assert_eq!(s.develop_of(id).unwrap(), before);
+        assert_eq!(s.undo.len(), history);
+    }
+
+    #[test]
+    fn selected_subject_protects_recorded_faces_and_refuses_impossible_fit() {
+        let face = Rect::new(0.49, 0.15, 0.61, 0.29);
+        let subject = [0.76, 0.38, 0.92, 0.68];
+        let (mut s, id, _) = subject_fixture(&[face]);
+        let before = s.develop_of(id).unwrap();
+        let edits = s.undo.len();
+        let r = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":subject})).unwrap();
+        assert_eq!(r["faces"], 1);
+        assert_subject_choices(&r, face.union(&as_rect(subject)), (320.0, 240.0));
+        let no_trim = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.1,"subjectRect":subject})).unwrap();
+        assert_eq!(no_trim["suggestions"], json!([]));
+        assert!(no_trim["reason"].as_str().unwrap().contains("remove too much"));
+        assert_eq!(s.develop_of(id).unwrap(), before);
+        assert_eq!(s.undo.len(), edits);
+        let (mut blocked, id, _) = subject_fixture(&[Rect::new(0.03, 0.27, 0.14, 0.49)]);
+        let before = blocked.develop_of(id).unwrap();
+        let edits = blocked.undo.len();
+        let r = blocked.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":subject})).unwrap();
+        assert_eq!(r["suggestions"], json!([]), "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("selected subject"));
+        assert_eq!(blocked.develop_of(id).unwrap(), before);
+        assert_eq!(blocked.undo.len(), edits);
+    }
+
+    #[test]
+    fn selected_subject_maps_rotation_mirror_and_guarded_apply_is_one_edit_on_copy() {
+        let (mut s, original, image) = subject_fixture(&[]);
+        let pristine = s.develop_of(original).unwrap();
+        let copy =
+            PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"Authored subject copy"})).unwrap()["ids"][0].as_u64().unwrap());
+        s.media.insert(copy, SourceLevel::Full, image.clone());
+        s.media.insert(copy, SourceLevel::Thumb, image);
+        s.execute("library.select", &json!({"ids":[copy.0],"active":copy.0})).unwrap();
+        let request = json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":[0.76,0.38,0.92,0.68]});
+        let old = s.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        s.execute("photo.flipHorizontal", &json!({})).unwrap();
+        s.execute("develop.set", &json!({"control":"light.exposure","value":0.5})).unwrap();
+        let before = s.develop_of(copy).unwrap();
+        let undo = s.undo.len();
+        assert!(s.execute("crop.applySubjectSuggestion", &old).is_err());
+        // Rotation changes stored coordinates; the crop flip is display-only.
+        let expected = Rect::new(0.32, 0.76, 0.62, 0.92);
+        let source_edge = [0.76, 0.01, 0.92, 0.12];
+        let edge_stored = Rect::new(0.88, 0.76, 0.99, 0.92);
+        let edge_preview = Rect::new(0.01, 0.76, 0.12, 0.92);
+        let edge = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":source_edge})).unwrap();
+        assert_subject_choices(&edge, edge_stored, (240.0, 320.0));
+        // The command returns stored geometry, while actual internal outlines
+        // mirror it back into preview coordinates (no UI yet).
+
+        assert!(edge["suggestions"].as_array().unwrap().iter().any(|q| {
+            let r = as_rect(serde_json::from_value(q["rect"].clone()).unwrap());
+            let expected_preview = Rect::new(1.0 - r.x1, r.y0, 1.0 - r.x0, r.y1);
+            let outline: [[f64; 2]; 4] = serde_json::from_value(q["outline"].clone()).unwrap();
+            let actual_preview = outline.into_iter().map(|[x, y]| Rect::new(x, y, x, y)).reduce(|a, b| a.union(&b)).unwrap();
+            [
+                actual_preview.x0 - expected_preview.x0,
+                actual_preview.y0 - expected_preview.y0,
+                actual_preview.x1 - expected_preview.x1,
+                actual_preview.y1 - expected_preview.y1,
+            ]
+            .into_iter()
+            .all(|d| d.abs() < 1e-6)
+                && (actual_preview.intersect(&edge_preview).area() - edge_preview.area()).abs() < 1e-6
+        }));
+        let r = s.execute("crop.suggest", &request).unwrap();
+        assert_subject_choices(&r, expected, (240.0, 320.0));
+        let choice = r["suggestions"][0].clone();
+        assert_eq!(s.undo.len(), undo);
+        let mut edited = choice.clone();
+        edited["rect"] = json!([0.0, 0.0, 1.0, 0.75]);
+        assert!(s.execute("crop.applySubjectSuggestion", &edited).is_err());
+        assert!(s.execute("crop.set", &edited).is_err());
+        let mut changed_intent = choice.clone();
+        changed_intent["suggestionFor"]["choice"] = json!(999);
+        assert!(s.execute("crop.applySubjectSuggestion", &changed_intent).is_err());
+        let mut downgraded = choice.clone();
+        downgraded["suggestionFor"].as_object_mut().unwrap().remove("subjectLease");
+        assert!(s.execute("crop.applySubjectSuggestion", &downgraded).is_err());
+        assert!(s.execute("crop.applySuggestion", &downgraded).is_err());
+        assert!(s.execute("crop.applySuggestion", &choice).is_err());
+        let mut other_lock = choice.clone();
+        other_lock["initialAspect"] = json!([4, 3]);
+        assert!(s.execute("crop.applySubjectSuggestion", &other_lock).is_err());
+        s.execute("library.select", &json!({"ids":[original.0],"active":original.0})).unwrap();
+        assert!(s.execute("crop.applySubjectSuggestion", &choice).is_err());
+        s.execute("library.select", &json!({"ids":[copy.0],"active":copy.0})).unwrap();
+        assert_eq!(s.develop_of(copy).unwrap(), before);
+        assert_eq!(s.develop_of(original).unwrap(), pristine);
+        assert_eq!(s.undo.len(), undo);
+        // A different explicit request retires old authority even when no edit
+        // happened. A new valid choice, not the earlier lease, is required.
+        assert!(s.execute("crop.applySubjectSuggestion", &choice).is_err());
+        let fresh = s.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        let next =
+            s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":[0.76,0.01,0.92,0.12]})).unwrap()["suggestions"][0].clone();
+        assert!(s.execute("crop.applySubjectSuggestion", &fresh).is_err());
+        let choice = s.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        assert!(s.execute("crop.applySubjectSuggestion", &next).is_err());
+        s.execute("crop.applySubjectSuggestion", &choice).unwrap();
+        let applied = s.develop_of(copy).unwrap();
+        assert_eq!(applied.crop.geometry.rect.intersect(&expected), expected);
+        assert_eq!(applied.crop.geometry.rect, as_rect(serde_json::from_value(choice["rect"].clone()).unwrap()));
+        assert_eq!(s.develop_of(original).unwrap(), pristine);
+        assert_eq!(s.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.develop_of(copy).unwrap(), before);
+        assert_eq!(s.develop_of(original).unwrap(), pristine);
+        assert!(s.execute("crop.applySubjectSuggestion", &choice).is_err());
+    }
+
+    #[test]
+    fn selected_subject_refuses_warp_and_automatic_ca_without_changing_ordinary_path() {
+        for which in 0..3 {
+            let (mut s, id, _) = subject_fixture(&[]);
+            let mut settings = (*s.develop_of(id).unwrap()).clone();
+            match which {
+                0 => settings.optics.remove_ca = true,
+                1 => settings.optics.distortion = 30.0,
+                _ => settings.geometry.vertical = 20.0,
+            }
+            s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(settings), label: "Correct".into(), edited: None }).unwrap();
+            let before = s.develop_of(id).unwrap();
+            let history = s.undo.len();
+            assert!(s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45})).is_ok());
+            let e = s.execute("crop.suggest", &json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":[0.76,0.38,0.92,0.68]})).unwrap_err();
+            assert!(e.to_string().contains("Selected-subject crop is unavailable"));
+            assert_eq!(s.develop_of(id).unwrap(), before);
+            assert_eq!(s.undo.len(), history);
+        }
+    }
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn selected_subject_close_retires_authority_before_any_reopen() {
+        let dir = std::env::temp_dir().join(format!("lc-selected-subject-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = Session::new().with_fs();
+        session.open_library(&dir, false).unwrap();
+        let (mut s, id, _) = subject_fixture_in(session, &[]);
+        let request = json!({"aspect":[1,1],"maxTrim":0.45,"subjectRect":[0.76,0.38,0.92,0.68]});
+        let chosen = s.execute("crop.suggest", &request).unwrap()["suggestions"][0].clone();
+        let before = s.develop_of(id).unwrap();
+        let identity = s.library_identity.clone();
+        let generation = s.library_generation();
+        s.close_library().unwrap();
+        // This seam retains catalog/selection; no reopen is required to make
+        // the previous authority invalid.
+        assert!(!Arc::ptr_eq(&identity, &s.library_identity));
+        assert_eq!(s.active(), Some(id));
+        assert_eq!(s.library_generation(), generation);
+        assert!(s.execute("crop.applySubjectSuggestion", &chosen).is_err());
+        assert_eq!(s.develop_of(id).unwrap(), before);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // This white-box test requires the newly introduced detached issue record;
+    // the test-first command-level cases above compile against the old API.
+    #[test]
+    fn selected_subject_detached_preview_cannot_acquire_fresh_authority() {
+        let (mut s, id, _) = subject_fixture(&[]);
+        let subject = Some([0.76, 0.38, 0.92, 0.68]);
+        let earlier = Job::prepare_with_subject(&mut s, id, Some(1.0), 0.45, subject).unwrap();
+        s.execute("develop.set", &json!({"control":"light.exposure","value":0.5})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let stale = earlier.run().unwrap();
+        assert!(!stale.choices.is_empty());
+        assert!(issue_subject_lease(&mut s, id, &stale).is_err());
+
+        let earlier = Job::prepare_with_subject(&mut s, id, Some(1.0), 0.45, subject).unwrap();
+        let latest = Job::prepare_with_subject(&mut s, id, Some(1.0), 0.45, Some([0.76, 0.01, 0.92, 0.12])).unwrap().run().unwrap();
+        let stale = earlier.run().unwrap();
+        assert!(issue_subject_lease(&mut s, id, &stale).is_err());
+        assert!(!latest.choices.is_empty());
+        // A result with a fresh receipt but a different actual choice target
+        // must not be re-stamped as a valid candidate.
+        let mut swapped = latest;
+        let originals = std::mem::replace(&mut swapped.choices, stale.choices);
+        assert!(issue_subject_lease(&mut s, id, &swapped).is_err());
+        swapped.choices = originals;
+        let published = issue_subject_lease(&mut s, id, &swapped).unwrap();
+        assert!(!published.as_array().unwrap().is_empty());
+        assert!(issue_subject_lease(&mut s, id, &swapped).is_err());
     }
 }
