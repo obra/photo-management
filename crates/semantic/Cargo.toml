@@ -1,0 +1,29 @@
+[package]
+name = "lightcraft-semantic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Dormant, local typed fixed SigLIP2 qualification provider"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+native-siglip2 = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:safetensors", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
+safetensors = { version = "=0.8.0", default-features = false, features = ["std"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[[example]]
+name = "qualification"
+required-features = ["native-siglip2"]
