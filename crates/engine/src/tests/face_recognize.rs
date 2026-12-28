@@ -739,14 +739,19 @@ fn many_faces_are_named_in_one_undo_step() {
     // undo restores every one of them together
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.photo(a).unwrap().meta.regions.iter().chain(s.catalog.photo(b).unwrap().meta.regions.iter()).all(|r| r.name.is_none()));
-    // an empty name clears; faces that do not exist are skipped, and with none left it is an error
+    // an explicit null clears; an invalid member refuses the entire batch.
     s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Ann"})).unwrap();
-    let r = s
-        .execute(
+    let undo = s.undo.len();
+    assert!(
+        s.execute(
             "faces.nameFaces",
             &json!({"faces": [{"photo": a.0, "index": 0}, {"photo": a.0, "index": 99}, {"photo": 987_654, "index": 0}], "name": null}),
         )
-        .unwrap();
+        .is_err()
+    );
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Ann"));
+    let r = s.execute("faces.nameFaces", &json!({"faces":[{"photo":a.0,"index":0}],"name":null})).unwrap();
     assert_eq!(r["named"], 1);
     assert!(s.catalog.photo(a).unwrap().meta.regions[0].name.is_none());
     for bad in [
@@ -760,6 +765,107 @@ fn many_faces_are_named_in_one_undo_step() {
     ] {
         assert!(s.execute("faces.nameFaces", &bad).is_err(), "{bad}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn naming_faces_is_atomic_and_rejects_duplicate_or_nonface_targets() {
+    let d = temp("namefaces-exact-target");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    let pet = Region { kind: RegionKind::Pet, ..region(0.6, Some("Pet")) };
+    let focus = Region { kind: RegionKind::Focus, ..region(0.7, None) };
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), pet.clone()]);
+    set_regions(&mut s, b, vec![region(0.3, None), focus.clone()]);
+    let undo = s.undo.len();
+    let rev = s.catalog.revision;
+    let before_a = s.catalog.photo(a).unwrap().meta.regions.clone();
+    let before_b = s.catalog.photo(b).unwrap().meta.regions.clone();
+    for faces in [
+        json!([{"photo":a.0,"index":0},{"photo":b.0,"index":99}]),
+        json!([{"photo":a.0,"index":0},{"photo":999999,"index":0}]),
+        json!([{"photo":a.0,"index":0},{"photo":a.0,"index":0}]),
+        json!([{"photo":a.0,"index":0},{"photo":a.0,"index":1}]),
+        json!([{"photo":a.0,"index":0},{"photo":b.0,"index":1}]),
+    ] {
+        assert!(s.execute("faces.nameFaces", &json!({"faces":faces,"name":"Wrong"})).is_err());
+        assert_eq!(s.undo.len(), undo);
+        assert_eq!(s.catalog.revision, rev);
+        assert_eq!(s.catalog.photo(a).unwrap().meta.regions, before_a);
+        assert_eq!(s.catalog.photo(b).unwrap().meta.regions, before_b);
+    }
+    for (id, index) in [(a, 1), (b, 1)] {
+        assert!(s.execute("faces.setName", &json!({"id":id.0,"index":index,"name":"Wrong"})).is_err());
+    }
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions, before_a);
+    assert_eq!(s.catalog.photo(b).unwrap().meta.regions, before_b);
+    let ok = s.execute("faces.nameFaces", &json!({"faces":[{"photo":a.0,"index":0},{"photo":b.0,"index":0}],"name":"Ada"})).unwrap();
+    assert_eq!((ok["named"].clone(), ok["photos"].clone()), (json!(2), json!(2)));
+    assert_eq!(s.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions, before_a);
+    assert_eq!(s.catalog.photo(b).unwrap().meta.regions, before_b);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
+    assert_eq!(s.catalog.photo(b).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn naming_faces_optional_expected_region_refuses_a_stale_positional_target() {
+    let d = temp("namefaces-stale-target");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Alice")), region(0.35, None), region(0.65, Some("Carol"))]);
+    set_regions(&mut s, b, vec![region(0.25, None)]);
+    let expected = s.catalog.photo(a).unwrap().meta.regions[1].clone();
+    let old_revision = s.catalog.revision;
+    s.execute("photo.removeRegion", &json!({"id":a.0,"index":0})).unwrap();
+    let undo = s.undo.len();
+    let current = s.catalog.photo(a).unwrap().meta.regions.clone();
+    let b_current = s.catalog.photo(b).unwrap().meta.regions.clone();
+    for p in [
+        json!({"id":a.0,"index":1,"name":"Wrong","expectedRegion":expected}),
+        json!({"id":a.0,"index":1,"name":"Wrong","expectedRevision":old_revision}),
+        json!({"id":a.0,"index":1,"name":"Wrong","expectedRegion":null}),
+        json!({"id":a.0,"index":1,"name":"Wrong","expectedRevision":"not a revision"}),
+    ] {
+        assert!(s.execute("faces.setName", &p).is_err(), "{p}");
+    }
+    let stale = json!({"faces":[{"photo":b.0,"index":0},{"photo":a.0,"index":1,"expectedRegion":expected}],"name":"Wrong"});
+    assert!(s.execute("faces.nameFaces", &stale).is_err());
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions, current);
+    assert_eq!(s.catalog.photo(b).unwrap().meta.regions, b_current);
+    assert_eq!(s.undo.len(), undo);
+    // The target is still current and unnamed; missing optional keys must not
+    // be mistaken for an explicit null. Unknown fields are not snapshots either.
+    let snapshot = serde_json::to_value(&expected).unwrap();
+    for field in ["name", "description", "kind", "rect"] {
+        let mut incomplete = snapshot.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(s.execute("faces.setName", &json!({"id":a.0,"index":0,"name":"Wrong","expectedRegion":incomplete})).is_err());
+        assert!(
+            s.execute(
+                "faces.nameFaces",
+                &json!({"faces":[{"photo":b.0,"index":0},{"photo":a.0,"index":0,"expectedRegion":incomplete}],"name":"Wrong"})
+            )
+            .is_err()
+        );
+    }
+    let mut extra = snapshot.clone();
+    extra["unexpected"] = json!(true);
+    assert!(s.execute("faces.setName", &json!({"id":a.0,"index":0,"name":"Wrong","expectedRegion":extra})).is_err());
+    let mut extra = snapshot.clone();
+    extra["rect"]["unexpected"] = json!(1);
+    assert!(s.execute("faces.setName", &json!({"id":a.0,"index":0,"name":"Wrong","expectedRegion":extra})).is_err());
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions, current);
+    assert_eq!(s.catalog.photo(b).unwrap().meta.regions, b_current);
+    assert_eq!(s.undo.len(), undo);
+    let rev = s.catalog.revision;
+    let ok = s.execute("faces.setName", &json!({"id":a.0,"index":0,"name":"Correct","expectedRegion":expected,"expectedRevision":rev})).unwrap();
+    assert_eq!(ok["name"], "Correct");
+    assert_eq!(s.catalog.photo(a).unwrap().meta.regions[1].name.as_deref(), Some("Carol"));
     let _ = std::fs::remove_dir_all(&d);
 }
 

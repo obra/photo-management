@@ -35,44 +35,85 @@ fn apply_name(region: &mut lightcraft_meta::Region, name: &Option<String>) {
     }
 }
 
+/// Deferred callers can carry the exact region they displayed and/or the catalog's
+/// logical revision. A positional index alone remains supported for immediate use.
+/// These are catalog metadata checks, not biometric checks or file identity checks.
+fn expected_revision(s: &Session, p: &Value, c: &str) -> Result<()> {
+    if let Some(v) = p.get("expectedRevision") {
+        let rev = v.as_u64().ok_or_else(|| bad(c, "expectedRevision must be an unsigned integer"))?;
+        if rev != s.catalog.revision {
+            return Err(bad(c, "the catalog changed; refresh the face selection"));
+        }
+    }
+    Ok(())
+}
+
+fn face_target(region: &lightcraft_meta::Region, p: &Value, c: &str) -> Result<()> {
+    if region.kind != lightcraft_meta::RegionKind::Face {
+        return Err(bad(c, "that region is not a face"));
+    }
+    if let Some(v) = p.get("expectedRegion") {
+        // Region's optional fields otherwise deserialize from missing keys as None.
+        // Require the full displayed snapshot, including explicit nulls.
+        if !v.as_object().is_some_and(|o| o.len() == 4 && ["rect", "kind", "name", "description"].iter().all(|k| o.contains_key(*k)))
+            || !v["rect"].as_object().is_some_and(|o| o.len() == 4 && ["x0", "y0", "x1", "y1"].iter().all(|k| o.contains_key(*k)))
+        {
+            return Err(bad(c, "expectedRegion must contain exactly rect, kind, name and description"));
+        }
+        let expected: lightcraft_meta::Region =
+            serde_json::from_value(v.clone()).map_err(|_| bad(c, "expectedRegion must be the complete face region shown earlier"))?;
+        if *region != expected {
+            return Err(bad(c, "the face region changed; refresh the face selection"));
+        }
+    }
+    Ok(())
+}
+
 /// `faces.nameFaces {faces: [{photo, index}], name}`: name (or clear) many face regions at once, as one undo step: what
 /// naming a group of look-alikes does.
 fn name_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.nameFaces";
     let name = name_param(p, C)?;
+    expected_revision(s, p, C)?;
     let list = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(C, "missing `faces`"))?;
+    if list.is_empty() {
+        return Err(bad(C, "no faces selected"));
+    }
     if list.len() > 5000 {
         return Err(bad(C, "at most 5000 faces at a time"));
     }
     let mut by_photo: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    // Validate the complete batch before preparing any edit. A wrong row or
+    // stale expected target must not silently name a different subset.
     for f in list {
         let (Some(photo), Some(index)) =
             (f.get("photo").and_then(Value::as_u64), f.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()))
         else {
             return Err(bad(C, "each face needs a `photo` and an `index`"));
         };
+        if !seen.insert((photo, index)) {
+            return Err(bad(C, "the same face was selected more than once"));
+        }
+        let id = lightcraft_catalog::PhotoId(photo);
+        let current = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
+        let region = current.meta.regions.get(index).ok_or_else(|| bad(C, "no such region"))?;
+        face_target(region, f, C)?;
         by_photo.entry(photo).or_default().push(index);
     }
-    let (mut ops, mut named) = (Vec::new(), 0usize);
+    let mut ops = Vec::new();
     for (photo, indexes) in by_photo {
         let id = lightcraft_catalog::PhotoId(photo);
-        let Some(photo) = s.catalog.photo(id) else { continue };
-        let mut meta = photo.meta.clone();
-        let before = named;
+        let current = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
+        let mut meta = current.meta.clone();
         for i in indexes {
-            if let Some(region) = meta.regions.get_mut(i).filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
-                apply_name(region, &name);
-                named += 1;
-            }
+            let region = meta.regions.get_mut(i).ok_or_else(|| bad(C, "no such region"))?;
+            apply_name(region, &name);
         }
-        if named > before {
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
-        }
-    }
-    if ops.is_empty() {
-        return Err(bad(C, "none of those faces exist"));
+        ops.push(Op::SetMeta { id, meta: Box::new(meta) });
     }
     let photos = ops.len();
+    let named = seen.len();
     s.commit(if name.is_some() { "Name Faces" } else { "Clear Face Names" }, Op::Batch { ops })?;
     s.skip_auto_write = true;
     Ok(json!({"named": named, "photos": photos, "name": name}))
@@ -85,8 +126,10 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
     let index = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(C, "missing or invalid `index`"))?;
     let name = name_param(p, C)?;
+    expected_revision(s, p, C)?;
     let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
     let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
+    face_target(region, p, C)?;
     apply_name(region, &name);
     s.commit(if name.is_some() { "Name Face" } else { "Clear Face Name" }, Op::SetMeta { id, meta: Box::new(meta) })?;
     s.skip_auto_write = true;
@@ -1400,7 +1443,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Faces",
             [],
             None,
-            "{faces: [{photo, index}], name} → {named, photos} — name (or, with a null or empty name, clear) many face regions as one undoable step; the sidecar is not touched",
+            "{faces: [{photo, index, expectedRegion?}], name, expectedRevision?} → {named, photos} — name (or clear) a distinct batch of face regions as one undoable step; any invalid or stale target refuses the entire batch; optional expectedRegion is the complete Region shown earlier and expectedRevision is the catalog revision; no sidecar write",
             super::always,
             name_faces
         ),
@@ -1418,7 +1461,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Name Face",
             [],
             None,
-            "{id?, index, name} — name a face region (null or empty clears it); undoable; the sidecar is not touched",
+            "{id?, index, name, expectedRegion?, expectedRevision?} — name a Face region (null or empty clears it); optional expectedRegion is the complete Region shown earlier and expectedRevision is the catalog revision; stale target refused; undoable; no sidecar write",
             super::always,
             set_name
         ),
