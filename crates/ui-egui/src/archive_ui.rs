@@ -1955,6 +1955,7 @@ mod native {
         fn wide_archive_reference_uses_real_anchored_controls_without_implicit_work() {
             let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-reference-overview", 3, [640, 480]);
             let mut h = Headless::new(lib.on_disk_app(), [1440.0, 900.0], 1.0);
+            h.view.ctx.enable_accesskit();
             h.app.run("lens.grid", json!({})).unwrap();
             assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
             let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
