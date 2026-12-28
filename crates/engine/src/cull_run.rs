@@ -14,6 +14,16 @@ use std::sync::Arc;
 use crate::{Result, Session};
 
 pub const DIR: &str = "cull-runs";
+
+/// Ephemeral pair selection from the exact pre-pump UI snapshot. Scheduling
+/// only: no picture stamp, plan, flag or presentation authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CullSurveyHint {
+    pub library_generation: u64,
+    pub run_serial: u64,
+    pub staged: PhotoId,
+    pub candidate: PhotoId,
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
 
@@ -934,12 +944,46 @@ impl Session {
         self.survey_cached_verdict(&frames.iter().copied().map(PhotoId).collect::<Vec<_>>())
     }
 
+    /// Photo IDs here are scheduling hints, not presentation acknowledgments.
+    /// Only the frozen, still-shown stage and its exact same-stop candidate
+    /// may receive the one-pump interactive priority.
+    pub(crate) fn cull_survey_focus(&self, hint: Option<CullSurveyHint>) -> Vec<PhotoId> {
+        let Some(cull) = self.cull_run.as_ref().filter(|r| r.pair_scope_matches(&self.catalog)) else { return Vec::new() };
+        let Some(staged) = cull.staged().map(PhotoId) else { return Vec::new() };
+        let eligible = |id: PhotoId| self.catalog.photo(id).is_some_and(|p| p.in_library() && !p.is_video());
+        if !eligible(staged) {
+            return Vec::new();
+        }
+        let run = cull.run();
+        let mut focus = vec![staged];
+        let candidate = hint
+            .filter(|h| h.library_generation == self.library_generation() && h.run_serial == cull.serial && h.staged == staged)
+            .map(|h| h.candidate);
+        if let Some(id) =
+            candidate.filter(|id| *id != staged && run.shows(id.0) && run.stops().stop_of(id.0) == Some(run.place().stop as usize) && eligible(*id))
+        {
+            focus.push(id);
+        }
+        focus
+    }
+
     /// Frame tick for the culler. Warm requests precede ordinary archive scanning.
     pub fn cull_survey_tick(&mut self, visible: &[PhotoId], pause: bool, stops_ahead: usize) -> (bool, Option<Verdict>) {
+        self.cull_survey_tick_for_pair(visible, pause, stops_ahead, None)
+    }
+
+    pub fn cull_survey_tick_for_pair(
+        &mut self,
+        visible: &[PhotoId],
+        pause: bool,
+        stops_ahead: usize,
+        hint: Option<CullSurveyHint>,
+    ) -> (bool, Option<Verdict>) {
         self.sync_cull();
         let warm = self.cull_warm(stops_ahead.min(4));
+        let focus = self.cull_survey_focus(hint);
         self.survey_prioritize(&warm, visible);
-        let active = self.survey_pump(pause);
+        let active = self.survey_pump_focused(pause, &focus);
         let pending_stacks = self.sync_cull_stack_updates(true);
         let verdict = if pause { None } else { self.cull_refresh_recommendations(stops_ahead) };
         (active || pending_stacks || self.survey_comparing(), verdict)

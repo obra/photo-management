@@ -31,6 +31,65 @@ fn flag(s: &Session, id: PhotoId) -> Flag {
     s.catalog.photo(id).unwrap().flag
 }
 
+fn survey_hint(s: &Session, candidate: PhotoId) -> crate::cull_run::CullSurveyHint {
+    let run = s.cull_run.as_ref().expect("Cull run");
+    crate::cull_run::CullSurveyHint {
+        library_generation: s.library_generation(),
+        run_serial: run.serial,
+        staged: PhotoId(run.staged().expect("staged")),
+        candidate,
+    }
+}
+
+#[test]
+fn survey_focus_uses_only_exact_shown_current_pair_and_never_marks() {
+    let (mut s, [a, b, c, d]) = fixture();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"observedOnly":true}));
+    let before = s.commits();
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, b))), vec![a, b]);
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, a))), vec![a]);
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, d))), vec![a], "other stop is not a comparison candidate");
+    let old_hint = survey_hint(&s, b);
+    call(&mut s, "cull.go", json!({"photo":c.0}));
+    assert_eq!(s.cull_survey_focus(Some(old_hint)), vec![c], "same-stop old stage cannot carry an obsolete AB hint");
+    let current = survey_hint(&s, a);
+    assert_eq!(s.cull_survey_focus(Some(current)), vec![c, a], "previous champion can precede all other warm siblings");
+    let stale_run = crate::cull_run::CullSurveyHint { run_serial: current.run_serial.wrapping_add(1), ..current };
+    assert_eq!(s.cull_survey_focus(Some(stale_run)), vec![c]);
+    let stale_library = crate::cull_run::CullSurveyHint { library_generation: current.library_generation.wrapping_add(1), ..current };
+    assert_eq!(s.cull_survey_focus(Some(stale_library)), vec![c]);
+    assert_eq!(s.commits(), before);
+    for id in [a, b, c, d] {
+        assert_eq!(flag(&s, id), Flag::None);
+        assert!(!s.cull_seen_decision(id));
+    }
+    s.catalog.apply(Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    call(&mut s, "cull.scope", json!({"scope":"undecided"}));
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, b))), vec![c], "out-of-scope former candidate must not be promoted");
+}
+
+#[test]
+fn survey_focus_does_not_promote_hidden_raw_jpeg_companion_or_stale_run() {
+    use lightcraft_catalog::MediaKind;
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert_eq!(s.catalog.companion_of(b), Some(raw));
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"observedOnly":true}));
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, b))), vec![a], "physical JPEG is hidden by canonical exposure");
+    assert_eq!(s.cull_survey_focus(Some(survey_hint(&s, c))), vec![a, c]);
+    let before_pair_change = survey_hint(&s, c);
+    call(&mut s, "library.pairs", json!({"on":true}));
+    assert!(s.cull_survey_focus(Some(before_pair_change)).is_empty(), "invalid frozen pair scope has no focus");
+    for id in [a, b, c, raw] {
+        assert_eq!(flag(&s, id), Flag::None);
+        assert!(!s.cull_seen_decision(id));
+    }
+}
+
 #[test]
 fn return_keeps_the_seen_frame_and_only_rejects_visible_undecided_siblings() {
     let (mut s, [a, b, c, d]) = fixture();

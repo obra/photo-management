@@ -745,7 +745,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     // hand a prepared Review tensor to the aesthetic worker.
     #[cfg(not(target_arch = "wasm32"))]
     crate::panels::aesthetics::update_request(app, ui.ctx());
-    let (busy, verdict) = app.session.cull_survey_tick(&visible, false, 3);
+    let candidate = ab::survey_candidate(app, &initial);
+    let (busy, verdict) = app.session.cull_survey_tick_for_pair(&visible, false, 3, candidate);
     app.cull_view.busy = busy;
     app.cull_view.verdict = verdict;
     if busy || app.cull_view.armed.is_some() {

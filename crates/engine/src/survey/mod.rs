@@ -91,6 +91,9 @@ impl crate::Session {
     pub fn survey_pump(&mut self, _pause: bool) -> bool {
         false
     }
+    pub(crate) fn survey_pump_focused(&mut self, _pause: bool, _focus: &[PhotoId]) -> bool {
+        false
+    }
     pub fn cull_picture(&mut self, _id: PhotoId, _target: usize) -> Option<CullPicture> {
         None
     }

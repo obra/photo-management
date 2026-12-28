@@ -91,6 +91,19 @@ pub(super) fn pair(app: &LightcraftApp, s: &Snapshot) -> Option<Pair> {
     pair_for_target(app, s.target, s.frames.iter().map(|f| f.id))
 }
 
+/// The identical candidate selection used by paint; a scheduling hint only.
+pub(super) fn survey_candidate(app: &LightcraftApp, s: &Snapshot) -> Option<lightcraft_engine::cull_run::CullSurveyHint> {
+    if covered(app) {
+        return None;
+    }
+    pair(app, s).map(|p| lightcraft_engine::cull_run::CullSurveyHint {
+        library_generation: p.target.generation,
+        run_serial: p.target.run,
+        staged: PhotoId(p.target.photo),
+        candidate: PhotoId(p.candidate),
+    })
+}
+
 fn pair_for_target(app: &LightcraftApp, target: Target, ids: impl Iterator<Item = u64>) -> Option<Pair> {
     let champion = app.cull_view.champion.filter(|id| *id != target.photo);
     let mut candidate = None;
