@@ -39,12 +39,16 @@ impl Panel {
             ready: true,
             ordered: true,
             ordering: false,
+            lease: Some(app.session.face_mutation_lease()),
+            display_epoch: 1,
             faces: (0..3)
                 .map(|index| UnnamedFace {
                     photo: photo.0,
                     index,
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
+                    expected_region: Some(serde_json::to_value(&app.session.catalog.photo(photo).unwrap().meta.regions[index]).unwrap()),
+                    expected_revision: Some(app.session.catalog.revision),
                 })
                 .collect(),
         };
@@ -173,7 +177,14 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.click("unnamed:openSettings");
     assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
     p.app.ui.dialog = None;
-    let face = UnnamedFace { photo: 17, index: 3, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }, suggestion: None };
+    let face = UnnamedFace {
+        photo: 17,
+        index: 3,
+        view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+        suggestion: None,
+        expected_region: None,
+        expected_revision: None,
+    };
     p.list.faces.push(face);
     p.list.ordered = false;
     p.frame(vec![], Pass::Real);
@@ -246,5 +257,217 @@ fn unnamed_port_sizing_never_registers_or_changes_selection_or_settings() {
             );
             assert_eq!(before, after);
         }
+    }
+}
+
+#[test]
+fn unnamed_port_stale_display_after_identical_undo_cannot_name() {
+    let mut p = Panel::new();
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    p.click("unnamed:selectAll");
+    let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+    // Slot and metadata return to their previous values, but the display receipt
+    // predates the remove/undo. The old selection cannot authorize a name.
+    p.app.session.execute("photo.removeRegion", &json!({"id":photo.0,"index":0})).unwrap();
+    p.app.session.execute("edit.undo", &json!({})).unwrap();
+    let undo = p.app.session.undo.len();
+    p.frame(vec![egui::Event::Text("Wrong".into())], Pass::Real);
+    for pressed in [true, false] {
+        p.frame(
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }],
+            Pass::Real,
+        );
+    }
+    assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions.iter().all(|r| r.name.is_none()));
+    assert_eq!(p.app.session.undo.len(), undo);
+}
+
+#[test]
+fn unnamed_port_old_display_after_other_library_reuses_ids_cannot_name() {
+    let mut p = Panel::new();
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    p.click("unnamed:selectAll");
+    let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+    let mut other = Panel::new();
+    assert_eq!(other.list.faces[0].photo, photo.0);
+    assert_eq!(p.app.session.catalog.revision, other.app.session.catalog.revision);
+    assert_eq!(p.app.session.catalog.photo(photo).unwrap().meta.regions, other.app.session.catalog.photo(photo).unwrap().meta.regions);
+    // Simulate the interval before the next library-changed frame: old UI
+    // data is still present, but the session is already a new owner.
+    std::mem::swap(&mut p.app.session, &mut other.app.session);
+    let undo = p.app.session.undo.len();
+    p.frame(vec![egui::Event::Text("Wrong".into())], Pass::Real);
+    for pressed in [true, false] {
+        p.frame(
+            vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }],
+            Pass::Real,
+        );
+    }
+    assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions.iter().all(|r| r.name.is_none()));
+    assert_eq!(p.app.session.undo.len(), undo);
+}
+
+#[test]
+fn held_naming_bar_press_cannot_retarget_after_selection_aba() {
+    let mut p = Panel::new();
+    // Select one actual displayed row using the same tile-selection handler.
+    super::click(&mut p.app, &p.list, 0, false);
+    p.app.ui.unnamed_name = "Wrong".into();
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    let old_name = p.hits.iter().find(|(k, _)| k == "unnamed:name").unwrap().1.id;
+    let old_field = p.hits.iter().find(|(k, _)| k == "field:unnamedName").unwrap().1.id;
+    let pos = p.target("unnamed:name").center();
+    p.frame(vec![egui::Event::PointerMoved(pos)], Pass::Real);
+    p.frame(
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+        Pass::Real,
+    );
+
+    // Same selected keys at release, but a different user selection instance.
+    // Exercise the same handlers as a real tile activation, independent of
+    // gesture routing details while the original mouse press remains held.
+    super::click(&mut p.app, &p.list, 0, false);
+    super::click(&mut p.app, &p.list, 1, false);
+    super::click(&mut p.app, &p.list, 1, false);
+    super::click(&mut p.app, &p.list, 0, false);
+    p.frame(vec![], Pass::Real);
+    assert_ne!(p.hits.iter().find(|(k, _)| k == "unnamed:name").unwrap().1.id, old_name);
+    assert_ne!(p.hits.iter().find(|(k, _)| k == "field:unnamedName").unwrap().1.id, old_field);
+    assert!(p.target("unnamed:name").contains(pos), "same visible control location");
+    let undo = p.app.session.undo.len();
+    p.frame(
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        Pass::Real,
+    );
+    let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+    assert_eq!(p.app.session.undo.len(), undo);
+    assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions.iter().all(|r| r.name.is_none()));
+
+    // A genuinely fresh activation still names precisely the selected face.
+    p.click("unnamed:name");
+    let regions = &p.app.session.catalog.photo(photo).unwrap().meta.regions;
+    assert_eq!(regions[0].name.as_deref(), Some("Wrong"));
+    assert!(regions[1..].iter().all(|r| r.name.is_none()));
+    assert_eq!(p.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn measuring_naming_bar_cannot_consume_focus_or_clear_empty_draft() {
+    for pass in [Pass::EguiSizing, Pass::SdkSizing] {
+        let mut p = Panel::new();
+        p.app.ui.unnamed_name = "draft".into();
+        p.app.ui.unnamed_focus = true;
+        p.frame(vec![], pass);
+        assert_eq!(p.app.ui.unnamed_name, "draft");
+        assert!(p.app.ui.unnamed_focus);
+        super::click(&mut p.app, &p.list, 0, false);
+        p.frame(
+            vec![
+                egui::Event::Text("not real".into()),
+                egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            ],
+            pass,
+        );
+        assert_eq!(p.app.ui.unnamed_name, "draft");
+        assert!(p.app.ui.unnamed_focus, "measurement must not consume pending focus");
+        assert_eq!(p.app.ui.unnamed_selected.len(), 1);
+        let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+        assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions.iter().all(|r| r.name.is_none()));
+    }
+}
+
+#[test]
+fn held_autocomplete_press_cannot_name_the_reselected_row() {
+    let mut p = Panel::new();
+    let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+    p.app.session.execute("faces.setName", &json!({"id":photo.0,"index":2,"name":"Port Ann"})).unwrap();
+    p.list.faces.pop();
+    p.list.total = 2;
+    p.list.display_epoch += 1;
+    for f in &mut p.list.faces {
+        f.expected_revision = Some(p.app.session.catalog.revision);
+    }
+    let asked = Asked::now(&mut p.app, 0.0);
+    p.app.caches.unnamed = Some((asked, Arc::new(p.list.clone())));
+    super::click(&mut p.app, &p.list, 0, false);
+    p.app.ui.unnamed_name = "Port".into();
+    p.frame(vec![], Pass::Real);
+    p.frame(vec![], Pass::Real);
+    let key = "unnamed:pick:Port Ann";
+    let old = p.hits.iter().find(|(k, _)| k == key).unwrap().1.id;
+    let pos = p.target(key).center();
+    p.frame(vec![egui::Event::PointerMoved(pos)], Pass::Real);
+    p.frame(
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+        Pass::Real,
+    );
+    super::click(&mut p.app, &p.list, 0, false);
+    super::click(&mut p.app, &p.list, 1, false);
+    p.frame(vec![], Pass::Real);
+    assert_ne!(old, p.hits.iter().find(|(k, _)| k == key).unwrap().1.id);
+    assert!(p.target(key).contains(pos));
+    let undo = p.app.session.undo.len();
+    p.frame(
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        Pass::Real,
+    );
+    assert_eq!(p.app.session.undo.len(), undo);
+    assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions[..2].iter().all(|r| r.name.is_none()));
+    p.click(key);
+    let regions = &p.app.session.catalog.photo(photo).unwrap().meta.regions;
+    assert!(regions[0].name.is_none());
+    assert_eq!(regions[1].name.as_deref(), Some("Port Ann"));
+    assert_eq!(regions[2].name.as_deref(), Some("Port Ann"));
+    assert_eq!(p.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn held_naming_press_cannot_survive_actual_ui_state_replacement_or_view_round_trip() {
+    for replace_state in [true, false] {
+        let mut p = Panel::new();
+        p.app.ui.view = crate::state::ViewMode::People;
+        super::click(&mut p.app, &p.list, 0, false);
+        p.app.ui.unnamed_name = "Wrong".into();
+        p.frame(vec![], Pass::Real);
+        p.frame(vec![], Pass::Real);
+        let old = p.hits.iter().find(|(k, _)| k == "unnamed:name").unwrap().1.id;
+        let pos = p.target("unnamed:name").center();
+        p.frame(vec![egui::Event::PointerMoved(pos)], Pass::Real);
+        p.frame(
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            Pass::Real,
+        );
+        if replace_state {
+            let (req, _rx) = crate::control::ControlRequest::new("ui.set", json!({"view":"people"}));
+            match crate::control::handle(&mut p.app, &p.view.ctx, &req) {
+                crate::control::Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
+                _ => panic!("ui.set must finish synchronously"),
+            }
+        } else {
+            p.app.run("view.person", json!({"name":"Test"})).unwrap();
+            p.app.run("view.people", json!({})).unwrap();
+        }
+        // The old selection is retired; explicitly select the same displayed
+        // key again, using the actual refreshed list after route churn.
+        assert!(p.app.ui.unnamed_selected.is_empty());
+        p.list = (*super::faces(&mut p.app, p.now, true)).clone();
+        super::click(&mut p.app, &p.list, 0, false);
+        p.app.ui.unnamed_name = "Wrong".into();
+        p.frame(vec![], Pass::Real);
+        assert_ne!(p.hits.iter().find(|(k, _)| k == "unnamed:name").unwrap().1.id, old);
+        assert!(p.target("unnamed:name").contains(pos));
+        let undo = p.app.session.undo.len();
+        p.frame(
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+            Pass::Real,
+        );
+        let photo = lightcraft_catalog::PhotoId(p.list.faces[0].photo);
+        assert_eq!(p.app.session.undo.len(), undo);
+        assert!(p.app.session.catalog.photo(photo).unwrap().meta.regions.iter().all(|r| r.name.is_none()));
+        p.click("unnamed:name");
+        assert_eq!(p.app.session.catalog.photo(photo).unwrap().meta.regions[0].name.as_deref(), Some("Wrong"));
     }
 }

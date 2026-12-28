@@ -297,10 +297,17 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     all.truncate(limit);
     let faces: Vec<Value> = all
         .iter()
-        .map(|(photo, index, rect)| {
+        .filter_map(|(photo, index, rect)| {
+            // Arrangement is a reorder of the current rows, never an asynchronous source
+            // of the stored region identity. The render view may differ from that identity.
+            let region = s.catalog.photo(lightcraft_catalog::PhotoId(*photo))?.meta.regions.get(*index)?;
+            if region.rect != *rect || region.kind != lightcraft_meta::RegionKind::Face || region.name.is_some() {
+                return None;
+            }
             let view = s.face_view(lightcraft_catalog::PhotoId(*photo), *rect);
             let suggestion = arranged.suggestions.get(&(*photo, *index)).map(|(name, score)| json!({"name": name, "score": score}));
-            json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion})
+            Some(json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion,
+                "expectedRegion": region, "expectedRevision": s.catalog.revision}))
         })
         .collect();
     Ok(json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "ordering": arranged.ordering}))
@@ -354,7 +361,8 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
             total += 1;
             if confirmed.len() < MAX_CONFIRMED {
-                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect))}));
+                confirmed.push(json!({"photo": ph.id.0, "index": index, "rect": rect_json(&r.rect), "view": rect_json(&s.face_view(ph.id, r.rect)),
+                    "expectedRegion": r, "expectedRevision": s.catalog.revision}));
             }
         }
         if total == before
@@ -912,8 +920,11 @@ mod imp {
         let Ok(embedder) = current_with(s, "faces.person", false) else { return none };
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let stamp = (s.catalog.revision, s.faces.index.generation);
-        if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
-            s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
+        let lease = s.face_mutation_lease();
+        if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag || job.library.as_ref() != Some(&lease)) {
+            let mut job = crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone());
+            job.library = Some(lease.clone());
+            s.faces.suggestions = Some(job);
         }
         if s.faces
             .suggestions
@@ -930,6 +941,9 @@ mod imp {
                     }
                     let face = crate::person_suggestions::Face {
                         key: (ph.id.0, index),
+                        region: r.clone(),
+                        revision: stamp.0,
+                        library: lease.clone(),
                         rect: r.rect,
                         view: s.faces.index.view(ph.id.0, &r.rect).unwrap_or(r.rect),
                         embedding: e.clone(),
@@ -956,7 +970,8 @@ mod imp {
         let items = job.results(bar, limit)
             .into_iter()
             .map(|(face, score)| {
-                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
+                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score,
+                    "expectedRegion": face.region, "expectedRevision": face.revision})
             })
             .collect();
         Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }

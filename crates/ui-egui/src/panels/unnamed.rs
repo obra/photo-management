@@ -24,6 +24,8 @@ pub struct UnnamedFace {
     pub index: usize,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
+    pub expected_region: Option<Value>,
+    pub expected_revision: Option<u64>,
 }
 
 /// How many unnamed faces the view lists: the most `faces.unnamed` gives. Only the rows on screen are drawn.
@@ -41,6 +43,11 @@ pub struct Unnamed {
     pub ready: bool,
     /// The faces are being put in order; until that is done they are in the last finished order.
     pub ordering: bool,
+    /// Opaque live library authority captured with the synchronous reply.
+    pub lease: Option<lightcraft_engine::FaceMutationLease>,
+    /// Changed only when the displayed target list changes. Actual hit identity
+    /// changes too, so an old pointer-down cannot click a replacement row.
+    pub display_epoch: u64,
 }
 
 impl Unnamed {
@@ -60,6 +67,8 @@ fn face_of(v: &Value) -> Option<UnnamedFace> {
         index: usize::try_from(v["index"].as_u64()?).ok()?,
         view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
+        expected_region: v.get("expectedRegion").filter(|v| v.is_object()).cloned(),
+        expected_revision: v["expectedRevision"].as_u64(),
     })
 }
 
@@ -71,6 +80,8 @@ pub fn parse(v: &Value) -> Unnamed {
         ordered: v["ordered"] == true,
         ready: v["ready"] == true,
         ordering: v["ordering"] == true,
+        lease: None,
+        display_epoch: 0,
     }
 }
 
@@ -149,15 +160,39 @@ impl Asked {
 /// The unnamed faces in the photos the view shows (its source and filter bar), asked for again only when something changed
 /// ([`Asked::is_out_of_date`]). The question never waits for the faces to be put in order: the last finished order is shown
 /// until the next one comes in.
-pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
+pub fn faces(app: &mut LightcraftApp, now: f64, real: bool) -> Arc<Unnamed> {
+    // Measuring must not advance a displayed receipt, clear a selection, or
+    // make an old press refer to a newly published list.
+    if !real {
+        return app.caches.unnamed.as_ref().map(|(_, list)| list.clone()).unwrap_or_default();
+    }
     let mut asked = Asked::now(&mut *app, now);
     if let Some((then, list)) = &app.caches.unnamed
+        && list.lease.as_ref().is_some_and(|lease| app.session.accepts_face_mutation_lease(lease))
         && !then.is_out_of_date(list, &asked)
     {
         return list.clone();
     }
     let v = app.session.execute("faces.unnamed", &json!({"scope": "view", "wait": false, "limit": LISTED})).unwrap_or(Value::Null);
-    let list = Arc::new(parse(&v));
+    let mut list = parse(&v);
+    list.lease = Some(app.session.face_mutation_lease());
+    // Exact comparison of the previously displayed rows and their leases;
+    // a reused positional slot cannot transfer selection to a new face.
+    let same_epoch = app
+        .caches
+        .unnamed
+        .as_ref()
+        .and_then(|(_, before)| (before.lease == list.lease && before.faces == list.faces).then_some(before.display_epoch));
+    if let Some(epoch) = same_epoch {
+        list.display_epoch = epoch;
+    } else {
+        list.display_epoch = next_authority_epoch();
+        app.ui.unnamed_selected.clear();
+        selection_changed(app);
+        app.ui.unnamed_anchor = None;
+        app.ui.unnamed_focus = false;
+    }
+    let list = Arc::new(list);
     // only while an order is on its way is there one to be shown at once
     asked.after_edit = asked.shown_at_once(app.caches.unnamed.as_ref().map(|(then, _)| then), list.ordering);
     if list.ordering {
@@ -167,9 +202,49 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     }
     // what was selected and has since been named (or removed) is no longer selected
     let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
+    let before = app.ui.unnamed_selected.len();
     app.ui.unnamed_selected.retain(|k| present.contains(k));
+    if app.ui.unnamed_selected.len() != before {
+        selection_changed(app);
+    }
+
     app.caches.unnamed = Some((asked, list.clone()));
     list
+}
+
+// Process-local, not stored with UiState. ui.set may deserialize a fresh
+// UiState; no later selection or display may reuse an old interaction identity.
+fn next_authority_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let mut previous = EPOCH.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = previous.checked_add(1) else {
+            return u64::MAX;
+        };
+        match EPOCH.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => previous = actual,
+        }
+    }
+}
+
+fn selection_changed(app: &mut LightcraftApp) {
+    app.ui.unnamed_action_epoch = next_authority_epoch();
+}
+
+/// Leave the visible unnamed cohort. Retire both the action and display
+/// identities even if a subsequent route returns before a frame is painted.
+pub(crate) fn retire_route(app: &mut LightcraftApp) {
+    app.caches.unnamed = None;
+    app.ui.unnamed_selected.clear();
+    app.ui.unnamed_anchor = None;
+    app.ui.unnamed_focus = false;
+    app.ui.unnamed_name.clear();
+    selection_changed(app);
+    if let Some(ctx) = app.tasks.repaint.clone() {
+        retire_field(&ctx, None);
+    }
 }
 
 /// A click on face number `i` of `list`: select it (or deselect it), or with Shift every face from the last one clicked.
@@ -189,20 +264,85 @@ fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
             app.ui.unnamed_anchor = Some(i);
         }
     }
+    selection_changed(app);
     // typing goes to the name box at once
     app.ui.unnamed_focus = !app.ui.unnamed_selected.is_empty();
 }
 
-/// Name `faces` (photo, region) `name`, as one undo step.
-fn name(app: &mut LightcraftApp, faces: &[(u64, usize)], name: &str) {
-    let list: Vec<Value> = faces.iter().map(|(photo, index)| json!({"photo": photo, "index": index})).collect();
-    let _ = app.run("faces.nameFaces", json!({"faces": list, "name": name}));
+/// Submit only the reviewed display cohort. Never look up a positional target
+/// in the current catalog to obtain a fresh receipt on the user's behalf.
+fn name(app: &mut LightcraftApp, ctx: &egui::Context, shown: &Unnamed, faces: &[(u64, usize)], name: &str) -> bool {
+    let fail = |app: &mut LightcraftApp| {
+        app.toast(ctx, "Selection changed; review faces again".to_string());
+        false
+    };
+    if app.ui.unnamed_action_epoch == u64::MAX
+        || shown.display_epoch == u64::MAX
+        || !app.caches.unnamed.as_ref().is_some_and(|(_, list)| list.display_epoch == shown.display_epoch && list.lease == shown.lease)
+        || !shown.lease.as_ref().is_some_and(|lease| app.session.accepts_face_mutation_lease(lease))
+    {
+        return fail(app);
+    }
+    let mut params = Vec::with_capacity(faces.len());
+    let mut revision = None;
+    for &(photo, index) in faces {
+        let Some(row) = shown.faces.iter().find(|f| f.photo == photo && f.index == index) else {
+            return fail(app);
+        };
+        let (Some(region), Some(rev)) = (&row.expected_region, row.expected_revision) else {
+            return fail(app);
+        };
+        if revision.is_some_and(|r| r != rev) {
+            return fail(app);
+        }
+        revision = Some(rev);
+        params.push(json!({"photo":photo,"index":index,"expectedRegion":region}));
+    }
+    let Some(revision) = revision else {
+        return fail(app);
+    };
+    if revision != app.session.catalog.revision {
+        return fail(app);
+    }
+    match app.run("faces.nameFaces", json!({"faces":params,"name":name,"expectedRevision":revision})) {
+        Ok(_) => true,
+        Err(error) => {
+            app.toast(ctx, error);
+            false
+        }
+    }
 }
 
 /// The bar above the faces while some are selected: how many, a box to name them all, and the people already named.
+/// Retire the previous field's actual interaction identity before a new
+/// selection can receive input. The stable registered alias is not authority.
+fn retire_field(ctx: &egui::Context, next: Option<egui::Id>) {
+    let memo = egui::Id::unique(("unnamed-name-field", ctx.viewport_id()));
+    let old = ctx.data_mut(|d| {
+        let old = d.get_temp::<egui::Id>(memo);
+        if let Some(next) = next {
+            d.insert_temp(memo, next);
+        } else {
+            d.remove::<egui::Id>(memo);
+        }
+        old
+    });
+    if let Some(old) = old.filter(|old| Some(*old) != next) {
+        crate::text_field::blur_id(ctx, old);
+        ctx.memory_mut(|m| {
+            m.surrender_focus(old);
+            m.surrender_focus(crate::text_field::text_id(old));
+        });
+    }
+}
+
 pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if app.ui.unnamed_selected.is_empty() {
-        app.ui.unnamed_name.clear();
+        if real {
+            retire_field(ui.ctx(), None);
+            app.ui.unnamed_name.clear();
+        }
         return;
     }
     let t = Tokens::get(ui.ctx());
@@ -220,41 +360,51 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             (names.len() == 1).then(|| names.into_iter().next().flatten().map(str::to_string)).flatten()
         })
     };
+    let shown = app.caches.unnamed.as_ref().map(|(_, list)| list.clone());
+    let display_epoch = shown.as_ref().map_or(0, |list| list.display_epoch);
+    let scope = egui::Id::unique(("unnamed-action", display_epoch, app.ui.unnamed_action_epoch, selected.as_slice()));
+    let field_id = crate::text_field::id("field:unnamedName").with(scope);
+    if real {
+        retire_field(ui.ctx(), Some(field_id));
+    }
+    // Even if a sizing implementation writes through its binding, it cannot
+    // change the real draft, focus request, selection or metadata.
+    let mut draft = app.ui.unnamed_name.clone();
     let mut submit: Option<String> = None;
     let mut clear = false;
-    // Measuring must not publish targets or apply an action before the real pass.
-    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let live = app.ui.unnamed_action_epoch != u64::MAX && display_epoch != u64::MAX;
     ui.horizontal(|ui| {
         ui.add_space(super::people::PAD - 4.0);
         let n = selected.len();
         ui.label(RichText::new(if n == 1 { "1 face selected".to_string() } else { format!("{n} faces selected") }).color(t.text));
         let hint = suggested.clone().unwrap_or_else(|| "Name…".to_string());
-        let field = crate::text_field::TextField::singleline("field:unnamedName", &mut app.ui.unnamed_name).hint(hint).width(240.0).show(ui);
+        let field =
+            crate::text_field::TextField::singleline("field:unnamedName", &mut draft).interaction_id(field_id).hint(hint).width(240.0).show(ui);
         let edit = &field.response;
-        if std::mem::take(&mut app.ui.unnamed_focus) {
+        if real && std::mem::take(&mut app.ui.unnamed_focus) {
             crate::text_field::focus_id(ui.ctx(), edit.id);
         }
-        let typed = app.ui.unnamed_name.trim().to_string();
+        let typed = draft.trim().to_string();
         let chosen = if typed.is_empty() { suggested.clone().unwrap_or_default() } else { typed.clone() };
-        if field.ending == Some(crate::text_field::Ending::Return) && !chosen.is_empty() {
+        if real && live && field.ending == Some(crate::text_field::Ending::Return) && !chosen.is_empty() {
             submit = Some(chosen.clone());
         }
         let label = if n == 1 { "Name face".to_string() } else { format!("Name {n} faces") };
-        let b = Button::new(label).id_salt("unnamed:name").enabled(!chosen.is_empty()).show(ui);
+        let b = Button::new(label).id_salt(("unnamed:name", scope, chosen.as_str())).enabled(live && !chosen.is_empty()).show(ui);
         if real {
             crate::widgets::register_response("unnamed:name", b.response.rect, &b.response);
         }
-        if real && b.clicked() {
+        if real && live && b.clicked() {
             submit = Some(chosen);
         }
-        let c = Button::new(crate::i18n::tr("Clear")).id_salt("unnamed:clear").variant(craft::theme::Variant::GHOST).show(ui);
+        let c = Button::new(crate::i18n::tr("Clear")).id_salt(("unnamed:clear", scope)).variant(craft::theme::Variant::GHOST).show(ui);
         if real {
             crate::widgets::register_response("unnamed:clear", c.response.rect, &c.response);
         }
         clear = real && (c.clicked() || field.cancelled());
     });
     // the people already named, matching what is typed (a click names the faces)
-    let typed = app.ui.unnamed_name.trim().to_lowercase();
+    let typed = draft.trim().to_lowercase();
     if !typed.is_empty() {
         let people = app.caches.person_names(&app.session.catalog);
         let matching: Vec<&String> =
@@ -263,24 +413,32 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.add_space(super::people::PAD - 4.0);
                 for p in matching {
-                    let b = Button::new(p.clone()).id_salt(("unnamed-pick", p)).variant(craft::theme::Variant::GHOST).show(ui);
+                    let b = Button::new(p.clone()).id_salt(("unnamed-pick", scope, p)).enabled(live).variant(craft::theme::Variant::GHOST).show(ui);
                     if real {
                         crate::widgets::register_response(format!("unnamed:pick:{p}"), b.response.rect, &b.response);
                     }
-                    if real && b.clicked() {
+                    if real && live && b.clicked() {
                         submit = Some(p.clone());
                     }
                 }
             });
         }
     }
+    if !real {
+        return;
+    }
+    app.ui.unnamed_name = draft;
     if let Some(who) = submit {
-        name(app, &selected, &who);
+        let named = shown.is_some_and(|shown| name(app, ui.ctx(), &shown, &selected, &who));
         app.ui.unnamed_selected.clear();
-        app.ui.unnamed_name.clear();
+        selection_changed(app);
+        if named {
+            app.ui.unnamed_name.clear();
+        }
         app.ui.unnamed_anchor = None;
     } else if clear {
         app.ui.unnamed_selected.clear();
+        selection_changed(app);
         app.ui.unnamed_name.clear();
         app.ui.unnamed_anchor = None;
     }
@@ -334,7 +492,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else if let Some(r) = select_all {
         let all = app.ui.unnamed_selected.len() == list.faces.len();
         let b = Button::new(crate::i18n::tr(if all { "Select none" } else { "Select all" }))
-            .id_salt("unnamed:selectAll")
+            .id_salt(("unnamed:selectAll", list.display_epoch))
             .variant(craft::theme::Variant::GHOST)
             .show_at(ui, r);
         if real {
@@ -342,6 +500,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
         }
         if real && b.clicked() {
             app.ui.unnamed_selected.clear();
+            selection_changed(app);
             if !all {
                 app.ui.unnamed_selected.extend(list.faces.iter().map(|f| (f.photo, f.index)));
                 app.ui.unnamed_focus = true;
@@ -357,7 +516,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let selected = app.ui.unnamed_selected.contains(&key);
     let host = super::detail::host::target(
         ui,
-        ("unnamed-face", f.photo, f.index),
+        ("unnamed-face", list.display_epoch, f.photo, f.index),
         r,
         super::detail::host::Target::new(crate::i18n::tr("Unnamed face")).selected(selected),
     );
@@ -370,7 +529,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     let accept = f.suggestion.as_ref().map(|who| {
         super::detail::host::target(
             ui,
-            ("unnamed-accept", f.photo, f.index),
+            ("unnamed-accept", list.display_epoch, f.photo, f.index),
             strip,
             super::detail::host::Target::new(format!("Name this face {who}")).tooltip(format!("Name this face {who}")),
         )
@@ -405,7 +564,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()
     {
-        name(app, &[key], who);
+        name(app, ui.ctx(), list, &[key], who);
         return;
     }
     // a double click opens the photo, as in the grid; its second click must not undo the first one's selection
@@ -430,8 +589,15 @@ mod tests {
 
     #[test]
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
-        let face = UnnamedFace { photo: 1, index: 0, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 }, suggestion: None };
-        let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
+        let face = UnnamedFace {
+            photo: 1,
+            index: 0,
+            view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
+            suggestion: None,
+            expected_region: None,
+            expected_revision: None,
+        };
+        let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true, lease: None, display_epoch: 0 };
         let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, scope: 7, orders_done: 1, after_edit: 0, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
         assert!(!then.is_out_of_date(&list, &soon), "nothing changed");

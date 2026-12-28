@@ -645,6 +645,10 @@ pub struct UiState {
     pub unnamed_anchor: Option<usize>,
     #[serde(skip)]
     pub unnamed_focus: bool,
+    /// Transient authority for the exact selected face cohort. No selection
+    /// ABA may leave a held naming control with the same interaction identity.
+    #[serde(skip)]
+    pub unnamed_action_epoch: u64,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
@@ -1236,6 +1240,7 @@ impl Default for UiState {
             unnamed_name: String::new(),
             unnamed_anchor: None,
             unnamed_focus: false,
+            unnamed_action_epoch: 0,
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
