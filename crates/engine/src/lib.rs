@@ -3907,6 +3907,19 @@ impl Session {
         }
     }
 
+    /// Published pre-fold query membership: borrow the existing companion-excluded listing,
+    /// without waiting for a worker, querying again, or copying the whole source.
+    /// Special sources instead report their actual displayed-card counts.
+    pub fn published_ribbon_exposure_ids(&self) -> Option<&[PhotoId]> {
+        if self.view_updating()
+            || self.narrow.is_some()
+            || matches!(self.source, LibrarySource::Missing | LibrarySource::RecentlyAdded | LibrarySource::RecentlyDeleted | LibrarySource::Folder)
+        {
+            return None;
+        }
+        self.visible_listing.as_ref().map(|(_, l)| l.found().as_slice()).or_else(|| self.base.as_ref().map(|(_, _, ids)| ids.as_slice()))
+    }
+
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
     fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
@@ -4143,6 +4156,7 @@ impl Session {
         let mut picked = 0usize;
         let mut rejected = 0usize;
         let mut companions = 0usize;
+        let mut original_paths = HashSet::<&str>::new();
         for id in &ids {
             if cat.photo(*id).is_some() {
                 let flag = cat.exposure_flag(*id);
@@ -4153,7 +4167,15 @@ impl Session {
             if let Some(stop) = stops.stop_of(id.0) {
                 *stack_members.entry(stop).or_default() += 1;
             }
-            companions += cat.companions(*id).len();
+            let members = cat.companions(*id);
+            companions += members.len();
+            for member in std::iter::once(id).chain(members.iter()) {
+                if let Some(photo) = cat.photo(*member)
+                    && let lightcraft_catalog::Source::File { path } = &photo.source
+                {
+                    original_paths.insert(path.as_str());
+                }
+            }
         }
         let photos = ids.len();
         let stacks = stack_members.values().filter(|n| **n > 1).count();
@@ -4169,7 +4191,20 @@ impl Session {
             }
             photos.saturating_sub(matched.len())
         };
-        let account = view::Account { revision, stops_generation: generation, key, flags, photos, stacks, picked, rejected, hidden, companions };
+        let original_files = original_paths.len();
+        let account = view::Account {
+            revision,
+            stops_generation: generation,
+            key,
+            flags,
+            photos,
+            stacks,
+            picked,
+            rejected,
+            hidden,
+            companions,
+            original_files,
+        };
         let result = account.value();
         if cached {
             self.account = Some(account);

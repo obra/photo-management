@@ -450,7 +450,7 @@ impl PanelWidth {
 }
 
 /// The left sidebar (sources, albums, folders).
-pub const LEFT_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 268.0, max: 480.0 };
+pub const LEFT_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 224.0, max: 480.0 };
 
 /// The right panel (Edit, Masking, Info, …).
 pub const RIGHT_WIDTH: PanelWidth = PanelWidth { min: 250.0, default: 270.0, max: 520.0 };

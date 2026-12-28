@@ -27,6 +27,10 @@ pub(crate) struct State {
     #[cfg(not(target_arch = "wasm32"))]
     account_key: String,
     error: Option<String>,
+    // The temporary Review Find row owns focus only while the user is using it.
+    pub(crate) review_search_open: bool,
+    /// Explicitly revealed legacy photo controls; this is presentation only.
+    pub(crate) library_controls_open: bool,
 }
 /// Visible and native navigation must never replace a modal or route behind
 /// a blocking library operation. The legacy direct control commands retain
@@ -65,6 +69,7 @@ pub(crate) fn navigation_blocked(app: &LightcraftApp, id: &str) -> bool {
                 | "view.gridInfo"
                 | "view.timeline"
                 | "view.filterBar"
+                | "view.libraryControls"
                 | "tool.keywordPainter"
                 | "panel.edit"
                 | "panel.crop"
@@ -299,7 +304,7 @@ pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Work
         craft::ui::runtime::edit::cancel_all(ctx, CancelReason::HostChanged);
         // Craft's captured button arena is separate from egui's pointer state.
         // Revoke the old task's press before its physical release can arrive.
-        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open"] {
+        for id in ["lens.grid", "lens.cull", "workspace.develop", "archive.open", "review.finish", "review.menu", "library.add"] {
             craft::ui::primitives::cancel_press_of(ctx, egui::Id::unique(("workspace-switcher", id)));
         }
         if after == Workstation::Library {
@@ -569,6 +574,13 @@ fn account(app: &mut LightcraftApp, _: &egui::Context) {
     app.shell_nav.error = Some(tr("Source account runs in the desktop app").into());
 }
 
+/// Shared exact source account for the collection heading. The keyed worker
+/// discards stale results on source/filter changes before handing them out.
+pub(crate) fn account_for_header(app: &mut LightcraftApp, ctx: &egui::Context) -> Option<Value> {
+    account(app, ctx);
+    app.shell_nav.account.as_ref().map(|(_, value)| value.clone())
+}
+
 /// A stable-height, horizontally scrollable region for asynchronous chrome. Long translations
 /// or newly arrived results must not move the filter bar under a pointer.
 pub(crate) fn fixed_chrome_row(ui: &mut egui::Ui, id: &str, width: f32, draw: impl FnOnce(&mut egui::Ui)) {
@@ -602,26 +614,29 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let source = if app.ui.workstation() == Workstation::Develop {
-                app.session
-                    .active()
-                    .and_then(|id| app.session.catalog.photo(id))
-                    .map(|photo| photo.file_name.clone())
-                    .unwrap_or_else(|| crate::i18n::source_title(&app.session))
-            } else {
-                crate::i18n::source_title(&app.session)
-            };
-            let size = if app.ui.workstation() == Workstation::Develop {
-                18.0
-            } else if wide {
-                32.0
-            } else {
-                26.0
-            };
-            let label = egui::Label::new(egui::RichText::new(&source).font(t.font(size)).color(p.text)).truncate();
-            let need = ui.painter().layout_no_wrap(source.clone(), t.font(size), p.text).size().x;
-            let title_width = need.min((width * 0.34).max(125.0));
-            ui.add_sized(egui::vec2(title_width + 4.0, 40.0), label).on_hover_text(source);
+            // The gallery owns the collection heading; keep the shell context controls and account.
+            if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+                let source = if app.ui.workstation() == Workstation::Develop {
+                    app.session
+                        .active()
+                        .and_then(|id| app.session.catalog.photo(id))
+                        .map(|photo| photo.file_name.clone())
+                        .unwrap_or_else(|| crate::i18n::source_title(&app.session))
+                } else {
+                    crate::i18n::source_title(&app.session)
+                };
+                let size = if app.ui.workstation() == Workstation::Develop {
+                    18.0
+                } else if wide {
+                    32.0
+                } else {
+                    26.0
+                };
+                let label = egui::Label::new(egui::RichText::new(&source).font(t.font(size)).color(p.text)).truncate();
+                let need = ui.painter().layout_no_wrap(source.clone(), t.font(size), p.text).size().x;
+                let title_width = need.min((width * 0.34).max(125.0));
+                ui.add_sized(egui::vec2(title_width + 4.0, 40.0), label).on_hover_text(source);
+            }
             if app.ui.workstation() == Workstation::Library {
                 for (id, label, panel) in
                     [("panel.info", "Info", crate::state::RightPanel::Info), ("panel.keywords", "Keywords", crate::state::RightPanel::Keywords)]

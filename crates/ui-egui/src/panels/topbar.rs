@@ -153,20 +153,468 @@ fn scoped_title(ui: &mut egui::Ui, room: Rect, salt: &str, mut draw: impl FnMut(
     });
 }
 
+// The Review worktable has a distinct, quiet shell. Its 60pt title
+// slot matches the reference; Library and Develop retain their current
+// chrome and reserved native title dimensions.
+pub(crate) const REVIEW_TITLE_HEIGHT: f32 = 60.0;
+
+fn review(app: &LightcraftApp) -> bool {
+    app.ui.workstation() == crate::state::Workstation::Review
+}
+
+/// A full-width editorial collection has room for a calm, single-row
+/// header. The compact/non-grid paths keep their proven full controls;
+/// the photographer can also explicitly reveal all controls on demand.
+pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.workstation() == crate::state::Workstation::Library
+        && app.ui.view == crate::state::ViewMode::PhotoGrid
+        && ctx.content_rect().width() >= 1200.0
+        && ctx.content_rect().height() >= 700.0
+        && !app.session.catalog.is_empty()
+        && !app.shell_nav.library_controls_open
+}
+
+pub(crate) fn title_height(app: &LightcraftApp, ctx: &egui::Context) -> f32 {
+    if review(app) || library_reference(app, ctx) { REVIEW_TITLE_HEIGHT } else { crate::theme::SHELL_TITLE_HEIGHT }
+}
+
+fn review_search_active(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.focus_search
+        || crate::text_field::focused(ctx, "field:search")
+        || (app.shell_nav.review_search_open && ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()))
+}
+
+fn review_tab_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+    craft::theme::Variant::GHOST.resolve(tokens).radius(craft::theme::RadiusStep::Control)
+}
+
+fn review_finish_look(tokens: &craft::theme::Tokens) -> craft::theme::VariantLook {
+    use craft::theme::{RadiusStep, States, Variant};
+    let c = &tokens.color;
+    let mut look = Variant::SECONDARY.resolve(tokens).radius(RadiusStep::Control).edge(States::new(
+        c.line.divider,
+        c.line.control_edge,
+        c.line.control_edge,
+        c.line.divider,
+    ));
+    look.fill = States::new(c.surface.sunken, c.state.hover, c.state.pressed, c.state.disabled_fill);
+    look
+}
+
+// Keep the actual SDK button focus/selection/pointer press and use its
+// rectangular style variant rather than drawing a second interactive button.
+const REVIEW_TAB_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
+    craft::ui::buttons::button::ButtonStyleKey,
+>("teststrip.review-tab", review_tab_look));
+const REVIEW_FINISH_LOOK: craft::theme::Variant = craft::theme::Variant::Custom(craft::theme::CustomVariant::new::<
+    craft::ui::buttons::button::ButtonStyleKey,
+>("teststrip.review-finish", review_finish_look));
+
+#[derive(Clone, Copy)]
+enum ReviewControl {
+    Task(crate::state::Workstation),
+    Archive,
+    Finish,
+}
+
+struct ReviewButton<'a> {
+    id: &'static str,
+    label: &'a str,
+    tip: &'a str,
+    kind: ReviewControl,
+    archive_status: Option<&'a str>,
+}
+
+fn finish_save_problem(app: &LightcraftApp) -> Option<String> {
+    app.session.unsaved().map(|(_, why)| why.to_owned()).or_else(|| app.session.cull_run.as_ref().and_then(|r| r.save_problem()))
+}
+
+fn review_button(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, spec: ReviewButton<'_>) {
+    use craft::ui::buttons::Button;
+    let ReviewButton { id, label, tip, kind, archive_status } = spec;
+    let shell = ShellPalette::current(ui.ctx());
+    let t = Tokens::get(ui.ctx());
+    let selected = matches!(kind, ReviewControl::Task(task) if task == app.ui.workstation());
+    let finish = matches!(kind, ReviewControl::Finish);
+    let route = if finish { "lens.grid" } else { id };
+    let enabled = !crate::shell_nav::navigation_blocked(app, route)
+        && (route != "workspace.develop" || crate::shell_nav::can_develop(app))
+        && (!finish || finish_save_problem(app).is_none());
+    let mut shortcut_tip = tip.to_owned();
+    if let Some(sc) = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, route) {
+        shortcut_tip.push_str(&format!(" ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)));
+    }
+    let mut b = Button::new(label.to_owned())
+        .id(egui::Id::unique(("workspace-switcher", id)))
+        .tooltip(shortcut_tip)
+        .painted("")
+        .enabled(enabled)
+        .variant(if finish { REVIEW_FINISH_LOOK } else { REVIEW_TAB_LOOK })
+        .size(craft::theme::ControlSize::Md);
+    if matches!(kind, ReviewControl::Task(_)) {
+        b = b.selected(selected);
+        if selected && !craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.contrast() == craft::theme::Contrast::High) {
+            b = b.tint(craft::theme::Rgba::from(shell.selected));
+        }
+    }
+    if let Some(status) = archive_status {
+        b = b.description(format!("{}: {status}", crate::i18n::tr("Last checked recorded drive roots")));
+    }
+    let shown = b.show_at(ui, rect);
+    crate::widgets::register_response(id.replace('.', ":"), shown.response.rect, &shown.response);
+    paint_review_button(ui, &shown.response, &spec, selected, finish, &shell, &t);
+    if enabled && (shown.clicked() || crate::widgets::same_pass_click(&shown.response)) {
+        // Finish is the same guarded Library route used by the actual task
+        // switcher. It never clears the active sitting, starts a new one,
+        // finalizes remaining photos, or changes the current source.
+        if finish {
+            // Re-read the catalog journal's known failure state just before
+            // leaving; no new blocking disk probe or competing writer.
+            app.session.refresh_unsaved();
+            if let Some(why) = finish_save_problem(app) {
+                app.toast_error(ui.ctx(), why);
+                return;
+            }
+        }
+        if let Err(e) = crate::shell_nav::activate_task(app, route) {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
+}
+
+/// Paint the content of the existing SDK response. This does not own an
+/// interaction, a focus target, or any route/decision.
+fn paint_review_button(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    spec: &ReviewButton<'_>,
+    selected: bool,
+    finish: bool,
+    shell: &ShellPalette,
+    t: &Tokens,
+) {
+    use crate::state::Workstation;
+    let ReviewButton { label, kind, archive_status, .. } = *spec;
+    let color = if !response.enabled() {
+        craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| {
+            egui::Color32::from(craft::theme::Srgba::from(cx.tokens.color(craft::theme::ColorToken::TextDisabled)))
+        })
+    } else if selected {
+        shell.active
+    } else if finish {
+        shell.text
+    } else {
+        shell.muted
+    };
+    let font = match kind {
+        ReviewControl::Task(_) => t.semibold(14.0),
+        ReviewControl::Archive => t.semibold(12.0),
+        ReviewControl::Finish => t.font(13.0),
+    };
+    let painted = if let Some(status) = archive_status { format!("{label} · {status}") } else { label.to_owned() };
+    let p = ui.painter();
+    let r = response.rect;
+    let has_glyph = !matches!(kind, ReviewControl::Archive) || archive_status.is_some();
+    let galley = p.layout_no_wrap(painted, font.clone(), color);
+    let base_label = p.layout_no_wrap(label.to_owned(), font, color);
+    let (galley, glyph) = if r.width() >= galley.size().x + if has_glyph { 32.0 } else { 16.0 } {
+        (Some(galley), has_glyph)
+    } else if r.width() >= base_label.size().x + 32.0 {
+        (Some(base_label), true)
+    } else {
+        (None, true)
+    };
+    let total = galley.as_ref().map_or(0.0, |g| g.size().x) + if glyph { if galley.is_some() { 23.0 } else { 16.0 } } else { 0.0 };
+    let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+    let x = r.center().x - total / 2.0;
+    let icon_x = if rtl { x + total - 8.0 } else { x + 8.0 };
+    if glyph {
+        let g = Rect::from_center_size(pos2(icon_x, r.center().y), vec2(16.0, 16.0));
+        match kind {
+            ReviewControl::Task(Workstation::Library) => paint(p, g, Icon::Survey, color),
+            ReviewControl::Task(Workstation::Review) => {
+                p.rect_stroke(g.shrink(2.0), 2.0, egui::Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                paint(p, g.shrink(2.5), Icon::Check, color);
+            }
+            ReviewControl::Task(Workstation::Develop) => crate::icons::paint_turned(p, g, Icon::Sliders, color, std::f32::consts::FRAC_PI_2),
+            ReviewControl::Finish => paint(p, g, Icon::Check, color),
+            ReviewControl::Archive if archive_status.is_some() => {
+                p.circle_filled(g.center(), 3.5, t.caution);
+            }
+            ReviewControl::Archive => paint(p, g, Icon::Folder, color),
+        }
+    }
+    if let Some(galley) = galley {
+        p.galley(pos2(x + if glyph && !rtl { 23.0 } else { 0.0 }, r.center().y - galley.size().y / 2.0), galley, color);
+    }
+}
+
+fn review_brand(ui: &egui::Ui, rect: Rect, wordmark: bool) {
+    let p = ui.painter();
+    let color = ShellPalette::current(ui.ctx()).text;
+    let t = Tokens::get(ui.ctx());
+    let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+    let center = pos2(if rtl { rect.right() - 16.0 } else { rect.left() + 16.0 }, rect.center().y);
+    let point = |x: f32, y: f32| center + vec2(x * 0.9903 + y * 0.1392, -x * 0.1392 + y * 0.9903);
+    // The reference's small tilted test-strip mark. Vector geometry at the
+    // real display scale, not a screenshot or a clickable decorative control.
+    let outline = [(-11.5, -14.0), (11.5, -14.0), (13.0, -12.5), (13.0, 12.5), (11.5, 14.0), (-11.5, 14.0), (-13.0, 12.5), (-13.0, -12.5)];
+    p.add(egui::Shape::closed_line(outline.into_iter().map(|(x, y)| point(x, y)).collect(), egui::Stroke::new(1.4, color)));
+    for (x, height) in [(-6.5, 14.0), (-2.0, 11.0), (2.5, 7.5), (7.0, 4.0)] {
+        p.line_segment([point(x, 8.0), point(x, 8.0 - height)], egui::Stroke::new(2.15, color));
+    }
+    if wordmark {
+        p.text(
+            pos2(if rtl { rect.right() - 44.0 } else { rect.left() + 44.0 }, rect.center().y),
+            if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+            "teststrip",
+            t.semibold(18.0),
+            color,
+        );
+    }
+}
+
+fn draw_review_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
+    use crate::i18n::tr;
+    let t = Tokens::get(ui.ctx());
+    let full = room.width();
+    let wide = full >= 1080.0;
+    let measure = |label: &str, size: f32| ui.painter().layout_no_wrap(label.to_owned(), t.semibold(size), t.text).size().x;
+    let archive_status = crate::archive_ui::toolbar_status(app);
+    let archive_label = if let Some(s) = &archive_status { format!("{} · {s}", tr("Archive")) } else { tr("Archive").to_owned() };
+    let mut brand = 44.0 + measure("teststrip", 18.0);
+    let mut modes = std::array::from_fn::<_, 3, _>(|i| {
+        (measure(tr(crate::shell_nav::TASKS[i].1), 14.0) + 32.0).max(if wide { if i == 2 { 116.0 } else { 108.0 } } else { 76.0 })
+    });
+    let mut archive = (measure(&archive_label, 12.0) + 32.0).max(if wide { 128.0 } else { 68.0 });
+    let mut finish = (measure(tr("Finish for now"), 13.0) + 32.0).max(if wide { 166.0 } else { 124.0 });
+    let menu = if app.native_menu { 0.0 } else { 48.0 + GAP };
+    let warning = if app.session.unsaved().is_some() { HIT + GAP } else { 0.0 };
+    let tab_gap = if wide { 12.0 } else { GAP };
+    let needed = |brand: f32, modes: [f32; 3], archive: f32, finish: f32| {
+        brand + modes.iter().sum::<f32>() + archive + finish + menu + warning + 2.0 * GAP + 3.0 * tab_gap
+    };
+    if needed(brand, modes, archive, finish) > full {
+        brand = 32.0;
+    }
+    if needed(brand, modes, archive, finish) > full {
+        archive = (measure(tr("Archive"), 12.0) + 32.0).max(68.0);
+    }
+    if needed(brand, modes, archive, finish) > full {
+        finish = 40.0;
+    }
+    if needed(brand, modes, archive, finish) > full {
+        archive = 40.0;
+    }
+    if needed(brand, modes, archive, finish) > full {
+        modes = [40.0; 3];
+    }
+    let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+    let at = |offset: f32, w: f32, h: f32| {
+        Rect::from_min_size(pos2(if rtl { room.right() - offset - w } else { room.left() + offset }, room.center().y - h / 2.0), vec2(w, h))
+    };
+    review_brand(ui, at(0.0, brand, 38.0), brand > 32.0);
+    let finish_start = full - finish;
+    let menu_start = finish_start - menu;
+    let warn_start = menu_start - warning;
+    let max_archive_start = warn_start - GAP - archive;
+    let tabs_width = modes.iter().sum::<f32>() + tab_gap * 2.0;
+    let min_task_start = brand + GAP;
+    let max_task_start = max_archive_start - tab_gap - tabs_width;
+    let prefer_task = if wide { (245.0 - room.left()).max(min_task_start) } else { min_task_start };
+    let mut cursor = prefer_task.min(max_task_start.max(min_task_start));
+    for (i, (id, label, tip, task)) in crate::shell_nav::TASKS.into_iter().enumerate() {
+        review_button(
+            app,
+            ui,
+            at(cursor, modes[i], 38.0),
+            ReviewButton { id, label: tr(label), tip: tr(tip), kind: ReviewControl::Task(task), archive_status: None },
+        );
+        cursor += modes[i] + tab_gap;
+    }
+    let prefer_archive = if wide { room.right() * 0.603 - archive / 2.0 - room.left() } else { cursor };
+    let archive_start = prefer_archive.max(cursor).min(max_archive_start);
+    let archive_tip = if archive_status.is_some() {
+        tr("Last checked recorded drive roots. Open Archive to check again.")
+    } else {
+        tr(crate::shell_nav::ARCHIVE_TIP)
+    };
+    review_button(
+        app,
+        ui,
+        at(archive_start, archive, 38.0),
+        ReviewButton {
+            id: "archive.open",
+            label: tr("Archive"),
+            tip: archive_tip,
+            kind: ReviewControl::Archive,
+            archive_status: archive_status.as_deref(),
+        },
+    );
+    if let Some((n, e)) = app.session.unsaved() {
+        let r = at(warn_start, HIT, HIT);
+        let (_, live) = bar_icon(ui, r, ("top", "cloud"), "icon:cloud", Icon::Cloud, 18, t.caution, t.caution, &unsaved_tip(n, e));
+        if live {
+            let mark = r.right_top() + vec2(-5.0, 6.0);
+            ui.painter().circle_filled(mark, 6.0, t.reject);
+            ui.painter().text(mark, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
+            register(ui, "indicator:unsaved", r);
+        }
+    }
+    if !app.native_menu {
+        crate::menubar::show_review_menu(app, ui, at(menu_start, 48.0, 38.0));
+    }
+    let finish_tip = if finish_save_problem(app).is_some() {
+        tr("Resolve the unsaved changes before leaving Review.")
+    } else {
+        tr("Return to Library; resume this sitting from Review.")
+    };
+    review_button(
+        app,
+        ui,
+        at(finish_start, finish, 38.0),
+        ReviewButton { id: "review.finish", label: tr("Finish for now"), tip: finish_tip, kind: ReviewControl::Finish, archive_status: None },
+    );
+}
+
+/// Library shares the Review workspaces, but the right-hand actions belong
+/// to browsing: a real live Find field and the actual import route. Compute
+/// all widths before showing anything so a fallback never duplicates hits.
+fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) -> bool {
+    use crate::i18n::tr;
+    let t = Tokens::get(ui.ctx());
+    let width = room.width();
+    let measure = |label: &str, size: f32| ui.painter().layout_no_wrap(label.to_owned(), t.semibold(size), t.text).size().x;
+    let brand = 44.0 + measure("teststrip", 18.0);
+    let mut modes =
+        std::array::from_fn::<_, 3, _>(|i| (measure(tr(crate::shell_nav::TASKS[i].1), 14.0) + 32.0).max(if i == 2 { 116.0 } else { 108.0 }));
+    let status = crate::archive_ui::toolbar_status(app);
+    let label = status.as_ref().map_or_else(|| tr("Archive").to_owned(), |s| format!("{} · {s}", tr("Archive")));
+    let mut archive = (measure(&label, 12.0) + 32.0).max(128.0);
+    let mut add = (measure(tr("Add photos"), 13.0) + 32.0).max(144.0);
+    let warning = if app.session.unsaved().is_some() { HIT + GAP } else { 0.0 };
+    let menu = if app.native_menu { 0.0 } else { 48.0 + GAP };
+    let available =
+        |modes: &[f32; 3], archive: f32, add: f32| width - brand - modes.iter().sum::<f32>() - archive - add - warning - menu - 8.0 * 12.0;
+    if available(&modes, archive, add) < 128.0 {
+        modes = [80.0; 3];
+        archive = 128.0;
+        add = 44.0;
+    }
+    let search = available(&modes, archive, add).clamp(128.0, 276.0);
+    let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+    let at = |offset: f32, w: f32, h: f32| {
+        Rect::from_min_size(pos2(if rtl { room.right() - offset - w } else { room.left() + offset }, room.center().y - h / 2.0), vec2(w, h))
+    };
+    review_brand(ui, at(0.0, brand, 38.0), true);
+    let add_start = width - add;
+    let search_start = add_start - 14.0 - search;
+    let menu_start = search_start - menu;
+    let warn_start = menu_start - warning;
+    let archive_limit = warn_start - 12.0 - archive;
+    let tabs = modes.iter().sum::<f32>() + 24.0;
+    let min_task = brand + 12.0;
+    let preferred_task = (245.0 - room.left()).max(min_task);
+    let mut cursor = preferred_task.min((archive_limit - tabs - 12.0).max(min_task));
+    for (i, (id, label, tip, task)) in crate::shell_nav::TASKS.into_iter().enumerate() {
+        review_button(
+            app,
+            ui,
+            at(cursor, modes[i], 38.0),
+            ReviewButton { id, label: tr(label), tip: tr(tip), kind: ReviewControl::Task(task), archive_status: None },
+        );
+        cursor += modes[i] + 12.0;
+    }
+    let prefer_archive = room.right() * 0.603 - room.left() - archive / 2.0;
+    let start = prefer_archive.max(cursor).min(archive_limit);
+    review_button(
+        app,
+        ui,
+        at(start, archive, 38.0),
+        ReviewButton {
+            id: "archive.open",
+            label: tr("Archive"),
+            tip: tr(crate::shell_nav::ARCHIVE_TIP),
+            kind: ReviewControl::Archive,
+            archive_status: status.as_deref(),
+        },
+    );
+    library_action_side(
+        app,
+        ui,
+        &t,
+        LibraryActions {
+            add: at(add_start, add, 36.0),
+            search: at(search_start, search, 36.0),
+            menu: at(menu_start, 48.0, 38.0),
+            warning: at(warn_start, HIT, HIT),
+        },
+    );
+    true
+}
+
+struct LibraryActions {
+    add: Rect,
+    search: Rect,
+    menu: Rect,
+    warning: Rect,
+}
+
+fn library_action_side(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, actions: LibraryActions) {
+    use craft::ui::buttons::Button;
+    if let Some((n, e)) = app.session.unsaved() {
+        let r = actions.warning;
+        let (_, live) = bar_icon(ui, r, ("top", "cloud"), "icon:cloud", Icon::Cloud, 18, t.caution, t.caution, &unsaved_tip(n, e));
+        if live {
+            let mark = r.right_top() + vec2(-5.0, 6.0);
+            ui.painter().circle_filled(mark, 6.0, t.reject);
+            ui.painter().text(mark, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
+            register(ui, "indicator:unsaved", r);
+        }
+    }
+    if !app.native_menu {
+        crate::menubar::show_review_menu(app, ui, actions.menu);
+    }
+    search_field(app, ui, t, actions.search);
+    let label = crate::i18n::tr("Add photos");
+    let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "file.addPhotos")
+        .map(|sc| crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac));
+    let mut b = Button::new(label.to_owned())
+        .painted(if actions.add.width() < 80.0 { "+".into() } else { format!("+ {label}") })
+        .id(egui::Id::unique(("workspace-switcher", "library.add")))
+        .enabled(app.ui.dialog.is_none() && crate::menus::ui_enabled(app, "file.addPhotos"))
+        .variant(REVIEW_FINISH_LOOK)
+        .size(craft::theme::ControlSize::Md);
+    if let Some(hint) = key {
+        b = b.description(hint);
+    }
+    let shown = b.show_at(ui, actions.add);
+    crate::widgets::register_response("icon:import", shown.response.rect, &shown.response);
+    if shown.clicked()
+        && let Err(e) = app.run("file.addPhotos", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
 pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let shell = ShellPalette::current(ui.ctx());
-    let plan = toolbar_layout(app, ui);
-    let left = left_reserve(app);
+    let is_review = review(app);
+    let quiet_library = library_reference(app, ui.ctx());
+    let quiet = is_review || quiet_library;
+    app.shell_nav.review_search_open = is_review && review_search_active(app, ui.ctx());
+    let left = if quiet && !app.integrated_titlebar { 24 } else { left_reserve(app) };
+    let right = if quiet { 24 } else { 12 };
     let sheet = app.integrated_titlebar && !app.window_is_fullscreen && app.ui.dialog.is_some();
     let slot = sheet.then(|| ui.ctx().layer_painter(ui.layer_id()).add(egui::Shape::Noop));
     let fill = if sheet { egui::Color32::TRANSPARENT } else { shell.chrome };
     let panel = egui::Panel::top("top_bar")
-        .exact_size(t.top_bar_h)
-        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
+        .exact_size(title_height(app, ui.ctx()))
+        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             let full = ui.max_rect();
-            let bar = Rect::from_min_max(pos2(full.left() - f32::from(left), full.top()), pos2(full.right() + 12.0, full.bottom()));
+            let bar = Rect::from_min_max(pos2(full.left() - f32::from(left), full.top()), pos2(full.right() + f32::from(right), full.bottom()));
             if app.integrated_titlebar {
                 window_handle(ui, bar);
             }
@@ -175,6 +623,14 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     ui.disable();
                 }
                 crate::widgets::announce_region_at(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Workspaces"), full);
+                if is_review {
+                    draw_review_title(app, ui, full);
+                    return;
+                }
+                if quiet_library && draw_library_title(app, ui, full) {
+                    return;
+                }
+                let plan = toolbar_layout(app, ui);
                 let mut row = Row::new(ui, full);
                 // These are the existing actual sidebar and Back commands,
                 // not second task selectors. Forward was a disabled placeholder.
@@ -210,6 +666,11 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     draw_aux(app, ui, &t, &plan, &mut row);
                 }
             });
+            if quiet {
+                ui.ctx()
+                    .layer_painter(ui.layer_id())
+                    .line_segment([bar.left_bottom() - vec2(0.0, 0.5), bar.right_bottom() - vec2(0.0, 0.5)], egui::Stroke::new(1.0, shell.divider));
+            }
         });
     if let Some(slot) = slot {
         ui.ctx().layer_painter(ui.layer_id()).set(slot, egui::Shape::rect_filled(panel.response.rect, 0.0, shell.chrome));
@@ -292,7 +753,15 @@ fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &Toolb
         .show_at(ui, row.take(plan.more, row.room.height().min(36.0)));
     crate::widgets::register_response("workspace:actions", more.response.rect, &more.response);
     let mut command = None;
+    let mut hide_controls = false;
     Menu::new(crate::i18n::tr("More")).id_salt("shell-actions").opened_by(&more.response, Trigger::Click).show(ui, |ui, _| {
+        if app.shell_nav.library_controls_open && app.ui.workstation() == crate::state::Workstation::Library {
+            let row = MenuItem::new(crate::i18n::tr("Hide extra Library controls")).id_salt("hide-library-controls").show(ui);
+            if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                crate::widgets::register_response("shell-action:hide-library-controls", row.response.rect, &row.response);
+                hide_controls = row.ran;
+            }
+        }
         for (id, label) in [
             ("view.appearance", "Appearance Mode"),
             ("app.settings", "Appearance Settings…"),
@@ -310,6 +779,10 @@ fn draw_aux(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, plan: &Toolb
             }
         }
     });
+    if hide_controls {
+        app.shell_nav.library_controls_open = false;
+        ui.ctx().request_repaint();
+    }
     if let Some(id) = command {
         let params = if id == "app.settings" { json!({"tab":"interface"}) } else { json!({}) };
         if let Err(e) = crate::menubar::run_item(app, id, params) {
@@ -353,13 +826,15 @@ fn secondary_row(app: &mut LightcraftApp, ui: &mut egui::Ui, plan: &ToolbarLayou
 /// An empty SDK content slot retains its old measured height. Only reserve
 /// Review context when it actually has supplemental controls, search or a warning.
 pub(crate) fn context_row_needed(app: &LightcraftApp, ui: &egui::Ui) -> bool {
-    if app.ui.workstation() != crate::state::Workstation::Review {
+    if library_reference(app, ui.ctx()) {
+        return crate::search_assist::visible_for_frame(app, ui.ctx())
+            || !lightcraft_catalog::search::problems(&app.session.filter.text).is_empty()
+            || app.library_problem.as_ref().is_some_and(|p| p.dismissed);
+    }
+    if !review(app) {
         return true;
     }
-    let plan = toolbar_layout(app, ui);
-    (!app.native_menu && !plan.menu_here)
-        || plan.aux_below
-        || crate::search_assist::visible_for_frame(app, ui.ctx())
+    review_search_active(app, ui.ctx())
         || !lightcraft_catalog::search::problems(&app.session.filter.text).is_empty()
         || app.library_problem.as_ref().is_some_and(|p| p.dismissed)
 }
@@ -369,10 +844,31 @@ pub(crate) fn context_row_needed(app: &LightcraftApp, ui: &egui::Ui) -> bool {
 /// second generic source/count header.
 pub(crate) fn show_below_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let plan = toolbar_layout(app, ui);
-    secondary_row(app, ui, &plan);
-    crate::shell_nav::show(app, ui);
-    crate::search_assist::show(app, ui);
+    if review(app) {
+        // Find remains available from the actual Edit menu and Cmd-F. It
+        // reserves real space only for a live search interaction, then
+        // leaves the stage quiet again.
+        if review_search_active(app, ui.ctx()) {
+            let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), AUX_ROW), egui::Sense::hover());
+            ui.painter().rect_filled(outer, 0.0, ShellPalette::current(ui.ctx()).chrome);
+            let room = outer.shrink2(vec2(24.0, 0.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(ui.clip_rect().intersect(room));
+            scoped_title(&mut child, room, "review-find-row", |ui| {
+                let mut row = Row::new(ui, room);
+                search_field(app, ui, &t, row.take((room.width() - HIT - GAP).clamp(64.0, 340.0), 32.0));
+                filter_button(app, ui, &t, row.take(HIT, HIT));
+            });
+            crate::search_assist::show(app, ui);
+        }
+    } else if library_reference(app, ui.ctx()) {
+        crate::search_assist::show(app, ui);
+    } else {
+        let plan = toolbar_layout(app, ui);
+        secondary_row(app, ui, &plan);
+        crate::shell_nav::show(app, ui);
+        crate::search_assist::show(app, ui);
+    }
 
     if let Some(problem) = lightcraft_catalog::search::problems(&app.session.filter.text).first() {
         let problem = search_problem_in_words(problem);
@@ -426,10 +922,12 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
     }
     let before = app.ui.search.clone();
     let carrying = app.ui.dragging_photos.is_some() && ui.input(|i| i.pointer.primary_down());
+    let label = if library_reference(app, ui.ctx()) { "Find photographs" } else { "Search Photos" };
+    let placeholder = if library_reference(app, ui.ctx()) { "Find photographs…" } else { label };
     let (shown, record) = craft::ui::runtime::inspect::record(ui, crate::text_field::id("field:search").with("inspect"), |ui| {
-        let mut field = craft::ui::text::TextField::search(crate::i18n::tr("Search Photos"), Bind::bound(&mut app.ui.search))
+        let mut field = craft::ui::text::TextField::search(crate::i18n::tr(label), Bind::bound(&mut app.ui.search))
             .id(crate::text_field::id("field:search"))
-            .placeholder(crate::i18n::tr("Search Photos"))
+            .placeholder(crate::i18n::tr(placeholder))
             .tooltip(crate::i18n::tr("Use keyword:Travel to find Travel and its subkeywords, or -keyword:Travel to exclude them.").to_owned())
             .limit(None);
         // A right-click while photos are carried (the primary button held) opens no Cut / Copy / Paste menu: the

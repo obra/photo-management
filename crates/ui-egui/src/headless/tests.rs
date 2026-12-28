@@ -608,27 +608,51 @@ fn up_and_down_move_through_the_grid_rows() {
     let first = h.app.session.visible_cloned()[0];
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), t);
     h.settle(SETTLE);
-    let rect = |h: &Headless| {
+    assert_eq!(h.app.session.selection.active, Some(first));
+    let painted_cell = |h: &Headless| {
         let a = h.app.session.selection.active.unwrap();
-        h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{}", a.0)).map(|(_, r)| *r).expect("grid cell")
+        let id = format!("thumb:{}", a.0);
+        let rect = crate::control::widget_rect(&h.app, &id).expect("registered active grid cell");
+        let clip = crate::control::widget_rect(&h.app, "grid:scroll").expect("actual grid viewport");
+        let hit = crate::control::widget_hit(&h.app, &id).expect("real cell hit");
+        let interact = h.view.ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+        let visible = rect.intersect(clip).intersect(interact);
+        assert!(hit.enabled && visible.is_positive(), "active cell must really be on screen, not prefetched: {id} {rect:?} {clip:?}");
+        assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), visible.center()), "active cell owns a real onscreen hit");
+        // grid_scroll is the offset of the viewport used for this finished
+        // paint (not the desired scroll_to_rect target). Both rects must be
+        // compared in gallery content coordinates: Down follows the newly
+        // selected row into view, shifting its absolute screen rectangle.
+        let scroll = h.app.grid_scroll.expect("painted grid scroll");
+        assert!(scroll.is_finite() && scroll >= 0.0);
+        (rect.translate(egui::vec2(-clip.left(), scroll - clip.top())), rect, scroll)
     };
-    let top = rect(&h);
-    h.request("ui.key", json!({"key": "down"}), t);
+    let (top, top_screen, top_scroll) = painted_cell(&h);
+    let r = h.request("ui.key", json!({"key": "down"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    let below = rect(&h);
+    let (below, below_screen, below_scroll) = painted_cell(&h);
     let pos = {
         let a = h.app.session.selection.active;
         h.app.session.visible_cloned().iter().position(|x| Some(*x) == a)
     }
     .unwrap();
-    assert!(below.top() > top.bottom(), "the next row, at {pos}: {top:?} -> {below:?}");
+    assert!(
+        below.top() > top.bottom(),
+        "the next content row, at {pos}: {top:?} -> {below:?}; painted {top_screen:?} -> {below_screen:?}, scroll {top_scroll} -> {below_scroll}"
+    );
     assert!(below.left() < top.right() && below.right() > top.left(), "overlapping horizontally");
-    h.request("ui.key", json!({"key": "up"}), t);
+    let r = h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.active, Some(first), "back up");
-    h.request("ui.key", json!({"key": "up"}), t);
+    let (returned, _, _) = painted_cell(&h);
+    assert!((returned.min - top.min).length() <= 1.0 && (returned.max - top.max).length() <= 1.0, "same first content cell");
+    let r = h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.active, Some(first), "the top row stays put");
+    painted_cell(&h);
     // the filmstrip (one row): Down is the next photo
     h.request("ui.set", json!({"view": "detail"}), t);
     h.settle(SETTLE);

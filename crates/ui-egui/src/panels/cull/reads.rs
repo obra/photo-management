@@ -93,7 +93,7 @@ fn face_setup(app: &mut LightcraftApp, ui: &mut Ui) {
 
 /// There may be an apparent first place in a tie; only a clear comparable
 /// verdict earns the word Best. Never imply that a different staged photo won.
-fn clear_best(v: &Verdict) -> Option<usize> {
+pub(super) fn clear_best(v: &Verdict) -> Option<usize> {
     match (&v.best, v.reason) {
         (Best::Clear(i), Reason::Sharper { .. } | Reason::OthersHaveIssues { .. }) if *i < v.frames.len() => Some(*i),
         _ => None,

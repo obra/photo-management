@@ -162,8 +162,9 @@ impl VirtualGrid {
         let rail = Rect::from_min_max(pos2((full.right() - RAIL).max(full.left()), full.top()), full.max);
         let area = Rect::from_min_max(full.min, pos2(rail.left(), full.bottom()));
         let h = f64::from(area.height().max(1.0));
-        let width = (area.width() - 8.0).max(1.0);
-        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by };
+        let inset = super::gallery_inset(ui.ctx(), square);
+        let width = (area.width() - 2.0 * inset).max(1.0);
+        let key = LayoutKey { generation, width: width.to_bits(), target: target.to_bits(), square, date, by, inset: inset.to_bits() };
         let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
         let rebuild = self.sections.as_ref().is_none_or(|s| s.key != key);
         let mut sections = if rebuild {
@@ -826,6 +827,32 @@ mod tests {
         assert!((idle.1 - before.1).abs() <= 1.0, "anchor drifted on idle frames: {idle:?}");
     }
 
+    fn assert_review_grid_geometry(h: &Headless, view: ViewMode, before: Rect) {
+        let after = review_grid_clip(h);
+        if view == ViewMode::PhotoGrid {
+            // A compatible unfinished source Review now adds one real 82pt
+            // Resume row plus normal item spacing before the gallery. It may
+            // change only the top edge, not the width or bottom of the grid.
+            let delta = after.top() - before.top();
+            assert!((81.0..=88.0).contains(&delta), "one Resume row: {before:?} → {after:?}");
+            assert!((after.left() - before.left()).abs() <= 1.0 && (after.max - before.max).length() <= 1.0);
+            assert!(after.is_positive(), "the gallery must remain visible");
+            let hit = crate::control::widget_hit(&h.app, "grid:resume").expect("genuine compatible source Resume");
+            assert!(hit.enabled && hit.interact_rect.is_positive(), "Resume is a real enabled control");
+            assert!(
+                hit.interact_rect.left() >= before.left() - 1.0
+                    && hit.interact_rect.right() <= before.right() + 1.0
+                    && hit.interact_rect.top() >= before.top() - 1.0
+                    && hit.interact_rect.bottom() <= after.top() + 1.0,
+                "Resume must occupy only the new row and cannot overlap the gallery: {hit:?}"
+            );
+            assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "Resume is unclipped");
+        } else {
+            assert!(crate::control::widget_hit(&h.app, "grid:resume").is_none(), "SquareGrid has no Resume row");
+            assert!((after.min - before.min).length() <= 1.0 && (after.max - before.max).length() <= 1.0, "same window and grid geometry");
+        }
+    }
+
     fn virtual_review_round_trip(view: ViewMode, return_by_escape: bool) {
         use crate::state::Workstation;
         use lightcraft_catalog::{ColorLabel, Flag};
@@ -867,6 +894,7 @@ mod tests {
         scroll_review_grid_away(&mut h, t, view, active);
         let before = painted_review_anchor(&h, &ids);
         let clip_before = review_grid_clip(&h);
+        assert!(crate::control::widget_hit(&h.app, "grid:resume").is_none(), "no paused Review before the first entry");
         assert_eq!(h.app.session.selection, selection, "wheel must preserve the ordered selection and active ID");
         let marks = review_marks(&h);
         let library = h.app.run("library.state", json!({})).unwrap();
@@ -879,7 +907,7 @@ mod tests {
         assert_eq!(h.app.session.visible_shared().1.as_ref(), ids.as_ref());
         assert_review_run_and_library_state(&mut h, &library, &go);
         assert_eq!(review_marks(&h), marks, "navigation cannot change any physical flag, rating or label");
-        assert!((review_grid_clip(&h).size() - clip_before.size()).length() <= 1.0, "same window and grid geometry");
+        assert_review_grid_geometry(&h, view, clip_before);
         let after = painted_review_anchor(&h, &ids);
         assert_eq!(after.0, before.0, "return jumped from {before:?} to {after:?}, active={active:?}, view={view:?}");
         assert!((after.1 - before.1).abs() <= 1.0, "return displaced anchor {before:?} → {after:?}");

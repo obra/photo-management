@@ -62,19 +62,20 @@ pub(crate) fn role_size(role: craft::theme::TypeRole) -> Option<f32> {
 
 /// One current derived size set per context. Changes replace it rather than accumulating
 /// width/theme/scale entries, while an unchanged extent retains the SDK token-cache identity.
-fn shell_sizes(ctx: &egui::Context) -> Arc<craft::theme::AppSizes> {
+fn shell_sizes(ctx: &egui::Context, title_height: f32) -> Arc<craft::theme::AppSizes> {
     let extent = crate::panels::strip::shell_extent(ctx);
     let key = egui::Id::unique("lightcraft-shell-sizes");
     ctx.data_mut(|data| {
-        if let Some((previous, sizes)) = data.get_temp::<(f32, Arc<craft::theme::AppSizes>)>(key)
-            && previous == extent
+        if let Some((previous, sizes)) = data.get_temp::<((f32, f32), Arc<craft::theme::AppSizes>)>(key)
+            && previous == (extent, title_height)
         {
             return sizes;
         }
         let mut sizes = SIZES.as_ref().clone();
         sizes.all.insert("size.rail.width".into(), craft::theme::SizeValue::Number(extent));
+        sizes.all.insert("size.bar.title".into(), craft::theme::SizeValue::Number(title_height));
         let sizes = Arc::new(sizes);
-        data.insert_temp(key, (extent, Arc::clone(&sizes)));
+        data.insert_temp(key, ((extent, title_height), Arc::clone(&sizes)));
         sizes
     })
 }
@@ -88,7 +89,7 @@ pub(super) fn prepare(app: &LightcraftApp, ctx: &egui::Context) {
         Some(theme) => RootEnv::new().library_theme(theme),
         None => RootEnv::new(),
     };
-    root.sizes = shell_sizes(ctx);
+    root.sizes = shell_sizes(ctx, crate::panels::topbar::title_height(app, ctx));
     root.mode = if kind.is_dark() { craft::theme::ModeChoice::Dark } else { craft::theme::ModeChoice::Light };
     root.scale = Scale::new(ctx.zoom_factor());
     root.tab_toggles_chrome = false;
@@ -164,7 +165,11 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 return;
             }
             ui.set_style(host_style.clone());
-            let chrome = crate::theme::Tokens::get(ui.ctx()).chrome;
+            let chrome = if matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+                crate::theme::ShellPalette::current(ui.ctx()).chrome
+            } else {
+                crate::theme::Tokens::get(ui.ctx()).chrome
+            };
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| {
                 if app.ui.view == crate::state::ViewMode::Cull {
                     // Reserve inside the framework's actual body, not its
@@ -287,8 +292,8 @@ mod intrinsic_shell_tests {
     fn unchanged_intrinsic_extent_reuses_one_size_identity() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let a = shell_sizes(&ctx);
-        let b = shell_sizes(&ctx);
+        let a = shell_sizes(&ctx, crate::theme::SHELL_TITLE_HEIGHT);
+        let b = shell_sizes(&ctx, crate::theme::SHELL_TITLE_HEIGHT);
         assert!(Arc::ptr_eq(&a, &b));
     }
     fn capture_side(width: f32, scale: f32, zoom: f32, rtl: bool, adapted: bool) -> (egui::Rect, Vec<(String, egui::Rect, egui::Rect)>) {
@@ -300,7 +305,7 @@ mod intrinsic_shell_tests {
         for frame in 0..4 {
             app.install_framework(&view.ctx);
             let mut root = RootEnv::new();
-            root.sizes = if adapted { shell_sizes(&view.ctx) } else { Arc::clone(&SIZES) };
+            root.sizes = if adapted { shell_sizes(&view.ctx, crate::theme::SHELL_TITLE_HEIGHT) } else { Arc::clone(&SIZES) };
             root.scale = Scale::new(zoom);
             root.direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
             set_input(&view.ctx, FrameInput::new(root));
@@ -404,7 +409,7 @@ mod intrinsic_shell_tests {
             for frame in 0..4 {
                 app.install_framework(&view.ctx);
                 let mut root = RootEnv::new();
-                root.sizes = shell_sizes(&view.ctx);
+                root.sizes = shell_sizes(&view.ctx, crate::theme::SHELL_TITLE_HEIGHT);
                 root.scale = Scale::new(zoom);
                 root.direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
                 set_input(&view.ctx, FrameInput::new(root));
@@ -440,6 +445,60 @@ mod intrinsic_shell_tests {
             } else {
                 assert!(rects[0].center().x < rects[1].center().x);
             }
+        }
+        crate::i18n::set_language(previous);
+    }
+
+    #[test]
+    fn quiet_review_toolbar_long_labels_large_text_rtl_and_native_reserve() {
+        use crate::i18n::Locale;
+        let previous = crate::i18n::language();
+        crate::i18n::set_language(Locale::Fr);
+        for (width, zoom, native, rtl) in
+            [(1440.0, 1.25, false, false), (1025.0, 1.5, false, true), (1025.0, 1.5, true, false), (1025.0, 1.25, true, true)]
+        {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+            app.ui.language = Locale::Fr;
+            app.ui.view = crate::state::ViewMode::Cull;
+            app.native_menu = native;
+            app.integrated_titlebar = native;
+            let mut view = HeadlessView::new();
+            view.ctx.set_zoom_factor(zoom);
+            let mut regs = Vec::new();
+            for frame in 0..4 {
+                app.install_framework(&view.ctx);
+                let mut root = RootEnv::new();
+                root.sizes = shell_sizes(&view.ctx, crate::panels::topbar::title_height(&app, &view.ctx));
+                root.scale = Scale::new(zoom);
+                root.direction = if rtl { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
+                set_input(&view.ctx, FrameInput::new(root));
+                let raw = HeadlessView::raw_input(egui::vec2(width, 700.0), 1.0, frame as f64 / 60.0, vec![]);
+                view.run(raw, |ui| crate::panels::topbar::show(&mut app, ui));
+                regs = crate::widgets::take_registry(&view.ctx);
+            }
+            let names = ["lens:grid", "lens:cull", "workspace:develop", "archive:open", "review:finish"];
+            let mut rects = names
+                .iter()
+                .map(|id| regs.iter().find(|(key, _)| key == *id).unwrap_or_else(|| panic!("missing {id}, {width}, {zoom}, {native}, {rtl}")).1)
+                .collect::<Vec<_>>();
+            if !native {
+                rects.push(regs.iter().find(|(key, _)| key == "menu:all").expect("real menu overflow").1);
+            }
+            for (i, r) in rects.iter().enumerate() {
+                assert!(
+                    view.ctx.content_rect().contains_rect(*r) && r.width() >= 32.0 && r.height() >= 32.0,
+                    "{r:?} outside compact toolbar {width}/{zoom}"
+                );
+                if native {
+                    assert!(r.left() >= 78.0);
+                }
+                for b in &rects[i + 1..] {
+                    assert!(!r.intersect(*b).is_positive(), "overlap: {r:?}/{b:?}");
+                }
+            }
+            assert_eq!(rects[0].center().x > rects[1].center().x, rtl);
+            assert_eq!(regs.iter().any(|(key, _)| key == "menu:all"), !native);
+            assert!(!regs.iter().any(|(key, _)| key == "field:search" || key == "icon:import"));
         }
         crate::i18n::set_language(previous);
     }

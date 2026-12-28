@@ -144,8 +144,14 @@ fn the_message_wraps_in_a_narrow_grid() {
     let mut h = with_a_loop();
     let r = h.request("ui.resize", json!({"width": 900, "height": 700}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // Give this wrap test an explicitly narrow *body*, independent of the
+    // fresh sidebar default. The 224pt editorial rail leaves this same
+    // outer window 44pt more grid width than the old 268pt default.
+    let r = h.request("ui.set", json!({"leftPanel": true, "leftWidth": 360.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
     show(&mut h, 10);
     let canvas = h.app.canvas_rect.expect("the grid is drawn");
+    assert!(canvas.width() >= 360.0 && canvas.width() <= 560.0, "actually narrow gallery: {canvas:?}");
     let lines: Vec<(f32, usize, egui::Rect)> = h
         .view
         .painted_shapes()
@@ -159,5 +165,5 @@ fn the_message_wraps_in_a_narrow_grid() {
         .collect();
     let (_, rows, bounds) = lines.first().copied().expect("the body is painted");
     assert!(rows > 1, "the body is wider than the grid, so it takes more than one row");
-    assert!(bounds.left() >= canvas.left() && bounds.right() <= canvas.right(), "{bounds:?} stays inside {canvas:?}");
+    assert!(canvas.contains_rect(bounds), "{bounds:?} stays inside {canvas:?}");
 }

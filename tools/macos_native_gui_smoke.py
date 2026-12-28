@@ -26,7 +26,7 @@ import time
 
 LEGAL = {
     "ALPHA.txt", "ATTRIBUTION.md", "BUILD-SOURCE.txt", "ICON-LICENSE.txt",
-    "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "OFL-Inter.txt", "README.md",
+    "LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "OFL-Inter.txt", "OFL-NotoSerif.txt", "README.md",
 }
 CONTENTS = "Teststrip.app/Contents"
 EXECUTABLES = {f"{CONTENTS}/MacOS/Teststrip", f"{CONTENTS}/MacOS/teststrip-cli"}

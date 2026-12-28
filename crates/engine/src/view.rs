@@ -118,6 +118,9 @@ pub(crate) struct Account {
     pub rejected: usize,
     pub hidden: usize,
     pub companions: usize,
+    /// Distinct catalog file paths represented by the source and its folded companions.
+    /// Virtual copies of a path and demo scenes do not invent another original.
+    pub original_files: usize,
 }
 
 impl Account {
@@ -133,7 +136,7 @@ impl Account {
         serde_json::json!({
             "photos": self.photos, "stacks": self.stacks, "picked": self.picked, "rejected": self.rejected,
             "undecided": self.photos.saturating_sub(self.picked + self.rejected), "hiddenByFilters": self.hidden,
-            "companionsFolded": self.companions,
+            "companionsFolded": self.companions, "originalFiles": self.original_files,
             // The run module supplies this on integration; null is not a count.
             "skippedInRun": serde_json::Value::Null
         })

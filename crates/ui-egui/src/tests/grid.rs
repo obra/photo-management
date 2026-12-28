@@ -148,7 +148,7 @@ fn unloaded_thumbnails_show_their_selection() {
     h.step();
     h.request("engine.execute", json!({"command": "library.selectAll"}), T);
     h.settle(SETTLE);
-    let t = crate::theme::Tokens::get(&h.view.ctx);
+    let p = crate::theme::ShellPalette::current(&h.view.ctx);
     assert!(crate::theme::current(&h.view.ctx).is_some_and(|k| !k.is_dark()), "light theme");
     let active = h.app.session.selection.active.expect("active");
     let canvas = h.app.canvas_rect.expect("grid drawn");
@@ -176,12 +176,12 @@ fn unloaded_thumbnails_show_their_selection() {
         }
         let strokes = ring(*r);
         if id == active.0 {
-            assert_ne!(t.ring_active, egui::Color32::WHITE, "the light theme's ring must not vanish on its grid");
-            assert_eq!(strokes, vec![(3.0, t.ring_active), (1.0, t.ring_inner)], "photo {id}: active ring");
+            assert_ne!(p.accent, egui::Color32::WHITE, "the light theme's ring must not vanish on its grid");
+            assert_eq!(strokes, vec![(2.0, p.accent), (1.0, p.background)], "photo {id}: active ring");
             saw_active = true;
         } else {
             assert_eq!(strokes.iter().map(|(w, _)| *w).sum::<f32>(), 1.5, "photo {id}: selected ring {strokes:?}");
-            assert_eq!(strokes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), vec![t.ring_selected], "photo {id}");
+            assert_eq!(strokes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), vec![p.accent], "photo {id}");
         }
         checked += 1;
     }

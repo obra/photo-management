@@ -2973,7 +2973,7 @@ fn a_long_folder_name_never_runs_under_the_photo_count() {
     h.step();
     h.step();
     let (title, count) = (widget(&h, "grid:title"), widget(&h, "grid:count"));
-    assert!(title.right() + 8.0 <= count.left(), "title {title:?} vs count {count:?}");
+    assert!(title.right() + 8.0 <= count.left() || title.bottom() + 1.0 <= count.top(), "title {title:?} vs count {count:?}");
 }
 
 fn tooltip_shown(h: &Headless) -> bool {

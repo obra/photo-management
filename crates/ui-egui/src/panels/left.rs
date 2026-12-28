@@ -70,9 +70,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the drags of sections and albums are the framework's: the app's state follows them
     sections::adopt_drags(app, ui);
     // (the dock shows the panel edge to edge: the margin round the lists is the panel's own, inside its border)
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
+    let editorial = matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
+    if editorial {
+        ui.painter().rect_filled(ui.max_rect(), 0.0, palette.chrome);
+    }
     let frame = egui::Frame::NONE
-        .fill(t.chrome)
-        .stroke(egui::Stroke::new(1.0, t.divider))
+        .fill(if editorial { palette.chrome } else { t.chrome })
+        .stroke(egui::Stroke::new(1.0, if editorial { palette.divider } else { t.divider }))
         .inner_margin(egui::Margin::same(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular as i8));
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -109,6 +114,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 sources.push(SideRow::new("missing", "folder", crate::i18n::tr("Missing Photos")).count(Some(missing)));
             }
             sources.push(SideRow::new("recentlyDeleted", "trash", crate::i18n::tr("Recently Deleted")).count(Some(deleted)));
+            let library = app.ui.workstation() == crate::state::Workstation::Library;
+            if library {
+                // Existing real routes, not fabricated collections or counts.
+                sources.push(SideRow::new("people", "image", crate::i18n::tr("People")));
+                sources.push(SideRow::new("places", "image", crate::i18n::tr("Places")));
+            }
             let chosen = match src {
                 LibrarySource::All => Some("all"),
                 LibrarySource::RecentlyAdded => Some("recentlyAdded"),
@@ -119,6 +130,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 LibrarySource::RecentlyDeleted => Some("recentlyDeleted"),
                 _ => None,
             };
+            let chosen = match app.ui.view {
+                crate::state::ViewMode::People => Some("people"),
+                crate::state::ViewMode::Map => Some("places"),
+                _ => chosen,
+            };
             let spec = SideSpec::new("sources", crate::i18n::tr("Library"), app.ui.show_counts).flat().selected(chosen);
             let out = side_list(ui, spec, sources);
             if out.focused_key.is_some() {
@@ -126,7 +142,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             for event in out.events {
                 if let SideEvent::Activate(kind) = event {
-                    let _ = app.run("library.source", json!({"kind": kind}));
+                    let _ = match kind.as_str() {
+                        "people" => app.run("view.people", json!({})),
+                        "places" => app.run("view.map", json!({})),
+                        _ => app.run("library.source", json!({"kind": kind})),
+                    };
                 }
             }
             import_source_rows(app, ui);
@@ -179,7 +199,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let local = local_now(app, ui);
             let shown: Vec<SidebarSection> = app.ui.sidebar.shown().collect();
             let mut placed: Vec<PlacedSection> = Vec::with_capacity(shown.len());
+            let mut source_heading = false;
             for s in shown {
+                if editorial && s != SidebarSection::Albums && !source_heading {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr("Sources").to_uppercase()).color(palette.muted).size(11.0).strong());
+                    source_heading = true;
+                }
                 let at = match s {
                     SidebarSection::Albums => {
                         let rows = albums::root_count(app);

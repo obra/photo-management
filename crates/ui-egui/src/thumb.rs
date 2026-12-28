@@ -694,6 +694,34 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     let (n, collapsed) = (st.photos.len(), app.session.stack_collapsed(sid).unwrap_or(st.collapsed));
     let id = th.photo.id;
     let p = clipped(ui, th);
+    // The editorial contact sheet has one clear count chip in the outer
+    // corner. Retain the legacy left rail whenever another file/safety
+    // badge could need the right edge; the paired originals remain visible.
+    let editorial = th.surface == Surface::Grid
+        && !th.surround
+        && collapsed
+        && th.rect.width() >= 120.0
+        && th.photo.copy_name.is_none()
+        && th.photo.preview_only.is_none()
+        && th.failure.is_none()
+        && offline_original(app, th.photo).is_none()
+        && crate::panels::grid::exposure_label(&app.session.catalog, id).is_none();
+    if editorial {
+        let galley = p.layout_no_wrap(format!("{n} frames"), t.semibold(m.font), t.photo_mark);
+        let w = galley.size().x + 14.0;
+        let br = Rect::from_min_size(pos2(th.rect.right() - m.inset - w, th.rect.top() + m.inset), vec2(w, m.badge));
+        if th.rect.contains_rect(br) {
+            let resp = ui.interact(br, egui::Id::unique((th.surface, "stack-badge", id.0)), Sense::click()).on_hover_text(stack_tip(true));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {n} frames", stack_tip(true))));
+            register(ui, th.surface.widget(Mark::Stack, id), br);
+            p.rect_filled(br, 4.0, if resp.hovered() { t.shade(220) } else { t.shade(165) });
+            p.galley(br.center() - galley.size() / 2.0, galley, t.photo_mark);
+            if resp.clicked() && !resp.double_clicked() {
+                crate::panels::grid::toggle_stack(app, ui.ctx(), id);
+            }
+            return Some((br, resp));
+        }
+    }
     let count = p.layout_no_wrap(n.to_string(), t.semibold(m.font), t.photo_mark);
     let full = if collapsed { count.clone() } else { p.layout_no_wrap(format!("{}/{n}", pos + 1), t.semibold(m.font), t.photo_mark) };
     let (shape, w) = stack_layout(th.rect.width() - 2.0 * m.inset, full.size().x, count.size().x, &m);

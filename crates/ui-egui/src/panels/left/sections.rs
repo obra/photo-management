@@ -31,7 +31,9 @@ pub(super) fn section(
     let t = Tokens::get(ui.ctx());
     let edge = visible_right(ui).min(header.right());
     let y = header.top() - SECTION_GAP / 2.0;
-    ui.painter().hline(header.left() + 18.0..=(edge - 18.0).max(header.left() + 18.0), y, egui::Stroke::new(1.0, t.divider));
+    if app.ui.view != crate::state::ViewMode::PhotoGrid {
+        ui.painter().hline(header.left() + 18.0..=(edge - 18.0).max(header.left() + 18.0), y, egui::Stroke::new(1.0, t.divider));
+    }
     let show = egui::Id::unique("left-show-section");
     if let Some((asked, frame)) = ui.data(|d| d.get_temp::<(SidebarSection, u64)>(show))
         && asked == section
@@ -101,7 +103,8 @@ pub(super) fn pinned_header(app: &mut LightcraftApp, ui: &mut egui::Ui, placed: 
     let t = Tokens::get(ui.ctx());
     let view = ui.clip_rect();
     // over the rows scrolling beneath it
-    ui.painter().rect_filled(Rect::from_x_y_ranges(view.x_range(), r.y_range()), 0.0, t.chrome);
+    let chrome = if app.ui.view == crate::state::ViewMode::PhotoGrid { crate::theme::ShellPalette::current(ui.ctx()).chrome } else { t.chrome };
+    ui.painter().rect_filled(Rect::from_x_y_ranges(view.x_range(), r.y_range()), 0.0, chrome);
     ui.painter().hline(view.x_range(), r.bottom(), egui::Stroke::new(1.0, t.divider));
     if section_header(app, ui, p.section, r, p.rows, true).toggled {
         // folded from here: its own header comes into view, not whatever was below the section
@@ -253,7 +256,9 @@ pub fn section_drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// `pinned_header`). Dragged by its header, a section moves among the others.
 fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection, r: Rect, rows: usize, pinned: bool) -> HeaderOutcome {
     let id = section.id();
-    let title = crate::i18n::tr(section.title());
+    let editorial = app.ui.view == crate::state::ViewMode::PhotoGrid;
+    let title = crate::i18n::tr(if editorial && section == SidebarSection::Albums { "Collections" } else { section.title() });
+    let title = if editorial { title.to_uppercase() } else { title.to_owned() };
     let widget = if pinned { "sidebarSectionPinned" } else { "sidebarSection" };
     let button = header_button(app, section);
     // the list takes the header but for the room the button keeps at the visible edge
@@ -271,7 +276,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
         .no_icon()
         .strong()
         // Compact Title is the SDK’s closest semibold size to the old 13.5 pt section label.
-        .role(TypeRole::Title)
+        .role(if editorial { TypeRole::Caption } else { TypeRole::Title })
         .note(note)
         .group(open, format!("{widget}Chevron:{id}"))
         .unregistered();
@@ -531,10 +536,13 @@ fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (_, hr) = ui.allocate_space(vec2(ui.available_width(), TITLE_HEIGHT));
     let library = crate::panels::settings::open_library_name(app);
-    let mut row = SideRow::new("sidebarTitle", "folder", crate::i18n::tr("My Photos"))
+    let editorial = app.ui.view == crate::state::ViewMode::PhotoGrid;
+    let title = crate::i18n::tr(if editorial { "Library" } else { "My Photos" });
+    let title = if editorial { title.to_uppercase() } else { title.to_owned() };
+    let mut row = SideRow::new("sidebarTitle", "folder", title)
         .no_icon()
         .strong()
-        .role(TypeRole::Title)
+        .role(if editorial { TypeRole::Caption } else { TypeRole::Title })
         .unregistered()
         .detail(library.clone());
     if library.is_some()

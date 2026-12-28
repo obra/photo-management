@@ -175,3 +175,29 @@ fn a_folded_keyword_header_paints_its_full_four_digit_count() {
     let key = "sidebarSectionCount:keywords";
     painted_count_in_slot(&h, key, widget(&h, key), LONG);
 }
+
+#[test]
+fn fresh_library_disclosure_is_quiet_but_saved_open_state_survives_empty_startup() {
+    use crate::sidebar::{SidebarLayout, SidebarSection as S};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    assert_eq!(app.ui.sidebar, SidebarLayout::default());
+    crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+    for s in [S::Folders, S::Local, S::ByDate, S::Keywords] {
+        assert!(app.ui.sidebar.is_collapsed(s));
+    }
+    assert!(!app.ui.sidebar.is_collapsed(S::Albums));
+    app.ui.sidebar.toggle_collapsed(S::Folders);
+    let saved = app.ui.sidebar.clone();
+    crate::panels::empty_library::open_on_empty_library(&mut app);
+    assert_eq!(app.ui.sidebar, saved);
+}
+#[test]
+fn library_people_sidebar_row_runs_existing_view_command() {
+    let (mut h, _, _) = fixture(300.0);
+    let r = widget(&h, "source:people");
+    assert!(widget(&h, "panel:left_panel").contains(r.center()));
+    let reply = h.request("ui.clickWidget", json!({"id":"source:people"}), TIMEOUT);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.settle(TIMEOUT));
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::People);
+}

@@ -285,6 +285,12 @@ fn scope(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = p.get("scope").map(|v| serde_json::from_value::<Scope>(v.clone()).map_err(|_| bad("cull.scope", "unknown scope"))).transpose()?;
     let from_start =
         p.get("fromStart").map(|v| v.as_bool().ok_or_else(|| bad("cull.scope", "fromStart must be true or false"))).transpose()?.unwrap_or(false);
+    // Even choosing the same scope can reset its transient shown classes
+    // (NeverSeen) or restart the review. Treat each explicit scope request
+    // as a new presentation without changing legacy page semantics.
+    if let Some(cull) = &mut s.cull_run {
+        cull.clear_window_board();
+    }
     navigation(s, p, |r| {
         let scope = scope.unwrap_or_else(|| r.scope().next());
         if from_start { r.review(scope) } else { r.set_scope(scope) }
@@ -296,7 +302,7 @@ fn option(s: &mut Session, p: &Value) -> Result<Value> {
     let (auto, best, plain, observed) = (parse("autoAdvance")?, parse("landOnBest")?, parse("plain")?, parse("observedOnly")?);
     if let Some(r) = &mut s.cull_run {
         if let Some(v) = observed {
-            r.run.set_observed_only(v);
+            r.set_observed_only(v);
         }
         if let Some(v) = auto {
             r.run.set_auto_advance(v);
@@ -372,69 +378,186 @@ fn summary(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 fn board(s: &mut Session, p: &Value) -> Result<Value> {
-    context(s, p, "cull.board")?;
+    const C: &str = "cull.board";
+    context(s, p, C)?;
     s.sync_cull();
-    let Some(cull) = &mut s.cull_run else { return Err(bad("cull.board", "no cull run is open")) };
-    let rows =
-        p.get("rows").map(|v| v.as_u64().filter(|v| (1..=100).contains(v)).ok_or_else(|| bad("cull.board", "rows must be 1..100"))).transpose()?;
+    let generation = s.library_generation();
+    let Some(cull) = &mut s.cull_run else { return Err(bad(C, "no cull run is open")) };
+    if cull.window_board() {
+        return Err(bad(C, "continuous board is open; use cull.boardWindow"));
+    }
+    let rows = p.get("rows").map(|v| v.as_u64().filter(|v| (1..=100).contains(v)).ok_or_else(|| bad(C, "rows must be 1..100"))).transpose()?;
     let board = cull.board.get_or_insert_with(|| Board::open(&cull.run, rows.unwrap_or(10) as usize));
     if let Some(rows) = rows {
         board.set_rows_per_page(&cull.run, rows as usize);
     }
     if let Some(page) = p.get("page") {
-        let page = page.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad("cull.board", "invalid page"))?;
+        let page = page.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(C, "invalid page"))?;
         board.turn_to(&cull.run, page);
     }
     board.refresh(&cull.run);
-    board_state(cull)
+    board_state(cull, generation)
 }
-fn board_state(cull: &cull_run::CullRun) -> Result<Value> {
+
+/// A draft or exact row tuple may remain identical across a photo edit,
+/// but the pixels that licensed a decision did not. Retire both the row
+/// paint and its token before any command can reuse the old gesture.
+fn retire_stale_window_stamps(s: &mut Session) {
+    let stale = s.cull_run.as_ref().is_some_and(|cull| cull.stale_board_window_stamps(|id| s.cull_seen_stamp(id)));
+    if stale && let Some(cull) = &mut s.cull_run {
+        cull.invalidate_window_presentation();
+    }
+}
+
+fn board_window(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.boardWindow";
+    context(s, p, C)?;
+    let first = p.get("firstRow").map(|v| v.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(C, "invalid firstRow"))).transpose()?;
+    let count = p
+        .get("rows")
+        .map(|v| v.as_u64().filter(|v| (1..=100).contains(v)).map(|v| v as usize).ok_or_else(|| bad(C, "rows must be 1..100")))
+        .transpose()?;
+    s.sync_cull();
+    retire_stale_window_stamps(s);
+    let generation = s.library_generation();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "no cull run is open"))?;
+    let run = &cull.run;
+    if let Some(board) = cull.board.as_mut().filter(|board| board.window_matches(run)) {
+        let first = first.or_else(|| board.window_start()).unwrap_or(0);
+        let count = count.or_else(|| board.window_count()).unwrap_or(10);
+        if !board.set_window(&cull.run, first, count) {
+            return Err(bad(C, "firstRow is not in the frozen board"));
+        }
+    } else {
+        // Validate the requested window before replacing a legacy board or
+        // allocating fresh presentation authority. Opening alone sees no image.
+        let count = count.unwrap_or(10);
+        let mut board = Board::open_window(&cull.run, count);
+        if let Some(first) = first
+            && !board.set_window(&cull.run, first, count)
+        {
+            return Err(bad(C, "firstRow is not in the frozen board"));
+        }
+        cull.clear_board();
+        cull.board = Some(board);
+    }
+    board_state(cull, generation)
+}
+
+fn board_state(cull: &mut cull_run::CullRun, generation: u64) -> Result<Value> {
+    let token = cull.refresh_board_window_token()?;
     let board = cull.board.as_ref().ok_or_else(|| bad("cull.board", "board is not open"))?;
     let rows: Vec<Value> = board
         .rows()
         .iter()
-        .map(|r| json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen}))
+        .map(|r| {
+            if let Some(n) = r.oversized {
+                // Hidden is deliberately unknown: not every member was scanned.
+                json!({"stop":r.stop,"oversized":n,"frames":[],"hidden":null,"proposed":null,"keep":[],"chosen":false,"onScreen":false})
+            } else {
+                json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen})
+            }
+        })
         .collect();
-    Ok(json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows}))
+    Ok(if let Some(token) = token {
+        json!({"run":cull.serial,"libraryGeneration":generation,"firstRow":board.window_start(),"totalRows":board.stacks(),"window":token,"rows":rows})
+    } else {
+        json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows})
+    })
 }
-fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
-    let command = if only { "cull.boardKeepOnly" } else { "cull.boardToggle" };
+
+/// Refresh first: a stale token can never follow a change to row material,
+/// scope or partition. Even an explicitly metadata-only continuous client
+/// must echo the run, library and window. Legacy page clients retain their
+/// established parameter contract, but a stale continuous command cannot
+/// become a legacy action just because that board was replaced.
+fn board_context(s: &mut Session, p: &Value, command: &str) -> Result<bool> {
     context(s, p, command)?;
     s.sync_cull();
-    let id = p.get("photo").and_then(Value::as_u64).ok_or_else(|| bad(command, "supply a photo of this page"))?;
+    retire_stale_window_stamps(s);
+    let generation = s.library_generation();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad(command, "board is not open"))?;
+    board.refresh(&cull.run);
+    let token = cull.refresh_board_window_token()?;
+    if let Some(token) = token {
+        if p.get("run").and_then(Value::as_u64) != Some(cull.serial)
+            || p.get("libraryGeneration").and_then(Value::as_u64) != Some(generation)
+            || p.get("window").and_then(Value::as_u64) != Some(token)
+        {
+            return Err(bad(command, "the continuous board presentation changed"));
+        }
+        if cull.run.observed_only() && p.get("requireDecisionQuality").and_then(Value::as_bool) == Some(false) {
+            return Err(bad(command, "observed continuous boards require decision-quality frames"));
+        }
+        Ok(true)
+    } else if p.get("window").is_some() {
+        Err(bad(command, "the continuous board is no longer open"))
+    } else {
+        Ok(false)
+    }
+}
+
+fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
+    let command = if only { "cull.boardKeepOnly" } else { "cull.boardToggle" };
+    let continuous = board_context(s, p, command)?;
+    let id = p.get("photo").and_then(Value::as_u64).ok_or_else(|| bad(command, "supply a photo of this board view"))?;
     require_picture(s, p, id, command)?;
+    let generation = s.library_generation();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
     let board = cull.board.as_mut().ok_or_else(|| bad(command, "no review board is open"))?;
-    board.refresh(&cull.run);
     if !board.point_at(id) {
-        return Err(bad(command, "the photo is not on this board page"));
+        return Err(bad(command, "the photo is not on this board view"));
     }
-    if only {
-        board.keep_only(&cull.run);
-    } else {
-        board.toggle(&cull.run);
+    let applied = if only { board.keep_only(&cull.run).is_some() } else { board.toggle(&cull.run).is_some() };
+    if continuous && !applied {
+        return Err(bad(command, "board row has changed"));
     }
-    board_state(cull)
+    board_state(cull, generation)
 }
+
 fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.boardSeen";
-    context(s, p, C)?;
-    s.sync_cull();
+    let continuous = board_context(s, p, C)?;
     let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(C, "invalid stop"))?;
     let frames: Vec<u64> =
         serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the fully displayed frames"))?;
-    if quality_required(s, p, C)? && frames.iter().any(|id| !s.cull_seen_decision(PhotoId(*id))) {
-        return Err(bad(C, "a row frame has not been presented at decision quality"));
-    }
-    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "no cull run is open"))?;
-    let board = cull.board.as_mut().ok_or_else(|| bad(C, "board is not open"))?;
-    board.refresh(&cull.run);
-    if !board.rows().iter().any(|r| r.stop == stop && r.frames == frames) {
+    let row_is_current = s
+        .cull_run
+        .as_ref()
+        .and_then(|cull| cull.board.as_ref())
+        .is_some_and(|board| board.rows().iter().any(|r| r.oversized.is_none() && r.stop == stop && r.frames == frames));
+    if !row_is_current {
         return Err(bad(C, "board row has changed"));
     }
+    let quality = quality_required(s, p, C)?;
+    if quality && frames.len() > 2048 {
+        return Err(bad(C, "a row exceeds the bounded decision-quality acknowledgment capacity"));
+    }
+    let stamps = if quality {
+        frames
+            .iter()
+            .map(|key| {
+                let id = PhotoId(*key);
+                s.cull_seen_stamp(id).map(|stamp| (id, stamp)).ok_or_else(|| bad(C, "a row frame has not been presented at decision quality"))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let generation = s.library_generation();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "no cull run is open"))?;
+    let board = cull.board.as_mut().ok_or_else(|| bad(C, "board is not open"))?;
     board.on_screen(&mut cull.run, stop);
-    board_state(cull)
+    if continuous && !board.rows().iter().any(|row| row.stop == stop && row.on_screen) {
+        return Err(bad(C, "row presentation is no longer current"));
+    }
+    if continuous && quality {
+        cull.remember_board_window_stamps(&stamps);
+    }
+    board_state(cull, generation)
 }
+
 fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, commit: &mut lightcraft_cull::board::PageCommit) {
     // Board choices may include proposals and bracket defaults. Keep mixed
     // files independent here; a deliberately staged decision can unify them.
@@ -480,6 +603,9 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     let rows: Vec<RowChoice> = serde_json::from_value(p.get("rows").cloned().unwrap_or(Value::Null))
         .map_err(|_| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
     s.sync_cull();
+    if p.get("window").is_some() || s.cull_run.as_ref().is_some_and(cull_run::CullRun::window_board) {
+        return Err(bad("cull.boardCommit", "continuous boards apply one current row; use cull.boardCommitRow"));
+    }
     let quality = quality_required(s, p, "cull.boardCommit")?;
     s.end_interaction()?;
     let valid: std::collections::HashSet<_> = if quality {
@@ -525,12 +651,66 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
         board.committed(&mut cull.run, &commit);
     }
     s.remember_cull_cursor(cursor, changed);
-    let cull = s.cull_run.as_ref().ok_or_else(|| bad("cull.boardCommit", "board closed"))?;
-    let mut result = board_state(cull)?;
+    let generation = s.library_generation();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "board closed"))?;
+    let mut result = board_state(cull, generation)?;
     result["changed"] = json!(commit.marks().count());
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
 }
+/// Validate the precise row currently painted, not a fresh plan supplied
+/// by a caller. The same check runs again after end_interaction: completing
+/// an in-flight image edit can retire a stamp or alter the presentation.
+fn board_row_plan(s: &mut Session, p: &Value) -> Result<lightcraft_cull::board::PageCommit> {
+    const C: &str = "cull.boardCommitRow";
+    if !board_context(s, p, C)? {
+        return Err(bad(C, "no continuous board is open"));
+    }
+    let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(C, "invalid stop"))?;
+    let frames: Vec<u64> =
+        serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the displayed frames"))?;
+    let keep: Vec<u64> =
+        serde_json::from_value(p.get("keep").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the displayed keep IDs"))?;
+    let quality = quality_required(s, p, C)?;
+    let cull = s.cull_run.as_ref().ok_or_else(|| bad(C, "no cull run is open"))?;
+    let board = cull.board.as_ref().ok_or_else(|| bad(C, "board is not open"))?;
+    let row = board
+        .rows()
+        .iter()
+        .find(|row| row.stop == stop && row.on_screen && row.frames == frames && row.keep == keep)
+        .ok_or_else(|| bad(C, "the fully presented row or displayed keep has changed"))?;
+    if quality
+        && row.frames.iter().any(|key| {
+            let id = PhotoId(*key);
+            s.cull_seen_stamp(id).is_none_or(|stamp| cull.board_window_stamp(id) != Some(stamp))
+        })
+    {
+        return Err(bad(C, "a row frame is stale or was not presented in this window at decision quality"));
+    }
+    board.plan_visible_row(&cull.run, stop).ok_or_else(|| bad(C, "nothing in this visible row can be committed"))
+}
+
+fn board_commit_row(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cull.boardCommitRow";
+    board_row_plan(s, p)?;
+    s.end_interaction()?;
+    let mut commit = board_row_plan(s, p)?;
+    protect_board_companions(&s.catalog, &mut commit);
+    let cursor = s.cull_cursor();
+    let changed = s.cull_flags(commit.marks(), "Commit review row")?;
+    let generation = s.library_generation();
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "board closed"))?;
+    if let Some(board) = &mut cull.board {
+        board.committed_in_place(&mut cull.run, &commit);
+    }
+    s.remember_cull_cursor(cursor, changed);
+    let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "board closed"))?;
+    let mut result = board_state(cull, generation)?;
+    result["changed"] = json!(commit.marks().count());
+    result["leftAlone"] = json!(commit.left_alone);
+    Ok(result)
+}
+
 fn refresh_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.refreshStacks";
     context(s, p, C)?;
@@ -602,10 +782,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("cull.commit", "Commit stack", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, commit),
         cmd!(query "cull.scope","What to show",[],None,"{scope?,fromStart?:false}",has_run,scope),
         cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?,observedOnly?}",has_run,option),
-        cmd!(query "cull.board","Review board",[],None,"{page?,rows?}",has_run,board),
-        cmd!(query "cull.boardToggle","Toggle a board keep",[],None,"{photo,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,|s,p|board_choose(s,p,false)),
-        cmd!(query "cull.boardKeepOnly","Keep this board photo",[],None,"{photo,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,|s,p|board_choose(s,p,true)),
-        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,requireDecisionQuality?:false}",has_run,board_seen),
+        cmd!(query "cull.board","Review board (legacy pages)",[],None,"{page?,rows?}",has_run,board),
+        cmd!(query "cull.boardWindow","Continuous review board window",[],None,"{firstRow?,rows?:1..100,run?,libraryGeneration?} -> {firstRow,totalRows,window,run,libraryGeneration,rows}",has_run,board_window),
+        cmd!(query "cull.boardToggle","Toggle a board keep",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,|s,p|board_choose(s,p,false)),
+        cmd!(query "cull.boardKeepOnly","Keep this board photo",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,|s,p|board_choose(s,p,true)),
+        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,board_seen),
         cmd!(
             "cull.boardCommit",
             "Commit review board",
@@ -614,6 +795,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{rows:[{stop,keep}],run?,libraryGeneration?,requireDecisionQuality?:false}",
             has_run,
             board_commit
+        ),
+        cmd!(
+            "cull.boardCommitRow",
+            "Apply displayed review row in place",
+            [],
+            None,
+            "{stop,frames,keep,run,libraryGeneration,window,requireDecisionQuality?}",
+            has_run,
+            board_commit_row
         ),
         cmd!("cull.splitStack", "Split stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Break)),
         cmd!("cull.joinStack", "Join stack", [], None, "{photo?}", has_run, |s, p| hint(s, p, lightcraft_catalog::StopHint::Join)),

@@ -238,8 +238,17 @@ fn library_row_scope(ctx: &egui::Context) -> ThemeScope {
 /// Reuse the app’s light grid selection fill, with a slightly darker selected-hover state.
 /// Dark themes use quiet fills that still stand off the panel, and both families keep the SDK’s square shape.
 fn library_selection(kind: crate::theme::ThemeKind, t: &Tokens) -> (craft::theme::Rgba, craft::theme::Rgba, craft::theme::Rgba) {
-    let (selected, hover) = if kind.is_dark() { (t.cell_selected, t.inset) } else { (t.cell_selected, t.cell_selected.lerp_to_gamma(t.text, 0.06)) };
-    (selected.into(), hover.into(), t.text.into())
+    let p = crate::theme::ShellPalette::for_kind(kind);
+    let selected = p.selected;
+    let hover = selected.lerp_to_gamma(p.active, 0.04);
+    let ink = if craft::theme::contrast_ratio(p.active.into(), hover.into()) >= 4.5
+        && craft::theme::contrast_ratio(p.active.into(), selected.into()) >= 4.5
+    {
+        p.active
+    } else {
+        t.text
+    };
+    (selected.into(), hover.into(), ink.into())
 }
 
 #[cfg(test)]

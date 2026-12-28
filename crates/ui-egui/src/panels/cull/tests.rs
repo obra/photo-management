@@ -134,7 +134,7 @@ fn virtual_strip_window_stays_bounded_at_a_million_stops() {
 #[test]
 fn board_contact_sheets_do_not_expand_to_scroll_viewport() {
     // The geometry must come from genuine laid-out board rows, not a pure
-    // size estimate. Six three-frame fixture stacks fit on a real board page.
+    // size estimate. Six three-frame fixture stacks fit in the bounded initial board window.
     let lib = SyntheticLibrary::with_photos("cull-board-row-height", 18);
     let mut app = lib.app();
     let mut ids = app.session.visible_cloned();
@@ -189,6 +189,355 @@ fn board_contact_sheets_do_not_expand_to_scroll_viewport() {
     assert!(compact.windows(2).all(|pair| pair[1] - pair[0] <= 300.0), "compact rows must not grow to viewport height: {compact:?}");
     assert!(h.app.cull_view.board["rows"].as_array().unwrap().iter().all(|row| row["onScreen"] == false));
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn oversized_board_row_has_only_explicit_stage_navigation() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let lib = SyntheticLibrary::with_photos("cull-board-oversized", 2);
+    let mut app = lib.app();
+    let small = app.session.visible_cloned();
+    let mut large = Vec::new();
+    for n in 0..257 {
+        let id = app.session.catalog.alloc_photo_id();
+        let name = format!("large-{n:04}.jpg");
+        let when = "2026-06-01T12:00:00";
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, &name, "JPEG", 40, 30, when);
+        p.captured = Some(when.into());
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        large.push(id);
+    }
+    app.run("stack.group", json!({"ids":small,"top":small[0],"collapsed":false})).unwrap();
+    app.run("stack.group", json!({"ids":large,"top":large[0],"collapsed":false})).unwrap();
+    let giant_stop = app.session.catalog.stops().stop_of(large[0].0).unwrap() as u32;
+    let all = large.iter().chain(small.iter()).copied().collect::<Vec<_>>();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":all})).unwrap();
+    key(&mut h, "Enter");
+    h.app.run("cull.go", json!({"stop":giant_stop})).unwrap();
+    key(&mut h, "R");
+    let open = format!("cull:board:open:{giant_stop}");
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, &open).is_some_and(|hit| hit.enabled)));
+    let row = h.app.cull_view.board["rows"].as_array().unwrap().iter().find(|r| r["stop"] == giant_stop).unwrap();
+    assert_eq!(row["oversized"], large.len());
+    assert_eq!(row["frames"], json!([]));
+    assert!(!row["onScreen"].as_bool().unwrap());
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:apply:{giant_stop}")).is_none());
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{giant_stop}:{}", large[0].0)).is_none());
+    // The Board header must not re-clone the giant staged stack's frames or decision plan.
+    let snapshot = super::snapshot(&h.app).unwrap();
+    assert!(snapshot.frames.is_empty());
+    assert!(snapshot.keep_scope.is_none());
+    key(&mut h, "1");
+    key(&mut h, "Space");
+    key(&mut h, "Enter");
+    assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    let reply = h.request("ui.clickWidget", json!({"id":open}), TIMEOUT);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Stage));
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().place().stop, giant_stop);
+    let stage = super::snapshot(&h.app).unwrap();
+    assert_eq!(stage.frames.len(), large.len(), "Stage is still the full explicit review");
+    assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    // A new restricted run may contain only two frames of this huge stack.
+    // Its tiny actual row stays eligible; the stale Stage plan must not
+    // re-materialize the 255 outside members for every Board header paint.
+    h.app.run("view.cull", json!({"ids":[large[0],large[1]],"restart":true})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.len() == 1)));
+    let row = &h.app.cull_view.board["rows"][0];
+    assert_eq!(row["frames"], json!([large[0].0, large[1].0]));
+    assert_eq!(row["hidden"], 255);
+    assert!(row["oversized"].is_null());
+    let snapshot = super::snapshot(&h.app).unwrap();
+    assert!(snapshot.frames.is_empty());
+    assert!(snapshot.keep_scope.is_none());
+    assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+#[test]
+fn board_pointer_gesture_and_return_same_batch_cannot_commit_yesterdays_row() {
+    let lib = SyntheticLibrary::with_photos("cull-board-mixed-pointer-return", 6);
+    let mut app = lib.on_disk_app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for group in ids.chunks(2) {
+        app.run("stack.group", json!({"ids":group,"top":group[0],"collapsed":false})).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    let frames = |h: &Headless, stop| {
+        h.app.cull_view.board["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["stop"] == stop))
+            .and_then(|row| row["frames"].as_array())
+            .map(|ids| ids.iter().map(|id| id.as_u64().unwrap()).collect::<Vec<_>>())
+    };
+    assert!(h.step_until(TIMEOUT, |h| [0, 1].into_iter().all(|stop| {
+        h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row["stop"] == stop && row["onScreen"] == true))
+    })));
+    key(&mut h, "2");
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "cull:board:apply:0").is_some_and(|hit| hit.enabled)));
+    let row0 = frames(&h, 0).unwrap();
+    let row1 = frames(&h, 1).unwrap();
+    let id = format!("cull:board:1:{}", row1[1]);
+    let at = crate::control::widget_rect(&h.app, &id).expect("second row real tile").center();
+    assert!(crate::control::widget_hit(&h.app, &id).is_some_and(|hit| hit.enabled && hit.interact_rect.contains(at)));
+    let m = egui::Modifiers::NONE;
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: m };
+    let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: Some(egui::Key::Enter), pressed, repeat: false, modifiers: m };
+    h.events.extend([egui::Event::PointerMoved(at), button(true), enter(true)]);
+    h.step();
+    let open = |h: &Headless| ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    assert!(open(&h), "keyboard processed before the pointer must not apply the old row");
+    h.events.extend([enter(false), button(false)]);
+    h.step();
+    assert!(open(&h), "pointer selection is only a draft");
+    assert_eq!(h.app.cull_view.board_cursor.0, 1, "real pointer selects the new row");
+    // A fresh explicit keyboard choice and subsequent Return after paint
+    // is still a valid gesture on the newly focused row.
+    key(&mut h, "2");
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "cull:board:apply:1").is_some_and(|hit| hit.enabled)));
+    key(&mut h, "Enter");
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row1[1])).unwrap().flag, Flag::Pick);
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row1[0])).unwrap().flag, Flag::Reject);
+    let outside = |h: &Headless| ids.iter().filter(|id| !row1.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    assert!(outside(&h));
+    assert!(row0.iter().all(|id| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().flag == Flag::None));
+    // Separate real pointer-only Apply remains enabled by prior completed
+    // paint; the mixed-event guard must not invalidate all pointer proof.
+    key(&mut h, "Backspace");
+    assert!(h.step_until(TIMEOUT, open));
+    assert!(h.step_until(TIMEOUT, |h| {
+        h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.iter().any(|row| row["stop"] == 1 && row["onScreen"] == true))
+    }));
+    key(&mut h, "2");
+    assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "cull:board:apply:1").is_some_and(|hit| hit.enabled)));
+    let reply = h.request("ui.clickWidget", json!({"id":"cull:board:apply:1"}), TIMEOUT);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row1[1])).unwrap().flag == Flag::Pick));
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row1[0])).unwrap().flag, Flag::Reject);
+    assert!(outside(&h));
+}
+
+#[test]
+fn continuous_board_accesskit_uses_absolute_positions_and_stable_exact_focus() {
+    use egui::accesskit::{Action, Role};
+    let lib = SyntheticLibrary::with_photos("board-accessible-absolute-focus", 26);
+    let mut app = lib.on_disk_app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for group in ids.chunks(2) {
+        app.run("stack.group", json!({"ids":group,"top":group[0],"collapsed":false})).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids,"name":"Thirteen authored stacks"})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    let row = |h: &Headless, stop: u32| h.app.cull_view.board["rows"].as_array()?.iter().find(|row| row["stop"] == stop).cloned();
+    let frames = |h: &Headless, stop| row(h, stop).unwrap()["frames"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect::<Vec<_>>();
+    let painted = |h: &Headless, stop| row(h, stop).is_some_and(|row| row["onScreen"] == true);
+    let all_open = |h: &Headless| ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    assert!(h.step_until(TIMEOUT, |h| painted(h, 0)));
+    assert_eq!(h.app.cull_view.board["totalRows"], 13);
+    for _ in 0..6 {
+        key(&mut h, "Down");
+    }
+    key(&mut h, "Up");
+    assert!(h.step_until(TIMEOUT, |h| painted(h, 5) && painted(h, 6)));
+    assert_eq!(h.app.cull_view.board_cursor.0, 5);
+    key(&mut h, "2");
+    let ready = |h: &Headless, stop| crate::control::widget_hit(&h.app, &format!("cull:board:apply:{stop}")).is_some_and(|hit| hit.enabled);
+    assert!(h.step_until(TIMEOUT, |h| ready(h, 5)));
+    let row5 = frames(&h, 5);
+    let row6 = frames(&h, 6);
+    let fifth_name = format!("cull:board:5:{}", row5[1]);
+    let old_keep = row(&h, 6).unwrap()["keep"].as_array().unwrap().clone();
+    let f = row6.iter().position(|id| !old_keep.contains(&json!(id))).expect("one frame not yet chosen");
+    let sixth_name = format!("cull:board:6:{}", row6[f]);
+    let check_item = |h: &Headless, name: &str, ordinal: usize, photo: u64| {
+        let (id, node) = access_node(h, name);
+        let full = format!("Review stack {ordinal} of 13");
+        assert_eq!(node.role(), Role::ListItem);
+        assert!(
+            node.label().is_some_and(|label| {
+                label.contains(&full) && label.contains(&h.app.session.catalog.photo(lightcraft_catalog::PhotoId(photo)).unwrap().file_name)
+            }),
+            "{node:?}"
+        );
+        assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        assert_eq!(
+            tree.update().nodes.iter().filter(|(_, n)| n.role() == Role::Group && n.label() == Some(full.as_str())).count(),
+            1,
+            "one actual accessible card group for the logical row"
+        );
+        id
+    };
+    let check_apply = |h: &Headless, stop: u32, ordinal: usize| {
+        let (id, node) = access_node(h, &format!("cull:board:apply:{stop}"));
+        assert_eq!(node.role(), Role::Button);
+        assert!(node.label().is_some_and(|label| label.contains(&format!("Review stack {ordinal} of 13"))));
+        id
+    };
+    let tile5 = check_item(&h, &fifth_name, 6, row5[1]);
+    let tile6 = check_item(&h, &sixth_name, 7, row6[f]);
+    let apply5 = check_apply(&h, 5, 6);
+    let apply6 = check_apply(&h, 6, 7);
+    assert_ne!(tile5, tile6);
+    assert_ne!(apply5, apply6);
+    assert!(!h.painted_text().iter().any(|s| s.contains("Review stack 6 of 13") || s.contains("Review stack 7 of 13")));
+
+    // Native focus is not the Board keyboard cursor. Enter on the actual
+    // focused tile must choose that tile as a draft, not apply yesterday's
+    // still-ready row 5 before egui handles the real focused control.
+    access_action(&mut h, Action::Focus, tile6);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, tile6);
+    key(&mut h, "Enter");
+    assert!(all_open(&h), "native Enter cannot commit the old logical cursor");
+    assert_eq!(h.app.cull_view.board_cursor, (6, f));
+    assert!(row(&h, 6).unwrap()["keep"].as_array().unwrap().contains(&json!(row6[f])));
+
+    // An old node id must not be recycled to the same slot in another window.
+    let at = crate::control::widget_rect(&h.app, "cull:board:scroll").unwrap().center();
+    let input = |h: &mut Headless, method: &str, args: serde_json::Value| {
+        let r = h.request(method, args, TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    input(&mut h, "ui.move", json!({"x":at.x,"y":at.y}));
+    input(&mut h, "ui.scroll", json!({"dy":-4000.0,"source":"trackpad"}));
+    assert!(h.step_until(TIMEOUT, |h| painted(h, 12)));
+    let tail = frames(&h, 12);
+    let tail_id = check_item(&h, &format!("cull:board:12:{}", tail[0]), 13, tail[0]);
+    let tail_apply = check_apply(&h, 12, 13);
+    assert!(![tile5, tile6, apply5, apply6].contains(&tail_id));
+    assert!(![tile5, tile6, apply5, apply6].contains(&tail_apply));
+    assert!(crate::control::widget_hit(&h.app, &sixth_name).is_none());
+    let tail_keep = row(&h, 12).unwrap()["keep"].clone();
+    access_action(&mut h, Action::Click, tile6);
+    access_action(&mut h, Action::Click, apply6);
+    assert!(all_open(&h));
+    assert_eq!(row(&h, 12).unwrap()["keep"], tail_keep);
+
+    // Real wheel return, not a page command. Both absolute names and ids
+    // follow the same photos even though they occupy different window slots.
+    input(&mut h, "ui.scroll", json!({"dy":4000.0,"source":"trackpad"}));
+    assert!(h.step_until(TIMEOUT, |h| painted(h, 0)));
+    input(&mut h, "ui.scroll", json!({"dy":-1260.0,"source":"trackpad"}));
+    assert!(h.step_until(TIMEOUT, |h| painted(h, 5) && painted(h, 6)));
+    assert_eq!(check_item(&h, &fifth_name, 6, row5[1]), tile5);
+    assert_eq!(check_item(&h, &sixth_name, 7, row6[f]), tile6);
+    assert_eq!(check_apply(&h, 5, 6), apply5);
+    assert_eq!(check_apply(&h, 6, 7), apply6);
+    assert!(all_open(&h));
+    let keep = row(&h, 6).unwrap()["keep"].as_array().unwrap().clone();
+    if keep.contains(&json!(row6[1 - f])) {
+        let (other, _) = access_node(&h, &format!("cull:board:6:{}", row6[1 - f]));
+        access_action(&mut h, Action::Click, other);
+    }
+    assert!(h.step_until(TIMEOUT, |h| ready(h, 6)));
+    assert_eq!(row(&h, 6).unwrap()["keep"], json!([row6[f]]));
+    access_action(&mut h, Action::Focus, apply6);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, apply6);
+    access_action(&mut h, Action::Click, apply6);
+    assert!(h.step_until(TIMEOUT, |h| { h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[f])).unwrap().flag == Flag::Pick }));
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(row6[1 - f])).unwrap().flag, Flag::Reject);
+    assert!(ids.iter().filter(|id| !row6.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    key(&mut h, "Backspace");
+    assert!(h.step_until(TIMEOUT, all_open));
+}
+
+#[test]
+fn actual_continuous_board_scroll_preserves_draft_and_only_applies_a_fully_visible_exact_row() {
+    let lib = SyntheticLibrary::with_photos("cull-continuous-wheel", 24);
+    let mut app = lib.on_disk_app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    for group in ids.chunks(2) {
+        app.run("stack.group", json!({"ids":group,"top":group[0],"collapsed":false})).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":ids,"name":"Twelve authored stacks"})).unwrap();
+    key(&mut h, "Enter");
+    key(&mut h, "R");
+    let row0 = |h: &Headless| h.app.cull_view.board["rows"].as_array().into_iter().flatten().find(|row| row["stop"] == 0).cloned();
+    let wait_row0 = |h: &mut Headless| {
+        assert!(h.step_until(TIMEOUT, |h| row0(h).is_some_and(|row| row["onScreen"] == true)));
+    };
+    wait_row0(&mut h);
+    let first = h.app.cull_view.board.clone();
+    assert_eq!(first["totalRows"], 12);
+    assert_eq!(first["firstRow"], 0);
+    assert!(first["page"].is_null() && first["pages"].is_null());
+    assert!(first["rows"].as_array().unwrap().len() <= 8);
+    for id in ["cull:board:next", "cull:board:previous", "cull:board:commit"] {
+        assert!(crate::control::widget_hit(&h.app, id).is_none(), "{id} is legacy paging");
+    }
+    let state_before = h.app.run("cull.state", json!({})).unwrap();
+    let frames = row0(&h).unwrap()["frames"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(frames.len(), 2);
+    // Real keyboard selects the second frame. No mark before an explicit
+    // exact-row gesture, and no carried proof from the prior displayed keep.
+    key(&mut h, "2");
+    wait_row0(&mut h);
+    assert_eq!(row0(&h).unwrap()["keep"], json!([frames[1]]));
+    let ready = |h: &Headless| crate::control::widget_hit(&h.app, "cull:board:apply:0").is_some_and(|hit| hit.enabled);
+    assert!(h.step_until(TIMEOUT, ready));
+    let view = crate::control::widget_rect(&h.app, "cull:board:scroll").expect("real continuous viewport");
+    let at = view.center();
+    let input = |h: &mut Headless, method: &str, args: serde_json::Value| {
+        let r = h.request(method, args, TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    input(&mut h, "ui.move", json!({"x":at.x,"y":at.y}));
+    let all_open = |h: &Headless| ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None);
+    // A fractional scroll clips the top row but can leave the same engine
+    // window/tuple. The current *paint*, not remembered onScreen, controls Apply.
+    input(&mut h, "ui.scroll", json!({"dy":-110.0,"source":"trackpad"}));
+    assert!(h.step_until(TIMEOUT, |h| !ready(h)));
+    key(&mut h, "Enter");
+    assert!(all_open(&h));
+    // Crossing the old six-row boundary requires no next-page control.
+    input(&mut h, "ui.scroll", json!({"dy":-1800.0,"source":"trackpad"}));
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["firstRow"].as_u64().is_some_and(|x| x >= 6)));
+    assert!(!ready(&h));
+    assert!(h.app.cull_view.board["rows"].as_array().unwrap().len() <= 8);
+    key(&mut h, "Enter");
+    assert!(all_open(&h), "offscreen focused row is not a decision");
+    // Real wheel back, not navigation through an engine page. Exact draft returns.
+    input(&mut h, "ui.scroll", json!({"dy":4000.0,"source":"trackpad"}));
+    wait_row0(&mut h);
+    assert!(h.step_until(TIMEOUT, ready));
+    assert_ne!(h.app.cull_view.board["window"], first["window"]);
+    assert_eq!(row0(&h).unwrap()["keep"], json!([frames[1]]));
+    assert!(all_open(&h));
+    input(&mut h, "ui.clickWidget", json!({"id":"cull:board:apply:0"}));
+    assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[1])).unwrap().flag == Flag::Pick));
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(frames[0])).unwrap().flag, Flag::Reject);
+    assert!(ids.iter().filter(|id| !frames.contains(&id.0)).all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    assert_eq!(h.app.cull_view.mode, Mode::Board);
+    assert_eq!(h.app.cull_view.board["firstRow"], 0);
+    key(&mut h, "Backspace");
+    assert!(h.step_until(TIMEOUT, all_open));
+    assert_eq!(h.app.cull_view.mode, Mode::Board, "Undo must not return to Stage");
+    assert_eq!(h.app.cull_view.board["firstRow"], 0);
+    let state_after = h.app.run("cull.state", json!({})).unwrap();
+    for name in ["run", "photo", "place", "scope", "shown"] {
+        assert_eq!(state_before[name], state_after[name]);
+    }
+    // Keyboard navigation can go beyond the former page without changing
+    // flags or sending a stale row Apply. Actual visible row follows focus.
+    for _ in 0..7 {
+        key(&mut h, "Down");
+    }
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["firstRow"].as_u64().is_some_and(|x| x > 0)));
+    assert!(all_open(&h));
 }
 
 #[test]
@@ -563,7 +912,7 @@ fn cull_accesskit_controls_and_decided_context_are_real_and_safe() {
         assert!(node.label().is_some_and(|s| s.contains(file) && s.contains(expected)), "{node:?}");
     }
     assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{stop}:{}", ids[4].0)).is_none());
-    let (_, commit) = access_node(&h, "cull:board:commit");
+    let (_, commit) = access_node(&h, &format!("cull:board:apply:{stop}"));
     assert_eq!(commit.role(), Role::Button);
     assert!(commit.is_disabled(), "unread board row cannot commit");
     assert_eq!(
@@ -613,8 +962,10 @@ fn dock_control_rect(h: &Headless, name: &str) -> egui::Rect {
     let rect = crate::control::widget_rect(&h.app, name).unwrap_or_else(|| panic!("missing {name}"));
     let hit = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing real {name} response"));
     let stage = h.app.canvas_rect.expect("actual reserved stage");
+    let header = h.size.x >= 1320.0 && h.size.y >= 840.0 && (name.starts_with("cull:stop:") || name == "cull:more");
+    let region = if header { rect.bottom() <= stage.top() + 1.0 } else { rect.top() >= stage.bottom() };
     assert!(
-        rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && rect.top() >= stage.bottom() && rect.bottom() <= h.size.y,
+        rect.is_positive() && rect.left() >= 0.0 && rect.right() <= h.size.x && region && rect.bottom() <= h.size.y,
         "{name}: {rect:?} stage {stage:?}"
     );
     assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "disabled or clipped {name}: {rect:?}, {:?}", hit.interact_rect);
@@ -730,10 +1081,16 @@ fn assert_compact_stop_navigation(one: &Headless) {
     }
     let stop = dock_control_rect(one, "cull:stop:1");
     let scope = dock_control_rect(one, "cull:scope");
-    assert!(
-        stop.height() < 44.0 && (stop.center().y - scope.center().y).abs() <= 10.0,
-        "single stop must be a compact navigator in the progress row: {stop:?}, {scope:?}"
-    );
+    assert!(stop.height() < 44.0);
+    if one.size.x >= 1320.0 && one.size.y >= 840.0 {
+        let keep = dock_control_rect(one, "cull:keep");
+        assert!(
+            scope.left() < one.size.x / 4.0 && (stop.center().y - 79.0).abs() <= 4.0 && stop.bottom() < keep.top() && scope.bottom() < keep.top(),
+            "wide group landing belongs in the header and scope in the left contact matte"
+        );
+    } else {
+        assert!((stop.center().y - scope.center().y).abs() <= 10.0, "compact single stop navigator stays in the progress row: {stop:?}, {scope:?}");
+    }
     let (_, selected) = access_node(one, "cull:stop:1");
     assert_eq!(selected.role(), Role::ListItem);
     assert_eq!(selected.is_selected(), Some(true));
@@ -1305,18 +1662,23 @@ fn inferred_cull_discloses_actual_reject_scope_at_desktop_widths() {
         }
         let text = h.painted_text();
         assert!(text.iter().any(|s| s == "Inferred time group"), "{text:?}");
-        assert!(text.iter().any(|s| s.contains("Keep + reject 4")), "{text:?}");
+        let wide = w >= 1320.0 && height >= 840.0;
+        if wide {
+            assert!(text.iter().any(|s| s == "Keep this + reject 4"), "{text:?}");
+        } else {
+            assert!(text.iter().any(|s| s.contains("Keep + reject 4")), "{text:?}");
+        }
         access_text(&h, "not a verified shutter burst");
         let (_, keep) = access_node(&h, "cull:keep");
         let label = keep.label().unwrap_or("");
         assert!(label.contains("previously rejected") && label.contains("reject 4 other shown undecided exposures"), "{label}");
         assert!(keep.supports_action(egui::accesskit::Action::Focus) && keep.supports_action(egui::accesskit::Action::Click));
         for widget in ["cull:keep", "cull:skip", "cull:more"] {
-            let rect = crate::control::widget_rect(&h.app, widget).unwrap();
-            assert!(
-                rect.is_positive() && rect.right() <= w && rect.bottom() <= height && rect.top() >= h.app.canvas_rect.unwrap().bottom(),
-                "{widget} {rect:?}"
-            );
+            // Validates the real enabled and unclipped hit response. Only
+            // More's wide mock location changed, into the header rather than
+            // the footer; both placements must remain outside the canvas.
+            let rect = dock_control_rect(&h, widget);
+            assert!(rect.is_positive() && rect.right() <= w && rect.bottom() <= height, "{widget} {rect:?}");
         }
     }
     assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT)["ok"], true);

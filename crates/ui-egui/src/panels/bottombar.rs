@@ -41,9 +41,14 @@ const ZOOM_MENU: &[(&str, Zoom)] = &[
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let chrome = if matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
+        crate::theme::ShellPalette::current(ui.ctx()).chrome
+    } else {
+        t.chrome
+    };
     egui::Panel::bottom("bottom_bar")
         .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
+        .frame(egui::Frame::NONE.fill(chrome).inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, 0)))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();
@@ -107,6 +112,48 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 .right();
             centre(app, ui, full, left_end + 12.0, right_start - 12.0);
         });
+}
+
+/// Ribbon width/height precondition shared with the gallery allocation. In
+/// compact panes the legacy controls remain visible. This checks the actual
+/// center dock room, not the whole window.
+pub(crate) fn library_uses_ribbon_controls(app: &LightcraftApp, ui: &egui::Ui) -> bool {
+    crate::panels::topbar::library_reference(app, ui.ctx()) && ui.available_width() >= 640.0 && ui.available_height() >= 440.0
+}
+
+/// Right-hand ribbon controls: actual view/sort menu, live thumbnail size
+/// slider and an explicit reveal of the full existing Library controls.
+/// Both standard menu and keyboard routes remain available.
+pub(crate) fn library_ribbon_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) {
+    if !crate::panels::topbar::library_reference(app, ui.ctx()) || room.width() < 180.0 {
+        return;
+    }
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .scope_id(ui.scope_id().with("library-ribbon-controls"))
+            .max_rect(room)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row.set_clip_rect(ui.clip_rect().intersect(room));
+    row.spacing_mut().item_spacing.x = 4.0;
+    crate::widgets::announce_region_at(&row, egui::accesskit::Role::Toolbar, crate::i18n::tr("Library view controls"), room);
+    let tools = icon_button(
+        &mut row,
+        "libraryControls",
+        Icon::More,
+        vec2(32.0, 32.0),
+        false,
+        crate::menus::ui_enabled(app, "view.libraryControls"),
+        "Show extra Library controls",
+    );
+    if tools.clicked() {
+        let _ = app.run("view.libraryControls", json!({}));
+        row.ctx().request_repaint();
+    }
+    thumbnail_slider(app, &mut row);
+    let view = icon_button(&mut row, "viewOptions", Icon::GridPhoto, vec2(32.0, 32.0), false, true, "View");
+    let enabled = row.is_enabled();
+    view_menu(app, &mut row, &view.response, false, enabled);
 }
 
 fn second_window_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
@@ -390,27 +437,30 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             }
         }
     } else {
-        // thumbnail size slider
-        let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
-        let (rect, _) = child.allocate_exact_size(vec2(110.0, 20.0), egui::Sense::hover());
-        let mut size = f64::from(app.ui.thumb_size);
-        // The framework slider is the screen readers' slider with its value and range, which Increment /
-        // Decrement and the arrow keys move one step.
-        let shown = Slider::new(Bind::bound(&mut size), f64::from(min)..=f64::from(max))
-            .id_salt("thumb-size")
-            .label(crate::i18n::tr("Thumbnail size"))
-            // a key or a screen reader's nudge moves one step from the current size, not to a grid anchored at the minimum
-            .key_policy(craft::ui::runtime::keys::ScalarKeyPolicy::new(f64::from(crate::state::THUMB_SIZE_STEP)))
-            .wheel_step(f64::from(crate::state::THUMB_SIZE_STEP))
-            .show_at(&mut child, rect);
-        if !measuring(&child) {
-            crate::widgets::register_response("slider:thumbSize", rect, &shown.response);
-            if child.is_enabled() && size as f32 != app.ui.thumb_size {
-                app.ui.thumb_size = (size as f32).clamp(min, max);
-            }
-        }
+        thumbnail_slider(app, &mut child);
     }
     if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }
+}
+
+fn thumbnail_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
+    let (rect, _) = ui.allocate_exact_size(vec2(110.0, 20.0), egui::Sense::hover());
+    let mut size = f64::from(app.ui.thumb_size);
+    // The framework slider is the screen readers' slider with its value and range, which Increment /
+    // Decrement and the arrow keys move one step.
+    let shown = Slider::new(Bind::bound(&mut size), f64::from(min)..=f64::from(max))
+        .id_salt("thumb-size")
+        .label(crate::i18n::tr("Thumbnail size"))
+        // a key or a screen reader's nudge moves one step from the current size, not to a grid anchored at the minimum
+        .key_policy(craft::ui::runtime::keys::ScalarKeyPolicy::new(f64::from(crate::state::THUMB_SIZE_STEP)))
+        .wheel_step(f64::from(crate::state::THUMB_SIZE_STEP))
+        .show_at(ui, rect);
+    if !measuring(ui) {
+        crate::widgets::register_response("slider:thumbSize", rect, &shown.response);
+        if ui.is_enabled() && size as f32 != app.ui.thumb_size {
+            app.ui.thumb_size = (size as f32).clamp(min, max);
+        }
+    }
 }
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no

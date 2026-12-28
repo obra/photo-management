@@ -1861,29 +1861,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
-        let ui = &mut canvas;
-        #[cfg(test)]
-        crate::widgets::register(ui, "panel:photoView", ui.max_rect());
-        crate::panels::bottombar::show(app, ui);
-        let bg = if matches!(
-            app.ui.view,
-            crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
-        ) {
-            t.canvas
-        } else {
-            t.grid_bg
-        };
-        crate::panels::compare::prepare(app);
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
-            crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
-            crate::state::ViewMode::Detail => crate::panels::detail::show(app, ui),
-            crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => {
-                crate::panels::compare::show(app, ui)
-            }
-            crate::state::ViewMode::People => crate::panels::people::show(app, ui),
-            crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
-            crate::state::ViewMode::Cull => crate::panels::cull::show(app, ui),
-        });
+        draw_workspace_canvas(app, &mut canvas, &t);
     }
     // no map drawn for two frames: the tile service stops fetching (only what is in view)
     crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
@@ -1922,6 +1900,33 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let requested = if stale_press { Vec::new() } else { output.requested };
     apply_rendered_actions(app, ui.ctx(), &rendered, &fit, drawing_projection, actions.into_iter().chain(requested));
     remember_rendered(ui.ctx(), app, &fit, route);
+}
+
+fn draw_workspace_canvas(app: &mut crate::LightcraftApp, ui: &mut egui::Ui, t: &crate::theme::Tokens) {
+    #[cfg(test)]
+    crate::widgets::register(ui, "panel:photoView", ui.max_rect());
+    if !crate::panels::bottombar::library_uses_ribbon_controls(app, ui) {
+        crate::panels::bottombar::show(app, ui);
+    }
+    let bg = if matches!(
+        app.ui.view,
+        crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
+    ) {
+        t.canvas
+    } else if matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+        crate::theme::ShellPalette::current(ui.ctx()).background
+    } else {
+        t.grid_bg
+    };
+    crate::panels::compare::prepare(app);
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
+        crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
+        crate::state::ViewMode::Detail => crate::panels::detail::show(app, ui),
+        crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => crate::panels::compare::show(app, ui),
+        crate::state::ViewMode::People => crate::panels::people::show(app, ui),
+        crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
+        crate::state::ViewMode::Cull => crate::panels::cull::show(app, ui),
+    });
 }
 
 /// The renderer's actions all refer to the same draw. A successful projected action

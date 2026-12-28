@@ -1550,3 +1550,29 @@ fn reopened_metadata_library_reuses_unchanged_stop_partition() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn source_account_counts_distinct_catalog_original_paths_not_virtual_copies() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let raw = PhotoId(1);
+    let jpeg = PhotoId(2);
+    let mut r = Photo::new(raw, Source::File { path: "/pair/frame.NEF".into() }, "frame.NEF", "NEF", 20, 20, "fixture");
+    r.kind = MediaKind::Raw;
+    let j = Photo::new(jpeg, Source::File { path: "/pair/frame.JPG".into() }, "frame.JPG", "JPEG", 20, 20, "fixture");
+    let d = Photo::new(PhotoId(3), Source::Demo { scene: 1 }, "demo", "demo", 20, 20, "fixture");
+    s.commit(
+        "fixture",
+        Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(r) }, Op::AddPhoto { photo: Box::new(j) }, Op::AddPhoto { photo: Box::new(d) }] },
+    )
+    .unwrap();
+    let initial = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(initial["photos"], 2);
+    assert_eq!(initial["companionsFolded"], 1);
+    assert_eq!(initial["originalFiles"], 2);
+    let copy = s.execute("photo.virtualCopy", &json!({"ids":[raw.0]})).unwrap();
+    assert!(copy["ids"][0].as_u64().is_some());
+    let account = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(account["photos"], 3);
+    assert_eq!(account["originalFiles"], 2, "the virtual copy shares the same stored path");
+}

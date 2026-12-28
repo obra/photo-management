@@ -34,6 +34,14 @@ pub struct CullRun {
     pub(crate) plain: bool,
     pub(crate) source: String,
     pub(crate) board: Option<lightcraft_cull::board::Board>,
+    // The Board's window epoch is local to an instance. The engine's token
+    // advances across replacement too, including structural Undo of the
+    // exact same frame tuple in the same run/library.
+    board_window_epoch: Option<u64>,
+    board_window_token: u64,
+    // Exact stamps bound to an accepted current-row presentation. This is
+    // distinct from the cache of images seen anywhere in the run.
+    board_window_stamps: HashMap<PhotoId, Hash128>,
     entered: web_time::Instant,
     taste_input: Option<TasteInput>,
     /// Explicit renderer acknowledgments, local to the open run and current derived picture.
@@ -311,6 +319,72 @@ impl CullRun {
         Some(plan)
     }
 
+    pub(crate) fn clear_board(&mut self) {
+        self.board = None;
+        self.board_window_epoch = None;
+        self.board_window_stamps.clear();
+    }
+
+    pub(crate) fn window_board(&self) -> bool {
+        self.board.as_ref().is_some_and(|board| board.window_epoch().is_some())
+    }
+
+    pub(crate) fn clear_window_board(&mut self) {
+        if self.window_board() {
+            self.clear_board();
+        }
+    }
+
+    pub(crate) fn set_observed_only(&mut self, on: bool) {
+        if on != self.run.observed_only() {
+            self.clear_window_board();
+        }
+        self.run.set_observed_only(on);
+    }
+
+    pub(crate) fn refresh_board_window_token(&mut self) -> Result<Option<u64>> {
+        let epoch = self.board.as_ref().and_then(|board| board.window_epoch());
+        if epoch != self.board_window_epoch {
+            self.board_window_stamps.clear();
+            if epoch.is_some() {
+                self.board_window_token = self
+                    .board_window_token
+                    .checked_add(1)
+                    .ok_or_else(|| crate::EngineError::Other("review board presentation tokens exhausted".into()))?;
+            }
+            self.board_window_epoch = epoch;
+        }
+        Ok(epoch.map(|_| self.board_window_token))
+    }
+
+    // Same bounded stamp discipline as the run's existing 2048 picture
+    // acknowledgments. A long viewport may evict earlier rows' authority;
+    // a later commit must have a fresh exact row presentation instead.
+    pub(crate) fn remember_board_window_stamps(&mut self, stamps: &[(PhotoId, Hash128)]) {
+        let additional = stamps.iter().filter(|(id, _)| !self.board_window_stamps.contains_key(id)).count();
+        if self.board_window_stamps.len().saturating_add(additional) > 2048 {
+            self.board_window_stamps.clear();
+        }
+        if stamps.len() <= 2048 {
+            self.board_window_stamps.extend(stamps.iter().copied());
+        }
+    }
+
+    pub(crate) fn stale_board_window_stamps(&self, current: impl Fn(PhotoId) -> Option<Hash128>) -> bool {
+        self.board_window_stamps.iter().any(|(&id, &stamp)| current(id) != Some(stamp))
+    }
+
+    pub(crate) fn invalidate_window_presentation(&mut self) {
+        if let Some(board) = &mut self.board {
+            board.invalidate_window_presentation();
+        }
+        self.board_window_stamps.clear();
+    }
+
+    pub(crate) fn board_window_stamp(&self, id: PhotoId) -> Option<Hash128> {
+        self.board_window_stamps.get(&id).copied()
+    }
+
     fn set_partition(&mut self, stops: Arc<Stops>, catalog: &Catalog) {
         self.run.restack((*stops).clone());
         self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
@@ -319,7 +393,7 @@ impl CullRun {
         self.stack_updates_checked = None;
         self.pair_scope_checked.set(None);
         self.stack_updates_waiting_looks = None;
-        self.board = None;
+        self.clear_board();
         self.taste_input = None;
         self.presented.clear();
         #[cfg(not(target_arch = "wasm32"))]
@@ -335,6 +409,7 @@ impl CullRun {
         let topology = Aspects::PRESENCE.with(Aspects::FILE).with(Aspects::CAPTURED).with(Aspects::GEAR).with(Aspects::META);
         let topology_changed = catalog.photos_changed_since(self.revision, topology).is_none_or(|ids| !ids.is_empty());
         let changed = if topology_changed { None } else { catalog.photos_changed_since(self.revision, Aspects::FLAG.with(Aspects::PRESENCE)) };
+        let unknown_flag_changes = changed.is_none();
         let keys: Vec<u64> = changed.map_or_else(
             || self.frozen.all().to_vec(),
             |ids| {
@@ -357,10 +432,21 @@ impl CullRun {
         if came_back {
             self.run.restack((*self.frozen).clone());
             self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|photo| photo.in_library()));
-            self.board = None;
+            self.clear_board();
         } else if !gone.is_empty() {
             self.run.drop_photos(&|key| gone.contains(&key));
-            self.board = None;
+            self.clear_board();
+        }
+        // A change to one physical companion may affect which implicit
+        // decisions are safe even if the virtual exposure mark is unchanged.
+        // For a known delta keys is sorted and includes each shown exposure
+        // lead. Unknown deltas conservatively retire paint but keep drafts.
+        let window_physical_changed = self.board.as_ref().is_some_and(|board| {
+            board.window_epoch().is_some()
+                && (unknown_flag_changes || board.rows().iter().any(|row| row.frames.iter().any(|key| keys.binary_search(key).is_ok())))
+        });
+        if window_physical_changed {
+            self.invalidate_window_presentation();
         }
         self.run.sync(&keys, |key| mark(catalog, key));
         self.revision = catalog.revision;
@@ -492,7 +578,7 @@ impl Session {
                 return Err(crate::EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
             }
             if let Some(on) = observed_only {
-                cull.run.set_observed_only(on);
+                cull.set_observed_only(on);
             }
             return Ok(());
         }
@@ -524,7 +610,7 @@ impl Session {
                 return Err(crate::EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
             }
             if let Some(on) = observed_only {
-                cull.run.set_observed_only(on);
+                cull.set_observed_only(on);
             }
             return Ok(());
         }
@@ -546,6 +632,9 @@ impl Session {
             revision: self.catalog.revision,
             plain: false,
             board: None,
+            board_window_epoch: None,
+            board_window_token: 0,
+            board_window_stamps: HashMap::new(),
             entered: web_time::Instant::now(),
             taste_input: None,
             presented: HashMap::new(),
@@ -635,6 +724,9 @@ impl Session {
             plain,
             writer,
             board: None,
+            board_window_epoch: None,
+            board_window_token: 0,
+            board_window_stamps: HashMap::new(),
             entered: web_time::Instant::now(),
             taste_input: None,
             presented: HashMap::new(),

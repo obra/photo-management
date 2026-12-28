@@ -211,7 +211,27 @@ pub(crate) fn complete(app: &mut LightcraftApp, ctx: &egui::Context, mut paint: 
             app.contact_sheet.pending = None;
         }
     }
+    let old = app.contact_sheet.accepted.as_ref().and_then(|p| p.anchor).map(|a| a.id);
     app.contact_sheet.accepted = paint.filter(|p| p.anchor.is_some());
+    if app.ui.view == ViewMode::PhotoGrid && old != app.contact_sheet.accepted.as_ref().and_then(|p| p.anchor).map(|a| a.id) {
+        ctx.request_repaint();
+    }
+}
+
+/// A ribbon indication follows only the accepted, unobstructed viewport.
+pub(crate) fn presented_anchor(app: &LightcraftApp, generation: u64) -> Option<Anchor> {
+    let p = app.contact_sheet.accepted.as_ref()?;
+    if p.view == app.ui.view
+        && p.revision == app.ui.workstation_revision
+        && p.generation == generation
+        && p.scope.matches(&app.session)
+        && !app.session.view_updating()
+        && unobstructed(app)
+    {
+        p.anchor
+    } else {
+        None
+    }
 }
 
 /// Save a place before entering Review; after any command, the same live
