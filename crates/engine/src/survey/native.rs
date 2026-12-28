@@ -494,6 +494,7 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
         store,
         pack,
         keep_cull: w.class != Class::Rest,
+        aesthetic: if w.edge > THUMB_EDGE && target == CULL_EDGE { s.aesthetics.interest(w.id, k) } else { None },
     })
 }
 
@@ -574,6 +575,9 @@ fn collect(s: &mut Session) {
         }
         match done.result {
             Ok(product) => {
+                if let Some(attempt) = product.aesthetic {
+                    s.aesthetics.receive(&s.catalog, attempt);
+                }
                 let count = |img: &lightcraft_raster::Rgba8| img.data.len() * 4;
                 let cost = count(&product.picture.image);
                 let stand_in = product.picture.quality == Quality::StandIn;
@@ -731,8 +735,9 @@ impl Session {
         follow(self);
         collect(self);
         collect_verdict(self);
+        let aesthetic = self.aesthetic_pump();
         if self.survey.resources.is_none() {
-            return self.survey.opening.is_some();
+            return self.survey.opening.is_some() || aesthetic;
         }
         if self.survey.activity.as_ref().is_some_and(|a| a.is_cancelled()) {
             self.survey.scan = None;
@@ -788,7 +793,43 @@ impl Session {
         if !active {
             self.survey.activity = None;
         }
-        active
+        active || aesthetic
+    }
+
+    /// The store's current exact technical source is the canonical provider's
+    /// source, not a viewport Full/StandIn picture or an old unrelated entry.
+    pub(crate) fn aesthetic_canonical_source(&self, member: PhotoId) -> Option<Source> {
+        let photo = self.catalog.photo(member).filter(|p| p.in_library())?;
+        let entry = self.survey.resources.as_ref()?.store.get(member, key(photo))?;
+        (entry.source != Source::Unknown).then_some(entry.source)
+    }
+
+    /// Explicit current pack-only work. Never calls queue, cull_picture, make_job,
+    /// dispatch, source decoding or automatic survey work merely for aesthetics.
+    pub(crate) fn aesthetic_supply_pack(&mut self) -> bool {
+        let Some((member, recipe)) = self.aesthetics.pack_target() else { return false };
+        follow(self);
+        let Some(resources) = self.survey.resources.as_ref() else { return self.survey.opening.is_some() };
+        if self.survey.flight.contains_key(&member) {
+            return false;
+        }
+        let Some(pack) = resources.pack.as_ref() else { return false };
+        let Some(entry) = resources.store.get(member, recipe) else { return false };
+        let Some(photo) = self.catalog.photo(member) else { return false };
+        let original_edge = photo.width.max(photo.height) as usize;
+        let packed = cache_key(recipe, Kind::Cull);
+        let Some(info) = pack.info(Kind::Cull, packed) else { return false };
+        let dimensions = [info.width as usize, info.height as usize];
+        if info.bytes > 32 << 20 {
+            return false;
+        }
+        let source = entry.source;
+        let quality = super::worker::picture_quality(dimensions[0].max(dimensions[1]), original_edge, source);
+        let Some(interest) = self.aesthetics.interest(member, recipe) else { return false };
+        let Some(key) = interest.canonical_key(source, quality, dimensions) else { return false };
+        let pack = pack.clone();
+        self.aesthetics
+            .offer_pack(key, &self.activity, move || super::worker::prepare_pack_only(interest, &pack, packed, source, original_edge, dimensions))
     }
 
     pub fn cull_picture(&mut self, id: PhotoId, target: usize) -> Option<CullPicture> {
@@ -1028,6 +1069,314 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
+    #[test]
+    fn explicit_aesthetic_interest_reuses_ordinary_survey_decode_and_never_marks_photos() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("survey-aesthetic-interest");
+        let a = dir.join("a.jpg");
+        let b = dir.join("b.jpg");
+        fixture(&a, 1);
+        fixture(&b, 53);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).map_err(|e| e.to_string())?;
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        let active = *ids.first().ok_or("active fixture")?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        s.aesthetics.set_test_model(
+            crate::aesthetic_work::ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                lightcraft_faces::aesthetic::read_logits([0.0; 10]).map_err(|e| e.to_string())
+            }),
+        );
+        s.aesthetic_request(Some(active));
+        s.survey_scan(Some(ids.clone()), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&ids, &[]);
+        finish(&mut s);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the explicit requested member is scored");
+        assert_eq!(s.survey.decoded, 2, "no separate aesthetic original decode");
+        assert!(s.aesthetic_reading(active).is_some());
+        for id in ids {
+            let p = s.catalog.photo(id).ok_or("fixture photo")?;
+            assert_eq!(p.rating, 0);
+            assert_eq!(p.flag, Flag::None);
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[test]
+    fn aesthetic_request_after_resident_read_reuses_pack_without_normal_survey_or_original() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("aesthetic-pack-session");
+        let path = dir.join("authored.jpg");
+        fixture(&path, 13);
+        let lib = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).map_err(|e| e.to_string())?;
+        s.execute("library.import", &json!({"paths":[path],"mode":"add"})).map_err(|e| e.to_string())?;
+        let id = s.catalog.photos().next().ok_or("authored photo")?.id;
+        s.survey_scan(Some(vec![id]), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        let recipe = key(s.catalog.photo(id).ok_or("fixture recipe")?);
+        assert!(s.survey.pictures.peek(&id).is_some());
+        let pack = s.survey.resources.as_ref().and_then(|res| res.pack.as_ref()).ok_or("fixture pack")?;
+        assert!(pack.contains(Kind::Cull, cache_key(recipe, Kind::Cull)));
+        assert!(s.aesthetic_reading(id).is_none());
+        std::fs::rename(&path, dir.join("offline.jpg")).map_err(|e| e.to_string())?;
+        let decodes = s.survey.decoded;
+        let completed = s.survey.completed;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = count.clone();
+        s.aesthetics.set_test_model(
+            crate::aesthetic_work::ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?,
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                lightcraft_faces::aesthetic::read_logits([0.0; 10]).map_err(|e| e.to_string())
+            }),
+        );
+        s.aesthetic_request(Some(id));
+        let start = Instant::now();
+        while s.aesthetic_reading(id).is_none() {
+            s.aesthetic_pump(); // specifically no normal survey_pump or cull_picture
+            if start.elapsed().as_secs() >= 20 {
+                return Err("resident canonical pack did not produce reading".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        for _ in 0..20 {
+            s.aesthetic_request(Some(id));
+            s.aesthetic_pump();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(s.survey.decoded, decodes);
+        assert_eq!(s.survey.completed, completed);
+        assert!(s.survey.pending.is_empty() && s.survey.flight.is_empty());
+        assert_eq!(s.catalog.photo(id).ok_or("photo")?.rating, 0);
+        assert_eq!(s.catalog.photo(id).ok_or("photo")?.flag, Flag::None);
+        s.survey_forget(id).map_err(|e| e.to_string())?;
+        assert!(s.aesthetic_reading(id).is_none(), "forgotten canonical source cannot expose an old score");
+        s.close_library().map_err(|e| e.to_string())?;
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // Prove the actual consented embedded runner, not an injected test runner,
+    // using two wholly authored originals and their ordinary kept Cull JPEGs.
+    #[cfg(all(
+        feature = "embedded-aesthetics-v1",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    mod embedded_aesthetic_pipeline {
+        use super::*;
+        use crate::{AestheticStatus, aesthetic_work::CacheKey};
+        use lightcraft_faces::aesthetic::{MODEL_ID, PREPROCESS_REV, Reading as Score};
+
+        fn portrait_fixture(path: &Path) -> Result<(), String> {
+            let (width, height) = (1152, 1728);
+            let data = (0..width * height)
+                .map(|i| {
+                    let x = (i % width) as i32;
+                    let y = (i / width) as i32;
+                    if (x - 720).pow(2) + (y - 610).pow(2) < 260_i32.pow(2) {
+                        [226, 177, 70, 255]
+                    } else {
+                        [(42 + x * 62 / width as i32) as u8, (65 + y * 80 / height as i32) as u8, 156, 255]
+                    }
+                })
+                .collect();
+            let image = lightcraft_raster::Rgba8 { width, height, data };
+            let jpeg = lightcraft_preview::encode_jpeg(&image).ok_or("authored portrait JPEG")?;
+            std::fs::write(path, jpeg).map_err(|e| e.to_string())
+        }
+
+        fn exact_photo(s: &Session, name: &str) -> Result<PhotoId, String> {
+            s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id).ok_or_else(|| format!("missing fixture {name}"))
+        }
+
+        fn prepare_fixture(s: &mut Session, dir: &Path) -> Result<([PathBuf; 2], [PhotoId; 2]), String> {
+            let paths = [dir.join("texture.jpg"), dir.join("portrait.jpg")];
+            fixture(&paths[0], 13);
+            portrait_fixture(&paths[1])?;
+            s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+            s.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
+            let ids = [exact_photo(s, "texture.jpg")?, exact_photo(s, "portrait.jpg")?];
+            assert_eq!(s.catalog.len(), 2);
+            // Include a real developed recipe and nonempty history in the fixture.
+            s.execute("library.select", &json!({"ids":[ids[1]],"active":ids[1]})).map_err(|e| e.to_string())?;
+            s.execute("develop.set", &json!({"ids":[ids[1]],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
+            assert!(!s.catalog.photo(ids[1]).ok_or("developed fixture")?.history.is_empty());
+            // Ordinary explicit survey while the originals are online and undecided.
+            s.survey_scan(Some(ids.to_vec()), false).map_err(|e| e.to_string())?;
+            s.survey_prioritize(&ids, &[]);
+            finish(s);
+            assert_eq!(s.survey.decoded, 2, "two ordinary initial source decodes");
+            assert_eq!(s.survey.completed, 2, "both ordinary reads completed");
+            for &id in &ids {
+                assert_eq!(s.survey_of(id)["status"], "measured");
+                assert!(s.aesthetic_reading(id).is_none());
+            }
+            // Existing user marks are intentionally nontrivial; scoring must
+            // preserve both exact photos, not replace a pick/reject or rating.
+            for (id, flag, rating, label) in [(ids[0], "pick", 4, "green"), (ids[1], "reject", 2, "red")] {
+                s.execute("photo.flag", &json!({"ids":[id],"flag":flag})).map_err(|e| e.to_string())?;
+                s.execute("photo.rate", &json!({"ids":[id],"rating":rating})).map_err(|e| e.to_string())?;
+                s.execute("photo.label", &json!({"ids":[id],"label":label})).map_err(|e| e.to_string())?;
+            }
+            assert_eq!(s.catalog.photo(ids[0]).ok_or("picked fixture")?.flag, Flag::Pick);
+            assert_eq!(s.catalog.photo(ids[1]).ok_or("rejected fixture")?.flag, Flag::Reject);
+            Ok((paths, ids))
+        }
+
+        struct Expected {
+            member: PhotoId,
+            recipe: Hash128,
+            source: Source,
+            dimensions: [u16; 2],
+            score: Score,
+        }
+
+        fn packed_reference(s: &Session, member: PhotoId, reference: &lightcraft_faces::aesthetic::Nima) -> Result<Expected, String> {
+            let photo = s.catalog.photo(member).ok_or("fixture photo")?;
+            let recipe = key(photo);
+            let res = s.survey.resources.as_ref().ok_or("survey resources")?;
+            let pack = res.pack.as_ref().ok_or("ordinary Cull pack")?;
+            let entry = res.store.get(member, recipe).ok_or("exact store entry")?;
+            let kept = pack.get(Kind::Cull, cache_key(recipe, Kind::Cull)).ok_or("exact kept Cull JPEG")?;
+            // Independently decode the actually retained canonical JPEG and
+            // run the compiled-in model directly as the plumbing's oracle.
+            let image = lightcraft_preview::decode_jpeg(kept.bytes()).ok_or("kept JPEG decode")?;
+            assert_eq!([image.width, image.height], [kept.width as usize, kept.height as usize]);
+            assert!(image.width.max(image.height) <= CULL_EDGE);
+            let quality = crate::survey::worker::picture_quality(image.width.max(image.height), photo.width.max(photo.height) as usize, entry.source);
+            assert_ne!(quality, Quality::StandIn);
+            assert_ne!(entry.source, Source::Unknown);
+            let score = reference.score(image.width, image.height, 4, image.data.as_flattened()).map_err(|e| e.to_string())?;
+            Ok(Expected { member, recipe, source: entry.source, dimensions: [kept.width as u16, kept.height as u16], score })
+        }
+
+        fn expected_scores(s: &Session, ids: [PhotoId; 2]) -> Result<[Expected; 2], String> {
+            let (reference, proof) = lightcraft_faces::aesthetic::load_embedded_model(|| false)?;
+            assert_eq!(proof.count, 4, "the direct oracle passed the four frozen authored numerical cases");
+            assert_eq!(proof.model_id, MODEL_ID);
+            assert_eq!(proof.preprocess_revision, PREPROCESS_REV);
+            let results = [packed_reference(s, ids[0], &reference)?, packed_reference(s, ids[1], &reference)?];
+            assert_eq!(results[0].source, Source::File);
+            assert_eq!(results[1].source, Source::Render);
+            assert_ne!(results[0].score.distribution, results[1].score.distribution, "two distinct inputs, no constant score oracle");
+            Ok(results)
+        }
+
+        fn pump_until(s: &mut Session, why: &str, mut ready: impl FnMut(&Session) -> bool) -> Result<(), String> {
+            let start = Instant::now();
+            loop {
+                s.aesthetic_pump(); // no normal survey_pump, cull_picture or original read
+                if ready(s) {
+                    return Ok(());
+                }
+                if s.aesthetic_status() == AestheticStatus::Failed || start.elapsed().as_secs() >= 30 {
+                    return Err(format!("{why}; status={:?}", s.aesthetic_status()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        }
+
+        fn assert_score(reading: &Score, reference: &Score) {
+            assert!(reading.mean.is_finite() && (1.0..=10.0).contains(&reading.mean));
+            assert!(reading.rating_dispersion.is_finite() && (0.0..=4.5).contains(&reading.rating_dispersion));
+            assert!(reading.distribution.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)));
+            assert!((reading.distribution.iter().sum::<f32>() - 1.0).abs() < 2e-5);
+            // Real direct inference on the same retained pixels, no invented scores.
+            assert!((reading.mean - reference.mean).abs() < 2e-4);
+            assert!((reading.rating_dispersion - reference.rating_dispersion).abs() < 2e-4);
+            assert!(reading.distribution.iter().zip(reference.distribution).all(|(a, b)| (*a - b).abs() < 2e-5));
+        }
+
+        fn assert_receipt(s: &Session, wanted: &Expected) -> Result<(), String> {
+            let receipt: CacheKey = s.aesthetics.completed_visible_key_for_test(&s.catalog).ok_or("accepted worker receipt")?;
+            assert_eq!(receipt.exposure(), s.catalog.shown_for(wanted.member));
+            assert_eq!(receipt.render().recipe().member(), wanted.member);
+            assert_eq!(receipt.render().recipe().key(), wanted.recipe);
+            assert_eq!(receipt.render().source(), wanted.source);
+            assert_eq!(receipt.render().dimensions(), wanted.dimensions);
+            assert_eq!(receipt.model().id(), MODEL_ID);
+            assert_eq!(receipt.model().preprocess_rev(), PREPROCESS_REV);
+            Ok(())
+        }
+
+        fn request_score(s: &mut Session, expected: &Expected, other: PhotoId) -> Result<(), String> {
+            s.aesthetic_request(Some(expected.member));
+            assert!(s.aesthetic_reading(other).is_none(), "another member's old reading must never display");
+            pump_until(s, "consented real runner did not score the offline kept pack", |s| s.aesthetic_reading(expected.member).is_some())?;
+            let reading = s.aesthetic_reading(expected.member).ok_or("worker score")?;
+            assert_score(&reading, &expected.score);
+            assert_receipt(s, expected)?;
+            assert!(s.aesthetic_reading(other).is_none());
+            eprintln!(
+                "embedded offline pipeline member={:?} source={:?} dimensions={:?} score={:.6} reference={:.6} dispersion={:.6} distribution={:?}",
+                expected.member,
+                expected.source,
+                expected.dimensions,
+                reading.mean,
+                expected.score.mean,
+                reading.rating_dispersion,
+                reading.distribution
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn consented_embedded_aesthetic_scores_two_offline_canonical_cull_packs_read_only() -> Result<(), String> {
+            let dir = crate::tests_xmp::temp_dir("embedded-aesthetic-offline-pipeline");
+            let mut s = Session::new().with_fs();
+            let (paths, ids) = prepare_fixture(&mut s, &dir)?;
+            for (i, path) in paths.iter().enumerate() {
+                std::fs::rename(path, dir.join(format!("offline-{i}.jpg"))).map_err(|e| e.to_string())?;
+                assert!(!path.exists(), "the original path is offline");
+            }
+            let expected = expected_scores(&s, ids)?;
+            let before = s.catalog.photos().cloned().collect::<Vec<_>>();
+            let revision = s.catalog.revision;
+            let selection = s.selection.clone();
+            let undo = (s.undo.len(), s.redo.len());
+            let survey = (s.survey.decoded, s.survey.completed);
+            assert_eq!(s.aesthetic_status(), AestheticStatus::Off);
+            s.set_aesthetic_enabled_with_consent(true, false);
+            assert_eq!(s.aesthetic_status(), AestheticStatus::Off, "no acknowledgement, no activation");
+            s.set_aesthetic_enabled_with_consent(true, true);
+            assert_eq!(s.aesthetic_status(), AestheticStatus::Loading);
+            pump_until(&mut s, "consented compiled-in model did not activate", |s| s.aesthetic_status() == AestheticStatus::Ready)?;
+            assert!(ids.into_iter().all(|id| s.aesthetic_reading(id).is_none()), "activation alone does not score photos");
+            request_score(&mut s, &expected[0], ids[1])?;
+            request_score(&mut s, &expected[1], ids[0])?;
+            request_score(&mut s, &expected[0], ids[1])?; // revisit retained exact member
+            s.survey_forget(ids[0]).map_err(|e| e.to_string())?;
+            assert_eq!(s.survey_of(ids[0])["status"], "forgotten");
+            assert!(s.aesthetic_reading(ids[0]).is_none(), "forgotten canonical source immediately invalidates display");
+            for _ in 0..8 {
+                s.aesthetic_request(Some(ids[0]));
+                s.aesthetic_pump();
+                assert!(s.aesthetic_reading(ids[0]).is_none(), "forgotten pack must not resurrect a score");
+            }
+            request_score(&mut s, &expected[1], ids[0])?;
+            s.set_aesthetic_enabled(false);
+            assert_eq!(s.aesthetic_status(), AestheticStatus::Off);
+            assert!(s.aesthetics.completed_visible_key_for_test(&s.catalog).is_none());
+            assert!(ids.into_iter().all(|id| s.aesthetic_reading(id).is_none()));
+            assert_eq!((s.survey.decoded, s.survey.completed), survey, "aesthetics started no normal source decode or survey");
+            assert!(s.survey.pending.is_empty() && s.survey.flight.is_empty() && s.survey.scan.is_none());
+            assert_eq!(s.catalog.photos().cloned().collect::<Vec<_>>(), before, "all photo marks, recipes and full history are unchanged");
+            assert_eq!(s.catalog.revision, revision);
+            assert_eq!(s.selection, selection);
+            assert_eq!((s.undo.len(), s.redo.len()), undo);
+            s.close_library().map_err(|e| e.to_string())?;
+            drop(s);
+            std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+
     #[test]
     fn cc0_proof_shoot_survey_timing() {
         let Some(root) = std::env::var_os("LC_SURVEY_PROOF_SHOOT") else {

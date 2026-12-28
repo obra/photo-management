@@ -19,6 +19,7 @@ OPTIONS:
   --memory         throwaway in-memory session (alias --demo); nothing is saved
   --control PORT   serve the JSON-lines control channel on 127.0.0.1:PORT (env LIGHTCRAFT_CONTROL_PORT;
                    see docs/control-protocol.md)
+  --aesthetic-self-test   authored proof of an optional embedded local model (no photos)
   --version, --help
 
 ENVIRONMENT:

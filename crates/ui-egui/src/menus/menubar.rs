@@ -1572,6 +1572,7 @@ pub(crate) fn show_review_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, room:
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let clicked: Clicked = Default::default();
     let shown = Button::new(crate::i18n::tr("Menu").to_owned())
+        .painted("…")
         .id(egui::Id::unique(("workspace-switcher", "review.menu")))
         .popup(PopupKind::Menu)
         .enabled(!measuring(ui))

@@ -1260,6 +1260,8 @@ impl Session {
                 self.redo.clear();
                 self.cull_run = None;
                 self.survey = Default::default();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.aesthetics.retire_library();
                 self.cull_pace = Default::default();
                 self.cull_taste = Default::default();
                 self.trash_retry_survey = None;
@@ -1629,6 +1631,8 @@ impl Session {
         self.undo.clear();
         self.cull_run = None;
         self.survey = Default::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.aesthetics.retire_library();
         self.cull_pace = Default::default();
         self.cull_taste = Default::default();
         self.redo.clear();
@@ -2144,6 +2148,8 @@ impl Session {
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
             self.survey = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.aesthetics.retire_library();
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
         }

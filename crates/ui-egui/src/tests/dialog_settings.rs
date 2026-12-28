@@ -455,3 +455,16 @@ fn each_language_choice_in_general_switches_the_interface() {
     }
     crate::i18n::set_language(crate::i18n::Locale::En);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unqualified_aesthetics_settings_never_offers_a_fake_model_or_enables_it() {
+    if lightcraft_engine::embedded_aesthetic_available() {
+        return;
+    }
+    let mut h = demo([1025.0, 700.0]);
+    show(&mut h, "aesthetics");
+    assert_eq!(h.app.session.aesthetic_status(), lightcraft_engine::AestheticStatus::Off);
+    assert!(h.painted_text().iter().any(|s| s.contains("No qualified local model")));
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "settings:aestheticEnable" || id == "settings:aestheticInstall"));
+}

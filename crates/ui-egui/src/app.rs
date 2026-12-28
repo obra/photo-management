@@ -446,7 +446,9 @@ impl LightcraftApp {
         } else {
             params
         };
+        let ab_covered_before = panels::cull::ab_before_command(self, id);
         let mut r = self.run_command(id, params);
+        panels::cull::ab_after_command(self, ab_covered_before);
         if r.is_ok() && panels::compare::culling(self) && (view_before != self.ui.view || id == "library.select") {
             match panels::compare::canonicalize_exposure_selection(self) {
                 Err(e) => r = Err(e.into()),

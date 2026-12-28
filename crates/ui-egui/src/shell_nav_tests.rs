@@ -982,6 +982,60 @@ fn archive_fences_legacy_native_and_in_window_view_commands_from_every_task() {
     assert_eq!(app.ui.view, ViewMode::Compare);
 }
 
+/// The same full-room SDK action owns the quiet punctuation, spoken name and hit.
+fn assert_quiet_overflow_menu(h: &Headless) {
+    use egui::accesskit::Role;
+    let menu = crate::control::widget_hit(&h.app, "menu:all").expect("real overflow hit");
+    let rect = menu.interact_rect;
+    assert!(rect.width() >= 32.0 && rect.width() <= 48.5 && rect.height() >= 32.0);
+    assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "menu:all").count(), 1);
+    let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let tree = access.update();
+    let node = &tree.nodes.iter().find(|(id, _)| *id == menu.id.accesskit_id()).unwrap().1;
+    assert_eq!(node.role(), Role::Button);
+    assert_eq!(node.label(), Some(crate::i18n::tr("Menu")));
+    let painted = h
+        .view
+        .painted_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::epaint::Shape::Text(text) if rect.contains(text.visual_bounding_rect().center()) => Some(text),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(painted.len(), 1, "the overflow must not paint a clipped word or overlay another caption");
+    let text = &painted[0];
+    let ink = text.visual_bounding_rect();
+    assert_eq!(text.galley.text(), "…");
+    assert!(!text.galley.elided && ink.is_positive() && rect.contains_rect(ink));
+    assert!((ink.center().x - rect.center().x).abs() <= 4.0);
+}
+
+#[test]
+fn board_shell_overflow_keeps_real_file_submenu() {
+    use crate::panels::cull::Mode;
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("board-shell-overflow", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    assert!(h.step_until(wait, |h| crate::control::widget_hit(&h.app, "cull:start").is_some()));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:start"}));
+    assert!(h.step_until(wait, |h| crate::control::widget_hit(&h.app, "cull:board").is_some()));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:board"}));
+    assert!(h.step_until(wait, |h| h.app.cull_view.mode == Mode::Board));
+    assert_quiet_overflow_menu(&h);
+    let marks = review_physical_marks(&h.app);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"menu:all"}));
+    review_source_action(&mut h, "ui.hoverWidget", json!({"id":"menusub:File"}));
+    assert!(h.step_until(wait, |h| crate::control::widget_hit(&h.app, "menuitem:file.addPhotos").is_some()));
+    assert_eq!(h.app.cull_view.mode, Mode::Board);
+    assert_eq!(review_physical_marks(&h.app), marks);
+}
+
 #[test]
 fn review_reference_shell_actual_paint_hits_and_accessibility() {
     use egui::accesskit::{Role, Toggled};
@@ -1031,6 +1085,7 @@ fn review_reference_shell_actual_paint_hits_and_accessibility() {
     for id in ["field:search", "icon:filter", "icon:sidebar", "icon:import", "menu:File", "menu:Edit", "menu:Photo", "menu:Window"] {
         assert!(crate::control::widget_rect(&h.app, id).is_none(), "idle Review retired {id}");
     }
+    assert_quiet_overflow_menu(&h);
     let menu = crate::control::widget_rect(&h.app, "menu:all").expect("all application menu commands remain in a real overflow");
     assert!(menu.left() > rects[3].right() && menu.right() < rects[4].left());
     let palette = crate::theme::ShellPalette::current(&h.view.ctx);
@@ -1267,6 +1322,7 @@ fn editorial_library_reference_shell_and_context_controls() {
         assert!(rect.width() >= 32.0 && rect.height() >= 32.0 && rect.top() >= 0.0 && rect.bottom() <= 60.5);
         rects.push(rect);
     }
+    assert_quiet_overflow_menu(&h);
     let find = hit(&h, "field:search").interact_rect;
     assert!(find.width() > 200.0 && find.bottom() <= 60.5);
     rects.push(find);

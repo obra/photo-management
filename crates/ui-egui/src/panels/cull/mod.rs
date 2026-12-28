@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{LightcraftApp, i18n::tr, state::ViewMode, theme::Tokens};
 
+mod ab;
 mod board;
 mod calendar;
 mod keys;
@@ -17,6 +18,8 @@ mod reads;
 mod review_chrome;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ab;
 #[cfg(test)]
 mod tests_adaptive_stage;
 
@@ -56,6 +59,8 @@ pub(crate) struct Presentation {
     workstation_revision: u64,
     shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
     stage: Option<(Target, bool)>,
+    ab_revision: Option<u64>,
+    ab: Option<ab::Proof>,
     board_window: Option<(u64, u64)>,
     board_rows: Vec<(u32, Vec<u64>)>,
 }
@@ -74,7 +79,13 @@ pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
 }
 
 pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p: Presentation, hidden: bool) {
+    if app.cull_view.mode == Mode::AB {
+        ab::revoke_for_input(app, ctx);
+    }
     let Some(context) = p.context else {
+        if app.cull_view.mode == Mode::AB && (hidden || ab::covered(app) || app.ui.view != ViewMode::Cull) {
+            ab::retire(app);
+        }
         return;
     };
     if p.workstation_revision != app.ui.workstation_revision {
@@ -89,7 +100,20 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
     if !valid {
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
+        if app.cull_view.mode == Mode::AB {
+            ab::retire(app);
+        }
         return;
+    }
+    if p.ab_revision != (app.cull_view.mode == Mode::AB).then(|| ab::revision(app)) {
+        return; // even a singleton needs its own completed current body
+    }
+    if p.ab.as_ref().is_some_and(|proof| !ab::matches_presentation(app, ctx, proof)) {
+        if app.cull_view.mode == Mode::AB {
+            ab::retire(app);
+            ctx.request_repaint();
+        }
+        return; // a retired exact pair cannot authorize any decision
     }
     if p.board_window.is_some() && p.board_window != board::ticket(app) {
         return; // no observations from a retired viewport or mode
@@ -105,14 +129,23 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p
     {
         ctx.request_repaint();
     }
+    let paired_paint = p.ab.is_some();
+    if app.cull_view.mode == Mode::AB {
+        ab::completed(app, ctx, p.ab);
+    }
     if let Some((staged, ready)) = p.stage {
         let current = target(app);
-        let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo));
+        let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo)) && (!paired_paint || ab::ready(app));
         app.cull_view.displayed = (current == Some(staged)).then_some(staged);
         app.cull_view.displayed_ready = ready;
         if let Some(current) = current {
             if app.cull_view.take_armed(current, ready) {
-                command(app, "cull.commit", current.params());
+                let mut params = current.params();
+                if app.cull_view.mode == Mode::AB {
+                    let Some(plan) = ab::active_expected_plan(app) else { return };
+                    params["expectedPlan"] = plan;
+                }
+                command(app, "cull.commit", params);
                 ctx.request_repaint();
             }
         } else {
@@ -151,6 +184,7 @@ pub(crate) struct State {
     center: egui::Pos2,
     face: usize,
     champion: Option<u64>,
+    ab: ab::State,
     verdict: Option<Verdict>,
     textures: pictures::Cache,
     message: Option<String>,
@@ -184,6 +218,7 @@ impl Default for State {
             center: egui::pos2(0.5, 0.5),
             face: 0,
             champion: None,
+            ab: ab::State::default(),
             verdict: None,
             textures: Default::default(),
             message: None,
@@ -234,7 +269,7 @@ struct Snapshot {
 }
 // The same exposure-level plan the engine would apply, after its physical
 // companion safety filters. It is not a count of files or visible thumbnails.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct KeepScope {
     rejects: usize,
     bracket_siblings: usize,
@@ -438,6 +473,19 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
         app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
         return;
     }
+    if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") && !ab::ready_or_single(app) {
+        app.cull_view.armed = None;
+        app.cull_view.message = Some(tr("Wait for both comparison pictures").into());
+        return;
+    }
+    if id == "cull.commit" && app.cull_view.mode == Mode::AB {
+        let Some(plan) = ab::active_expected_plan(app) else {
+            app.cull_view.armed = None;
+            app.cull_view.message = Some(tr("The exact comparison group scope is unavailable").into());
+            return;
+        };
+        p["expectedPlan"] = plan;
+    }
     if let Some(t) = target(app)
         && matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label")
     {
@@ -490,6 +538,7 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
         || app.cull_view.displayed != Some(target)
         || !app.cull_view.displayed_ready
         || !app.session.cull_seen_decision(PhotoId(target.photo))
+        || !ab::ready_or_single(app)
     {
         return Some(Err(tr("Wait for the picture before deciding").into()));
     }
@@ -558,9 +607,41 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
         _ => action(app, "cull.commit", json!({})),
     }
 }
+/// Revoke exact A/B proof at the common command boundary, including calls
+/// that bypass the review button helpers and return to the same pair before
+/// another paint. Read queries and renderer acknowledgments are not gestures.
+pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
+    let covered = ab::covered(app);
+    if app.cull_view.mode == Mode::AB
+        && (covered
+            || (id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.presented" | "cull.survey"))
+            || matches!(id, "edit.undo" | "edit.redo"))
+    {
+        ab::retire(app);
+    }
+    covered
+}
+pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
+    if app.cull_view.mode == Mode::AB && (covered_before || ab::covered(app) || source_mismatch(app)) {
+        // Even if a direct Control cancel closes the modal before another
+        // paint, the command that opened it already retired the proof.
+        ab::retire(app);
+    }
+}
+
+/// An explicit host resize/scale or direct dialog dismissal is not
+/// routed through run_typed. Revoke AB input authority before returning to
+/// a script which may submit another command ahead of the next paint.
+pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
+    if app.cull_view.mode == Mode::AB {
+        ab::retire(app);
+    }
+}
+
 /// Only transient UI input/ready proof is invalidated. The frozen run,
 /// scope, observed decisions and current cursor stay in the engine.
 pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    app.cull_view.ab.invalidate();
     app.cull_view.armed = None;
     app.cull_view.displayed = None;
     app.cull_view.displayed_ready = false;
@@ -572,6 +653,9 @@ pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
 }
 
 pub(crate) fn back(app: &mut LightcraftApp) {
+    if app.cull_view.mode == Mode::AB {
+        ab::retire(app);
+    }
     app.cull_view.armed = None;
     if matches!(app.cull_view.mode, Mode::Stage | Mode::Start | Mode::End | Mode::Backlog) {
         crate::contact_sheet::queue_return(app);
@@ -584,6 +668,9 @@ pub(crate) fn back(app: &mut LightcraftApp) {
     }
 }
 pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
+    if app.cull_view.mode == Mode::AB || mode == Mode::AB {
+        ab::retire(app);
+    }
     app.cull_view.board_viewport.invalidate();
     app.cull_view.armed = None;
     app.cull_view.mode = if app.cull_view.mode == mode { Mode::Stage } else { mode };
@@ -597,6 +684,7 @@ pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
     }
     if app.cull_view.mode == Mode::AB {
         app.cull_view.champion = target(app).map(|t| t.photo);
+        app.cull_view.ab.reads = false;
     }
 }
 pub(crate) fn busy(app: &LightcraftApp) -> bool {
@@ -651,6 +739,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
     app.cull_view.textures.begin();
     let visible = initial.frames.iter().map(|f| PhotoId(f.id)).take(128).collect::<Vec<_>>();
+    // Keyboard/control input may have moved the staged photo since the last
+    // background poll. Synchronize the request before the survey pump can
+    // hand a prepared Review tensor to the aesthetic worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::panels::aesthetics::update_request(app, ui.ctx());
     let (busy, verdict) = app.session.cull_survey_tick(&visible, false, 3);
     app.cull_view.busy = busy;
     app.cull_view.verdict = verdict;
@@ -658,7 +751,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
     let Some(s) = snapshot(app) else { return };
-    app.cull_view.presentation = Presentation { context: Some(s.target), workstation_revision: app.ui.workstation_revision, ..Default::default() };
+    app.cull_view.presentation = Presentation {
+        context: Some(s.target),
+        workstation_revision: app.ui.workstation_revision,
+        ab_revision: (app.cull_view.mode == Mode::AB).then(|| ab::revision(app)),
+        ..Default::default()
+    };
+    if let Some(pair) = ab::pair(app, &s) {
+        let matte = crate::theme::ShellPalette::current(ui.ctx()).background;
+        if app.cull_view.ab.reads && ui.available_width() >= 900.0 {
+            let frame = egui::Frame::NONE.fill(Tokens::get(ui.ctx()).chrome).inner_margin(egui::Margin::same(8));
+            egui::Panel::right("ab-reads").exact_size(230.0).frame(frame).show(ui, |ui| reads::show(app, ui, &s));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(matte)).show(ui, |ui| ab::show(app, ui, &s, pair));
+        app.cull_view.textures.finish();
+        app.renderer.evict_thumbs(&Default::default());
+        return;
+    }
     let picture = if s.target.photo != 0 && matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
         pictures::warm_stage_texture(app, ui.ctx(), PhotoId(s.target.photo))
     } else {

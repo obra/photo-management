@@ -1,4 +1,6 @@
 use super::{CULL_EDGE, CullPicture, Quality, THUMB_EDGE, cache_key};
+use crate::aesthetic_service::{Attempt, Interest};
+use crate::aesthetic_work::CanonicalEvidence;
 use crate::media::{PreviewLoader, RenderJob, fit_for_display};
 use crate::reads::{Entry, FaceBox, Faces, Store};
 use lightcraft_catalog::{PhotoId, Source as Origin};
@@ -38,6 +40,7 @@ pub(super) struct Job {
     pub store: Arc<Store>,
     pub pack: Option<Arc<PackStore>>,
     pub keep_cull: bool,
+    pub aesthetic: Option<Interest>,
 }
 
 pub(super) struct Product {
@@ -46,6 +49,7 @@ pub(super) struct Product {
     pub frame: Option<Arc<Frame>>,
     pub error: Option<String>,
     pub decoded: bool,
+    pub aesthetic: Option<Attempt>,
 }
 
 const MAX_JPEG_BYTES: u64 = 128 << 20;
@@ -98,7 +102,7 @@ fn write_pack(pack: &PackStore, kind: Kind, key: Hash128, image: &Rgba8, class: 
     put_pack_bytes(pack, kind, key, (image.width as u32, image.height as u32), &bytes, class)
 }
 
-fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
+pub(super) fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
     if source == Source::Unknown {
         Quality::StandIn
     } else if native > 0 && edge >= native && source != Source::Preview {
@@ -108,6 +112,36 @@ fn picture_quality(edge: usize, native: usize, source: Source) -> Quality {
     } else {
         Quality::StandIn
     }
+}
+
+/// Prepare a kept canonical frame without a file path, render job, or fallback.
+pub(super) fn prepare_pack_only(
+    interest: Interest,
+    pack: &PackStore,
+    key: Hash128,
+    source: Source,
+    original_edge: usize,
+    dimensions: [usize; 2],
+) -> Attempt {
+    let edge = dimensions[0].max(dimensions[1]);
+    let quality = picture_quality(edge, original_edge, source);
+    if quality == Quality::StandIn || dimensions.into_iter().any(|d| d == 0 || d > CULL_EDGE) {
+        return interest.unavailable();
+    }
+    let Some(kept) = pack.get(Kind::Cull, key) else { return interest.unavailable() };
+    // Refuse invalid or inconsistent cache dimensions before actual JPEG decode.
+    // This is the already-existing derived pack, not a read of any original.
+    if [kept.width as usize, kept.height as usize] != dimensions
+        || kept.bytes().len() > 32 << 20
+        || lightcraft_preview::jpeg_dims(kept.bytes()) != Some((dimensions[0], dimensions[1]))
+    {
+        return interest.unavailable();
+    }
+    let Some(image) = decode_jpeg(kept.bytes()) else { return interest.unavailable() };
+    if [image.width, image.height] != dimensions {
+        return interest.unavailable();
+    }
+    interest.prepare(&image, source, quality, Some(CanonicalEvidence::KeptPack))
 }
 
 fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
@@ -202,6 +236,13 @@ fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry
     (frame, entry)
 }
 
+fn prepare_aesthetic(job: &mut Job, cull: &Rgba8, source: Source, quality: Quality, evidence: Option<CanonicalEvidence>) -> Option<Attempt> {
+    let interest = job.aesthetic.take()?;
+    let canonical_quality = picture_quality(cull.width.max(cull.height), job.original_edge, source);
+    let evidence = if job.target == CULL_EDGE && quality != Quality::StandIn { evidence } else { None };
+    Some(interest.prepare(cull, source, canonical_quality, evidence))
+}
+
 pub(super) fn run(mut job: Job) -> Result<Product, String> {
     crate::memory::in_background(|| {
         if job.retired.load(Ordering::Acquire) {
@@ -225,6 +266,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                     frame: None,
                     error: None,
                     decoded: false,
+                    aesthetic: None,
                 });
             }
         }
@@ -262,6 +304,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         // Use the same canonical JPEG pixels for reads before and after a restart, including
         // photos whose first read came from a source and others whose cull was already kept.
         let mut cull_bytes = None;
+        let mut evidence = (!decoded && source != Source::Unknown).then_some(CanonicalEvidence::KeptPack);
         if quality != Quality::StandIn && decoded {
             let kept = job
                 .pack
@@ -271,11 +314,13 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             if let Some((kept, src)) = kept {
                 cull = kept;
                 measured_source = src;
+                evidence = Some(CanonicalEvidence::KeptPack);
             } else if let Some(bytes) = encode_jpeg(&cull)
                 && let Some(canonical) = decode_jpeg(&bytes)
             {
                 cull = canonical;
                 cull_bytes = Some(bytes);
+                evidence = Some(CanonicalEvidence::JpegRoundTrip);
             }
         }
         let thumb = if let Some(pack) = &job.pack { read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)) } else { None }
@@ -320,6 +365,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         } else {
             None
         };
+        // Only fixed target jobs supply a candidate; a full viewport decode
+        // and any unavailable/stand-in representation cannot change this score.
+        let aesthetic = prepare_aesthetic(&mut job, &cull, measured_source, quality, evidence);
         let image = if image.width.max(image.height) <= CULL_EDGE && quality != Quality::StandIn { cull } else { image };
         Ok(Product {
             picture: CullPicture { image: Arc::new(image), quality, source, stamp: super::presentation_stamp(job.key, quality) },
@@ -327,6 +375,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             frame,
             error,
             decoded,
+            aesthetic,
         })
     })
 }
@@ -371,7 +420,94 @@ mod tests {
             store,
             pack: Some(pack),
             keep_cull: true,
+            aesthetic: None,
         }
+    }
+    #[test]
+    fn aesthetic_input_is_fixed_canonical_and_reopens_without_original() -> Result<(), String> {
+        use crate::{aesthetic_service::Service, aesthetic_work::ModelIdentity};
+        use lightcraft_catalog::{Catalog, Op, Photo};
+        let dir = crate::tests_xmp::temp_dir("survey-aesthetic-canonical");
+        let path = dir.join("authored.jpg");
+        std::fs::write(&path, encode_jpeg(&img()).ok_or("authored jpeg")?).map_err(|e| e.to_string())?;
+        let p = Photo::new(
+            PhotoId(1),
+            Origin::File { path: path.to_string_lossy().into_owned() },
+            "authored.jpg",
+            "JPEG",
+            1728,
+            1152,
+            "2026-01-01T00:00:00",
+        );
+        let k = crate::survey::key(&p);
+        let mut catalog = Catalog::new();
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).map_err(|e| e.to_string())?;
+        let lib = Arc::new(());
+        let mut service = Service::default();
+        let model = ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?;
+        service.set_test_model(model, Arc::new(|_| lightcraft_faces::aesthetic::read_logits([0.0; 10]).map_err(|e| e.to_string())));
+        service.request(&catalog, &lib, Some(PhotoId(1)));
+        let pack = Arc::new(PackStore::open(&dir.join("packs"), &PackOptions::default()).map_err(|e| e.to_string())?);
+        let store = Arc::new(Store::open(&dir.join("reads"), true).map_err(|e| e.to_string())?);
+        let mut first = job(&path, pack.clone(), store.clone(), true);
+        first.key = k;
+        // Without explicit interest, even a real ordinary source decode emits no prepared model input.
+        let off = run(first)?;
+        assert!(off.decoded && off.aesthetic.is_none());
+        let mut warm = job(&path, pack.clone(), store.clone(), true);
+        warm.key = k;
+        warm.aesthetic = service.interest(PhotoId(1), k);
+        let warm = run(warm)?;
+        assert!(!warm.decoded);
+        let warm_input = warm.aesthetic.as_ref().and_then(|a| a.prepared_for_test()).ok_or("warm canonical input")?.clone();
+        let fresh_pack = Arc::new(PackStore::open(&dir.join("fresh-packs"), &PackOptions::default()).map_err(|e| e.to_string())?);
+        let fresh_store = Arc::new(Store::open(&dir.join("fresh-reads"), true).map_err(|e| e.to_string())?);
+        let mut fresh = job(&path, fresh_pack.clone(), fresh_store.clone(), true);
+        fresh.key = k;
+        fresh.aesthetic = service.interest(PhotoId(1), k);
+        let fresh = run(fresh)?;
+        assert!(fresh.decoded);
+        assert_eq!(
+            fresh.aesthetic.as_ref().and_then(|a| a.prepared_for_test()),
+            Some(&warm_input),
+            "fresh canonical JPEG and kept pack produce the same prepared input"
+        );
+        drop(fresh_pack);
+        drop(fresh_store);
+        drop(pack);
+        drop(store);
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        let pack = Arc::new(PackStore::open(&dir.join("packs"), &PackOptions::default()).map_err(|e| e.to_string())?);
+        let store = Arc::new(Store::open(&dir.join("reads"), true).map_err(|e| e.to_string())?);
+        let mut cold = job(&path, pack.clone(), store.clone(), true);
+        cold.key = k;
+        cold.aesthetic = service.interest(PhotoId(1), k);
+        let cold = run(cold)?;
+        assert!(!cold.decoded, "no original read or decode");
+        assert_eq!(cold.aesthetic.as_ref().and_then(|a| a.prepared_for_test()), Some(&warm_input));
+        let entry = store.get(PhotoId(1), k).ok_or("exact read entry")?;
+        let info = pack.info(Kind::Cull, cache_key(k, Kind::Cull)).ok_or("exact pack")?;
+        let dims = [info.width as usize, info.height as usize];
+        let interest = service.interest(PhotoId(1), k).ok_or("explicit interest")?;
+        let kept = prepare_pack_only(interest.clone(), &pack, cache_key(k, Kind::Cull), entry.source, 1728, dims);
+        assert_eq!(kept.prepared_for_test(), Some(&warm_input));
+        let unavailable = prepare_pack_only(interest.clone(), &pack, cache_key(k, Kind::Cull), Source::Unknown, 1728, dims);
+        assert!(unavailable.prepared_for_test().is_none());
+        let absent = prepare_pack_only(interest.clone(), &pack, cache_key(Hash128(93), Kind::Cull), entry.source, 1728, dims);
+        assert!(absent.prepared_for_test().is_none());
+        let wrong_dims = prepare_pack_only(interest, &pack, cache_key(k, Kind::Cull), entry.source, 1728, [2049, dims[1]]);
+        assert!(wrong_dims.prepared_for_test().is_none());
+        let mut full = job(&path, pack.clone(), store.clone(), true);
+        full.key = k;
+        full.target = CULL_EDGE * 2;
+        full.aesthetic = service.interest(PhotoId(1), k);
+        let full = run(full)?;
+        assert_eq!(full.picture.quality, Quality::StandIn);
+        assert!(full.aesthetic.as_ref().and_then(|a| a.prepared_for_test()).is_none());
+        drop(pack);
+        drop(store);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
     }
     #[test]
     fn a_tight_pack_refuses_new_run_picture_instead_of_evicting_pinned_one() {

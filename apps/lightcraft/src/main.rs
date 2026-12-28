@@ -671,6 +671,16 @@ fn app_command(args: &[String], nightly: bool) -> Result<AppCommand, String> {
 }
 
 fn main() -> eframe::Result {
+    if matches!(std::env::args_os().skip(1).collect::<Vec<_>>().as_slice(), [arg] if arg == "--aesthetic-self-test") {
+        match lightcraft_engine::embedded_aesthetic_self_test() {
+            Ok(proof) => println!("{proof}"),
+            Err(problem) => {
+                eprintln!("{problem}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     let started_at = std::time::Instant::now();
     let Some(args) = prepare_launch() else { return Ok(()) };
     // First, so every start-up record is kept for the log file (`logging`).

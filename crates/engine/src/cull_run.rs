@@ -297,7 +297,17 @@ impl CullRun {
 
     pub fn plan(&self, catalog: &Catalog) -> Option<Commit> {
         self.staged()?;
-        let mut plan = self.run.plan_commit()?;
+        self.run.plan_commit().map(|plan| Self::protect_plan(catalog, plan))
+    }
+
+    /// Exact hypothetical plan on the same currently shown stop, using the
+    /// same protection filter as the actual staged commit (no staging/IO).
+    pub fn plan_for(&self, catalog: &Catalog, key: u64) -> Option<Commit> {
+        self.staged()?;
+        self.run.plan_commit_for_current_stop(key).map(|plan| Self::protect_plan(catalog, plan))
+    }
+
+    fn protect_plan(catalog: &Catalog, mut plan: Commit) -> Commit {
         // The staged keep is explicit. Every other automatic pick/reject
         // leaves independent conflicting companion flags unchanged.
         plan.exposures.retain(|key| {
@@ -316,7 +326,7 @@ impl CullRun {
                 true
             }
         });
-        Some(plan)
+        plan
     }
 
     pub(crate) fn clear_board(&mut self) {

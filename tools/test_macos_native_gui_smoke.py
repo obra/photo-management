@@ -15,9 +15,17 @@ SOURCE = "1" * 40
 ROOT = "teststrip-0.24.0-alpha-macos-arm64"
 
 
-def archive(path, mutate=None, version="0.24.0"):
-    root = f"teststrip-{version}-alpha-macos-arm64"
-    contents = {n: b"x" for n in smoke.FILES}
+def archive(path, mutate=None, version="0.24.0", embedded_nima=False):
+    flavor = "alpha-nima" if embedded_nima else "alpha"
+    root = f"teststrip-{version}-{flavor}-macos-arm64"
+    allowed = smoke.FILES | smoke.NIMA_FILES if embedded_nima else smoke.FILES
+    contents = {n: b"x" for n in allowed}
+    if mutate == "missing-nima-notice":
+        contents.pop("NIMA-NOTICE.txt")
+    if mutate == "missing-cormorant-license":
+        contents.pop("OFL-CormorantGaramond.txt")
+    if mutate == "loose-model":
+        contents["model.onnx"] = b"not an executable-embedded model"
     contents["BUILD-SOURCE.txt"] = f"{SOURCE}\nmacos-arm64\n".encode()
     contents[f"{smoke.CONTENTS}/Resources/Licenses/BUILD-SOURCE.txt"] = contents["BUILD-SOURCE.txt"]
     contents[f"{smoke.CONTENTS}/Info.plist"] = plistlib.dumps({
@@ -85,6 +93,26 @@ class SmokeTests(unittest.TestCase):
             bundle = smoke.extract_bundle(a, out, SOURCE)
             self.assertEqual(bundle, out / ROOT / "Teststrip.app")
             self.assertEqual((bundle / "Contents/MacOS/Teststrip").stat().st_mode & 0o777, 0o755)
+
+    def test_explicit_embedded_variant_requires_only_legal_additions(self):
+        for mutation in (None, "missing-nima-notice", "missing-cormorant-license", "loose-model"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as td:
+                p = Path(td)
+                a = p / "teststrip-0.24.0-alpha-nima-macos-arm64.tar.gz"
+                archive(a, mutation, embedded_nima=True)
+                out = p / "extract"
+                out.mkdir()
+                with self.assertRaises(smoke.ProbeError):
+                    smoke.extract_bundle(a, out, SOURCE)
+                if mutation is None:
+                    bundle = smoke.extract_bundle(a, out, SOURCE, embedded_nima=True)
+                    licenses = bundle / "Contents/Resources/Licenses"
+                    self.assertTrue((licenses / "NIMA-NOTICE.txt").is_file())
+                    self.assertTrue((licenses / "OFL-CormorantGaramond.txt").is_file())
+                    self.assertTrue((bundle.parent / "OFL-CormorantGaramond.txt").is_file())
+                else:
+                    with self.assertRaises(smoke.ProbeError):
+                        smoke.extract_bundle(a, out, SOURCE, embedded_nima=True)
 
     def test_prerelease_plist_short_version_and_full_source(self):
         with tempfile.TemporaryDirectory() as td:

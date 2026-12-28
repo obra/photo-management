@@ -154,6 +154,8 @@ impl LightcraftApp {
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
         self.apply_settings(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        panels::aesthetics::poll(self, ctx);
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }

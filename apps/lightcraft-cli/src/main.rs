@@ -124,6 +124,7 @@ USAGE:
       rating, and importing N files in place (default 2000) and copying M (default 200). Libraries
       are made in a new folder under DIR (default: the temp folder); nothing is written next to the
       photos. --files K reads only the first K files by name (a sample of a slow network folder).
+  lightcraft-cli --aesthetic-self-test   authored proof of an optional embedded local model (no photos)
   lightcraft-cli --version | --help
 ";
 
@@ -174,6 +175,18 @@ fn launch_profile_refusal(args: impl Iterator<Item = String>) -> Option<String> 
 }
 
 fn main() -> ExitCode {
+    if matches!(std::env::args_os().skip(1).collect::<Vec<_>>().as_slice(), [arg] if arg == "--aesthetic-self-test") {
+        return match lightcraft_engine::embedded_aesthetic_self_test() {
+            Ok(proof) => {
+                println!("{proof}");
+                ExitCode::SUCCESS
+            }
+            Err(problem) => {
+                eprintln!("{problem}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(refusal) = launch_profile_refusal(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
         eprintln!("{refusal}");
         return ExitCode::from(2);

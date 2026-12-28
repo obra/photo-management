@@ -1,0 +1,16 @@
+# All direct/transitive versions from the previous actual Python proof.
+# Isolated build-only wheel installation; no runtime Python dependency.
+numpy==2.3.5
+h5py==3.15.1
+onnx==1.20.0
+onnxruntime==1.23.2
+Pillow==13.0.0
+protobuf==7.37.1
+ml_dtypes==0.7.0
+typing_extensions==4.16.0
+coloredlogs==15.0.1
+flatbuffers==26.12.11
+humanfriendly==10.1
+packaging==26.4
+sympy==1.14.0
+mpmath==1.3.0
