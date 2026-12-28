@@ -1756,7 +1756,7 @@ pub(crate) fn column_rect(ctx: &egui::Context, panel: Panel) -> Option<egui::Rec
 /// The sole ordinary start-dock beside a Canvas can be drawn as navigation
 /// rather than a palette window. Anything more complex keeps the actual dock.
 fn quiet_library_width(app: &crate::LightcraftApp, ui: &egui::Ui, canonical: &Workspace, fit: &Workspace) -> Option<f32> {
-    if !crate::panels::topbar::library_reference(app, ui.ctx())
+    if !crate::panels::topbar::library_reference_sidebar(app, ui.ctx())
         || canonical.locked
         || app.dock_flyout.is_some()
         || app.dock_focus.is_some()

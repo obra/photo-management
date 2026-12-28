@@ -1804,15 +1804,19 @@ mod tests {
             let regular = definitions.families.get(&FontFamily::Proportional).expect("regular family");
             let strong = definitions.families.get(&semibold_family()).expect("strong family");
             assert_eq!(regular.get(1..), strong.get(1..));
-            let editorial_count = usize::from(cfg!(not(target_arch = "wasm32")));
+            let editorial_count = 2 * usize::from(cfg!(not(target_arch = "wasm32")));
             assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len() + editorial_count);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let editorial = definitions.families.get(&FontFamily::Name(FONT_EDITORIAL.into())).expect("editorial family");
-                assert_eq!(editorial.first().map(String::as_str), Some("NotoSerif"));
-                assert_eq!(editorial.get(1..), regular.get(..));
-                assert!(!regular.iter().any(|name| name == "NotoSerif"));
-                assert!(!strong.iter().any(|name| name == "NotoSerif"));
+                assert_eq!(editorial.first().map(String::as_str), Some("CormorantGaramond"));
+                assert_eq!(editorial.get(1).map(String::as_str), Some("NotoSerif"));
+                assert_eq!(editorial.get(2..), regular.get(..));
+                for name in ["CormorantGaramond", "NotoSerif"] {
+                    assert!(definitions.font_data.contains_key(name), "{name} is registered");
+                    assert!(!regular.iter().any(|face| face == name));
+                    assert!(!strong.iter().any(|face| face == name));
+                }
             }
         }
     }

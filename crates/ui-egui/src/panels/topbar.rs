@@ -172,6 +172,15 @@ pub(crate) const LIBRARY_BODY_CONTROLS_MIN_WIDTH: f32 = 1000.0;
 /// header. The compact/non-grid paths keep their proven full controls;
 /// the photographer can also explicitly reveal all controls on demand.
 pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // A browsed Local folder uses its own path/actions header instead of
+    // the collection header. Keep the one direct toolbar Filter there.
+    library_reference_sidebar(app, ctx) && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
+}
+
+/// Keep the same navigation input owner while selecting a Local folder.
+/// Its different grid/header actions must not replace the sidebar list or
+/// discard its keyboard focus midway through an ordinary source selection.
+pub(crate) fn library_reference_sidebar(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     // Conservatively reserve each visible dock's saved width and its divider.
     // A temporarily narrowed/iconic/floating dock may leave more body room,
     // but a full toolbar is always preferable to losing the only direct Filter.
@@ -184,9 +193,6 @@ pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> boo
         && width - left - right >= LIBRARY_BODY_CONTROLS_MIN_WIDTH
         && ctx.content_rect().height() >= 700.0
         && !app.session.catalog.is_empty()
-        // A browsed Local folder uses its own path/actions header instead of
-        // the collection header. Keep the one direct toolbar Filter there.
-        && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
         && !app.shell_nav.library_controls_open
 }
 

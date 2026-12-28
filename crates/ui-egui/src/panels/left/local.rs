@@ -621,6 +621,18 @@ fn flatten(
 pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &LocalNow) {
     let (local, current) = (&now.places, now.current.as_deref());
     let mut rows = Vec::new();
+    // Keep the way back at the start of Local instead of below every expanded folder.
+    // One hidden place comes back from the row itself; several are listed, so
+    // each comes back on its own, or all at once (issue #2114: the row used to bring every one back)
+    let hidden = now.hidden.len();
+    if hidden > 0 {
+        let label = crate::i18n::tr_format!("Show {hidden} hidden location{}", if hidden == 1 { "" } else { "s" }, hidden = hidden);
+        rows.push(
+            SideRow::new("local:restoreHidden", "folder", label)
+                .key(RESTORE)
+                .tip(crate::i18n::tr("Put the locations you removed from Local back (no files change)")),
+        );
+    }
     let mut meta = HashMap::new();
     let mut listings = LocalListings::default();
     let mut admitted = expansion_admissions(ui.ctx());
@@ -636,17 +648,6 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let browse = app.services.pick_folder.is_some();
     if browse {
         rows.push(SideRow::new("local:browse", "plus", crate::i18n::tr("Browse Folder…")).key(BROWSE));
-    }
-    // the way back for hidden places: one comes back from the row itself; several are listed, so
-    // each comes back on its own, or all at once (issue #2114: the row used to bring every one back)
-    let hidden = now.hidden.len();
-    if hidden > 0 {
-        let label = crate::i18n::tr_format!("Show {hidden} hidden location{}", if hidden == 1 { "" } else { "s" }, hidden = hidden);
-        rows.push(
-            SideRow::new("local:restoreHidden", "folder", label)
-                .key(RESTORE)
-                .tip(crate::i18n::tr("Put the locations you removed from Local back (no files change)")),
-        );
     }
     let selected = meta.iter().find(|(_, m)| current.is_some_and(|c| same_folder(c, &m.path))).map(|(key, _)| key.clone());
     let spec = SideSpec::new("local", crate::i18n::tr("Local"), app.ui.show_counts).selected(selected.as_deref());

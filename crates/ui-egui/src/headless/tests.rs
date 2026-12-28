@@ -2125,18 +2125,30 @@ fn keyword_list_filters_renames_and_suggests() {
     ex(&mut h, "photo.setMeta", json!({"ids": [vis[0], vis[1]], "addKeywords": ["travel|italy"]}));
     ex(&mut h, "photo.setMeta", json!({"ids": [vis[2]], "addKeywords": ["travel|france"]}));
     h.request("ui.set", json!({"leftPanel": true}), t);
-    // clicks land on last frame's layout: let the keyword list settle first (on a loaded machine a
-    // row could still move, and the click then hit its neighbour, e.g. "sunrise")
-    h.settle(SETTLE);
+    // The keyword section is last. Roomier editorial rows and the fixed Archive
+    // footer mean even this tall window may show only part of Travel.
+    // Scroll the actual sidebar as a photographer would, and prove the complete
+    // row is in the scroll viewport (not just its registered clipped fragment).
+    let reveal = |h: &mut Headless, id: &str| {
+        assert!(h.settle(SETTLE));
+        crate::tests::panels::scroll_sidebar(h, -480.0);
+        assert!(h.settle(SETTLE));
+        let row = crate::control::widget_rect(&h.app, id).expect("keyword row");
+        let clip = h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar viewport");
+        assert!(clip.contains_rect(row) && row.height() >= 28.0, "{id}: {row:?} in {clip:?}");
+    };
+    reveal(&mut h, "source:keyword:travel");
     let r = h.request("ui.clickWidget", json!({"id": "source:keyword:travel"}), t);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("travel"));
     assert_eq!(h.app.session.visible_cloned().len(), 3);
     // open the level, filter by the child
-    h.request("ui.clickWidget", json!({"id": "keywordToggle:travel"}), t);
-    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "keywordToggle:travel"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    reveal(&mut h, "source:keyword:travel|italy");
     let r = h.request("ui.clickWidget", json!({"id": "source:keyword:travel|italy"}), t);
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.filter.keyword.as_deref(), Some("travel|italy"));
     assert_eq!(h.app.session.visible_cloned().len(), 2);
     h.app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: "travel".into(), to: "trips".into() });
     h.settle(SETTLE);
