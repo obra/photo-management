@@ -369,7 +369,7 @@ fn ab_authority_pending_library_open_retires_pair_and_held_press_even_on_refusal
     ax_click(&mut h, current_ax);
     assert!(h.step_until(WAIT, |h| exact_group_kept(h, &ids, active)));
     key(&mut h, "Backspace");
-    assert!(h.step_until(WAIT, |h| all_open(&h, &ids)));
+    assert!(h.step_until(WAIT, |h| all_open(h, &ids)));
 }
 
 #[test]

@@ -614,6 +614,25 @@ mod tests {
         assert_eq!(source(&h.app, independent), other);
     }
 
+    fn assert_archive_repair_foreground_geometry_and_labels(h: &Headless, independent: u64) {
+        let geometry = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+        let screen = h.view.ctx.content_rect();
+        let foreground = geometry(h, "dialog:window");
+        assert!(screen.contains_rect(foreground));
+        assert!(foreground.width() >= screen.width() * 0.95);
+        let left = geometry(h, "repair:oldCard");
+        let right = geometry(h, "repair:candidateCard");
+        let rows = geometry(h, "repair:rows");
+        let confirm = geometry(h, "button:dialogOk");
+        assert!(left.is_positive() && right.is_positive() && left.right() <= right.left());
+        assert!(left.top() < rows.top() && right.top() < rows.top());
+        assert!(rows.bottom() <= confirm.top());
+        assert!(h.painted_text().iter().any(|t| t.contains("Candidate image not inspected")));
+        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
+        assert!(h.painted_text().iter().any(|t| t == "2 unchanged"));
+        assert!(crate::control::widget_rect(&h.app, &format!("check:relinkGroup:{independent}")).is_none());
+    }
+
     #[test]
     fn archive_repair_foreground_is_exact_and_requires_return_from_archive() {
         let dir = tempfile::tempdir().unwrap();
@@ -651,22 +670,7 @@ mod tests {
         assert_eq!(review["path"], new);
         assert_eq!(review["identityVerified"], false);
         assert!(selected.is_empty());
-        let geometry = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
-        let screen = h.view.ctx.content_rect();
-        let foreground = geometry(&h, "dialog:window");
-        assert!(screen.contains_rect(foreground));
-        assert!(foreground.width() >= screen.width() * 0.95);
-        let left = geometry(&h, "repair:oldCard");
-        let right = geometry(&h, "repair:candidateCard");
-        let rows = geometry(&h, "repair:rows");
-        let confirm = geometry(&h, "button:dialogOk");
-        assert!(left.is_positive() && right.is_positive() && left.right() <= right.left());
-        assert!(left.top() < rows.top() && right.top() < rows.top());
-        assert!(rows.bottom() <= confirm.top());
-        assert!(h.painted_text().iter().any(|t| t.contains("Candidate image not inspected")));
-        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
-        assert!(h.painted_text().iter().any(|t| t == "2 unchanged"));
-        assert!(crate::control::widget_rect(&h.app, &format!("check:relinkGroup:{independent}")).is_none());
+        assert_archive_repair_foreground_geometry_and_labels(&h, independent);
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));

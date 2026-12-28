@@ -584,6 +584,18 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
+fn cancel_dialog(app: &mut LightcraftApp) -> Outcome {
+    if app.ui.dialog.is_some() {
+        crate::panels::cull::ab_host_boundary(app);
+    }
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        app.renderer.forget_imports();
+        app.review_listed = None;
+    }
+    app.ui.dialog = None;
+    ok(Value::Null)
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -789,17 +801,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
             None => err("no dialog open"),
         },
-        "ui.dialog.cancel" => {
-            if app.ui.dialog.is_some() {
-                crate::panels::cull::ab_host_boundary(app);
-            }
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
-                app.renderer.forget_imports();
-                app.review_listed = None;
-            }
-            app.ui.dialog = None;
-            ok(Value::Null)
-        }
+        "ui.dialog.cancel" => cancel_dialog(app),
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {

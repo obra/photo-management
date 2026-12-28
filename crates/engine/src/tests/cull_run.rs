@@ -1442,73 +1442,82 @@ fn an_unsavable_cull_place_does_not_prevent_the_catalog_from_saving() {
     s.close_library().unwrap();
 }
 
+fn comparison_plan_fixture(linked: bool) -> (Session, [PhotoId; 4], PhotoId) {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let (mut s, ids) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    p.kind = MediaKind::Raw;
+    p.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: linked, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(p) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(ids[1]), Some(raw));
+    if linked {
+        // Independent raw reject + undecided JPEG is mixed, not an
+        // implicit permission to overwrite either physical file.
+        s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
+    }
+    (s, ids, raw)
+}
+
+fn assert_exact_comparison_plan(linked: bool) {
+    let (mut s, [a, b, c, d], raw) = comparison_plan_fixture(linked);
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
+    let before = s.commits();
+    let undo_before = s.undo.len();
+    let physical = (flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d));
+    let run = s.cull_run.as_ref().unwrap();
+    let stage = run.staged();
+    assert_eq!(stage, Some(a.0));
+    let plan = run.plan_for(&s.catalog, c.0).expect("visible candidate in this stop");
+    let active_plan = run.plan(&s.catalog).expect("current staged plan");
+    let marks = [a, raw, c, d].map(|id| run.run().mark(id.0));
+    assert_eq!(plan.keep, c.0);
+    assert_eq!(plan.reject, vec![a.0]);
+    assert!(plan.left_out.contains(&raw.0));
+    assert!(run.plan_for(&s.catalog, b.0).is_none(), "hidden JPEG is not an exposed comparison candidate");
+    assert!(run.plan_for(&s.catalog, d.0).is_none(), "another stop cannot enter comparison");
+    assert_eq!(run.plan_for(&s.catalog, a.0), run.plan(&s.catalog));
+    assert_eq!(run.staged(), stage);
+    assert_eq!(s.commits(), before);
+    assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
+    let expected = json!(plan);
+    let mut wrong = expected.clone();
+    wrong["reject"] = json!([d.0]);
+    assert!(s.execute("cull.keep", &json!({"left":c.0,"expectedPlan":wrong})).is_err());
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), stage);
+    assert_eq!(s.commits(), before);
+    let mut stale_active = json!(active_plan);
+    stale_active["reject"] = json!([d.0]);
+    // Same staged keep ID, wrong exact rejection scope. The canonical
+    // engine refresh happens before this commit-path refusal.
+    assert!(s.execute("cull.commit", &json!({"photo":a.0,"expectedPlan":stale_active})).is_err());
+    assert_eq!(s.commits(), before);
+    assert_eq!(s.undo.len(), undo_before);
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), stage);
+    assert_eq!([a, raw, c, d].map(|id| s.cull_run.as_ref().unwrap().run().mark(id.0)), marks);
+    assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
+    let actual = call(&mut s, "cull.keep", json!({"left":c.0,"expectedPlan":expected}));
+    assert_eq!(actual["kept"], json!(plan.keep));
+    assert_eq!(actual["rejected"], json!(plan.reject));
+    assert_eq!(actual["exposures"], json!(plan.exposures));
+    assert_eq!(actual["alsoKept"], json!(plan.also_kept));
+    assert_eq!(actual["leftOut"], json!(plan.left_out));
+    assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Reject, Flag::Pick));
+    assert_eq!((flag(&s, b), flag(&s, raw), flag(&s, d)), (physical.1, physical.2, physical.4));
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
+}
+
 #[test]
 fn exact_comparison_plan_for_key_is_read_only_and_preserves_protected_physical_siblings() {
-    use lightcraft_catalog::{LibrarySettings, MediaKind};
     for linked in [false, true] {
-        let (mut s, [a, b, c, d]) = fixture();
-        let raw = s.catalog.alloc_photo_id();
-        let mut p = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
-        p.kind = MediaKind::Raw;
-        p.captured = Some("2026-05-01T10:00:01".into());
-        s.catalog
-            .apply(Op::Batch {
-                ops: vec![
-                    Op::SetLibrarySettings { settings: LibrarySettings { pairs: linked, ..Default::default() } },
-                    Op::AddPhoto { photo: Box::new(p) },
-                ],
-            })
-            .unwrap();
-        assert_eq!(s.catalog.companion_of(b), Some(raw));
-        if linked {
-            // Independent raw reject + undecided JPEG is mixed, not an
-            // implicit permission to overwrite either physical file.
-            s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
-        }
-        call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0]}));
-        let before = s.commits();
-        let undo_before = s.undo.len();
-        let physical = (flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d));
-        let run = s.cull_run.as_ref().unwrap();
-        let stage = run.staged();
-        assert_eq!(stage, Some(a.0));
-        let plan = run.plan_for(&s.catalog, c.0).expect("visible candidate in this stop");
-        let active_plan = run.plan(&s.catalog).expect("current staged plan");
-        let marks = [a, raw, c, d].map(|id| run.run().mark(id.0));
-        assert_eq!(plan.keep, c.0);
-        assert_eq!(plan.reject, vec![a.0]);
-        assert!(plan.left_out.contains(&raw.0));
-        assert!(run.plan_for(&s.catalog, b.0).is_none(), "hidden JPEG is not an exposed comparison candidate");
-        assert!(run.plan_for(&s.catalog, d.0).is_none(), "another stop cannot enter comparison");
-        assert_eq!(run.plan_for(&s.catalog, a.0), run.plan(&s.catalog));
-        assert_eq!(run.staged(), stage);
-        assert_eq!(s.commits(), before);
-        assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
-        let expected = json!(plan);
-        let mut wrong = expected.clone();
-        wrong["reject"] = json!([d.0]);
-        assert!(s.execute("cull.keep", &json!({"left":c.0,"expectedPlan":wrong})).is_err());
-        assert_eq!(s.cull_run.as_ref().unwrap().staged(), stage);
-        assert_eq!(s.commits(), before);
-        let mut stale_active = json!(active_plan);
-        stale_active["reject"] = json!([d.0]);
-        // Same staged keep ID, wrong exact rejection scope. The canonical
-        // engine refresh happens before this commit-path refusal.
-        assert!(s.execute("cull.commit", &json!({"photo":a.0,"expectedPlan":stale_active})).is_err());
-        assert_eq!(s.commits(), before);
-        assert_eq!(s.undo.len(), undo_before);
-        assert_eq!(s.cull_run.as_ref().unwrap().staged(), stage);
-        assert_eq!([a, raw, c, d].map(|id| s.cull_run.as_ref().unwrap().run().mark(id.0)), marks);
-        assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
-        let actual = call(&mut s, "cull.keep", json!({"left":c.0,"expectedPlan":expected}));
-        assert_eq!(actual["kept"], json!(plan.keep));
-        assert_eq!(actual["rejected"], json!(plan.reject));
-        assert_eq!(actual["exposures"], json!(plan.exposures));
-        assert_eq!(actual["alsoKept"], json!(plan.also_kept));
-        assert_eq!(actual["leftOut"], json!(plan.left_out));
-        assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Reject, Flag::Pick));
-        assert_eq!((flag(&s, b), flag(&s, raw), flag(&s, d)), (physical.1, physical.2, physical.4));
-        call(&mut s, "edit.undo", json!({}));
-        assert_eq!((flag(&s, a), flag(&s, b), flag(&s, raw), flag(&s, c), flag(&s, d)), physical);
+        assert_exact_comparison_plan(linked);
     }
 }

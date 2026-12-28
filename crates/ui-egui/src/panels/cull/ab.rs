@@ -507,8 +507,8 @@ fn inspect_pane(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, id: u64, paint
     let salt = (pair.target.generation, pair.target.run, pair.target.photo, pair.candidate, pair.workstation, id);
     let response = ui.interact(paint.fitted, ui.scope_id().with(("ab-inspection", salt)), egui::Sense::click_and_drag());
     let name = tr("Inspect matching region");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-    widgets::screen_reader_name(ui.ctx(), response.id, &name);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    widgets::screen_reader_name(ui.ctx(), response.id, name);
     super::release_pointer_focus(&response);
     let old = inspection_key(app);
     let scroll = if response.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
