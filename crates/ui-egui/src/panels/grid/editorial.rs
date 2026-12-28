@@ -4,6 +4,7 @@ use super::{CAPTION_H, HEADER_H, date_jump, gallery_inset, host};
 use crate::{
     LightcraftApp,
     contact_sheet::{self, Anchor, Scope},
+    icons::{self, Icon},
     state::{GridBadges, ViewMode},
     theme::{ShellPalette, Tokens, editorial_font},
     widgets,
@@ -24,9 +25,9 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     let controls = wide && hr.width() >= crate::panels::topbar::LIBRARY_BODY_CONTROLS_MIN_WIDTH;
     let edge = hr.right() - inset;
     let y = hr.top() + if wide { 63.0 } else { 48.0 };
-    let review = Rect::from_min_size(pos2(edge - 166.0, y), vec2(166.0, 36.0));
-    let filters = Rect::from_min_size(pos2(review.left() - 92.0, y), vec2(84.0, 36.0));
-    let scope = Rect::from_min_size(pos2(filters.left() - 154.0, y), vec2(146.0, 36.0));
+    let review = Rect::from_min_size(pos2(edge - 204.0, y), vec2(204.0, 36.0));
+    let filters = Rect::from_min_size(pos2(review.left() - 114.0, y), vec2(104.0, 36.0));
+    let scope = Rect::from_min_size(pos2(filters.left() - 146.0, y), vec2(136.0, 36.0));
     // Keep exact date navigation reachable, but let it sit above the action row
     // at wide sizes instead of competing for the collection title.
     let jump = Rect::from_min_size(pos2(edge - jump_width, hr.top() + 18.0), vec2(jump_width, 28.0));
@@ -93,7 +94,13 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         let filtered = app.session.filter != Default::default() || app.session.narrow.is_some();
         let scope_label = if filtered { "Filtered photos" } else { "All photographs" };
         let mut scope_ui = ui.new_child(egui::UiBuilder::new().id_salt("library-scope").max_rect(scope));
-        let scope_response = scope_ui.put(scope, egui::Button::new(crate::i18n::tr(scope_label)).fill(p.field));
+        // Keep the real native button response and its existing popup; the
+        // matching editorial face is paint only, never a second hit target.
+        let translated = crate::i18n::tr(scope_label);
+        let scope_response = scope_ui.put(scope, egui::Button::new("").frame(false)).on_hover_text(translated);
+        scope_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, scope_response.enabled(), translated));
+        widgets::screen_reader_name(ui.ctx(), scope_response.id, translated);
+        paint_header_action(&scope_ui, scope, &scope_response, translated, Icon::ChevronDown);
         widgets::register_response("grid:scope", scope, &scope_response);
         let mut command = None;
         egui::Popup::menu(&scope_response).show(|ui| {
@@ -113,11 +120,11 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         {
             let _ = app.run(command, serde_json::json!({}));
         }
-        let filter_response = header_button(app, ui, filters, "grid:filters", "Filters", false);
+        let filter_response = header_button(app, ui, filters, "grid:filters", "Filters", Icon::Sliders);
         if filter_response.clicked() && !crate::shell_nav::navigation_blocked(app, "view.filterBar") {
             let _ = app.run("view.filterBar", serde_json::json!({}));
         }
-        let review_response = header_button(app, ui, review, "grid:review-collection", "Review collection", false);
+        let review_response = header_button(app, ui, review, "grid:review-collection", "Review collection", Icon::Check);
         if review_response.clicked() && !app.session.view_updating() {
             let _ = crate::shell_nav::activate_task(app, "lens.cull");
         }
@@ -125,26 +132,59 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     (hr, jump)
 }
 
-fn header_button(app: &LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, label: &str, primary: bool) -> host::HostOutput {
-    let palette = ShellPalette::current(ui.ctx());
+fn header_button(app: &LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, label: &str, icon: Icon) -> host::HostOutput {
     let translated = crate::i18n::tr(label);
-    let response =
-        host::target(ui, ("library-header", app.session.library_generation(), app.ui.workstation_revision, id), rect, host::Target::new(translated));
-    let fill = if primary {
-        palette.accent
+    let response = host::target(
+        ui,
+        ("library-header", app.session.library_generation(), app.ui.workstation_revision, id),
+        rect,
+        host::Target::new(translated).tooltip(translated),
+    );
+    paint_header_action(ui, rect, &response.response, translated, icon);
+    widgets::register_response(id, rect, &response);
+    response
+}
+
+/// One painted face for all three real Library actions. The accessible name,
+/// input owner and command remain the caller's existing response.
+fn paint_header_action(ui: &egui::Ui, rect: Rect, response: &egui::Response, translated: &str, icon: Icon) {
+    let palette = ShellPalette::current(ui.ctx());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let fill = if response.is_pointer_button_down_on() {
+        palette.pressed
     } else if response.hovered() {
         palette.hover
     } else {
         palette.field
     };
-    ui.painter().rect_filled(rect, 5.0, fill);
-    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, if response.has_focus() { palette.focus } else { palette.divider }), StrokeKind::Inside);
+    painter.rect_filled(rect, 5.0, fill);
+    painter.rect_stroke(rect, 5.0, Stroke::new(1.0, if response.has_focus() { palette.focus } else { palette.divider }), StrokeKind::Inside);
     let font = Tokens::role(ui, TypeRole::Label);
-    let name =
-        widgets::elide_head(translated, rect.width() - 12.0, |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), palette.text).size().x);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, font, if primary { palette.on_accent } else { palette.text });
-    widgets::register_response(id, rect, &response);
-    response
+    let width = |s: &str| painter.layout_no_wrap(s.to_owned(), font.clone(), palette.text).size().x;
+    // Give long translations the full text area before falling back to
+    // elision. The full translated name is still exposed by the real control.
+    let with_icon = width(translated) <= rect.width() - 34.0;
+    if with_icon {
+        let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
+        let at = |offset| if rtl { rect.right() - offset } else { rect.left() + offset };
+        let glyph = Rect::from_center_size(pos2(at(20.0), rect.center().y), vec2(16.0, 16.0));
+        if icon == Icon::Check {
+            painter.rect_stroke(glyph.shrink(2.0), 2.0, Stroke::new(1.0, palette.text), StrokeKind::Inside);
+            icons::paint(&painter, glyph.shrink(2.5), icon, palette.text);
+        } else {
+            icons::paint(&painter, glyph, icon, palette.text);
+        }
+        let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        painter.text(pos2(at(32.0), rect.center().y), align, translated, font, palette.text);
+    } else {
+        let name = widgets::elide_head(translated, rect.width() - 12.0, width);
+        painter.text(rect.center(), Align2::CENTER_CENTER, name, font, palette.text);
+    }
+}
+
+fn normal_paper(ctx: &egui::Context) -> bool {
+    crate::theme::current(ctx) == Some(crate::theme::ThemeKind::Paper)
+        && !craft::ui::style::StyleCx::with_root(ctx, |cx| cx.contrast() == craft::theme::Contrast::High)
 }
 
 pub(super) fn date_heading(key: &str) -> String {
@@ -238,7 +278,10 @@ pub(super) fn resume(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
     let r = space.shrink2(vec2(inset, 4.0));
     let palette = ShellPalette::current(ui.ctx());
     let p = ui.painter().clone();
-    p.rect_filled(r, 5.0, palette.selected);
+    let wide = r.width() >= 1000.0;
+    let paper = wide && normal_paper(ui.ctx());
+    let surface = if paper { egui::Color32::from_rgb(233, 236, 227) } else { palette.selected };
+    p.rect_filled(r, 5.0, surface);
     if host::live(ui) && !ui.ctx().will_discard() {
         widgets::register_geometry(ui.ctx(), "grid:resume-card", r);
     }
@@ -265,7 +308,7 @@ pub(super) fn resume(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
         Align2::LEFT_TOP,
         crate::i18n::tr("PICK UP WHERE YOU LEFT OFF"),
         Tokens::role(ui, TypeRole::Caption),
-        palette.muted,
+        if paper { egui::Color32::from_rgb(72, 109, 95) } else { palette.muted },
     );
     let font = Tokens::get(ui.ctx()).semibold(16.0);
     let title = widgets::elide_head(&name, button.left() - x - 12.0, |s| clip.layout_no_wrap(s.to_owned(), font.clone(), palette.text).size().x);
@@ -274,12 +317,21 @@ pub(super) fn resume(app: &mut LightcraftApp, ui: &mut egui::Ui) -> bool {
     let detail_font = Tokens::role(ui, TypeRole::Caption);
     let detail_w = clip.layout_no_wrap(detail.clone(), detail_font.clone(), palette.muted).size().x;
     clip.text(pos2(x, r.top() + 49.0), Align2::LEFT_TOP, detail, detail_font, palette.muted);
-    let track_x = x + detail_w + 14.0;
-    let track_width = (button.left() - track_x - 20.0).min(200.0);
+    // Wide reference only; keep the existing compact placement and retain
+    // space for longer localized detail. The proportion is actual run counts.
+    let track_x = if wide { (x + detail_w + 14.0).max(r.left() + 372.0) } else { x + detail_w + 14.0 };
+    let track_width = (button.left() - track_x - 20.0).min(if wide { 150.0 } else { 200.0 });
     if track_width >= 24.0 {
         let track = Rect::from_min_size(pos2(track_x, r.top() + 55.0), vec2(track_width, 4.0));
-        p.rect_filled(track, 2.0, palette.divider);
-        p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())), 2.0, palette.accent);
+        let (base, fill) = if paper {
+            // A little darker than the illustrative green to ensure 3:1
+            // contrast against the track; exact progress also remains text.
+            (egui::Color32::from_rgb(208, 217, 207), egui::Color32::from_rgb(65, 129, 105))
+        } else {
+            (palette.divider, palette.accent)
+        };
+        p.rect_filled(track, 2.0, base);
+        p.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())), 2.0, fill);
     }
     if !host::live(ui) {
         return false;
