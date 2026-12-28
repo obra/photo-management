@@ -17,8 +17,9 @@ EXPECTED_CONFIG={"initializer_factor":1.0,"model_type":"siglip","text_config":{"
 EXPECTED_PREP={"do_convert_rgb":None,"do_resize":True,"size":{"height":224,"width":224},"resample":2,"do_rescale":True,"rescale_factor":1/255,"do_normalize":True,"image_mean":[.5,.5,.5],"image_std":[.5,.5,.5],"image_processor_type":"SiglipImageProcessor"}
 EXPECTED_TOK={"tokenizer_class":"GemmaTokenizer","add_eos_token":True,"add_bos_token":False,"do_lower_case":True,"model_input_names":["input_ids"],"padding_side":"right","model_max_length":1000000000000000019884624838656}
 # Publisher's Gemma metadata happens to include this inert, unrelated chat template.
+# JSON decodes its three newline escapes to literal LF characters.
 # It is never passed to the runtime tokenizer, parsed as Jinja, or executed.
-PUBLISHED_CHAT_TEMPLATE = r"""{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{% endif %}{% if (message['role'] == 'assistant') %}{% set role = 'model' %}{% else %}{% set role = message['role'] %}{% endif %}{{ '<start_of_turn>' + role + '\n' + message['content'] | trim + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}"""
+PUBLISHED_CHAT_TEMPLATE = """{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{% endif %}{% if (message['role'] == 'assistant') %}{% set role = 'model' %}{% else %}{% set role = message['role'] %}{% endif %}{{ '<start_of_turn>' + role + '\n' + message['content'] | trim + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}"""
 def tokenizer_kwargs(src):
  # Explicit allowlist: no downloaded config kwargs or template are consumed.
  return dict(tokenizer_file=str(src/'tokenizer.json'),vocab_file=str(src/'tokenizer.model'),
@@ -46,6 +47,7 @@ def no_duplicates(pairs):
 def parse_json(path):
  with path.open('rb') as f:return json.load(f,object_pairs_hook=no_duplicates)
 def staged_files(src):
+ phase('preflight_files')
  if not stat.S_ISDIR(src.lstat().st_mode):raise ValueError('approved local real directory required')
  # Reject any repo code, extra files, nested directories, or symlinks in narrowly staged input.
  if set(p.name for p in src.iterdir())!=set(FILES):raise ValueError('stage only the exact seven public filenames')
@@ -54,20 +56,24 @@ def staged_files(src):
   p=src/name;s=p.lstat()
   if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or not 0<s.st_size<=cap:raise ValueError('regular file size bound '+name)
   sizes[name]=s.st_size
+ phase('preflight_config')
  cfg=parse_json(src/'config.json')
  prep=parse_json(src/'preprocessor_config.json')
  tok=parse_json(src/'tokenizer_config.json')
  validate_configs(cfg,prep,tok)
+ phase('preflight_specials')
  specials=parse_json(src/'special_tokens_map.json')
  if set(specials)!={'pad_token','eos_token','bos_token','unk_token','additional_special_tokens'} or specials['additional_special_tokens']!=['<start_of_turn>','<end_of_turn>']:raise ValueError('unexpected special token map')
  for k,name in [('pad_token','<pad>'),('eos_token','<eos>'),('bos_token','<bos>'),('unk_token','<unk>')]:
   if specials[k]!={'content':name,'lstrip':False,'normalized':False,'rstrip':False,'single_word':False}:raise ValueError('unexpected special token definition')
  # Data-only safetensors metadata check prior to model construction; no tensor content reading here.
+ phase('preflight_tensor_header')
  p=src/'model.safetensors'
  with p.open('rb') as f:
   h=struct.unpack('<Q',f.read(8))[0]
   if not 0<h<=4*1024**2 or h+8>=sizes[p.name]:raise ValueError('safetensors header bound')
   ts=json.loads(f.read(h),object_pairs_hook=no_duplicates)
+ phase('preflight_tensor_schema')
  ranges=[];shapes={}
  for name,entry in ts.items():
   if name=='__metadata__':
@@ -80,13 +86,16 @@ def staged_files(src):
   a,b=off
   if not 0<=a<b<=sizes[p.name]-8-h or b-a!=4*math.prod(entry['shape']):raise ValueError('tensor bounds '+name)
   shapes[name]=entry['shape'];ranges.append((a,b))
+ phase('preflight_tensor_count')
  if len(shapes)!=408:raise ValueError('tensor count cap')
  # No overlapping/gapped ranges; scalar shape [] yields 1 element.
+ phase('preflight_tensor_ranges')
  pos=0
  for a,b in sorted(ranges):
   if a!=pos:raise ValueError('overlapping/gapped tensor bytes')
   pos=b
  if pos!=sizes[p.name]-8-h:raise ValueError('unclaimed bytes')
+ phase('preflight_tensor_anchors')
  if 'text_model.embeddings.token_embedding.weight' not in ts or ts['text_model.embeddings.token_embedding.weight']['shape']!=[256000,768]:raise ValueError('wrong SigLIP2 text embedding table')
  if 'vision_model.embeddings.patch_embedding.weight' not in ts or ts['vision_model.embeddings.patch_embedding.weight']['shape']!=[768,3,16,16]:raise ValueError('wrong SigLIP2 vision patches')
  return {'repo':REPO,'revision':REVISION,'sizes_bytes':sizes,'tensor_count':len(shapes),'tensor_header_bytes':h,'source_type':'staged approved local data; origin must be established by runner receipt, not this check'},shapes

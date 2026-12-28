@@ -121,8 +121,8 @@ class RunnerTests(unittest.TestCase):
   from runner import print_reference_phases
   from contextlib import redirect_stdout
   with tempfile.TemporaryDirectory() as t:
-   p=Path(t)/'r.log';p.write_text('reference_phase imports\nreference_phase preflight\nreference_phase private-unknown\nsecret\n')
+   p=Path(t)/'r.log';p.write_text('reference_phase imports\nreference_phase preflight\nreference_phase preflight_tensor_count\nreference_phase private-unknown\nsecret\n')
    out=io.StringIO()
    with redirect_stdout(out):print_reference_phases(p)
-   self.assertEqual(out.getvalue(),'reference_phase imports\nreference_phase preflight\n')
+   self.assertEqual(out.getvalue(),'reference_phase imports\nreference_phase preflight\nreference_phase preflight_tensor_count\n')
 if __name__=='__main__':unittest.main()

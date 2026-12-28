@@ -179,7 +179,7 @@ def assert_offline(plat):
    raise
   raise ValueError('Mac network bind not denied')
 MAC_PROFILE='(version 1)(allow default)(deny network*)'
-REFERENCE_PHASES={'imports','preflight','architecture','processor','inputs','weights','inference'}
+REFERENCE_PHASES={'imports','preflight','preflight_files','preflight_config','preflight_specials','preflight_tensor_header','preflight_tensor_schema','preflight_tensor_count','preflight_tensor_ranges','preflight_tensor_anchors','architecture','processor','inputs','weights','inference'}
 def mac_stage_command(cmd):
  # Supervisor uses no network or model runtime; every workload exec is inside the same deny-network profile.
  return ['/usr/bin/sandbox-exec','-p',MAC_PROFILE,sys.executable,str(Path(__file__).resolve()),'mac-child',*cmd]

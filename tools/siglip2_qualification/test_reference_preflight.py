@@ -29,6 +29,16 @@ class Preflight(unittest.TestCase):
   self.assertEqual(kw['model_input_names'],['input_ids'])
   self.assertEqual(kw['tokenizer_file'],'/approved/tokenizer.json')
   self.assertTrue(kw['add_eos_token']);self.assertFalse(kw['add_bos_token'])
+ def test_published_template_decoded_json_lf(self):
+  from reference_offline import PUBLISHED_CHAT_TEMPLATE
+  # Published tokenizer_config decoded as JSON contains three actual LF characters.
+  self.assertEqual(len(PUBLISHED_CHAT_TEMPLATE),591)
+  self.assertEqual(PUBLISHED_CHAT_TEMPLATE.count(chr(10)),3)
+  self.assertNotIn(chr(92)+'n',PUBLISHED_CHAT_TEMPLATE)
+  self.assertIn("'<start_of_turn>' + role + '"+chr(10)+"' + message",PUBLISHED_CHAT_TEMPLATE)
+  validate_configs(EXPECTED_CONFIG,EXPECTED_PREP,dict(EXPECTED_TOK,chat_template=PUBLISHED_CHAT_TEMPLATE))
+  with self.assertRaises(ValueError):
+   validate_configs(EXPECTED_CONFIG,EXPECTED_PREP,dict(EXPECTED_TOK,chat_template=PUBLISHED_CHAT_TEMPLATE.replace(chr(10),chr(92)+'n')))
  def test_inventory(self):
   validate_inventory({'a':[2,3],'b':[1]}, {'a':[2,3],'b':[1]})
   for observed in ({'a':[2,3]}, {'a':[2,3],'b':[2]}, {'a':[2,3],'b':[1],'x':[1]}):
