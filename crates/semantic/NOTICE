@@ -18,3 +18,9 @@ Model data is NOT included; proposed official google/siglip2-base-patch16-224,
 revision 75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2, publisher card Apache-2.0,
 independent training-data provenance caveat remains. No model publication.
 
+
+Numerical RGB resampling recipe is based on the documented/independently
+re-expressed mathematics of Pillow 12.2.0's Resample.c (22-bit bilinear
+coefficient normalization, horizontal then vertical u8 rounding). Reference:
+https://github.com/python-pillow/Pillow/blob/12.2.0/src/libImaging/Resample.c
+Pillow contributors, HPND license. No Pillow native code included.

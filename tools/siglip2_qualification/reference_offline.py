@@ -22,6 +22,8 @@ EXPECTED_TOK={"tokenizer_class":"GemmaTokenizer","add_eos_token":True,"add_bos_t
 PUBLISHED_CHAT_TEMPLATE = """{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{% endif %}{% if (message['role'] == 'assistant') %}{% set role = 'model' %}{% else %}{% set role = message['role'] %}{% endif %}{{ '<start_of_turn>' + role + '\n' + message['content'] | trim + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}"""
 def tokenizer_kwargs(src):
  # Explicit allowlist: no downloaded config kwargs or template are consumed.
+ # GemmaTokenizerFast accepts do_lower_case metadata as a kwarg but does not
+ # implement native lowercasing. Preserve the exact pinned backend behavior.
  return dict(tokenizer_file=str(src/'tokenizer.json'),vocab_file=str(src/'tokenizer.model'),
              add_bos_token=False,add_eos_token=True,do_lower_case=True,padding_side='right',
              model_input_names=['input_ids'],model_max_length=EXPECTED_TOK['model_max_length'],
@@ -150,6 +152,7 @@ def model_inputs(src):
  pixels=im['pixel_values'].cpu().float().contiguous()
  ids=tx['input_ids'].cpu().long().contiguous()
  if tuple(pixels.shape)!=(8,3,224,224) or tuple(ids.shape)!=(len(TEXTS),64):raise ValueError('processor shape mismatch')
+ if torch.equal(ids[0],ids[1]):raise ValueError('pinned Gemma case-preserving fixture mismatch')
  if not torch.isfinite(pixels).all() or pixels.min()<-1.000001 or pixels.max()>1.000001 or ids.min()<0 or ids.max()>=256000:raise ValueError('processor numerical bounds')
  phase('weights')
  model,load_info=SiglipModel.from_pretrained(str(src),config=c,local_files_only=True,trust_remote_code=False,use_safetensors=True,attn_implementation='eager',torch_dtype=torch.float32,output_loading_info=True)

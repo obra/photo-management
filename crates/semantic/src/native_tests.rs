@@ -92,10 +92,10 @@ fn encoder_zero_residual_paths_preserve_all_tokens() -> Result<()> {
     Ok(())
 }
 #[test]
-fn local_tokenizer_eos_lowercase_padding_and_truncation() -> Result<()> {
+fn local_tokenizer_preserves_case_unicode_eos_padding_and_truncation() -> Result<()> {
     // Small authored WordLevel tokenizer, NOT the official vocabulary. Test
     // only control-flow contract; direct public loader must reject this fixture.
-    let j=br#"{
+    let j = r#"{
       "version":"1.0","truncation":null,"padding":null,
       "added_tokens":[
        {"id":0,"content":"<pad>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
@@ -104,14 +104,17 @@ fn local_tokenizer_eos_lowercase_padding_and_truncation() -> Result<()> {
       ],
       "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},
       "post_processor":{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<eos>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<eos>":{"id":"<eos>","ids":[1],"tokens":["<eos>"]}}},
-      "decoder":null,"model":{"type":"WordLevel","vocab":{"<pad>":0,"<eos>":1,"<unk>":2,"cat":3},"unk_token":"<unk>"}
+      "decoder":null,"model":{"type":"WordLevel","vocab":{"<pad>":0,"<eos>":1,"<unk>":2,"cat":3,"CAT":4,"é":5,"É":6,"猫":7},"unk_token":"<unk>"}
     }"#;
-    assert!(QualificationTokenizer::from_approved_json(j, DESCRIPTOR.revision).is_err());
-    let raw = Tokenizer::from_bytes(j).map_err(|_| Error::Model("test tokenizer"))?;
-    let t = configure(raw, 4)?;
-    let ids = t.prepare("CAT")?;
-    assert_eq!(&ids.as_ids()[..3], &[3, 1, 0]);
-    assert!(ids.as_ids()[2..].iter().all(|v| *v == 0));
+    assert!(QualificationTokenizer::from_approved_json(j.as_bytes(), DESCRIPTOR.revision).is_err());
+    let raw = Tokenizer::from_bytes(j.as_bytes()).map_err(|_| Error::Model("test tokenizer"))?;
+    let t = configure(raw, 8)?;
+    let upper = t.prepare("CAT É 猫")?;
+    let lower = t.prepare("cat é 猫")?;
+    assert_eq!(&upper.as_ids()[..5], &[4, 6, 7, 1, 0]);
+    assert_eq!(&lower.as_ids()[..5], &[3, 5, 7, 1, 0]);
+    assert!(upper.as_ids()[4..].iter().all(|v| *v == 0));
+    assert!(lower.as_ids()[4..].iter().all(|v| *v == 0));
     let long = t.prepare(&"cat ".repeat(100))?;
     assert_eq!(long.as_ids()[63], 1);
     assert!(t.prepare(&"cat ".repeat(1000)).is_err());

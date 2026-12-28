@@ -316,7 +316,10 @@ impl QualificationTokenizer {
         if text.len() > QUERY_CAP {
             return Err(Error::Input("query byte length"));
         }
-        let output = self.0.encode(text.to_lowercase(), true).map_err(|_| Error::Input("tokenization failed"))?;
+        // The pinned GemmaTokenizerFast and SiglipProcessor preserve input
+        // case despite do_lower_case in the publisher metadata. Let the
+        // authored tokenizer JSON perform its own normalization only.
+        let output = self.0.encode(text, true).map_err(|_| Error::Input("tokenization failed"))?;
         PreparedTokens::from_ids(output.get_ids())
     }
 }

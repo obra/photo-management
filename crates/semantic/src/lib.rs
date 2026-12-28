@@ -31,7 +31,7 @@ pub struct Descriptor {
     pub tokenizer_revision: u32,
 }
 pub const DESCRIPTOR: Descriptor = Descriptor {
-    id: "google-siglip2-fixed224-candle-cpu-f32-qualification-v1",
+    id: "google-siglip2-fixed224-candle-cpu-f32-qualification-v2",
     repo: "google/siglip2-base-patch16-224",
     revision: "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2",
     precision: "f32",
@@ -44,8 +44,8 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     side: SIDE,
     patch: 16,
     patches: 196,
-    preprocess_revision: 1,
-    tokenizer_revision: 1,
+    preprocess_revision: 2,
+    tokenizer_revision: 2,
 };
 /// Always false in this source-only qualification slice, even when the optional
 /// mathematical provider is built. No path from this API to product enable.
@@ -86,8 +86,9 @@ impl PreparedImage {
         Ok(Self(x))
     }
     /// Oriented opaque RGB8 only. A bounded separable antialias-bilinear
-    /// candidate using triangle filter, downsampling support widened by ratio.
-    /// Exact non-square PIL resizing parity remains to be independently proven.
+    /// recipe matching Pillow 12.2: widened triangle support, 22-bit
+    /// quantized positive weights, horizontal then vertical u8 rounding.
+    /// Exact independent native parity remains a qualification gate.
     pub fn from_rgb(w: usize, h: usize, rgb: &[u8]) -> Result<Self> {
         let n = w.checked_mul(h).ok_or(Error::Input("image dimensions overflow"))?;
         if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM || n > MAX_PIXELS || n.checked_mul(3) != Some(rgb.len()) {
@@ -106,20 +107,22 @@ impl PreparedImage {
         &self.0
     }
 }
-fn coefficients(n: usize) -> Vec<Vec<(usize, f64)>> {
+// Pillow 12.2 RGB bilinear uses quantized 22-bit normalized coefficients
+// and integer half-up rounding for each separable pass. The reference's
+// version is intentionally fixed; Pillow 13 may use a different pass order.
+const RESAMPLE_SCALE: i64 = 1 << 22;
+fn coefficients(n: usize) -> Vec<Vec<(usize, i64)>> {
     let scale = n as f64 / SIDE as f64;
     let support = scale.max(1.0);
+    let inv = 1.0 / support;
     (0..SIDE)
         .map(|i| {
             let center = (i as f64 + 0.5) * scale;
             let start = ((center - support + 0.5).floor().max(0.0) as usize).min(n);
             let end = ((center + support + 0.5).floor().max(0.0) as usize).min(n);
-            let mut p: Vec<_> = (start..end).map(|k| (k, (1.0 - ((k as f64 + 0.5 - center) / support).abs()).max(0.0))).collect();
+            let p: Vec<_> = (start..end).map(|k| (k, (1.0 - ((k as f64 - center + 0.5) * inv).abs()).max(0.0))).collect();
             let sum = p.iter().map(|(_, a)| a).sum::<f64>();
-            for (_, a) in &mut p {
-                *a /= sum;
-            }
-            p
+            p.into_iter().map(|(k, a)| (k, (a / sum * RESAMPLE_SCALE as f64 + 0.5) as i64)).collect()
         })
         .collect()
 }
@@ -134,16 +137,16 @@ fn resize_rgb(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>> {
     for y in 0..h {
         for (x, ws) in cx.iter().enumerate() {
             for c in 0..3 {
-                let v = ws.iter().map(|(k, a)| f64::from(rgb[(y * w + *k) * 3 + c]) * a).sum::<f64>();
-                tmp[(y * SIDE + x) * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+                let v = ws.iter().map(|(k, a)| i64::from(rgb[(y * w + *k) * 3 + c]) * a).sum::<i64>();
+                tmp[(y * SIDE + x) * 3 + c] = ((v + RESAMPLE_SCALE / 2) >> 22).clamp(0, 255) as u8;
             }
         }
     }
     for (y, ws) in cy.iter().enumerate() {
         for x in 0..SIDE {
             for c in 0..3 {
-                let v = ws.iter().map(|(k, a)| f64::from(tmp[(*k * SIDE + x) * 3 + c]) * a).sum::<f64>();
-                out[(y * SIDE + x) * 3 + c] = v.round().clamp(0.0, 255.0) as u8;
+                let v = ws.iter().map(|(k, a)| i64::from(tmp[(*k * SIDE + x) * 3 + c]) * a).sum::<i64>();
+                out[(y * SIDE + x) * 3 + c] = ((v + RESAMPLE_SCALE / 2) >> 22).clamp(0, 255) as u8;
             }
         }
     }
