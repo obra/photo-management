@@ -678,6 +678,39 @@ mod tests {
         assert!(crate::control::widget_rect(&h.app, &format!("check:relinkGroup:{independent}")).is_none());
     }
 
+    /// Real registered regions at the selected wide reference size. Keep
+    /// the existing authority test intact and add the visual witness before
+    /// the real checkbox click/apply/Undo. The tolerances allow font metrics
+    /// and SDK title/frame padding, not the old short-card/late-footer layout.
+    fn assert_repair_reference_anchors(h: &Headless) {
+        let rect = |id| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing actual {id}"));
+        let title = rect("repair:heading");
+        let left = rect("repair:oldCard");
+        let right = rect("repair:candidateCard");
+        let rows = rect("repair:rows");
+        let summary = rect("repair:summary");
+        let ok = rect("button:dialogOk");
+        let cancel = rect("button:dialogCancel");
+        assert!((75.0..=115.0).contains(&title.top()), "actual heading {title:?}");
+        for card in [left, right] {
+            assert!((155.0..=185.0).contains(&card.top()), "actual card starts {card:?}");
+            assert!((390.0..=435.0).contains(&card.height()), "actual tall card {card:?}");
+        }
+        assert!((10.0..=19.0).contains(&(right.left() - left.right())), "actual card gutter {left:?}, {right:?}");
+        for id in ["repair:oldPreview", "repair:candidatePreview"] {
+            let preview = rect(id);
+            assert!(preview.width() >= 290.0 && preview.height() >= 230.0, "actual honest preview well {preview:?}");
+            assert!((215.0..=246.0).contains(&preview.top()), "actual preview y:{preview:?}");
+        }
+        assert!((627.0..=670.0).contains(&rows.top()), "actual record region {rows:?}");
+        assert!(rows.bottom() <= summary.top() && summary.bottom() <= ok.top(), "scope and action overlap");
+        assert!((765.0..=817.0).contains(&ok.top()) && (ok.top() - cancel.top()).abs() <= 1.0, "{ok:?} {cancel:?}");
+        assert!(ok.width() >= 195.0 && cancel.width() >= 121.0 && ok.height() >= 46.0 && cancel.height() >= 46.0);
+        for id in ["button:dialogOk", "button:dialogCancel"] {
+            assert_eq!(h.app.widgets.iter().filter(|(key, _)| key == id).count(), 1, "one actual {id}, never a painted duplicate");
+        }
+    }
+
     #[test]
     fn archive_repair_foreground_is_exact_and_requires_return_from_archive() {
         let dir = tempfile::tempdir().unwrap();
@@ -716,12 +749,14 @@ mod tests {
         assert_eq!(review["identityVerified"], false);
         assert!(selected.is_empty());
         assert_archive_repair_foreground_geometry_and_labels(&h, independent);
+        assert_repair_reference_anchors(&h);
         assert_repair_summary_visible(&h, 0, 2);
         assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
         assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
         assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
         assert!(h.painted_text().iter().any(|t| t == "1 unchanged"));
         assert_repair_summary_visible(&h, 1, 1);
+        assert_repair_reference_anchors(&h);
         assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
         assert_eq!(source(&h.app, original), old);
         assert_eq!(source(&h.app, copy), new);

@@ -106,9 +106,22 @@ fn remaining(ui: &egui::Ui, top: f32, body_max: f32) -> f32 {
     (body_max - (ui.cursor().top() - top)).min(ui.clip_rect().bottom() - ui.cursor().top()).max(1.0)
 }
 
-fn card_frame(ui: &egui::Ui, margin: i8) -> egui::Frame {
+/// The selected reference is the 1440×900 foreground. Smaller screens and
+/// RTL hosts keep the established compact/translated modal treatment.
+pub(crate) fn reference_wide(ui: &egui::Ui) -> bool {
+    let screen = ui.ctx().content_rect();
+    screen.width() >= 1380.0 && screen.height() >= 880.0 && !craft::ui::runtime::env::Env::of(ui).direction.is_rtl()
+}
+
+fn normal_paper(ctx: &egui::Context) -> bool {
+    crate::theme::current(ctx) == Some(crate::theme::ThemeKind::Paper)
+        && !craft::ui::style::StyleCx::with_root(ctx, |cx| cx.contrast() == craft::theme::Contrast::High)
+}
+
+fn card_frame(ui: &egui::Ui, margin: egui::Margin, reference: bool) -> egui::Frame {
     let p = crate::theme::ShellPalette::current(ui.ctx());
-    egui::Frame::NONE.fill(p.field).stroke(egui::Stroke::new(1.0, p.divider)).corner_radius(8.0).inner_margin(egui::Margin::same(margin))
+    let fill = if reference && normal_paper(ui.ctx()) { egui::Color32::WHITE } else { p.field };
+    egui::Frame::NONE.fill(fill).stroke(egui::Stroke::new(1.0, p.divider)).corner_radius(8.0).inner_margin(margin)
 }
 
 struct PathCard<'a> {
@@ -146,10 +159,13 @@ fn path_facts(ui: &mut egui::Ui, card: &PathCard<'_>, displayed: bool) {
     }
 }
 
-fn preview_matte(ui: &mut egui::Ui, tex: Option<&crate::render::Tex>, size: egui::Vec2) {
+fn preview_matte(ui: &mut egui::Ui, tex: Option<&crate::render::Tex>, size: egui::Vec2, widget: &str) {
     let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let palette = crate::theme::ShellPalette::current(ui.ctx());
     ui.painter().rect_filled(area, 2.0, palette.control);
+    if real(ui) {
+        crate::widgets::register_geometry(ui.ctx(), widget, area.intersect(ui.clip_rect()));
+    }
     if let Some(tex) = tex {
         let fit = crate::panels::detail::fit_texture_rect(area, tex.size);
         ui.painter().with_clip_rect(area).image(
@@ -161,16 +177,35 @@ fn preview_matte(ui: &mut egui::Ui, tex: Option<&crate::render::Tex>, size: egui
     }
 }
 
-fn path_card(ui: &mut egui::Ui, card: PathCard<'_>, preview_height: f32) {
-    let card_ui = card_frame(ui, if preview_height > 0.0 { 16 } else { 8 }).show(ui, |ui| {
+fn path_card(ui: &mut egui::Ui, card: PathCard<'_>, preview_height: f32, reference: bool, card_height: f32) {
+    let margin = if reference {
+        20
+    } else if preview_height > 0.0 {
+        16
+    } else {
+        8
+    };
+    let card_ui = card_frame(ui, egui::Margin::same(margin), reference).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.strong(tr(card.heading));
+        let inner_top = ui.cursor().top();
+        if reference {
+            ui.set_min_height((card_height - 2.0 * f32::from(margin)).max(0.0));
+            let palette = crate::theme::ShellPalette::current(ui.ctx());
+            ui.label(egui::RichText::new(tr(card.heading)).size(15.0).strong().color(palette.muted));
+            ui.add_space((inner_top + 40.0 - ui.cursor().top()).max(0.0));
+        } else {
+            ui.strong(tr(card.heading));
+        }
         if preview_height > 0.0 && ui.available_width() >= 350.0 {
             let width = (ui.available_width() * 0.48).clamp(100.0, 306.0);
             ui.horizontal(|ui| {
+                if reference {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                }
                 // A neutral empty matte when unavailable. Never paint a
                 // look-alike candidate or borrow a different record's image.
-                preview_matte(ui, card.thumbnail, egui::vec2(width, preview_height));
+                let widget = if card.candidate { "repair:candidatePreview" } else { "repair:oldPreview" };
+                preview_matte(ui, card.thumbnail, egui::vec2(width, preview_height), widget);
                 ui.vertical(|ui| {
                     ui.set_max_width(ui.available_width());
                     path_facts(ui, &card, card.thumbnail.is_some());
@@ -179,13 +214,32 @@ fn path_card(ui: &mut egui::Ui, card: PathCard<'_>, preview_height: f32) {
         } else {
             path_facts(ui, &card, false);
         }
+        if reference {
+            // Both statements describe the explicit review, not a new file
+            // inspection, content identity or a promise about later changes.
+            ui.add_space((inner_top + card_height - 88.0 - ui.cursor().top()).max(0.0));
+            let palette = crate::theme::ShellPalette::current(ui.ctx());
+            ui.label(
+                egui::RichText::new(tr(if card.candidate { "Candidate path differs." } else { "Old link was unresolved at review time." }))
+                    .size(14.0)
+                    .color(palette.muted),
+            );
+        }
     });
     if real(ui) {
         crate::widgets::register_geometry(ui.ctx(), card.widget, card_ui.response.rect.intersect(ui.clip_rect()));
     }
 }
 
-fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Value, wide: bool, height: f32, error: Option<&str>) {
+#[derive(Clone, Copy)]
+struct ComparisonLayout {
+    wide: bool,
+    height: f32,
+    reference: bool,
+}
+
+fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Value, layout: ComparisonLayout, error: Option<&str>) {
+    let ComparisonLayout { wide, height, reference } = layout;
     let preview_height = if wide { (height - 64.0).clamp(80.0, 245.0) } else { 0.0 };
     let cards = [
         PathCard {
@@ -218,14 +272,19 @@ fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Val
                     ui.small(tr("Files and sidecars stay in place. Edit → Undo restores the old links."));
                 }
                 if wide {
+                    if reference {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                    }
+                    // Measure card contents in the same scroll body as the
+                    // exact paths. Long localized facts may still scroll.
                     ui.columns(2, |columns| {
                         for (column, card) in columns.iter_mut().zip(cards) {
-                            path_card(column, card, preview_height);
+                            path_card(column, card, preview_height, reference, height);
                         }
                     });
                 } else {
                     for card in cards {
-                        path_card(ui, card, preview_height);
+                        path_card(ui, card, preview_height, false, height);
                     }
                 }
             },
@@ -235,7 +294,7 @@ fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Val
     }
 }
 
-fn record_row(app: &LightcraftApp, ui: &mut egui::Ui, record: &Value, selected: &mut Vec<u64>, can_select: bool, wide: bool) {
+fn record_row(app: &LightcraftApp, ui: &mut egui::Ui, record: &Value, selected: &mut Vec<u64>, can_select: bool, wide: bool, reference: bool) {
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let Some(id) = record["id"].as_u64() else { return };
@@ -245,7 +304,8 @@ fn record_row(app: &LightcraftApp, ui: &mut egui::Ui, record: &Value, selected: 
     let eligible = can_select && !pending;
     let mut checked = selected.contains(&id);
     let label = if copy.is_empty() { format!("{name} · #{id}") } else { format!("{name} · {copy} · #{id}") };
-    card_frame(ui, if wide { 6 } else { 3 }).show(ui, |ui| {
+    let margin = if reference { egui::Margin::symmetric(14, 6) } else { egui::Margin::same(if wide { 6 } else { 3 }) };
+    card_frame(ui, margin, reference).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.set_min_height(if wide { 30.0 } else { 22.0 });
         let shown = ui
@@ -314,17 +374,41 @@ fn selection_summary(ui: &mut egui::Ui, rect: egui::Rect, count: usize, total: u
     }
 }
 
-fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
-    let Dialog::RelinkGroup { library, review, selected, error } = dialog else { return };
-    let top = ui.cursor().top();
-    let wide = ui.available_width() >= 740.0 && body_max >= 380.0;
-    let current = *library == app.session.library_generation();
-    if wide {
+fn review_heading(ui: &mut egui::Ui, wide: bool, reference: bool) {
+    if reference {
+        let screen = ui.ctx().content_rect();
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        ui.add_space((screen.top() + 79.0 - ui.cursor().top()).max(0.0));
+        let title = ui.label(egui::RichText::new(tr("Relink a missing photo")).size(32.0).strong().color(palette.text));
+        if real(ui) {
+            crate::widgets::register_geometry(ui.ctx(), "repair:heading", title.rect.intersect(ui.clip_rect()));
+        }
+        ui.label(
+            egui::RichText::new(tr("Identity was not verified. Choose only the records that should point to this file."))
+                .size(15.0)
+                .color(palette.muted),
+        );
+        ui.label(
+            egui::RichText::new(tr("Only catalog links change. Files and sidecars stay in place. Edit → Undo restores the old links."))
+                .size(13.0)
+                .color(palette.muted),
+        );
+        ui.add_space((screen.top() + 169.0 - ui.cursor().top()).max(0.0));
+    } else if wide {
         ui.label(tr("Identity was not verified. Choose only the records that should point to this file."));
         ui.small(tr("Only catalog links change. Files and sidecars stay in place. Edit → Undo restores the old links."));
     } else {
         ui.small(tr("Identity was not verified. Only catalog links change."));
     }
+}
+
+fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
+    let Dialog::RelinkGroup { library, review, selected, error } = dialog else { return };
+    let top = ui.cursor().top();
+    let wide = ui.available_width() >= 740.0 && body_max >= 380.0;
+    let current = *library == app.session.library_generation();
+    let reference = wide && reference_wide(ui) && body_max >= 660.0;
+    review_heading(ui, wide, reference);
     if error.is_some() {
         ui.label(tr("Start a fresh review: close this dialog and choose the replacement file again."));
     } else if !current {
@@ -337,7 +421,13 @@ fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body
     let total = rows(review).count();
     let footer_height = summary_height(ui, total);
     let room = remaining(ui, top, body_max);
-    let target = if wide { (room * 0.63).min(390.0) } else { (room * 0.45).min(130.0) };
+    let target = if reference {
+        416.0
+    } else if wide {
+        (room * 0.63).min(390.0)
+    } else {
+        (room * 0.45).min(130.0)
+    };
     // At 400×300 the two scroll areas otherwise compete for egui's default
     // 64pt minimum. Reserve one full record row, its heading and gaps,
     // plus the measured summary before allocating the comparison.
@@ -346,12 +436,22 @@ fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body
     let for_list = footer_height + row_min + heading + 3.0 * ui.spacing().item_spacing.y;
     let reserved = (if wide { 148.0_f32 } else { 94.0 }).max(for_list);
     let height = target.min((room - reserved).max(1.0)).max(1.0);
-    comparison(app, ui, *library, review, wide, height, error.as_deref());
+    comparison(app, ui, *library, review, ComparisonLayout { wide, height, reference }, error.as_deref());
+    if reference {
+        // Leave the measured summary and at least a record row reachable;
+        // taller translations or a changed SDK footer consume the gap first.
+        let gap = (ui.ctx().content_rect().top() + 610.0 - ui.cursor().top()).max(0.0);
+        ui.add_space(gap.min((remaining(ui, top, body_max) - for_list).max(0.0)));
+    }
     ui.label(
         egui::RichText::new(tr(if wide { "Which catalog records should point to this file?" } else { "Select catalog records" }))
             .size(if wide { 20.0 } else { 14.0 })
             .strong(),
     );
+    if reference {
+        let gap = (ui.ctx().content_rect().top() + 651.0 - ui.cursor().top()).max(0.0);
+        ui.add_space(gap.min((remaining(ui, top, body_max) - footer_height - row_min - 2.0 * ui.spacing().item_spacing.y).max(0.0)));
+    }
     let visible = remaining(ui, top, body_max);
     let summary_height = footer_height.min(visible);
     let body_bottom = ui.cursor().top() + visible;
@@ -363,7 +463,7 @@ fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body
         ui,
         |ui| {
             for record in rows(review) {
-                record_row(app, ui, record, selected, current && error.is_none(), wide);
+                record_row(app, ui, record, selected, current && error.is_none(), wide, reference);
             }
         },
     );
@@ -373,7 +473,60 @@ fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body
     selection_summary(ui, summary_rect, selected.len(), total);
 }
 
+/// Larger real buttons inside the SDK's existing measured footer. The
+/// reservation is layout only; it never creates an extra action or hit.
+pub(crate) fn reference_footer(ui: &mut egui::Ui, salt: egui::Id, buttons: &[super::FooterSpec]) -> (Option<usize>, Vec<egui::Response>) {
+    use craft::theme::Variant;
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    if buttons.len() != 2 || !reference_wide(ui) {
+        return super::footer_button_responses(ui, salt, buttons);
+    }
+    let tokens = crate::theme::Tokens::get(ui.ctx());
+    let ink = crate::theme::ShellPalette::current(ui.ctx()).text;
+    let width =
+        |at: usize, minimum: f32| (ui.painter().layout_no_wrap(buttons[at].label.clone(), tokens.font(14.0), ink).size().x + 28.0).max(minimum);
+    let cancel_w = width(0, 122.0);
+    let confirm_w = width(1, 196.0);
+    let total_w = cancel_w + 12.0 + confirm_w + 22.0;
+    if total_w > ui.available_width() + 1.0 {
+        return super::footer_button_responses(ui, salt, buttons);
+    }
+    // At 1440×900 the real footer's content ends at y≈892. A 100pt
+    // region puts the 47pt action row near y793, with breathing room below
+    // instead of a fake design disclaimer. The SDK accounts for the full
+    // measured height before reserving the body/list and summary.
+    let (_, area) = ui.allocate_space(egui::vec2(total_w, 100.0));
+    let cancel = egui::Rect::from_min_size(area.min, egui::vec2(cancel_w, 47.0));
+    let confirm = egui::Rect::from_min_size(egui::pos2(cancel.right() + 12.0, area.top()), egui::vec2(confirm_w, 47.0));
+    let mut picked = None;
+    let mut responses = Vec::new();
+    let salt = egui::Id::unique(salt);
+    for (at, (button, rect)) in buttons.iter().zip([cancel, confirm]).enumerate() {
+        let variant = if button.primary {
+            Variant::PRIMARY
+        } else if normal_paper(ui.ctx()) {
+            craft::ui::buttons::FILLED
+        } else {
+            Variant::SECONDARY
+        };
+        let shown =
+            Button::new(button.label.clone()).id_salt((salt, button.name.as_str())).enabled(button.enabled).variant(variant).show_at(ui, rect);
+        if real(ui) {
+            crate::widgets::register_response(button.name.clone(), shown.response.rect, &shown.response);
+            if button.enabled && ui.is_enabled() && (shown.clicked() || crate::widgets::same_pass_click(&shown.response)) {
+                picked = Some(at);
+            }
+            responses.push(shown.response.clone());
+        }
+    }
+    (picked, responses)
+}
+
 pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
+    if reference_wide(ui) && normal_paper(ui.ctx()) && real(ui) {
+        ui.painter().rect_filled(ui.clip_rect(), 0.0, egui::Color32::from_rgb(247, 247, 243));
+    }
     let inset = if ui.available_width() >= 740.0 { 22 } else { 4 };
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(inset, 0)).show(ui, |ui| review_body(app, ui, dialog, body_max));
 }
