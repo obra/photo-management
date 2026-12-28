@@ -6,7 +6,7 @@ import argparse, errno, json, math, os, platform, re, shutil, signal, socket, st
 REVISION='75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2'
 REPO='google/siglip2-base-patch16-224'
 FILES={'model.safetensors':1_600_000_000,'config.json':16_384,'preprocessor_config.json':16_384,'tokenizer.json':36_000_000,'tokenizer.model':4_500_000,'tokenizer_config.json':100_000,'special_tokens_map.json':16_384}
-FETCH_HOSTS={'huggingface.co','cdn-lfs.huggingface.co','cdn-lfs-us-1.huggingface.co','cdn-lfs-eu-1.huggingface.co','cas-bridge.xethub.hf.co'}
+FETCH_HOSTS={'us.aws.cdn.hf.co','huggingface.co','cdn-lfs.huggingface.co','cdn-lfs-us-1.huggingface.co','cdn-lfs-eu-1.huggingface.co','cas-bridge.xethub.hf.co'}
 from security import installed, validate_gate, read_report
 GIB=1024**3
 REPORT_CAP=256*1024
@@ -14,13 +14,24 @@ def budget(plat):
  if plat=='macos-arm64':return int(4.5*GIB)
  if plat=='linux-x86_64':return 7*GIB
  raise ValueError('unsupported platform')
-def check_url(url):
+class FetchRefusal(ValueError):
+ """Controlled diagnostic only; never include URLs or server response text."""
+def check_url(url,expected_name=None):
  u=urlsplit(url)
- if u.scheme!='https' or u.hostname not in FETCH_HOSTS or u.username or u.password or u.port not in (None,443) or u.fragment:raise ValueError('disallowed source redirect')
- if u.hostname=='huggingface.co' and u.path not in {f'/{REPO}/resolve/{REVISION}/{name}' for name in FILES}:raise ValueError('unapproved publisher path')
+ if u.scheme!='https' or u.hostname not in FETCH_HOSTS or u.username or u.password or u.port not in (None,443) or u.fragment:raise FetchRefusal('redirect_host_or_transport')
+ if expected_name is not None and expected_name not in FILES:raise FetchRefusal('unknown_approved_file')
+ if u.hostname=='huggingface.co':
+  names=FILES if expected_name is None else (expected_name,)
+  # Exact public resolver and observed same-repo/revision cache redirect;
+  # never allow a different file during one approved file acquisition.
+  paths={p for name in names for p in (f'/{REPO}/resolve/{REVISION}/{name}',f'/api/resolve-cache/models/{REPO}/{REVISION}/{name}')}
+  if u.path not in paths:raise FetchRefusal('publisher_path')
 class Redirect(HTTPRedirectHandler):
+ def __init__(self,expected_name):
+  super().__init__();self.expected_name=expected_name
  def redirect_request(self,req,fp,code,msg,headers,newurl):
-  check_url(newurl);return super().redirect_request(req,fp,code,msg,headers,newurl)
+  check_url(newurl,self.expected_name)
+  return super().redirect_request(req,fp,code,msg,headers,newurl)
 def copy_bounded(src,dst,cap,guard):
  n=0
  while True:
@@ -28,9 +39,9 @@ def copy_bounded(src,dst,cap,guard):
   b=src.read(min(1024**2,cap-n+1))
   if not b:break
   n+=len(b)
-  if n>cap:raise ValueError('download exceeded declared bound')
+  if n>cap:raise FetchRefusal('body_size_bound')
   dst.write(b)
- if not n:raise ValueError('empty download')
+ if not n:raise FetchRefusal('empty_download')
  return n
 def host_check(work,plat,floor=3*GIB):
  expected={'linux-x86_64':('Linux','x86_64'),'macos-arm64':('Darwin','arm64')}
@@ -47,19 +58,23 @@ def fetch(work,plat):
  src=work/'source';src.mkdir(mode=0o700)
  deadline=time.monotonic()+600
  def guard():
-  if time.monotonic()>deadline or shutil.disk_usage(work).free<3*GIB:raise ValueError('download time/disk bound')
+  if time.monotonic()>deadline or shutil.disk_usage(work).free<3*GIB:raise FetchRefusal('download_time_or_disk_bound')
  total=0
- opener=build_opener(ProxyHandler({}),Redirect())
+ print('fetch headroom passed',flush=True)
  for name,cap in FILES.items():
+  opener=build_opener(ProxyHandler({}),Redirect(name))
   url=f'https://huggingface.co/{REPO}/resolve/{REVISION}/{name}'
-  check_url(url);guard()
+  check_url(url,name);guard()
+  print('fetch approved file',name,flush=True)
   p=src/name
   with opener.open(Request(url,headers={'User-Agent':'Teststrip-local-qualification','Accept-Encoding':'identity'}),timeout=30) as response:
-   check_url(response.geturl())
+   check_url(response.geturl(),name)
    length=response.headers.get('Content-Length')
    remaining=min(cap,1_650_000_000-total)
-   if length is not None and not 0<int(length)<=remaining:raise ValueError('declared file size bound')
-   with p.open('xb') as f:total+=copy_bounded(response,f,remaining,guard)
+   if length is not None and not 0<int(length)<=remaining:raise FetchRefusal('declared_file_size_bound')
+   with p.open('xb') as f:count=copy_bounded(response,f,remaining,guard)
+   total+=count
+   print('fetch completed file',name,count,flush=True)
  return {'source_revision':REVISION,'sizes_bytes':{p.name:p.stat().st_size for p in src.iterdir()},'total_bytes':total}
 def process_tree_rss(pid):
  lines=subprocess.check_output(['ps','-axo','pid=,ppid=,rss='],text=True).splitlines()
@@ -81,13 +96,30 @@ def stage_child_exited(pid):
  state=subprocess.check_output(['ps','-o','stat=','-p',str(pid)],text=True).strip()
  if not state:raise ValueError('stage child state unavailable')
  return state.startswith('Z')
+def group_is_zombie_only(pgid):
+ # macOS can return EPERM signaling an exited, unreaped zombie-only group.
+ # The reserved leader must still be visible as a zombie, and no live group
+ # member may remain. A malformed/incomplete ps observation is not consent.
+ try:
+  lines=subprocess.check_output(['ps','-axo','pid=,pgid=,stat='],text=True).splitlines()
+  leader=False
+  for line in lines:
+   parts=line.split()
+   if len(parts)!=3:return False
+   p,g=int(parts[0]),int(parts[1]);state=parts[2]
+   if g!=pgid:continue
+   if not state.startswith('Z'):return False
+   if p==pgid:leader=True
+  return leader
+ except (OSError,ValueError,subprocess.SubprocessError):
+  return False
 def run_stage(name,cmd,work,rss_cap,seconds):
  start=time.monotonic();peak=0;status='failed';code=None
  # Trusted scripts log locally, never attach logs/model/fixtures as artifacts.
  log=work/(name+'.log')
  with log.open('xb') as f:
   proc=subprocess.Popen(cmd,cwd=work,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
-  exited=False
+  exited=False;cleanup_ok=True
   try:
    while True:
     peak=max(peak,process_tree_rss(proc.pid))
@@ -102,10 +134,24 @@ def run_stage(name,cmd,work,rss_cap,seconds):
    # Retire the entire owned group even if its leader already exited. The
    # leader is not reaped by stage_child_exited, so no recycled PID/PGID is
    # targeted. SIGKILL of the already-dead leader preserves its exit status.
-   try:os.killpg(proc.pid,signal.SIGKILL)
-   except ProcessLookupError:pass
-   code=proc.wait(timeout=10)
-  if exited:
+   try:
+    try:os.killpg(proc.pid,signal.SIGKILL)
+    except ProcessLookupError:pass
+    except PermissionError:
+     # Only tolerate denial when the unreaped leader was already observed
+     # exited and the reserved group has no live process. Active/unknown or
+     # live descendant denial fails closed; never continue the proof.
+     cleanup_ok=exited and group_is_zombie_only(proc.pid)
+     if not cleanup_ok:
+      print('stage cleanup refused: active or unknown group member',flush=True)
+      if not exited:
+       try:proc.kill()
+       except ProcessLookupError:pass
+   finally:
+    # Always reap the direct child, including when group cleanup is denied.
+    code=proc.wait(timeout=10)
+  if not cleanup_ok:status='failed'
+  elif exited:
    # A fast final write may have occurred after the last sample.
    if log.stat().st_size>4*1024**2:status='log_cap'
    elif shutil.disk_usage(work).free<3*GIB:status='disk_cap'
@@ -197,6 +243,9 @@ def main():
   else:
    if a.binary is None or not a.binary.is_file():raise ValueError('native binary missing')
    if not offline_proof(a.work,a.platform,a.binary,a.report):return 1
+ except FetchRefusal as e:
+  print('qualification fetch refused:',str(e),flush=True)
+  return 1
  except Exception as e:
   # Do not log download URL, credential, untrusted exception payload.
   print('qualification failed:',type(e).__name__,flush=True)
