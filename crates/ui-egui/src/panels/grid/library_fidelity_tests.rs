@@ -438,8 +438,14 @@ fn assert_editorial_source_controls(h: &mut Headless) {
     let review = rect(h, "grid:review-collection");
     assert!(scope.right() < filters.left() && filters.right() < review.left());
     assert!(scope.height() >= 34.0 && filters.height() >= 34.0 && review.height() >= 34.0);
+    // Actual registered native hit rectangles, not independent design boxes.
+    near(scope.width(), 136.0, "editorial scope action");
+    near(filters.width(), 104.0, "editorial filter action");
+    near(review.width(), 204.0, "editorial review action");
+    near(filters.left() - scope.right(), 10.0, "scope/filter gap");
+    near(review.left() - filters.right(), 10.0, "filter/review gap");
     let tree = h.view.accesskit.as_ref().expect("actual native accessibility tree");
-    for label in ["Filters", "Review collection"] {
+    for label in ["All photographs", "Filters", "Review collection"] {
         assert!(
             tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().or(node.value()) == Some(label)),
             "actual keyboard-accessible body control {label}"
