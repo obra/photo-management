@@ -55,6 +55,23 @@ fn click(h: &mut Headless, id: &str, alt: bool) {
     frames(h);
 }
 
+/// Scroll the real sidebar and check the named row has a usable clipped interaction area.
+fn reveal_sidebar_row(h: &mut Headless, id: &str, dy: f32) {
+    let r = h.request("ui.move", json!({"x": 120.0, "y": 400.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.scroll", json!({"dy": dy}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..60 {
+        h.step();
+    }
+    assert!(h.settle(T));
+    let rect = h.app.widgets.iter().rev().find(|(name, _)| name == id).expect("registered sidebar row").1;
+    let hit = h.app.widget_hits.iter().rev().find(|(name, _)| name == id).expect("sidebar row hit").1;
+    let interact = h.view.ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |transform| transform * hit.interact_rect);
+    let visible = rect.intersect(interact);
+    assert!(visible.is_finite() && visible.is_positive() && visible.height() >= 28.0, "{id}: visible {visible:?}, registered {rect:?}");
+}
+
 fn make(h: &mut Headless, params: Value) -> u64 {
     let id = h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
     frames(h);
@@ -758,12 +775,18 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     // Wait for `a-keep`'s background subfolder listing from `folder.expandAll` above to settle so
     // `c-stale` below it does not shift mid-click on slower filesystems (e.g. Windows CI).
     assert!(h.settle(T), "Local listings settle before clicking c-stale");
-    click(&mut h, &format!("source:local:{stale2_s}"), false);
+    // The deep expanded branch and roomier editorial rows now put c-stale below the viewport.
+    // A registry entry may still name an offscreen row; use real wheel input before pressing it.
+    let stale2_row = format!("source:local:{stale2_s}");
+    reveal_sidebar_row(&mut h, &stale2_row, -480.0);
+    click(&mut h, &stale2_row, false);
+    assert_eq!(h.app.session.browse.as_ref().map(|browse| browse.path.as_str()), Some(stale2_s.as_str()));
     h.app.run("local.hide", json!({"path": stale2_s})).unwrap();
     assert!(h.app.run("folder.expandAll", json!({})).is_err(), "hiding the focused+selected Local root fails expandAll");
     let _ = std::fs::remove_dir_all(&stale_base);
 
     // Focusing a non-branch row (All Photos) continues to refuse branch expansion.
+    reveal_sidebar_row(&mut h, "source:all", 10000.0);
     click(&mut h, "source:all", false);
     let r = h.request("engine.execute", json!({"command": "folder.expandAll"}), T);
     assert_eq!(r["ok"], false, "focusing All Photos (leaf) must refuse expandAll: {r}");
@@ -988,8 +1011,19 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
     let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
     assert!(error.contains("no subfolders"), "{error}");
 
-    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
+    // A footer action likewise must not borrow the selected folder's command authority.
     use craft::ui::runtime::focus;
+    if let Some((_, hit)) = h.app.widget_hits.iter().find(|(id, _)| id == "sidebar:archive-health") {
+        let id = hit.id;
+        focus::request(&h.view.ctx, focus::FocusTarget::Id(id));
+        frames(&mut h);
+        assert!(focus::is_focused(&h.view.ctx, id), "Archive health holds focus");
+        let response = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
+        assert_eq!(response["ok"], false, "the Archive control is not a folder: {response}");
+        assert!(has(&h, "source:libfolder:/2025/01/RAW"), "Archive focus must leave /2025 expanded");
+    }
+
+    // A header's + is in the sidebar too, whether it opens a menu (Albums) or a dialog (Keywords).
     for button in ["icon:albumNew", "icon:keywordNew"] {
         let id = h.app.widget_hits.iter().find(|(id, _)| id == button).unwrap().1.id;
         focus::request(&h.view.ctx, focus::FocusTarget::Id(id));

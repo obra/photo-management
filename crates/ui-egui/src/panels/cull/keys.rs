@@ -90,6 +90,10 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
     {
         return Ok(Value::Null);
     }
+    if app.cull_view.mode == Mode::Board && !matches!(id, "cullView.start" | "cullView.back" | "cullView.board" | "cullView.undo" | "cullView.hints")
+    {
+        return Ok(Value::Null); // a stage shortcut must not decide a hidden staged photo
+    }
     if app.cull_view.mode == Mode::End
         && let Some(scope) = match id {
             "cullView.rate1" => Some("picks"),
@@ -131,7 +135,11 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
         }
         "cullView.undo" => {
             command(app, "edit.undo", json!({}));
-            app.cull_view.mode = Mode::Stage;
+            if app.cull_view.mode == Mode::Board {
+                app.cull_view.board_viewport.invalidate();
+            } else {
+                app.cull_view.mode = Mode::Stage;
+            }
         }
         "cullView.red" | "cullView.yellow" | "cullView.green" | "cullView.blue" | "cullView.purple" => {
             action(app, "cull.label", json!({"label":id.trim_start_matches("cullView.")}));
@@ -192,6 +200,26 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
         spent = crate::panels::scroll_focus::focus_by_keys(ctx);
     }
     let mut events = ctx.input(|i| i.events.clone());
+    // The actual pointer target is resolved by this frame's widgets, after
+    // keyboard dispatch. A simultaneous key must not apply or choose the
+    // prior focused Board row. Preserve the normal pointer Apply gesture by
+    // leaving its completed paint proof intact (scroll/resize revokes it).
+    let board_pointer = app.cull_view.mode == Mode::Board
+        && (ctx.input(|i| i.pointer.primary_down())
+            || events.iter().any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, .. })));
+    // egui routes Enter/Space on a real focused widget to that widget's
+    // click. Do not also dispatch a Board row gesture to its logical
+    // keyboard cursor (possibly a different, previously painted row).
+    // An AX focus/click request in this same batch has the same ownership.
+    let board_native_focus = app.cull_view.mode == Mode::Board
+        && (ctx.memory(|m| m.focused().is_some())
+            || events.iter().any(|event| {
+                matches!(event, egui::Event::AccessKitActionRequest(request)
+                if matches!(request.action, egui::accesskit::Action::Focus | egui::accesskit::Action::Click))
+            }));
+    if app.cull_view.mode == Mode::Board {
+        super::board::revoke_for_input(app, ctx, &events);
+    }
     let escape = |event: &egui::Event| matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, .. });
     if popup || spent {
         events.retain(|event| !escape(event));
@@ -235,7 +263,14 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
                     app.cull_view.armed = None;
                     continue;
                 }
-                if !modifiers.command && !modifiers.ctrl && !modifiers.alt && app.cull_view.mode == Mode::Board && super::board::key(app, key) {
+                if !board_pointer
+                    && !board_native_focus
+                    && !modifiers.command
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && app.cull_view.mode == Mode::Board
+                    && super::board::key(app, key)
+                {
                     app.cull_view.armed = None;
                     continue;
                 }
@@ -245,6 +280,9 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
                     matched(app, key, physical_key, modifiers)
                 };
                 if let Some(id) = id {
+                    if (board_pointer || board_native_focus) && app.cull_view.mode == Mode::Board && id == "cullView.start" {
+                        continue;
+                    }
                     if repeat && !matches!(id, "cullView.nextStop" | "cullView.previousStop" | "cullView.nextFrame" | "cullView.previousFrame") {
                         continue;
                     }

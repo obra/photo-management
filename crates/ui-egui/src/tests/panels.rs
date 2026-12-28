@@ -494,6 +494,10 @@ fn sections_drawn(h: &Headless) -> Vec<String> {
 #[test]
 fn the_sidebar_draws_its_sections_as_arranged() {
     let mut h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
+    // The editable arrangement uses the full sidebar, not the additional
+    // quiet editorial heading. Exercise its actual on-demand route.
+    click(&mut h, "icon:libraryControls");
+    h.settle(SETTLE);
     // (Local is not on every platform)
     let listed = |drawn: &[String]| drawn.iter().filter(|s| s.as_str() != "local").cloned().collect::<Vec<_>>();
     let usual = sections_drawn(&h);
@@ -607,6 +611,8 @@ fn resetting_the_sidebar_brings_every_section_back() {
 #[test]
 fn a_section_is_hidden_from_its_header_and_brought_back_from_the_title() {
     let mut h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
+    click(&mut h, "icon:libraryControls");
+    h.settle(SETTLE);
     right_click(&mut h, "sidebarSection:keywords");
     assert!(popup_open(&h), "the header has a menu");
     click(&mut h, "sidebarMenu:hide");
@@ -700,8 +706,24 @@ fn header(h: &Headless, id: &str) -> egui::Rect {
 /// shows where it would go; and the new order is part of the saved UI state.
 #[test]
 fn dragging_a_header_moves_its_section() {
-    // folders too: photos imported from a folder
+    // Exercise the full customizable sidebar with the original drop-at-panel-edge gesture.
     let mut h = folders_app_sized(&["/pics/trip/a.jpg"], [1400.0, 1400.0]);
+    click(&mut h, "icon:libraryControls");
+    h.settle(SETTLE);
+    assert!(!has(&h, "sidebar:archive-health"));
+    drag_section_order(h, false);
+}
+
+/// The quiet projection uses the same canonical order and genuine drag ownership; its Archive
+/// footer is outside the scrollable drop region, not a hidden extra target.
+#[test]
+fn dragging_a_quiet_header_moves_its_section() {
+    let h = folders_app_sized(&["/pics/trip/a.jpg"], [1400.0, 1400.0]);
+    assert!(has(&h, "sidebar:archive-health"));
+    drag_section_order(h, true);
+}
+
+fn drag_section_order(mut h: Headless, quiet: bool) {
     let usual = sections_drawn(&h);
     let with_local = usual.contains(&"local".to_string());
     let listed = |ids: &[&str]| ids.iter().filter(|s| with_local || **s != "local").map(|s| s.to_string()).collect::<Vec<_>>();
@@ -740,8 +762,17 @@ fn dragging_a_header_moves_its_section() {
     assert_eq!(h.app.ui.dragging_section, None);
     assert!(!has(&h, "sidebarSectionDrop"));
     assert_eq!(sections_drawn(&h), listed(&["folders", "albums", "local", "byDate", "keywords"]));
-    // dragged below everything: last
-    let end = egui::pos2(header(&h, "keywords").center().x, widget(&h, "panel:left_panel").bottom() - 20.0);
+    // dragged below everything: last. In the quiet projection aim inside the actual
+    // scroll viewport; the bottom of the outer panel belongs to the Archive footer.
+    let bottom = if quiet {
+        h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar viewport").bottom()
+    } else {
+        widget(&h, "panel:left_panel").bottom()
+    };
+    let end = egui::pos2(header(&h, "keywords").center().x, bottom - 20.0);
+    if quiet {
+        assert!(!widget(&h, "sidebar:archive-health").contains(end), "a section drop must not overpaint the Archive control");
+    }
     let from = header(&h, "albums").center();
     drag_between(&mut h, from, end, Vec::new());
     assert_eq!(sections_drawn(&h), listed(&["folders", "local", "byDate", "keywords", "albums"]));
@@ -847,8 +878,12 @@ fn a_section_moves_up_and_down_from_its_menu() {
 /// Recently Deleted is one of My Photos' rows: right below the others, above every section.
 #[test]
 fn recently_deleted_is_listed_with_my_photos() {
-    let h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let sources = ["all", "notCulled", "picks", "rejects", "recentlyAdded", "recentlyDeleted"];
+    let mut h = demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
+    // Recently Deleted remains present and contiguous in the explicitly
+    // revealed full controls, followed by the new real People/Places routes.
+    click(&mut h, "icon:libraryControls");
+    h.settle(SETTLE);
+    let sources = ["all", "notCulled", "picks", "rejects", "recentlyAdded", "recentlyDeleted", "people", "places"];
     for pair in sources.windows(2) {
         assert_eq!(
             widget(&h, &format!("source:{}", pair[0])).bottom(),
@@ -856,12 +891,12 @@ fn recently_deleted_is_listed_with_my_photos() {
             "no gap: the same group, {pair:?}"
         );
     }
-    let deleted = widget(&h, "source:recentlyDeleted");
+    let last = widget(&h, "source:places");
     let bottom = if cfg!(target_arch = "wasm32") {
-        deleted.bottom()
+        last.bottom()
     } else {
         let imports = widget(&h, "sidebarImportSources");
-        assert_eq!(imports.top(), deleted.bottom(), "Imports disclosure directly follows the fixed sources");
+        assert_eq!(imports.top(), last.bottom(), "Imports disclosure directly follows the fixed sources");
         imports.bottom()
     };
     let first = sections_drawn(&h).remove(0);
@@ -2956,7 +2991,20 @@ fn the_indent_step_narrows_in_bands() {
 /// A sidebar that fits needs no sideways scrolling.
 #[test]
 fn a_sidebar_that_fits_does_not_scroll_sideways() {
-    let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    let mut h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
+    let panel = widget(&h, "panel:left_panel");
+    let row = widget(&h, "source:all");
+    let clip = h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar viewport");
+    assert!(has(&h, "sidebar:archive-health"), "the quiet projection is drawn");
+    // Quiet rows have the deliberate 17pt frame inset plus its stroke. A shallow,
+    // fitting list must still fill its actual viewport and keep both gutters.
+    assert!(row.width() > 0.0 && row.width() <= panel.width() + 0.5, "row {row:?}, panel {panel:?}");
+    assert!(row.left() >= panel.left() + 16.0 && row.right() <= panel.right() - 16.0, "row {row:?}, panel {panel:?}");
+    assert!((row.width() - clip.width()).abs() <= 8.0, "row {row:?}, viewport {clip:?}");
+
+    click(&mut h, "icon:libraryControls");
+    h.settle(SETTLE);
+    assert!(!has(&h, "sidebar:archive-health"));
     let panel = widget(&h, "panel:left_panel");
     let w = widget(&h, "source:all").width();
     assert!(w > 0.0 && w <= panel.width() + 0.5, "rows fit: no horizontal bar ({w} vs {})", panel.width());
@@ -2973,7 +3021,7 @@ fn a_long_folder_name_never_runs_under_the_photo_count() {
     h.step();
     h.step();
     let (title, count) = (widget(&h, "grid:title"), widget(&h, "grid:count"));
-    assert!(title.right() + 8.0 <= count.left(), "title {title:?} vs count {count:?}");
+    assert!(title.right() + 8.0 <= count.left() || title.bottom() + 1.0 <= count.top(), "title {title:?} vs count {count:?}");
 }
 
 fn tooltip_shown(h: &Headless) -> bool {
@@ -3050,10 +3098,42 @@ fn the_selection_bar_spans_the_row() {
     assert!(panel.contains(row.center()) && !toggle.contains(row.center()), "row {row:?}, panel {panel:?}, disclosure {toggle:?}");
     click(&mut h, &format!("source:libfolder:{chosen}"));
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "click must select the folder (row {row:?}, disclosure {toggle:?})");
+    // Move off the selected row before measuring its actual non-hover selection paint.
+    let reply = h.request("ui.move", json!({"x":800.0, "y":200.0}), T);
+    assert_eq!(reply["ok"], true, "{reply}");
+    h.step();
+    h.step();
     let bar = widget(&h, &format!("highlight:libfolder:{chosen}"));
-    let all = widget(&h, "source:all");
+    let row = widget(&h, &format!("source:libfolder:{chosen}"));
+    assert_eq!(bar, row, "the highlight is the entire visible row");
     assert!(bar.left() >= panel.left() - 0.5, "the bar {bar:?} starts at the panel {panel:?}");
-    assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other rows {all:?}");
+    assert_sidebar_selection_paint(&h, bar);
+
+    // The All Photos row may be registered above the actual scroll clip, in which case its
+    // registration is the unclipped layout rect. Scroll to that real row without changing
+    // the selected source, then compare two genuinely visible widths in the same viewport.
+    let before = (widget(&h, "panel:left_panel"), widget(&h, "grid:scroll").width(), h.app.ui.left_width);
+    reveal_sidebar_collapse_target(&mut h, "source:all");
+    let all = widget(&h, "source:all");
+    assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "scrolling must not change the chosen folder");
+    assert_eq!((widget(&h, "panel:left_panel"), widget(&h, "grid:scroll").width(), h.app.ui.left_width), before);
+    assert!((bar.width() - all.width()).abs() < 1.0, "the bar {bar:?} is as wide as the other visible row {all:?}");
+}
+
+fn assert_sidebar_selection_paint(h: &Headless, bar: egui::Rect) {
+    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
+    // A clicked row can retain the SDK's keyboard lead when the pointer leaves.
+    // LEAD | SELECTED paints the scoped selected-hover color, even without mouse hover.
+    let selected_lead = palette.selected.lerp_to_gamma(palette.active, 0.04);
+    let left = bar.left_center() + egui::vec2(4.0, 0.0);
+    let right = bar.right_center() - egui::vec2(4.0, 0.0);
+    assert!(
+        h.view.painted_shapes().iter().any(|shape| matches!(shape,
+            egui::epaint::Shape::Rect(rect)
+                if (rect.fill == palette.selected || rect.fill == selected_lead) && rect.rect.contains(left) && rect.rect.contains(right)
+        )),
+        "actual selected fill must reach both sides of the visible row {bar:?}"
+    );
 }
 
 /// Select All in the loupe: every filmstrip cell of a selected photo is marked selected, not just

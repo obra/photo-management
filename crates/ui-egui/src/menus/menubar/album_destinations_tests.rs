@@ -187,7 +187,11 @@ fn add_to_album_destinations_both_menus_add_selection_to_the_chosen_branch() {
             request("ui.clickWidget", json!({"id": format!("thumb:{}", photos[0].0), "button": "right"}));
             request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}));
         } else {
-            request("ui.clickWidget", json!({"id": "menu:Photo"}));
+            // The wide Library presents the actual application menubar through
+            // its Menu ellipsis. Visit its Photo submenu before navigating the
+            // same nested album destination tree (no command/model bypass).
+            request("ui.clickWidget", json!({"id": "menu:all"}));
+            request("ui.hoverWidget", json!({"id": "menusub:Photo"}));
             request("ui.hoverWidget", json!({"id": "menusub:Add to Album"}));
         }
         for folder in [year, trip] {
@@ -246,7 +250,11 @@ fn add_to_album_destinations_open_new_album_without_ordinary_destinations() {
             request("ui.clickWidget", json!({"id": format!("thumb:{}", photo.0), "button": "right"}));
             request("ui.hoverWidget", json!({"id": "button:contextAddToAlbum"}));
         } else {
-            request("ui.clickWidget", json!({"id": "menu:Photo"}));
+            // The wide Library presents the actual application menubar through
+            // its Menu ellipsis. Visit its Photo submenu before navigating the
+            // same nested album destination tree (no command/model bypass).
+            request("ui.clickWidget", json!({"id": "menu:all"}));
+            request("ui.hoverWidget", json!({"id": "menusub:Photo"}));
             request("ui.hoverWidget", json!({"id": "menusub:Add to Album"}));
         }
         request("ui.clickWidget", json!({"id": "button:contextNewAlbum"}));

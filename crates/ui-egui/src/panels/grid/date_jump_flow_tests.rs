@@ -135,6 +135,34 @@ fn enter_and_return(h: &mut Headless, view: ViewMode, selection: &lightcraft_eng
     review
 }
 
+fn assert_date_picker_location(h: &Headless, view: ViewMode, size: [f32; 2], before_viewport: Rect) {
+    let jump = crate::control::widget_rect(&h.app, JUMP).expect("real exact-date destination");
+    if view == ViewMode::PhotoGrid && size[0] >= 1240.0 {
+        assert!(
+            jump.is_positive() && jump.top() >= before_viewport.bottom() - 1.0 && jump.bottom() <= size[1],
+            "wide calendar is the actual footer timeline label"
+        );
+    } else {
+        assert!(jump.is_positive() && jump.bottom() <= before_viewport.top() + 1.0, "compact calendar stays in existing header");
+    }
+}
+
+fn assert_returned_date_geometry(h: &Headless, view: ViewMode, before_viewport: Rect, target: PhotoId, active: PhotoId, jump_y: f32) {
+    let returned = onscreen(h, target).expect("Review return preserves the actual newly accepted date destination");
+    assert!((returned.top() - viewport(h).top() - jump_y).abs() <= 1.0, "Review return displaced the date anchor");
+    assert!(onscreen(h, active).is_none(), "Review return must not follow the active photo");
+    if view == ViewMode::PhotoGrid {
+        // A genuine resume card now occupies the 82pt body row. The
+        // accepted date anchor is unchanged relative to the real viewport.
+        let returned_viewport = viewport(h);
+        assert!((returned_viewport.top() - before_viewport.top() - 82.0).abs() <= 6.0);
+        assert!((returned_viewport.max - before_viewport.max).length() <= 1.0);
+        assert!(crate::control::widget_hit(&h.app, "grid:resume").is_some());
+    } else {
+        same_viewport(before_viewport, viewport(h));
+    }
+}
+
 fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let (_lib, mut h, ids) = fixture(tag, view, size);
     let without_date = viewport(&h);
@@ -165,8 +193,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     let before_viewport = viewport(&h);
     same_viewport(without_date, before_viewport);
     let initial_scroll = h.app.grid_scroll.expect("small grid scroll");
-    let header = crate::control::widget_rect(&h.app, JUMP).expect("date destination in existing header");
-    assert!(header.is_positive() && header.bottom() <= before_viewport.top() + 1.0, "control must be outside photo viewport");
+    assert_date_picker_location(&h, view, size, before_viewport);
     click(&mut h, JUMP);
     // This fixture has one year, so direct month choices can be shown
     // without a first year-expansion interaction.
@@ -192,10 +219,7 @@ fn date_jump_roundtrip(tag: &str, view: ViewMode, size: [f32; 2]) {
     assert!((idle.top() - viewport(&h).top() - jump_y).abs() <= 1.0);
 
     let review = enter_and_return(&mut h, view, &selection);
-    let returned = onscreen(&h, target).expect("Review return preserves the actual newly accepted date destination");
-    assert!((returned.top() - viewport(&h).top() - jump_y).abs() <= 1.0, "Review return displaced the date anchor");
-    assert!(onscreen(&h, active).is_none(), "Review return must not follow the active photo");
-    same_viewport(before_viewport, viewport(&h));
+    assert_returned_date_geometry(&h, view, before_viewport, target, active, jump_y);
     same_library(&before, &library_state(&mut h));
     assert_eq!(h.app.session.selection, selection);
     assert_eq!(h.app.session.visible_cloned(), visible);
@@ -258,4 +282,66 @@ fn modal_dismisses_date_picker_and_closed_grid_does_not_index() {
     assert!(onscreen(&h, ids[23]).is_none());
     same_library(&original, &library_state(&mut h));
     assert_eq!(marks(&h), physical);
+}
+
+#[test]
+fn editorial_ribbon_jumps_to_real_visible_card_and_resume_keeps_same_frozen_run() {
+    let (_lib, mut h, ids) = fixture("editorial-ribbon-resume", ViewMode::PhotoGrid, [1440.0, 900.0]);
+    assert!(crate::control::widget_hit(&h.app, "grid:ribbon:2026-02").is_none());
+    assert!(crate::control::widget_hit(&h.app, "grid:resume").is_none());
+    command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}));
+    command(&mut h, "library.select", json!({"ids":[ids[23].0],"active":ids[23].0}));
+    let physical = marks(&h);
+    let before = library_state(&mut h);
+    let selection = h.app.session.selection.clone();
+    let target = ids[6];
+    assert!(onscreen(&h, target).is_none());
+    click(&mut h, "grid:ribbon:2026-02");
+    assert!(onscreen(&h, target).is_some());
+    assert_eq!(marks(&h), physical);
+    same_library(&before, &library_state(&mut h));
+    let run = enter_and_return(&mut h, ViewMode::PhotoGrid, &selection);
+    assert!(onscreen(&h, target).is_some(), "warm excursion retains date destination");
+    click(&mut h, "grid:resume");
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "scope", "shown"] {
+        assert_eq!(after[key], run[key], "resume changed {key}");
+    }
+    assert_eq!(marks(&h), physical);
+    click(&mut h, "lens:grid");
+    command(&mut h, "library.filter", json!({"rating":4,"ratingOp":"atLeast","wait":true}));
+    assert!(crate::control::widget_hit(&h.app, "grid:resume").is_none(), "incompatible source is not a resume");
+}
+
+#[test]
+fn ribbon_preserves_empty_calendar_years_and_never_filters_or_marks() {
+    let (_lib, mut h, ids) = fixture("editorial-ribbon-sparse", ViewMode::PhotoGrid, [1440.0, 900.0]);
+    let mut ops = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let year = if i / 4 == 1 {
+            2027
+        } else if i / 4 == 5 {
+            2030
+        } else {
+            2026
+        };
+        ops.push(Op::SetCaptured { id, captured: Some(format!("{year}-{:02}-{:02}T10:00:00", i / 4 + 1, i % 4 + 1)) });
+    }
+    h.app.session.commit("Sparse dates", Op::Batch { ops }).unwrap();
+    command(&mut h, "library.sort", json!({"key":"captureDate","ascending":false,"group":"month"}));
+    let x = |key: &str| crate::control::widget_hit(&h.app, &format!("grid:ribbon:{key}")).unwrap().interact_rect.center().x;
+    let jan = x("2026-01");
+    let may = x("2026-05");
+    let feb = x("2027-02");
+    let june = x("2030-06");
+    assert!(((feb - may) / (may - jan) - 9.0 / 4.0).abs() < 0.1, "actual empty months occupy calendar time");
+    assert!(((june - feb) / (may - jan) - 40.0 / 4.0).abs() < 0.2, "actual empty years occupy calendar time");
+    assert!(crate::control::widget_hit(&h.app, "grid:ribbon:2028-02").is_none());
+    let natural = library_state(&mut h);
+    let physical = marks(&h);
+    click(&mut h, "grid:ribbon:2027-02");
+    assert!(onscreen(&h, ids[6]).is_some());
+    assert_eq!(marks(&h), physical);
+    same_library(&natural, &library_state(&mut h));
 }

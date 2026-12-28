@@ -1268,6 +1268,13 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             app.ui.frame_rate = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.frame_rate);
             Ok(json!({"show": app.ui.frame_rate}))
         }
+        "view.libraryControls" => {
+            if !crate::menus::ui_enabled(app, id) {
+                return Some(Err("Library controls are unavailable here".into()));
+            }
+            app.shell_nav.library_controls_open = !app.shell_nav.library_controls_open;
+            Ok(json!({"open": app.shell_nav.library_controls_open}))
+        }
         "view.leftPanel" => {
             if app.ui.left_panel && workspace_locked(app) {
                 return Some(Err(locked_close_error()));

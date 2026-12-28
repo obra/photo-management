@@ -163,6 +163,30 @@ mod native {
         }
     }
 
+    /// Only report a previously and explicitly inspected root snapshot for
+    /// this exact library/catalog revision. In-window chrome starts no I/O.
+    /// Offline is distinct from an unavailable/unknown root; no healthy or
+    /// zero-offline claim is inferred from an omitted warning.
+    pub(crate) fn toolbar_status(app: &LightcraftApp) -> Option<String> {
+        let state = &app.archive_ui;
+        let report = state.drives.as_ref()?;
+        if state.generation != Some(app.session.library_generation())
+            || report.revision != app.session.catalog.revision
+            || report.value["inspected"] != true
+        {
+            return None;
+        }
+        let rows = report.value["volumes"].as_array()?;
+        let offline = rows.iter().filter(|r| r["status"] == "offline").count();
+        let unavailable = rows.iter().filter(|r| r["status"] == "unavailable").count();
+        match (offline, unavailable) {
+            (0, 0) => None,
+            (n, 0) => Some(crate::i18n::tr_format!("{n} offline", n = n)),
+            (0, n) => Some(crate::i18n::tr_format!("{n} unavailable", n = n)),
+            (n, m) => Some(crate::i18n::tr_format!("{n} offline · {m} unavailable", n = n, m = m)),
+        }
+    }
+
     fn measuring(ui: &egui::Ui) -> bool {
         ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
     }
@@ -1094,6 +1118,47 @@ mod native {
         use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
 
         #[test]
+        fn review_archive_status_requires_explicit_current_inspected_snapshot() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-archive-status", 3, [640, 480]);
+            let mut h = Headless::new(lib.app(), [1440.0, 900.0], 1.0);
+            let ids = h.app.session.visible_cloned();
+            h.app.run("view.cull", json!({"ids":ids})).unwrap();
+            h.step();
+            h.step();
+            let archive_text = |h: &Headless| h.painted_text().into_iter().filter(|s| s.starts_with("Archive")).collect::<Vec<_>>();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            // Synthetic cached engine response, not a claimed actual drive probe.
+            // Same root status schema as archive.volumes; the chrome must not
+            // start a probe merely by drawing or invent status for unknown.
+            let report = |inspected: bool| {
+                json!({"inspected":inspected,"volumes":[
+                    {"root":"/fixture/a","volumeId":"volume:a","status":"offline"},
+                    {"root":"/fixture/b","volumeId":"volume:b","status":"unknown"},
+                    {"root":"/fixture/c","volumeId":"volume:c","status":"online"}
+                ]})
+            };
+            h.app.archive_ui.generation = Some(h.app.session.library_generation());
+            h.app.archive_ui.drives = Some(Inventory { revision: h.app.session.catalog.revision, value: report(false) });
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            h.app.archive_ui.drives.as_mut().unwrap().value = report(true);
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive · 1 offline"]);
+            h.app.archive_ui.drives.as_mut().unwrap().revision = h.app.session.catalog.revision.wrapping_sub(1);
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            h.app.archive_ui.drives.as_mut().unwrap().revision = h.app.session.catalog.revision;
+            h.app.archive_ui.generation = None;
+            h.step();
+            h.step();
+            assert_eq!(archive_text(&h), vec!["Archive"]);
+            assert!(h.app.archive_ui.job.is_none(), "Review never probes drives itself");
+        }
+
+        #[test]
         fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
             let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("archive-owns-input", 2);
             let mut app = lib.on_disk_app();
@@ -1464,7 +1529,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::{State, body};
+pub(crate) use native::{State, body, toolbar_status};
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
@@ -1472,4 +1537,9 @@ pub(crate) struct State;
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn body(_: &mut LightcraftApp, ui: &mut egui::Ui, _: f32) {
     ui.label(tr("Archive tools are available in the native desktop app."));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn toolbar_status(_: &LightcraftApp) -> Option<String> {
+    None
 }

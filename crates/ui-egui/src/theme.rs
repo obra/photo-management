@@ -12,6 +12,16 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, Visuals};
 
 pub const FONT_SEMIBOLD: &str = "semibold";
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FONT_EDITORIAL: &str = "editorial-serif";
+
+pub(crate) fn editorial_font(size: f32) -> FontId {
+    #[cfg(not(target_arch = "wasm32"))]
+    let family = FontFamily::Name(FONT_EDITORIAL.into());
+    #[cfg(target_arch = "wasm32")]
+    let family = FontFamily::Proportional;
+    FontId::new(size, family)
+}
 const WEB_CHINESE_FONT: &str = "web Noto Sans CJK SC";
 
 /// Shared colour-label palette for badges, thumbnail surrounds and feedback.
@@ -706,6 +716,17 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
     let mut prop = vec!["Inter".to_string()];
     prop.extend(defaults.iter().cloned());
     prop.extend(regular);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        fonts.font_data.insert("NotoSerif".into(), Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSerif-Regular.ttf"))));
+        fonts.font_data.insert(
+            "CormorantGaramond".into(),
+            Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/CormorantGaramond-Regular.ttf"))),
+        );
+        let mut editorial = vec!["CormorantGaramond".to_owned(), "NotoSerif".to_owned()];
+        editorial.extend(prop.iter().cloned());
+        fonts.families.insert(FontFamily::Name(FONT_EDITORIAL.into()), editorial);
+    }
     fonts.families.insert(FontFamily::Proportional, prop);
     let mut semi = vec!["Inter-SemiBold".to_string()];
     semi.extend(defaults);
@@ -729,6 +750,8 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 /// (which does not scroll) grew taller than a short window with it.
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
+    #[cfg(not(target_arch = "wasm32"))]
+    families.push("Noto Serif");
     if !lightcraft_engine::CRAFT_FONTS.is_empty() {
         families.push(crate::i18n::tr("the craft-fonts families"));
     }
@@ -932,7 +955,7 @@ impl ShellPalette {
     /// Existing host/high-contrast style remains in charge when requested.
     /// The scoped SDK theme applies to real controls (including focus and
     /// popups), without recoloring any photo or persisted editor setting.
-    pub(crate) fn scope(ctx: &egui::Context) -> craft::ui::runtime::env::ThemeScope {
+    pub(crate) fn scope(ctx: &egui::Context, rounded: bool) -> craft::ui::runtime::env::ThemeScope {
         use craft::theme::{ColorToken as C, Contrast, Rgba, ThemeDef};
         use craft::ui::runtime::env::ThemeScope;
         use craft::ui::style::StyleCx;
@@ -969,12 +992,32 @@ impl ShellPalette {
                 Some(Arc::new(theme))
             })
         });
+        static ROUNDED: std::sync::LazyLock<[Option<Arc<ThemeDef>>; 4]> = std::sync::LazyLock::new(|| {
+            ThemeKind::ALL.map(|kind| {
+                let at = ThemeKind::ALL.iter().position(|&k| k == kind)?;
+                let mut theme = SHELL[at].as_ref()?.as_ref().clone();
+                theme.id = craft::theme::ThemeId::parse(&format!("teststrip.shell.rounded.{}", kind.id())).ok()?;
+                theme.shape = Some(craft::theme::ShapeSeed {
+                    radius: Some(craft::theme::RadiusSet { sm: 3.0, control: 6.0, surface: 8.0, window: 8.0, panel: 0.0, button: 6.0, pill: 999.0 }),
+                    radius_offset: None,
+                    button_radius: Some(6.0),
+                    edge: None,
+                    knob: None,
+                    wells: None,
+                });
+                Some(Arc::new(theme))
+            })
+        });
         let scope = ThemeScope::new();
         if StyleCx::with_root(ctx, |cx| cx.contrast() == Contrast::High) {
             return scope;
         }
         let kind = current(ctx).unwrap_or_default();
-        ThemeKind::ALL.iter().position(|&k| k == kind).and_then(|index| SHELL[index].clone()).map_or(scope.clone(), |theme| scope.theme(theme))
+        ThemeKind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .and_then(|index| if rounded { ROUNDED[index].clone() } else { SHELL[index].clone() })
+            .map_or(scope.clone(), |theme| scope.theme(theme))
     }
 }
 
@@ -1761,7 +1804,20 @@ mod tests {
             let regular = definitions.families.get(&FontFamily::Proportional).expect("regular family");
             let strong = definitions.families.get(&semibold_family()).expect("strong family");
             assert_eq!(regular.get(1..), strong.get(1..));
-            assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len());
+            let editorial_count = 2 * usize::from(cfg!(not(target_arch = "wasm32")));
+            assert_eq!(definitions.font_data.len(), FontDefinitions::default().font_data.len() + 2 + craft.len() + editorial_count);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let editorial = definitions.families.get(&FontFamily::Name(FONT_EDITORIAL.into())).expect("editorial family");
+                assert_eq!(editorial.first().map(String::as_str), Some("CormorantGaramond"));
+                assert_eq!(editorial.get(1).map(String::as_str), Some("NotoSerif"));
+                assert_eq!(editorial.get(2..), regular.get(..));
+                for name in ["CormorantGaramond", "NotoSerif"] {
+                    assert!(definitions.font_data.contains_key(name), "{name} is registered");
+                    assert!(!regular.iter().any(|face| face == name));
+                    assert!(!strong.iter().any(|face| face == name));
+                }
+            }
         }
     }
 

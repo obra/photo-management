@@ -213,6 +213,507 @@ fn review_board_only_commits_rows_that_are_fully_seen_and_current() {
     assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c)], [Flag::None, Flag::Pick, Flag::None]);
 }
 
+// The continuous board is an explicit mode; the legacy page commands and
+// their established behavior remain unchanged in separate sessions.
+fn continuous_library() -> (Session, Vec<[PhotoId; 3]>) {
+    let mut s = Session::new();
+    let groups = (0..20)
+        .map(|row| std::array::from_fn(|frame| add(&mut s, row * 3 + frame + 1, &format!("2026-05-01T{row:02}:00:0{frame}"))))
+        .collect::<Vec<_>>();
+    let stops = s.catalog.stops();
+    assert_eq!(stops.len(), 20, "fixture must actually contain twenty stacks");
+    for (stop, ids) in groups.iter().enumerate() {
+        assert_eq!(stops.frames(stop), &ids.map(|id| id.0));
+    }
+    (s, groups)
+}
+
+fn start_continuous_fixture(s: &mut Session, groups: &[[PhotoId; 3]]) -> Value {
+    let ids = groups.iter().flatten().map(|id| id.0).collect::<Vec<_>>();
+    call(s, "cull.start", json!({"ids":ids,"observedOnly":false}))
+}
+
+fn board_window(s: &mut Session, state: &Value, first: Option<usize>, count: Option<usize>) -> Value {
+    let mut params = json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"]});
+    if let Some(first) = first {
+        params["firstRow"] = json!(first);
+    }
+    if let Some(count) = count {
+        params["rows"] = json!(count);
+    }
+    let result = call(s, "cull.boardWindow", params);
+    assert!(result["window"].as_u64().is_some(), "a real viewport reply carries a current token: {result}");
+    result
+}
+
+fn current_row(view: &Value, stop: u32) -> &Value {
+    view["rows"].as_array().unwrap().iter().find(|r| r["stop"].as_u64() == Some(stop.into())).expect("current window contains this exact stop")
+}
+
+fn window_context(state: &Value, view: &Value, quality: bool, mut extra: Value) -> Value {
+    extra["run"] = state["run"].clone();
+    extra["libraryGeneration"] = state["libraryGeneration"].clone();
+    extra["window"] = view["window"].clone();
+    extra["requireDecisionQuality"] = json!(quality);
+    extra
+}
+
+fn window_choice(s: &mut Session, state: &Value, view: &Value, quality: bool, id: PhotoId) -> Value {
+    call(s, "cull.boardKeepOnly", window_context(state, view, quality, json!({"photo":id.0})))
+}
+
+fn window_seen_args(state: &Value, view: &Value, quality: bool, stop: u32) -> Value {
+    let row = current_row(view, stop);
+    window_context(state, view, quality, json!({"stop":stop,"frames":row["frames"]}))
+}
+
+fn window_commit_args(state: &Value, view: &Value, quality: bool, stop: u32) -> Value {
+    let row = current_row(view, stop);
+    window_context(state, view, quality, json!({"stop":stop,"frames":row["frames"],"keep":row["keep"]}))
+}
+
+fn expect_window(s: &Value, first: usize, total: usize, stops: &[u32]) {
+    assert_eq!(s["firstRow"], first);
+    assert_eq!(s["totalRows"], total);
+    let actual = s["rows"].as_array().unwrap().iter().map(|r| r["stop"].as_u64().unwrap() as u32).collect::<Vec<_>>();
+    assert_eq!(actual, stops);
+}
+
+fn forbid(s: &mut Session, command: &str, params: &Value) {
+    let before = s.commits();
+    assert!(s.execute(command, params).is_err(), "unexpected success: {command} {params}");
+    assert_eq!(s.commits(), before, "refusal must not write anything");
+}
+
+fn assert_group_flags(s: &Session, ids: [PhotoId; 3], expected: [Flag; 3]) {
+    assert_eq!(ids.map(|id| flag(s, id)), expected);
+}
+
+#[test]
+fn continuous_oversized_stack_is_a_bounded_non_decidable_navigation_row() {
+    // 257 is one above the proposed 256-frame continuous row limit.
+    let mut s = Session::new();
+    let large = (1..=257).map(|n| add(&mut s, n, "2026-05-01T10:00:00")).collect::<Vec<_>>();
+    let small = [add(&mut s, 258, "2026-05-01T11:00:00"), add(&mut s, 259, "2026-05-01T11:00:01")];
+    let stack = s.catalog.alloc_stack_id();
+    s.catalog.apply(Op::AddStack { stack: lightcraft_catalog::Stack { id: stack, photos: large.clone(), collapsed: false } }).unwrap();
+    let stack = s.catalog.alloc_stack_id();
+    s.catalog.apply(Op::AddStack { stack: lightcraft_catalog::Stack { id: stack, photos: small.to_vec(), collapsed: false } }).unwrap();
+    let stops = s.catalog.stops();
+    let big_stop = stops.stop_of(large[0].0).unwrap() as u32;
+    let small_stop = stops.stop_of(small[0].0).unwrap() as u32;
+    assert_eq!(stops.frames(big_stop as usize).len(), large.len());
+    assert_eq!(stops.frames(small_stop as usize).len(), small.len());
+    let all = large.iter().chain(small.iter()).map(|id| id.0).collect::<Vec<_>>();
+    let state = call(&mut s, "cull.start", json!({"ids":all,"observedOnly":false}));
+    let view = board_window(&mut s, &state, Some(0), Some(2));
+    let giant = current_row(&view, big_stop);
+    assert_eq!(giant["oversized"], large.len());
+    assert_eq!(giant["frames"], json!([]), "the giant row must not materialize any partial decision pictures");
+    assert!(giant["hidden"].is_null(), "unmeasured hidden count is not fabricated");
+    assert_eq!(giant["keep"], json!([]));
+    assert_eq!(giant["onScreen"], false);
+    assert_eq!(giant["chosen"], false);
+    assert!(giant["proposed"].is_null());
+    assert_eq!(current_row(&view, small_stop)["frames"], json!([small[0].0, small[1].0]));
+    for (cmd, args) in [
+        ("cull.boardKeepOnly", window_context(&state, &view, false, json!({"photo":large[0].0}))),
+        ("cull.boardToggle", window_context(&state, &view, false, json!({"photo":large[0].0}))),
+        ("cull.boardSeen", window_seen_args(&state, &view, false, big_stop)),
+        ("cull.boardSeen", window_context(&state, &view, false, json!({"stop":big_stop,"frames":all[..large.len()]}))),
+        ("cull.boardCommitRow", window_commit_args(&state, &view, false, big_stop)),
+    ] {
+        forbid(&mut s, cmd, &args);
+    }
+    let far = board_window(&mut s, &state, Some(1), Some(1));
+    let back = board_window(&mut s, &state, Some(0), Some(2));
+    assert_ne!(far["window"], back["window"]);
+    assert_eq!(current_row(&back, big_stop), giant);
+    // An explicit Stage navigation still has the whole actual stack available.
+    let moved = call(&mut s, "cull.go", json!({"stop":big_stop,"run":state["run"],"libraryGeneration":state["libraryGeneration"]}));
+    assert_eq!(moved["moved"], "to");
+    assert_eq!(moved["place"]["stop"], big_stop);
+    assert_eq!(moved["frames"].as_array().unwrap().len(), large.len());
+    assert!(large.iter().chain(small.iter()).all(|id| flag(&s, *id) == Flag::None));
+    // Small real rows retain exact ordinary keep/seen/commit behavior.
+    let back = board_window(&mut s, &state, Some(0), Some(2));
+    let chosen = window_choice(&mut s, &state, &back, false, small[1]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, small_stop));
+    let committed = call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, small_stop));
+    assert_eq!(committed["changed"], 2);
+    assert_eq!([flag(&s, small[0]), flag(&s, small[1])], [Flag::Reject, Flag::Pick]);
+    assert!(large.iter().all(|id| flag(&s, *id) == Flag::None));
+}
+
+#[test]
+fn continuous_small_restricted_row_counts_many_outside_siblings_without_materializing_them() {
+    let mut s = Session::new();
+    let large = (1..=260).map(|n| add(&mut s, n, "2026-05-01T10:00:00")).collect::<Vec<_>>();
+    let stack = s.catalog.alloc_stack_id();
+    s.catalog.apply(Op::AddStack { stack: lightcraft_catalog::Stack { id: stack, photos: large.clone(), collapsed: false } }).unwrap();
+    // Only two physical photos are in the explicit frozen run; the other
+    // 258 are not displayed or decision targets, regardless of library grouping.
+    let state = call(&mut s, "cull.start", json!({"ids":[large[0],large[1]],"observedOnly":false}));
+    let stops = s.cull_run.as_ref().unwrap().run().stops();
+    assert_eq!(stops.frames(0), &[large[0].0, large[1].0]);
+    assert_eq!(stops.left_out_count(0), 258);
+    assert_eq!(stops.left_out_count(0), stops.left_out(0).count());
+    assert_eq!(stops.left_out_count(1), 0);
+    assert_eq!(stops.left_out_count(usize::MAX), 0);
+    let view = board_window(&mut s, &state, Some(0), Some(1));
+    let row = current_row(&view, 0);
+    assert!(row["oversized"].is_null());
+    assert_eq!(row["hidden"], 258);
+    assert_eq!(row["frames"], json!([large[0].0, large[1].0]));
+    let chosen = window_choice(&mut s, &state, &view, false, large[1]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let committed = call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+    assert_eq!(committed["changed"], 2);
+    assert_eq!([flag(&s, large[0]), flag(&s, large[1])], [Flag::Reject, Flag::Pick]);
+    assert!(large[2..].iter().all(|id| flag(&s, *id) == Flag::None));
+}
+
+#[test]
+fn continuous_board_window_scrolls_without_discarding_drafts_and_applies_only_current_row_in_place() {
+    let (mut s, groups) = continuous_library();
+    let target = groups[5];
+    let other = groups[12];
+    s.catalog.apply(Op::SetFlag { id: target[0], flag: Flag::Pick }).unwrap();
+    let state = start_continuous_fixture(&mut s, &groups);
+    let before = s.commits();
+    let first = board_window(&mut s, &state, Some(0), Some(6));
+    expect_window(&first, 0, 20, &[0, 1, 2, 3, 4, 5]);
+    let no_op = board_window(&mut s, &state, None, None);
+    assert_eq!(no_op["window"], first["window"], "queries do not create new view tokens");
+    // A later catalog stack cannot become a row of this frozen run.
+    let outside = add(&mut s, 61, "2026-05-02T10:00:00");
+    let outside_sibling = add(&mut s, 62, "2026-05-02T10:00:01");
+    let first = board_window(&mut s, &state, None, None);
+    expect_window(&first, 0, 20, &[0, 1, 2, 3, 4, 5]);
+    for (first, rows) in [(0, 0), (0, 101), (20, 6), (usize::MAX, 6)] {
+        forbid(&mut s, "cull.boardWindow", &json!({"firstRow":first,"rows":rows,"run":state["run"],"libraryGeneration":state["libraryGeneration"]}));
+    }
+    let chosen = window_choice(&mut s, &state, &first, false, target[1]);
+    assert_eq!(current_row(&chosen, 5)["keep"], json!([target[0].0, target[1].0]));
+    assert_eq!(current_row(&chosen, 5)["chosen"], true);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 5));
+    let old_commit = window_commit_args(&state, &seen, false, 5);
+
+    let far = board_window(&mut s, &state, Some(12), Some(6));
+    expect_window(&far, 12, 20, &[12, 13, 14, 15, 16, 17]);
+    assert_ne!(far["window"], seen["window"]);
+    forbid(&mut s, "cull.boardCommitRow", &old_commit);
+    let mut forged_off_window = old_commit.clone();
+    forged_off_window["window"] = far["window"].clone();
+    forbid(&mut s, "cull.boardCommitRow", &forged_off_window);
+    let _ = window_choice(&mut s, &state, &far, false, other[2]);
+
+    let back = board_window(&mut s, &state, Some(0), Some(6));
+    expect_window(&back, 0, 20, &[0, 1, 2, 3, 4, 5]);
+    assert_ne!(back["window"], seen["window"], "re-entered row has a new presentation context");
+    assert_eq!(current_row(&back, 5)["keep"], json!([target[0].0, target[1].0]));
+    assert_eq!(current_row(&back, 5)["chosen"], true);
+    assert_eq!(current_row(&back, 5)["onScreen"], false);
+    assert_group_flags(&s, target, [Flag::Pick, Flag::None, Flag::None]);
+    assert_group_flags(&s, other, [Flag::None; 3]);
+    assert_eq!(s.commits(), before, "scrolling and drafting are not decisions");
+    forbid(&mut s, "cull.boardCommitRow", &window_commit_args(&state, &back, false, 5));
+    forbid(&mut s, "cull.boardSeen", &window_seen_args(&state, &seen, false, 5));
+    let proof = call(&mut s, "cull.boardSeen", window_seen_args(&state, &back, false, 5));
+    let choice = window_commit_args(&state, &proof, false, 5);
+    let mut fake = choice.clone();
+    fake["keep"] = json!([target[2].0]); // in the same row, but NOT the shown keep
+    forbid(&mut s, "cull.boardCommitRow", &fake);
+    forbid(&mut s, "cull.boardCommit", &window_context(&state, &proof, false, json!({"rows":[{"stop":5,"keep":[target[1].0]}]})));
+    let result = call(&mut s, "cull.boardCommitRow", choice);
+    expect_window(&result, 0, 20, &[0, 1, 2, 3, 4, 5]);
+    assert_group_flags(&s, target, [Flag::Pick, Flag::Pick, Flag::Reject]);
+    assert_group_flags(&s, other, [Flag::None; 3]);
+    assert_eq!((flag(&s, outside), flag(&s, outside_sibling)), (Flag::None, Flag::None));
+    assert_eq!(s.commits(), before + 1, "one exact user action is one undo transaction");
+    assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], state["photo"]);
+    call(&mut s, "edit.undo", json!({}));
+    let undone = board_window(&mut s, &state, None, None);
+    expect_window(&undone, 0, 20, &[0, 1, 2, 3, 4, 5]);
+    assert_group_flags(&s, target, [Flag::Pick, Flag::None, Flag::None]);
+    assert_group_flags(&s, other, [Flag::None; 3]);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], state["photo"]);
+    let far_again = board_window(&mut s, &state, Some(12), Some(6));
+    assert_eq!(current_row(&far_again, 12)["keep"], json!([other[2].0]), "a different uncommitted draft survives an apply and Undo");
+}
+
+#[test]
+fn continuous_board_refuses_hidden_frames_and_preserves_legacy_page_behavior() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,d.0],"observedOnly":false}));
+    let view = board_window(&mut s, &state, Some(0), Some(6));
+    assert_eq!(current_row(&view, 0)["frames"], json!([a.0, b.0]));
+    assert_eq!(current_row(&view, 0)["hidden"], 1);
+    forbid(&mut s, "cull.boardKeepOnly", &window_context(&state, &view, false, json!({"photo":c.0})));
+    let chosen = window_choice(&mut s, &state, &view, false, a);
+    let mut fake_seen = window_seen_args(&state, &chosen, false, 0);
+    fake_seen["frames"] = json!([a.0, b.0, c.0]);
+    forbid(&mut s, "cull.boardSeen", &fake_seen);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let mut fake_commit = window_commit_args(&state, &seen, false, 0);
+    fake_commit["keep"] = json!([a.0, c.0]);
+    forbid(&mut s, "cull.boardCommitRow", &fake_commit);
+    call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::Pick, Flag::Reject, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::None; 4]);
+
+    // Explicitly exercise a *fresh legacy page client*. Its page numbers
+    // and historical draft-discard semantics remain compatible.
+    let (mut legacy, groups) = continuous_library();
+    let _ = start_continuous_fixture(&mut legacy, &groups);
+    let first = call(&mut legacy, "cull.board", json!({"rows":6,"page":0}));
+    assert_eq!((first["page"].as_u64(), first["pages"].as_u64()), (Some(0), Some(4)));
+    call(&mut legacy, "cull.boardKeepOnly", json!({"photo":groups[5][1].0}));
+    call(&mut legacy, "cull.board", json!({"page":1}));
+    let returned = call(&mut legacy, "cull.board", json!({"page":0}));
+    assert_eq!(returned["rows"][5]["chosen"], false);
+    assert_group_flags(&legacy, groups[5], [Flag::None; 3]);
+}
+
+#[test]
+fn continuous_board_tokens_do_not_reauthorize_an_old_window_after_scope_change() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"observedOnly":false}));
+    let first = board_window(&mut s, &state, Some(0), Some(6));
+    let chosen = window_choice(&mut s, &state, &first, false, a);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    call(&mut s, "cull.scope", json!({"scope":"picks"}));
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    call(&mut s, "cull.scope", json!({"scope":"all"}));
+    let fresh = board_window(&mut s, &state, Some(0), Some(6));
+    assert_ne!(fresh["window"], seen["window"], "same run and row after a scope round trip is a different presentation");
+    forbid(&mut s, "cull.boardSeen", &window_seen_args(&state, &seen, false, 0));
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::None; 4]);
+}
+
+#[test]
+fn continuous_board_same_scope_restart_and_quality_policy_roundtrip_retire_old_gestures() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"observedOnly":false}));
+    let first = board_window(&mut s, &state, Some(0), Some(6));
+    let chosen = window_choice(&mut s, &state, &first, false, a);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    call(&mut s, "cull.scope", json!({"scope":"all","fromStart":true}));
+    let next = board_window(&mut s, &state, Some(0), Some(6));
+    assert_ne!(next["window"], seen["window"]);
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    let chosen = window_choice(&mut s, &state, &next, false, a);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    call(&mut s, "cull.option", json!({"observedOnly":true}));
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    call(&mut s, "cull.option", json!({"observedOnly":false}));
+    let next = board_window(&mut s, &state, Some(0), Some(6));
+    assert_ne!(next["window"], seen["window"]);
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::None; 4]);
+}
+
+#[test]
+fn continuous_board_stale_window_cannot_reauthorize_same_tuple_after_repartition_undo() {
+    let (mut s, [a, b, c, d]) = fixture();
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0,d.0],"observedOnly":false}));
+    let view = board_window(&mut s, &state, Some(0), Some(6));
+    let chosen = window_choice(&mut s, &state, &view, false, a);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    call(&mut s, "cull.go", json!({"photo":b.0}));
+    let split = call(&mut s, "cull.splitStack", json!({"photo":b.0}));
+    assert_eq!(split["run"], state["run"]);
+    let changed = board_window(&mut s, &state, Some(0), Some(6));
+    expect_window(&changed, 0, 1, &[1]);
+    assert_eq!(current_row(&changed, 1)["frames"], json!([b.0, c.0]));
+    assert_ne!(changed["window"], seen["window"]);
+    forbid(&mut s, "cull.boardCommitRow", &old);
+
+    // Undoing the structural edit brings the exact same frame tuple back,
+    // within the same run serial. A token tied only to page number / tuple
+    // would mistakenly accept an old renderer completion here.
+    call(&mut s, "edit.undo", json!({}));
+    let restored = board_window(&mut s, &state, Some(0), Some(6));
+    expect_window(&restored, 0, 1, &[0]);
+    assert_eq!(current_row(&restored, 0)["frames"], current_row(&seen, 0)["frames"]);
+    assert_eq!(current_row(&restored, 0)["chosen"], false);
+    assert_eq!(current_row(&restored, 0)["onScreen"], false);
+    assert_ne!(restored["window"], seen["window"]);
+    forbid(&mut s, "cull.boardSeen", &window_seen_args(&state, &seen, false, 0));
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, d)], [Flag::None; 4]);
+}
+
+#[test]
+fn continuous_row_commit_keeps_mixed_and_unlinked_physical_companions_protected() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    for mixed in [false, true] {
+        let (mut s, [a, b, c, _]) = fixture();
+        let raw = s.catalog.alloc_photo_id();
+        let mut photo = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+        photo.kind = MediaKind::Raw;
+        photo.captured = Some("2026-05-01T10:00:01".into());
+        s.catalog
+            .apply(Op::Batch {
+                ops: vec![
+                    Op::SetLibrarySettings { settings: LibrarySettings { pairs: mixed, ..Default::default() } },
+                    Op::AddPhoto { photo: Box::new(photo) },
+                ],
+            })
+            .unwrap();
+        assert_eq!(s.catalog.companion_of(b), Some(raw));
+        if mixed {
+            s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
+        }
+        let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"observedOnly":false}));
+        let view = board_window(&mut s, &state, Some(0), Some(6));
+        let before = s.commits();
+        if mixed {
+            // The sole keep is a mixed exposure: no confirmed survivor
+            // permits implicitly rejecting the other shown originals.
+            let chosen = window_choice(&mut s, &state, &view, false, raw);
+            let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+            let result = call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+            assert_eq!(result["leftAlone"], json!([0]));
+            assert_eq!(s.commits(), before);
+            assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+        }
+        let view = board_window(&mut s, &state, None, None);
+        let chosen = window_choice(&mut s, &state, &view, false, a);
+        let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+        let result = call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+        expect_window(&result, 0, 1, &[0]);
+        assert_eq!((flag(&s, a), flag(&s, c)), (Flag::Pick, Flag::Reject));
+        assert_eq!((flag(&s, raw), flag(&s, b)), (if mixed { Flag::Reject } else { Flag::None }, Flag::None));
+        assert_eq!(s.commits(), before + 1);
+        call(&mut s, "edit.undo", json!({}));
+        assert_eq!((flag(&s, a), flag(&s, c)), (Flag::None, Flag::None));
+        assert_eq!((flag(&s, raw), flag(&s, b)), (if mixed { Flag::Reject } else { Flag::None }, Flag::None));
+    }
+}
+
+#[test]
+fn continuous_board_retires_paint_on_physical_companion_change_even_if_virtual_mark_stays_open() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let (mut s, [a, b, c, _]) = fixture();
+    let raw = s.catalog.alloc_photo_id();
+    let mut photo = Photo::new(raw, Source::File { path: "/nowhere/IMG_0002.NEF".into() }, "IMG_0002.NEF", "NEF", 40, 30, "2026-05-01T10:00:01");
+    photo.kind = MediaKind::Raw;
+    photo.captured = Some("2026-05-01T10:00:01".into());
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(photo) },
+            ],
+        })
+        .unwrap();
+    s.commit("External raw reject", Op::SetFlag { id: raw, flag: Flag::Reject }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), lightcraft_cull::run::Mark::None);
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,b.0,c.0],"observedOnly":false}));
+    let view = board_window(&mut s, &state, Some(0), Some(6));
+    let chosen = window_choice(&mut s, &state, &view, false, a);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    s.commit("External raw clear", Op::SetFlag { id: raw, flag: Flag::None }).unwrap();
+    assert_eq!(crate::cull_run::mark(&s.catalog, raw.0), lightcraft_cull::run::Mark::None);
+    let next = board_window(&mut s, &state, None, None);
+    assert_ne!(next["window"], seen["window"]);
+    assert_eq!(current_row(&next, 0)["keep"], current_row(&seen, 0)["keep"]);
+    assert_eq!(current_row(&next, 0)["onScreen"], false);
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, raw)], [Flag::None; 4]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &next, false, 0));
+    call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+    assert_eq!([flag(&s, a), flag(&s, b), flag(&s, c), flag(&s, raw)], [Flag::Pick, Flag::Reject, Flag::Reject, Flag::Reject]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn actual_observed_window_proof(s: &mut Session, state: &Value, view: &Value, ids: [PhotoId; 3]) -> Value {
+    // Wrong real stamp from another image must not acquire authority.
+    let wrong = s.cull_picture(ids[1], 2048).unwrap().stamp.to_string();
+    assert_ne!(wrong, s.cull_picture(ids[0], 2048).unwrap().stamp.to_string());
+    forbid(s, "cull.presented", &json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"photo":ids[0].0,"stamp":wrong}));
+    ack(s, ids[0], state);
+    let chosen = window_choice(s, state, view, true, ids[0]);
+    forbid(s, "cull.boardKeepOnly", &window_context(state, &chosen, true, json!({"photo":ids[2].0})));
+    forbid(s, "cull.boardSeen", &window_seen_args(state, &chosen, true, 0));
+    forbid(s, "cull.boardCommitRow", &window_commit_args(state, &chosen, true, 0));
+    // An observed stream cannot use the legacy CLI quality opt-out to
+    // claim a row whose other frames were never presented.
+    forbid(s, "cull.boardSeen", &window_seen_args(state, &chosen, false, 0));
+    ack(s, ids[1], state);
+    ack(s, ids[2], state);
+    let mut missing_window = window_seen_args(state, &chosen, true, 0);
+    missing_window.as_object_mut().unwrap().remove("window");
+    forbid(s, "cull.boardSeen", &missing_window);
+    let mut wrong_tuple = window_seen_args(state, &chosen, true, 0);
+    wrong_tuple["frames"] = json!([ids[1].0, ids[0].0, ids[2].0]);
+    forbid(s, "cull.boardSeen", &wrong_tuple);
+    call(s, "cull.boardSeen", window_seen_args(state, &chosen, true, 0))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn actual_continuous_board_quality_refuses_stale_window_and_edited_frame_even_with_cached_stamps() {
+    let (mut s, ids, dir) = survey_fixture("continuous-board-quality");
+    let other = [add(&mut s, 4, "2026-05-01T11:00:00"), add(&mut s, 5, "2026-05-01T11:00:01")];
+    let all = ids.into_iter().chain(other).map(|id| id.0).collect::<Vec<_>>();
+    let state = call(&mut s, "cull.start", json!({"ids":all,"observedOnly":true}));
+    let view = board_window(&mut s, &state, Some(0), Some(1));
+    expect_window(&view, 0, 2, &[0]);
+    await_pictures(&mut s, &ids);
+    let view = board_window(&mut s, &state, None, None);
+    // Refuse a stale forged presentation even when the actual quality
+    // pixels are decoded. Only the real displayed stamp counts.
+    let seen = actual_observed_window_proof(&mut s, &state, &view, ids);
+    let old = window_commit_args(&state, &seen, true, 0);
+    let next = board_window(&mut s, &state, Some(1), Some(1));
+    expect_window(&next, 1, 2, &[1]);
+    forbid(&mut s, "cull.boardCommitRow", &old);
+    let back = board_window(&mut s, &state, Some(0), Some(1));
+    expect_window(&back, 0, 2, &[0]);
+    assert_eq!(current_row(&back, 0)["onScreen"], false);
+    assert_ne!(back["window"], seen["window"]);
+    forbid(&mut s, "cull.boardSeen", &window_seen_args(&state, &seen, true, 0));
+    forbid(&mut s, "cull.boardCommitRow", &window_commit_args(&state, &back, true, 0));
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &back, true, 0));
+
+    let mut settings = s.catalog.photo(ids[1]).unwrap().develop.clone();
+    std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
+    s.commit("Edited board", Op::SetDevelop { id: ids[1], settings, label: "Rotate".into(), edited: None }).unwrap();
+    let count = s.commits();
+    forbid(&mut s, "cull.boardCommitRow", &window_commit_args(&state, &seen, true, 0));
+    assert_group_flags(&s, ids, [Flag::None; 3]);
+    assert!(other.iter().all(|&id| flag(&s, id) == Flag::None));
+    await_pictures(&mut s, &ids);
+    for id in ids {
+        ack(&mut s, id, &state);
+    }
+    let fresh = board_window(&mut s, &state, None, None);
+    assert_ne!(fresh["window"], seen["window"], "an edited/redecoded frame retires the previous paint token");
+    assert_eq!(current_row(&fresh, 0)["onScreen"], false);
+    assert_eq!(current_row(&fresh, 0)["chosen"], true, "editing keeps the uncommitted draft");
+    let old_after_edit = window_commit_args(&state, &seen, true, 0);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &fresh, true, 0));
+    forbid(&mut s, "cull.boardCommitRow", &old_after_edit);
+    let result = call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, true, 0));
+    expect_window(&result, 0, 2, &[0]);
+    assert_eq!(s.commits(), count + 1);
+    assert_group_flags(&s, ids, [Flag::Pick, Flag::Reject, Flag::Reject]);
+    assert!(other.iter().all(|&id| flag(&s, id) == Flag::None));
+    call(&mut s, "edit.undo", json!({}));
+    assert_group_flags(&s, ids, [Flag::None; 3]);
+    expect_window(&board_window(&mut s, &state, None, None), 0, 2, &[0]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_run_resumes_its_frozen_stops_and_place_after_reopening() {

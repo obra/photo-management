@@ -24,7 +24,7 @@ class AutobuildTest(unittest.TestCase):
             stage = root / "stage"
             app, cli = autobuild.stage_payload(ROOT, binaries, stage, "linux-x86_64", "test-source")
             self.assertEqual(app.parent, cli.parent)
-            for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "ALPHA.txt"):
+            for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "OFL-NotoSerif.txt", "OFL-CormorantGaramond.txt", "ALPHA.txt"):
                 self.assertTrue((stage / name).is_file(), name)
             self.assertIn("disposable", (stage / "ALPHA.txt").read_text())
             archive = autobuild.archive_payload(stage, root / "test.tar.gz", "linux-x86_64")
@@ -80,7 +80,7 @@ class AutobuildTest(unittest.TestCase):
             self.assertEqual(
                 {p.name for p in stage.iterdir()},
                 {"teststrip", "teststrip-cli", "README.md", "LICENSE-MIT",
-                 "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt",
+                 "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "OFL-NotoSerif.txt", "OFL-CormorantGaramond.txt",
                  "ICON-LICENSE.txt", "ALPHA.txt", "BUILD-SOURCE.txt"},
             )
 
@@ -88,7 +88,7 @@ class AutobuildTest(unittest.TestCase):
         import tarfile
         source = "0123456789abcdef0123456789abcdef01234567"
         expected = {"teststrip-cli", "README.md", "LICENSE-MIT", "LICENSE-APACHE",
-                    "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "ICON-LICENSE.txt",
+                    "NOTICE", "ATTRIBUTION.md", "OFL-Inter.txt", "OFL-NotoSerif.txt", "OFL-CormorantGaramond.txt", "ICON-LICENSE.txt",
                     "ALPHA.txt", "BUILD-SOURCE.txt"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

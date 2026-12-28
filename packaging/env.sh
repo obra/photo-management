@@ -64,6 +64,8 @@ copy_font_licences() {
   local dest="$1" lic family
   local inter="$ROOT/assets/fonts/OFL-Inter.txt"
   cp "$inter" "$dest/OFL-Inter.txt" || return $?
+  cp "$ROOT/assets/fonts/OFL-NotoSerif.txt" "$dest/OFL-NotoSerif.txt" || return $?
+  cp "$ROOT/assets/fonts/OFL-CormorantGaramond.txt" "$dest/OFL-CormorantGaramond.txt" || return $?
   [[ -n "${CRAFT_FONTS_DIR:-}" ]] || return 0
   for lic in "$CRAFT_FONTS_DIR"/fonts/*/OFL.txt; do
     [[ -f "$lic" ]] || continue

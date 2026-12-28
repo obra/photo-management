@@ -360,6 +360,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Map",
             "---",
             "view.leftPanel",
+            "view.libraryControls",
             "view.rightPanel",
             "view.allPanels",
             "@Sidebar Sections",
@@ -616,6 +617,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "map.showLocations" => Some(u.map.navigator_open),
         "view.reference" => Some(u.view == ViewMode::Reference),
         "view.leftPanel" => Some(u.left_panel),
+        "view.libraryControls" => Some(app.shell_nav.library_controls_open),
         "view.rightPanel" => Some(u.right != RightPanel::None && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools)),
         "view.allPanels" => Some(u.all_panels_hidden()),
         "view.faceBoxes" => Some(u.face_boxes),
@@ -1553,6 +1555,44 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     used
+}
+
+/// Review has one quiet, actual all-actions control. The SDK MenuBar
+/// measures its overflow part for the ellipsis even when the part paints
+/// the all-menus label; that intrinsic hit may be narrower than 32pt.
+/// An actual full-room SDK Button avoids a fictitious enlarged registry
+/// rectangle while preserving the same complete native menu model.
+pub(crate) fn show_review_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, room: egui::Rect) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::Menu;
+    use craft::ui::runtime::access::PopupKind;
+
+    let nodes = menu_bar(app).into_iter().map(|(label, children)| MenuNode::Submenu { id: None, label, children }).collect::<Vec<_>>();
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let clicked: Clicked = Default::default();
+    let shown = Button::new(crate::i18n::tr("Menu").to_owned())
+        .id(egui::Id::unique(("workspace-switcher", "review.menu")))
+        .popup(PopupKind::Menu)
+        .enabled(!measuring(ui))
+        .variant(craft::theme::Variant::GHOST)
+        .size(craft::theme::ControlSize::Md)
+        .show_at(ui, room);
+    if !measuring(ui) {
+        crate::widgets::register_response("menu:all", shown.response.rect, &shown.response);
+    }
+    Menu::new(crate::i18n::tr("Main menu"))
+        .id_salt("review-all-actions-menu")
+        .opened_by(&shown.response, Trigger::Click)
+        .show(ui, |ui, _| nodes_ui(ui, &nodes, mac, &clicked, 0));
+    if let Some((id, params)) = clicked.into_inner() {
+        let r = run_item(app, &id, params);
+        if let Err(e) = r
+            && says_why_it_refused(&id)
+        {
+            app.toast(ui.ctx(), e);
+        }
+    }
 }
 
 /// One level of a menu: its rows, separators and submenu rows. `depth` is 1 for a top-level

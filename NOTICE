@@ -468,3 +468,9 @@ Original src/avx2/fdct.rs opening notice
  * Based on the x86 SIMD extension for IJG JPEG library
  * Copyright (C) 1999-2006, MIYASAKA Masaru.
  */
+
+Noto Serif Regular, Copyright 2015 Google LLC, is distributed under SIL OFL 1.1.
+See assets/fonts/OFL-NotoSerif.txt; native packages include this license.
+
+Cormorant Garamond Regular, Copyright 2015 the Cormorant Project Authors, is distributed under SIL OFL 1.1.
+See assets/fonts/OFL-CormorantGaramond.txt; native packages include this license.

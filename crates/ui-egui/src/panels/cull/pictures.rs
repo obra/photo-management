@@ -86,7 +86,7 @@ impl Cache {
         Some(Painted { key, tex: tex.clone() })
     }
 }
-struct Painted {
+pub(super) struct Painted {
     key: Key,
     tex: TextureHandle,
 }
@@ -113,9 +113,17 @@ fn current(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, target: us
 fn edge(app: &LightcraftApp, id: PhotoId, zoom: bool) -> usize {
     if zoom { app.session.catalog.photo(id).map_or(2048, |p| p.width.max(p.height).min(8192) as usize).max(2048) } else { 2048 }
 }
-pub(super) fn warm_stage_texture(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) {
+pub(super) fn warm_stage_texture(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<Painted> {
     let want = edge(app, id, app.cull_view.zoom);
-    let _ = current(app, ctx, id, want);
+    current(app, ctx, id, want)
+}
+impl Painted {
+    pub(super) fn fitted(&self, area: Rect) -> Rect {
+        fit(area, self.key.width.max(1) as f32 / self.key.height.max(1) as f32)
+    }
+    pub(super) fn decision_ready(&self) -> bool {
+        self.key.quality > 0
+    }
 }
 
 fn fit(area: Rect, aspect: f32) -> Rect {
@@ -126,14 +134,26 @@ fn fit(area: Rect, aspect: f32) -> Rect {
 /// Paint a photo from its current derived key. We never acknowledge a thumbnail
 /// or request an original synchronously from a draw pass.
 fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: usize, zoom: bool) -> Option<Painted> {
+    let picture = current(app, ui.ctx(), id, target_px);
+    draw_picture(app, ui, DrawPlan { id, area, target_px, zoom, square: false }, picture)
+}
+
+struct DrawPlan {
+    id: PhotoId,
+    area: Rect,
+    target_px: usize,
+    zoom: bool,
+    square: bool,
+}
+
+fn draw_picture(app: &mut LightcraftApp, ui: &Ui, plan: DrawPlan, picture: Option<Painted>) -> Option<Painted> {
+    let DrawPlan { id, area, target_px, zoom, square } = plan;
     let t = Tokens::get(ui.ctx());
-    // Letterboxing is the neutral photo canvas rather than a grey placeholder.
-    let Some(pic) = current(app, ui.ctx(), id, target_px) else {
-        ui.painter().rect_filled(area, 6.0, t.skeleton);
+    let Some(pic) = picture else {
+        ui.painter().rect_filled(area, if square { 0.0 } else { 6.0 }, t.skeleton);
         return None;
     };
-    let ratio = pic.key.width.max(1) as f32 / pic.key.height.max(1) as f32;
-    let fitted = fit(area, ratio);
+    let fitted = pic.fitted(area);
     let (r, uv) = if zoom {
         let ppp = ui.ctx().pixels_per_point();
         let native = vec2(pic.key.width as f32, pic.key.height as f32) / ppp;
@@ -146,7 +166,7 @@ fn draw(app: &mut LightcraftApp, ui: &Ui, id: PhotoId, area: Rect, target_px: us
         (fitted, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)))
     };
     let tint = if target_px > 256 && pic.key.quality == 0 { Color32::from_gray(128) } else { Color32::WHITE };
-    egui::Image::from_texture(&pic.tex).uv(uv).tint(tint).corner_radius(4.0).paint_at(ui, r);
+    egui::Image::from_texture(&pic.tex).uv(uv).tint(tint).corner_radius(if square { 0.0 } else { 4.0 }).paint_at(ui, r);
     if app.cull_view.mode == Mode::Stage && target_px > 256 && super::target(app).is_some_and(|target| target.photo == id.0) {
         app.image_rect = Some(r);
         app.loupe_shown = Some((id, "Cull"));
@@ -198,6 +218,66 @@ pub(super) fn rail_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Fr
         egui::StrokeKind::Inside,
     );
 }
+/// The wide contact sheet keeps photons clear: the same genuine thumbnail is
+/// fitted, with its exact ordinal and decision/rating on an external caption.
+pub(super) fn worktable_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, frame: &Frame, selected: bool, standing: Option<f32>) {
+    let t = Tokens::get(ui.ctx());
+    let p = crate::theme::ShellPalette::current(ui.ctx());
+    if selected {
+        ui.painter().rect_filled(area, 6.0, p.selected);
+    }
+    let image = Rect::from_min_size(area.left_top() + vec2(4.0, 4.0), vec2(area.width() - 8.0, 71.0));
+    let id = PhotoId(frame.id);
+    let pic = current(app, ui.ctx(), id, 256);
+    let _ = draw_picture(app, ui, DrawPlan { id, area: image, target_px: 256, zoom: false, square: true }, pic);
+    if let Some(score) = standing {
+        // Measurements remain distinct from stored decisions. The band is
+        // outside the picture; no unmeasured score is invented.
+        let score = score.clamp(0.0, 1.0);
+        let tint = if score >= 0.5 {
+            t.photo_caution.lerp_to_gamma(t.photo_include, (score - 0.5) * 2.0)
+        } else {
+            t.photo_reject.lerp_to_gamma(t.photo_caution, score * 2.0)
+        };
+        let y = image.bottom() + 2.0;
+        ui.painter().rect_filled(Rect::from_min_size(pos2(image.left(), y), vec2(image.width(), 2.0)), 1.0, tint);
+    }
+    let baseline = area.bottom() - 2.0;
+    ui.painter().text(
+        pos2(image.left(), baseline),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{:02}", frame.index + 1),
+        egui::FontId::proportional(11.0),
+        p.muted,
+    );
+    let (decision, color) = match frame.mark {
+        Mark::Pick => (tr("Picked"), p.active),
+        Mark::Reject => (tr("Rejected"), t.reject),
+        Mark::None if frame.skipped => (tr("Skipped"), p.muted),
+        Mark::None if selected => (tr("Selected"), p.active),
+        Mark::None => (tr("Open"), p.muted),
+    };
+    // The spoken name/hover on the real card retains full decision and
+    // rating even when long localized captions need a smaller text size.
+    let caption = if frame.stars > 0 { format!("{decision} {}★", frame.stars) } else { decision.to_owned() };
+    let max = image.width() - if frame.mark == Mark::Pick { 38.0 } else { 23.0 };
+    let mut size = 10.0;
+    let mut galley = ui.painter().layout_no_wrap(caption.clone(), egui::FontId::proportional(size), color);
+    if galley.size().x > max {
+        size = 9.0;
+        galley = ui.painter().layout_no_wrap(caption, egui::FontId::proportional(size), color);
+    }
+    let galley_width = galley.size().x;
+    let caption_rect = Rect::from_min_max(pos2(image.left() + 23.0, image.bottom() + 4.0), pos2(image.right(), baseline));
+    ui.painter().with_clip_rect(caption_rect).galley(pos2(image.right() - galley.size().x, baseline - galley.size().y), galley, color);
+    if frame.mark == Mark::Pick {
+        let at = pos2(image.right() - galley_width - 10.0, baseline - 6.0);
+        crate::icons::paint(ui.painter(), Rect::from_center_size(at, vec2(10.0, 10.0)), crate::icons::Icon::Check, p.active);
+    }
+    if selected {
+        ui.painter().rect_stroke(area, 6.0, egui::Stroke::new(2.0, p.active), egui::StrokeKind::Inside);
+    }
+}
 pub(super) fn stop_tile(app: &mut LightcraftApp, ui: &Ui, area: Rect, id: Option<PhotoId>, index: usize, n: usize, selected: bool) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(area, 9.0, if selected { t.cell_selected } else { t.cell });
@@ -248,6 +328,9 @@ fn shown(app: &mut LightcraftApp, id: PhotoId, pic: &Painted) -> bool {
 fn tile(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect, zoom: bool) -> bool {
     let px = edge(app, PhotoId(id), zoom);
     let pic = draw(app, ui, PhotoId(id), area, px, zoom);
+    finish_tile(app, ui, id, area, zoom, pic)
+}
+fn finish_tile(app: &mut LightcraftApp, ui: &Ui, id: u64, area: Rect, zoom: bool, pic: Option<Painted>) -> bool {
     let ready = pic.as_ref().is_some_and(|p| p.key.quality > 0);
     if !ready {
         label(ui, area.center(), tr("Rendering picture…"));
@@ -261,23 +344,56 @@ pub(super) fn board_image(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: R
     tile(app, ui, id, area, false)
 }
 pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
-    let t = Tokens::get(ui.ctx());
-    if s.target.photo == 0 {
-        ui.centered_and_justified(|ui| ui.label(tr("No shown photo. Change what is shown.")));
-        return;
-    }
     // The stage is intentionally only photograph; decision controls are
     // in the dock below, outside this clipped photo region.
     let side = if ui.available_width() < 600.0 { 10.0 } else { 16.0 };
     let vertical = if ui.ctx().content_rect().width() < 1200.0 { 8.0 } else { side };
     let area = ui.available_rect_before_wrap().shrink2(vec2(side, vertical));
+    stage_in(app, ui, s, area);
+}
+
+pub(super) fn stage_in(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect) {
+    stage_body(app, ui, s, StagePaint { area, hit: area, picture: None, wide: false, side: false });
+}
+
+struct StagePaint {
+    area: Rect,
+    hit: Rect,
+    // Outer Some represents the pinned current-frame photo, including a
+    // deliberate None when the decoder had no preview. Never fetch a second
+    // differently shaped preview after side-control placement.
+    picture: Option<Option<Painted>>,
+    wide: bool,
+    side: bool,
+}
+
+pub(super) fn wide_stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, picture: Option<Painted>, side: bool) {
+    let hit = if side { picture.as_ref().map_or(area, |p| p.fitted(area)) } else { area };
+    stage_body(app, ui, s, StagePaint { area, hit, picture: Some(picture), wide: true, side });
+}
+
+fn stage_body(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, paint: StagePaint) {
+    let StagePaint { area, hit, picture, wide, side } = paint;
+    let t = Tokens::get(ui.ctx());
+    if s.target.photo == 0 {
+        ui.centered_and_justified(|ui| ui.label(tr("No shown photo. Change what is shown.")));
+        return;
+    }
     let mode = app.cull_view.mode;
     let zoom = app.cull_view.zoom;
     let active_ready;
     if matches!(mode, Mode::Grid | Mode::Compare | Mode::AB) {
         active_ready = multi(app, ui, s, area, mode, zoom);
     } else {
-        let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
+        // The full matte is the actual canvas. When side controls exist,
+        // only the true photograph owns stage drag/double-click/wheel input.
+        // No side control can accidentally zoom or arm a review decision.
+        let response = if side {
+            ui.allocate_rect(area, egui::Sense::hover());
+            ui.interact(hit, ui.scope_id().with("review-fitted-interaction"), egui::Sense::click_and_drag())
+        } else {
+            ui.allocate_rect(area, egui::Sense::click_and_drag())
+        };
         super::release_pointer_focus(&response);
         app.canvas_rect = Some(area);
         crate::widgets::register(ui, "cull:stage", area);
@@ -292,7 +408,7 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
                 app.cull_view.zoom = scroll > 0.0;
                 if let Some(p) = response.hover_pos() {
                     app.cull_view.center =
-                        pos2(((p.x - area.left()) / area.width()).clamp(0.0, 1.0), ((p.y - area.top()) / area.height()).clamp(0.0, 1.0));
+                        pos2(((p.x - hit.left()) / hit.width()).clamp(0.0, 1.0), ((p.y - hit.top()) / hit.height()).clamp(0.0, 1.0));
                 }
             }
         }
@@ -302,12 +418,19 @@ pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             app.cull_view.center -= vec2(delta.x / area.width(), delta.y / area.height());
             app.cull_view.center = pos2(app.cull_view.center.x.clamp(0.0, 1.0), app.cull_view.center.y.clamp(0.0, 1.0));
         }
-        active_ready = tile(app, ui, s.target.photo, area, zoom);
+        active_ready = if let Some(picture) = picture {
+            let id = PhotoId(s.target.photo);
+            let plan = DrawPlan { id, area, target_px: edge(app, id, zoom), zoom, square: wide };
+            let pic = draw_picture(app, ui, plan, picture);
+            finish_tile(app, ui, s.target.photo, area, zoom, pic)
+        } else {
+            tile(app, ui, s.target.photo, area, zoom)
+        };
         if app.cull_view.details
             && let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo))
         {
             let text = format!("{} · {} × {} · {}", s.frame_name, p.width, p.height, p.format);
-            ui.painter().text(area.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
+            ui.painter().text(hit.left_top() + vec2(8.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::monospace(12.0), t.photo_text);
         }
     }
     // Do not acknowledge or commit from a paint attempt. The host's actual

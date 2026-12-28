@@ -43,13 +43,19 @@ fn the_header_counts_a_single_selected_photo() {
         assert_eq!(h.app.session.selection.ids.len(), selected, "the selection is kept");
         let has = |id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
         assert!(has("grid:count") && has("grid:folderHeader") == folder, "folder {folder}: {:?}", h.app.widgets);
-        let painted = h.painted_text();
         let photos = crate::panels::chips::count_text(h.app.session.visible_cloned().len(), h.app.session.source_total(), false);
         assert!(folder || photos == "3 photos", "{photos}");
         let expected = if selected == 0 { photos } else { format!("{selected} selected · 0 B known ({selected} sizes unknown) · {photos}") };
-        assert!(painted.contains(&expected), "folder {folder}, {selected} selected: the header shows {expected:?}: {painted:?}");
+        if !folder {
+            assert!(
+                h.step_until(HEADER_TIMEOUT, |h| h.painted_text().iter().any(|s| s == "3 photographs · 3 original files")),
+                "source count is actual original paths independent of selection"
+            );
+            assert!(!h.painted_text().iter().any(|s| s.contains("selected ·")), "selection summary belongs in the subtitle's tooltip");
+        }
+        assert_header(&mut h, &expected);
         if selected == 0 {
-            assert!(!painted.iter().any(|s| s.contains("selected ·")), "nothing selected, no count: {painted:?}");
+            assert!(!h.painted_text().iter().any(|s| s.contains("selected ·")), "nothing selected, no count");
         }
     }
     // a language whose word for "selected" agrees with the number reads "noun: number", right for one as for many
@@ -107,9 +113,19 @@ fn header_command(h: &mut crate::headless::Headless, command: &str, params: serd
 
 fn assert_header(h: &mut crate::headless::Headless, wanted: &str) {
     h.step();
-    let painted = h.painted_text();
-    assert!(h.app.widgets.iter().any(|(id, _)| id == "grid:count"), "the real grid header was painted");
-    assert!(painted.iter().any(|text| text.contains(wanted)), "wanted {wanted:?} in the actual painted header: {painted:?}");
+    let count = crate::control::widget_rect(&h.app, "grid:count").expect("the real grid header was painted");
+    if !h.painted_text().iter().any(|text| text.contains(wanted)) {
+        // The editorial subtitle is quiet by default. Its exact selection
+        // summary is still available via a real pointer hover, not model text.
+        let p = count.center();
+        let reply = h.request("ui.move", serde_json::json!({"x":p.x,"y":p.y}), HEADER_TIMEOUT);
+        assert_eq!(reply["ok"], true);
+        assert!(
+            h.step_until(HEADER_TIMEOUT, |h| h.painted_text().iter().any(|text| text.contains(wanted))),
+            "wanted {wanted:?} in the actual painted subtitle or tooltip: {:?}",
+            h.painted_text()
+        );
+    }
 }
 
 fn assert_pair_marks(h: &crate::headless::Headless, ids: [lightcraft_catalog::PhotoId; 3]) {
@@ -198,9 +214,9 @@ fn header_card_strokes(h: &crate::headless::Headless, id: lightcraft_catalog::Ph
 }
 
 fn assert_header_active_ring(h: &crate::headless::Headless, id: lightcraft_catalog::PhotoId) {
-    let t = crate::theme::Tokens::get(&h.view.ctx);
+    let p = crate::theme::ShellPalette::current(&h.view.ctx);
     assert_eq!(h.app.selection_state(id), lightcraft_engine::SelectionState::Active);
-    assert_eq!(header_card_strokes(h, id), vec![(3.0, t.ring_active), (1.0, t.ring_inner)]);
+    assert_eq!(header_card_strokes(h, id), vec![(2.0, p.accent), (1.0, p.background)]);
 }
 
 /// Empty ordered IDs have a real, action-bearing active fallback. Changing
@@ -375,7 +391,7 @@ fn a_long_library_count_stays_inside_a_narrow_header() {
                 app.raw_input_hook(&ctx, &mut raw);
                 let mut out = ctx.run_ui(raw, |ui| {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                        header = super::library_header(&app, ui, &cnt);
+                        header = super::library_header(&mut app, ui, &cnt);
                     });
                 });
                 out.textures_delta.clear();
@@ -394,7 +410,10 @@ fn a_long_library_count_stays_inside_a_narrow_header() {
             let at = format!("{width} {scale}");
             assert!(header.left() >= 0.0 && header.right() <= width, "{at}: header must not expand past the centre pane: {header:?}");
             assert!(header.contains_rect(count), "{at}: the count stays inside the header: {count:?} in {header:?}");
-            assert!(title.right() <= count.left(), "{at}: the title stays left of the count: {title:?} {count:?}");
+            assert!(
+                title.right() <= count.left() || title.bottom() < count.top(),
+                "{at}: title and count have distinct bounded space: {title:?} {count:?}"
+            );
             for (i, (text, a)) in texts.iter().enumerate() {
                 assert!(header.expand(1.0).contains_rect(*a), "{at}: {text:?} painted outside the header: {a:?}");
                 for (other, b) in texts.iter().skip(i + 1) {

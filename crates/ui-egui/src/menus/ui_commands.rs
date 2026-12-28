@@ -132,6 +132,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.autoAdvance", "Auto Advance", None, "Photo"),
     ("view.filmstrip", "Filmstrip", Some("/"), "Window"),
     ("view.leftPanel", "My Photos Panel", Some("Cmd+Shift+L"), "Window"),
+    ("view.libraryControls", "Extra Library Controls", None, "Window"),
     ("view.rightPanel", "Right Panel", None, "Window"),
     ("view.allPanels", "Hide All Panels", None, "Window"),
     ("view.beforeAfter", "Before/After Side by Side", Some("Y"), "View>Before/After"),

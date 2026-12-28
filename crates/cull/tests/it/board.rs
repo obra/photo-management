@@ -70,6 +70,126 @@ proptest! {
     }
 }
 
+fn window_stops(board: &Board) -> Vec<u32> {
+    board.rows().iter().map(|row| row.stop).collect()
+}
+
+fn assert_window_retains_drafts(board: &mut Board, run: &mut Run) {
+    let before = *run.counts();
+    assert!(board.point_at(61));
+    board.keep_only(run);
+    assert_eq!(board.rows()[5].keep, [60, 61]);
+    assert!(board.rows()[5].chosen);
+    assert!(board.plan_visible_row(run, 5).is_none(), "unread row is never ready");
+    board.on_screen(run, 5);
+    assert!(board.plan_visible_row(run, 5).is_some());
+
+    // Scroll across the former six-row boundary, choose another draft, and
+    // return. The old row must not count as a currently presented row.
+    assert!(board.set_window(run, 12, 6));
+    assert_eq!(board.window_start(), Some(12));
+    assert_eq!(window_stops(board), [12, 13, 14, 15, 16, 17]);
+    assert!(!board.point_at(61));
+    assert!(board.plan_visible_row(run, 5).is_none());
+    assert!(board.point_at(131));
+    board.keep_only(run);
+    assert!(board.set_window(run, 0, 6));
+    assert_eq!(window_stops(board), [0, 1, 2, 3, 4, 5]);
+    let row = &board.rows()[5];
+    assert!(row.chosen && !row.on_screen);
+    assert_eq!(row.keep, [60, 61], "the exact user's draft survives navigation");
+    assert!(board.plan_visible_row(run, 5).is_none());
+    assert_eq!(run.counts().picked, before.picked);
+    assert_eq!(run.counts().rejected, before.rejected);
+    assert_eq!(run.mark(61), Some(Mark::None));
+    assert_eq!(run.mark(131), Some(Mark::None));
+}
+
+#[test]
+fn continuous_window_retains_exact_drafts_and_requires_current_row_presentation() {
+    let mut run = run_of(&[3; 20]);
+    // A previously picked frame remains protected even when the person
+    // chooses a different keep by name. Stop 5 consists of keys 60..63.
+    run.sync(&[60], |_| Mark::Pick);
+    let mut board = Board::open_window(&run, 6);
+    assert_eq!(board.window_start(), Some(0));
+    assert_eq!(board.stacks(), 20);
+    assert_eq!(window_stops(&board), [0, 1, 2, 3, 4, 5]);
+    assert_window_retains_drafts(&mut board, &mut run);
+
+    board.on_screen(&mut run, 5);
+    // Reading the same logical viewport again is not scrolling. Its
+    // completed presentation stays live so an ordinary refresh cannot
+    // disable every visible commit on each UI pass.
+    assert!(board.set_window(&run, 0, 6));
+    let commit = board.plan_visible_row(&run, 5).expect("current presented row");
+    assert_eq!(commit.rows.len(), 1);
+    assert_eq!(commit.rows[0].stop, 5);
+    assert_eq!(commit.rows[0].also_kept, [60]);
+    assert_eq!(commit.rows[0].pick, [61]);
+    assert_eq!(commit.rows[0].reject, [62]);
+    assert_eq!(commit.before, [(61, Mark::None), (62, Mark::None)]);
+    let place = run.place();
+    board.committed_in_place(&mut run, &commit);
+    assert_eq!(run.place(), place);
+    assert_eq!(board.window_start(), Some(0), "committing does not turn a page");
+    assert_eq!(window_stops(&board), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(board.stacks(), 20, "committed rows keep their stable logical index");
+    assert_eq!(run.mark(60), Some(Mark::Pick));
+    assert_eq!(run.mark(61), Some(Mark::Pick));
+    assert_eq!(run.mark(62), Some(Mark::Reject));
+    assert_eq!(run.mark(131), Some(Mark::None));
+
+    // The pure Run ledger mirrors an external Undo; the viewport neither
+    // jumps nor loses the independent draft.
+    run.sync(&[61, 62], |_| Mark::None);
+    board.refresh(&run);
+    assert_eq!(board.window_start(), Some(0));
+    assert_eq!(run.mark(60), Some(Mark::Pick));
+    assert_eq!(run.mark(61), Some(Mark::None));
+    assert_eq!(run.mark(62), Some(Mark::None));
+    assert!(board.set_window(&run, 12, 6));
+    assert_eq!(board.rows()[0].keep, [131]);
+    assert!(board.rows()[0].chosen);
+}
+
+#[test]
+fn continuous_window_is_bounded_and_reconciles_a_retained_draft_with_new_protected_picks() {
+    let mut run = run_of(&[3; 120]);
+    run.go_to(610);
+    let mut board = Board::open_window(&run, 6);
+    assert_eq!(board.window_start(), Some(60), "start at the exact stop, not its six-row page");
+    assert_eq!(window_stops(&board), [60, 61, 62, 63, 64, 65]);
+    assert_eq!(board.stacks(), 120);
+    assert!(!board.set_window(&run, 0, 0));
+    assert!(!board.set_window(&run, 0, 101));
+    assert!(!board.set_window(&run, 120, 6));
+    assert!(!board.set_window(&run, usize::MAX, usize::MAX));
+    assert_eq!(board.window_start(), Some(60));
+    assert!(board.set_window(&run, 117, 6));
+    assert_eq!(window_stops(&board), [117, 118, 119], "a tail window is clipped, not padded or expanded");
+
+    assert!(board.set_window(&run, 0, 6));
+    assert!(board.point_at(11));
+    board.keep_only(&run);
+    board.on_screen(&mut run, 0);
+    assert!(board.set_window(&run, 6, 6));
+    // Another window picked key 12. The old draft may be kept, but the
+    // new protected pick must be merged into the current row before it
+    // can be shown/applied. Old presentation cannot approve this.
+    run.sync(&[12], |_| Mark::Pick);
+    assert!(board.set_window(&run, 0, 6));
+    let row = &board.rows()[0];
+    assert_eq!(row.keep.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([11, 12]));
+    assert!(row.chosen && !row.on_screen);
+    assert!(board.plan_visible_row(&run, 0).is_none());
+    board.on_screen(&mut run, 0);
+    let commit = board.plan_visible_row(&run, 0).unwrap();
+    assert_eq!(commit.rows[0].also_kept, [12]);
+    assert_eq!(commit.rows[0].pick, [11]);
+    assert_eq!(commit.rows[0].reject, [10]);
+}
+
 #[test]
 fn the_board_lists_stacks_with_something_undecided_from_where_the_run_is() {
     let mut run = run_of(&[3, 1, 2, 2, 1, 4, 2]);

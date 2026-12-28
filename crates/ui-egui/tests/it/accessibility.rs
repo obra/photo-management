@@ -514,7 +514,11 @@ fn tool_strip_and_toolbar_buttons_are_named_by_label_with_the_shortcut_as_descri
     ] {
         assert!(button_described(&h, name, help), "a button named {name:?} describing {help:?}");
     }
-    let library = harness(ViewMode::PhotoGrid, RightPanel::Edit);
+    let mut library = harness(ViewMode::PhotoGrid, RightPanel::Edit);
+    // Wide Library moves its old view controls behind a real accessible button.
+    // Check their unchanged names and shortcuts after actually revealing them.
+    library.get_by_role_and_label(Role::Button, "Show extra Library controls").click();
+    library.run_steps(8);
     for (name, help) in [("Photo Grid", "G"), ("Square Grid", "G toggles")] {
         assert!(button_described(&library, name, help), "a button named {name:?} describing {help:?}");
     }
@@ -534,10 +538,13 @@ fn tool_strip_and_toolbar_buttons_are_named_by_label_with_the_shortcut_as_descri
 /// The top bar's Import button carries the key it is bound to now, written for this platform.
 #[test]
 fn import_button_describes_its_shortcut_as_this_platform_writes_it() {
-    let h = harness(ViewMode::PhotoGrid, RightPanel::Edit);
+    let mut h = harness(ViewMode::PhotoGrid, RightPanel::Edit);
     let mac = h.ctx.os() == egui::os::OperatingSystem::Mac;
     let sc = lightcraft_ui_egui::shortcuts::shortcut_of(&h.state().ui.settings.keymap, "file.addPhotos").expect("Import Photos… has a shortcut");
     let help = lightcraft_ui_egui::menubar::shortcut_text(sc, mac);
+    assert!(button_described(&h, "Add photos", &help), "default Library Add photos describes {help:?}");
+    h.get_by_role_and_label(Role::Button, "Show extra Library controls").click();
+    h.run_steps(8);
     assert!(button_described(&h, "Import Photos…", &help), "a button named \"Import Photos…\" describing {help:?}");
 }
 

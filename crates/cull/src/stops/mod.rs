@@ -362,6 +362,13 @@ impl Stops {
         self.left_out[from..].iter().take_while(move |(of, _)| *of as usize == stop).map(|(_, key)| *key)
     }
 
+    /// Exact omitted sibling count without iterating the potentially huge
+    /// complement of a restricted run. The notes are sorted by stop.
+    pub fn left_out_count(&self, stop: usize) -> usize {
+        let from = self.left_out.partition_point(|(of, _)| (*of as usize) < stop);
+        self.left_out[from..].partition_point(|(of, _)| *of as usize == stop)
+    }
+
     /// The stops with these numbers, in the order given (a stop named twice comes once).
     pub fn select(&self, stops: &[u32]) -> Stops {
         let mut parts = Parts::with_room(stops.len(), stops.len());

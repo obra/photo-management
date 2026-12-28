@@ -1753,6 +1753,98 @@ pub(crate) fn column_rect(ctx: &egui::Context, panel: Panel) -> Option<egui::Rec
     ctx.data(|data| data.get_temp::<Vec<(Panel, egui::Rect)>>(columns_key()))?.into_iter().find(|(first, _)| *first == panel).map(|(_, rect)| rect)
 }
 
+/// The sole ordinary start-dock beside a Canvas can be drawn as navigation
+/// rather than a palette window. Anything more complex keeps the actual dock.
+fn quiet_library_width(app: &crate::LightcraftApp, ui: &egui::Ui, canonical: &Workspace, fit: &Workspace) -> Option<f32> {
+    if !crate::panels::topbar::library_reference_sidebar(app, ui.ctx())
+        || canonical.locked
+        || app.dock_flyout.is_some()
+        || app.dock_focus.is_some()
+        || craft::ui::runtime::env::Env::of(ui).direction.is_rtl()
+        || !fit.layout().floating.is_empty()
+        || !independent_panel(canonical.layout(), fit.layout(), Panel::Library)
+    {
+        return None;
+    }
+    let Node::Split { axis: Axis::X, first, second, .. } = fit.layout().root.as_ref()? else { return None };
+    let Node::Dock { side: DockEdge::Start, columns, .. } = first.as_ref() else { return None };
+    if panels_in(second) != [Panel::Canvas] || columns.len() != 1 {
+        return None;
+    }
+    let column = &columns[0];
+    if column.iconic
+        || column.steps.is_some()
+        || column.groups.len() != 1
+        || column.groups[0].minimized
+        || column.groups[0].panels.as_slice() != [Panel::Library]
+    {
+        return None;
+    }
+    Some(column.width.unwrap_or(app.ui.left_width))
+}
+
+/// Render the simple Library projection. Reconcile with the same canonical
+/// workspace and submit only the named divider action when its original
+/// focus/route/press authority is still current.
+fn draw_quiet_library(
+    app: &mut crate::LightcraftApp,
+    ui: &mut egui::Ui,
+    workspace: &Workspace,
+    fit: &Workspace,
+    width: f32,
+    t: &crate::theme::Tokens,
+    draw: (DrawnRoute, bool),
+) {
+    let (route, stale_press) = draw;
+    // The same canonical layout still owns panel width and commands. No
+    // overlapping dock/title controls are rendered in this projection.
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
+    let frame = egui::Frame::NONE.fill(palette.chrome);
+    #[cfg(test)]
+    let mut sidebar_rect = None;
+    let resize = crate::panels::resizable_side(
+        ui,
+        crate::panels::SidePanel { left: true, id: "left_panel", frame, width, limits: crate::state::LEFT_WIDTH, reserve: 0.0 },
+        |ui| {
+            #[cfg(test)]
+            {
+                sidebar_rect = Some(ui.max_rect());
+            }
+            crate::widgets::announce_region(ui, egui::accesskit::Role::Navigation, crate::i18n::tr(Panel::Library.label()));
+            crate::panels::left::show_editorial(app, ui);
+        },
+    );
+    #[cfg(test)]
+    if let Some(rect) = sidebar_rect {
+        ui.ctx().data_mut(|data| data.insert_temp(columns_key(), vec![(Panel::Library, rect)]));
+    }
+    app.map_drawn = Default::default();
+    let canvas_rect = ui.available_rect_before_wrap();
+    let mut canvas = ui.new_child(egui::UiBuilder::new().id_salt("quiet-library-canvas").max_rect(canvas_rect));
+    crate::widgets::announce_region(&canvas, egui::accesskit::Role::Main, crate::i18n::tr(Panel::Canvas.label()));
+    draw_workspace_canvas(app, &mut canvas, t);
+    crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
+    let mut latest = current(app);
+    let synced = sync(&mut latest, app);
+    let stale = route != (app.ui.workstation(), workspace_panel_visible(app, Panel::Tools), app.ui.workstation_revision) || latest != *workspace;
+    publish_visibility(app, &latest);
+    if let Err(error) = synced {
+        app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
+    }
+    app.ui.docking = Some(latest);
+    if !stale
+        && !stale_press
+        && !app.drawing_offscreen
+        && let Some(width) = resize
+    {
+        apply_rendered_actions(app, ui.ctx(), workspace, fit, true, [Action::resize_column(Panel::Library, width)]);
+    }
+    if stale {
+        cancel_gestures(ui.ctx());
+    }
+    remember_rendered(ui.ctx(), app, fit, route);
+}
+
 /// Draw the docked workspace: restore or fall back from an invalid layout, sync panel
 /// visibility, render the panels and the current view in the canvas, then apply the docking
 /// actions. If the layout changed during the pass, any in-flight dock gesture is cancelled and
@@ -1824,6 +1916,12 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let focus = if app.drawing_offscreen { None } else { app.dock_focus.take().filter(|panel| fit.layout().contains(panel)) };
     let was_open = app.dock_flyout;
     let mut open = was_open.filter(|panel| fit.layout().opens_in_flyout(panel));
+    if focus.is_none()
+        && let Some(width) = quiet_library_width(app, ui, &workspace, &fit)
+    {
+        draw_quiet_library(app, ui, &workspace, &fit, width, &t, (route, stale_press));
+        return;
+    }
     let (output, canvas) = {
         let mut content = Content { app: &mut *app, canvas: None, dock_height: ui.available_height() };
         let mut area = if workspace.locked {
@@ -1861,29 +1959,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     }
     register_column_widths(ui.ctx(), &output.columns);
     if let Some(mut canvas) = canvas {
-        let ui = &mut canvas;
-        #[cfg(test)]
-        crate::widgets::register(ui, "panel:photoView", ui.max_rect());
-        crate::panels::bottombar::show(app, ui);
-        let bg = if matches!(
-            app.ui.view,
-            crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
-        ) {
-            t.canvas
-        } else {
-            t.grid_bg
-        };
-        crate::panels::compare::prepare(app);
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
-            crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
-            crate::state::ViewMode::Detail => crate::panels::detail::show(app, ui),
-            crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => {
-                crate::panels::compare::show(app, ui)
-            }
-            crate::state::ViewMode::People => crate::panels::people::show(app, ui),
-            crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
-            crate::state::ViewMode::Cull => crate::panels::cull::show(app, ui),
-        });
+        draw_workspace_canvas(app, &mut canvas, &t);
     }
     // no map drawn for two frames: the tile service stops fetching (only what is in view)
     crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
@@ -1922,6 +1998,33 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let requested = if stale_press { Vec::new() } else { output.requested };
     apply_rendered_actions(app, ui.ctx(), &rendered, &fit, drawing_projection, actions.into_iter().chain(requested));
     remember_rendered(ui.ctx(), app, &fit, route);
+}
+
+fn draw_workspace_canvas(app: &mut crate::LightcraftApp, ui: &mut egui::Ui, t: &crate::theme::Tokens) {
+    #[cfg(test)]
+    crate::widgets::register(ui, "panel:photoView", ui.max_rect());
+    if !crate::panels::bottombar::library_uses_ribbon_controls(app, ui) {
+        crate::panels::bottombar::show(app, ui);
+    }
+    let bg = if matches!(
+        app.ui.view,
+        crate::state::ViewMode::Detail | crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference
+    ) {
+        t.canvas
+    } else if matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
+        crate::theme::ShellPalette::current(ui.ctx()).background
+    } else {
+        t.grid_bg
+    };
+    crate::panels::compare::prepare(app);
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(bg)).show(ui, |ui| match app.ui.view {
+        crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid => crate::panels::grid::show(app, ui),
+        crate::state::ViewMode::Detail => crate::panels::detail::show(app, ui),
+        crate::state::ViewMode::Compare | crate::state::ViewMode::Survey | crate::state::ViewMode::Reference => crate::panels::compare::show(app, ui),
+        crate::state::ViewMode::People => crate::panels::people::show(app, ui),
+        crate::state::ViewMode::Map => crate::panels::map::show(app, ui),
+        crate::state::ViewMode::Cull => crate::panels::cull::show(app, ui),
+    });
 }
 
 /// The renderer's actions all refer to the same draw. A successful projected action

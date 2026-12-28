@@ -608,27 +608,51 @@ fn up_and_down_move_through_the_grid_rows() {
     let first = h.app.session.visible_cloned()[0];
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), t);
     h.settle(SETTLE);
-    let rect = |h: &Headless| {
+    assert_eq!(h.app.session.selection.active, Some(first));
+    let painted_cell = |h: &Headless| {
         let a = h.app.session.selection.active.unwrap();
-        h.app.widgets.iter().find(|(w, _)| *w == format!("thumb:{}", a.0)).map(|(_, r)| *r).expect("grid cell")
+        let id = format!("thumb:{}", a.0);
+        let rect = crate::control::widget_rect(&h.app, &id).expect("registered active grid cell");
+        let clip = crate::control::widget_rect(&h.app, "grid:scroll").expect("actual grid viewport");
+        let hit = crate::control::widget_hit(&h.app, &id).expect("real cell hit");
+        let interact = h.view.ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+        let visible = rect.intersect(clip).intersect(interact);
+        assert!(hit.enabled && visible.is_positive(), "active cell must really be on screen, not prefetched: {id} {rect:?} {clip:?}");
+        assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), visible.center()), "active cell owns a real onscreen hit");
+        // grid_scroll is the offset of the viewport used for this finished
+        // paint (not the desired scroll_to_rect target). Both rects must be
+        // compared in gallery content coordinates: Down follows the newly
+        // selected row into view, shifting its absolute screen rectangle.
+        let scroll = h.app.grid_scroll.expect("painted grid scroll");
+        assert!(scroll.is_finite() && scroll >= 0.0);
+        (rect.translate(egui::vec2(-clip.left(), scroll - clip.top())), rect, scroll)
     };
-    let top = rect(&h);
-    h.request("ui.key", json!({"key": "down"}), t);
+    let (top, top_screen, top_scroll) = painted_cell(&h);
+    let r = h.request("ui.key", json!({"key": "down"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    let below = rect(&h);
+    let (below, below_screen, below_scroll) = painted_cell(&h);
     let pos = {
         let a = h.app.session.selection.active;
         h.app.session.visible_cloned().iter().position(|x| Some(*x) == a)
     }
     .unwrap();
-    assert!(below.top() > top.bottom(), "the next row, at {pos}: {top:?} -> {below:?}");
+    assert!(
+        below.top() > top.bottom(),
+        "the next content row, at {pos}: {top:?} -> {below:?}; painted {top_screen:?} -> {below_screen:?}, scroll {top_scroll} -> {below_scroll}"
+    );
     assert!(below.left() < top.right() && below.right() > top.left(), "overlapping horizontally");
-    h.request("ui.key", json!({"key": "up"}), t);
+    let r = h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.active, Some(first), "back up");
-    h.request("ui.key", json!({"key": "up"}), t);
+    let (returned, _, _) = painted_cell(&h);
+    assert!((returned.min - top.min).length() <= 1.0 && (returned.max - top.max).length() <= 1.0, "same first content cell");
+    let r = h.request("ui.key", json!({"key": "up"}), t);
+    assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.active, Some(first), "the top row stays put");
+    painted_cell(&h);
     // the filmstrip (one row): Down is the next photo
     h.request("ui.set", json!({"view": "detail"}), t);
     h.settle(SETTLE);
@@ -2101,18 +2125,30 @@ fn keyword_list_filters_renames_and_suggests() {
     ex(&mut h, "photo.setMeta", json!({"ids": [vis[0], vis[1]], "addKeywords": ["travel|italy"]}));
     ex(&mut h, "photo.setMeta", json!({"ids": [vis[2]], "addKeywords": ["travel|france"]}));
     h.request("ui.set", json!({"leftPanel": true}), t);
-    // clicks land on last frame's layout: let the keyword list settle first (on a loaded machine a
-    // row could still move, and the click then hit its neighbour, e.g. "sunrise")
-    h.settle(SETTLE);
+    // The keyword section is last. Roomier editorial rows and the fixed Archive
+    // footer mean even this tall window may show only part of Travel.
+    // Scroll the actual sidebar as a photographer would, and prove the complete
+    // row is in the scroll viewport (not just its registered clipped fragment).
+    let reveal = |h: &mut Headless, id: &str| {
+        assert!(h.settle(SETTLE));
+        crate::tests::panels::scroll_sidebar(h, -480.0);
+        assert!(h.settle(SETTLE));
+        let row = crate::control::widget_rect(&h.app, id).expect("keyword row");
+        let clip = h.view.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("left-scroll-test-clip"))).expect("sidebar viewport");
+        assert!(clip.contains_rect(row) && row.height() >= 28.0, "{id}: {row:?} in {clip:?}");
+    };
+    reveal(&mut h, "source:keyword:travel");
     let r = h.request("ui.clickWidget", json!({"id": "source:keyword:travel"}), t);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("travel"));
     assert_eq!(h.app.session.visible_cloned().len(), 3);
     // open the level, filter by the child
-    h.request("ui.clickWidget", json!({"id": "keywordToggle:travel"}), t);
-    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "keywordToggle:travel"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    reveal(&mut h, "source:keyword:travel|italy");
     let r = h.request("ui.clickWidget", json!({"id": "source:keyword:travel|italy"}), t);
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.filter.keyword.as_deref(), Some("travel|italy"));
     assert_eq!(h.app.session.visible_cloned().len(), 2);
     h.app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: "travel".into(), to: "trips".into() });
     h.settle(SETTLE);

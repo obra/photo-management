@@ -27,6 +27,12 @@ pub fn shown(session: &lightcraft_engine::Session) -> bool {
 pub fn open_fresh_library_workspace(app: &mut LightcraftApp) {
     app.ui.view = app.ui.grid();
     app.ui.left_panel = true;
+    if app.ui.sidebar == crate::sidebar::SidebarLayout::default() {
+        use crate::sidebar::SidebarSection as S;
+        for s in [S::Folders, S::Local, S::ByDate, S::Keywords] {
+            app.ui.sidebar.toggle_collapsed(s);
+        }
+    }
 }
 
 /// At launch, an empty library opens on a grid with the sidebar, where the way in is (Detail had
@@ -35,7 +41,9 @@ pub fn open_fresh_library_workspace(app: &mut LightcraftApp) {
 /// the switch isn't saved for its own sake.
 pub fn open_on_empty_library(app: &mut LightcraftApp) {
     if is_empty(&app.session) {
-        open_fresh_library_workspace(app);
+        // Persisted disclosure survives even an otherwise empty catalog.
+        app.ui.view = app.ui.grid();
+        app.ui.left_panel = true;
     }
 }
 
