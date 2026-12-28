@@ -16,6 +16,7 @@
 mod album_photos;
 pub mod bursts;
 mod columns;
+pub mod cull_receipt;
 pub mod dates;
 #[doc(hidden)]
 pub mod fault;
@@ -388,6 +389,10 @@ pub enum Op {
         expected: Option<XmpIntent>,
         value: Option<XmpIntent>,
     },
+    /// Internal marks-only recovery authority, never an independent user edit.
+    SetCullReceipt {
+        receipt: Option<Box<cull_receipt::CullReceipt>>,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
@@ -409,6 +414,8 @@ pub struct Catalog {
     next_photo: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     xmp_intents: Arc<BTreeMap<PhotoId, XmpIntent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_cull_receipt: Option<Box<cull_receipt::CullReceipt>>,
     next_album: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stacks: BTreeMap<StackId, Stack>,
@@ -1308,11 +1315,75 @@ impl Catalog {
         self.albums.get_mut(&id).ok_or(CatalogError::NoAlbum(id))
     }
 
+    pub fn last_cull_receipt(&self) -> Option<&cull_receipt::CullReceipt> {
+        self.last_cull_receipt.as_deref()
+    }
+
+    /// Do not queue an explicit clear (and force a format migration) when absent.
+    pub fn cull_receipt_clear_op(&self) -> Option<Op> {
+        self.last_cull_receipt.as_ref().map(|_| Op::SetCullReceipt { receipt: None })
+    }
+
+    pub(crate) fn retire_cull_receipt(&mut self) {
+        self.last_cull_receipt = None;
+    }
+
+    pub(crate) fn validate_snapshot_receipt(&mut self, seq: u64) -> bool {
+        if self.last_cull_receipt().is_some_and(|r| r.decision_sequence > seq || !r.matches_marks(self, true)) {
+            self.retire_cull_receipt();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Apply an op; returns its inverse. On error the catalog is as it was, the revision included, and nothing is
     /// remembered of the op in what the latest ops touched. The one exception is a batch that fails and cannot be rolled
     /// back whole: it is [`CatalogError::PartlyApplied`], the catalog did change (the revision advances and anything may
     /// be taken to have changed), and the caller must record the op.
     pub fn apply(&mut self, op: Op) -> Result<Op> {
+        if cull_receipt::contains(&op) && !matches!(op, Op::SetCullReceipt { receipt: None }) {
+            return Err(CatalogError::Invalid("Cull receipts require a combined exact marks decision".into()));
+        }
+        self.apply_checked(op)
+    }
+
+    /// Apply exact physical marks and a terminal system receipt together,
+    /// only after pre-state, action, exact ops and proposed journal sequence
+    /// validate. No standalone receipt staging or generic user history.
+    /// The caller must supply the actual prospective journal sequence.
+    pub fn apply_cull_decision(&mut self, op: Op, expected_sequence: u64) -> Result<Op> {
+        cull_receipt::validate_record(&op, expected_sequence)?;
+        if cull_receipt::decision_in(&op)?.is_none() {
+            return Err(CatalogError::Invalid("Missing Cull decision receipt".into()));
+        }
+        self.apply_checked(op)
+    }
+
+    fn apply_checked(&mut self, op: Op) -> Result<Op> {
+        // Receipt metadata is not a generic inverse. Extract and validate at
+        // the top-level boundary; inner rollback cannot restore authority.
+        let receipt = cull_receipt::decision_in(&op)?;
+        if let Some(r) = receipt {
+            r.validate()?;
+        }
+        let receipt = receipt.cloned();
+        let mut clear = !cull_receipt::benign(&op);
+        if matches!(op, Op::SetCullReceipt { receipt: None }) {
+            self.last_cull_receipt = None;
+            return Ok(Op::Batch { ops: Vec::new() });
+        }
+        if let Some(r) = &receipt {
+            let Op::Batch { ops } = &op else {
+                return Err(CatalogError::Invalid("Missing Cull decision batch".into()));
+            };
+            let Some((_, prior)) = ops.split_last() else {
+                return Err(CatalogError::Invalid("Missing Cull decision ops".into()));
+            };
+            r.validate_decision(self, prior)?;
+            clear = true;
+        }
+
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
             self.changes = Changes::from(self.revision);
@@ -1338,15 +1409,20 @@ impl Catalog {
                 self.changes = Changes::from(made);
                 self.revision = made;
                 self.index.keywords_changed();
+                self.retire_cull_receipt();
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
+        let decorated = receipt.is_some();
+        if clear {
+            self.last_cull_receipt = receipt.map(Box::new);
+        }
         self.revision += 1;
         self.changes.seen = self.revision;
         if self.photo_aspects_since(before).is_none_or(|a| a.any_of(Aspects::KEYWORDS.with(Aspects::PRESENCE).with(Aspects::KEYWORD_LIST))) {
             self.index.keywords_changed();
         }
-        Ok(inv)
+        Ok(if decorated { cull_receipt::flags_only_inverse(inv) } else { inv })
     }
 
     /// [`Self::apply`] for a new edit (not an undo, a redo or the replay of a saved log, which bring
@@ -1369,6 +1445,9 @@ impl Catalog {
                 Op::Batch { ops } => ops.iter().any(has_xmp_intent),
                 _ => false,
             }
+        }
+        if cull_receipt::contains(&op) {
+            return Err(CatalogError::Invalid("Cull receipts are system operations, not user undo history".into()));
         }
         if has_xmp_intent(&op) {
             return Err(CatalogError::Invalid("XMP intents are system operations, not user undo history".into()));
@@ -1483,9 +1562,11 @@ impl Catalog {
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } | Op::SetStopHint { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetFileFacts { .. } => self.changes.now = Aspects::FILE,
-            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } | Op::SetXmpIntent { .. } => {
-                self.changes.now = Aspects::NONE
-            }
+            Op::SetLensChecked { .. }
+            | Op::SetDngOrigin { .. }
+            | Op::SetSidecarReadProfile { .. }
+            | Op::SetXmpIntent { .. }
+            | Op::SetCullReceipt { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1954,6 +2035,11 @@ impl Catalog {
                 let old = std::mem::replace(&mut self.settings, settings);
                 Op::SetLibrarySettings { settings: old }
             }
+            // Only apply_checked's prevalidated terminal metadata can reach
+            // this internal branch. Validate post-state while rollback still
+            // applies; catalog authority is installed only after full success.
+            Op::SetCullReceipt { receipt: Some(r) } if r.matches_marks(self, true) => Op::Batch { ops: Vec::new() },
+            Op::SetCullReceipt { .. } => return Err(CatalogError::Invalid("Invalid Cull decision poststate".into())),
             Op::SetXmpIntent { id, expected, value } => {
                 let actual = self.xmp_intents.get(&id).copied();
                 if actual == expected {
@@ -2231,16 +2317,38 @@ impl Catalog {
     /// was applied is logged as it was ([`CatalogError::PartlyApplied`]) and fails the same way again, leaving the same
     /// changes, so replaying it counts as done; any other error is the caller's to handle.
     pub(crate) fn replay_op(&mut self, op: Op) -> Result<()> {
+        if cull_receipt::contains(&op) {
+            return Err(CatalogError::Invalid("Unnumbered log cannot install or clear Cull authority".into()));
+        }
         match self.apply(op) {
             Ok(_) | Err(CatalogError::PartlyApplied { .. }) => Ok(()),
             Err(e) => Err(e),
         }
     }
 
+    /// Only the numbered journal may replay a receipt-bearing record.
+    pub(crate) fn replay_numbered(&mut self, op: Op, seq: u64) -> Result<()> {
+        if !cull_receipt::contains(&op) {
+            return match self.apply_checked(op) {
+                Ok(_) | Err(CatalogError::PartlyApplied { .. }) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+        if matches!(op, Op::SetCullReceipt { receipt: None }) {
+            self.apply(op).map(drop)
+        } else {
+            // Partial application is impossible for a successfully committed
+            // receipt. Propagate any failure rather than counting it replayed.
+            self.apply_cull_decision(op, seq).map(drop)
+        }
+    }
+
     /// [`Self::replay_op`] for a library that has lost photos ([`Journal::open_mended`]): a batch that names one of them
     /// is made as far as it can be. Every op is attempted; the first error is reported even if later ops succeeded.
     pub(crate) fn replay_what_is_left(&mut self, op: Op) -> Result<()> {
+        self.retire_cull_receipt();
         match op {
+            Op::SetCullReceipt { .. } => Ok(()),
             Op::Batch { ops } => {
                 let mut done = Ok(());
                 for op in ops {
@@ -2311,6 +2419,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetKeyword { .. }
         | Op::SetFolderRecord { .. }
         | Op::SetXmpIntent { .. }
+        | Op::SetCullReceipt { .. }
         | Op::SetLibrarySettings { .. } => false,
     }
 }
