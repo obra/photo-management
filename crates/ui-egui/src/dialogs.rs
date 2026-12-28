@@ -534,6 +534,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // title row. When the native title band already carries the app brand
     // above it, or on a compact viewport, retain the normal dialog title.
     let (archive_masthead, dialog_name) = archive_title(&dlg, screen, title_bar, &title);
+    let repair_reference = matches!(dlg, Dialog::RelinkGroup { .. }) && relink_group::reference_wide(host);
     // Archive and explicit shared-path repair occupy the foreground while
     // retaining the existing modal authority and SDK confirmation footer.
     let foreground = matches!(dlg, Dialog::Archive | Dialog::RelinkGroup { .. }).then(|| below_title_bar(screen, title_bar));
@@ -615,6 +616,12 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // Only one separator, at the actual Archive shell boundary; keep the
     // SDK title and modal owner.
     dialog = archive_dialog_title_rule(dialog, archive_masthead);
+    if repair_reference {
+        // The modal remains the owner of every hit and its actual title,
+        // but use the same restrained editorial control palette as the
+        // workstations rather than the generic system-blue button.
+        dialog = dialog.theme(crate::theme::ShellPalette::scope(&ctx, true)).title_rule(false);
+    }
     // Real SDK modal-owned title room, not another interactive area on the
     // disabled window behind the sheet. Compact/browser paths keep the
     // existing body action; the OS titlebar remains the host's.
@@ -639,7 +646,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 button.enabled = can;
                 button.primary = primary && can;
             }
-            let (at, responses) = footer_button_responses(ui, salt, buttons);
+            let (at, responses) =
+                if repair_reference { relink_group::reference_footer(ui, salt, buttons) } else { footer_button_responses(ui, salt, buttons) };
             if let Some(button) = copy.and_then(|i| responses.get(i)) {
                 let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
                 let why = if copying { "A photo is already being copied." } else { "Select a photo to copy." };
@@ -735,7 +743,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // Archive modal which reserves an action, use its genuine flat title
     // strip (30pt compact, 36pt comfortable). Scope only this dialog;
     // reserve the same actual modal layer and never draw outside its slot.
-    let output = if archive_title_backup {
+    let output = if archive_title_backup || repair_reference {
         craft::ui::runtime::env::with_env(
             host,
             |env| {
