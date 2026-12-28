@@ -14,6 +14,8 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+# Explicit optional pinned-model CI flavor, never a default feature.
+embedded-aesthetics-v1 = ["lightcraft-engine/embedded-aesthetics-v1"]
 # rawnind-model offers the RawNIND download (CC BY 4.0, terms shown first); nothing is bundled
 default = ["denoise", "rawnind-model"]
 denoise = ["lightcraft-engine/denoise"]

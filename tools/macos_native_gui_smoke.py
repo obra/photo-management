@@ -71,10 +71,15 @@ def runner_root(environ: dict[str, str], system: str, machine: str) -> Path:
     return root
 
 
-def extract_bundle(archive: Path, dest: Path, source: str) -> Path:
+NIMA_LEGAL = {"LICENSE-APACHE-NIMA", "NIMA-NOTICE.txt", "NIMA-PROVENANCE.json"}
+NIMA_FILES = NIMA_LEGAL | {f"{CONTENTS}/Resources/Licenses/{v}" for v in NIMA_LEGAL}
+
+
+def extract_bundle(archive: Path, dest: Path, source: str, *, embedded_nima=False) -> Path:
     """Strict portable alpha allowlist; extract regular files manually, no links."""
     require(re.fullmatch(r"[0-9a-f]{40}", source) is not None, "invalid exact source identity")
-    match = re.fullmatch(r"teststrip-([0-9A-Za-z][0-9A-Za-z.\-]*)-alpha-macos-arm64\.tar\.gz", archive.name)
+    flavor = "alpha-nima" if embedded_nima else "alpha"
+    match = re.fullmatch(rf"teststrip-([0-9A-Za-z][0-9A-Za-z.\-]*)-{flavor}-macos-arm64\.tar\.gz", archive.name)
     require(match is not None, "unexpected macOS package filename")
     root = archive.name.removesuffix(".tar.gz")
     version = match.group(1)
@@ -84,7 +89,8 @@ def extract_bundle(archive: Path, dest: Path, source: str) -> Path:
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         names = {m.name for m in members}
-        expected_files = {f"{root}/{v}" for v in FILES}
+        files = FILES | NIMA_FILES if embedded_nima else FILES
+        expected_files = {f"{root}/{v}" for v in files}
         expected_dirs = {root if not v else f"{root}/{v}" for v in DIRECTORIES}
         require(len(names) == len(members) and names == expected_files | expected_dirs, "unexpected or duplicate archive members")
         require(all((m.isfile() if m.name in expected_files else m.isdir()) for m in members), "nonregular archive member")
@@ -397,9 +403,9 @@ def run_probe(args, report: Report, scratch: Path):
     try:
         unpack = scratch / "unpack"
         unpack.mkdir()
-        bundle = extract_bundle(args.archive, unpack, args.source)
+        bundle = extract_bundle(args.archive, unpack, args.source, embedded_nima=getattr(args, "embedded_nima", False))
         exe = (bundle / "Contents/MacOS/Teststrip").resolve()
-        report.set("package", "PASS", {"bundle": bundle.name, "files": len(FILES), "source": args.source})
+        report.set("package", "PASS", {"bundle": bundle.name, "files": len(FILES | NIMA_FILES) if getattr(args, "embedded_nima", False) else len(FILES), "source": args.source})
         stage = "preflight"
         probe = scratch / "probe"
         compile_result = subprocess.run(["/usr/bin/xcrun", "swiftc", str(Path(__file__).with_name("macos_gui_probe.swift")),
@@ -564,6 +570,7 @@ def run_probe(args, report: Report, scratch: Path):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--embedded-nima", action="store_true")
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", type=Path, required=True, help="new proof directory inside RUNNER_TEMP")
     args = parser.parse_args()

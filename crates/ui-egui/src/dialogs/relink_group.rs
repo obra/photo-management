@@ -44,7 +44,14 @@ pub(crate) fn choose(app: &mut LightcraftApp, params: &Value) -> Result<Value, S
         }
     };
     let Some(path) = path else { return Ok(Value::Null) };
-    let review = app.run("library.previewRelinkGroup", json!({"oldPath":old,"path":path}))?;
+    let mut review = app.run("library.previewRelinkGroup", json!({"oldPath":old,"path":path}))?;
+    // The engine's token scopes the entire bounded same-path group. Preserve
+    // the user's exact initiating record separately for presentation only;
+    // never borrow a different active/selected record's render.
+    if !rows(&review).any(|row| row["id"].as_u64() == Some(id.0) && row["oldPath"].as_str() == Some(old.as_str())) {
+        return Err(tr("The requested record is not in the current reviewed group. Start a fresh review.").into());
+    }
+    review["reviewedId"] = json!(id.0);
     app.ui.dialog = Some(Dialog::RelinkGroup { library: app.session.library_generation(), review, selected: Vec::new(), error: None });
     Ok(Value::Null)
 }
@@ -72,57 +79,243 @@ pub(crate) fn apply(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, S
     app.run("library.applyRelinkGroup", json!({"plan":review["plan"],"ids":selected,"confirm":true}))
 }
 
-pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
+/// The only available old-side picture is an already resident, rendered
+/// thumbnail of the exact initiating record and current Photo allocation.
+/// No preview request, source read, candidate graph or identity test here.
+pub(crate) fn cached_reviewed_thumb<'a>(app: &'a LightcraftApp, library: u64, review: &Value) -> Option<&'a crate::render::Tex> {
+    if library != app.session.library_generation() || review["identityVerified"] != false {
+        return None;
+    }
+    let id = PhotoId(review["reviewedId"].as_u64()?);
+    let old = review["oldPath"].as_str()?;
+    if !rows(review).any(|row| row["id"].as_u64() == Some(id.0) && row["oldPath"].as_str() == Some(old)) {
+        return None;
+    }
+    let photo = app.session.catalog.photo(id)?;
+    if photo.library_file() != Some(old) {
+        return None;
+    }
+    app.renderer.thumb_of_current(photo).filter(|tex| tex.photo == id && tex.size[0] > 0 && tex.size[1] > 0)
+}
+
+fn real(ui: &egui::Ui) -> bool {
+    !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx())
+}
+
+fn remaining(ui: &egui::Ui, top: f32, body_max: f32) -> f32 {
+    (body_max - (ui.cursor().top() - top)).min(ui.clip_rect().bottom() - ui.cursor().top()).max(1.0)
+}
+
+fn card_frame(ui: &egui::Ui, margin: i8) -> egui::Frame {
+    let p = crate::theme::ShellPalette::current(ui.ctx());
+    egui::Frame::NONE.fill(p.field).stroke(egui::Stroke::new(1.0, p.divider)).corner_radius(8.0).inner_margin(egui::Margin::same(margin))
+}
+
+struct PathCard<'a> {
+    heading: &'static str,
+    widget: &'static str,
+    path: &'a str,
+    record: Option<u64>,
+    records: usize,
+    thumbnail: Option<&'a crate::render::Tex>,
+    candidate: bool,
+}
+
+fn path_facts(ui: &mut egui::Ui, card: &PathCard<'_>, displayed: bool) {
+    let p = crate::theme::ShellPalette::current(ui.ctx());
+    let file = std::path::Path::new(card.path).file_name().and_then(|name| name.to_str()).unwrap_or(card.path);
+    ui.label(egui::RichText::new(if file.is_empty() { tr("Path unavailable") } else { file }).size(17.0).strong().color(p.text));
+    // The exact reviewed path stays selectable even when a long path wraps
+    // inside the independently scrollable comparison pane.
+    ui.add(egui::Label::new(egui::RichText::new(card.path).color(p.muted)).wrap().selectable(true));
+    if card.candidate {
+        ui.label(tr("Regular file at review time"));
+        ui.label(tr("Candidate image not inspected"));
+    } else {
+        if let Some(id) = card.record {
+            ui.small(format!("{} #{id}", tr("Requested record")));
+        }
+        ui.small(format!("{} {}", card.records, tr("records at reviewed path")));
+        ui.label(tr(if displayed {
+            "Cached catalog render; may include edits"
+        } else if card.thumbnail.is_some() {
+            "Cached render available in a wider review"
+        } else {
+            "No resident catalog render"
+        }));
+    }
+}
+
+fn preview_matte(ui: &mut egui::Ui, tex: Option<&crate::render::Tex>, size: egui::Vec2) {
+    let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let palette = crate::theme::ShellPalette::current(ui.ctx());
+    ui.painter().rect_filled(area, 2.0, palette.control);
+    if let Some(tex) = tex {
+        let fit = crate::panels::detail::fit_texture_rect(area, tex.size);
+        ui.painter().with_clip_rect(area).image(
+            tex.id(),
+            fit,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+fn path_card(ui: &mut egui::Ui, card: PathCard<'_>, preview_height: f32) {
+    let card_ui = card_frame(ui, if preview_height > 0.0 { 16 } else { 8 }).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.strong(tr(card.heading));
+        if preview_height > 0.0 && ui.available_width() >= 350.0 {
+            let width = (ui.available_width() * 0.48).clamp(100.0, 306.0);
+            ui.horizontal(|ui| {
+                // A neutral empty matte when unavailable. Never paint a
+                // look-alike candidate or borrow a different record's image.
+                preview_matte(ui, card.thumbnail, egui::vec2(width, preview_height));
+                ui.vertical(|ui| {
+                    ui.set_max_width(ui.available_width());
+                    path_facts(ui, &card, card.thumbnail.is_some());
+                });
+            });
+        } else {
+            path_facts(ui, &card, false);
+        }
+    });
+    if real(ui) {
+        crate::widgets::register_geometry(ui.ctx(), card.widget, card_ui.response.rect.intersect(ui.clip_rect()));
+    }
+}
+
+fn comparison(app: &LightcraftApp, ui: &mut egui::Ui, library: u64, review: &Value, wide: bool, height: f32, error: Option<&str>) {
+    let preview_height = if wide { (height - 64.0).clamp(80.0, 245.0) } else { 0.0 };
+    let cards = [
+        PathCard {
+            heading: "01 / Catalog record",
+            widget: "repair:oldCard",
+            path: review["oldPath"].as_str().unwrap_or_default(),
+            record: review["reviewedId"].as_u64(),
+            records: rows(review).count(),
+            thumbnail: cached_reviewed_thumb(app, library, review),
+            candidate: false,
+        },
+        PathCard {
+            heading: "02 / Candidate file",
+            widget: "repair:candidateCard",
+            path: review["path"].as_str().unwrap_or_default(),
+            record: None,
+            records: 0,
+            thumbnail: None,
+            candidate: true,
+        },
+    ];
+    let scroll = egui::ScrollArea::vertical().id_salt("relinkGroupComparison").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        if let Some(error) = error {
+            ui.add(egui::Label::new(error).wrap().selectable(true));
+        }
+        if !wide {
+            ui.small(tr("Files and sidecars stay in place. Edit → Undo restores the old links."));
+        }
+        if wide {
+            ui.columns(2, |columns| {
+                for (column, card) in columns.iter_mut().zip(cards) {
+                    path_card(column, card, preview_height);
+                }
+            });
+        } else {
+            for card in cards {
+                path_card(ui, card, preview_height);
+            }
+        }
+    });
+    if real(ui) {
+        crate::widgets::register_geometry(ui.ctx(), "repair:comparison", scroll.inner_rect.intersect(ui.clip_rect()));
+    }
+}
+
+fn record_row(app: &LightcraftApp, ui: &mut egui::Ui, record: &Value, selected: &mut Vec<u64>, can_select: bool, wide: bool) {
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    let Some(id) = record["id"].as_u64() else { return };
+    let name = record["fileName"].as_str().unwrap_or_default();
+    let copy = record["copyName"].as_str().unwrap_or_default();
+    let pending = !record["xmpPending"].is_null() || app.session.catalog.xmp_pending(PhotoId(id)).is_some();
+    let eligible = can_select && !pending;
+    let mut checked = selected.contains(&id);
+    let label = if copy.is_empty() { format!("{name} · #{id}") } else { format!("{name} · {copy} · #{id}") };
+    card_frame(ui, if wide { 6 } else { 3 }).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.set_min_height(if wide { 30.0 } else { 22.0 });
+        let shown = ui
+            .add_enabled_ui(eligible, |ui| {
+                Checkbox::new(Bind::bound(&mut checked)).id_salt(("relinkGroup", id)).label(label).enabled(eligible).show(ui)
+            })
+            .inner;
+        if real(ui) && ui.is_enabled() && eligible {
+            if checked && !selected.contains(&id) {
+                selected.push(id);
+            }
+            if !checked {
+                selected.retain(|s| *s != id);
+            }
+        }
+        if real(ui) {
+            crate::widgets::register_response(format!("check:relinkGroup:{id}"), shown.response.interact_rect, &shown.response);
+        }
+        if pending {
+            ui.label(tr("Pending XMP write — cannot relink this record."));
+        }
+    });
+}
+
+fn review_body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
     let Dialog::RelinkGroup { library, review, selected, error } = dialog else { return };
-    ui.label(tr("Missing path"));
-    ui.add(egui::Label::new(review["oldPath"].as_str().unwrap_or_default()).wrap().selectable(true));
-    ui.label(tr("Replacement file"));
-    ui.add(egui::Label::new(review["path"].as_str().unwrap_or_default()).wrap().selectable(true));
-    ui.label(tr("Identity was not verified. Choose only the records that should point to this file."));
-    ui.label(tr("Only catalog links change. Files and sidecars stay in place. Edit → Undo restores the old links."));
+    let top = ui.cursor().top();
+    let wide = ui.available_width() >= 740.0 && body_max >= 380.0;
     let current = *library == app.session.library_generation();
-    if let Some(e) = error.as_ref() {
-        ui.label(e.as_str());
+    if wide {
+        ui.label(tr("Identity was not verified. Choose only the records that should point to this file."));
+        ui.small(tr("Only catalog links change. Files and sidecars stay in place. Edit → Undo restores the old links."));
+    } else {
+        ui.small(tr("Identity was not verified. Only catalog links change."));
+    }
+    if error.is_some() {
         ui.label(tr("Start a fresh review: close this dialog and choose the replacement file again."));
     } else if !current {
         ui.label(tr("The library changed. Start a fresh review."));
     }
-    let count = selected.len();
-    ui.label(crate::i18n::tr_format!("{count} record{} selected", crate::i18n::plural_s(count), count = count));
-    use craft::ui::choice::Checkbox;
-    use craft::ui::contract::{Bind, Props as _, Show as _};
-    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    egui::ScrollArea::vertical().id_salt("relinkGroupRows").max_height((body_max * 0.45).max(80.0)).show(ui, |ui| {
+
+    // Keep both independent scrolling regions and the summary (outside
+    // either scroll) reachable at compact scale. Comparison cannot consume
+    // the record list, nor can long paths move the SDK confirmation footer.
+    let room = remaining(ui, top, body_max);
+    let target = if wide { (room * 0.63).min(390.0) } else { (room * 0.45).min(130.0) };
+    let reserved = if wide { 148.0 } else { 94.0 };
+    let height = target.min((room - reserved).max(12.0)).max(1.0);
+    comparison(app, ui, *library, review, wide, height, error.as_deref());
+    ui.label(
+        egui::RichText::new(tr(if wide { "Which catalog records should point to this file?" } else { "Select catalog records" }))
+            .size(if wide { 20.0 } else { 14.0 })
+            .strong(),
+    );
+    let summary_height = if ui.available_width() < 240.0 { 54.0 } else { 34.0 };
+    let room = (remaining(ui, top, body_max) - summary_height).max(1.0);
+    let scroll = egui::ScrollArea::vertical().id_salt("relinkGroupRows").max_height(room).auto_shrink([false, false]).show(ui, |ui| {
         for record in rows(review) {
-            let Some(id) = record["id"].as_u64() else { continue };
-            let name = record["fileName"].as_str().unwrap_or_default();
-            let copy = record["copyName"].as_str().unwrap_or_default();
-            let pending = !record["xmpPending"].is_null() || app.session.catalog.xmp_pending(PhotoId(id)).is_some();
-            let mut checked = selected.contains(&id);
-            let label = if copy.is_empty() { format!("{name} · #{id}") } else { format!("{name} · {copy} · #{id}") };
-            let shown = ui
-                .add_enabled_ui(current && error.is_none() && !pending, |ui| {
-                    Checkbox::new(Bind::bound(&mut checked))
-                        .id_salt(("relinkGroup", id))
-                        .label(label)
-                        .enabled(current && error.is_none() && !pending)
-                        .show(ui)
-                })
-                .inner;
-            if real && ui.is_enabled() && current && error.is_none() && !pending {
-                if checked && !selected.contains(&id) {
-                    selected.push(id);
-                }
-                if !checked {
-                    selected.retain(|s| *s != id);
-                }
-            }
-            if real {
-                crate::widgets::register_response(format!("check:relinkGroup:{id}"), shown.response.interact_rect, &shown.response);
-            }
-            if pending {
-                ui.label(tr("Pending XMP write — cannot relink this record."));
-            }
+            record_row(app, ui, record, selected, current && error.is_none(), wide);
         }
     });
+    if real(ui) {
+        crate::widgets::register_geometry(ui.ctx(), "repair:rows", scroll.inner_rect.intersect(ui.clip_rect()));
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let count = selected.len();
+        let unchanged = rows(review).count().saturating_sub(count);
+        ui.strong(crate::i18n::tr_format!("{count} record{} selected", crate::i18n::plural_s(count), count = count));
+        ui.label(crate::i18n::tr_format!("{unchanged} unchanged", unchanged = unchanged));
+    });
+}
+
+pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog, body_max: f32) {
+    let inset = if ui.available_width() >= 740.0 { 22 } else { 4 };
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(inset, 0)).show(ui, |ui| review_body(app, ui, dialog, body_max));
 }

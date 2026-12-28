@@ -13,9 +13,10 @@ mod native {
     use serde_json::{Value, json};
     use std::{path::PathBuf, sync::mpsc, time::Duration};
 
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
     enum Tab {
         #[default]
+        Overview,
         Drives,
         Health,
         Storage,
@@ -23,8 +24,9 @@ mod native {
         Backups,
         Cleanup,
     }
-    const TABS: [(Tab, &str, &str); 6] = [
-        (Tab::Drives, "archive:drives", "Drives"),
+    const TABS: [(Tab, &str, &str); 7] = [
+        (Tab::Overview, "archive:overview", "Overview"),
+        (Tab::Drives, "archive:drives", "Original locations"),
         (Tab::Health, "archive:health", "Health"),
         (Tab::Storage, "archive:storage", "Storage"),
         (Tab::Duplicates, "archive:duplicates", "Duplicates"),
@@ -117,7 +119,7 @@ mod native {
     impl Default for State {
         fn default() -> Self {
             Self {
-                tab: Tab::Drives,
+                tab: Tab::Overview,
                 generation: None,
                 job: None,
                 drives: None,
@@ -187,6 +189,141 @@ mod native {
         }
     }
 
+    /// Archive inventory reports are not a measurement of image readability,
+    /// availability of an original backup, or physical file identity. This
+    /// model exposes only validated facts, never assumed zeroes.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct OverviewFacts {
+        records: Option<u64>,
+        recorded_paths: Option<u64>,
+        locations: Option<u64>,
+        roots: Option<RootFacts>,
+        paths: Option<PathFacts>,
+        stale: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct RootFacts {
+        matching: u64,
+        displaced: u64,
+        unresolved: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PathFacts {
+        total: u64,
+        visited: u64,
+        found: u64,
+        missing: u64,
+        unresolved: u64,
+        unreadable: u64,
+    }
+
+    fn root_rows(report: &Value) -> Option<impl Iterator<Item = &Value> + Clone> {
+        // Non-file records are intentionally not original locations. Do not
+        // sum group path counts: the engine says groups can overlap.
+        let rows = report["volumes"].as_array()?;
+        for row in rows {
+            if row["counts"]["distinctPaths"].as_u64()? > 0 {
+                row["root"].as_str().filter(|root| !root.is_empty())?;
+            }
+        }
+        Some(rows.iter().filter(|row| row["counts"]["distinctPaths"].as_u64().is_some_and(|n| n > 0)))
+    }
+
+    fn root_facts<'a>(report: &Value, rows: impl Iterator<Item = &'a Value>) -> Option<RootFacts> {
+        if report["inspected"] != true {
+            return None;
+        }
+        let mut facts = RootFacts::default();
+        for row in rows {
+            match row["status"].as_str()? {
+                "online" => facts.matching += 1,
+                "offline" | "remounted" => facts.displaced += 1,
+                "unknown" | "unavailable" | "notChecked" => facts.unresolved += 1,
+                _ => return None,
+            }
+        }
+        Some(facts)
+    }
+
+    fn path_facts(report: &Value, recorded_paths: Option<u64>) -> Option<PathFacts> {
+        let inspection = &report["metadataInspection"];
+        if inspection["supported"] != true {
+            return None;
+        }
+        let observed = &inspection["observed"];
+        let facts = PathFacts {
+            total: inspection["totalPaths"].as_u64()?,
+            visited: observed["paths"].as_u64()?,
+            found: observed["foundPaths"].as_u64()?,
+            missing: observed["missingAtRecordedPath"].as_u64()?,
+            unresolved: observed["unverifiedRoot"].as_u64()?,
+            unreadable: observed["unreadable"].as_u64()?,
+        };
+        let sum = facts.found.checked_add(facts.missing)?.checked_add(facts.unresolved)?.checked_add(facts.unreadable)?;
+        (recorded_paths == Some(facts.total)
+            && facts.visited <= facts.total
+            && sum == facts.visited
+            && inspection["truncated"].as_bool()? == (facts.visited < facts.total))
+            .then_some(facts)
+    }
+
+    fn overview_facts(state: &State, generation: u64, revision: u64) -> OverviewFacts {
+        let mut facts = OverviewFacts::default();
+        if state.generation != Some(generation) {
+            return facts;
+        }
+        facts.stale = [&state.drives, &state.storage].iter().any(|r| r.as_ref().is_some_and(|r| r.revision != revision));
+        if let Some(report) = state.storage.as_ref().filter(|r| r.revision == revision) {
+            facts.records = report.value["total"]["photos"].as_u64();
+            facts.recorded_paths = report.value["total"]["distinctPaths"].as_u64();
+            if facts.records.zip(facts.recorded_paths).is_some_and(|(records, paths)| paths > records) {
+                facts.records = None;
+                facts.recorded_paths = None;
+            }
+            facts.paths = path_facts(&report.value, facts.recorded_paths);
+        }
+        if let Some(report) = state.drives.as_ref().filter(|r| r.revision == revision)
+            && let Some(rows) = root_rows(&report.value)
+        {
+            facts.locations = Some(rows.clone().count() as u64);
+            facts.roots = root_facts(&report.value, rows);
+        }
+        facts
+    }
+
+    /// A previously listed local point is not an independently verified backup.
+    /// An explicitly completed catalog backup is distinct from one of originals.
+    #[derive(Debug, PartialEq, Eq)]
+    enum CatalogPoint<'a> {
+        Unassessed,
+        Earlier(i64),
+        Backup(&'a str, u64),
+    }
+
+    fn overview_backup(state: &State, generation: u64) -> CatalogPoint<'_> {
+        if state.generation != Some(generation) {
+            return CatalogPoint::Unassessed;
+        }
+        if let Some(backup) = state.backup.as_ref().map(|v| &v["backup"])
+            && let (Some(point), Some(records)) = (backup["point"].as_str().filter(|v| !v.is_empty()), backup["photos"].as_u64())
+        {
+            return CatalogPoint::Backup(point, records);
+        }
+        state
+            .earlier
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v["missing"].as_u64() == Some(0) && v["name"].as_str().is_some_and(|name| !name.is_empty()))
+            .filter_map(|v| v["at"].as_i64())
+            .filter(|&at| chrono::DateTime::from_timestamp(at, 0).is_some())
+            .max()
+            .map_or(CatalogPoint::Unassessed, CatalogPoint::Earlier)
+    }
+
     fn measuring(ui: &egui::Ui) -> bool {
         ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
     }
@@ -209,14 +346,41 @@ mod native {
         register(ui, id, &shown.response);
         !measuring(ui) && shown.clicked()
     }
+    fn section_button(ui: &mut egui::Ui, id: &str, label: &str, selected: bool) -> bool {
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 38.0));
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        let mut button = Button::new(tr(label).to_owned())
+            .id_salt(id)
+            .selected(selected)
+            .tooltip(tr(label).to_owned())
+            .painted("")
+            .variant(craft::theme::Variant::GHOST);
+        if selected && !craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| cx.contrast() == craft::theme::Contrast::High) {
+            button = button.tint(craft::theme::Rgba::from(palette.selected));
+        }
+        let shown = button.show_at(ui, rect);
+        register(ui, id, &shown.response);
+        if !measuring(ui) {
+            let r = shown.response.rect;
+            let ink = if selected { palette.active } else { palette.text };
+            let text =
+                crate::widgets::one_line(ui.painter(), tr(label), crate::theme::Tokens::get(ui.ctx()).font(14.0), ink, (r.width() - 20.0).max(0.0));
+            ui.painter().galley(egui::pos2(r.left() + 10.0, r.center().y - text.size().y * 0.5), text, ink);
+        }
+        !measuring(ui) && shown.clicked()
+    }
     fn entry(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String) -> bool {
-        ui.horizontal(|ui| {
-            let name = ui.label(tr(label));
-            let response = ui.add(egui::TextEdit::singleline(value).id(egui::Id::unique(id)).desired_width(320.0)).labelled_by(name.id);
+        let field = |ui: &mut egui::Ui| {
+            let name = ui.add(egui::Label::new(tr(label)).wrap());
+            let width = ui.available_width().clamp(1.0, 320.0);
+            let response =
+                ui.add_sized([width, ui.spacing().interact_size.y], egui::TextEdit::singleline(value).id(egui::Id::unique(id))).labelled_by(name.id);
             register(ui, id, &response);
             response.changed() && !measuring(ui)
-        })
-        .inner
+        };
+        // Keep the full path editor visible even when a scaled small viewport
+        // cannot fit the long accessible label and field on one line.
+        if ui.available_width() < 600.0 { ui.vertical(field).inner } else { ui.horizontal(field).inner }
     }
     fn check(ui: &mut egui::Ui, id: &str, label: &str, value: &mut bool) -> bool {
         let response = ui.checkbox(value, tr(label));
@@ -1036,27 +1200,48 @@ mod native {
         }
     }
 
-    pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32) {
-        let mut state = std::mem::take(&mut app.archive_ui);
-        let top = ui.cursor().top();
-        if !measuring(ui) {
-            state.follow(app.session.library_generation());
-            state.poll_inventory(app, ui.ctx());
+    /// Reserve the Archive body once so only its detail column can scroll.
+    fn split_body(ui: &mut egui::Ui, body_max: f32) -> Option<(egui::Rect, egui::Rect)> {
+        let available = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        if !available.is_positive() || !available.is_finite() || body_max <= 0.0 {
+            return None;
         }
-        let native = app.session.library.as_ref().is_some_and(|l| l.on_disk);
-        ui.horizontal_wrapped(|ui| {
-            crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, tr("Archive sections"));
+        let body = egui::Rect::from_min_size(available.min, egui::vec2(available.width(), available.height().min(body_max)));
+        ui.allocate_rect(body, egui::Sense::hover());
+        let sidebar_width = (body.width() * 0.27).min(222.0);
+        let gap = 12.0_f32.min(body.width() * 0.03);
+        let split = body.left() + sidebar_width;
+        let sidebar = egui::Rect::from_min_max(body.min, egui::pos2(split, body.bottom()));
+        let detail = egui::Rect::from_min_max(egui::pos2(split + gap, body.top()), body.max);
+        let ink = crate::theme::Tokens::get(ui.ctx()).divider;
+        ui.painter().vline(split + gap / 2.0, body.y_range(), egui::Stroke::new(1.0, ink));
+        Some((sidebar, detail))
+    }
+
+    fn workspace_column(ui: &mut egui::Ui, id: &str, rect: egui::Rect) -> egui::Ui {
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        child
+    }
+
+    fn sections(state: &mut State, ui: &mut egui::Ui, rect: egui::Rect) {
+        let mut nav = workspace_column(ui, "archive-sections", rect);
+        nav.spacing_mut().item_spacing.y = 7.0;
+        crate::widgets::announce_region_at(&nav, egui::accesskit::Role::Toolbar, tr("Archive sections"), rect);
+        // Only the navigation column scrolls here. The detail column and
+        // modal-authority Return footer remain independently positioned.
+        egui::ScrollArea::vertical().id_salt("archive-sections-scroll").max_height(rect.height()).auto_shrink([false, false]).show(&mut nav, |ui| {
             for (tab, id, label) in TABS {
-                if tab_button(ui, id, label, state.tab == tab) {
+                if section_button(ui, id, label, state.tab == tab) {
                     state.tab = tab;
                 }
             }
         });
-        if !native {
-            ui.label(tr("Archive tools require an open native library. The demo and browser libraries do not contain archive files."));
-            app.archive_ui = state;
-            return;
-        }
+    }
+
+    // Receipts and live status stay outside the detail scroll; changing a section
+    // cannot hide a restore acknowledgement behind a previous scroll offset.
+    fn detail_notice(state: &State, ui: &mut egui::Ui, height: f32) {
         if state.job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1064,10 +1249,12 @@ mod native {
             });
         }
         if let Some(error) = &state.error {
-            ui.label(error);
+            // A long platform error must not consume the whole workspace. Its
+            // complete wording remains readable in this independently bounded notice.
+            egui::ScrollArea::vertical().id_salt("archive-error").max_height((height * 0.25).clamp(24.0, 120.0)).show(ui, |ui| {
+                ui.add(egui::Label::new(error).wrap());
+            });
         }
-        // Keep the informational receipt above the scroll area: after the old
-        // point disappears the previous scroll offset must not hide the result.
         if state.tab == Tab::Backups
             && let Some(receipt) = &state.restore_receipt
         {
@@ -1078,22 +1265,355 @@ mod native {
             ui.label(tr("Historical requests from the restored point are not replayed. Review metadata before explicitly writing sidecars."));
             ui.label(tr("The source review cursor is not restored. Destination preferences remain in effect."));
         }
-        let selected: Vec<_> = app.session.selection.ids.iter().map(|id| id.0).collect();
-        // Use the measured dialog body, not a fixed 420pt viewport on a large window.
-        // Compact windows still scroll; expose only the actual viewport geometry to tests.
-        let room = (body_max - (ui.cursor().top() - top) - 1.0).max(120.0);
-        let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, |ui| match state.tab {
-            Tab::Drives => state.drives(ui, app.session.catalog.revision),
-            Tab::Health => state.health(ui, &selected),
-            Tab::Storage => state.storage(ui, app.session.catalog.revision),
-            Tab::Duplicates => state.duplicates(ui),
-            Tab::Backups => state.backups(ui),
-            Tab::Cleanup => state.cleanup(ui, &selected),
+    }
+
+    fn overview_number(value: Option<u64>) -> String {
+        value.map_or_else(|| "—".to_owned(), |n| n.to_string())
+    }
+
+    fn overview_card<T>(ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui) -> T) -> egui::InnerResponse<T> {
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        egui::Frame::NONE
+            .fill(palette.field)
+            .stroke(egui::Stroke::new(1.0, palette.divider))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                show(ui)
+            })
+    }
+
+    fn overview_metric(ui: &mut egui::Ui, value: Option<u64>, label: &str, caution: bool) {
+        let t = crate::theme::Tokens::get(ui.ctx());
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        let ink = match value {
+            None => palette.muted,
+            Some(n) if caution && n > 0 => t.caution,
+            _ => palette.text,
+        };
+        ui.label(egui::RichText::new(overview_number(value)).size(30.0).strong().color(ink));
+        ui.label(tr(label));
+    }
+
+    fn overview_root_card(ui: &mut egui::Ui, facts: OverviewFacts) {
+        let wide = ui.available_width() >= 574.0;
+        let card = overview_card(ui, |ui| {
+            if wide {
+                ui.set_min_height(82.0);
+            }
+            let entries = [
+                (facts.roots.map(|r| r.matching), "Matching roots", false),
+                (facts.roots.map(|r| r.displaced), "Different or remounted", true),
+                (facts.roots.map(|r| r.unresolved), "Unresolved roots", true),
+            ];
+            if wide {
+                ui.columns(3, |columns| {
+                    for (column, (value, label, caution)) in columns.iter_mut().zip(entries) {
+                        overview_metric(column, value, label, caution);
+                    }
+                });
+            } else {
+                for (value, label, caution) in entries {
+                    overview_metric(ui, value, label, caution);
+                }
+            }
+            ui.small(if facts.roots.is_some() { tr("Root identity, not file accessibility.") } else { tr("Not assessed") });
         });
         if !measuring(ui) {
-            crate::widgets::register_geometry(ui.ctx(), "archive:scrollRoom", scroll.inner_rect);
+            if wide {
+                let rect = card.response.rect;
+                let inner = rect.shrink(16.0);
+                let line = egui::Stroke::new(1.0, crate::theme::ShellPalette::current(ui.ctx()).divider);
+                for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+                    let x = inner.left() + inner.width() * fraction;
+                    ui.painter().vline(x, inner.top()..=(inner.top() + 56.0).min(inner.bottom()), line);
+                }
+            }
+            crate::widgets::register_geometry(ui.ctx(), "archive:overviewRootCard", card.response.rect);
         }
-        let action = scroll.inner;
+    }
+
+    fn overview_count_actions(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) -> Option<Action> {
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if button(
+                ui,
+                "archive:overviewLoadCounts",
+                if facts.records.is_some() { "Refresh recorded counts" } else { "Load catalog counts" },
+                state.job.is_none(),
+            ) {
+                action = Some(Action::Inventory(ArchiveInventoryRequest::Storage { by: state.group, inspect_paths: None }, JobKind::Storage));
+            }
+            if button(ui, "archive:overviewCheckLocations", "Check location identities", state.job.is_none()) {
+                action = Some(Action::Inventory(ArchiveInventoryRequest::Volumes { inspect: true, candidates: vec![] }, JobKind::Drives));
+            }
+        });
+        action
+    }
+
+    fn overview_attention(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
+        ui.label(egui::RichText::new(tr("Needs attention")).size(20.0).strong());
+        overview_card(ui, |ui| {
+            match facts.roots {
+                None => {
+                    ui.label(tr("Location identity not assessed"));
+                }
+                Some(_) if facts.locations == Some(0) => {
+                    ui.label(tr("No recorded locations"));
+                }
+                Some(roots) if roots.displaced == 0 && roots.unresolved == 0 => {
+                    ui.label(tr("No root identity issues reported"));
+                }
+                Some(roots) => {
+                    ui.strong(format!("{} {}", roots.displaced + roots.unresolved, tr("root groups need review")));
+                    // Root issue counts are displayed from the exact snapshot.
+                    // Resolve the rows in Locations where every full path and
+                    // mark is available; no speculative repair per path.
+                    if let Some(rows) = state.drives.as_ref().and_then(|r| root_rows(&r.value)) {
+                        for row in rows.filter(|row| row["status"] != "online").take(3) {
+                            ui.label(text(row, "root"));
+                            ui.small(drive_status(row["status"].as_str().unwrap_or_default()));
+                        }
+                        if roots.displaced + roots.unresolved > 3 {
+                            ui.small(tr("More in Locations"));
+                        }
+                    }
+                }
+            }
+            if let Some(paths) = facts.paths
+                && paths.missing + paths.unresolved + paths.unreadable > 0
+            {
+                ui.small(format!(
+                    "{} {} · {} {}",
+                    paths.missing,
+                    tr("missing at path"),
+                    paths.unresolved + paths.unreadable,
+                    tr("unresolved or unreadable in inspected subset")
+                ));
+            }
+            if button(ui, "archive:overviewLocations", "Show locations…", true) {
+                state.tab = Tab::Drives;
+            }
+        });
+    }
+
+    fn overview_coverage(ui: &mut egui::Ui, paths: PathFacts) {
+        let palette = crate::theme::ShellPalette::current(ui.ctx());
+        let caption = format!("{} / {} {}", paths.visited, paths.total, tr("paths inspected"));
+        ui.label(&caption);
+        let (track, response) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1.0), 8.0), egui::Sense::hover());
+        ui.painter().rect(track, 3.0, palette.control, egui::Stroke::new(1.0, palette.divider), egui::StrokeKind::Inside);
+        if paths.total > 0 {
+            let fraction = paths.visited as f64 / paths.total as f64;
+            let filled = egui::Rect::from_min_size(track.min, egui::vec2(track.width() * fraction as f32, track.height()));
+            if filled.is_positive() {
+                ui.painter().rect_filled(filled, 3.0, palette.muted);
+            }
+        }
+        let description = format!("{caption}. {}", tr("Metadata inspection coverage, not an archive health score."));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &description));
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, &description);
+        if !measuring(ui) {
+            crate::widgets::register_geometry(ui.ctx(), "archive:overviewCoverage", track);
+        }
+        if paths.visited < paths.total {
+            ui.small(tr("Partial inventory"));
+        } else if paths.total == 0 {
+            ui.small(tr("No recorded paths to inspect"));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (name, n) in [
+                ("Found at path", paths.found),
+                ("Missing at path", paths.missing),
+                ("Unverified root", paths.unresolved),
+                ("Unreadable", paths.unreadable),
+            ] {
+                ui.label(format!("{} {n}", tr(name)));
+            }
+        });
+    }
+
+    fn overview_files(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
+        overview_card(ui, |ui| {
+            ui.strong(tr("File path inspection"));
+            if let Some(paths) = facts.paths {
+                overview_coverage(ui, paths);
+            } else {
+                ui.label(tr("Not assessed"));
+            }
+            if button(ui, "archive:overviewPaths", "Inspect paths…", true) {
+                // Navigate to the existing bounded metadata control. No
+                // inspection, verification or original read on this click.
+                state.tab = Tab::Storage;
+            }
+        });
+    }
+
+    fn overview_catalog_point(state: &State, ui: &mut egui::Ui, generation: u64) {
+        ui.strong(tr("Catalog restore point"));
+        match overview_backup(state, generation) {
+            CatalogPoint::Unassessed => {
+                ui.heading(tr("Not assessed"));
+            }
+            CatalogPoint::Earlier(at) => {
+                if let Some(date) = chrono::DateTime::from_timestamp(at, 0) {
+                    ui.heading(date.format("%Y-%m-%d %H:%M UTC").to_string());
+                }
+                ui.small(tr("Earlier point in current library"));
+            }
+            CatalogPoint::Backup(point, count) => {
+                ui.heading(tr("Loaded verified catalog backup"));
+                ui.label(point);
+                ui.small(format!("{count} {}", tr("catalog records")));
+                if state.backup.as_ref().is_some_and(|v| v["backup"]["sourcePinReleaseUncertain"] == true) {
+                    ui.small(tr("Source pin release uncertain; see Backups"));
+                }
+            }
+        }
+        ui.small(tr("Does not include originals or sidecars."));
+    }
+
+    fn overview_originals(ui: &mut egui::Ui) {
+        ui.strong(tr("Originals backup"));
+        ui.heading(tr("Not assessed"));
+        ui.small(tr("A catalog restore point is not an originals backup."));
+    }
+
+    fn overview_backups(state: &State, ui: &mut egui::Ui, generation: u64) {
+        ui.label(egui::RichText::new(tr("Backups")).size(20.0).strong());
+        if ui.available_width() >= 540.0 {
+            ui.columns(2, |columns| {
+                overview_card(&mut columns[0], |ui| {
+                    ui.set_min_height(104.0);
+                    overview_catalog_point(state, ui, generation);
+                });
+                overview_card(&mut columns[1], |ui| {
+                    ui.set_min_height(104.0);
+                    overview_originals(ui);
+                });
+            });
+        } else {
+            overview_card(ui, |ui| overview_catalog_point(state, ui, generation));
+            overview_card(ui, overview_originals);
+        }
+    }
+
+    fn overview_receipt(state: &mut State, ui: &mut egui::Ui, generation: u64) {
+        if state.generation != Some(generation) {
+            return;
+        }
+        if let Some(receipt) = &state.restore_receipt {
+            ui.separator();
+            ui.label(format!("{}: {}", tr("Loaded restore receipt · catalog records"), number(receipt, "photos")));
+            if button(ui, "archive:overviewReceipt", "View receipt…", true) {
+                state.tab = Tab::Backups;
+            }
+        } else if state.receipts.as_ref().and_then(|r| r["receipts"].as_array()).is_some_and(|rows| !rows.is_empty()) {
+            ui.separator();
+            ui.label(tr("Loaded quarantine receipts"));
+            if button(ui, "archive:overviewReceipt", "View receipts…", true) {
+                state.tab = Tab::Cleanup;
+            }
+        }
+    }
+
+    fn overview_header(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
+        let title = |ui: &mut egui::Ui| {
+            ui.label(egui::RichText::new(tr("Your archive")).size(34.0).strong());
+        };
+        let backup = if ui.available_width() >= 540.0 {
+            ui.horizontal(|ui| {
+                title(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| button(ui, "archive:overviewBackups", "Back up catalog…", true))
+                    .inner
+            })
+            .inner
+        } else {
+            title(ui);
+            button(ui, "archive:overviewBackups", "Back up catalog…", true)
+        };
+        if backup {
+            state.tab = Tab::Backups;
+        }
+        ui.label(format!(
+            "{} {} · {} {} · {} {}",
+            overview_number(facts.records),
+            tr("catalog records"),
+            overview_number(facts.recorded_paths),
+            tr("recorded paths"),
+            overview_number(facts.locations),
+            tr("location groups")
+        ));
+        if facts.stale {
+            ui.small(tr("Catalog changed; refresh inventory."));
+        }
+    }
+
+    fn overview(state: &mut State, ui: &mut egui::Ui, generation: u64, revision: u64) -> Option<Action> {
+        let facts = overview_facts(state, generation, revision);
+        let inset = if ui.available_width() >= 640.0 { 26 } else { 8 };
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(inset, 14))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
+                overview_header(state, ui, facts);
+                overview_root_card(ui, facts);
+                let action = overview_count_actions(state, ui, facts);
+                overview_attention(state, ui, facts);
+                overview_files(state, ui, facts);
+                overview_backups(state, ui, generation);
+                overview_receipt(state, ui, generation);
+                action
+            })
+            .inner
+    }
+
+    fn detail(state: &mut State, app: &LightcraftApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<Action> {
+        if state.tab == Tab::Overview {
+            ui.painter().rect_filled(rect, 0.0, crate::theme::ShellPalette::current(ui.ctx()).background);
+        }
+        let mut detail = workspace_column(ui, "archive-detail", rect);
+        let ui = &mut detail;
+        if !app.session.library.as_ref().is_some_and(|l| l.on_disk) {
+            ui.label(tr("Archive tools require an open native library. The demo and browser libraries do not contain archive files."));
+            return None;
+        }
+        detail_notice(state, ui, rect.height());
+        let selected: Vec<_> = app.session.selection.ids.iter().map(|id| id.0).collect();
+        let room = (rect.bottom() - ui.cursor().top()).max(1.0);
+        let scroll =
+            egui::ScrollArea::vertical().id_salt(("archive-detail-scroll", state.tab)).max_height(room).auto_shrink([false, false]).show(ui, |ui| {
+                match state.tab {
+                    Tab::Overview => overview(state, ui, app.session.library_generation(), app.session.catalog.revision),
+                    Tab::Drives => state.drives(ui, app.session.catalog.revision),
+                    Tab::Health => state.health(ui, &selected),
+                    Tab::Storage => state.storage(ui, app.session.catalog.revision),
+                    Tab::Duplicates => state.duplicates(ui),
+                    Tab::Backups => state.backups(ui),
+                    Tab::Cleanup => state.cleanup(ui, &selected),
+                }
+            });
+        if !measuring(ui) {
+            crate::widgets::register_geometry(ui.ctx(), "archive:scrollRoom", scroll.inner_rect.intersect(rect));
+        }
+        scroll.inner
+    }
+
+    pub(crate) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, body_max: f32) {
+        let Some((sidebar, room)) = split_body(ui, body_max) else { return };
+        let mut state = std::mem::take(&mut app.archive_ui);
+        if !measuring(ui) {
+            state.follow(app.session.library_generation());
+            state.poll_inventory(app, ui.ctx());
+        }
+        sections(&mut state, ui, sidebar);
+        let native = app.session.library.as_ref().is_some_and(|l| l.on_disk);
+        let action = detail(&mut state, app, ui, room);
+        if !native {
+            app.archive_ui = state;
+            return;
+        }
         if !measuring(ui) {
             if let Some(action) = action {
                 match action {
@@ -1158,6 +1678,604 @@ mod native {
             assert!(h.app.archive_ui.job.is_none(), "Review never probes drives itself");
         }
 
+        const ARCHIVE_WORKSPACE_WAIT: Duration = Duration::from_secs(20);
+
+        fn workspace_click(h: &mut Headless, id: &str) {
+            let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("missing actual {id}"));
+            assert!(
+                hit.enabled
+                    && hit.interact_rect.is_positive()
+                    && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()),
+                "unreachable or covered {id}: {hit:?}"
+            );
+            let r = h.request("ui.clickWidget", json!({"id":id}), ARCHIVE_WORKSPACE_WAIT);
+            assert_eq!(r["ok"], true, "{id}: {r}");
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+        }
+
+        fn workspace_key(h: &mut Headless, key: &str, cmd: bool) {
+            let r = h.request("ui.key", json!({"key":key,"cmd":cmd}), ARCHIVE_WORKSPACE_WAIT);
+            assert_eq!(r["ok"], true, "{key}: {r}");
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+        }
+
+        fn archive_workspace_rect(h: &Headless, id: &str) -> egui::Rect {
+            crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing actual foreground geometry {id}"))
+        }
+
+        fn assert_archive_foreground(h: &Headless, previous: &str) {
+            let content = h.view.ctx.content_rect();
+            let usable = egui::Rect::from_min_max(egui::pos2(content.left(), content.top() + crate::theme::SHELL_TITLE_HEIGHT), content.max);
+            let foreground = archive_workspace_rect(h, "dialog:window");
+            let scroll = archive_workspace_rect(h, "archive:scrollRoom");
+            let area = |r: egui::Rect| r.width() * r.height();
+            assert!(
+                foreground.is_positive()
+                    && content.expand(1.0).contains_rect(foreground)
+                    && area(foreground.intersect(usable)) >= 0.90 * area(usable),
+                "Archive still occupies a small centered utility sheet: {foreground:?} vs usable {usable:?}"
+            );
+            assert!(
+                scroll.is_positive() && foreground.expand(1.0).contains_rect(scroll) && scroll.height() >= content.height() - 180.0,
+                "Archive detail needs its full-height workspace, not an auto-shrunk dialog body: {scroll:?} in {foreground:?}"
+            );
+            let back = archive_workspace_rect(h, "button:dialogOk");
+            let hit = crate::control::widget_hit(&h.app, "button:dialogOk").expect("real visible return action");
+            assert!(
+                foreground.contains_rect(back)
+                    && hit.enabled
+                    && hit.interact_rect.expand(1.0).contains_rect(back)
+                    && crate::control::widget_target_visible(&h.view.ctx, Some(hit), back.center()),
+                "return action must always be visibly reachable: {back:?}, {hit:?}"
+            );
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+            let node_id = hit.id.accesskit_id();
+            let back_node = tree.update().nodes.iter().find(|(id, _)| *id == node_id).expect("real return accessibility node");
+            let back_name = back_node.1.label().unwrap_or_default();
+            assert!(
+                (back_name.contains("Return") || back_name.contains("Back")) && back_name.contains(previous),
+                "name the exact prior workstation, not just Close: {back_name:?}"
+            );
+            assert!(
+                h.painted_text().iter().any(|text| text.contains(previous) && (text.contains("Return") || text.contains("Back"))),
+                "the return destination is visibly named"
+            );
+        }
+
+        fn assert_archive_pinned_sections(h: &Headless, current: Tab) {
+            use egui::accesskit::Toggled;
+            let foreground = archive_workspace_rect(h, "dialog:window");
+            let scroll = archive_workspace_rect(h, "archive:scrollRoom");
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+            let mut previous = None;
+            for (tab, id, label) in TABS {
+                let r = archive_workspace_rect(h, id);
+                let hit = crate::control::widget_hit(&h.app, id).expect("actual section response");
+                assert!(
+                    r.is_positive()
+                        && foreground.contains_rect(r)
+                        && r.right() <= scroll.left()
+                        && hit.enabled
+                        && crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center()),
+                    "section must remain pinned at the left of the scrollable detail: {id} {r:?}, {scroll:?}"
+                );
+                if let Some(prev) = previous {
+                    assert!(r.top() >= prev, "sections should be vertically navigable, not a row of small dialog tabs");
+                }
+                previous = Some(r.bottom());
+                let node_id = hit.id.accesskit_id();
+                let node = &tree.update().nodes.iter().find(|(key, _)| *key == node_id).expect("real accessible section").1;
+                assert!(node.label().is_some_and(|name| name.contains(label)), "{id}: {node:?}");
+                assert!(
+                    node.is_selected() == Some(tab == current) || node.toggled() == Some(if tab == current { Toggled::True } else { Toggled::False }),
+                    "actual accessibility must distinguish the active Archive section: {id} {node:?}"
+                );
+            }
+        }
+
+        fn assert_archive_no_implicit_work(h: &Headless) {
+            let state = &h.app.archive_ui;
+            assert!(state.job.is_none() && state.drives.is_none() && state.storage.is_none() && state.duplicates.is_none() && state.pair.is_none());
+            assert!(state.health.is_none() && !state.health_running && state.backup.is_none() && !state.backup_running && state.schedule.is_none());
+            assert!(state.earlier.is_none() && state.backups.is_none() && state.point_result.is_none() && state.restore_receipt.is_none());
+            assert!(state.pins.is_none() && state.cleanup.is_none() && state.prepared_cleanup.is_none() && state.receipts.is_none());
+            assert!(
+                !state.health_confirm
+                    && !state.pair_confirm
+                    && !state.schedule_confirm
+                    && !state.restore_confirm
+                    && !state.pin_confirm
+                    && !state.cleanup_confirm
+                    && !state.put_back_confirm,
+                "navigation cannot confer original-byte, schedule, restore or quarantine authority"
+            );
+        }
+
+        fn workspace_physical(h: &Headless) -> Vec<(PhotoId, Flag, u8, Option<lightcraft_catalog::ColorLabel>, bool)> {
+            h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect()
+        }
+
+        /// A large registered front rectangle is not enough. Drives is
+        /// deliberately idle and nearly empty; its lower detail must be an
+        /// opaque archive surface, not the colorful authored photo behind it.
+        fn assert_archive_opaque_detail(h: &Headless) {
+            let scroll = archive_workspace_rect(h, "archive:scrollRoom");
+            let shot = h.paint();
+            let ppp = h.pixels_per_point;
+            let screen = h.view.ctx.content_rect();
+            let mut chromatic = 0;
+            for y in 0..12 {
+                for x in 0..12 {
+                    let at = egui::pos2(
+                        scroll.left() + scroll.width() * (0.10 + 0.80 * x as f32 / 11.0),
+                        scroll.top() + scroll.height() * (0.68 + 0.24 * y as f32 / 11.0),
+                    );
+                    let px = ((at.x - screen.left()) * ppp).floor() as usize;
+                    let py = ((at.y - screen.top()) * ppp).floor() as usize;
+                    assert!(px < shot.size[0] && py < shot.size[1]);
+                    let c = shot[(px, py)];
+                    let high = c.r().max(c.g()).max(c.b());
+                    let low = c.r().min(c.g()).min(c.b());
+                    chromatic += usize::from(high - low > 64);
+                }
+            }
+            assert!(chromatic <= 4, "idle Archive detail leaks a colorful underlying picture ({chromatic}/144 sampled points)");
+        }
+
+        fn workspace_archive_roundtrip(h: &mut Headless, previous: &str, close_with_key: bool) {
+            let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone(), h.app.ui.view);
+            let physical = workspace_physical(h);
+            let undo = h.app.session.undo.len();
+            let journal = h.app.session.journal.clone();
+            let run = h.app.run("cull.state", json!({})).unwrap();
+            workspace_click(h, "archive:open");
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive));
+            assert_archive_foreground(h, previous);
+            assert_archive_pinned_sections(h, h.app.archive_ui.tab);
+            // Visit all sections using their real pointer targets, then
+            // return to idle Overview. No section selection may start a reader.
+            for (tab, id, _) in TABS.into_iter().skip(1).chain(TABS.into_iter().take(1)) {
+                workspace_click(h, id);
+                assert_eq!(h.app.archive_ui.tab, tab);
+                assert_archive_pinned_sections(h, tab);
+                assert_archive_no_implicit_work(h);
+            }
+            assert_archive_opaque_detail(h);
+            // These are real user keys; the native menu policy is separately
+            // exercised by the existing full archive route-fence tests.
+            workspace_key(h, "P", false);
+            workspace_key(h, "X", false);
+            workspace_key(h, "3", false);
+            workspace_key(h, "A", true);
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive));
+            assert_archive_no_implicit_work(h);
+            if close_with_key {
+                workspace_key(h, "Escape", false);
+            } else {
+                workspace_click(h, "button:dialogOk");
+            }
+            assert!(h.app.ui.dialog.is_none(), "real Back must dismiss Archive");
+            assert_eq!(
+                (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone(), h.app.ui.view),
+                before
+            );
+            assert_eq!(workspace_physical(h), physical);
+            assert_eq!(h.app.session.journal, journal);
+            assert_eq!(h.app.session.undo.len(), undo);
+            let after = h.app.run("cull.state", json!({})).unwrap();
+            for name in ["run", "photo", "place", "scope", "shown", "active"] {
+                assert_eq!(after[name], run[name], "Archive changed the frozen Review {name}");
+            }
+            for name in ["picked", "rejected", "skipped"] {
+                assert_eq!(after["counts"][name], run["counts"][name], "Archive changed a Review decision");
+            }
+            assert_archive_no_implicit_work(h);
+        }
+
+        #[test]
+        fn archive_is_a_full_foreground_workspace_without_changing_prior_tasks_or_marks() {
+            use crate::state::Workstation;
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-foreground", 6, [640, 480]);
+            let mut app = lib.on_disk_app();
+            let mut ids = app.session.visible_cloned();
+            ids.sort_unstable();
+            app.run("library.select", json!({"ids":[ids[0]],"active":ids[0]})).unwrap();
+            app.run("photo.flag", json!({"id":ids[1],"flag":"pick"})).unwrap();
+            app.run("photo.flag", json!({"id":ids[2],"flag":"reject"})).unwrap();
+            app.run("photo.rate", json!({"id":ids[3],"rating":3})).unwrap();
+            app.ui.settings.gpu = false;
+            let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("view.theme", json!({"theme":"paper"})).unwrap();
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.ui.workstation(), Workstation::Library);
+            workspace_archive_roundtrip(&mut h, "Library", false);
+
+            h.size = egui::vec2(1100.0, 700.0);
+            h.app.run("view.theme", json!({"theme":"charcoal"})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            workspace_click(&mut h, "lens:cull");
+            workspace_click(&mut h, "cull:start");
+            assert_eq!(h.app.ui.workstation(), Workstation::Review);
+            workspace_archive_roundtrip(&mut h, "Review", true);
+
+            workspace_click(&mut h, "lens:grid");
+            h.size = egui::vec2(1025.0, 700.0);
+            h.app.run("view.theme", json!({"theme":"paper"})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            workspace_click(&mut h, "workspace:develop");
+            assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+            workspace_archive_roundtrip(&mut h, "Develop", false);
+        }
+
+        #[test]
+        fn archive_foreground_refuses_an_underlying_press_held_across_entry() {
+            use crate::state::Workstation;
+            let lib = crate::tests::fixtures::SyntheticLibrary::new("archive-foreground-held");
+            let mut h = Headless::new(lib.on_disk_app(), [1100.0, 700.0], 1.0);
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let physical = workspace_physical(&h);
+            let selection = h.app.session.selection.clone();
+            let at = archive_workspace_rect(&h, "workspace:develop").center();
+            h.events.push(egui::Event::PointerMoved(at));
+            h.step();
+            h.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+            // Application command opens Archive while the old real raw press
+            // is held. Paint the actual foreground before delivering release.
+            h.app.run("archive.open", json!({})).unwrap();
+            h.step();
+            h.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive), "stale release must not activate the new foreground");
+            assert_eq!(h.app.archive_ui.tab, Tab::Overview);
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "button:dialogOk");
+            assert!(h.app.ui.dialog.is_none());
+            assert_eq!(h.app.ui.workstation(), Workstation::Library);
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(workspace_physical(&h), physical);
+            workspace_click(&mut h, "workspace:develop");
+            assert_eq!(h.app.ui.workstation(), Workstation::Develop, "fresh deliberate pointer still works");
+        }
+
+        /// The left pane is derived from the actual body and detail clipping geometry,
+        /// not from a fictitious scroll registry entry or a presumed row placement.
+        fn compact_archive_room(h: &Headless, sidebar: bool) -> egui::Rect {
+            let body = archive_workspace_rect(h, "dialog:body");
+            let detail = archive_workspace_rect(h, "archive:scrollRoom").intersect(body);
+            if sidebar { egui::Rect::from_min_max(body.min, egui::pos2(detail.left() - 1.0, body.bottom())) } else { detail }
+        }
+
+        fn compact_archive_target_visible(h: &Headless, id: &str, room: egui::Rect) -> bool {
+            let Some(rect) = crate::control::widget_rect(&h.app, id) else { return false };
+            let hit = crate::control::widget_hit(&h.app, id);
+            room.expand(1.0).contains_rect(rect)
+                && hit.is_some_and(|h| h.enabled)
+                && crate::control::widget_target_visible(&h.view.ctx, hit, rect.center())
+        }
+
+        /// Scroll either actual pane via the event path used by hosts. A genuinely
+        /// clipped target is not considered visible just because it was laid out.
+        fn compact_archive_reveal(h: &mut Headless, id: &str, sidebar: bool) {
+            let wait = ARCHIVE_WORKSPACE_WAIT;
+            for _ in 0..8 {
+                let room = compact_archive_room(h, sidebar);
+                assert!(room.is_positive(), "no usable Archive pane for {id}: {room:?}");
+                if compact_archive_target_visible(h, id, room) {
+                    return;
+                }
+                let target = archive_workspace_rect(h, id);
+                // Wheel scrolling cannot fix horizontal overflow; fail explicitly.
+                assert!(
+                    target.left() >= room.left() - 1.0 && target.right() <= room.right() + 1.0,
+                    "Archive control {id} extends beyond its pane: {target:?}, {room:?}"
+                );
+                let at = room.center();
+                let r = h.request("ui.move", json!({"x":at.x,"y":at.y}), wait);
+                assert_eq!(r["ok"], true, "actual scroll pointer for {id}: {r}");
+                let dy = (room.center().y - target.center().y).clamp(-220.0, 220.0);
+                let r = h.request("ui.scroll", json!({"dy":dy}), wait);
+                assert_eq!(r["ok"], true, "actual wheel for {id}: {r}");
+                // The engine's settle alone does not wait for smoothed wheel input.
+                let mut last = archive_workspace_rect(h, id);
+                let mut stable = 0;
+                for _ in 0..120 {
+                    h.step();
+                    let current = archive_workspace_rect(h, id);
+                    stable = if current == last && !h.view.ctx.input(|i| i.is_scrolling()) { stable + 1 } else { 0 };
+                    last = current;
+                    if stable >= 3 {
+                        break;
+                    }
+                }
+                assert!(stable >= 3, "wheel geometry never stabilized for {id}: {last:?}");
+            }
+            panic!("real Archive control {id} never became fully visible in its pane");
+        }
+
+        fn compact_archive_return(h: &Headless) -> egui::Rect {
+            let content = h.view.ctx.content_rect();
+            let foreground = archive_workspace_rect(h, "dialog:window");
+            let return_rect = archive_workspace_rect(h, "button:dialogOk");
+            let hit = crate::control::widget_hit(&h.app, "button:dialogOk").expect("actual Return control");
+            assert!(
+                content.contains_rect(return_rect)
+                    && foreground.contains_rect(return_rect)
+                    && hit.enabled
+                    && hit.interact_rect.contains(return_rect.center())
+                    && crate::control::widget_target_visible(&h.view.ctx, Some(hit), return_rect.center()),
+                "compact Archive Return must stay reachable: {return_rect:?}, {hit:?}"
+            );
+            return_rect
+        }
+
+        fn compact_archive_cleanup_selected(h: &Headless) {
+            let hit = crate::control::widget_hit(&h.app, "archive:cleanup").expect("actual Cleanup section");
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+            let node = &tree.update().nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("visible accessible Cleanup node").1;
+            assert!(node.label().is_some_and(|label| label.contains("Cleanup preview")), "{node:?}");
+            assert!(
+                node.is_selected() == Some(true) || node.toggled() == Some(egui::accesskit::Toggled::True),
+                "the chosen compact Archive section must remain selected in AX: {node:?}"
+            );
+        }
+
+        fn compact_archive_case(size: [f32; 2], pixels_per_point: f32) {
+            use crate::state::Workstation;
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-compact", 2, [320, 240]);
+            let mut app = lib.on_disk_app();
+            let ids = app.session.visible_cloned();
+            app.run("library.select", json!({"ids":[ids[0]],"active":ids[0]})).unwrap();
+            app.run("photo.flag", json!({"id":ids[1],"flag":"reject"})).unwrap();
+            app.ui.settings.gpu = false;
+            let mut h = Headless::new(app, size, pixels_per_point);
+            h.view.ctx.enable_accesskit();
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let selection = h.app.session.selection.clone();
+            let physical = workspace_physical(&h);
+            let journal = h.app.session.journal.clone();
+            let undo = h.app.session.undo.len();
+
+            // Opening via the application command avoids requiring unrelated
+            // shell toolbar controls to fit within this exceptionally small test viewport.
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive));
+            let return_before = compact_archive_return(&h);
+
+            compact_archive_reveal(&mut h, "archive:drives", true);
+            workspace_click(&mut h, "archive:drives");
+            let field_id = "archive:candidateRoot";
+            compact_archive_reveal(&mut h, field_id, false);
+            let field = archive_workspace_rect(&h, field_id);
+            let detail = compact_archive_room(&h, false);
+            assert!(
+                detail.expand(1.0).contains_rect(field) && field.width() >= 96.0,
+                "the path editor must have meaningful visible width in the small detail pane: {field:?}, {detail:?}"
+            );
+            workspace_click(&mut h, field_id);
+            let draft = "/authored-test-only/not-an-existing-remount/long-directory-name-for-a-compact-path-field";
+            let r = h.request("ui.text", json!({"text":draft}), ARCHIVE_WORKSPACE_WAIT);
+            assert_eq!(r["ok"], true, "actual path typing: {r}");
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.archive_ui.candidate, draft);
+            assert_archive_no_implicit_work(&h);
+            let field_before_nav = archive_workspace_rect(&h, field_id);
+
+            // At the tall size this may already fit. At the shortest size use
+            // actual wheel input to reach the clipped lower navigation row.
+            compact_archive_reveal(&mut h, "archive:cleanup", true);
+            assert_eq!(archive_workspace_rect(&h, field_id), field_before_nav, "scrolling navigation must not scroll the Drives detail",);
+            assert_eq!(compact_archive_return(&h), return_before, "navigation scroll must not move Return");
+            workspace_click(&mut h, "archive:cleanup");
+            assert_eq!(h.app.archive_ui.tab, Tab::Cleanup);
+            compact_archive_cleanup_selected(&h);
+            assert_eq!(compact_archive_return(&h), return_before, "section switch must not move Return");
+            assert_archive_no_implicit_work(&h);
+            // A real Archive action is scroll-reachable, not merely registered.
+            // Deliberately do not press it: tab navigation must not run cleanup.
+            compact_archive_reveal(&mut h, "archive:previewRejected", false);
+            assert_eq!(compact_archive_return(&h), return_before, "detail scroll must not move Return");
+            assert_archive_no_implicit_work(&h);
+            workspace_key(&mut h, "P", false);
+            workspace_key(&mut h, "X", false);
+            workspace_key(&mut h, "3", false);
+            workspace_click(&mut h, "button:dialogOk");
+            assert!(h.app.ui.dialog.is_none());
+            assert_eq!(h.app.ui.workstation(), Workstation::Library);
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(workspace_physical(&h), physical);
+            assert_eq!(h.app.session.journal, journal);
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert_archive_no_implicit_work(&h);
+        }
+
+        #[test]
+        fn archive_compact_high_dpi_keeps_both_panes_and_the_return_action_reachable() {
+            // Effective UI-point viewports that window placement explicitly
+            // permits when a zoomed interface must fit a smaller screen.
+            compact_archive_case([400.0, 300.0], 2.0);
+            compact_archive_case([600.0, 400.0], 1.5);
+        }
+
+        fn overview_root(root: &str, status: &str, paths: u64) -> Value {
+            json!({"root":root,"status":status,"counts":{"distinctPaths":paths}})
+        }
+        fn overview_report(value: Value, revision: u64) -> Inventory {
+            Inventory { value, revision }
+        }
+
+        #[test]
+        fn archive_overview_projection_preserves_unknown_partial_and_overlapping_inventory() {
+            let mut state = State { generation: Some(7), ..Default::default() };
+            let empty = overview_facts(&state, 7, 9);
+            assert_eq!(empty, OverviewFacts::default());
+            // Root groups can contain the same path by different recorded root marks.
+            // Their counts must not be added to manufacture a global path total.
+            let volumes = vec![
+                overview_root("/a", "online", 4),
+                overview_root("/b", "offline", 2),
+                overview_root("/c", "remounted", 2),
+                overview_root("/d", "unknown", 6),
+                overview_root("/e", "unavailable", 1),
+                overview_root("Non-file source", "unknown", 0),
+            ];
+            state.drives = Some(overview_report(json!({"volumes":volumes,"inspected":false}), 9));
+            let uninspected = overview_facts(&state, 7, 9);
+            assert_eq!(uninspected.locations, Some(5));
+            assert_eq!(uninspected.roots, None);
+            assert_eq!(uninspected.recorded_paths, None);
+            state.drives.as_mut().unwrap().value["inspected"] = json!(true);
+            state.storage = Some(overview_report(
+                json!({
+                    "total":{"photos":17,"distinctPaths":10},
+                    "metadataInspection":{"supported":true,"totalPaths":10,"truncated":true,
+                        "observed":{"paths":3,"foundPaths":1,"missingAtRecordedPath":1,"unverifiedRoot":0,"unreadable":1}}
+                }),
+                9,
+            ));
+            let reading = overview_facts(&state, 7, 9);
+            assert_eq!((reading.records, reading.recorded_paths, reading.locations), (Some(17), Some(10), Some(5)));
+            assert_eq!(reading.roots, Some(RootFacts { matching: 1, displaced: 2, unresolved: 2 }));
+            assert_eq!(reading.paths, Some(PathFacts { total: 10, visited: 3, found: 1, missing: 1, unresolved: 0, unreadable: 1 }));
+            // A malformed, inconsistent, stale, or other-library report cannot
+            // claim a health status, substitute zero, or supply a progress meter.
+            state.storage.as_mut().unwrap().value["metadataInspection"]["observed"]["unreadable"] = json!(2);
+            assert_eq!(overview_facts(&state, 7, 9).paths, None);
+            state.storage.as_mut().unwrap().value["metadataInspection"]["observed"]["unreadable"] = json!(1);
+            state.storage.as_mut().unwrap().value["metadataInspection"]["totalPaths"] = json!(20);
+            assert_eq!(overview_facts(&state, 7, 9).paths, None);
+            state.storage.as_mut().unwrap().value["total"]["distinctPaths"] = json!(18);
+            let inconsistent = overview_facts(&state, 7, 9);
+            assert_eq!((inconsistent.records, inconsistent.recorded_paths, inconsistent.paths), (None, None, None));
+            state.drives.as_mut().unwrap().value["volumes"][0]["status"] = json!("unexpected");
+            assert_eq!(overview_facts(&state, 7, 9).roots, None);
+            let stale = overview_facts(&state, 7, 10);
+            assert!(stale.stale);
+            assert_eq!(stale.recorded_paths, None);
+            assert_eq!(stale.locations, None);
+            assert_eq!(stale.roots, None);
+            assert_eq!(stale.paths, None);
+            assert_eq!(overview_facts(&state, 8, 9), OverviewFacts::default());
+        }
+
+        #[test]
+        fn archive_overview_only_uses_consistent_metadata_coverage() {
+            let zero = json!({"metadataInspection":{"supported":true,"totalPaths":0,"truncated":false,
+                "observed":{"paths":0,"foundPaths":0,"missingAtRecordedPath":0,"unverifiedRoot":0,"unreadable":0}}});
+            assert_eq!(path_facts(&zero, Some(0)), Some(PathFacts { total: 0, visited: 0, found: 0, missing: 0, unresolved: 0, unreadable: 0 }));
+            let unsupported = json!({"metadataInspection":{"supported":false,"totalPaths":0}});
+            assert_eq!(path_facts(&unsupported, Some(0)), None);
+            let incomplete = json!({"metadataInspection":{"supported":true,"totalPaths":10,"truncated":false,
+                "observed":{"paths":3,"foundPaths":3,"missingAtRecordedPath":0,"unverifiedRoot":0,"unreadable":0}}});
+            assert_eq!(path_facts(&incomplete, Some(10)), None);
+        }
+
+        #[test]
+        fn archive_overview_backup_status_never_claims_an_originals_backup() {
+            let mut state = State { generation: Some(7), ..Default::default() };
+            assert_eq!(overview_backup(&state, 7), CatalogPoint::Unassessed);
+            state.earlier = Some(json!([
+                {"name":"broken-newer","at":300,"missing":1},
+                {"name":"earlier","at":100,"missing":0},
+                {"name":"local-point","at":200,"missing":0}
+            ]));
+            assert_eq!(overview_backup(&state, 7), CatalogPoint::Earlier(200));
+            state.backup = Some(json!({"backup":{"point":"external-catalog-point","photos":17}}));
+            assert_eq!(overview_backup(&state, 7), CatalogPoint::Backup("external-catalog-point", 17));
+            assert_eq!(overview_backup(&state, 8), CatalogPoint::Unassessed);
+            // A schedule timestamp and an unverified external list do not
+            // substitute for a completed native backup result.
+            state.backup = None;
+            state.earlier = None;
+            state.schedule = Some(json!({"schedule":{"lastSuccess":300}}));
+            state.backups = Some(json!([{"name":"unverified","at":300,"missing":0}]));
+            assert_eq!(overview_backup(&state, 7), CatalogPoint::Unassessed);
+        }
+
+        #[test]
+        fn archive_overview_is_default_and_only_explicit_controls_start_existing_inventory() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-overview", 2, [320, 240]);
+            let mut h = Headless::new(lib.on_disk_app(), [1440.0, 900.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            let physical = workspace_physical(&h);
+            let selection = h.app.session.selection.clone();
+            let journal = h.app.session.journal.clone();
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.archive_ui.tab, Tab::Overview);
+            assert!(h.painted_text().iter().any(|s| s == "Your archive"));
+            assert!(h.painted_text().iter().any(|s| s == "Originals backup"));
+            assert!(h.painted_text().iter().any(|s| s.contains("Not assessed")));
+            assert_archive_no_implicit_work(&h);
+            assert!(crate::control::widget_rect(&h.app, "archive:overviewRootCard").is_some());
+            workspace_click(&mut h, "archive:overviewBackups");
+            assert_eq!(h.app.archive_ui.tab, Tab::Backups);
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "archive:overview");
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "archive:overviewLoadCounts");
+            assert!(h.step_until(ARCHIVE_WORKSPACE_WAIT, |h| h.app.archive_ui.storage.is_some()));
+            let generation = h.app.session.library_generation();
+            let revision = h.app.session.catalog.revision;
+            let facts = overview_facts(&h.app.archive_ui, generation, revision);
+            assert_eq!(facts.recorded_paths, Some(2));
+            assert_eq!(facts.records, Some(2));
+            assert_eq!(facts.paths, None);
+            workspace_click(&mut h, "archive:overviewCheckLocations");
+            assert!(h.step_until(ARCHIVE_WORKSPACE_WAIT, |h| h.app.archive_ui.drives.is_some()));
+            assert_eq!(h.app.archive_ui.drives.as_ref().unwrap().value["inspected"], true);
+            assert!(h.app.archive_ui.health.is_none() && h.app.archive_ui.backup.is_none());
+            assert!(h.app.archive_ui.cleanup.is_none() && h.app.archive_ui.duplicates.is_none());
+            assert_eq!(workspace_physical(&h), physical);
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(h.app.session.journal, journal);
+        }
+
+        #[test]
+        fn archive_overview_paints_actual_partial_coverage_without_claiming_full_health() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-overview-partial", 2, [320, 240]);
+            let mut h = Headless::new(lib.on_disk_app(), [1440.0, 900.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let revision = h.app.session.catalog.revision;
+            // Authored report shape, not a live drive claim. Existing worker
+            // can supply this exact bounded metadata report.
+            h.app.archive_ui.storage = Some(overview_report(
+                json!({
+                    "total":{"photos":17,"distinctPaths":10},
+                    "metadataInspection":{"supported":true,"totalPaths":10,"truncated":true,
+                        "observed":{"paths":3,"foundPaths":1,"missingAtRecordedPath":1,"unverifiedRoot":0,"unreadable":1}}
+                }),
+                revision,
+            ));
+            h.step();
+            h.step();
+            let texts = h.painted_text();
+            assert!(texts.iter().any(|s| s.contains("3 / 10 paths inspected")), "{texts:?}");
+            assert!(texts.iter().any(|s| s.contains("Partial inventory")), "{texts:?}");
+            assert!(texts.iter().any(|s| s.contains("Originals backup")), "{texts:?}");
+            assert!(crate::control::widget_rect(&h.app, "archive:overviewCoverage").is_some());
+            assert!(h.app.archive_ui.job.is_none() && h.app.archive_ui.health.is_none());
+        }
+
         #[test]
         fn archive_own_inventory_controls_remain_available_with_application_menus_blocked() {
             let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("archive-owns-input", 2);
@@ -1168,6 +2286,8 @@ mod native {
             let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
             let wait = std::time::Duration::from_secs(20);
             h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:drives").is_some()));
+            workspace_click(&mut h, "archive:drives");
             assert!(h.step_until(wait, |h| crate::control::widget_rect(&h.app, "archive:refreshDrives").is_some()));
             assert_eq!(h.request("ui.clickWidget", json!({"id":"archive:refreshDrives"}), wait)["ok"], true);
             assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));

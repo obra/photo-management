@@ -1,6 +1,8 @@
 //! Window regions and panels.
 
 pub mod activity;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod aesthetics;
 pub mod aidefringe;
 pub mod bottombar;
 pub mod bursts;

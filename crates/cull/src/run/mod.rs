@@ -101,7 +101,8 @@ pub enum Moved {
 
 /// What Return does to the stop: keep the photo on the stage, reject what is undecided beside it. The exposures of a bracket
 /// are one picture, not tries at one: they are kept together.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Commit {
     pub stop: u32,
     pub keep: Key,
@@ -532,8 +533,21 @@ impl Run {
 
     /// What Return means here. Nothing changes yet: carry it out, then call [`Run::committed`].
     pub fn plan_commit(&self) -> Option<Commit> {
-        let pos = self.pos()?;
+        Some(self.plan_commit_at(self.pos()?, self.place.stop as usize))
+    }
+
+    /// Read the same canonical commit plan for a shown frame on the current
+    /// stop, without staging it, visiting it, or mutating any decisions.
+    pub fn plan_commit_for_current_stop(&self, key: Key) -> Option<Commit> {
+        let pos = self.stops.position(key)?;
         let stop = self.place.stop as usize;
+        if self.stops.stop_at(pos) != stop || !self.shows(key) {
+            return None;
+        }
+        Some(self.plan_commit_at(pos, stop))
+    }
+
+    fn plan_commit_at(&self, pos: usize, stop: usize) -> Commit {
         let range = self.stops.range(stop);
         let keep = self.stops.all()[pos];
         let mut commit = Commit {
@@ -557,7 +571,7 @@ impl Run {
             }
         }
         commit.left_out.extend(self.stops.left_out(stop));
-        Some(commit)
+        commit
     }
 
     /// The planned commit has been carried out: takes it over and goes to the next stop.

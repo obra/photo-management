@@ -1,11 +1,13 @@
 """Small red/green staging contracts with fake binaries; never build Rust."""
 import importlib.util
+import sys
 import os
 from pathlib import Path
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
 SPEC = importlib.util.spec_from_file_location("autobuild", ROOT / "tools/autobuild.py")
 autobuild = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(autobuild)
@@ -143,3 +145,72 @@ class AutobuildTest(unittest.TestCase):
                 autobuild.smoke(None, cli, "linux-x86_64", "0.24.0")
                 self.assertEqual([call.args for call in run.call_args_list],
                                  [("ldd", cli), (cli, "--version"), (cli, "--help")])
+
+    def test_embedded_nima_variant_stages_only_legal_provenance_not_raw_data(self):
+        import json
+        from unittest.mock import patch
+        from nima_pack.proof_gate import ID, SOURCE, RAW_BYTES
+        source = "0123456789abcdef0123456789abcdef01234567"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"GITHUB_RUN_ID":"123"}):
+            root = Path(tmp)
+            bins = root / "bins"
+            bins.mkdir()
+            for name in ("teststrip", "teststrip-cli"):
+                (bins / name).write_bytes(b"packaging fixture only")
+            data = root / "data"
+            data.mkdir()
+            # Sparse, deliberately non-graph fixture for packaging shape only;
+            # native embedded-model smoke cannot accept it.
+            with (data / "model.onnx").open("wb") as f:
+                f.truncate(RAW_BYTES)
+            (data / "LICENSE-APACHE-NIMA").write_text("idealo internet GmbH Apache License Version 2.0")
+            (data / "NIMA-NOTICE.txt").write_text("idealo Apache AVA disabled")
+            (data / "NIMA-PROVENANCE.json").write_text(json.dumps({
+                "modelId":ID,"sourceRepository":"https://github.com/idealo/image-quality-assessment",
+                "sourceRevision":SOURCE,"sourcePath":"models/MobileNet/weights_mobilenet_aesthetic_0.07.hdf5",
+                "converter":"teststrip-nima-keras216-canonical-v1","buildRevision":source,"workflowRun":123,
+            }))
+            for target in ("linux-x86_64", "macos-arm64"):
+                stage = root / target
+                autobuild.stage_payload(ROOT, bins, stage, target, source, nima_data=data)
+                self.assertFalse(list(stage.rglob("model.onnx")))
+                # The optional model adds only its legal/provenance trio;
+                # neither the current Cormorant licence nor any ordinary file is lost.
+                normal_root = {"README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE",
+                               "ATTRIBUTION.md", "OFL-Inter.txt", "OFL-NotoSerif.txt",
+                               "OFL-CormorantGaramond.txt", "ICON-LICENSE.txt", "ALPHA.txt",
+                               "BUILD-SOURCE.txt"}
+                model_root = normal_root | set(autobuild.NIMA_LEGAL)
+                if target == "linux-x86_64":
+                    self.assertEqual({p.name for p in stage.iterdir()}, model_root | {"teststrip", "teststrip-cli"})
+                else:
+                    self.assertEqual({p.name for p in stage.iterdir()}, model_root | {"Teststrip.app"})
+                    licenses = stage / "Teststrip.app/Contents/Resources/Licenses"
+                    self.assertEqual({p.name for p in licenses.iterdir()}, model_root)
+                for name in autobuild.NIMA_LEGAL:
+                    self.assertTrue((stage / name).is_file())
+                    if target == "macos-arm64":
+                        self.assertTrue((stage / "Teststrip.app/Contents/Resources/Licenses" / name).is_file())
+                self.assertIn("disabled until licence-acknowledged Enable", (stage / "ALPHA.txt").read_text())
+            with self.assertRaises(ValueError):
+                autobuild.stage_payload(ROOT, bins, root/"cli", "linux-x86_64", source, cli_only=True, nima_data=data)
+
+    def test_embedded_native_smoke_requires_actual_proof_from_both_executables(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from nima_pack.proof_gate import ID, RAW_BYTES, CASES
+        import json
+        proof = {"model_id":ID,"model_bytes":RAW_BYTES,"preprocess_revision":1,"count":4,
+                 "rows":[{"name":n,"logit_max_error":0.00001,"distribution_max_error":0.000001,
+                          "mean_error":0.00001,"dispersion_error":0.00001} for n in CASES]}
+        # Pure command routing test, not evidence of a real model.
+        app, cli = Path("/fixture/teststrip"), Path("/fixture/teststrip-cli")
+        def reply(exe, flag, **kw):
+            return SimpleNamespace(stdout=json.dumps(proof) if flag=="--aesthetic-self-test" else "0.24.0 help")
+        with patch.object(autobuild, "run", side_effect=reply) as run:
+            autobuild.smoke(app, cli, "linux-x86_64", "0.24.0", embedded_nima=True)
+            self.assertEqual([c.args for c in run.call_args_list if c.args[-1]=="--aesthetic-self-test"],
+                             [(app,"--aesthetic-self-test"),(cli,"--aesthetic-self-test")])
+        proof["rows"][0]["logit_max_error"] = 0.2
+        with patch.object(autobuild, "run", side_effect=reply), self.assertRaises(ValueError):
+            autobuild.smoke(app, cli, "linux-x86_64", "0.24.0", embedded_nima=True)

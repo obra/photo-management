@@ -615,6 +615,147 @@ mod tests {
     }
 
     #[test]
+    fn archive_repair_foreground_is_exact_and_requires_return_from_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = picture_in(&dir.path().join("old"), 10);
+        let other = picture_in(&dir.path().join("other"), 20);
+        let new = dir.path().join("candidate.png").to_string_lossy().into_owned();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir.path().join("library"), false).unwrap();
+        let original = session.execute("library.import", &json!({"paths":[old,other],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
+        let copy = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap();
+        let independent =
+            session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"independent path"})).unwrap()["ids"][0].as_u64().unwrap();
+        session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
+        session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let mut h = Headless::new(LightcraftApp::new(session, Default::default()), [1440.0, 900.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("archive.open", json!({})).unwrap();
+        assert!(h.settle(SETTLE));
+        let before = h.app.session.selection.clone();
+        assert!(h.app.run("photo.locateGroup", json!({"id":original,"path":new})).is_err());
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::Archive)));
+        assert_eq!(source(&h.app, original), old);
+        assert_eq!(source(&h.app, copy), old);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
+        assert!(h.app.ui.dialog.is_none());
+        assert_eq!(h.app.session.selection, before);
+
+        // Explicit deliberate exact-ID route, never the active unrelated photo.
+        h.app.run("photo.locateGroup", json!({"id":original,"path":new})).unwrap();
+        assert!(h.settle(SETTLE));
+        let Some(Dialog::RelinkGroup { review, selected, .. }) = &h.app.ui.dialog else { panic!("missing actual repair") };
+        assert_eq!(review["reviewedId"], original);
+        assert_eq!(review["oldPath"], old);
+        assert_eq!(review["path"], new);
+        assert_eq!(review["identityVerified"], false);
+        assert!(selected.is_empty());
+        let geometry = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+        let screen = h.view.ctx.content_rect();
+        let foreground = geometry(&h, "dialog:window");
+        assert!(screen.contains_rect(foreground));
+        assert!(foreground.width() >= screen.width() * 0.95);
+        let left = geometry(&h, "repair:oldCard");
+        let right = geometry(&h, "repair:candidateCard");
+        let rows = geometry(&h, "repair:rows");
+        let confirm = geometry(&h, "button:dialogOk");
+        assert!(left.is_positive() && right.is_positive() && left.right() <= right.left());
+        assert!(left.top() < rows.top() && right.top() < rows.top());
+        assert!(rows.bottom() <= confirm.top());
+        assert!(h.painted_text().iter().any(|t| t.contains("Candidate image not inspected")));
+        assert!(h.painted_text().iter().any(|t| t.contains("Identity was not verified")));
+        assert!(h.painted_text().iter().any(|t| t == "2 unchanged"));
+        assert!(crate::control::widget_rect(&h.app, &format!("check:relinkGroup:{independent}")).is_none());
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("check:relinkGroup:{copy}")}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
+        assert!(h.painted_text().iter().any(|t| t == "1 unchanged"));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogOk"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, original), old);
+        assert_eq!(source(&h.app, copy), new);
+        assert_eq!(source(&h.app, independent), other);
+        assert!(std::path::Path::new(&new).is_file() && !std::path::Path::new(&old).exists());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(source(&h.app, copy), old);
+        assert_eq!(source(&h.app, independent), other);
+    }
+
+    #[test]
+    fn archive_repair_cached_catalog_render_must_be_the_exact_reviewed_record() {
+        use lightcraft_catalog::PhotoId;
+        let dir = tempfile::tempdir().unwrap();
+        let old = picture_in(&dir.path().join("old"), 10);
+        let other = picture_in(&dir.path().join("other"), 20);
+        let new = dir.path().join("candidate.png").to_string_lossy().into_owned();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.execute("library.import", &json!({"paths":[old,other],"mode":"add"})).unwrap();
+        let id = session.active().unwrap();
+        let old = session.catalog.photo(id).unwrap().library_file().unwrap().to_owned();
+        let mut h = Headless::new(LightcraftApp::new(session, Default::default()), [1440.0, 900.0], 1.0);
+        h.app.run("lens.grid", json!({})).unwrap();
+        assert!(h.step_until(SETTLE, |h| h.app.session.catalog.photo(id).is_some_and(|p| h.app.renderer.thumb_of_current(p).is_some())));
+        let expected = h.app.renderer.thumb_of_current(h.app.session.catalog.photo(id).unwrap()).unwrap().id();
+        std::fs::rename(&old, &new).unwrap();
+        h.app.run("photo.locateGroup", json!({"id":id.0,"path":new})).unwrap();
+        // Immediately inspect the actual resident render: the preview helper
+        // is read-only and never schedules a candidate or source render.
+        let Some(Dialog::RelinkGroup { library, review, .. }) = &h.app.ui.dialog else { panic!("review missing") };
+        let review = review.clone();
+        let library = *library;
+        let lookup = crate::dialogs::relink_group::cached_reviewed_thumb;
+        assert_eq!(lookup(&h.app, library, &review).map(|t| t.id()), Some(expected));
+        let wrong_id = h.app.session.catalog.photos().find(|p| p.id != id).unwrap().id;
+        let mut invalid = review.clone();
+        invalid["reviewedId"] = json!(wrong_id.0);
+        assert!(lookup(&h.app, library, &invalid).is_none());
+        invalid = review.clone();
+        invalid["oldPath"] = json!(new);
+        assert!(lookup(&h.app, library, &invalid).is_none());
+        assert!(lookup(&h.app, library.wrapping_add(1), &review).is_none());
+        assert!(lookup(&h.app, library, &json!({"reviewedId":PhotoId(u64::MAX).0,"oldPath":old})).is_none());
+        // The real picker/plan stays unapplied; showing a cached picture never
+        // becomes evidence that a candidate is identical.
+        assert_eq!(review["identityVerified"], false);
+        assert_eq!(source(&h.app, id.0), old);
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        h.request("ui.dialog.cancel", json!({}), SETTLE);
+        assert_eq!(source(&h.app, id.0), old);
+    }
+
+    #[test]
+    fn archive_repair_compact_review_keeps_real_controls_and_exact_empty_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = picture_in(&dir.path().join("old"), 10);
+        let new = dir.path().join("candidate.png").to_string_lossy().into_owned();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.execute("library.import", &json!({"paths":[old],"mode":"add"})).unwrap();
+        let id = session.active().unwrap().0;
+        std::fs::rename(&old, &new).unwrap();
+        let mut h = Headless::new(LightcraftApp::new(session, Default::default()), [600.0, 400.0], 1.5);
+        h.view.ctx.enable_accesskit();
+        h.app.run("photo.locateGroup", json!({"id":id,"path":new})).unwrap();
+        assert!(h.settle(SETTLE));
+        let rect = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id).unwrap_or_else(|| panic!("missing {id}"));
+        let ok = rect(&h, "button:dialogOk");
+        let cancel = rect(&h, "button:dialogCancel");
+        let rows = rect(&h, "repair:rows");
+        let comparison = rect(&h, "repair:comparison");
+        assert!(h.view.ctx.content_rect().contains_rect(ok) && h.view.ctx.content_rect().contains_rect(cancel));
+        assert!(comparison.is_positive() && comparison.bottom() <= rows.top() && rows.bottom() <= ok.top());
+        assert!(rows.height() >= 30.0, "comparison must leave room for actual records: {rows:?}");
+        let check = format!("check:relinkGroup:{id}");
+        let hit = crate::control::widget_hit(&h.app, &check).unwrap();
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
+        assert_eq!(h.request("ui.dialog.confirm", json!({}), SETTLE)["ok"], false);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":check}), SETTLE)["ok"], true);
+        assert!(h.step_until(SETTLE, |h| h.painted_text().iter().any(|t| t == "1 record selected")));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:dialogCancel"}), SETTLE)["ok"], true);
+        assert_eq!(source(&h.app, id), old);
+        assert!(std::path::Path::new(&new).is_file());
+    }
+
+    #[test]
     fn shared_missing_file_review_scrolls_to_last_record_without_losing_footer() {
         let dir = tempfile::tempdir().unwrap();
         let long = dir.path().join("長い写真フォルダー-".repeat(7)).join("旅行の写真-".repeat(12));

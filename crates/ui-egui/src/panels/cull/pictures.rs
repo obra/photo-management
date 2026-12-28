@@ -340,6 +340,105 @@ fn finish_tile(app: &mut LightcraftApp, ui: &Ui, id: u64, area: Rect, zoom: bool
     // A clipped or discarded pass is not a board observation.
     ready && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && pic.as_ref().is_some_and(|p| shown(app, PhotoId(id), p))
 }
+/// Exact rendered A/B pixels, not a placeholder or fabricated "100%".
+/// Both panes are prepared before calculating the common normalized window,
+/// so a retained decision pack and a newly finished detail pack never give
+/// the two views different positions.
+pub(super) fn comparison_prepare(app: &mut LightcraftApp, ui: &Ui, id: u64, zoom: bool) -> Option<Painted> {
+    let target = edge(app, PhotoId(id), zoom);
+    current(app, ui.ctx(), PhotoId(id), target)
+}
+
+fn region_at(center: Pos2, span: egui::Vec2) -> Rect {
+    let center = pos2(center.x.clamp(span.x / 2.0, 1.0 - span.x / 2.0), center.y.clamp(span.y / 2.0, 1.0 - span.y / 2.0));
+    Rect::from_center_size(center, span)
+}
+
+/// Shared UV coordinates mean the same fractional image position, not an
+/// assertion of geometric registration or equal source resolution. Use the
+/// larger required extent so neither decision picture is magnified beyond
+/// its available preview pixels in Inspect Detail mode.
+pub(super) fn comparison_window(ui: &Ui, pics: [Option<&Painted>; 2], area: Rect, zoom: bool, center: Pos2) -> Rect {
+    let full = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    if !zoom {
+        return full;
+    }
+    let span = pics.into_iter().flatten().filter(|p| p.decision_ready()).fold(egui::Vec2::ZERO, |span, p| {
+        let native = vec2(p.key.width.max(1) as f32, p.key.height.max(1) as f32) / ui.ctx().pixels_per_point();
+        span.max(vec2((area.width() / native.x).min(1.0), (area.height() / native.y).min(1.0)))
+    });
+    if span.x <= 0.0 || span.y <= 0.0 { full } else { region_at(center, span) }
+}
+
+/// Same fractional region in each rendered photograph. Crop footage remains
+/// at the original texture aspect, letterboxed for unlike source ratios.
+pub(super) fn comparison_region(pics: [Option<&Painted>; 2], center: Pos2) -> Rect {
+    let aspect = pics.into_iter().flatten().find(|p| p.decision_ready()).map_or(1.0, |p| p.key.width.max(1) as f32 / p.key.height.max(1) as f32);
+    // A square crop on the first real image, and the same exact fractional
+    // window (not a stretched square) in the other if its aspect differs.
+    region_at(center, vec2(0.24_f32.min(0.24 / aspect), 0.24_f32.min(0.24 * aspect)))
+}
+
+pub(super) struct ComparisonPaint {
+    pub(super) stamp: Option<Hash128>,
+    pub(super) fitted: Rect,
+    pub(super) uv: Rect,
+}
+
+fn comparison_fit(ui: &Ui, pic: &Painted, area: Rect, uv: Rect, limit_native: bool) -> Rect {
+    let source = vec2(pic.key.width.max(1) as f32 * uv.width(), pic.key.height.max(1) as f32 * uv.height());
+    let fitted = fit(area, source.x / source.y);
+    let scale = if limit_native {
+        let native = source / ui.ctx().pixels_per_point();
+        (native.x / fitted.width()).min(native.y / fitted.height()).min(1.0)
+    } else {
+        1.0
+    };
+    Rect::from_center_size(area.center(), fitted.size() * scale)
+}
+
+pub(super) fn comparison_image(
+    app: &mut LightcraftApp,
+    ui: &mut Ui,
+    id: u64,
+    area: Rect,
+    zoom: bool,
+    uv: Rect,
+    pic: Option<&Painted>,
+) -> Option<ComparisonPaint> {
+    let Some(pic) = pic else {
+        ui.painter().rect_filled(area, 6.0, Tokens::get(ui.ctx()).skeleton);
+        label(ui, area.center(), tr("Rendering picture…"));
+        return None;
+    };
+    let fitted = comparison_fit(ui, pic, area, uv, zoom);
+    let tint = if pic.decision_ready() { Color32::WHITE } else { Color32::from_gray(128) };
+    ui.painter().image(pic.tex.id(), fitted, uv, tint);
+    if !pic.decision_ready() {
+        label(ui, area.center(), tr("Rendering picture…"));
+    } else if zoom
+        && pic.key.quality < 2
+        && app.session.catalog.photo(PhotoId(id)).is_some_and(|p| p.width.max(p.height) as usize > pic.key.width.max(pic.key.height))
+    {
+        label(ui, area.left_bottom() - vec2(-85.0, 14.0), tr("Loading full detail…"));
+    }
+    let ready = pic.decision_ready() && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && shown(app, PhotoId(id), pic);
+    if !ui.ctx().will_discard() && ui.clip_rect().contains_rect(fitted) {
+        crate::widgets::register_geometry(ui.ctx(), format!("cull:ab-image:{id}"), fitted);
+    }
+    Some(ComparisonPaint { stamp: ready.then_some(pic.key.stamp), fitted, uv })
+}
+
+/// Reuse the exact decision-quality texture already painted in the pane;
+/// never request a separate crop decode, mark a photo seen, or rank it.
+pub(super) fn comparison_excerpt(ui: &Ui, id: u64, area: Rect, uv: Rect, pic: Option<&Painted>) {
+    let Some(pic) = pic.filter(|p| p.decision_ready()) else { return };
+    let fitted = comparison_fit(ui, pic, area, uv, false);
+    ui.painter().image(pic.tex.id(), fitted, uv, Color32::WHITE);
+    if !ui.ctx().will_discard() && ui.clip_rect().contains_rect(fitted) {
+        crate::widgets::register_geometry(ui.ctx(), format!("cull:ab-region:{id}"), fitted);
+    }
+}
 pub(super) fn board_image(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: Rect) -> bool {
     tile(app, ui, id, area, false)
 }
@@ -443,7 +542,7 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
         let a = if s.frames.iter().any(|f| f.id == a) { a } else { s.target.photo };
         app.cull_view.champion = Some(a);
         let b = if s.target.photo != a { s.target.photo } else { s.frames.iter().find(|f| f.id != a).map_or(a, |f| f.id) };
-        vec![a, b]
+        if a == b { vec![a] } else { vec![a, b] }
     } else {
         let start = s.frames.iter().position(|f| f.id == s.target.photo).unwrap_or_default().saturating_sub(3);
         s.frames.iter().skip(start).take(8).map(|f| f.id).collect()
@@ -476,15 +575,18 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
     ready
 }
 pub(super) fn ab_keep(app: &mut LightcraftApp, left: bool) {
-    let Some(s) = super::snapshot(app) else { return };
-    let a = app.cull_view.champion.filter(|id| s.frames.iter().any(|f| f.id == *id)).unwrap_or(s.target.photo);
-    let b = if s.target.photo != a { s.target.photo } else { s.frames.iter().find(|f| f.id != a).map_or(a, |f| f.id) };
-    let id = if left { a } else { b };
-    if app.cull_view.displayed != Some(s.target) || !app.cull_view.displayed_ready || !app.session.cull_seen_decision(PhotoId(id)) {
-        app.cull_view.message = Some(tr("Wait for the comparison picture").into());
+    let Some((id, plan)) = super::ab::keep_choice(app, left) else {
+        app.cull_view.message = Some(tr("Wait for the exact comparison picture and group scope").into());
         return;
-    }
-    let p = contextual(app, if left { json!({"left":id,"requireDecisionQuality":true}) } else { json!({"right":id,"requireDecisionQuality":true}) });
+    };
+    let p = contextual(
+        app,
+        if left {
+            json!({"left":id,"requireDecisionQuality":true,"expectedPlan":plan})
+        } else {
+            json!({"right":id,"requireDecisionQuality":true,"expectedPlan":plan})
+        },
+    );
     if command(app, "cull.keep", p).is_some() {
         app.cull_view.champion = Some(id);
     }

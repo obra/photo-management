@@ -470,6 +470,8 @@ fn show_content(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     egui::ScrollArea::vertical().id_salt("cull-reads-panel").auto_shrink([false, false]).show(ui, |ui| {
         exposure_files(app, ui, id);
         whole_photo(ui, s, &read, verdict.as_ref(), frame, frame_index);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::aesthetics::show(app, ui, id, "cull:meter:aesthetics");
         ui.add_space(8.0);
         section(ui, "Faces", (n > 0).then(|| format!("{n} {}", tr("faces"))));
         if n == 0 {

@@ -52,14 +52,22 @@ fn toggle(app: &mut LightcraftApp, id: &str) -> bool {
     match id {
         "cullView.zoom" => {
             app.cull_view.zoom = !app.cull_view.zoom;
+            if app.cull_view.mode == Mode::AB {
+                super::ab::retire(app);
+            }
         }
         "cullView.nextFace" => reads::next_face(app),
         "cullView.details" => {
             app.cull_view.details = !app.cull_view.details;
         }
         "cullView.reads" => {
-            app.cull_view.reads = !app.cull_view.reads;
-            app.cull_view.reads_explicit = true;
+            if app.cull_view.mode == Mode::AB && super::snapshot(app).is_some_and(|s| super::ab::pair(app, &s).is_some()) {
+                app.cull_view.ab.reads = !app.cull_view.ab.reads;
+                super::ab::retire(app);
+            } else {
+                app.cull_view.reads = !app.cull_view.reads;
+                app.cull_view.reads_explicit = true;
+            }
         }
         "cullView.backgroundFaces" => {
             app.cull_view.background_faces = !app.cull_view.background_faces;
@@ -220,6 +228,24 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
     if app.cull_view.mode == Mode::Board {
         super::board::revoke_for_input(app, ctx, &events);
     }
+    // AB's real native controls own Enter/Space when focused, or when a
+    // pointer/AX gesture resolves in this same batch. The global group
+    // shortcut must not run before the actual selected button's click.
+    let ab_pointer = app.cull_view.mode == Mode::AB
+        && (ctx.input(|i| i.pointer.primary_down())
+            || events.iter().any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, .. })));
+    let ab_native_focus = app.cull_view.mode == Mode::AB
+        && (ctx.memory(|m| m.focused().is_some())
+            || events.iter().any(|event| {
+                if matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, .. }) {
+                    return true;
+                }
+                matches!(event, egui::Event::AccessKitActionRequest(request)
+                if matches!(request.action, egui::accesskit::Action::Focus | egui::accesskit::Action::Click))
+            }));
+    if app.cull_view.mode == Mode::AB {
+        super::ab::revoke_for_input(app, ctx);
+    }
     let escape = |event: &egui::Event| matches!(event, egui::Event::Key { key: Key::Escape, pressed: true, .. });
     if popup || spent {
         events.retain(|event| !escape(event));
@@ -281,6 +307,14 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
                 };
                 if let Some(id) = id {
                     if (board_pointer || board_native_focus) && app.cull_view.mode == Mode::Board && id == "cullView.start" {
+                        continue;
+                    }
+                    if app.cull_view.mode == Mode::AB
+                        && (ab_pointer || ab_native_focus)
+                        && (matches!(key, Key::Enter | Key::Space) || matches!(id, "cullView.start" | "cullView.skip"))
+                    {
+                        // Leave the native event for its focused widget; do
+                        // not globally Keep or Skip before the actual click.
                         continue;
                     }
                     if repeat && !matches!(id, "cullView.nextStop" | "cullView.previousStop" | "cullView.nextFrame" | "cullView.previousFrame") {

@@ -81,6 +81,8 @@ winapi-util = { workspace = true }
 craft-fonts-build = { workspace = true }
 
 [features]
+# Explicit optional pinned-model CI flavor, never a default feature.
+embedded-aesthetics-v1 = ["lightcraft-faces/embedded-aesthetics-v1"]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
 sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]

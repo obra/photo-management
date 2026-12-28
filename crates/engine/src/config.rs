@@ -224,6 +224,11 @@ pub fn default_face_models_dir() -> Option<PathBuf> {
     std::env::var_os("LIGHTCRAFT_FACE_MODELS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| config_dir().map(|d| d.join("models")))
 }
 
+/// Fixed host folder for an optional accepted local aesthetic model pack.
+pub fn default_aesthetic_models_dir() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("aesthetic-models"))
+}
+
 /// Where opt-in denoise models are kept: `$LIGHTCRAFT_DENOISE_MODELS` if set, else `<config>/denoise-models`.
 pub fn default_denoise_models_dir() -> Option<PathBuf> {
     std::env::var_os("LIGHTCRAFT_DENOISE_MODELS")

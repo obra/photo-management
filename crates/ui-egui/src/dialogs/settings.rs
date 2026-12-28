@@ -65,6 +65,8 @@ pub const TABS: &[(&str, &str)] = &[
     ("slideshow", "Slideshow"),
     ("map", "Map"),
     ("faces", "Faces"),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ("aesthetics", "Aesthetics"),
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
     ("agents", "AI Agents"),
@@ -86,6 +88,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        "aesthetics" => crate::panels::aesthetics::settings_tab(app, ui, &t),
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
         "agents" => agents_tab(app, ui, &t),

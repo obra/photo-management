@@ -258,7 +258,7 @@ pub(crate) fn prepare(app: &LightcraftApp, ui: &mut egui::Ui) {
 fn dialog_width(dlg: &Dialog) -> f32 {
     match dlg {
         Dialog::Archive => 760.0,
-        Dialog::RelinkGroup { .. } => 580.0,
+        Dialog::RelinkGroup { .. } => 1380.0,
         Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
         Dialog::SmartRules { .. } => 680.0,
         Dialog::AllMetadata { .. } => 620.0,
@@ -508,6 +508,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     let screen = ctx.content_rect();
     let title_bar = title_bar_band(app);
     let title = dialog_title(app, &dlg);
+    // Archive and explicit shared-path repair occupy the foreground while
+    // retaining the existing modal authority and SDK confirmation footer.
+    let foreground = matches!(dlg, Dialog::Archive | Dialog::RelinkGroup { .. }).then(|| below_title_bar(screen, title_bar));
     // The import review can be resized (its photo grid takes the room).
     let import = matches!(dlg, Dialog::Import { .. });
     // The Print dialog sizes itself to the window and scrolls its settings column on its own.
@@ -614,9 +617,10 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     );
     // The app dims the window under the dialog itself ("dialog-dim" above), leaving the integrated title bar lit like a
     // macOS sheet: the framework's own scrim would dim the bar too.
-    dialog = dialog
-        .backdrop(craft::ui::runtime::overlay::Backdrop::None)
-        .overlay(|overlay| overlay.fit(craft::ui::contract::overlay::OverlayFit::ContentCapped(share)));
+    dialog = dialog.backdrop(craft::ui::runtime::overlay::Backdrop::None).overlay(|overlay| match foreground {
+        Some(rect) => overlay.placed(rect).movable(false).body_scroll(false),
+        None => overlay.fit(craft::ui::contract::overlay::OverlayFit::ContentCapped(share)),
+    });
     // Return presses OK in a dialog without a text field of its own (Lightroom's default button); a dialog with a
     // field confirms from the field.
     dialog = dialog.close_on_enter(return_confirms(&dlg));
@@ -639,12 +643,14 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         Vec::new()
     };
     let output = dialog
-        .show(host, |ui, _| {
+        .show(host, |ui, body_cx| {
+            let body_clip = foreground.map_or(ui.clip_rect(), |_| body_cx.rect.intersect(ui.clip_rect()));
+            let body_max = foreground.map_or(body_max, |_| body_clip.height().max(1.0));
             let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
             if real {
                 shown_layer.set(Some(ui.layer_id()));
                 // The body's visible part, between the title and the footer.
-                crate::widgets::register_geometry(ui.ctx(), "dialog:body", ui.clip_rect());
+                crate::widgets::register_geometry(ui.ctx(), "dialog:body", body_clip);
             }
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
@@ -654,13 +660,18 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 let window_h = ctx.data(|d| d.get_temp::<f32>(id.with("window-height"))).unwrap_or(crate::import::DIALOG_SIZE[1]);
                 let room = (window_h - chrome).min(body_max).max(DIALOG_MIN_BODY);
                 crate::import::note_body_room(ui, room);
+            } else if foreground.is_some() {
+                ui.set_clip_rect(body_clip);
+                ui.set_max_width(body_clip.width().max(1.0));
             } else {
                 ui.set_min_width(width);
                 ui.set_max_width(max_width);
             }
             ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             // (the import review and Print size their own lists to the dialog)
-            fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
+            fit_lists(ui, !import && !print && foreground.is_none(), body_max, |ui| {
+                dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg)
+            });
             if import {
                 crate::import::note_dialog_bottom(ui);
             }
@@ -879,7 +890,7 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
 fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
     match dlg {
         Dialog::Archive => "Archive",
-        Dialog::RelinkGroup { .. } => "Review Shared Missing File",
+        Dialog::RelinkGroup { .. } => "Relink a missing photo",
         Dialog::TextPrompt { title, .. } => title.as_str(),
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
         Dialog::NewAlbum { .. } => "Create Album",
@@ -1022,6 +1033,11 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
     match dlg {
         // worded with a count or by the SAM state: `ok_label` builds them
         Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } | Dialog::RelinkGroup { .. } => "",
+        Dialog::Archive => match app.ui.workstation() {
+            crate::state::Workstation::Library => "Return to Library",
+            crate::state::Workstation::Review => "Return to Review",
+            crate::state::Workstation::Develop => "Return to Develop",
+        },
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
         Dialog::SlideshowExport { .. } => "Export…",
@@ -1070,8 +1086,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
         Dialog::RenamePerson { .. } => "Rename",
         // the dialogs that only show something, or a model file that can't be used
-        Dialog::Archive
-        | Dialog::About
+        Dialog::About
         | Dialog::Shortcuts
         | Dialog::Settings { .. }
         | Dialog::SystemInfo { .. }

@@ -16,6 +16,14 @@
 extern crate lightcraft_denoise_core as lightcraft_denoise;
 
 pub mod activity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod aesthetic_pack;
+#[cfg(not(target_arch = "wasm32"))]
+mod aesthetic_service;
+#[cfg(not(target_arch = "wasm32"))]
+pub use aesthetic_service::{AestheticStatus, embedded_aesthetic_available, embedded_aesthetic_self_test};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod aesthetic_work;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agent_settings;
 pub mod aidefringe;
@@ -758,6 +766,8 @@ pub struct Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
     pub(crate) survey: survey::Survey,
+    #[cfg(not(target_arch = "wasm32"))]
+    aesthetics: aesthetic_service::Service,
     /// Adding an archive in place (`ingest.start`), and the record of every import before.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) ingest: ingest::Ingest,
@@ -1081,6 +1091,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             survey: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            aesthetics: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ingest: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

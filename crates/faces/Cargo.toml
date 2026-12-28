@@ -9,6 +9,8 @@ description = "LightCraft faces (L1): bounded ONNX CPU inference, face-model man
 workspace = true
 
 [features]
+# Explicit optional pinned-model CI flavor, never a default feature.
+embedded-aesthetics-v1 = []
 default = []
 
 [dependencies]

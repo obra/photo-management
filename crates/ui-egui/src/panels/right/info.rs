@@ -109,6 +109,10 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             );
         }
         rating_and_label(app, ui, &p, &t, &body);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(member) = crate::panels::aesthetics::library_member(app, id) {
+            crate::panels::aesthetics::show(app, ui, member, "library:meter:aesthetics");
+        }
     });
     divider(ui);
     let data = info_data(app, Some(id));

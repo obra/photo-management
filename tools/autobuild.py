@@ -1,10 +1,12 @@
 """Stage and smoke-test an experimental native build; no signing keys or releases."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import struct
 import subprocess
 import tarfile
@@ -30,10 +32,46 @@ Some non-Latin text, notably Japanese/Chinese, may be missing glyphs.
 """
 
 
-def stage_payload(root, binaries, stage, target, source, *, cli_only=False):
+NIMA_LEGAL = ('LICENSE-APACHE-NIMA', 'NIMA-NOTICE.txt', 'NIMA-PROVENANCE.json')
+
+
+def stage_nima_legal(data, stage, source):
+    """Only approved generated legal/provenance metadata, never raw weights.
+    The model's own bytes are immutable in the executable and exercised by
+    native package smoke. No separate model path/import or digest here.
+    """
+    from nima_pack.proof_gate import check_provenance, RAW_BYTES
+    require_files = {*NIMA_LEGAL, "model.onnx"}
+    if not data.is_dir() or data.is_symlink() or {f.name for f in data.iterdir()} != require_files:
+        raise ValueError("Unexpected NIMA build data")
+    for name in require_files:
+        st = (data / name).lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Nonregular NIMA build data")
+        if name == "model.onnx":
+            if st.st_size != RAW_BYTES:
+                raise ValueError("Unexpected NIMA model length")
+        elif not 0 < st.st_size <= 32 << 10:
+            raise ValueError("Invalid NIMA legal/provenance file size")
+    p = json.loads((data / "NIMA-PROVENANCE.json").read_text(encoding="utf8"))
+    run = int(os.environ["GITHUB_RUN_ID"])
+    check_provenance(p, source, run)
+    license_text = (data / "LICENSE-APACHE-NIMA").read_text(encoding="utf8")
+    if not all(s in license_text for s in ("Apache License", "Version 2.0", "idealo internet GmbH")):
+        raise ValueError("Missing NIMA upstream licence")
+    notice = (data / "NIMA-NOTICE.txt").read_text(encoding="utf8")
+    if not all(s in notice for s in ("idealo", "AVA", "Apache", "disabled")):
+        raise ValueError("Missing NIMA attribution/training-rights notice")
+    for name in NIMA_LEGAL:
+        shutil.copy2(data / name, stage / name)
+
+
+def stage_payload(root, binaries, stage, target, source, *, cli_only=False, nima_data=None):
     """Create a fresh payload; keep exact upstream notice and licence texts."""
     if cli_only and target != "linux-x86_64":
         raise ValueError("CLI-only candidate proof is Linux x86-64 only")
+    if nima_data is not None and (cli_only or target not in ("linux-x86_64", "macos-arm64")):
+        raise ValueError("Embedded NIMA variant requires supported full native build")
     suffix = ".exe" if target.startswith("windows") else ""
     app_file = None if cli_only else binaries / ("teststrip" + suffix)
     cli_file = binaries / ("teststrip-cli" + suffix)
@@ -48,6 +86,9 @@ def stage_payload(root, binaries, stage, target, source, *, cli_only=False):
         shutil.copy2(root / src, stage / Path(src).name)
     shutil.copy2(root / "assets/app-icon/LICENSE.txt", stage / "ICON-LICENSE.txt")
     warn = WARN if not cli_only else WARN + "\nPre-merge CLI proof only; not a full desktop alpha package.\n"
+    if nima_data is not None:
+        stage_nima_legal(nima_data, stage, source)
+        warn += "\nThis explicit native variant includes the local NIMA model; disabled until licence-acknowledged Enable.\n"
     (stage / "ALPHA.txt").write_text(warn, encoding="utf-8")
     (stage / "BUILD-SOURCE.txt").write_text(f"{source}\n{target}\n", encoding="utf-8")
     if target.startswith("macos"):
@@ -128,7 +169,7 @@ def check_native(app, cli, target):
                 raise RuntimeError(result.stdout)
 
 
-def smoke(app, cli, target, version):
+def smoke(app, cli, target, version, *, embedded_nima=False):
     with tempfile.TemporaryDirectory(prefix="teststrip-alpha-smoke-") as home:
         env = dict(os.environ)
         env.update(HOME=home, USERPROFILE=home, APPDATA=home, LOCALAPPDATA=home,
@@ -145,6 +186,13 @@ def smoke(app, cli, target, version):
                     raise RuntimeError("unexpected version")
                 if flag == "--help" and not out.stdout.strip():
                     raise RuntimeError("empty help")
+            if embedded_nima:
+                # This exercises the actual native packaged executable's
+                # immutable model, not a separate fixture or downloaded path.
+                from nima_pack.proof_gate import native_rows
+                out = run(exe, "--aesthetic-self-test", env=env, text=True, capture_output=True)
+                native_rows(json.loads(out.stdout))
+                print(out.stdout, end="")
 
 
 def archive_payload(stage, output, target):
@@ -168,6 +216,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--source", required=True)
     parser.add_argument("--cli-only", action="store_true", help="Linux pre-merge CLI candidate proof only")
+    parser.add_argument("--nima-data-dir", type=Path, help="Only explicit qualified embedded NIMA variant")
     args = parser.parse_args()
     if args.cli_only and args.target != "linux-x86_64":
         parser.error("--cli-only requires --target linux-x86_64")
@@ -176,13 +225,13 @@ def main():
         parser.error("--source must be a full Git commit ID")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     args.out.mkdir(parents=True, exist_ok=False)
-    kind = "candidate-cli" if args.cli_only else "alpha"
+    kind = "candidate-cli" if args.cli_only else "alpha-nima" if args.nima_data_dir is not None else "alpha"
     name = f"teststrip-{version}-{kind}-{args.target}"
     with tempfile.TemporaryDirectory(prefix="teststrip-alpha-stage-") as temp:
         stage = Path(temp) / name
-        app, cli = stage_payload(ROOT, args.binaries.resolve(), stage, args.target, args.source, cli_only=args.cli_only)
+        app, cli = stage_payload(ROOT, args.binaries.resolve(), stage, args.target, args.source, cli_only=args.cli_only, nima_data=args.nima_data_dir)
         check_native(app, cli, args.target)
-        smoke(app, cli, args.target, version)
+        smoke(app, cli, args.target, version, embedded_nima=args.nima_data_dir is not None)
         suffix = ".zip" if args.target.startswith("windows") else ".tar.gz"
         print(archive_payload(stage, args.out.resolve() / (name + suffix), args.target))
 

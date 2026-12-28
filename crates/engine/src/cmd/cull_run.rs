@@ -183,6 +183,15 @@ fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
     }
     Ok(key)
 }
+fn require_exact_plan(p: &Value, plan: &lightcraft_cull::run::Commit, cmd: &str) -> Result<()> {
+    if let Some(expected) = p.get("expectedPlan")
+        && serde_json::to_value(plan).ok().as_ref() != Some(expected)
+    {
+        return Err(bad(cmd, "the exact comparison group plan changed; review the displayed frames again"));
+    }
+    Ok(())
+}
+
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.commit";
     let chosen = staged(s, p, C)?;
@@ -191,6 +200,9 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     require_picture(s, p, chosen, C)?;
     s.cull_refresh_recommendations(3);
     let plan = s.cull_run.as_ref().and_then(|r| r.plan(&s.catalog)).ok_or_else(|| bad(C, "nothing to commit"))?;
+    // An explicit comparison receipt is rechecked after ending interaction
+    // and pumping the recommendation state, immediately before any flags.
+    require_exact_plan(p, &plan, C)?;
     let cursor = s.cull_cursor();
     let lesson = s.cull_lesson(&plan, observed);
     let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
@@ -231,6 +243,11 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "chosen frame is not in the shown stack"));
     }
     require_picture(s, p, key, C)?;
+    if p.get("expectedPlan").is_some() {
+        let plan =
+            s.cull_run.as_ref().and_then(|r| r.plan_for(&s.catalog, key)).ok_or_else(|| bad(C, "the exact comparison group plan is unavailable"))?;
+        require_exact_plan(p, &plan, C)?;
+    }
     if let Some(cull) = &mut s.cull_run {
         cull.run.go_to(key);
     }
@@ -778,8 +795,24 @@ pub fn specs() -> Vec<CommandSpec> {
         )),
         cmd!("cull.rate", "Rate photo", [], None, "{photo?,rating,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, rate),
         cmd!("cull.label", "Label photo", [], None, "{photo?,label,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, label),
-        cmd!("cull.keep", "Keep comparison frame", [], None, "{left?|right?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, keep),
-        cmd!("cull.commit", "Commit stack", [], None, "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false}", has_run, commit),
+        cmd!(
+            "cull.keep",
+            "Keep comparison frame",
+            [],
+            None,
+            "{left?|right?,run?,libraryGeneration?,requireDecisionQuality?:false,expectedPlan?}",
+            has_run,
+            keep
+        ),
+        cmd!(
+            "cull.commit",
+            "Commit stack",
+            [],
+            None,
+            "{photo?,run?,libraryGeneration?,requireDecisionQuality?:false,expectedPlan?}",
+            has_run,
+            commit
+        ),
         cmd!(query "cull.scope","What to show",[],None,"{scope?,fromStart?:false}",has_run,scope),
         cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?,observedOnly?}",has_run,option),
         cmd!(query "cull.board","Review board (legacy pages)",[],None,"{page?,rows?}",has_run,board),

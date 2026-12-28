@@ -790,6 +790,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             None => err("no dialog open"),
         },
         "ui.dialog.cancel" => {
+            if app.ui.dialog.is_some() {
+                crate::panels::cull::ab_host_boundary(app);
+            }
             if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
                 app.renderer.forget_imports();
                 app.review_listed = None;
@@ -810,12 +813,14 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             if let Err(e) = crate::headless::resized_viewport([w, h], native_scale, zoom) {
                 return err(e);
             }
+            crate::panels::cull::ab_host_boundary(app);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
             ok(Value::Null)
         }
         "ui.zoomFactor" => match f("factor") {
             // egui's interface scale (its keyboard shortcuts are off: Cmd+= / Cmd+- zoom the photo)
             Some(factor) if factor.is_finite() && (0.5..=3.0).contains(&factor) => {
+                crate::panels::cull::ab_host_boundary(app);
                 ctx.set_zoom_factor(factor as f32);
                 ok(Value::Null)
             }

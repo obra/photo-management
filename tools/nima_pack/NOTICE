@@ -1,0 +1,22 @@
+Teststrip optional local aesthetics model, canonical-v1
+Derived from idealo's published MobileNet aesthetic checkpoint:
+https://github.com/idealo/image-quality-assessment
+Revision: dceaf7c2d218bc6e80b21d6e147e3b56a21b7f31
+Path: models/MobileNet/weights_mobilenet_aesthetic_0.07.hdf5
+Copyright 2018 idealo internet GmbH; Apache License, Version 2.0.
+Original project authors/credits: Christopher Lennan, Hao Nguyen, Dat Tran.
+NIMA: Neural Image Assessment, Hossein Talebi and Peyman Milanfar.
+
+Teststrip changes: build-only HDF5 -> fixed NCHW ONNX conversion; Keras 2.1.6
+symmetric padding and batch-normalization semantics preserved; ten logits
+rather than softmax exported; finite ReLU6 represented by Relu/Sub operators;
+display-oriented RGB stretch/nearest 224x224 preprocessing. No author
+endorsement is implied. Upstream full license accompanies this notice
+separately from Teststrip's own dual-licensed code.
+
+Upstream describes AVA training and ImageNet transfer learning. Dataset
+training rights/commercial corpus clearance are not verified by this weight
+license. No AVA images, ratings, training data, metadata, or evaluation
+photographs are shipped. The model predicts aesthetic opinions on a 1-10
+scale, not a person's taste, confidence, technical quality or keeper decision.
+It stays disabled until explicitly enabled by the user. Inference is local.
