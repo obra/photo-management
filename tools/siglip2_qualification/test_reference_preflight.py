@@ -16,6 +16,19 @@ class Preflight(unittest.TestCase):
  def test_chat_template(self):
   t=dict(EXPECTED_TOK,chat_template='anything')
   with self.assertRaises(ValueError):validate_configs(EXPECTED_CONFIG,EXPECTED_PREP,t)
+ def test_publisher_chat_metadata_not_runtime_input(self):
+  from pathlib import Path
+  from reference_offline import PUBLISHED_CHAT_TEMPLATE, tokenizer_kwargs
+  t=dict(EXPECTED_TOK,chat_template=PUBLISHED_CHAT_TEMPLATE)
+  validate_configs(EXPECTED_CONFIG,EXPECTED_PREP,t)
+  for bad in [dict(t,chat_template=PUBLISHED_CHAT_TEMPLATE+'x'),dict(t,auto_map={'AutoTokenizer':'malicious'}),dict(t,tokenizer_file='/tmp/x')]:
+   with self.assertRaises(ValueError):validate_configs(EXPECTED_CONFIG,EXPECTED_PREP,bad)
+  kw=tokenizer_kwargs(Path('/approved'))
+  self.assertNotIn('chat_template',kw)
+  self.assertNotIn('auto_map',kw)
+  self.assertEqual(kw['model_input_names'],['input_ids'])
+  self.assertEqual(kw['tokenizer_file'],'/approved/tokenizer.json')
+  self.assertTrue(kw['add_eos_token']);self.assertFalse(kw['add_bos_token'])
  def test_inventory(self):
   validate_inventory({'a':[2,3],'b':[1]}, {'a':[2,3],'b':[1]})
   for observed in ({'a':[2,3]}, {'a':[2,3],'b':[2]}, {'a':[2,3],'b':[1],'x':[1]}):

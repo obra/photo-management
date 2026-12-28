@@ -111,4 +111,18 @@ class RunnerTests(unittest.TestCase):
                         ('100 100 Z\nmalformed\n',False)]:
    with patch('runner.subprocess.check_output',return_value=text):
     self.assertEqual(group_is_zombie_only(100),expected,text)
+ def test_mac_child_command_always_sandboxed(self):
+  from runner import mac_stage_command,MAC_PROFILE
+  c=mac_stage_command(['/usr/bin/true'])
+  self.assertEqual(c[:3],['/usr/bin/sandbox-exec','-p',MAC_PROFILE])
+  self.assertEqual(c[-2:],['mac-child','/usr/bin/true'])
+  self.assertIn('(deny network*)',c[2])
+ def test_reference_diagnostic_only_fixed_literals(self):
+  from runner import print_reference_phases
+  from contextlib import redirect_stdout
+  with tempfile.TemporaryDirectory() as t:
+   p=Path(t)/'r.log';p.write_text('reference_phase imports\nreference_phase preflight\nreference_phase private-unknown\nsecret\n')
+   out=io.StringIO()
+   with redirect_stdout(out):print_reference_phases(p)
+   self.assertEqual(out.getvalue(),'reference_phase imports\nreference_phase preflight\n')
 if __name__=='__main__':unittest.main()

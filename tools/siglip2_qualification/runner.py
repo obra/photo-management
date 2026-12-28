@@ -178,6 +178,15 @@ def assert_offline(plat):
    if e.errno in (errno.EPERM,errno.EACCES):return
    raise
   raise ValueError('Mac network bind not denied')
+MAC_PROFILE='(version 1)(allow default)(deny network*)'
+REFERENCE_PHASES={'imports','preflight','architecture','processor','inputs','weights','inference'}
+def mac_stage_command(cmd):
+ # Supervisor uses no network or model runtime; every workload exec is inside the same deny-network profile.
+ return ['/usr/bin/sandbox-exec','-p',MAC_PROFILE,sys.executable,str(Path(__file__).resolve()),'mac-child',*cmd]
+def print_reference_phases(path):
+ if not path.is_file() or path.stat().st_size>4*1024**2:return
+ for line in path.read_text(errors='replace').splitlines():
+  if line.startswith('reference_phase ') and line[16:] in REFERENCE_PHASES:print(line,flush=True)
 def numeric_native_log(path,tower):
  if path.stat().st_size>4*1024**2:raise ValueError('log bound')
  loads=[];items={}
@@ -194,8 +203,15 @@ def numeric_native_log(path,tower):
  return {'load_ms':loads[0],'per_row_infer_ms':[items[i] for i in range(count)]}
 def offline_proof(work,plat,binary,report_path):
  tools=Path(__file__).resolve().parent
+ print('proof host check',flush=True)
  host_check(work,plat)
- assert_offline(plat)
+ print('proof network boundary check',flush=True)
+ if plat=='macos-arm64':
+  # Prove the exact child invocation and profile before any model access.
+  r=run_stage('mac-boundary',mac_stage_command(['/usr/bin/true']),work,budget(plat),10)
+  if r['status']!='passed':raise ValueError('Mac stage boundary refused')
+ else:assert_offline(plat)
+ print('proof boundary passed',flush=True)
  result=bounded_json(report_path);result['status']='running';result['stage']='paired_offline';result['stages']=[]
  result['resource_limits']={'rss_bytes':budget(plat),'disk_free_bytes':3*GIB,'rss_poll_seconds':.1,'strict_stage_timeouts':True,'network':'runner namespace/profile boundary required; offline library flags additional'}
  py=sys.executable
@@ -211,7 +227,9 @@ def offline_proof(work,plat,binary,report_path):
                  (f'gate-{mode}',[py,str(tools/'native_fixture_bridge.py'),'assemble',str(scratch/'reference.npz'),str(im),str(tx),str(out)],60)])
  try:
   for name,cmd,secs in stages:
-   r=run_stage(name,cmd,work,budget(plat),secs);result['stages'].append(r)
+   print('proof starting',name,flush=True)
+   r=run_stage(name,mac_stage_command(cmd) if plat=='macos-arm64' else cmd,work,budget(plat),secs);result['stages'].append(r)
+   if name=='reference':print_reference_phases(work/'reference.log')
    if name=='reference' and r['status']=='passed':
     m=bounded_json(scratch/'reference-metadata.json')
     result['reference']={'runtime_versions':m['source']['runtime_versions'],'processor_classes':m['source']['processor_classes'],'official_special_ids':m['source']['official_special_ids'],'tensor_count':m['source']['tensor_count'],'image_count':8,'text_count':13,'timing':m['timing']}
@@ -231,6 +249,10 @@ def offline_proof(work,plat,binary,report_path):
   if result['status']=='running':result['status']='failed'
   save_report(result,report_path)
 def main():
+ if len(sys.argv)>1 and sys.argv[1]=='mac-child':
+  if platform.system()!='Darwin' or len(sys.argv)<3 or not os.path.isabs(sys.argv[2]):return 1
+  assert_offline('macos-arm64')
+  os.execv(sys.argv[2],sys.argv[2:])
  p=argparse.ArgumentParser();p.add_argument('mode',choices=['fetch','proof','boundary']);p.add_argument('--work',type=Path,required=True);p.add_argument('--platform',choices=['linux-x86_64','macos-arm64'],required=True);p.add_argument('--report',type=Path,required=True);p.add_argument('--binary',type=Path)
  a=p.parse_args()
  try:

@@ -223,7 +223,8 @@ jobs:
               sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- "${clean[@]}" "${args[@]}" ;;
             macos-arm64)
               command -v sandbox-exec
-              sandbox-exec -p '(version 1)(allow default)(deny network*)' "${clean[@]}" "${args[@]}" ;;
+              # Trusted supervisor only; each stage is sandboxed and rechecks network denial.
+              "${clean[@]}" "${args[@]}" ;;
           esac
       - name: Validate and export qualification report only
         id: validate_report

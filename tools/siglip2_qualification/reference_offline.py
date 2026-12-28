@@ -16,12 +16,25 @@ TEXTS=['a picture of a red square','A Picture Of A Red Square','blue and green s
 EXPECTED_CONFIG={"initializer_factor":1.0,"model_type":"siglip","text_config":{"model_type":"siglip_text_model","vocab_size":256000},"transformers_version":"4.49.0.dev0","vision_config":{"model_type":"siglip_vision_model"}}
 EXPECTED_PREP={"do_convert_rgb":None,"do_resize":True,"size":{"height":224,"width":224},"resample":2,"do_rescale":True,"rescale_factor":1/255,"do_normalize":True,"image_mean":[.5,.5,.5],"image_std":[.5,.5,.5],"image_processor_type":"SiglipImageProcessor"}
 EXPECTED_TOK={"tokenizer_class":"GemmaTokenizer","add_eos_token":True,"add_bos_token":False,"do_lower_case":True,"model_input_names":["input_ids"],"padding_side":"right","model_max_length":1000000000000000019884624838656}
+# Publisher's Gemma metadata happens to include this inert, unrelated chat template.
+# It is never passed to the runtime tokenizer, parsed as Jinja, or executed.
+PUBLISHED_CHAT_TEMPLATE = r"""{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') }}{% endif %}{% if (message['role'] == 'assistant') %}{% set role = 'model' %}{% else %}{% set role = message['role'] %}{% endif %}{{ '<start_of_turn>' + role + '\n' + message['content'] | trim + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}"""
+def tokenizer_kwargs(src):
+ # Explicit allowlist: no downloaded config kwargs or template are consumed.
+ return dict(tokenizer_file=str(src/'tokenizer.json'),vocab_file=str(src/'tokenizer.model'),
+             add_bos_token=False,add_eos_token=True,do_lower_case=True,padding_side='right',
+             model_input_names=['input_ids'],model_max_length=EXPECTED_TOK['model_max_length'],
+             additional_special_tokens=['<start_of_turn>','<end_of_turn>'],
+             unk_token='<unk>',bos_token='<bos>',eos_token='<eos>',pad_token='<pad>',
+             clean_up_tokenization_spaces=False)
+def phase(name):
+ print('reference_phase '+name,flush=True)
 def validate_configs(cfg,prep,tok):
  if cfg!=EXPECTED_CONFIG:raise ValueError('unexpected sparse model config')
  if any(key not in prep or prep[key]!=value for key,value in EXPECTED_PREP.items()):raise ValueError('unexpected image preprocessor')
  if set(prep)-set(EXPECTED_PREP)-{'processor_class'} or prep.get('processor_class','SiglipProcessor')!='SiglipProcessor':raise ValueError('unexpected processor fields')
  if any(key not in tok or tok[key]!=value for key,value in EXPECTED_TOK.items()):raise ValueError('unexpected tokenizer config')
- if set(tok)&{'auto_map','chat_template','chat_template_file','tokenizer_file','vocab_file','merges_file'} and any(tok.get(k) is not None for k in {'auto_map','chat_template','chat_template_file','tokenizer_file','vocab_file','merges_file'}):raise ValueError('unsupported tokenizer code/path/template')
+ if tok.get('chat_template') not in (None,PUBLISHED_CHAT_TEMPLATE) or any(tok.get(k) is not None for k in {'auto_map','chat_template_file','tokenizer_file','vocab_file','merges_file'}):raise ValueError('unsupported tokenizer code/path/template')
 def validate_inventory(observed,expected):
  if observed!=expected:raise ValueError('exact built-in model state_dict inventory mismatch')
 def no_duplicates(pairs):
@@ -89,11 +102,14 @@ def image_patterns():
 def model_inputs(src):
  # This guard is not a sandbox: enforce no-network at runner process/OS separately.
  os.environ['HF_HUB_OFFLINE']='1';os.environ['TRANSFORMERS_OFFLINE']='1';os.environ['HF_DATASETS_OFFLINE']='1';os.environ['TOKENIZERS_PARALLELISM']='false'
+ phase('imports')
  import torch,transformers,tokenizers,PIL
  from transformers import SiglipConfig,SiglipModel,SiglipImageProcessor,SiglipProcessor,GemmaTokenizerFast
  if transformers.__version__!='4.50.3':raise ValueError('reference source version mismatch')
  torch.set_num_threads(2);torch.set_num_interop_threads(1)
+ phase('preflight')
  manifest,observed=staged_files(src)
+ phase('architecture')
  c=SiglipConfig.from_dict(EXPECTED_CONFIG)
  for t in [c.text_config,c.vision_config]:
   if (t.hidden_size,t.intermediate_size,t.num_hidden_layers,t.num_attention_heads,t.hidden_act,t.layer_norm_eps,t.attention_dropout)!=(768,3072,12,12,'gelu_pytorch_tanh',1e-6,0.0):raise ValueError('architecture defaults disagree')
@@ -106,8 +122,9 @@ def model_inputs(src):
  del skeleton
  manifest['expanded_text_config']=c.text_config.to_dict();manifest['expanded_vision_config']=c.vision_config.to_dict()
  # Explicit built-in slow PIL image and fast Gemma tokenizer; no dynamic Auto class or template.
+ phase('processor')
  ip=SiglipImageProcessor.from_pretrained(str(src),local_files_only=True)
- tokenizer=GemmaTokenizerFast.from_pretrained(str(src),local_files_only=True)
+ tokenizer=GemmaTokenizerFast(**tokenizer_kwargs(src))
  processor=SiglipProcessor(image_processor=ip,tokenizer=tokenizer)
  if type(processor) is not SiglipProcessor or type(processor.image_processor) is not SiglipImageProcessor or type(processor.tokenizer) is not GemmaTokenizerFast:raise ValueError('processor class mismatch')
  actual_ids={k:getattr(tokenizer,k,None) for k in ['pad_token_id','eos_token_id','bos_token_id','unk_token_id']}
@@ -115,6 +132,7 @@ def model_inputs(src):
  manifest['official_special_ids']=actual_ids
  manifest['runtime_versions']={'transformers':transformers.__version__,'torch':torch.__version__,'tokenizers':tokenizers.__version__,'pillow':PIL.__version__,'numpy':np.__version__}
  manifest['processor_classes']={'processor':type(processor).__name__,'image':type(ip).__name__,'tokenizer':type(tokenizer).__name__}
+ phase('inputs')
  im=processor(images=image_patterns(),return_tensors='pt')
  tx=processor(text=TEXTS,padding='max_length',truncation=True,max_length=64,return_tensors='pt')
  # Confirm actual official path rather than assuming old CLIP or pilot tokenizer.
@@ -124,10 +142,12 @@ def model_inputs(src):
  ids=tx['input_ids'].cpu().long().contiguous()
  if tuple(pixels.shape)!=(8,3,224,224) or tuple(ids.shape)!=(len(TEXTS),64):raise ValueError('processor shape mismatch')
  if not torch.isfinite(pixels).all() or pixels.min()<-1.000001 or pixels.max()>1.000001 or ids.min()<0 or ids.max()>=256000:raise ValueError('processor numerical bounds')
+ phase('weights')
  model,load_info=SiglipModel.from_pretrained(str(src),config=c,local_files_only=True,trust_remote_code=False,use_safetensors=True,attn_implementation='eager',torch_dtype=torch.float32,output_loading_info=True)
  if any(load_info.get(k) for k in ['missing_keys','unexpected_keys','mismatched_keys','error_msgs']):raise ValueError('checkpoint load incomplete')
  model=model.cpu().eval()
  if not isinstance(model,SiglipModel):raise ValueError('not built-in SiglipModel')
+ phase('inference')
  return torch,model,pixels,ids,manifest
 def reference(src,out):
  start=time.monotonic()
