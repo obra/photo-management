@@ -3121,12 +3121,16 @@ fn the_selection_bar_spans_the_row() {
 }
 
 fn assert_sidebar_selection_paint(h: &Headless, bar: egui::Rect) {
-    let tint = crate::theme::ShellPalette::current(&h.view.ctx).selected;
+    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
+    // A clicked row can retain the SDK's keyboard lead when the pointer leaves.
+    // LEAD | SELECTED paints the scoped selected-hover color, even without mouse hover.
+    let selected_lead = palette.selected.lerp_to_gamma(palette.active, 0.04);
     let left = bar.left_center() + egui::vec2(4.0, 0.0);
     let right = bar.right_center() - egui::vec2(4.0, 0.0);
     assert!(
         h.view.painted_shapes().iter().any(|shape| matches!(shape,
-            egui::epaint::Shape::Rect(rect) if rect.fill == tint && rect.rect.contains(left) && rect.rect.contains(right)
+            egui::epaint::Shape::Rect(rect)
+                if (rect.fill == palette.selected || rect.fill == selected_lead) && rect.rect.contains(left) && rect.rect.contains(right)
         )),
         "actual selected fill must reach both sides of the visible row {bar:?}"
     );

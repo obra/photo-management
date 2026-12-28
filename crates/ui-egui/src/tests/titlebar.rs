@@ -133,12 +133,18 @@ fn without_the_integrated_title_bar_the_bar_is_not_a_window_handle() {
 // Search and filter remain independently usable as the titlebar reserve changes.
 #[test]
 fn search_and_filter_remain_usable_across_fullscreen() {
-    // `integrated` opens Detail/Develop, not the Library. Keep the original
-    // Develop scenario and exercise the compact and wide Library through its
-    // real workspace button. A wide Develop must still have its own filter.
+    // Both Develop and Library are entered through their actual workspace
+    // buttons. Width alone does not choose the presentation.
     for (width, library) in [(1200, false), (1440, false), (1200, true), (1440, true)] {
         fullscreen_search_and_filter(width, library);
     }
+}
+
+fn direct_fullscreen_filter(h: &Headless, expected: &str) -> egui::Rect {
+    let direct: Vec<_> = h.app.widgets.iter().filter(|(id, _)| matches!(id.as_str(), "icon:filter" | "grid:filters")).collect();
+    assert_eq!(direct.len(), 1, "one real direct Filter in {:?}, fullscreen={}: {direct:?}", h.app.ui.workstation(), h.app.window_is_fullscreen);
+    assert_eq!(direct[0].0, expected, "Filter must belong to the expected presentation");
+    direct[0].1
 }
 
 fn fullscreen_search_and_filter(width: u32, library: bool) {
@@ -146,14 +152,22 @@ fn fullscreen_search_and_filter(width: u32, library: bool) {
     let mut h = integrated();
     assert_eq!(h.request("ui.resize", json!({"width":width,"height":900}), T)["ok"], true);
     play(&mut h);
-    if library {
-        assert_eq!(h.request("ui.clickWidget", json!({"id":"lens:grid"}), T)["ok"], true);
-        play(&mut h);
-    }
-    let (view, workstation) = if library { (ViewMode::PhotoGrid, Workstation::Library) } else { (ViewMode::Detail, Workstation::Develop) };
+    let active = h.app.session.active().expect("the demo library has an active photo");
+    let photo = h.app.session.catalog.photo(active).expect("the active photo is in the library");
+    assert!(!photo.deleted && matches!(photo.source, lightcraft_catalog::Source::Demo { .. }));
+    let filename = photo.file_name.clone();
+    let stem = filename.rsplit_once('.').expect("demo filenames have an extension").0.to_owned();
+    let selection = h.app.session.selection.clone();
+    let (view, workstation, workspace_id) = if library {
+        (ViewMode::PhotoGrid, Workstation::Library, "lens:grid")
+    } else {
+        (ViewMode::Detail, Workstation::Develop, "workspace:develop")
+    };
     let quiet = library && width == 1440;
     let (filter_id, actions_id) = if quiet { ("grid:filters", "menu:all") } else { ("icon:filter", "workspace:actions") };
     for fullscreen in [false, true, false] {
+        assert_eq!(h.request("ui.clickWidget", json!({"id":workspace_id}), T)["ok"], true);
+        play(&mut h);
         if h.app.window_is_fullscreen != fullscreen {
             assert_eq!(h.request("ui.menu.invoke", json!({"id":"view.enterFullScreen"}), T)["ok"], true);
             play(&mut h);
@@ -161,11 +175,10 @@ fn fullscreen_search_and_filter(width: u32, library: bool) {
         assert_eq!(h.app.window_is_fullscreen, fullscreen);
         assert_eq!(h.app.ui.view, view);
         assert_eq!(h.app.ui.workstation(), workstation);
+        assert_eq!(h.app.session.active(), Some(active));
+        assert_eq!(h.app.session.selection, selection);
         let search = widget(&h, "field:search");
-        let direct: Vec<_> = h.app.widgets.iter().filter(|(id, _)| matches!(id.as_str(), "icon:filter" | "grid:filters")).collect();
-        assert_eq!(direct.len(), 1, "one real direct Filter at {width}pt, {workstation:?}, fullscreen={fullscreen}: {direct:?}");
-        assert_eq!(direct[0].0, filter_id, "Filter must belong to the expected presentation");
-        let filter = direct[0].1;
+        let filter = direct_fullscreen_filter(&h, filter_id);
         if quiet {
             assert!(search.bottom() <= filter.top());
         } else {
@@ -177,13 +190,39 @@ fn fullscreen_search_and_filter(width: u32, library: bool) {
             assert!(!filter.intersect(other).is_positive(), "{id}");
         }
         let enabled = h.app.ui.filter_bar;
+        let before = h.app.session.filter.clone();
         assert_eq!(h.request("ui.clickWidget", json!({"id":filter_id}), T)["ok"], true);
         assert_ne!(h.app.ui.filter_bar, enabled);
+        assert_eq!(h.app.session.filter, before);
+        assert_eq!(h.app.session.selection, selection);
+        // Opening the filter bar from Develop intentionally presents the grid.
+        // Verify that real transition, not a fictitious Detail filter panel.
+        let moved_to_library = !library && !enabled;
+        assert_eq!(h.app.ui.view, if moved_to_library { ViewMode::PhotoGrid } else { view });
+        play(&mut h);
+        let after_filter = if (library || moved_to_library) && width == 1440 { "grid:filters" } else { "icon:filter" };
+        let _ = direct_fullscreen_filter(&h, after_filter);
         assert_eq!(h.request("ui.clickWidget", json!({"id":"field:search"}), T)["ok"], true);
         assert_eq!(h.request("ui.key", json!({"key":"A","cmd":true}), T)["ok"], true);
-        let query = if fullscreen { "landscape" } else { "portrait" };
+        // Two different real queries both match the active demo filename, so
+        // the same playable photo remains available for returning to Develop.
+        let query = if fullscreen { filename.as_str() } else { stem.as_str() };
         assert_eq!(h.request("ui.text", json!({"text":query}), T)["ok"], true);
         assert_eq!(h.app.session.filter.text, query);
+        assert!(h.step_until(T, |h| !h.app.session.view_updating()));
+        assert!(h.app.session.visible_cloned().contains(&active));
+        assert_eq!(h.app.session.selection, selection);
+        if moved_to_library {
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"workspace:develop"}), T)["ok"], true);
+            play(&mut h);
+            assert_eq!(h.app.ui.view, ViewMode::Detail);
+            assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+            assert!(h.app.ui.filter_bar);
+            assert_eq!(h.app.session.filter.text, query);
+            assert_eq!(h.app.session.active(), Some(active));
+            assert_eq!(h.app.session.selection, selection);
+            let _ = direct_fullscreen_filter(&h, "icon:filter");
+        }
     }
 }
 
