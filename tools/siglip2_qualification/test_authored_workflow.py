@@ -161,6 +161,26 @@ class SelectionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 a.select_binary(self.records(row, finish), Path(temp))
 
+    def test_cargo_1101_unit_build_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            row, old = self.fixture(temp)
+            exe = old.parent.parent / 'build/lightcraft-engine/0123456789abcdef/out' / old.name
+            exe.parent.mkdir(parents=True)
+            old.rename(exe)
+            finish = {'reason':'build-finished', 'success':True}
+            row.update(executable=str(exe))
+            self.assertEqual(a.select_binary(self.records(row, finish), root), exe)
+            for path in (
+                exe.parent.parent.parent / 'ffffffffffffffff/out' / exe.name,
+                exe.parent.parent.parent.parent / 'other/0123456789abcdef/out' / exe.name,
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(exe.read_bytes())
+                path.chmod(0o700)
+                with self.assertRaises(ValueError):
+                    a.select_binary(self.records(dict(row, executable=str(path)), finish), root)
+
 class ExportTests(unittest.TestCase):
     def test_exact_scalar_report(self):
         out = a.sanitize(authored(), paired(), COMMIT)

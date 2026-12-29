@@ -191,8 +191,12 @@ jobs:
           mapfile -t engines < "$root/engine-test-path"
           test "${#engines[@]}" -eq 1
           engine="${engines[0]}"
+          engine_name="${engine##*/}"
+          [[ "$engine_name" =~ ^lightcraft_engine-([0-9a-f]{16})$ ]]
+          unit="${BASH_REMATCH[1]}"
+          target="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/debug"
           case "$engine" in
-            "$GITHUB_WORKSPACE"/target/x86_64-unknown-linux-gnu/debug/deps/lightcraft_engine-*) ;;
+            "$target/deps/$engine_name"|"$target/build/lightcraft-engine/$unit/out/$engine_name") ;;
             *) exit 1 ;;
           esac
           clean=( env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 RUST_MIN_STACK=16777216 OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false )

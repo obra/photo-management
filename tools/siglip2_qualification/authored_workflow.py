@@ -36,7 +36,7 @@ def select_binary(stream, workspace):
     engine = workspace / 'crates/engine'
     manifest = str(engine / 'Cargo.toml')
     package_pattern = re.escape('path+' + engine.as_uri() + '#lightcraft-engine@') + r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?'
-    target_dir = workspace / 'target' / TARGET / 'debug/deps'
+    target_dir = workspace / 'target' / TARGET / 'debug'
     total, candidate, finished = 0, None, False
     while True:
         line = stream.readline(MAX_CARGO_LINE + 1)
@@ -65,7 +65,12 @@ def select_binary(stream, workspace):
              and event.get('features') == ['local-semantic-pilot']
              and type(event.get('executable')) is str)
         exe = Path(event['executable'])
-        need(exe.parent == target_dir and re.fullmatch(r'lightcraft_engine-[0-9a-f]{16}', exe.name) is not None
+        # Cargo 1.101 can report its per-unit build output instead of the
+        # conventional deps link. Bind both to the exact target and unit name.
+        unit = re.fullmatch(r'lightcraft_engine-([0-9a-f]{16})', exe.name)
+        need(unit is not None)
+        need(exe.parent in (target_dir / 'deps',
+                            target_dir / 'build/lightcraft-engine' / unit.group(1) / 'out')
              and exe.resolve(strict=True) == exe)
         fd = os.open(exe, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as f:
