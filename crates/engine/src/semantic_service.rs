@@ -1,6 +1,7 @@
 //! Reconstructed dormant semantic authority foundation. No production caller,
 //! provider activation, model installation, user-facing command, preview
-//! read, or automatic analysis. These bounds are a conservative replacement
+//! read, or automatic analysis. Explicit preflight is dormant and needs
+//! real host/source/mount/worker authority before use. These bounds are a conservative replacement
 //! for the lost larger Session adapter; they require fresh native qualification.
 #![allow(dead_code, reason = "closed semantic reconstruction, no live product activation")]
 
@@ -18,6 +19,7 @@ use lightcraft_preview::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[cfg(all(
@@ -30,6 +32,8 @@ const MAX_PHYSICAL: usize = 2048;
 const MAX_ROWS: usize = 512;
 const MAX_PILOT_EXPOSURES: usize = 8;
 const MAX_DIM: usize = 768;
+const MAX_QUERY_BYTES: usize = 2048;
+const MAX_FILTER_FIELD_BYTES: usize = 4096;
 
 pub(crate) struct WitnessInputs {
     pub member: PhotoId,
@@ -79,6 +83,8 @@ enum Refusal {
     NoWitness,
     NoAnswer,
     IncompleteRows,
+    Consent,
+    BadQuery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +120,19 @@ struct Scope {
     filter: Filter,
     sort: Sort,
     library_folder: Option<String>,
+    explicit: Option<ExplicitSelection>,
+}
+
+/// Host-provided selection as observed from the settled, published view.
+/// Generation helps reject normal replacement; it is not a host ABA lease:
+/// direct saved-clone restores can bypass it. Product activation stays closed.
+#[derive(Clone, PartialEq, Eq)]
+struct ExplicitSelection {
+    ids: crate::view::SelectionIds,
+    selection_generation: u64,
+    active: Option<PhotoId>,
+    published_generation: u64,
+    stops_generation: u64,
 }
 
 impl Scope {
@@ -125,6 +144,7 @@ impl Scope {
             && self.filter == other.filter
             && self.sort == other.sort
             && self.library_folder == other.library_folder
+            && self.explicit == other.explicit
     }
 
     /// Work only on the authoritative structured Catalog query, not a stale
@@ -132,6 +152,19 @@ impl Scope {
     /// semantics rather than silently broadening them. This pilot is not the
     /// eventual large-catalog query path.
     fn capture(session: &Session) -> Result<Self, Refusal> {
+        let scope = Self::capture_eligible(session)?;
+        if scope.members.len() > MAX_ROWS {
+            return Err(Refusal::Capacity);
+        }
+        Ok(scope)
+    }
+
+    fn capture_eligible(session: &Session) -> Result<Self, Refusal> {
+        let filter = Self::eligible_filter(session)?;
+        Ok(Self::capture_members(session, &filter))
+    }
+
+    fn eligible_filter(session: &Session) -> Result<Filter, Refusal> {
         if session.library.is_none() || session.catalog.len() > MAX_PHYSICAL {
             return Err(Refusal::Capacity);
         }
@@ -158,18 +191,18 @@ impl Scope {
         if album.is_some_and(|id| session.catalog.album(id).is_none_or(|a| a.folder || a.smart.is_some())) {
             return Err(Refusal::UnsupportedScope);
         }
-        let filter = session.view_filter(session.source, &session.filter);
+        Ok(session.view_filter(session.source, &session.filter))
+    }
+
+    fn capture_members(session: &Session, filter: &Filter) -> Self {
         let members: BTreeSet<_> = session
             .catalog
-            .query(&filter, &session.sort)
+            .query(filter, &session.sort)
             .into_iter()
             .map(|id| session.catalog.shown_for(id))
             .filter(|id| session.catalog.photo(*id).is_some_and(|p| p.in_library() && !p.is_video()))
             .collect();
-        if members.len() > MAX_ROWS {
-            return Err(Refusal::Capacity);
-        }
-        Ok(Self {
+        Self {
             library: session.library_identity.clone(),
             revision: session.catalog.revision,
             members,
@@ -177,7 +210,160 @@ impl Scope {
             filter: session.filter.clone(),
             sort: session.sort,
             library_folder: session.library_folder.clone(),
-        })
+            explicit: None,
+        }
+    }
+
+    /// Never start a view query/refresh from preflight. Explicit selection
+    /// must already refer to the exact published view, not a stale listing
+    /// or fallback active photo. Conservative pilot refuses custom stop
+    /// folding and browse context; manual-stack omissions are checked against
+    /// the actual published order. RAW+JPEG maps to one lead before the cap.
+    fn capture_explicit(session: &Session) -> Result<Self, Refusal> {
+        if session.library.is_none() || session.catalog.len() > MAX_PHYSICAL {
+            return Err(Refusal::Capacity);
+        }
+        if session.selection.ids.is_empty() {
+            return Err(Refusal::OutsideScope);
+        }
+        if session.selection.ids.len() > MAX_PHYSICAL {
+            return Err(Refusal::Capacity);
+        }
+        if session.browse.is_some()
+            || !session.stop_folds.collapsed.is_empty()
+            || !session.stop_folds.manual.is_empty()
+            || !bounded_explicit_filter(&session.filter)
+            || session.library_folder.as_ref().is_some_and(|s| s.len() > MAX_FILTER_FIELD_BYTES)
+        {
+            return Err(Refusal::UnsupportedScope);
+        }
+        let filter = Self::eligible_filter(session)?;
+        if crate::filter_depends_on_clock(&filter, &session.catalog) {
+            return Err(Refusal::UnsupportedScope);
+        }
+        // This is the same definition as visible_unnarrowed for the supported
+        // structured sources. The special Missing Photos suffix is excluded.
+        let published = (
+            session.catalog.revision,
+            format!("{:?}|{:?}|{:?}|{:?}|{:?}", session.source, session.filter, session.sort, session.browse, session.library_folder),
+        );
+        let stops_generation = session.catalog.stops_generation();
+        if session.visible_key.as_ref() != Some(&published)
+            || session.visible_clock_minute.is_some()
+            || session.visible_stops_generation.is_some_and(|g| g != stops_generation)
+            || session.stop_folds.active
+            || session.visible_gen == 0
+        {
+            return Err(Refusal::Stale);
+        }
+        let mut scope = Self::capture_members(session, &filter);
+        let visible: BTreeSet<_> = session.visible.iter().copied().collect();
+        let mut selected = BTreeSet::new();
+        for member in &session.selection.ids {
+            if !session.catalog.photo(*member).is_some_and(|p| p.in_library() && !p.is_video()) {
+                return Err(Refusal::OutsideScope);
+            }
+            let lead = session.catalog.shown_for(*member);
+            if !scope.members.contains(&lead) || !visible.contains(&lead) {
+                return Err(Refusal::OutsideScope);
+            }
+            selected.insert(lead);
+        }
+        if selected.len() > MAX_PILOT_EXPOSURES {
+            return Err(Refusal::Capacity);
+        }
+        scope.members = selected;
+        scope.explicit = Some(ExplicitSelection {
+            ids: session.selection.ids.clone(),
+            selection_generation: session.selection.ids.generation(),
+            active: session.selection.active,
+            published_generation: session.visible_gen,
+            stops_generation,
+        });
+        Ok(scope)
+    }
+}
+
+/// Refuse derived search-only constraints and bound all caller-controlled
+/// text and vector inputs before any query or debug-formatting of the view
+/// definition. The ordinary product filter/search behavior is unchanged.
+fn bounded_explicit_filter(filter: &Filter) -> bool {
+    filter.text.is_empty()
+        && filter.rule_set.is_none()
+        && filter.only.is_empty()
+        && !filter.only_none
+        && filter.labels.len() <= 16
+        && filter.flags.len() <= 16
+        && [
+            &filter.date,
+            &filter.library_folder,
+            &filter.keyword,
+            &filter.missing,
+            &filter.person,
+            &filter.camera,
+            &filter.lens,
+            &filter.film_stock,
+            &filter.film_camera,
+            &filter.film_lens,
+            &filter.date_from,
+            &filter.date_to,
+            &filter.imported,
+            &filter.imported_from,
+            &filter.merged,
+            &filter.folder,
+        ]
+        .into_iter()
+        .all(|field| field.as_ref().is_none_or(|s| s.len() <= MAX_FILTER_FIELD_BYTES))
+}
+
+/// No model access, scan, decode, new preview, presence probe, or queue.
+/// This closed preflight freezes the entire selected cohort before the first
+/// issue and retains the original minimum expiry. The future host must supply
+/// fresh real consent/lease and qualified provider/mount authority; neither
+/// this bool nor successful preflight is that authority.
+struct ExplicitPreflight {
+    scope: Scope,
+    query: String,
+    limit: usize,
+    deadline: Instant,
+    witnesses: BTreeMap<PhotoId, Witness>,
+}
+
+impl ExplicitPreflight {
+    fn prepare(session: &Session, consent: bool, query: &str, limit: usize) -> Result<Self, Refusal> {
+        if !consent {
+            return Err(Refusal::Consent);
+        }
+        if query.len() > MAX_QUERY_BYTES || query.trim().is_empty() {
+            return Err(Refusal::BadQuery);
+        }
+        if !(1..=MAX_PILOT_EXPOSURES).contains(&limit) {
+            return Err(Refusal::BadLimit);
+        }
+        let scope = Scope::capture_explicit(session)?;
+        if !session.semantic_survey_idle() {
+            return Err(Refusal::Busy);
+        }
+        let mut deadline = Instant::now() + Duration::from_secs(15);
+        let mut witnesses = BTreeMap::new();
+        for member in &scope.members {
+            let witness = session.semantic_witness(*member).ok_or(Refusal::NoWitness)?;
+            deadline = deadline.min(witness.0.presence.expiry());
+            witnesses.insert(*member, witness);
+        }
+        let ready = Self { scope, query: query.to_owned(), limit, deadline, witnesses };
+        // Invalidation during collection (even of another row/volume) may
+        // have made previously collected witnesses stale. Never admit partial.
+        if !ready.current(session) {
+            return Err(Refusal::Stale);
+        }
+        Ok(ready)
+    }
+
+    fn current(&self, session: &Session) -> bool {
+        Instant::now() < self.deadline
+            && session.semantic_survey_idle()
+            && self.witnesses.iter().all(|(member, witness)| session.semantic_witness(*member).is_some_and(|now| witness.same(&now)))
     }
 }
 
@@ -288,6 +474,7 @@ struct Active {
     outstanding: Option<Flight>,
     rows: RowIndex<Witness>,
     answer: Option<Answer>,
+    explicit: Option<ExplicitPreflight>,
 }
 
 #[derive(Default)]
@@ -306,7 +493,28 @@ impl Owner {
         if scope.members.len() > MAX_ROWS {
             return Err(Refusal::Capacity);
         }
-        self.active = Some(Active { scope, model, identity: Arc::new(()), outstanding: None, rows: RowIndex::new(), answer: None });
+        if scope.explicit.is_some() {
+            return Err(Refusal::NoWitness);
+        }
+        self.active = Some(Active { scope, model, identity: Arc::new(()), outstanding: None, rows: RowIndex::new(), answer: None, explicit: None });
+        Ok(())
+    }
+
+    /// Model-free supervised test only. Production admission must be owned
+    /// by the future source/mount/host-qualified worker, not by this probe.
+    #[cfg(test)]
+    fn begin_explicit(&mut self, model: ModelSpace, ready: ExplicitPreflight) -> Result<(), Refusal> {
+        self.withdraw();
+        let scope = ready.scope.clone();
+        if scope.explicit.is_none()
+            || scope.members.is_empty()
+            || scope.members.len() > MAX_PILOT_EXPOSURES
+            || !scope.members.iter().eq(ready.witnesses.keys())
+        {
+            return Err(Refusal::OutsideScope);
+        }
+        self.active =
+            Some(Active { scope, model, identity: Arc::new(()), outstanding: None, rows: RowIndex::new(), answer: None, explicit: Some(ready) });
         Ok(())
     }
 
@@ -387,7 +595,9 @@ struct RowJob {
 
 /// No pixels nor model are obtained. The exact rank is dormant, model-free
 /// arithmetic: no production caller, public raw-vector API, persistent index,
-/// background inference or query text. Live provider/worker, mount identity,
+/// background inference or persisted query text. The private preflight owns
+/// a bounded original query; no provider/tokenizer gets it here. Live
+/// provider/worker, mount identity,
 /// permit and complete direct-public-field scope ABA guards remain blockers.
 impl Session {
     pub(crate) fn semantic_withdraw(&mut self) {
@@ -396,7 +606,8 @@ impl Session {
 
     fn semantic_current_scope(&mut self) -> Result<(), Refusal> {
         let check = if let Some(active) = self.semantic.active.as_ref() {
-            Scope::capture(self).and_then(|current| if active.scope.same(&current) { Ok(()) } else { Err(Refusal::Stale) })
+            let current = if active.scope.explicit.is_some() { Scope::capture_explicit(self) } else { Scope::capture(self) };
+            current.and_then(|current| if active.scope.same(&current) { Ok(()) } else { Err(Refusal::Stale) })
         } else {
             Err(Refusal::Inactive)
         };
@@ -412,8 +623,8 @@ impl Session {
     fn semantic_current_rows(&mut self) -> Result<(), Refusal> {
         self.semantic_current_scope()?;
         let active = self.semantic.active.as_ref().ok_or(Refusal::Inactive)?;
-        let current =
-            active.rows.rows.iter().all(|(member, row)| {
+        let current = active.explicit.as_ref().is_none_or(|ready| ready.current(self))
+            && active.rows.rows.iter().all(|(member, row)| {
                 active.scope.members.contains(member) && self.semantic_witness(*member).is_some_and(|now| row.witness.same(&now))
             });
         if !current {
@@ -434,7 +645,16 @@ impl Session {
         if !active.scope.members.contains(&member) {
             return Err(Refusal::OutsideScope);
         }
-        let witness = self.semantic_witness(member).ok_or(Refusal::NoWitness)?;
+        let witness = self.semantic_witness(member);
+        if active
+            .explicit
+            .as_ref()
+            .is_some_and(|ready| !witness.as_ref().is_some_and(|w| ready.witnesses.get(&member).is_some_and(|frozen| frozen.same(w))))
+        {
+            self.semantic.withdraw();
+            return Err(Refusal::Stale);
+        }
+        let witness = witness.ok_or(Refusal::NoWitness)?;
         let ticket = self.semantic.issue(member)?;
         Ok(RowJob { ticket, witness })
     }
@@ -481,6 +701,9 @@ impl Session {
             return Err(Refusal::Busy);
         }
         self.semantic_query_ready()?;
+        if self.semantic.active.as_ref().and_then(|active| active.explicit.as_ref()).is_some_and(|ready| ready.limit != limit) {
+            return Err(Refusal::BadLimit);
+        }
         self.semantic.issue_query(limit)
     }
 
@@ -506,6 +729,13 @@ impl Session {
         self.semantic.active.as_ref().ok_or(Refusal::Inactive)?.answer.as_ref().ok_or(Refusal::NoAnswer)
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "local-semantic-pilot",
+    any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod authored_probe;
 
 #[cfg(test)]
 mod tests;
@@ -623,6 +853,55 @@ impl Session {
     }
 
     pub(crate) fn semantic_test_answer_inactive(&mut self) {
+        assert_eq!(self.semantic_answer().err(), Some(Refusal::Inactive));
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    pub(crate) fn semantic_test_explicit_preflight(&mut self, members: [PhotoId; 2], invalidate: impl FnOnce(&mut Self)) {
+        self.visible();
+        self.selection = crate::Selection::new(members.to_vec(), Some(members[0]));
+        let query = "  Red café 日本語  ";
+        let mut ready = ExplicitPreflight::prepare(self, true, query, 2).unwrap();
+        assert_eq!(ready.scope.members, BTreeSet::from(members));
+        assert_eq!(ready.query, query, "qualified tokenizer receives the original case and whitespace");
+        assert_eq!(ready.limit, 2);
+        assert_eq!(ready.witnesses.len(), 2);
+        assert_eq!(ready.deadline, ready.witnesses.values().map(|w| w.0.presence.expiry()).min().unwrap());
+        // Expire only the request deadline, without a sleep or changing the
+        // actual fresh receipts. Old ready state must not grant a row issue.
+        ready.deadline = Instant::now();
+        self.semantic.begin_explicit(ModelSpace::new(2).unwrap(), ready).unwrap();
+        assert_eq!(self.semantic_issue(members[0]).err(), Some(Refusal::Stale));
+        assert_eq!(self.semantic_answer().err(), Some(Refusal::Inactive));
+        let ready = ExplicitPreflight::prepare(self, true, query, 2).unwrap();
+
+        // A withdrawn receipt for the *second* selected row must retire the
+        // entire activation BEFORE offering or decoding the first row.
+        self.semantic.begin_explicit(ModelSpace::new(2).unwrap(), ready).unwrap();
+        invalidate(self);
+        assert_eq!(self.semantic_issue(members[0]).err(), Some(Refusal::Stale));
+        assert_eq!(self.semantic_answer().err(), Some(Refusal::Inactive));
+        assert_eq!(ExplicitPreflight::prepare(self, true, query, 2).err(), Some(Refusal::NoWitness));
+        self.selection = crate::Selection::single(members[0]);
+        let ready = ExplicitPreflight::prepare(self, true, query, 1).unwrap();
+        assert_eq!(ready.scope.members, BTreeSet::from([members[0]]));
+        self.semantic.begin_explicit(ModelSpace::new(2).unwrap(), ready).unwrap();
+        let row = self.semantic_issue(members[0]).unwrap();
+        self.semantic_offer(row, &[1., 0.]).unwrap();
+        assert_eq!(self.semantic_issue_query(2).err(), Some(Refusal::BadLimit));
+        let ticket = self.semantic_issue_query(1).unwrap();
+        self.semantic_rank(ticket, &[1., 0.]).unwrap();
+        let answer = self.semantic_answer().unwrap();
+        assert_eq!((answer.eligible, answer.covered, answer.unsearchable), (1, 1, 0));
+        assert_eq!(answer.hits, vec![RankedHit { member: members[0], score: 1.0 }]);
+
+        // Observer sees the route selection change; the completed answer
+        // must never reappear when a similarly named cohort returns.
+        self.selection = crate::Selection::single(members[1]);
+        assert_eq!(self.semantic_answer().err(), Some(Refusal::Stale));
+        self.selection = crate::Selection::single(members[0]);
         assert_eq!(self.semantic_answer().err(), Some(Refusal::Inactive));
     }
 }

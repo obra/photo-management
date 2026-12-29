@@ -1,7 +1,16 @@
 use super::*;
 
 fn scope(library: Arc<()>, members: BTreeSet<PhotoId>) -> Scope {
-    Scope { library, revision: 10, members, source: LibrarySource::All, filter: Filter::default(), sort: Sort::default(), library_folder: None }
+    Scope {
+        library,
+        revision: 10,
+        members,
+        source: LibrarySource::All,
+        filter: Filter::default(),
+        sort: Sort::default(),
+        library_folder: None,
+        explicit: None,
+    }
 }
 
 #[test]
@@ -167,4 +176,135 @@ fn pilot_query_refuses_empty_or_nine_exposures_without_choosing_first_eight() {
     assert_eq!(owner.issue(PhotoId(1)).err(), Some(Refusal::Capacity));
     owner.begin(scope(library, (1..=8).map(PhotoId).collect()), model).unwrap();
     assert!(owner.issue_query(8).is_ok());
+}
+
+fn selected_library() -> Session {
+    use lightcraft_catalog::MemStore;
+    let mut session = Session::new();
+    session
+        .open_library_in(
+            crate::library::LibraryStores {
+                dir: "semantic-explicit-scope".into(),
+                catalog: Box::new(MemStore::new()),
+                files: Box::new(MemStore::new()),
+                on_disk: false,
+            },
+            false,
+        )
+        .unwrap();
+    session
+}
+
+fn add_selected_photo(session: &mut Session, name: &str, kind: lightcraft_catalog::MediaKind, rating: u8) -> PhotoId {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let id = session.catalog.alloc_photo_id();
+    let format = if kind == lightcraft_catalog::MediaKind::Raw { "NEF" } else { "JPEG" };
+    let mut photo = Photo::new(id, Source::File { path: format!("/not-read/{name}") }, name, format, 40, 30, "2026-05-01T10:00:00");
+    photo.captured = Some("2026-05-01T10:00:00".into());
+    photo.kind = kind;
+    photo.rating = rating;
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+#[test]
+fn explicit_scope_deduplicates_selected_raw_jpeg_before_eight_exposure_cap() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind, Op};
+    let mut s = selected_library();
+    s.catalog.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+    let raw = add_selected_photo(&mut s, "IMG_0000.NEF", MediaKind::Raw, 2);
+    let jpeg = add_selected_photo(&mut s, "IMG_0000.JPG", MediaKind::Image, 2);
+    let rest = (1..=8).map(|i| add_selected_photo(&mut s, &format!("IMG_{i:04}.JPG"), MediaKind::Image, 2)).collect::<Vec<_>>();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(s.visible().len(), 9);
+    let mut selected = vec![raw, jpeg];
+    selected.extend(&rest[..7]);
+    s.selection = crate::Selection::new(selected, Some(raw));
+    let captured = Scope::capture_explicit(&s).unwrap();
+    assert_eq!(captured.members, std::iter::once(raw).chain(rest[..7].iter().copied()).collect::<BTreeSet<_>>());
+    // Exact host selection, not gallery scope or selected-with-stacks expansion.
+    assert!(!captured.members.contains(&rest[7]));
+    // The prior full-scope owner entry cannot activate an explicit cohort
+    // without the all-member preflight witness.
+    let mut owner = Owner::default();
+    assert_eq!(owner.begin(captured, ModelSpace::new(2).unwrap()), Err(Refusal::NoWitness));
+    assert_eq!(owner.issue(raw).err(), Some(Refusal::Inactive));
+    s.selection.ids.push(rest[7]);
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::Capacity));
+}
+
+#[test]
+fn explicit_scope_refuses_hidden_or_invalid_selected_member_and_active_only_fallback() {
+    use lightcraft_catalog::MediaKind;
+    let mut s = selected_library();
+    let a = add_selected_photo(&mut s, "a.jpg", MediaKind::Image, 5);
+    let b = add_selected_photo(&mut s, "b.jpg", MediaKind::Image, 1);
+    s.filter.rating = 5;
+    assert_eq!(s.visible(), &[a]);
+    s.selection = crate::Selection::new(vec![a, b], Some(a));
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::OutsideScope));
+    s.selection = crate::Selection::new(vec![a, PhotoId(u64::MAX)], Some(a));
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::OutsideScope));
+    s.selection = crate::Selection::new(vec![], Some(a));
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::OutsideScope));
+    s.selection = crate::Selection::single(a);
+    assert_eq!(Scope::capture_explicit(&s).unwrap().members, BTreeSet::from([a]));
+    s.hold_view = true;
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::UnsupportedScope));
+    s.hold_view = false;
+    s.filter.only = vec![a];
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::UnsupportedScope));
+}
+
+#[test]
+fn explicit_scope_requires_the_already_published_view_and_rejects_selection_replacement() {
+    use lightcraft_catalog::MediaKind;
+    let mut s = selected_library();
+    let a = add_selected_photo(&mut s, "a.jpg", MediaKind::Image, 5);
+    let b = add_selected_photo(&mut s, "b.jpg", MediaKind::Image, 1);
+    s.selection = crate::Selection::single(a);
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::Stale));
+    s.visible();
+    let captured = Scope::capture_explicit(&s).unwrap();
+    s.selection = crate::Selection::single(b);
+    assert!(!captured.same(&Scope::capture_explicit(&s).unwrap()));
+    // A fresh selection mutation back to the same values is not the old
+    // cohort. An unobserved direct saved-clone ABA is a separate host blocker.
+    s.selection = crate::Selection::single(a);
+    assert!(!captured.same(&Scope::capture_explicit(&s).unwrap()));
+    s.filter.rating = 5;
+    let prior_work = s.view_worked_out;
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::Stale));
+    assert_eq!(s.view_worked_out, prior_work, "semantic preflight cannot refresh the view");
+    assert_eq!(s.visible(), &[a]);
+    assert_eq!(Scope::capture_explicit(&s).unwrap().members, BTreeSet::from([a]));
+}
+
+#[test]
+fn explicit_scope_does_not_apply_full_gallery_row_cap_to_one_selected_exposure() {
+    use lightcraft_catalog::MediaKind;
+    let mut s = selected_library();
+    let ids = (0..513).map(|i| add_selected_photo(&mut s, &format!("frame_{i:04}.jpg"), MediaKind::Image, 1)).collect::<Vec<_>>();
+    assert_eq!(s.visible().len(), ids.len());
+    s.selection = crate::Selection::single(ids[512]);
+    assert_eq!(Scope::capture(&s).err(), Some(Refusal::Capacity));
+    assert_eq!(Scope::capture_explicit(&s).unwrap().members, BTreeSet::from([ids[512]]));
+    // Even one selected row cannot authorize a query over an oversized
+    // physical catalog. No published view refresh is needed for refusal.
+    for i in 513..=MAX_PHYSICAL {
+        add_selected_photo(&mut s, &format!("frame_{i:04}.jpg"), MediaKind::Image, 1);
+    }
+    let work = s.view_worked_out;
+    assert_eq!(Scope::capture_explicit(&s).err(), Some(Refusal::Capacity));
+    assert_eq!(s.view_worked_out, work);
+}
+
+#[test]
+fn explicit_request_rejects_missing_consent_invalid_text_and_limit_before_scope() {
+    let s = Session::new();
+    assert_eq!(ExplicitPreflight::prepare(&s, false, "valid", 1).err(), Some(Refusal::Consent));
+    assert_eq!(ExplicitPreflight::prepare(&s, true, " \t\n　", 1).err(), Some(Refusal::BadQuery));
+    assert_eq!(ExplicitPreflight::prepare(&s, true, &"é".repeat(1025), 1).err(), Some(Refusal::BadQuery));
+    assert_eq!(ExplicitPreflight::prepare(&s, true, "valid", 0).err(), Some(Refusal::BadLimit));
+    assert_eq!(ExplicitPreflight::prepare(&s, true, "valid", 9).err(), Some(Refusal::BadLimit));
 }

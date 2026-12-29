@@ -95,6 +95,27 @@ impl PackStore {
         Some(ResidentWitness { pack: Arc::downgrade(&pack), kind, key, held })
     }
 
+    /// Read one witnessed resident record, never follow the key to a
+    /// replacement. The existing pack reader's record validation applies
+    /// once, as on an ordinary read; there is no second content comparison.
+    /// No original, repair, relookup retry, or index mutation on failure.
+    /// Consumers must still revalidate the larger owner receipt.
+    pub fn read_exact_resident(&self, witness: &ResidentWitness) -> Option<Picture> {
+        let (pack, held) = self.find(witness.kind, witness.key)?;
+        let observed = ResidentWitness { pack: Arc::downgrade(&pack), kind: witness.kind, key: witness.key, held };
+        if !witness.same(&observed) || held.len > 32 << 20 {
+            return None;
+        }
+        let file = self.file_of(&pack).ok()?;
+        let mut record = Vec::new();
+        read_at(&file, &mut record, held.offset.into(), held.size() as usize).ok()?;
+        let picture = Picture::check(record, witness.key.0, &held)?;
+        if (picture.width, picture.height) != witness.dimensions() || !witness.is_current(self) {
+            return None;
+        }
+        Some(picture)
+    }
+
     /// The picture kept under `key`. `None` when there is none, when its drive can't be read, and when it was damaged or
     /// its pack was deleted: then it is dropped, so that [`Self::contains`] says so too and it can be made again.
     pub fn get(&self, kind: Kind, key: Hash128) -> Option<Picture> {
