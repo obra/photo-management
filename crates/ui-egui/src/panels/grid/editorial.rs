@@ -88,7 +88,17 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         .scope_builder(egui::UiBuilder::new().max_rect(count_box).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| ui.add(label))
         .inner;
     widgets::register(ui, "grid:count", count.rect);
-    let count_tip = format!("{source_count}\n{cnt}");
+    let mut count_tip = format!("{source_count}\n{cnt}");
+    if let Some(details) = account.as_ref().and_then(|value| crate::shell_nav::account_detail_for_header(app, value)) {
+        count_tip.push('\n');
+        count_tip.push_str(&details);
+        // The count is static text. Preserve its full accessible name and
+        // expose the actual source details without adding visible prose.
+        ui.ctx().accesskit_node_builder(count.id, |node| {
+            node.set_label(source_count.clone());
+            node.set_description(details);
+        });
+    }
     craft::ui::contract::tooltip::attach(&count, &count_tip.into());
     if controls && host::live(ui) && !ui.ctx().will_discard() && contact_sheet::unobstructed(app) {
         let filtered = app.session.filter != Default::default() || app.session.narrow.is_some();

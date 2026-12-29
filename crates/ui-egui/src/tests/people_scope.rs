@@ -207,3 +207,28 @@ fn an_in_the_last_filter_follows_the_clock_in_the_people_view() {
     assert!(!shows(&mut h, "person:Jane Doe"), "the person's card left with the photo");
     assert!(!shows(&mut h, &unnamed), "and so did the unnamed face");
 }
+
+/// The People workspace owns its title; the manual naming entry point remains visible without
+/// repeating setup instructions or the entire selection tutorial beside every face.
+#[test]
+fn people_has_a_quiet_route_title_and_discoverable_naming_controls() {
+    let mut h = demo();
+    let id = h.app.session.catalog.photos().next().unwrap().id;
+    set_faces(&mut h, id, vec![face(0.1, Some("Fixture Existing")), face(0.4, None)]);
+    exec(&mut h, "view.people", json!({}));
+    // Explicitly hide the sidebar so its optional All Photos row cannot mask a
+    // redundant shell title; this route must now paint People, not All Photos.
+    h.app.ui.left_panel = false;
+    h.step();
+    let painted = h.painted_text();
+    assert_eq!(painted.iter().filter(|text| text.as_str() == "All Photos").count(), 0, "{painted:?}");
+    assert_eq!(painted.iter().filter(|text| text.as_str() == "People").count(), 1, "{painted:?}");
+    assert!(painted.iter().any(|text| text == "Select faces to name"), "{painted:?}");
+    assert!(!painted.iter().any(|text| text.contains("Face recognition needs a model to suggest names")), "{painted:?}");
+    assert!(shows(&mut h, "unnamed:selectAll"));
+    click(&mut h, "unnamed:selectAll");
+    assert!(shows(&mut h, "field:unnamedName") && shows(&mut h, "unnamed:clear"));
+    click(&mut h, "unnamed:clear");
+    assert!(!shows(&mut h, "field:unnamedName"));
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions[1].name.is_none());
+}

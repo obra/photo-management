@@ -53,8 +53,16 @@ fn face_button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> FaceB
 }
 
 /// [`face_button`] with no fill or border until hovered, for the setup banner.
-fn quiet_face_button(ui: &mut egui::Ui, id: &str, label: &str) -> FaceButton {
-    show_face_button(ui, id, true, Button::new(crate::i18n::tr(label).to_owned()).variant(craft::theme::Variant::GHOST))
+fn quiet_face_button(ui: &mut egui::Ui, id: &str, label: &str, description: &str) -> FaceButton {
+    show_face_button(
+        ui,
+        id,
+        true,
+        Button::new(crate::i18n::tr(label).to_owned())
+            .variant(craft::theme::Variant::GHOST)
+            .description(crate::i18n::tr(description).to_owned())
+            .tooltip(crate::i18n::tr(description).to_owned()),
+    )
 }
 
 fn show_face_button(ui: &mut egui::Ui, id: &str, enabled: bool, button: Button<'_>) -> FaceButton {
@@ -166,7 +174,9 @@ impl Setup {
     /// The sentence and the button label that offer the next step; none when there is nothing to do.
     pub fn prompt(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Setup::TurnOn => Some(("Face recognition is off. Turn it on to get name suggestions and see look-alike faces together.", "Turn on")),
+            Setup::TurnOn => {
+                Some(("Face recognition is off. Turn it on to get name suggestions and see look-alike faces together.", "Turn on name suggestions"))
+            }
             Setup::GetModel => {
                 Some(("Face recognition needs a model to suggest names: a one-time download, in Settings.", "Set up face recognition"))
             }
@@ -205,13 +215,11 @@ pub fn take_step(app: &mut LightcraftApp, ctx: &egui::Context, step: Setup) {
 pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let step = setup(app, ui.ctx());
     let Some((message, button)) = step.prompt() else { return };
-    let t = Tokens::get(ui.ctx());
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack as i8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(crate::i18n::tr(message)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-                let r = quiet_face_button(ui, "faces:setup", button);
+                let r = quiet_face_button(ui, "faces:setup", button, message);
                 if r.clicked() {
                     take_step(app, ui.ctx(), step);
                 }
