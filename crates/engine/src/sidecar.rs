@@ -1474,7 +1474,7 @@ fn quarantine_path(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case("archive-cleanup")))
 }
 
-fn auto_xmp_photo(p: &Photo) -> bool {
+pub(crate) fn auto_xmp_photo(p: &Photo) -> bool {
     !p.deleted && p.copy_of.is_none() && file_path(p).is_some_and(|path| Path::new(path).is_absolute() && !quarantine_path(Path::new(path)))
 }
 
@@ -2166,7 +2166,18 @@ impl Session {
             // A failed append or a nested flush can expose an already-decorated
             // record again. Its CAS was prepared at its original sequence;
             // appending a newer generation to that old record breaks replay.
-            if op_has_xmp_intent(&self.pending_log[index]) {
+            let decorated_cull = matches!(&self.pending_log[index], Op::Batch { ops }
+                if matches!(ops.last(), Some(Op::SetCullReceipt { receipt: Some(_) })));
+            if decorated_cull || op_has_xmp_intent(&self.pending_log[index]) {
+                // An exact Cull decision has already prepared its outbox
+                // before its terminal receipt. Never append after a receipt.
+                if decorated_cull {
+                    let mut ids = Vec::new();
+                    op_photos(&self.pending_log[index], &mut ids);
+                    let pending: Vec<_> = ids.into_iter().filter(|id| self.catalog.xmp_pending(*id).is_some()).collect();
+                    self.unsaved_sidecars.extend(pending.iter().copied());
+                    all.extend(pending);
+                }
                 self.xmp_log_staged = index + 1;
                 continue;
             }

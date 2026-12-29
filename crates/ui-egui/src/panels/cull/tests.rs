@@ -613,13 +613,13 @@ fn paired_run_matches_current_source_and_mode_change_invalidates_it() {
     let mut app = lib.app();
     app.run("library.pairs", json!({"on":true})).unwrap();
     app.run("view.cull", json!({"sourceOnly":true})).unwrap();
-    assert!(!super::source_mismatch(&app), "paired mode is part of the source identity");
+    assert!(!crate::panels::cull::source_mismatch(&app), "paired mode is part of the source identity");
     app.run("library.pairs", json!({"on":false})).unwrap();
-    assert!(super::source_mismatch(&app));
+    assert!(crate::panels::cull::source_mismatch(&app));
     app.run("view.cull", json!({"sourceOnly":true})).unwrap();
-    assert!(super::source_mismatch(&app), "returning to Cull never silently replaces the run");
+    assert!(crate::panels::cull::source_mismatch(&app), "returning to Cull never silently replaces the run");
     app.run("view.cull", json!({"sourceOnly":true,"restart":true})).unwrap();
-    assert!(!super::source_mismatch(&app));
+    assert!(!crate::panels::cull::source_mismatch(&app));
 }
 
 #[test]
@@ -647,13 +647,13 @@ fn late_companion_requires_explicit_fresh_cull_and_preserves_decisions() {
     for _ in 0..4 {
         h.step();
     }
-    assert!(super::source_mismatch(&h.app));
+    assert!(crate::panels::cull::source_mismatch(&h.app));
     assert!(h.painted_text().iter().any(|s| s.contains("Exposure grouping changed")));
     super::action(&mut h.app, "cull.reject", json!({}));
     assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
     key(&mut h, "Enter");
     assert_ne!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
-    assert!(!super::source_mismatch(&h.app));
+    assert!(!crate::panels::cull::source_mismatch(&h.app));
     assert!([raw, jpeg].iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
 
@@ -667,7 +667,7 @@ fn changing_filter_does_not_decide_in_the_old_frozen_run() {
     let target = super::target(&app).unwrap();
     app.cull_view.armed = Some(target);
     app.run("library.filter", json!({"rating":5})).unwrap();
-    assert!(super::source_mismatch(&app));
+    assert!(crate::panels::cull::source_mismatch(&app));
     super::action(&mut app, "cull.reject", json!({}));
     assert!(app.cull_view.armed.is_none());
     assert_eq!(app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().flag, Flag::None);
@@ -1828,4 +1828,370 @@ fn bracket_and_single_cull_do_not_claim_implicit_rejections() {
     let (_, keep) = access_node(&h, "cull:keep");
     assert!(keep.label().is_some_and(|s| s.contains("Keep selected exposure") && !s.contains("reject")));
     assert!(!h.painted_text().iter().any(|s| s.contains("Inferred time group") || s.contains("Keep + reject")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod cold_marks {
+    use super::*;
+    use crate::{LightcraftApp, Services};
+    use lightcraft_catalog::PhotoId;
+    use serde_json::Value;
+
+    const UNDO: &str = "cull:undo-last-marks";
+
+    fn seed(tag: &str) -> (SyntheticLibrary, LightcraftApp, PhotoId) {
+        let lib = SyntheticLibrary::with_photos(tag, 3);
+        let mut app = lib.on_disk_app();
+        let state = app.session.execute("cull.start", &json!({"sourceOnly":true})).unwrap();
+        let id = PhotoId(state["photo"].as_u64().unwrap());
+        app.session.execute("cull.pick", &json!({"photo":id.0})).unwrap();
+        assert_eq!(app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+        assert!(app.session.catalog.last_cull_receipt().is_some());
+        assert_eq!(app.session.execute("cull.undoLastInfo", &json!({})).unwrap()["available"], false);
+        (lib, app, id)
+    }
+
+    fn open(tag: &str) -> (SyntheticLibrary, Headless, PhotoId) {
+        let (lib, mut app, id) = seed(tag);
+        let dir = lib.paths()[0].parent().unwrap().join("lib");
+        app.session.close_library().unwrap();
+        drop(app);
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(dir, false).unwrap();
+        assert_eq!(session.execute("cull.undoLastInfo", &json!({})).unwrap()["available"], true);
+        let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, UNDO).is_some()));
+        h.step(); // drain the actual completed start card, not a speculative draw
+        (lib, h, id)
+    }
+
+    fn state(h: &mut Headless) -> Value {
+        h.app.run("cull.state", json!({})).unwrap()
+    }
+    fn available(h: &mut Headless) -> bool {
+        h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap()["available"] == true
+    }
+    fn click(h: &mut Headless, id: &str) {
+        let r = h.request("ui.clickWidget", json!({"id":id}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    fn ax(h: &Headless) -> egui::accesskit::NodeId {
+        let id = crate::control::widget_hit(&h.app, UNDO).expect("real recovery affordance").id.accesskit_id();
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let node = &tree.update().nodes.iter().find(|(key, _)| *key == id).expect("native button").1;
+        assert_eq!(node.role(), egui::accesskit::Role::Button);
+        assert!(node.supports_action(egui::accesskit::Action::Click));
+        assert!(node.label().is_some_and(|name| name.contains("Undo last review marks") && name.contains("position") && name.contains("learning")));
+        id
+    }
+    fn ax_click(h: &mut Headless, id: egui::accesskit::NodeId) {
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id,
+            data: None,
+        }));
+        h.step();
+    }
+    fn press(h: &mut Headless) -> egui::Pos2 {
+        let at = crate::control::widget_rect(&h.app, UNDO).unwrap().center();
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        assert!(h.view.ctx.input(|i| i.pointer.primary_down()));
+        at
+    }
+    fn release(h: &mut Headless, at: egui::Pos2) {
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+
+    #[test]
+    fn real_cold_resume_card_restores_marks_once_and_preserves_place() {
+        let (_lib, mut h, id) = open("cull-cold-card-once");
+        ax(&h);
+        let before = state(&mut h);
+        let taste = h.app.run("cull.taste", json!({})).unwrap();
+        let selection = h.app.session.selection.clone();
+        key(&mut h, "Backspace");
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick, "generic Undo must not become marks-only recovery");
+        click(&mut h, UNDO);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        let after = state(&mut h);
+        for field in ["run", "photo", "place", "scope"] {
+            assert_eq!(after[field], before[field], "marks-only recovery changed {field}");
+        }
+        assert_eq!(h.app.run("cull.taste", json!({})).unwrap(), taste);
+        assert_eq!(h.app.session.selection, selection);
+        assert!(!available(&mut h));
+        assert!(h.app.ui.toast.as_ref().is_some_and(|(msg, _, _)| msg.contains("Marks restored") && msg.contains("position not rewound")));
+        h.step();
+        assert!(crate::control::widget_hit(&h.app, UNDO).is_none());
+    }
+
+    #[test]
+    fn focused_cold_action_enter_is_recovery_not_global_resume() {
+        let (_lib, mut h, id) = open("cull-cold-focused-enter");
+        let hit = crate::control::widget_hit(&h.app, UNDO).unwrap();
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: hit.id.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(hit.id));
+        key(&mut h, "Enter");
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+    }
+
+    #[test]
+    fn warm_run_keeps_normal_undo_without_recovery_control() {
+        let (_lib, mut app, id) = seed("cull-warm-no-recovery");
+        app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+        let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+        h.step();
+        assert!(crate::control::widget_hit(&h.app, UNDO).is_none());
+        key(&mut h, "Enter");
+        assert_eq!(h.app.cull_view.mode, Mode::Stage);
+        assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "cull:undo").is_some()));
+        key(&mut h, "Backspace");
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+        assert!(crate::control::widget_hit(&h.app, UNDO).is_none());
+    }
+
+    #[test]
+    fn held_cold_action_retires_across_scope_change_even_at_the_same_hit() {
+        let (_lib, mut h, id) = open("cull-cold-scope-aba");
+        let at = press(&mut h);
+        let scope = state(&mut h)["scope"].clone();
+        h.app.run("cull.scope", json!({"scope":if scope == "all" {"picks"} else {"all"}})).unwrap();
+        h.app.run("cull.scope", json!({"scope":scope})).unwrap();
+        release(&mut h, at);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+        assert!(!available(&mut h));
+        h.step();
+        assert!(crate::control::widget_hit(&h.app, UNDO).is_none());
+    }
+
+    fn logic_only(h: &mut Headless, size: egui::Vec2, visible: bool) {
+        // The SDK's real run_logic refreshes viewport metadata but runs no
+        // frame, and deliberately leaves the previous UI input/focus intact.
+        let mut raw = crate::headless::HeadlessView::raw_input(size, h.pixels_per_point, h.time, Vec::new());
+        let info = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        info.minimized = Some(!visible);
+        info.occluded = Some(false);
+        let ctx = h.view.ctx.clone();
+        let _ = ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+    }
+
+    #[test]
+    fn hidden_and_resize_only_logic_aba_retire_cold_held_and_ax_authority_without_a_body() {
+        let (_lib, mut h, id) = open("cull-cold-hidden-resize-logic");
+        for hidden in [true, false] {
+            let old = ax(&h);
+            let at = press(&mut h);
+            let size = h.size;
+            if hidden {
+                logic_only(&mut h, size, false);
+            } else {
+                logic_only(&mut h, size + egui::vec2(80.0, 40.0), true);
+            }
+            logic_only(&mut h, size, true);
+            // No UI completion after the logic round trip: the old hit
+            // registry is still exactly the prior native node.
+            assert_eq!(crate::control::widget_hit(&h.app, UNDO).unwrap().id.accesskit_id(), old);
+            assert!(available(&mut h));
+            release(&mut h, at);
+            assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+            assert!(available(&mut h));
+            assert!(!h.app.ui.toast.as_ref().is_some_and(|(msg, _, _)| msg.contains("Marks restored")));
+            assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, UNDO).is_some_and(|hit| hit.id.accesskit_id() != old)));
+            h.step();
+            ax_click(&mut h, old);
+            assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick, "retired native ID cannot recover");
+        }
+        let current = ax(&h);
+        ax_click(&mut h, current);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+    }
+
+    fn native_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn cold_native_tab_enter_batch_defers_to_focus_and_plain_enter_still_resumes() {
+        let (_lib, mut h, id) = open("cull-cold-tab-enter");
+        assert!(h.view.ctx.memory(|m| m.focused().is_none()));
+        h.events.push(native_key(egui::Key::Tab));
+        h.events.push(native_key(egui::Key::Enter));
+        h.step();
+        // Native Tab may focus a different control; do not execute the
+        // global Resume against the prior layout in the same batch.
+        assert_ne!(h.app.cull_view.mode, Mode::Stage);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+
+        let (_other_lib, mut fresh, id) = open("cull-cold-unowned-enter");
+        assert!(fresh.view.ctx.memory(|m| m.focused().is_none()));
+        key(&mut fresh, "Enter");
+        assert_eq!(fresh.app.cull_view.mode, Mode::Stage, "ordinary unowned Enter resumes");
+        assert_eq!(fresh.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+        assert!(available(&mut fresh));
+    }
+
+    #[test]
+    fn focused_cold_action_space_is_native_recovery_not_global_skip() {
+        let (_lib, mut h, id) = open("cull-cold-focused-space");
+        let hit = crate::control::widget_hit(&h.app, UNDO).unwrap();
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: hit.id.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(hit.id));
+        key(&mut h, "Space");
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+    }
+
+    #[test]
+    fn cold_batched_pointer_down_up_and_enter_belongs_to_real_recovery_not_resume() {
+        let (_lib, mut h, id) = open("cull-cold-pointer-enter-batch");
+        let at = crate::control::widget_rect(&h.app, UNDO).unwrap().center();
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        }
+        h.events.push(native_key(egui::Key::Enter));
+        // Craft runtime H0 delivers at most one press as the last event of
+        // a pass, then replays the queued release and Enter on the next pass.
+        h.step();
+        assert!(h.view.ctx.input(|i| i.pointer.primary_down()));
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+        assert!(available(&mut h));
+        h.step();
+        assert!(!h.view.ctx.input(|i| i.pointer.primary_down()));
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+    }
+
+    #[test]
+    fn retired_focused_cold_button_does_not_confer_global_resume_on_enter() {
+        let (_lib, mut h, id) = open("cull-cold-retired-focus");
+        let old = crate::control::widget_hit(&h.app, UNDO).unwrap().id;
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: old.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(old));
+        // A real re-entry of the same saved sitting replaces the Cull
+        // presentation without a host frame to clear the old egui focus.
+        h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(old));
+        h.events.push(native_key(egui::Key::Enter));
+        h.step();
+        assert_eq!(h.app.cull_view.mode, Mode::Start, "Enter on retired recovery is not Resume");
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+        assert!(available(&mut h));
+        assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, UNDO).is_some_and(|hit| hit.id != old)));
+        h.step();
+        let fresh = ax(&h);
+        ax_click(&mut h, fresh);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+    }
+
+    #[test]
+    fn retired_recovery_focus_does_not_restart_a_changed_source_on_enter() {
+        let (_lib, mut h, id) = open("cull-cold-filter-focus");
+        let old = crate::control::widget_hit(&h.app, UNDO).unwrap().id;
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Focus,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: old.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(old));
+        let serial = h.app.session.cull_run.as_ref().unwrap().serial;
+        let receipt = h.app.session.catalog.last_cull_receipt().unwrap().decision_sequence;
+
+        // Filter to the known picked exposure so an accidental restart
+        // would be a valid new run, not merely refused for an empty source.
+        h.app.run("library.filter", json!({"flag":"pick"})).unwrap();
+        assert!(crate::panels::cull::source_mismatch(&h.app));
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(old));
+        assert_eq!(h.app.session.catalog.last_cull_receipt().unwrap().decision_sequence, receipt);
+        h.events.push(native_key(egui::Key::Enter));
+        h.step();
+        assert!(crate::panels::cull::source_mismatch(&h.app));
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+        assert_eq!(h.app.session.catalog.last_cull_receipt().unwrap().decision_sequence, receipt);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+
+        // An independent, unowned Return on that same changed source still
+        // explicitly starts a new run and retires the incompatible receipt.
+        let (_other_lib, mut fresh, picked) = open("cull-cold-filter-unowned");
+        let serial = fresh.app.session.cull_run.as_ref().unwrap().serial;
+        fresh.app.run("library.filter", json!({"flag":"pick"})).unwrap();
+        assert!(crate::panels::cull::source_mismatch(&fresh.app));
+        fresh.step();
+        assert!(fresh.view.ctx.memory(|m| m.focused().is_none()));
+        assert!(fresh.app.session.catalog.last_cull_receipt().is_some());
+        key(&mut fresh, "Enter");
+        assert_ne!(fresh.app.session.cull_run.as_ref().unwrap().serial, serial);
+        assert!(!crate::panels::cull::source_mismatch(&fresh.app));
+        assert!(fresh.app.session.catalog.last_cull_receipt().is_none());
+        assert_eq!(fresh.app.session.catalog.photo(picked).unwrap().flag, Flag::Pick);
+    }
+
+    #[test]
+    fn held_and_native_cold_action_retire_across_modal_and_review_route_aba() {
+        let (_lib, mut h, id) = open("cull-cold-route-aba");
+        for modal in [true, false] {
+            let prior = ax(&h);
+            let at = press(&mut h);
+            if modal {
+                h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+                let (req, _) = crate::control::ControlRequest::new("ui.dialog.cancel", json!({}));
+                let ctx = h.view.ctx.clone();
+                assert!(matches!(crate::control::handle(&mut h.app,&ctx,&req),crate::control::Outcome::Done(reply) if reply["ok"] == true));
+            } else {
+                h.app.run("lens.grid", json!({})).unwrap();
+                h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+            }
+            assert_eq!(h.app.cull_view.mode, Mode::Start);
+            release(&mut h, at);
+            assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick);
+            assert!(available(&mut h), "only UI authority retired, not the current catalog receipt");
+            assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, UNDO).is_some_and(|hit| hit.id.accesskit_id() != prior)));
+            h.step();
+            ax_click(&mut h, prior);
+            assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::Pick, "old native button ID cannot recover");
+        }
+        let current = ax(&h);
+        ax_click(&mut h, current);
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+        assert!(!available(&mut h));
+    }
 }

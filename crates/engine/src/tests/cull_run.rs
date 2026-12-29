@@ -1521,3 +1521,468 @@ fn exact_comparison_plan_for_key_is_read_only_and_preserves_protected_physical_s
         assert_exact_comparison_plan(linked);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn durable_cull_pair(dir: &std::path::Path) -> (Session, PhotoId, PhotoId) {
+    let mut s = Session::new().with_fs();
+    s.open_library(dir, false).unwrap();
+    let a = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add_persisted(&mut s, 2, "2026-05-01T10:00:01");
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0]}));
+    s.flush_cull().unwrap();
+    (s, a, b)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_marks_only_undo_recovers_once_after_reopen() {
+    let dir = crate::tests::TestDir::new("durable-cull-once");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    assert!(s.catalog.last_cull_receipt().is_some());
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false, "normal Undo owns this session's cursor/taste");
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let ticket = info["ticket"].clone();
+    let mut wrong = ticket.clone();
+    wrong["decisionSequence"] = json!(u64::MAX);
+    assert!(s.execute("cull.undoLast", &wrong).is_err());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    let result = call(&mut s, "cull.undoLast", ticket.clone());
+    assert_eq!(result["marksRestored"], 2);
+    assert_eq!(result["positionRestored"], false);
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    assert!(s.execute("cull.undoLast", &ticket).is_err());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_old_ticket_cannot_cross_an_open_even_for_the_same_run() {
+    let dir = crate::tests::TestDir::new("durable-cull-open-nonce");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let old = call(&mut s, "cull.undoLastInfo", json!({}))["ticket"].clone();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let fresh = call(&mut s, "cull.undoLastInfo", json!({}))["ticket"].clone();
+    assert_ne!(old["nonce"], fresh["nonce"]);
+    let mut forged = fresh.clone();
+    forged["nonce"] = old["nonce"].clone();
+    assert!(s.execute("cull.undoLast", &forged).is_err());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    call(&mut s, "cull.undoLast", fresh);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_authority_retires_on_generic_undo_and_new_run() {
+    let dir = crate::tests::TestDir::new("durable-cull-retire");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    assert!(s.catalog.last_cull_receipt().is_some());
+    call(&mut s, "edit.undo", json!({}));
+    assert!(s.catalog.last_cull_receipt().is_none());
+    call(&mut s, "edit.redo", json!({}));
+    assert!(s.catalog.last_cull_receipt().is_none(), "redo is not new cold recovery authority");
+    call(&mut s, "cull.go", json!({"photo":a.0}));
+    call(&mut s, "cull.clear", json!({"photo":a.0}));
+    assert!(s.catalog.last_cull_receipt().is_some());
+    call(&mut s, "cull.start", json!({"ids":[a.0,b.0],"restart":true}));
+    assert!(s.catalog.last_cull_receipt().is_none());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_old_checkpoint_recovers_marks_but_ahead_checkpoint_retires() {
+    for ahead in [false, true] {
+        let dir = crate::tests::TestDir::new(if ahead { "durable-cull-ahead" } else { "durable-cull-behind" });
+        let (mut s, a, b) = durable_cull_pair(&dir);
+        let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+        let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+        let old = std::fs::read(&path).unwrap();
+        call(&mut s, "cull.commit", json!({"photo":a.0}));
+        s.close_library().unwrap();
+        drop(s);
+        let mut restored: Value = serde_json::from_slice(&old).unwrap();
+        if ahead {
+            restored["catalog_sequence"] = json!(u64::MAX);
+        }
+        lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&restored).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        let info = call(&mut s, "cull.undoLastInfo", json!({}));
+        assert_eq!(info["available"], !ahead);
+        if !ahead {
+            call(&mut s, "cull.undoLast", info["ticket"].clone());
+        }
+        assert_eq!([flag(&s, a), flag(&s, b)], if ahead { [Flag::Pick, Flag::Reject] } else { [Flag::None, Flag::None] });
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+        s.close_library().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_inverse_sync_failure_never_reports_success_or_reapplies() {
+    use lightcraft_catalog::fault::{self, Step};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let dir = crate::tests::TestDir::new("durable-cull-inverse-sync");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let ticket = call(&mut s, "cull.undoLastInfo", json!({}))["ticket"].clone();
+    let hook_path = s.library.as_ref().unwrap().dir.clone();
+    let fail = Arc::new(AtomicBool::new(true));
+    let held = fail.clone();
+    fault::install(
+        &hook_path,
+        Arc::new(move |step| {
+            if step == Step::Sync && held.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("test inverse sync failed"));
+            }
+            Ok(())
+        }),
+    );
+    let err = s.execute("cull.undoLast", &ticket).unwrap_err();
+    assert!(matches!(err, crate::EngineError::NotSaved(_)), "{err:?}");
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    assert!(s.execute("cull.undoLast", &ticket).is_err());
+    fail.store(false, Ordering::SeqCst);
+    fault::remove(&hook_path);
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_physical_mixed_pair_and_excluded_sibling_restore_exact() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let dir = crate::tests::TestDir::new("durable-cull-physical");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let jpeg = add_persisted(&mut s, 1, "2026-05-01T10:00:00");
+    let b = add_persisted(&mut s, 2, "2026-05-01T10:00:01");
+    let outside = add_persisted(&mut s, 3, "2026-05-01T10:00:02");
+    let raw = s.catalog.alloc_photo_id();
+    let mut original = Photo::new(raw, Source::File { path: "/nowhere/IMG_0001.NEF".into() }, "IMG_0001.NEF", "NEF", 40, 30, "2026-05-01T10:00:00");
+    original.kind = MediaKind::Raw;
+    original.captured = Some("2026-05-01T10:00:00".into());
+    original.flag = Flag::Reject;
+    s.commit(
+        "fixture",
+        Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(original) },
+            ],
+        },
+    )
+    .unwrap();
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    call(&mut s, "cull.start", json!({"ids":[raw.0,b.0]}));
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    call(&mut s, "cull.commit", json!({"photo":raw.0}));
+    assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Pick, Flag::Pick, Flag::Reject, Flag::None]);
+    let receipt = s.catalog.last_cull_receipt().unwrap();
+    assert_eq!(receipt.outside_run, vec![outside]);
+    assert_eq!(receipt.marks.len(), 4);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    assert_eq!(info["marks"], 3);
+    call(&mut s, "cull.undoLast", info["ticket"].clone());
+    assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Reject, Flag::None, Flag::None, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_inverse_preappend_failure_recovers_old_receipt_from_older_checkpoint() {
+    use lightcraft_catalog::fault::{self, Step};
+    use std::sync::Arc;
+    let dir = crate::tests::TestDir::new("durable-cull-preappend");
+    let hook_path = std::fs::canonicalize(&*dir).unwrap();
+    fault::write_on_caller(&hook_path, true);
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    s.flush_cull().unwrap();
+    let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+    let old_checkpoint = std::fs::read(&path).unwrap();
+    let ticket = call(&mut s, "cull.undoLastInfo", json!({}))["ticket"].clone();
+    fault::install(
+        &hook_path,
+        Arc::new(move |step| {
+            if step == Step::Write {
+                return Err(std::io::Error::other("test inverse preappend failed"));
+            }
+            Ok(())
+        }),
+    );
+    assert!(matches!(s.execute("cull.undoLast", &ticket), Err(crate::EngineError::NotSaved(_))));
+    assert!(s.catalog.last_cull_receipt().is_none());
+    s.flush_cull().unwrap();
+    drop(s); // intentionally no clean catalog close or retry
+    fault::remove(&hook_path);
+    fault::write_on_caller(&hook_path, false);
+    // Crash before asynchronous checkpoint update persisted: use that exact older fixture state.
+    lightcraft_catalog::safe_file::write_atomic(&path, &old_checkpoint).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    let new_ticket = call(&mut s, "cull.undoLastInfo", json!({}))["ticket"].clone();
+    assert!(new_ticket.is_object());
+    assert!(s.execute("cull.undoLast", &ticket).is_err());
+    call(&mut s, "cull.undoLast", new_ticket);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_mixed_membership_checkpoint_epoch_never_recovers() {
+    let dir = crate::tests::TestDir::new("durable-cull-epoch-mismatch");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+    let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+    let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    checkpoint["partition_epoch"] = json!(99);
+    lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert!(s.catalog.last_cull_receipt().is_none());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_outbox_generation_is_atomic_for_decision_and_recovered_inverse() {
+    let dir = crate::tests::TestDir::new("durable-cull-xmp-outbox");
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    // Intentionally offline originals owned by the disposable fixture. The
+    // canonical source check fails before any sidecar can be written.
+    let id = s.catalog.alloc_photo_id();
+    let path = dir.join("never-created").join("offline.jpg");
+    let mut photo = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, "offline.jpg", "JPEG", 40, 30, "2026-05-01T10:00:00");
+    photo.captured = Some("2026-05-01T10:00:00".into());
+    s.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    call(&mut s, "library.xmpPreferences", json!({"autoWrite":true}));
+    call(&mut s, "cull.start", json!({"ids":[id.0]}));
+    s.flush_cull().unwrap();
+    call(&mut s, "cull.pick", json!({"photo":id.0}));
+    assert_eq!(flag(&s, id), Flag::Pick);
+    assert_eq!(s.catalog.xmp_pending(id), Some(1));
+    assert!(s.catalog.last_cull_receipt().is_some());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(id), Some(1));
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    call(&mut s, "cull.undoLast", info["ticket"].clone());
+    assert_eq!(flag(&s, id), Flag::None);
+    assert_eq!(s.catalog.xmp_pending(id), Some(2));
+    assert!(s.catalog.last_cull_receipt().is_none());
+    assert!(!path.exists());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(flag(&s, id), Flag::None);
+    assert_eq!(s.catalog.xmp_pending(id), Some(2));
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_refresh_retries_retirement_before_ancillary_success() {
+    use lightcraft_catalog::fault::{self, Step};
+    use std::sync::Arc;
+
+    for caller_write in [true, false] {
+        let dir = crate::tests::TestDir::new(if caller_write { "cull-retire-preappend" } else { "cull-retire-sync" });
+        fault::write_on_caller(&dir, caller_write);
+        let (mut s, a, b) = durable_cull_pair(&dir);
+        let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+        call(&mut s, "cull.commit", json!({"photo":a.0}));
+        s.close_library().unwrap();
+        drop(s);
+
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        let info = call(&mut s, "cull.undoLastInfo", json!({}));
+        assert_eq!(info["available"], true);
+        let ticket = info["ticket"].clone();
+        // This is a no-op refresh of the same partition. An old durable
+        // receipt would still match it exactly if the clear stayed unwritten.
+        fault::install(
+            &dir,
+            Arc::new(move |step| {
+                if step == if caller_write { Step::Write } else { Step::Sync } {
+                    return Err(std::io::Error::other("test retirement write failed"));
+                }
+                Ok(())
+            }),
+        );
+        for attempt in 0..2 {
+            let err = s.execute("cull.refreshStacks", &json!({})).unwrap_err();
+            assert!(matches!(err, crate::EngineError::NotSaved(_)), "attempt {attempt}: {err:?}");
+            assert!(s.catalog.last_cull_receipt().is_none());
+            assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+        }
+
+        fault::remove(&dir);
+        let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+        assert_eq!(refreshed["run"], serial);
+        assert!(s.catalog.last_cull_receipt().is_none());
+        assert!(s.execute("cull.undoLast", &ticket).is_err());
+        s.flush_cull().unwrap();
+        drop(s); // deliberately no closing catalog snapshot
+        fault::write_on_caller(&dir, false);
+
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        assert!(s.catalog.last_cull_receipt().is_none());
+        assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+        assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+        s.close_library().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_successful_close_revokes_only_this_open_ticket() {
+    let dir = crate::tests::TestDir::new("cull-recovery-close");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let old = info["ticket"].clone();
+    s.close_library().unwrap();
+    // close_library flushes-for-quit but deliberately still retains the
+    // Session object, run, lock and numeric generation. It must not retain
+    // this opening's recovery authority if the caller continues using it.
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert!(s.execute("cull.undoLast", &old).is_err());
+    assert!(s.catalog.last_cull_receipt().is_some(), "close is not a durable receipt cancellation");
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    assert_ne!(old["nonce"], info["ticket"]["nonce"]);
+    assert!(s.execute("cull.undoLast", &old).is_err());
+    call(&mut s, "cull.undoLast", info["ticket"].clone());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_scope_transition_cannot_aba_but_noop_preserves_ticket() {
+    let dir = crate::tests::TestDir::new("cull-recovery-scope");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let old = info["ticket"].clone();
+    let previous = call(&mut s, "cull.state", json!({}))["scope"].clone();
+    assert_eq!(call(&mut s, "cull.scope", json!({"scope":previous.clone()}))["scope"], previous);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["ticket"], old, "same-scope no-op preserves receipt");
+    let different = if previous == "picks" { json!("all") } else { json!("picks") };
+    assert_eq!(call(&mut s, "cull.scope", json!({"scope":different.clone()}))["scope"], different);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert_eq!(call(&mut s, "cull.scope", json!({"scope":previous.clone()}))["scope"], previous);
+    assert!(s.execute("cull.undoLast", &old).is_err());
+    assert!(s.catalog.last_cull_receipt().is_none());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    s.flush_cull().unwrap();
+    drop(s); // no closing catalog snapshot
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["scope"], previous);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    s.close_library().unwrap();
+}

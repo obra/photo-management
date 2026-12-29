@@ -208,6 +208,7 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
         spent = crate::panels::scroll_focus::focus_by_keys(ctx);
     }
     let mut events = ctx.input(|i| i.events.clone());
+    let recovery_native = super::recovery::owns_native_activation(app, ctx, &events);
     // The actual pointer target is resolved by this frame's widgets, after
     // keyboard dispatch. A simultaneous key must not apply or choose the
     // prior focused Board row. Preserve the normal pointer Apply gesture by
@@ -254,7 +255,9 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
     }
     if super::source_mismatch(app) {
         app.cull_view.armed = None;
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        // A retired recovery gesture is not consent to replace the saved
+        // sitting and retire its marks-only receipt.
+        if !recovery_native && ctx.input(|i| i.key_pressed(Key::Enter)) {
             let _ = app.run("view.cull", json!({"sourceOnly":true,"restart":true}));
         } else if events.iter().any(escape) {
             app.cull_view.mode = Mode::Stage;
@@ -306,6 +309,9 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
                     matched(app, key, physical_key, modifiers)
                 };
                 if let Some(id) = id {
+                    if app.cull_view.mode == Mode::Start && recovery_native && matches!(key, Key::Enter | Key::Space) {
+                        continue; // native activation owns this batch, not global Resume/Skip
+                    }
                     if (board_pointer || board_native_focus) && app.cull_view.mode == Mode::Board && id == "cullView.start" {
                         continue;
                     }

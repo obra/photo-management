@@ -1429,7 +1429,9 @@ impl Session {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
             self.sync_cull();
-            if id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.summary") || matches!(id, "edit.undo" | "edit.redo") {
+            if id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.summary" | "cull.undoLastInfo")
+                || matches!(id, "edit.undo" | "edit.redo")
+            {
                 self.queue_cull();
             }
         }
@@ -1577,6 +1579,80 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
+    /// A physical-marks-only edit with its validated receipt, or the exact
+    /// recovery inverse. XMP outbox intents are already prepared alongside
+    /// the marks and never enter ordinary user history.
+    pub(crate) fn commit_cull_receipt(
+        &mut self,
+        label: &str,
+        ops: Vec<Op>,
+        receipt: Option<lightcraft_catalog::cull_receipt::CullReceipt>,
+    ) -> Result<()> {
+        fn flags_only(op: Op) -> Op {
+            match op {
+                Op::SetFlag { .. } => op,
+                Op::Batch { ops } => {
+                    Op::Batch { ops: ops.into_iter().map(flags_only).filter(|op| !matches!(op, Op::Batch { ops } if ops.is_empty())).collect() }
+                }
+                _ => Op::Batch { ops: Vec::new() },
+            }
+        }
+        let sequence = receipt.as_ref().map(|r| r.decision_sequence);
+        let mut decorated = ops.clone();
+        if let Some(receipt) = receipt {
+            decorated.push(Op::SetCullReceipt { receipt: Some(Box::new(receipt)) });
+        }
+        let fwd = Op::Batch { ops: decorated };
+        let (inv, failure, fwd) = match self.apply_through(
+            fwd.clone(),
+            |catalog, op| match sequence {
+                Some(seq) => catalog.apply_cull_decision(op, seq),
+                // Only the engine's exact, authorized inverse enters here.
+                // An ordinary marks batch clears authority atomically, with
+                // its prevalidated XMP edits; its XMP inverse is system-only.
+                None => catalog.apply(op),
+            },
+            true,
+            None,
+        ) {
+            Ok(inv) => (flags_only(inv), None, fwd),
+            Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
+                let remaining = *remaining;
+                // Unexpected rollback failure must never publish recovery authority.
+                (
+                    flags_only(remaining.clone()),
+                    Some(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining: Box::new(remaining) })),
+                    Op::Batch { ops },
+                )
+            }
+            Err(e) => return Err(e),
+        };
+        self.pending_log.push(fwd);
+        self.undo.push(UndoEntry {
+            label: label.to_string(),
+            op: inv,
+            folder: None,
+            retry_inverse: Vec::new(),
+            retry_sidecars: Vec::new(),
+            trash: None,
+            stem_shares: rename::StemShares::new(),
+            album_selection: None,
+            sort: None,
+            cull_cursor: None,
+            preserve_faces: None,
+            leave_sidecars: false,
+            ingest: None,
+        });
+        self.commits = self.commits.wrapping_add(1);
+        if self.undo.len() > UNDO_LIMIT {
+            let mut dropped = self.undo.remove(0);
+            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+        }
+        let redo = std::mem::take(&mut self.redo);
+        self.discard_redo(redo);
+        failure.map_or(Ok(()), Err)
+    }
+
     /// Keep the latest committed settings as the base for any later previews during the drag.
     fn remember_committed_develop(&mut self, op: &Op) {
         if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
@@ -1658,7 +1734,7 @@ impl Session {
     fn apply_through(
         &mut self,
         op: Op,
-        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
+        apply: impl FnOnce(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
         invalidate_reads: bool,
         preserve_faces: Option<&ConversionHashes>,
     ) -> Result<Op> {

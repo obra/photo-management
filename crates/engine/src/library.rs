@@ -2138,6 +2138,7 @@ impl Session {
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
         self.closing_snapshot()?;
+        self.close_cull_recovery();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.archive_verify {
             worker.cancel();
