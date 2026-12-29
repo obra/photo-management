@@ -135,18 +135,54 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         app.cull_view.mode = Mode::Stage;
         back(app);
     }
-    let source_rect = at(row.left() + 45.0, row.width() * 0.32);
+    // Only the source title may elide. The exact position in a long run
+    // is essential, so size it from the actual font and keep its right
+    // anchor beside the group provenance badge.
+    let group_label = format!("{} {} {} {}", tr("Group"), s.pos.stop, tr("of"), s.pos.stops);
+    let group_width =
+        (ui.painter().layout_no_wrap(group_label.clone(), Tokens::get(ui.ctx()).semibold(13.0), p.text).size().x + 14.0).ceil().max(104.0);
+    let group_rect = at(row.center().x - 4.0 - group_width, group_width);
+    let source_width = (group_rect.left() - row.left() - 57.0).max(1.0).min(row.width() * 0.32);
+    let companion = super::companion_decisions(app, lightcraft_catalog::PhotoId(s.target.photo));
+    // Matching files get one quiet header label in *both* wide layouts;
+    // the title alone may elide to reserve room. The separate dock warning
+    // remains authoritative for different physical decisions.
+    let pair_label = "RAW+JPEG/HEIF";
+    let pair_width = if companion == Some(false) {
+        (ui.painter().layout_no_wrap(pair_label.to_owned(), Tokens::get(ui.ctx()).font(11.0), p.muted).size().x + 8.0)
+            .ceil()
+            .min((source_width - 8.0).max(0.0))
+    } else {
+        0.0
+    };
+    let title_width = (source_width - pair_width - if pair_width > 0.0 { 7.0 } else { 0.0 }).max(1.0);
+    let source_rect = at(row.left() + 45.0, title_width);
     let mut source = wide_child(ui, "review-source", source_rect, egui::Layout::left_to_right(egui::Align::Center));
     // Run-wide visibility and current-group scope are distinct. Keep the
     // complete run count on the real source label for assistive technology
     // even though the quiet header moves its visible duplicate into More.
     let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
-    let source_label = format!("{} · {account}", s.name);
+    let mut source_label = format!("{} · {account}", s.name);
+    if let Some(mixed) = companion {
+        source_label.push_str(" · ");
+        source_label.push_str(tr(if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" }));
+    }
     let source_response =
         source.add(egui::Label::new(RichText::new(&s.name).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&source_label);
     crate::widgets::screen_reader_name(source.ctx(), source_response.id, &source_label);
-    let group_rect = at(row.center().x - 108.0, 104.0);
-    let group_label = format!("{} {} {} {}", tr("Group"), s.pos.stop, tr("of"), s.pos.stops);
+    if pair_width > 0.0 {
+        let mut pairing =
+            wide_child(ui, "review-paired-exposure", at(source_rect.right() + 7.0, pair_width), egui::Layout::left_to_right(egui::Align::Center));
+        let spoken = tr("RAW+JPEG/HEIF · One exposure");
+        let r = pairing
+            .add(egui::Label::new(RichText::new(pair_label).font(Tokens::get(ui.ctx()).font(11.0)).color(p.muted)).truncate())
+            .on_hover_text(format!(
+                "{spoken}. {}",
+                tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads.")
+            ));
+        crate::widgets::screen_reader_name(pairing.ctx(), r.id, spoken);
+        crate::widgets::register_response("cull:companions", r.rect, &r);
+    }
     let current = s.pos.stop.saturating_sub(1);
     let n = app.session.cull_run.as_ref().map_or(0, |c| c.run().stops().frames(current).len());
     let spoken = format!("{} {} · {n} {} · {group_label}", tr("Stop"), s.pos.stop, tr(if n == 1 { "photo" } else { "photos" }));
@@ -171,6 +207,19 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         let detail = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
         crate::widgets::screen_reader_name(group.ctx(), r.id, detail);
         r.on_hover_text(detail);
+    }
+    // A pending structural change is a single explicit action, not an
+    // extra banner eating the photograph. Keep the actual refresh route.
+    if s.stack_updates_ready {
+        let refresh_name = format!("{} · {}", tr("Refresh stacks"), tr("Update discovered stacks, keeping decisions and your place"));
+        let r = button(
+            ui,
+            at(reason_rect.right() + 8.0, 146.0),
+            Control { id: "refresh-stacks", text: tr("Refresh stacks"), spoken: &refresh_name, key: "", icon: Some(Icon::Stack), face: Face::Fill },
+        );
+        if release_pointer_focus(&r).clicked() {
+            action(app, "cull.refreshStacks", json!({}));
+        }
     }
     let board_key = shortcut(app, "cullView.board");
     let board_name = if board_key.is_empty() { tr("Board").to_owned() } else { format!("{} ({board_key})", tr("Board")) };
@@ -240,7 +289,14 @@ pub(super) fn reads_and_zoom(app: &mut LightcraftApp, ui: &mut Ui, reads_rect: R
     let r = button(
         ui,
         reads_rect,
-        Control { id: "reads-toggle", text: tr("Technical reads"), spoken: &spoken, key: "", icon: Some(Icon::Sliders), face: Face::Fill },
+        Control {
+            id: "reads-toggle",
+            text: tr(if reads_rect.width() < 120.0 { "Reads" } else { "Technical reads" }),
+            spoken: &spoken,
+            key: "",
+            icon: Some(Icon::Sliders),
+            face: Face::Fill,
+        },
     );
     if release_pointer_focus(&r).clicked() {
         let _ = keys::run(app, "cullView.reads");
@@ -256,8 +312,8 @@ pub(super) fn reads_and_zoom(app: &mut LightcraftApp, ui: &mut Ui, reads_rect: R
 pub(super) fn right_context(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect) {
     let p = ShellPalette::current(ui.ctx());
     let right = area.right() - 24.0;
-    let reads = Rect::from_min_size(pos2(right - 167.0, area.top() + 21.0), vec2(167.0, 35.0));
-    let zoom = Rect::from_min_size(pos2(right - 111.0, area.top() + 90.0), vec2(111.0, 32.0));
+    let reads = Rect::from_min_size(pos2(right - 211.0, area.top() + 21.0), vec2(94.0, 35.0));
+    let zoom = Rect::from_min_size(pos2(right - 111.0, area.top() + 21.0), vec2(111.0, 35.0));
     reads_and_zoom(app, ui, reads, zoom);
     let recommendation = app
         .cull_view
@@ -266,11 +322,12 @@ pub(super) fn right_context(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, 
         .filter(|v| !v.early && !s.bracket)
         .and_then(super::reads::clear_best)
         .and_then(|i| s.frames.iter().find(|f| f.index == i))
-        .map(|f| format!("{} {}", tr("Recommended frame"), f.index + 1))
-        .unwrap_or_else(|| tr("No recommendation shown").to_owned());
-    let rec = Rect::from_min_size(pos2(right - 205.0, reads.bottom() + 3.0), vec2(205.0, 20.0));
-    let mut label = wide_child(ui, "review-recommendation", rec, egui::Layout::right_to_left(egui::Align::Center));
-    label.add(egui::Label::new(RichText::new(&recommendation).size(11.0).color(p.muted)).truncate()).on_hover_text(recommendation);
+        .map(|f| format!("{} {}", tr("Recommended frame"), f.index + 1));
+    if let Some(recommendation) = recommendation {
+        let rec = Rect::from_min_size(pos2(right - 205.0, reads.bottom() + 3.0), vec2(205.0, 20.0));
+        let mut label = wide_child(ui, "review-recommendation", rec, egui::Layout::right_to_left(egui::Align::Center));
+        label.add(egui::Label::new(RichText::new(&recommendation).size(11.0).color(p.muted)).truncate()).on_hover_text(recommendation);
+    }
 }
 
 fn action_button(app: &mut LightcraftApp, ui: &mut Ui, rect: Rect, id: &str, text: &str, face: Face, icon: Option<Icon>) {
@@ -306,11 +363,11 @@ pub(super) fn dock(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rec
     let start = area.left() + 510.0 + (area.width() - 1440.0) * 0.70;
     let context = Rect::from_min_max(pos2(keep_rect.right() + 12.0, y + 1.0), pos2(start - 12.0, y + 40.0));
     keep_context(ui, s, context, side);
-    action_button(app, ui, at(start, 110.0), "skip", "Skip", Face::Fill, None);
+    action_button(app, ui, at(start, 110.0), "skip", "Skip", Face::Ghost, None);
     ui.painter().vline(start + 126.0, (y - 2.0)..=(y + 42.0), Stroke::new(1.0, p.divider));
-    action_button(app, ui, at(start + 142.0, 88.0), "pick", "Pick", Face::Fill, None);
-    action_button(app, ui, at(start + 240.0, 98.0), "reject", "Reject", Face::Fill, None);
-    action_button(app, ui, at(start + 350.0, 88.0), "clear", "Clear", Face::Fill, None);
+    action_button(app, ui, at(start + 142.0, 88.0), "pick", "Pick", Face::Ghost, None);
+    action_button(app, ui, at(start + 240.0, 98.0), "reject", "Reject", Face::Ghost, None);
+    action_button(app, ui, at(start + 350.0, 88.0), "clear", "Clear", Face::Ghost, None);
     if !side {
         reads_and_zoom(app, ui, at(start + 448.0, 151.0), at(start + 606.0, 110.0));
     }

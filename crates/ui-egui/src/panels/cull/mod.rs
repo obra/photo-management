@@ -23,6 +23,8 @@ mod tests;
 mod tests_ab;
 #[cfg(test)]
 mod tests_adaptive_stage;
+#[cfg(test)]
+mod tests_review_chrome;
 
 pub(crate) use ab::{draw_title_return, title_return_context};
 pub(crate) use keys::{default_key as scoped_default, handle_keys, run as run_view_key};
@@ -801,7 +803,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     // title chrome; warning rows remain additional real reservations.
     let shell_top = ui.available_rect_before_wrap().top();
     let header_height = if wide_layout { (98.0 - shell_top).clamp(38.0, 42.0) } else { 46.0 };
-    let header_height = header_height + if s.save_problem.is_some() { 22.0 } else { 0.0 } + if s.stack_updates_ready { 36.0 } else { 0.0 };
+    let header_height = header_height + if s.save_problem.is_some() { 22.0 } else { 0.0 };
     let header_frame = if wide_layout {
         egui::Frame::NONE.fill(crate::theme::ShellPalette::current(ui.ctx()).background).inner_margin(egui::Margin {
             left: 0,
@@ -895,8 +897,11 @@ fn stage_dock_height(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, 
     };
     // Only a paired exposure adds a dock row. Budget its actual small-text
     // height and the inter-row gap rather than clipping the progress/actions.
+    let companion = companion_decisions(app, PhotoId(s.target.photo));
+    // Matching files are disclosed in wide photo/source context rather than
+    // wasting a dock row. Divergent marks remain a visible dock warning.
     let companion_row =
-        if companion_decisions(app, PhotoId(s.target.photo)).is_some() { ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0 } else { 0.0 };
+        if companion == Some(true) || (!wide && companion.is_some()) { ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0 } else { 0.0 };
     // With one total stop, the compact navigator lives in the progress
     // row. No second thumbnail of the already staged exposure is needed.
     let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
@@ -994,8 +999,17 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool) {
                 back(app);
             }
             ui.label(RichText::new(tr("CULL")).color(selection_color(ui.ctx())).small().strong());
-            let width = (ui.available_width() - 312.0).max(50.0);
-            ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&s.name).size(14.0).strong()).truncate()).on_hover_text(&s.name);
+            let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
+            let reserved = if s.stack_updates_ready { 450.0 } else { 312.0 };
+            let width = (ui.available_width() - reserved).max(50.0);
+            let source_label = format!("{} · {account}", s.name);
+            let r = ui.add_sized([width, 24.0], egui::Label::new(RichText::new(&s.name).size(14.0).strong()).truncate()).on_hover_text(&source_label);
+            crate::widgets::screen_reader_name(ui.ctx(), r.id, &source_label);
+            if s.stack_updates_ready
+                && control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false)
+            {
+                action(app, "cull.refreshStacks", json!({}));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if control(ui, "backlog", tr("Backlog"), "Open backlog", false) {
                     mode(app, Mode::Backlog);
@@ -1003,17 +1017,12 @@ fn header(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool) {
                 if control(ui, "board", tr("Board"), "Review board (R)", false) {
                     mode(app, Mode::Board);
                 }
-                let account = format!("{} {} · {} {}", s.shown, tr("shown"), s.counts.photos.saturating_sub(s.shown), tr("hidden"));
-                ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
+                // Source hover and accessibility retain complete counts if
+                // compact controls need the room for a meaningful refresh.
+                if !s.stack_updates_ready {
+                    ui.add(egui::Label::new(RichText::new(account).color(t.text_label).size(12.0)).truncate());
+                }
             });
-        });
-    }
-    if s.stack_updates_ready {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("Stack updates ready")).color(selection_color(ui.ctx())).strong());
-            if control(ui, "refresh-stacks", tr("Refresh stacks"), "Update discovered stacks, keeping decisions and your place", false) {
-                action(app, "cull.refreshStacks", json!({}));
-            }
         });
     }
     if let Some(problem) = &s.save_problem {
@@ -1329,12 +1338,14 @@ fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: b
         // Fit-only side controls live above the drawer, which remains the
         // original scrollable exact-file/face-setup inspector. Fallback
         // starts the full drawer at top when the photo needs the matte.
-        let top = available.top() + if side { 132.0 } else { 0.0 };
+        let top = available.top() + if side { 78.0 } else { 0.0 };
         let drawer = egui::Rect::from_min_max(egui::pos2(available.right() - read_width, top), available.right_bottom());
         let t = Tokens::get(ui.ctx());
-        let fill = if wide { crate::theme::ShellPalette::current(ui.ctx()).chrome } else { t.chrome };
+        let fill = if wide { crate::theme::ShellPalette::current(ui.ctx()).background } else { t.chrome };
         ui.painter().rect_filled(drawer, 0.0, fill);
-        ui.painter().vline(drawer.left(), drawer.y_range(), egui::Stroke::new(1.0, t.divider));
+        if !wide {
+            ui.painter().vline(drawer.left(), drawer.y_range(), egui::Stroke::new(1.0, t.divider));
+        }
         let inside = drawer.shrink(8.0);
         let mut reads_ui = ui.new_child(egui::UiBuilder::new().id_salt("grouped-reads").max_rect(inside));
         reads_ui.shrink_clip_rect(inside);
@@ -1865,19 +1876,25 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
         s.pos.frame,
         s.pos.frames
     );
-    let decided = format!("{done} {} {} {}", tr("of"), s.counts.photos, tr("photographs decided"));
     let compact = format!("{done}/{} {}", s.counts.photos, tr("decided"));
+    let remaining = s.counts.photos.saturating_sub(done);
+    let spoken = format!(
+        "{compact} · {}% · {remaining} {} · {pos}",
+        (progress * 100.0).round() as u32,
+        tr(if remaining == 1 { "photograph left" } else { "photographs left" })
+    );
     let mut count = wide_child(ui, "wide-count", line(12.0, 19.0), egui::Layout::top_down(egui::Align::Min));
-    let r = count.add(egui::Label::new(RichText::new(&decided).size(13.0).strong().color(p.text)).truncate()).on_hover_text(&pos);
-    crate::widgets::screen_reader_name(count.ctx(), r.id, &format!("{compact} · {pos}"));
+    let tokens = Tokens::get(count.ctx());
+    let label = if count.painter().layout_no_wrap(compact.clone(), tokens.semibold(13.0), p.text).size().x <= width {
+        compact
+    } else {
+        format!("{done}/{}", s.counts.photos)
+    };
+    let r = count.add(egui::Label::new(RichText::new(label).font(tokens.semibold(13.0)).color(p.text)).truncate()).on_hover_text(&spoken);
+    crate::widgets::screen_reader_name(count.ctx(), r.id, &spoken);
     let mut bar = wide_child(ui, "wide-progress", line(36.0, 5.0), egui::Layout::top_down(egui::Align::Min));
     bar.visuals_mut().extreme_bg_color = p.divider;
     bar.add(egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_height(5.0).desired_width(width.min(152.0)).fill(p.accent));
-    let percent_rect = egui::Rect::from_min_size(pos2(left + width.min(152.0) + 9.0, area.top() + 29.0), vec2(42.0, 19.0));
-    if percent_rect.right() <= area.right() {
-        let mut pct = wide_child(ui, "review-progress-percent", percent_rect, egui::Layout::top_down(egui::Align::Min));
-        pct.label(RichText::new(format!("{}%", (progress * 100.0).round() as u32)).size(11.0).color(p.muted));
-    }
     let mut scope_text = wide_child(ui, "wide-scope-context", line(45.0, 28.0), egui::Layout::top_down(egui::Align::Min));
     scope_text.spacing_mut().item_spacing.y = 0.0;
     let label = format!("{} {} · {} {}", s.frames.len(), tr("shown"), s.hidden, tr("hidden"));
@@ -1887,12 +1904,6 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
     if !side || overflow {
         let response = scope_text.add(egui::Label::new(RichText::new(visible).size(11.0).color(p.muted)).truncate()).on_hover_text(&label);
         crate::widgets::screen_reader_name(scope_text.ctx(), response.id, &label);
-    } else {
-        // Actual remaining undecided exposures, independent of run ranking;
-        // do not invent "capture order" for a ranked or restored sitting.
-        let remaining = s.counts.photos.saturating_sub(done);
-        let detail = format!("{remaining} {}", tr(if remaining == 1 { "photograph left" } else { "photographs left" }));
-        scope_text.label(RichText::new(detail).size(11.0).color(p.muted));
     }
     if overflow {
         scope_text.add(
@@ -1905,11 +1916,6 @@ fn wide_progress(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui:
 }
 
 fn wide_group_navigation(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: egui::Rect) {
-    let right = area.right() - 24.0;
-    let width = (area.width() - 32.0).max(1.0);
-    let row = |offset, height| egui::Rect::from_min_size(egui::pos2(right - width, area.top() + offset), vec2(width, height));
-    let mut group = wide_child(ui, "wide-group-nav-label", row(12.0, 19.0), egui::Layout::right_to_left(egui::Align::Center));
-    group.label(RichText::new(tr("Previous / next group")).size(11.0).color(crate::theme::ShellPalette::current(ui.ctx()).muted));
     review_chrome::navigation(app, ui, s, area);
 }
 
@@ -1939,7 +1945,9 @@ fn wide_grouped_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, side:
     if notice.is_positive() {
         let mut notices = wide_child(ui, "wide-status", notice, egui::Layout::top_down(egui::Align::Min));
         notices.spacing_mut().item_spacing.y = 2.0;
-        companion_line(app, &mut notices, s);
+        if companion_decisions(app, PhotoId(s.target.photo)) == Some(true) {
+            companion_line(app, &mut notices, s);
+        }
         if let Some(status) = app.cull_view.message.as_deref() {
             notices.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
         }
