@@ -419,6 +419,61 @@ fn editorial_title_subtitle_and_caption_have_actual_distinct_painted_rows() {
     );
 }
 
+#[test]
+fn compact_editorial_account_has_one_visible_count_and_exact_accessible_details() {
+    let (_fixture, mut h) = gallery("library-compact-one-account", "paper");
+    let before = physical_marks(&h);
+    let account = command(&mut h, "library.account", json!({}));
+    let details =
+        format!("{} photos · {} stacks · {} picks · {} rejects", account["photos"], account["stacks"], account["picked"], account["rejected"]);
+    for width in [1100.0, 1025.0] {
+        h.size = vec2(width, 700.0);
+        assert!(h.step_until(WAIT, |h| {
+            has_ink(h, "12 photographs · 12 original files") && crate::control::widget_hit(&h.app, "account:cull").is_some_and(|hit| hit.enabled)
+        }));
+        h.step();
+        assert!(!has_ink(&h, "12 photos"), "body owns the visible source account at {width}");
+        assert!(has_ink(&h, "12 undecided"), "the exact separate Cull action remains visible");
+        assert!(crate::control::widget_hit(&h.app, "workspace:info").is_some_and(|hit| hit.enabled));
+        assert!(crate::control::widget_hit(&h.app, "workspace:keywords").is_some_and(|hit| hit.enabled));
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+        assert!(
+            tree.update().nodes.iter().any(|(_, node)| {
+                node.label().or(node.value()).is_some_and(|label| label == "12 photographs · 12 original files")
+                    && node.description().is_some_and(|description| description.contains(&details))
+            }),
+            "the body count retains the full exact source summary on accessibility at {width}"
+        );
+    }
+    assert_eq!(physical_marks(&h), before);
+    // Expanded controls were requested explicitly: their account remains visible.
+    command(&mut h, "view.libraryControls", json!({}));
+    assert!(h.step_until(WAIT, |h| has_ink(h, "12 photos")));
+    command(&mut h, "view.libraryControls", json!({}));
+    // Too little predicted body room may use the older narrow header.
+    ask(&mut h, "ui.set", json!({"leftPanel":true,"leftWidth":470.0}));
+    assert!(h.step_until(WAIT, |h| has_ink(h, "12 photos")));
+    assert!(crate::control::widget_hit(&h.app, "account:cull").is_some_and(|hit| hit.enabled));
+    assert_eq!(physical_marks(&h), before);
+}
+
+#[test]
+fn compact_filtered_account_keeps_the_actual_clear_hidden_action() {
+    let (_fixture, mut h) = gallery("library-compact-filtered-account", "paper");
+    let before = physical_marks(&h);
+    h.size = vec2(1100.0, 700.0);
+    command(&mut h, "library.filter", json!({"rating":5}));
+    assert!(h.step_until(WAIT, |h| {
+        has_ink(h, "0 shown · 12 photographs · 12 original files in source")
+            && crate::control::widget_hit(&h.app, "account:hidden").is_some_and(|hit| hit.enabled)
+    }));
+    assert!(h.app.session.visible_cloned().is_empty());
+    assert!(!has_ink(&h, "12 photos"));
+    click(&mut h, "account:hidden");
+    assert_eq!(h.app.session.visible_cloned().len(), 12);
+    assert_eq!(physical_marks(&h), before);
+}
+
 /// Native painted text, not model text or a registered geometry name.
 fn has_ink(h: &Headless, text: &str) -> bool {
     h.view.painted_shapes().into_iter().any(|shape| {

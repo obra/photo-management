@@ -1098,6 +1098,9 @@ fn people_and_the_name_box_offer_to_set_face_recognition_up() {
     }
     // no model: the offer is there, and one click lands in Settings ▸ Faces
     assert!(offers(&mut h));
+    let painted = h.painted_text();
+    assert!(painted.iter().any(|text| text == "Set up face recognition"), "{painted:?}");
+    assert!(!painted.iter().any(|text| text.contains("Face recognition needs a model to suggest names")), "{painted:?}");
     let r = h.request("ui.clickWidget", json!({"id": "faces:setup"}), t);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

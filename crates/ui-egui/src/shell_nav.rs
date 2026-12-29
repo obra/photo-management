@@ -622,6 +622,9 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         .and_then(|id| app.session.catalog.photo(id))
                         .map(|photo| photo.file_name.clone())
                         .unwrap_or_else(|| crate::i18n::source_title(&app.session))
+                } else if app.ui.view == ViewMode::People {
+                    // People owns the workspace; its page already names the person and scoped source.
+                    tr("People").to_owned()
                 } else {
                     crate::i18n::source_title(&app.session)
                 };
@@ -682,6 +685,58 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+// In the compact automatic Photo Grid chrome the editorial body already
+// supplies an exact exposure/original account. Keep the direct metadata and
+// Cull/hidden controls in the shell, but avoid the second visible count.
+// Be conservative about dock room so a compact body that cannot show the
+// editorial header keeps its older account. Explicit extra controls retain it.
+fn compact_editorial_owns_account(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let width = ctx.content_rect().width();
+    let left = if app.ui.left_panel { app.ui.left_width + 8.0 } else { 0.0 };
+    let right = if app.ui.right != crate::state::RightPanel::None && !app.ui.right.is_edit_tool() { app.ui.right_width + 8.0 } else { 0.0 };
+    app.ui.workstation() == Workstation::Library
+        && app.ui.view == ViewMode::PhotoGrid
+        && (1025.0..crate::panels::topbar::LIBRARY_REFERENCE_MIN_WIDTH).contains(&width)
+        && ctx.content_rect().height() >= 700.0
+        && width - left - right >= 680.0
+        && (app.ui.right == crate::state::RightPanel::None || app.ui.right.is_edit_tool())
+        && app.dock_flyout.is_none()
+        && app.dock_focus.is_none()
+        && !app.shell_nav.library_controls_open
+        && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
+}
+
+fn complete_account(v: &Value) -> bool {
+    ["photos", "stacks", "picked", "rejected", "hiddenByFilters", "undecided", "companionsFolded"].iter().all(|key| v[*key].as_u64().is_some())
+}
+
+fn account_details(v: &Value) -> String {
+    let n = |key: &str| v[key].as_u64().unwrap_or_default();
+    tr_format!(
+        "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
+        photos = n("photos"),
+        stacks = n("stacks"),
+        picks = n("picked"),
+        rejects = n("rejected")
+    )
+}
+
+/// The exact source-account summary used in the legacy strip, also available
+/// on the editorial body count (hover and accessibility). No invented zeroes.
+pub(crate) fn account_detail_for_header(app: &LightcraftApp, v: &Value) -> Option<String> {
+    if !complete_account(v) {
+        return None;
+    }
+    let mut tooltip = account_details(v);
+    if let Some(n) = v["companionsFolded"].as_u64().filter(|n| *n > 0) {
+        tooltip.push_str(&format!("\n{}", tr_format!("{n} companions folded", n = n)));
+    }
+    if let Some(n) = app.session.cull_skipped().filter(|n| *n > 0) {
+        tooltip.push_str(&format!("\n{}", tr_format!("{n} skipped in the open run", n = n)));
+    }
+    Some(tooltip)
+}
+
 fn draw_account(app: &mut LightcraftApp, ui: &mut egui::Ui, displayed: Option<&Value>, width: f32, action: &mut Option<(&'static str, Value)>) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let palette = crate::theme::ShellPalette::current(ui.ctx());
@@ -690,36 +745,16 @@ fn draw_account(app: &mut LightcraftApp, ui: &mut egui::Ui, displayed: Option<&V
             ui.label(egui::RichText::new(tr("Source totals unavailable")).color(t.text_dim));
             return;
         };
-        if ["stacks", "picked", "rejected", "hiddenByFilters", "undecided", "companionsFolded"].iter().any(|key| v[*key].as_u64().is_none()) {
+        let Some(tooltip) = account_detail_for_header(app, v) else {
             ui.label(egui::RichText::new(tr("Source totals unavailable")).color(palette.muted));
             return;
-        }
+        };
         let n = |key: &str| v[key].as_u64().unwrap_or_default();
-        let details = tr_format!(
-            "{photos} photos · {stacks} stacks · {picks} picks · {rejects} rejects",
-            photos = photos,
-            stacks = n("stacks"),
-            picks = n("picked"),
-            rejects = n("rejected")
-        );
-        let compact = if width < 1240.0 { tr_format!("{n} photos", n = photos) } else { details.clone() };
-        let mut tooltip = details;
-        if n("companionsFolded") > 0 {
-            tooltip.push_str(&format!(
-                "
-{}",
-                tr_format!("{n} companions folded", n = n("companionsFolded"))
-            ));
+        if !compact_editorial_owns_account(app, ui.ctx()) || v["originalFiles"].as_u64().is_none() {
+            let caption = if width < 1240.0 { tr_format!("{n} photos", n = photos) } else { account_details(v) };
+            ui.label(egui::RichText::new(caption).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(palette.muted))
+                .on_hover_text(tooltip);
         }
-        if let Some(skipped) = app.session.cull_skipped().filter(|n| *n > 0) {
-            tooltip.push_str(&format!(
-                "
-{}",
-                tr_format!("{n} skipped in the open run", n = skipped)
-            ));
-        }
-        ui.label(egui::RichText::new(compact).font(crate::theme::Tokens::role(ui, craft::theme::TypeRole::Caption)).color(palette.muted))
-            .on_hover_text(tooltip);
         if n("hiddenByFilters") > 0 {
             let label = tr_format!("{n} hidden", n = n("hiddenByFilters"));
             if button(ui, "account.hidden", &label, tr("Clear filters to show the entire source"), false) {
