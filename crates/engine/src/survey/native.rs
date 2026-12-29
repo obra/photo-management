@@ -1,6 +1,6 @@
 use super::{
     CULL_EDGE, CullPicture, Quality, THUMB_EDGE, key,
-    worker::{Job, Product},
+    worker::{Job, Product, SemanticPair},
 };
 use crate::{
     Session,
@@ -140,6 +140,8 @@ pub struct Survey {
     flight: HashMap<PhotoId, Flight>,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
+    // Actual joint worker receipt, never rebuilt from cold cache.
+    semantic_pairs: Lru<PhotoId, SemanticPair>,
     pictures: Lru<PhotoId, Cached>,
     thumbs: Lru<PhotoId, Cached>,
     frames: Lru<PhotoId, CachedFrame>,
@@ -188,6 +190,7 @@ impl Default for Survey {
             flight: HashMap::new(),
             tx,
             rx,
+            semantic_pairs: Lru::new(512),
             pictures: Lru::new(CACHE_BYTES),
             thumbs: Lru::new(THUMB_BYTES),
             frames: Lru::new(FRAME_BYTES),
@@ -575,6 +578,14 @@ fn collect(s: &mut Session) {
         }
         match done.result {
             Ok(product) => {
+                if let Some(pair) = product.semantic_pair
+                    && let Some(resources) = &s.survey.resources
+                    && let Some(pack) = &resources.pack
+                    && !s.survey.retired.load(Ordering::Acquire)
+                    && pair.current(done.id, done.key, pack, &resources.store)
+                {
+                    s.survey.semantic_pairs.insert(done.id, pair, 1);
+                }
                 if let Some(attempt) = product.aesthetic {
                     s.aesthetics.receive(&s.catalog, attempt);
                 }
@@ -648,6 +659,49 @@ fn collect(s: &mut Session) {
 }
 
 impl Session {
+    /// Owner-side no-I/O observation. Only the current exposed physical lead's
+    /// actual newly committed pair can witness a semantic row.
+    pub(crate) fn semantic_witness(&self, member: PhotoId) -> Option<crate::semantic_service::Witness> {
+        if self.survey.retired.load(Ordering::Acquire)
+            || !self.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.library_identity))
+            || self.catalog.shown_for(member) != member
+        {
+            return None;
+        }
+        let photo = self.catalog.photo(member).filter(|p| p.in_library() && !p.is_video())?;
+        let presence = self.media.availability.semantic_presence(photo.library_file()?)?;
+        let recipe = key(photo);
+        let resources = self.survey.resources.as_ref()?;
+        let pack = resources.pack.as_ref()?;
+        let entry = resources.store.get(member, recipe)?;
+        let resident = pack.resident_witness(Kind::Cull, cache_key(recipe, Kind::Cull))?;
+        let pair = self.survey.semantic_pairs.peek(&member)?;
+        if !pair.current(member, recipe, pack, &resources.store)
+            || !pair.matches(&resident, &entry)
+            || resident.bytes() > 32 << 20
+            || entry.source == Source::Unknown
+            || entry.source != entry.summary.source()
+        {
+            return None;
+        }
+        let (w, h) = resident.dimensions();
+        let (ew, eh) = entry.summary.size();
+        if w == 0 || h == 0 || w.max(h) > CULL_EDGE as u32 || (w, h) != (u32::from(ew), u32::from(eh)) {
+            return None;
+        }
+        let reads_epoch = resources.store.semantic_epoch()?;
+        Some(crate::semantic_service::Witness::new(crate::semantic_service::WitnessInputs {
+            member,
+            recipe,
+            pack: pack.clone(),
+            store: resources.store.clone(),
+            resident,
+            entry,
+            reads_epoch,
+            presence,
+        }))
+    }
+
     /// The existing People worker owns region/embedding persistence; survey only lends
     /// successful detections and upright pixels. A missing/failed detector is never empty detections.
     pub(crate) fn survey_faces_for_people(&mut self, id: PhotoId) -> Option<(Vec<Face>, Option<Arc<lightcraft_raster::Rgba8>>)> {
@@ -1035,6 +1089,8 @@ impl Session {
         if self.catalog.photo(id).is_none() {
             return Err(crate::EngineError::Other("unknown photo".into()));
         }
+        self.semantic_withdraw();
+        self.survey.semantic_pairs.remove(&id);
         let Some(res) = &self.survey.resources else {
             return Err(crate::EngineError::Other("survey store is not ready".into()));
         };
@@ -1119,6 +1175,109 @@ mod tests {
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
         Ok(())
     }
+    #[test]
+    fn semantic_joint_receipt_collect_is_current_and_never_reconstructed_on_reopen() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("semantic-joint-owner");
+        let path = dir.join("authored.jpg");
+        fixture(&path, 17);
+        let lib = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).map_err(|e| e.to_string())?;
+        s.execute("library.import", &json!({"paths":[path],"mode":"add"})).map_err(|e| e.to_string())?;
+        let id = s.catalog.photos().next().ok_or("authored photo")?.id;
+        s.survey_scan(Some(vec![id]), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        s.media.availability.found(path.to_str().ok_or("fixture path")?);
+        assert!(s.semantic_witness(id).is_some(), "actual worker joined pair");
+        assert_eq!(s.survey.decoded, 1, "no separate semantic decode");
+        s.semantic_test_owner_round_trip(id);
+        let fixture_path = path.to_str().ok_or("fixture path")?;
+        s.semantic_test_rank_refuses_mutation(id, |s| s.media.availability.invalidate(fixture_path));
+        s.media.availability.found(fixture_path);
+        s.semantic_test_begin_rank(id);
+        let witness = s.semantic_witness(id).ok_or("expected joint witness")?;
+        let same = s.semantic_witness(id).ok_or("expected duplicate observation")?;
+        s.media.availability.invalidate(path.to_str().ok_or("fixture path")?);
+        assert!(s.semantic_witness(id).is_none());
+        s.semantic_test_answer_stale();
+        assert!(!witness.same(&same), "two prior witnesses cannot be current after invalidation");
+        s.media.availability.found(path.to_str().ok_or("fixture path")?);
+        assert!(!witness.same(&s.semantic_witness(id).ok_or("current witness")?));
+        s.semantic_test_answer_inactive();
+
+        let witness = s.semantic_witness(id).ok_or("fresh witness")?;
+        let same = s.semantic_witness(id).ok_or("duplicate fresh observation")?;
+        let resources = s.survey.resources.as_ref().ok_or("survey resources")?;
+        let recipe = key(s.catalog.photo(id).ok_or("authored photo")?);
+        let entry = resources.store.get(id, recipe).ok_or("reads entry")?;
+        resources.store.put(id, (*entry).clone()).map_err(|e| e.to_string())?;
+        assert!(!witness.same(&same), "a replacement Reads entry retires both held observations");
+        assert!(s.semantic_witness(id).is_none());
+        drop(s);
+
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).map_err(|e| e.to_string())?;
+        s.survey_scan(Some(vec![id]), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&[id], &[]);
+        finish(&mut s);
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        s.media.availability.found(path.to_str().ok_or("fixture path")?);
+        assert!(s.survey.resources.as_ref().and_then(|r| r.store.get(id, key(s.catalog.photo(id).unwrap()))).is_some());
+        assert!(s.semantic_witness(id).is_none(), "old independently persisted cache is not a joint receipt");
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_two_exposure_rank_requires_complete_current_joint_receipts() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("semantic-two-exposure-rank");
+        let a = dir.join("a.jpg");
+        let b = dir.join("b.jpg");
+        fixture(&a, 1);
+        fixture(&b, 53);
+        let a_path = a.to_str().ok_or("first fixture path")?;
+        let b_path = b.to_str().ok_or("second fixture path")?;
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).map_err(|e| e.to_string())?;
+        let a_id = s.catalog.photos().find(|p| p.library_file() == Some(a_path)).ok_or("first authored exposure")?.id;
+        let b_id = s.catalog.photos().find(|p| p.library_file() == Some(b_path)).ok_or("second authored exposure")?.id;
+        let members = [a_id, b_id];
+        s.survey_scan(Some(members.to_vec()), false).map_err(|e| e.to_string())?;
+        s.survey_prioritize(&members, &[]);
+        finish(&mut s);
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        // Settle ALL real worker receipts and both presence observations
+        // before admitting either row: a fresh global epoch retires old rows.
+        s.media.availability.found(a_path);
+        s.media.availability.found(b_path);
+        assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
+        assert_eq!(s.survey.decoded, 2);
+
+        s.semantic_test_two_row_query_stale(members, |s| s.media.availability.invalidate(b_path));
+        assert!(s.semantic_witness(b_id).is_none());
+        assert!(s.semantic_witness(a_id).is_some(), "the other current receipt cannot support a partial old answer");
+        s.media.availability.found(b_path);
+        assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
+        s.semantic_test_answer_inactive();
+
+        // Both rows may be admitted anew in the fresh settled epoch. Revoke
+        // one after ranking, before the next answer access.
+        s.semantic_test_two_rows(members);
+        s.media.availability.invalidate(a_path);
+        assert!(s.semantic_witness(a_id).is_none());
+        s.semantic_test_answer_stale();
+        s.media.availability.found(a_path);
+        s.semantic_test_answer_inactive();
+        assert_eq!(s.survey.decoded, 2, "rank tests never add a source decode");
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     #[test]
     fn explicit_aesthetic_interest_reuses_ordinary_survey_decode_and_never_marks_photos() -> Result<(), String> {
         let dir = crate::tests_xmp::temp_dir("survey-aesthetic-interest");
@@ -1249,7 +1408,7 @@ mod tests {
             let paths = [dir.join("texture.jpg"), dir.join("portrait.jpg")];
             fixture(&paths[0], 13);
             portrait_fixture(&paths[1])?;
-            s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+            s.open_library(dir.join("library"), false).map_err(|e| e.to_string())?;
             s.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
             let ids = [exact_photo(s, "texture.jpg")?, exact_photo(s, "portrait.jpg")?];
             assert_eq!(s.catalog.len(), 2);

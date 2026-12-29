@@ -68,6 +68,8 @@ struct State {
     busy: Option<Busy>,
     /// Bumped whenever a file is found gone, or found back.
     gone_generation: u64,
+    // Conservative epoch for a short semantic request; never wraps.
+    semantic_epoch: u64,
     /// The latest files found gone or back, each with the generation that change made, oldest first
     /// ([`Availability::gone_changes_since`]).
     gone_log: VecDeque<(u64, String)>,
@@ -84,6 +86,9 @@ struct InFlight {
 const MAX_GONE_LOG: usize = 8192;
 
 impl State {
+    fn observe_semantic_change(&mut self) {
+        self.semantic_epoch = self.semantic_epoch.saturating_add(1);
+    }
     fn invalidate_probes(&mut self, path: &str) {
         for probe in [&mut self.ask_probe, &mut self.sweep_probe].into_iter().flatten() {
             if probe.path == path {
@@ -95,6 +100,7 @@ impl State {
     /// Keep the answer for `path`: whether it differs from the one known before, and whether the
     /// file was found gone or back by it.
     fn record(&mut self, path: String, ok: bool) -> (bool, bool) {
+        self.observe_semantic_change();
         let gone_changed = if ok { self.gone.remove(&path) } else { self.gone.insert(path.clone()) };
         if gone_changed {
             self.note_gone_change(path.clone());
@@ -131,6 +137,26 @@ pub struct Availability {
     asked_done: Arc<Condvar>,
 }
 
+/// Positive, not-yet-expired background observation. Owns no path and
+/// makes no probes. The caller must also bind its exact physical member.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PresenceWitness {
+    state: Arc<Mutex<State>>,
+    epoch: u64,
+    expiry: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PresenceWitness {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+            && self.epoch == other.epoch
+            && self.expiry == other.expiry
+            && lock(&self.state).semantic_epoch == self.epoch
+            && std::time::Instant::now() < self.expiry
+    }
+}
+
 impl Default for Availability {
     fn default() -> Self {
         Self { probe: Arc::new(fs_exists), background: None, prefetch: false, state: Arc::default(), asked_done: Arc::default() }
@@ -148,6 +174,7 @@ impl Availability {
     pub fn set_probe(&mut self, probe: ExistsProbe) {
         self.probe = probe;
         let mut st = lock(&self.state);
+        st.observe_semantic_change();
         st.known.clear();
         st.gone.clear();
         st.gone_generation += 1;
@@ -186,6 +213,7 @@ impl Availability {
     /// in-flight request is rechecked; otherwise the next caller queues it. Never performs I/O.
     pub fn invalidate(&self, path: &str) {
         let mut st = lock(&self.state);
+        st.observe_semantic_change();
         st.known.remove(path);
         if st.gone.remove(path) {
             st.note_gone_change(path.to_string());
@@ -201,6 +229,23 @@ impl Availability {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_prefetch(&self) -> Self {
         Self { prefetch: true, ..self.clone() }
+    }
+
+    /// Cached presence specifically for semantic admission. Never starts a probe,
+    /// calls the synchronous predicate, or treats unknown/expired as present.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn semantic_presence(&self, path: &str) -> Option<PresenceWitness> {
+        self.background.as_ref()?;
+        let st = lock(&self.state);
+        if st.semantic_epoch == u64::MAX {
+            return None;
+        }
+        let (present, at) = st.known.get(path).copied()?;
+        let expiry = at.checked_add(RECHECK)?;
+        if !present || std::time::Instant::now() >= expiry {
+            return None;
+        }
+        Some(PresenceWitness { state: self.state.clone(), epoch: st.semantic_epoch, expiry })
     }
 
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
@@ -234,6 +279,7 @@ impl Availability {
         let Some(wake) = &self.background else { return };
         let changed = {
             let mut st = lock(&self.state);
+            st.observe_semantic_change();
             st.invalidate_probes(path);
             let was_gone = st.gone.remove(path);
             if was_gone {
@@ -933,5 +979,33 @@ mod tests {
         wait_until("b", || held(&log).iter().any(|p| p == "b"));
         wait_until("the sweep", || a.sweeping() == 0);
         assert_eq!(held(&log).iter().filter(|p| *p == "a").count(), 1, "`a` was checked a moment ago");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod semantic_tests {
+    use super::*;
+    #[test]
+    fn positive_cached_presence_expires_and_cannot_aba_without_any_probe() {
+        let mut a = Availability::default();
+        a.set_probe(Arc::new(|_| panic!("semantic presence must not probe")));
+        assert!(a.semantic_presence("fixture").is_none());
+        a.run_in_background(Arc::new(|| {}));
+        assert!(a.semantic_presence("fixture").is_none());
+        a.found("fixture");
+        let first = a.semantic_presence("fixture").unwrap();
+        let second = a.semantic_presence("fixture").unwrap();
+        assert!(first.same(&second));
+        a.invalidate("fixture");
+        assert!(!first.same(&second), "two old positive snapshots are not current authority");
+        assert!(a.semantic_presence("fixture").is_none());
+        a.found("fixture");
+        assert!(!first.same(&a.semantic_presence("fixture").unwrap()));
+        let when = std::time::Instant::now() - RECHECK;
+        lock(&a.state).known.insert("fixture".into(), (true, when));
+        assert!(a.semantic_presence("fixture").is_none());
+        lock(&a.state).semantic_epoch = u64::MAX;
+        a.found("fixture");
+        assert!(a.semantic_presence("fixture").is_none());
     }
 }

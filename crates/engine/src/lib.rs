@@ -32,6 +32,8 @@ pub mod apple_photos;
 #[cfg(not(target_arch = "wasm32"))]
 mod archive;
 #[cfg(not(target_arch = "wasm32"))]
+mod semantic_service;
+#[cfg(not(target_arch = "wasm32"))]
 pub use archive::inventory::{GroupBy as ArchiveStorageBy, InventoryRequest as ArchiveInventoryRequest};
 pub mod availability;
 pub mod camera_detail;
@@ -770,6 +772,8 @@ pub struct Session {
     pub(crate) survey: survey::Survey,
     #[cfg(not(target_arch = "wasm32"))]
     aesthetics: aesthetic_service::Service,
+    #[cfg(not(target_arch = "wasm32"))]
+    semantic: semantic_service::Owner,
     /// Adding an archive in place (`ingest.start`), and the record of every import before.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) ingest: ingest::Ingest,
@@ -1122,6 +1126,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             aesthetics: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            semantic: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             ingest: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             archive_verify: None,
@@ -1365,6 +1371,9 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        // Dormant, conservative: ordinary command authority cannot revive a retired scope.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.semantic_withdraw();
         let sequence = |s: &Session| s.library.as_ref().map(|lib| lib.journal().seq());
         let before = sequence(self);
         let log_start = self.pending_log.len();
@@ -4025,6 +4034,8 @@ impl Session {
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.semantic_withdraw();
         self.cancel_pending_view();
         self.pending_keep_active = false;
         self.base = None;

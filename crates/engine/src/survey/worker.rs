@@ -7,7 +7,7 @@ use lightcraft_catalog::{PhotoId, Source as Origin};
 use lightcraft_faces::yunet::{Detector, Face, Options};
 use lightcraft_preview::{
     Hash128, decode_jpeg, encode_jpeg,
-    pack::{Class, Kind, PackStore},
+    pack::{Class, Kind, PackStore, ResidentWitness},
 };
 use lightcraft_raster::Rgba8;
 use lightcraft_reads::{FaceIn, Frame, Input, Rect, Source};
@@ -50,6 +50,33 @@ pub(super) struct Product {
     pub error: Option<String>,
     pub decoded: bool,
     pub aesthetic: Option<Attempt>,
+    pub(super) semantic_pair: Option<SemanticPair>,
+}
+
+/// Ephemeral joint worker receipt: exact successful write identities, not
+/// inferred from matching dimensions or a reopened cache. Only this worker
+/// creates production receipts.
+pub(super) struct SemanticPair {
+    member: PhotoId,
+    recipe: Hash128,
+    pack: Arc<PackStore>,
+    store: Arc<Store>,
+    resident: ResidentWitness,
+    entry: Arc<Entry>,
+}
+impl SemanticPair {
+    pub(super) fn current(&self, member: PhotoId, recipe: Hash128, pack: &Arc<PackStore>, store: &Arc<Store>) -> bool {
+        self.member == member
+            && self.recipe == recipe
+            && Arc::ptr_eq(&self.pack, pack)
+            && Arc::ptr_eq(&self.store, store)
+            && pack.resident_witness(Kind::Cull, cache_key(recipe, Kind::Cull)).is_some_and(|r| self.resident.same(&r))
+            && store.get(member, recipe).is_some_and(|entry| Arc::ptr_eq(&self.entry, &entry))
+    }
+
+    pub(super) fn matches(&self, resident: &ResidentWitness, entry: &Arc<Entry>) -> bool {
+        self.resident.same(resident) && Arc::ptr_eq(&self.entry, entry)
+    }
 }
 
 const MAX_JPEG_BYTES: u64 = 128 << 20;
@@ -236,6 +263,27 @@ fn measure_picture(job: &Job, img: &Rgba8, source: Source) -> (Arc<Frame>, Entry
     (frame, entry)
 }
 
+/// Publish ordinary Reads as before; only the eligible new canonical pair
+/// needs the writer's joint receipt. A withheld receipt is not a write failure.
+fn commit_read(job: &Job, entry: Entry, written_cull: Option<ResidentWitness>, fresh: bool, error: &mut Option<String>) -> Option<SemanticPair> {
+    let Some((pack, resident)) = job.pack.as_ref().zip(written_cull).filter(|_| fresh && error.is_none() && entry.source != Source::Unknown) else {
+        if let Err(e) = job.store.put(job.id, entry) {
+            *error = Some(e.to_string());
+        }
+        return None;
+    };
+    let entry = match job.store.put_with_receipt(job.id, entry) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return None,
+        Err(e) => {
+            *error = Some(e.to_string());
+            return None;
+        }
+    };
+    let pair = SemanticPair { member: job.id, recipe: job.key, pack: pack.clone(), store: job.store.clone(), resident, entry };
+    (!job.retired.load(Ordering::Acquire) && pair.current(job.id, job.key, pack, &job.store)).then_some(pair)
+}
+
 fn prepare_aesthetic(job: &mut Job, cull: &Rgba8, source: Source, quality: Quality, evidence: Option<CanonicalEvidence>) -> Option<Attempt> {
     let interest = job.aesthetic.take()?;
     let canonical_quality = picture_quality(cull.width.max(cull.height), job.original_edge, source);
@@ -267,6 +315,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                     error: None,
                     decoded: false,
                     aesthetic: None,
+                    semantic_pair: None,
                 });
             }
         }
@@ -326,6 +375,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         let thumb = if let Some(pack) = &job.pack { read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)) } else { None }
             .unwrap_or_else(|| if cull.width.max(cull.height) > THUMB_EDGE { fit_for_display(&cull, THUMB_EDGE, THUMB_EDGE) } else { cull.clone() });
         let mut error = unavailable;
+        let mut written_cull = None;
         if job.retired.load(Ordering::Acquire) {
             return Err("survey library closed".into());
         }
@@ -338,7 +388,19 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             let cull_key = cache_key(job.key, Kind::Cull);
             if job.keep_cull && quality != Quality::StandIn && !pack.contains(Kind::Cull, cull_key) {
                 error = if let Some(bytes) = &cull_bytes {
-                    put_pack_bytes(pack, Kind::Cull, cull_key, (cull.width as u32, cull.height as u32), bytes, job.class).err().or(error)
+                    // This exact round-tripped JPEG is also the measured
+                    // image below. Capture the write receipt under its writer.
+                    let insert = if job.class == Class::Run { Class::Keep } else { job.class };
+                    match pack.put_with_witness(Kind::Cull, cull_key, (cull.width as u32, cull.height as u32), bytes, insert) {
+                        Ok(receipt) => {
+                            written_cull = receipt;
+                            if job.class == Class::Run {
+                                pack.set_class(Kind::Cull, &[cull_key], Class::Run);
+                            }
+                            error
+                        }
+                        Err(e) => Some(e.to_string()),
+                    }
                 } else {
                     write_pack(pack, Kind::Cull, cull_key, &cull, job.class).err().or(error)
                 };
@@ -346,6 +408,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             let _ = pack.tidy(1 << 20);
         }
         let need_measure = !job.store.forgotten(job.id) && quality != Quality::StandIn;
+        let mut semantic_pair = None;
         let frame = if need_measure
             && (existing.is_none()
                 || job.class == Class::Run
@@ -355,11 +418,10 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             if job.retired.load(Ordering::Acquire) {
                 return Err("survey library closed".into());
             }
-            if (existing.is_none()
-                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some())))
-                && let Err(e) = job.store.put(job.id, entry)
+            if existing.is_none()
+                || existing.as_ref().is_some_and(|e| e.faces != Faces::Analyzed && (job.detector.is_some() || job.detected.is_some()))
             {
-                error = Some(e.to_string());
+                semantic_pair = commit_read(&job, entry, written_cull, existing.is_none(), &mut error);
             }
             Some(frame)
         } else {
@@ -376,6 +438,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             error,
             decoded,
             aesthetic,
+            semantic_pair,
         })
     })
 }
@@ -423,6 +486,44 @@ mod tests {
             aesthetic: None,
         }
     }
+    #[test]
+    fn semantic_pair_is_only_issued_for_joint_new_canonical_writes() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("survey-semantic-joint");
+        let path = dir.join("authored.jpg");
+        let jpeg = encode_jpeg(&img()).ok_or("authored jpeg")?;
+        std::fs::write(&path, &jpeg).map_err(|e| e.to_string())?;
+        let pair_at = |name: &str| -> Result<(Arc<PackStore>, Arc<Store>), String> {
+            Ok((
+                Arc::new(PackStore::open(&dir.join(format!("{name}-packs")), &PackOptions::default()).map_err(|e| e.to_string())?),
+                Arc::new(Store::open(&dir.join(format!("{name}-reads")), true).map_err(|e| e.to_string())?),
+            ))
+        };
+        let (pack, store) = pair_at("fresh")?;
+        let first = run(job(&path, pack.clone(), store.clone(), true))?;
+        let receipt = first.semantic_pair.ok_or("joint receipt")?;
+        assert!(receipt.current(PhotoId(1), Hash128(91), &pack, &store));
+        assert!(run(job(&path, pack.clone(), store.clone(), true))?.semantic_pair.is_none(), "no cold/old pair authority inferred");
+        let k = cache_key(Hash128(91), Kind::Cull);
+        pack.put(Kind::Cull, k, (1728, 1152), &jpeg, Class::Keep).map_err(|e| e.to_string())?;
+        assert!(!receipt.current(PhotoId(1), Hash128(91), &pack, &store));
+
+        // Prior pack only, even identical dimensions and recipe: measuring
+        // a new Reads entry must never certify those already-kept pixels.
+        let (pack, store) = pair_at("pack-only")?;
+        pack.put(Kind::Cull, k, (1728, 1152), &jpeg, Class::Keep).map_err(|e| e.to_string())?;
+        assert!(run(job(&path, pack, store, true))?.semantic_pair.is_none());
+        // A successful pack write with denied Reads publication, and the
+        // symmetric failure, must not issue a receipt.
+        let (pack, store) = pair_at("reads-fail")?;
+        store.set_gate(Arc::new(|| false));
+        assert!(run(job(&path, pack, store, true))?.semantic_pair.is_none());
+        let (pack, store) = pair_at("pack-fail")?;
+        pack.set_gate(Arc::new(|| false));
+        assert!(run(job(&path, pack, store, true))?.semantic_pair.is_none());
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     #[test]
     fn aesthetic_input_is_fixed_canonical_and_reopens_without_original() -> Result<(), String> {
         use crate::{aesthetic_service::Service, aesthetic_work::ModelIdentity};

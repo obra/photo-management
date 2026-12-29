@@ -134,7 +134,32 @@ struct Batch {
 impl PackStore {
     /// Keep `bytes` (a JPEG, or whatever the caller makes) as the picture of `key`, in place of the one there was. It may be
     /// read as soon as this returns. When the budget is reached, pictures of `class` and below make way.
-    pub fn put(&self, kind: Kind, key: Hash128, (width, height): (u32, u32), bytes: &[u8], class: Class) -> Result<(), PackError> {
+    pub fn put(&self, kind: Kind, key: Hash128, size: (u32, u32), bytes: &[u8], class: Class) -> Result<(), PackError> {
+        self.put_inner(kind, key, size, bytes, class, false).map(drop)
+    }
+
+    /// Return the exact resident location while the writer is still held.
+    /// None means no safe receipt (failed bookkeeping or no resident record).
+    pub fn put_with_witness(
+        &self,
+        kind: Kind,
+        key: Hash128,
+        size: (u32, u32),
+        bytes: &[u8],
+        class: Class,
+    ) -> Result<Option<super::ResidentWitness>, PackError> {
+        self.put_inner(kind, key, size, bytes, class, true)
+    }
+
+    fn put_inner(
+        &self,
+        kind: Kind,
+        key: Hash128,
+        (width, height): (u32, u32),
+        bytes: &[u8],
+        class: Class,
+        witness: bool,
+    ) -> Result<Option<super::ResidentWitness>, PackError> {
         let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else { return Err(PackError::BadPicture) };
         if bytes.is_empty() || bytes.len() > MAX_PICTURE {
             return Err(PackError::BadPicture);
@@ -158,8 +183,11 @@ impl PackStore {
         self.note(&mut w, What::Put, kind, key.0, held);
         self.make_room(&mut w, kind, key.0, &held);
         // (the picture is kept; if there is trouble with the index file, the store says so from now on)
-        let _ = self.keep_up(&mut w, kind, record.size());
-        Ok(())
+        let bookkeeping_ok = self.keep_up(&mut w, kind, record.size()).is_ok();
+        // A competing writer cannot substitute the record before this receipt.
+        // A legacy successful put may have failed subsequent index upkeep.
+        // Such a resident record is not joint semantic publication authority.
+        Ok(if witness && bookkeeping_ok { self.resident_witness(kind, key) } else { None })
     }
 
     /// Drop the pictures kept under `keys`, for good: they don't come back if the index is lost. Returns how many there

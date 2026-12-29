@@ -193,6 +193,11 @@ impl Summary {
         &self.faces
     }
 
+    /// Source actually measured, not a catalog or preview placement inference.
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
     /// Width and height of the picture that was measured.
     pub fn size(&self) -> (u16, u16) {
         (self.size[0], self.size[1])
