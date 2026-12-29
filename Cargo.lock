@@ -5924,6 +5924,7 @@ dependencies = [
  "lightcraft-reads",
  "lightcraft-scenes",
  "lightcraft-segment",
+ "lightcraft-semantic",
  "lightcraft-slideshow",
  "lightcraft-sysmem",
  "lightcraft-testkit",

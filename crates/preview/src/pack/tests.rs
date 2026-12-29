@@ -962,6 +962,39 @@ fn a_folder_that_is_away_for_a_moment_costs_nothing() {
 }
 
 #[test]
+fn a_kept_record_with_failed_index_bookkeeping_is_not_a_semantic_receipt() {
+    // Each put adds one waiting index row. The 512th writes the index;
+    // one permitted operation after arming the fault is the record append.
+    // A large pack/budget ensures no close, rollover or eviction on that put.
+    for wants_witness in [false, true] {
+        let dir = Folder::new("failed-semantic-bookkeeping");
+        let opts = options(NO_LIMIT, 1 << 20);
+        let faulty = Faulty::after(Trouble::Once, i64::MAX);
+        let store = PackStore::open_in(world(faulty.clone()).0, &dir.0, &opts).unwrap();
+        for n in 0..510 {
+            store.put(Kind::Cull, Hash128(n), (1, 1), b"x", Class::Keep).unwrap();
+        }
+        let good_key = Hash128(510);
+        let good = store.put_with_witness(Kind::Cull, good_key, (1, 1), b"x", Class::Keep).unwrap().unwrap();
+        assert!(store.resident_witness(Kind::Cull, good_key).is_some_and(|now| good.same(&now)));
+        faulty.left.store(1, Ordering::Relaxed);
+        let failed_key = Hash128(511);
+        if wants_witness {
+            let receipt = store.put_with_witness(Kind::Cull, failed_key, (1, 1), b"x", Class::Keep).unwrap();
+            assert!(receipt.is_none(), "failed bookkeeping must not issue semantic authority");
+        } else {
+            // Preserve legacy behavior: the picture was kept despite the
+            // later indexing error, which is separately reported by access.
+            store.put(Kind::Cull, failed_key, (1, 1), b"x", Class::Keep).unwrap();
+        }
+        assert!(faulty.hit(), "fault must occur during the index write");
+        assert!(matches!(store.access(), Access::ReadOnly(Why::Failed(_))));
+        assert!(store.resident_witness(Kind::Cull, failed_key).is_some(), "record itself was resident");
+        assert!(store.get(Kind::Cull, failed_key).is_some(), "legacy kept record remains readable");
+    }
+}
+
+#[test]
 fn a_put_that_fails_drops_nothing() {
     let dir = Folder::new("failed-put");
     let options = options(100 << 10, 8 << 10);
@@ -1259,4 +1292,31 @@ fn only_so_many_packs_are_open_at_a_time() {
     model.check(&store, many);
     let open = store.packs_of(Kind::Thumb).iter().filter(|(_, p)| p.file.lock().unwrap().is_some()).count();
     assert!(open <= MAX_OPEN, "{open}");
+}
+
+// An opaque location never mistakes a same-dimension replacement or a
+// different open pack instance for the original; class touches aren't pixels.
+#[test]
+fn semantic_resident_witness_does_not_follow_replacement_or_reopen() {
+    let folder = Folder::new("resident-witness");
+    let opt = options(NO_LIMIT, 1 << 20);
+    let k = Hash128(143);
+    let pack = PackStore::open(&folder.0, &opt).unwrap();
+    assert!(pack.resident_witness(Kind::Cull, k).is_none());
+    let first = pack.put_with_witness(Kind::Cull, k, (20, 10), &[11; 25], Class::Keep).unwrap().unwrap();
+    assert_eq!(first.dimensions(), (20, 10));
+    assert_eq!(first.bytes(), 25);
+    pack.set_class(Kind::Cull, &[k], Class::Run);
+    let now = pack.resident_witness(Kind::Cull, k).unwrap();
+    assert!(first.same(&now));
+    assert!(first.is_current(&pack));
+    let second = pack.put_with_witness(Kind::Cull, k, (20, 10), &[22; 25], Class::Keep).unwrap().unwrap();
+    assert!(!first.same(&second));
+    assert!(!first.is_current(&pack));
+    assert!(!now.is_current(&pack));
+    assert!(second.is_current(&pack));
+    drop(pack);
+    let pack = PackStore::open(&folder.0, &opt).unwrap();
+    let reopened = pack.resident_witness(Kind::Cull, k).unwrap();
+    assert!(!second.same(&reopened));
 }

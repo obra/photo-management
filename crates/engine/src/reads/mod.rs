@@ -40,6 +40,8 @@ pub(crate) struct Entry {
 struct Index {
     entries: HashMap<PhotoId, Arc<Entry>>,
     forgotten: HashSet<PhotoId>,
+    semantic_epoch: u64,
+    semantic_exhausted: bool,
 }
 
 #[derive(Default)]
@@ -145,15 +147,23 @@ fn decode(mut data: &[u8]) -> Option<(PhotoId, Option<Entry>)> {
 }
 
 impl Index {
-    fn apply(&mut self, id: PhotoId, entry: Option<Entry>) {
+    fn apply(&mut self, id: PhotoId, entry: Option<Entry>) -> Option<Arc<Entry>> {
+        if let Some(next) = self.semantic_epoch.checked_add(1) {
+            self.semantic_epoch = next;
+        } else {
+            self.semantic_exhausted = true;
+        }
         if let Some(entry) = entry {
             if !self.forgotten.contains(&id) {
-                self.entries.insert(id, Arc::new(entry));
+                let receipt = Arc::new(entry);
+                self.entries.insert(id, receipt.clone());
+                return Some(receipt);
             }
         } else {
             self.entries.remove(&id);
             self.forgotten.insert(id);
         }
+        None
     }
 }
 
@@ -192,7 +202,7 @@ fn recover(file: &File) -> io::Result<(Index, u64)> {
         if u32::from_le_bytes(crc) == crc32fast::hash(&body)
             && let Some((id, entry)) = decode(&body)
         {
-            index.apply(id, entry);
+            let _ = index.apply(id, entry);
         }
         offset += 8 + len as u64;
     }
@@ -237,6 +247,13 @@ impl Store {
         self.index.read().unwrap_or_else(PoisonError::into_inner).entries.get(&id).filter(|e| e.key == key).cloned()
     }
 
+    /// A conservative in-memory observation epoch; exact Entry arcs still
+    /// establish individual receipts. Saturation refuses further observation.
+    pub(crate) fn semantic_epoch(&self) -> Option<u64> {
+        let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        (!index.semantic_exhausted && index.semantic_epoch < u64::MAX).then_some(index.semantic_epoch)
+    }
+
     pub fn forgotten(&self, id: PhotoId) -> bool {
         self.index.read().unwrap_or_else(PoisonError::into_inner).forgotten.contains(&id)
     }
@@ -254,24 +271,30 @@ impl Store {
     }
 
     pub fn put(&self, id: PhotoId, entry: Entry) -> io::Result<()> {
+        self.put_with_receipt(id, entry).map(drop)
+    }
+
+    /// Successful insertion's exact Arc, not a second lookup after the writer
+    /// has been released. Suppressed forgotten entries return None.
+    pub(crate) fn put_with_receipt(&self, id: PhotoId, entry: Entry) -> io::Result<Option<Arc<Entry>>> {
         self.append(id, Some(entry))
     }
 
     pub fn forget(&self, id: PhotoId) -> io::Result<()> {
-        self.append(id, None)
+        self.append(id, None).map(drop)
     }
 
-    fn append(&self, id: PhotoId, entry: Option<Entry>) -> io::Result<()> {
+    fn append(&self, id: PhotoId, entry: Option<Entry>) -> io::Result<Option<Arc<Entry>>> {
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if self.forgotten(id) {
-            return Ok(());
+            return Ok(None);
         }
         if self.gate.get().is_some_and(|g| !g()) {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "reads folder is unavailable"));
         }
         if writer.is_none() && self.on_disk {
             if entry.is_some() {
-                self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
+                let _ = self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "measured in memory; readings store is not writable"));
             }
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "readings store is not writable"));
@@ -287,19 +310,45 @@ impl Store {
                 *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
                 *writer = None;
                 if entry.is_some() {
-                    self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
+                    let _ = self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
                 }
                 return Err(e);
             }
         }
-        self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry);
-        Ok(())
+        Ok(self.index.write().unwrap_or_else(PoisonError::into_inner).apply(id, entry))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_writer_receipt_is_exact_and_forgotten_rows_never_return_one() {
+        let store = Store::default();
+        let id = PhotoId(7);
+        let key = Hash128(9);
+        let entry = Entry {
+            key,
+            source: Source::Unknown,
+            faces: Faces::NotAnalyzed,
+            boxes: vec![],
+            summary: lightcraft_reads::measure(&lightcraft_reads::Input::default()).summary().clone(),
+        };
+        let first = store.put_with_receipt(id, entry.clone()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &store.get(id, key).unwrap()));
+        let epoch = store.semantic_epoch().unwrap();
+        let second = store.put_with_receipt(id, entry.clone()).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(store.semantic_epoch().unwrap() > epoch);
+        store.forget(id).unwrap();
+        assert!(store.put_with_receipt(id, entry.clone()).unwrap().is_none());
+        assert!(store.get(id, key).is_none());
+        store.index.write().unwrap().semantic_epoch = u64::MAX;
+        assert!(store.semantic_epoch().is_none());
+        store.put(PhotoId(8), entry).unwrap();
+        assert!(store.semantic_epoch().is_none());
+    }
+
     #[test]
     fn a_torn_tail_and_old_keys_do_not_lose_the_last_good_read() {
         let dir = std::env::temp_dir().join(format!("teststrip-reads-{}-{}", std::process::id(), lightcraft_preview::next_tick()));

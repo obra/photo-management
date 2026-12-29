@@ -44,7 +44,7 @@ use format::{PACK_HEADER, PackName, Row};
 use table::{Held, Table};
 use write::Writer;
 
-pub use read::Picture;
+pub use read::{Picture, ResidentWitness};
 
 /// Most bytes of one picture.
 pub const MAX_PICTURE: usize = 64 << 20;

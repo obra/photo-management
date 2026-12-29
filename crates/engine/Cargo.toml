@@ -74,6 +74,9 @@ fs4 = { workspace = true }
 # the Pictures folder the default library goes in (`library::pictures_folder`)
 dirs = { workspace = true }
 
+[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+lightcraft-semantic = { path = "../semantic", optional = true, features = ["native-siglip2"] }
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = { workspace = true }
 
@@ -81,6 +84,8 @@ winapi-util = { workspace = true }
 craft-fonts-build = { workspace = true }
 
 [features]
+# Opt-in pilot authorization boundary only; no production model activation.
+local-semantic-pilot = ["dep:lightcraft-semantic"]
 # Explicit optional pinned-model CI flavor, never a default feature.
 embedded-aesthetics-v1 = ["lightcraft-faces/embedded-aesthetics-v1"]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.

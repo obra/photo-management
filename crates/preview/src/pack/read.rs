@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 
 use super::files::read_at;
 use super::format::{RECORD, RECORD_MAGIC, Record, Row, What, checksum};
@@ -46,6 +46,40 @@ impl std::fmt::Debug for Picture {
     }
 }
 
+/// Opaque identity of one resident derived record, captured from the index.
+/// No content check or filesystem access. A Weak keeps allocation identity
+/// without retaining an evicted pack or its open file handle.
+pub struct ResidentWitness {
+    pack: Weak<Pack>,
+    kind: Kind,
+    key: Hash128,
+    held: Held,
+}
+
+impl ResidentWitness {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.held.width.into(), self.held.height.into())
+    }
+    pub fn bytes(&self) -> u32 {
+        self.held.len
+    }
+    /// Check that this specific record is still in the in-memory index.
+    /// Snapshot equality alone does not prove a record survived eviction.
+    pub fn is_current(&self, store: &PackStore) -> bool {
+        store.resident_witness(self.kind, self.key).is_some_and(|current| self.same(&current))
+    }
+    /// Class and use-date updates leave the same pixels in the same record.
+    pub fn same(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.pack, &other.pack)
+            && self.pack.strong_count() > 0
+            && self.kind == other.kind
+            && self.key == other.key
+            && self.held.place() == other.held.place()
+            && self.held.len == other.held.len
+            && self.dimensions() == other.dimensions()
+    }
+}
+
 /// A picture that a batch is to read.
 struct Wanted {
     pack: Arc<Pack>,
@@ -54,6 +88,13 @@ struct Wanted {
 }
 
 impl PackStore {
+    /// Observe one exact resident location while its index entry is locked.
+    /// A later reader must separately validate its receipt before publishing.
+    pub fn resident_witness(&self, kind: Kind, key: Hash128) -> Option<ResidentWitness> {
+        let (pack, held) = self.find(kind, key)?;
+        Some(ResidentWitness { pack: Arc::downgrade(&pack), kind, key, held })
+    }
+
     /// The picture kept under `key`. `None` when there is none, when its drive can't be read, and when it was damaged or
     /// its pack was deleted: then it is dropped, so that [`Self::contains`] says so too and it can be made again.
     pub fn get(&self, kind: Kind, key: Hash128) -> Option<Picture> {

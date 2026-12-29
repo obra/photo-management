@@ -1264,6 +1264,7 @@ impl Session {
                 self.redo.clear();
                 self.cull_run = None;
                 self.survey = Default::default();
+                self.semantic_withdraw();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.aesthetics.retire_library();
                 self.cull_pace = Default::default();
@@ -1864,6 +1865,8 @@ impl Session {
         if on_disk {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.semantic_withdraw();
         self.library_identity = std::sync::Arc::new(());
         #[cfg(not(target_arch = "wasm32"))]
         crate::ingest::library_opened(self);
@@ -2142,6 +2145,8 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.semantic_withdraw();
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         self.closing_snapshot()?;
