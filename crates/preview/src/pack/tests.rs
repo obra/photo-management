@@ -962,6 +962,26 @@ fn a_folder_that_is_away_for_a_moment_costs_nothing() {
 }
 
 #[test]
+fn exact_resident_read_never_follows_a_replacement_or_foreign_receipt() {
+    let dir = Folder::new("exact-resident-read");
+    let other = Folder::new("exact-resident-foreign");
+    let opts = options(NO_LIMIT, 1 << 20);
+    let store = open(&dir, &opts);
+    let foreign = open(&other, &opts);
+    let key = Hash128(17);
+    let first = store.put_with_witness(Kind::Cull, key, (2, 2), b"old", Class::Keep).unwrap().unwrap();
+    foreign.put(Kind::Cull, key, (2, 2), b"old", Class::Keep).unwrap();
+    assert!(foreign.read_exact_resident(&first).is_none());
+    let read = store.read_exact_resident(&first).unwrap();
+    assert_eq!((read.width, read.height, read.bytes()), (2, 2, &b"old"[..]));
+    store.remove(Kind::Cull, &[key]).unwrap();
+    assert!(store.read_exact_resident(&first).is_none());
+    let second = store.put_with_witness(Kind::Cull, key, (2, 2), b"new", Class::Keep).unwrap().unwrap();
+    assert!(store.read_exact_resident(&first).is_none(), "same key and dimensions cannot move the old reader");
+    assert_eq!(store.read_exact_resident(&second).unwrap().bytes(), b"new");
+}
+
+#[test]
 fn a_kept_record_with_failed_index_bookkeeping_is_not_a_semantic_receipt() {
     // Each put adds one waiting index row. The 512th writes the index;
     // one permitted operation after arming the fault is the record append.

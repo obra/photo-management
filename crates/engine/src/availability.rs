@@ -148,6 +148,10 @@ pub(crate) struct PresenceWitness {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PresenceWitness {
+    pub(crate) fn expiry(&self) -> std::time::Instant {
+        self.expiry
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
             && self.epoch == other.epoch

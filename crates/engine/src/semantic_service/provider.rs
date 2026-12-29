@@ -74,6 +74,19 @@ fn memory_admission(total: Option<u64>, linux_available: Option<u64>, cache_budg
     Ok(TWO_GIB)
 }
 
+/// Model-free resource check for the isolated authored research test. The
+/// production authorization and REVIEWED=None are unchanged.
+#[cfg(test)]
+pub(super) fn research_memory_admission() -> Option<u64> {
+    memory_admission(
+        crate::memory::total_ram().map(|n| n as u64),
+        crate::memory::available_ram(),
+        crate::memory::budget() as u64,
+        cfg!(target_os = "linux"),
+    )
+    .ok()
+}
+
 fn authorize(
     consent: bool,
     reviewed: Option<ReviewedInstall>,

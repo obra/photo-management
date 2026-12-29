@@ -659,6 +659,20 @@ fn collect(s: &mut Session) {
 }
 
 impl Session {
+    /// No pumping or resource opening. First supervised semantic preflight
+    /// may only use a settled survey with no queued, in-flight or scan work.
+    /// This is not an admission permit; the future host must prevent new
+    /// background dispatch during an admitted request, and yield to Review.
+    pub(crate) fn semantic_survey_idle(&self) -> bool {
+        self.survey.resources.is_some()
+            && self.survey.opening.is_none()
+            && self.survey.pending.is_empty()
+            && self.survey.queued.is_empty()
+            && self.survey.flight.is_empty()
+            && self.survey.scan.is_none()
+            && self.survey.verdict_job.is_none()
+    }
+
     /// Owner-side no-I/O observation. Only the current exposed physical lead's
     /// actual newly committed pair can witness a semantic row.
     pub(crate) fn semantic_witness(&self, member: PhotoId) -> Option<crate::semantic_service::Witness> {
@@ -1231,6 +1245,57 @@ mod tests {
         Ok(())
     }
 
+    /// The real model is supplied only by the supervised, explicitly invoked
+    /// research runner. Not an ordinary test, installer, or product API.
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
+    #[ignore = "explicit supervised pinned-model authored fixture only"]
+    fn semantic_authored_two_jpeg_real_retrieval() -> Result<(), String> {
+        use crate::semantic_service::authored_probe::ResearchSource;
+        // Consent to this single authored research run and resource/source
+        // scope must be checked before setup; it is not installed authority.
+        let source = ResearchSource::open_from_supervised_stage()?;
+        let dir = crate::tests_xmp::temp_dir("semantic-authored-two-jpeg-real");
+        let a = dir.join("a.jpg");
+        let b = dir.join("b.jpg");
+        let result = (|| {
+            // These are two of the independent numerical reference's
+            // authored color patterns. JPEG/canonical pixels, not the
+            // unencoded originals, are independently scored by the runner.
+            for (path, p) in [(&a, [255, 0, 0, 255]), (&b, [0, 127, 255, 255])] {
+                let image = lightcraft_raster::Rgba8 { width: 224, height: 224, data: vec![p; 224 * 224] };
+                let jpeg = lightcraft_preview::encode_jpeg(&image).ok_or("authored encode refused")?;
+                std::fs::write(path, jpeg).map_err(|_| "authored fixture write refused")?;
+            }
+            let mut s = Session::new().with_fs();
+            s.open_library(dir.join("library"), false).map_err(|_| "fixture catalog refused")?;
+            s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).map_err(|_| "fixture import refused")?;
+            let a_path = a.to_str().ok_or("fixture path")?;
+            let b_path = b.to_str().ok_or("fixture path")?;
+            let a_id = s.catalog.photos().find(|p| p.library_file() == Some(a_path)).ok_or("first fixture exposure")?.id;
+            let b_id = s.catalog.photos().find(|p| p.library_file() == Some(b_path)).ok_or("second fixture exposure")?.id;
+            let members = [a_id, b_id];
+            s.survey_scan(Some(members.to_vec()), false).map_err(|_| "fixture scan refused")?;
+            s.survey_prioritize(&members, &[]);
+            finish(&mut s);
+            s.media.availability.run_in_background(Arc::new(|| {}));
+            s.media.availability.found(a_path);
+            s.media.availability.found(b_path);
+            assert_eq!(s.survey.decoded, 2);
+            assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
+            s.semantic_test_real_authored_retrieval(members, source)?;
+            assert_eq!(s.survey.decoded, 2, "model rows do not decode originals");
+            Ok(())
+        })();
+        // This directory consists solely of the authored scratch catalog and
+        // JPEGs; cleanup is independent of the success of the model run.
+        std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
+        result
+    }
+
     #[test]
     fn semantic_two_exposure_rank_requires_complete_current_joint_receipts() -> Result<(), String> {
         let dir = crate::tests_xmp::temp_dir("semantic-two-exposure-rank");
@@ -1256,6 +1321,9 @@ mod tests {
         s.media.availability.found(b_path);
         assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
         assert_eq!(s.survey.decoded, 2);
+        s.semantic_test_explicit_preflight(members, |s| s.media.availability.invalidate(b_path));
+        s.media.availability.found(b_path);
+        assert_eq!(s.survey.decoded, 2, "explicit preflight never starts a decode");
 
         s.semantic_test_two_row_query_stale(members, |s| s.media.availability.invalidate(b_path));
         assert!(s.semantic_witness(b_id).is_none());
