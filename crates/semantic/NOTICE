@@ -1,0 +1,26 @@
+LightCraft Semantic (qualification-only source proposal)
+Licensed under the Apache License, Version 2.0 (workspace LICENSE-APACHE).
+The fixed SigLIP architecture and mathematical layer/parameter layout are adapted
+from Hugging Face Transformers (v4.50.3 implementation) and Hugging Face Candle
+SigLIP module; original authors/contributors credited below. Modified work:
+rewritten fixed-size Rust/Candle FP32 B1 typed provider, independent strict
+safetensors inventory/streaming intake, bounded input preparation, no remote model
+or package code, no generic ONNX runtime, explicit dormant qualification scope.
+References:
+https://github.com/huggingface/transformers/blob/v4.50.3/src/transformers/models/siglip/modeling_siglip.py
+Copyright The Hugging Face Team (Apache-2.0).
+https://github.com/huggingface/candle/blob/main/candle-transformers/src/models/siglip.rs
+Copyright Candle contributors / Hugging Face (MIT OR Apache-2.0; Apache selected).
+The exact published candle-core and candle-nn 0.11.1 dependencies are separate
+MIT OR Apache-2.0 works, and tokenizers 0.23.2 and safetensors 0.8.0 have their own
+licenses/notices. See workspace and release notices.
+Model data is NOT included; proposed official google/siglip2-base-patch16-224,
+revision 75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2, publisher card Apache-2.0,
+independent training-data provenance caveat remains. No model publication.
+
+
+Numerical RGB resampling recipe is based on the documented/independently
+re-expressed mathematics of Pillow 12.2.0's Resample.c (22-bit bilinear
+coefficient normalization, horizontal then vertical u8 rounding). Reference:
+https://github.com/python-pillow/Pillow/blob/12.2.0/src/libImaging/Resample.c
+Pillow contributors, HPND license. No Pillow native code included.

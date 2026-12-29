@@ -6210,6 +6210,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-semantic"
+version = "0.24.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokenizers",
+]
+
+[[package]]
 name = "lightcraft-slideshow"
 version = "0.24.0"
 dependencies = [
