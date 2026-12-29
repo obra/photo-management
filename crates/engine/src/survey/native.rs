@@ -1435,9 +1435,15 @@ mod tests {
         for (i, path) in paths.iter().enumerate() {
             std::fs::rename(path, dir.join(format!("offline-{i}.jpg"))).map_err(|e| e.to_string())?;
         }
+        assert_cold_targeted_aesthetics(&lib, [file, render, auto_rest])?;
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn assert_cold_targeted_aesthetics(lib: &std::path::Path, [file, render, auto_rest]: [PhotoId; 3]) -> Result<(), String> {
         // A cold session, without normal survey pump, Review or originals.
         let mut cold = Session::new().with_fs();
-        cold.open_library(&lib, false).map_err(|e| e.to_string())?;
+        cold.open_library(lib, false).map_err(|e| e.to_string())?;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
         cold.aesthetics.set_test_model(
@@ -1489,7 +1495,6 @@ mod tests {
         assert!(cold.aesthetic_reading(file).is_none() && cold.aesthetic_reading(render).is_none());
         cold.close_library().map_err(|e| e.to_string())?;
         drop(cold);
-        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
         Ok(())
     }
 
