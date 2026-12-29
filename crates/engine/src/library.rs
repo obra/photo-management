@@ -2150,6 +2150,7 @@ impl Session {
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         self.closing_snapshot()?;
+        self.close_cull_recovery();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.archive_verify {
             worker.cancel();

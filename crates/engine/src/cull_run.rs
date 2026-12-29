@@ -16,6 +16,8 @@ use crate::{Result, Session};
 pub const DIR: &str = "cull-runs";
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
+mod receipts;
+pub(crate) use receipts::UndoTicket;
 
 #[derive(Debug)]
 pub struct CullRun {
@@ -23,6 +25,9 @@ pub struct CullRun {
     pub name: String,
     pub(crate) run: Run,
     frozen: Arc<Stops>,
+    partition_epoch: u64,
+    receipt_nonce: Option<String>,
+    recovery_open: bool,
     /// Live catalog partition generation last compared to this run.
     stack_updates: Option<(u64, bool)>,
     stack_updates_checked: Option<web_time::Instant>,
@@ -396,6 +401,8 @@ impl CullRun {
     }
 
     fn set_partition(&mut self, stops: Arc<Stops>, catalog: &Catalog) {
+        self.recovery_open = false;
+        self.partition_epoch = if self.partition_epoch == 0 { 0 } else { self.partition_epoch.checked_add(1).unwrap_or(0) };
         self.run.restack((*stops).clone());
         self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
         self.frozen = stops;
@@ -408,7 +415,7 @@ impl CullRun {
         self.presented.clear();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(writer) = &self.writer {
-            writer.repartition(self.frozen.freeze());
+            writer.repartition(self.frozen.freeze(), self.partition_epoch);
         }
     }
 
@@ -625,6 +632,8 @@ impl Session {
             return Ok(());
         }
         self.flush_cull()?;
+        // Do not publish a new run while an earlier decision survives as authority.
+        self.retire_cull_marks()?;
         let time = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |t| t.as_micros().min(u128::from(u64::MAX)) as u64);
         self.cull_serial = self.cull_serial.saturating_add(1).max(time);
         let pair_scope = Some(capture_pair_scope(&self.catalog, &stops));
@@ -633,6 +642,9 @@ impl Session {
             name,
             source,
             frozen: Arc::new(stops.clone()),
+            partition_epoch: 1,
+            receipt_nonce: receipts::fresh_nonce(),
+            recovery_open: false,
             stack_updates: Some((self.catalog.stops_generation(), false)),
             stack_updates_checked: Some(web_time::Instant::now()),
             pair_scope,
@@ -658,12 +670,14 @@ impl Session {
                 name: run.name.clone(),
                 source: run.source.clone(),
                 partition: run.run.stops().freeze(),
+                partition_epoch: run.partition_epoch,
                 pair_scope: run.pair_scope.clone(),
             };
             let mut position = run.run.save_position();
             position.seen = run.run.staged().filter(|id| run.run.is_seen(*id)).into_iter().collect();
             let checkpoint = persistence::Checkpoint {
                 serial: run.serial,
+                partition_epoch: run.partition_epoch,
                 position,
                 plain: false,
                 pace: self.cull_pace.clone(),
@@ -684,35 +698,66 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore_cull(&mut self) {
         let Some(lib) = self.library.as_ref().filter(|lib| lib.on_disk) else { return };
-        let restored = persistence::load(&lib.dir);
+        let dir = lib.dir.clone();
+        let recovered_sequence = lib.journal().seq();
+        let restored = persistence::load(&dir);
         let (membership, mut checkpoint) = match restored {
             Ok(Some(saved)) => saved,
-            Ok(None) => return,
+            Ok(None) => {
+                if self.catalog.last_cull_receipt().is_some()
+                    && let Err(e) = self.retire_cull_marks()
+                {
+                    log::warn!("stale Cull receipt not retired: {e}");
+                }
+                return;
+            }
             Err(e) => {
                 log::warn!("cull run could not be resumed: {e}");
+                if self.catalog.last_cull_receipt().is_some()
+                    && let Err(e) = self.retire_cull_marks()
+                {
+                    log::warn!("stale Cull receipt not retired: {e}");
+                }
                 return;
             }
         };
-        let rewound = checkpoint.recover_catalog(lib.journal().seq());
+        let mixed_epoch = membership.partition_epoch == 0 || membership.partition_epoch != checkpoint.partition_epoch;
+        let missing_sequence = checkpoint.catalog_sequence.is_none();
+        let rewound = checkpoint.recover_catalog(recovered_sequence);
+        let recovery_open = !mixed_epoch && !missing_sequence && !rewound;
+        if !recovery_open
+            && self.catalog.last_cull_receipt().is_some()
+            && let Err(e) = self.retire_cull_marks()
+        {
+            // Do not replace failed ancillary with a new checkpoint that could revive authority.
+            log::warn!("cull run place cannot be safely resumed until old receipt retires: {e}");
+            return;
+        }
         if rewound {
             log::warn!("cull run place was ahead of the recovered catalog; reviewing undecided photos from the start");
         }
         self.cull_serial = self.cull_serial.max(membership.serial);
         let Some(stops) = membership.partition.clone().into_stops() else {
             log::warn!("cull run is damaged; refusing its partition");
+            if self.catalog.last_cull_receipt().is_some()
+                && let Err(e) = self.retire_cull_marks()
+            {
+                log::warn!("stale Cull receipt not retired: {e}");
+            }
             return;
         };
         let frozen = Arc::new(stops.clone());
         let mut run = Run::restore(stops, &checkpoint.position, |key| mark(&self.catalog, key));
         run.drop_photos(&|key| !self.catalog.photo(PhotoId(key)).is_some_and(|photo| photo.in_library()));
         let serial = membership.serial;
+        let partition_epoch = if recovery_open { membership.partition_epoch } else { 0 };
         let name = membership.name.clone();
         let source = membership.source.clone();
         let plain = checkpoint.plain;
         let pair_scope = membership.pair_scope.clone();
         self.cull_pace = checkpoint.pace.clone();
         self.cull_taste = checkpoint.taste.clone();
-        let writer = match persistence::Writer::start(&lib.dir, membership, checkpoint, false) {
+        let writer = match persistence::Writer::start(&dir, membership, checkpoint, false) {
             Ok(writer) => Some(writer),
             Err(e) => {
                 log::warn!("cull run cannot be saved: {e}");
@@ -725,6 +770,9 @@ impl Session {
             source,
             run,
             frozen,
+            partition_epoch,
+            receipt_nonce: receipts::fresh_nonce(),
+            recovery_open,
             stack_updates: None,
             stack_updates_checked: None,
             pair_scope,
@@ -741,6 +789,16 @@ impl Session {
             taste_input: None,
             presented: HashMap::new(),
         });
+        // A valid envelope can still name a different decision's run or
+        // scope. Do not let future navigation revive its stale authority.
+        if self.catalog.last_cull_receipt().is_some() && !self.cull_recovery_partition_matches() {
+            if let Some(cull) = &mut self.cull_run {
+                cull.recovery_open = false;
+            }
+            if let Err(e) = self.retire_cull_marks() {
+                log::warn!("stale Cull receipt not retired: {e}");
+            }
+        }
         if rewound {
             self.queue_cull();
         }
@@ -1003,7 +1061,10 @@ impl Session {
             cull.stack_updates_waiting_looks = Some(self.catalog.look_hash_revision());
             return Err(crate::EngineError::Other("Wait for photo analysis before refreshing previously discovered stacks".into()));
         }
-        if !same_partition(&after, cull.run.stops()) {
+        let repartition = !same_partition(&after, cull.run.stops());
+        self.retire_cull_marks()?;
+        let Some(cull) = &mut self.cull_run else { return Ok(()) };
+        if repartition {
             cull.set_partition(Arc::new(after), &self.catalog);
         }
         cull.stack_updates = Some((self.catalog.stops_generation(), false));

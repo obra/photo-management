@@ -118,6 +118,7 @@
 //! | 1003 | durable automatic XMP outbox and generation acknowledgements | `Catalog.xmp_intents`, `Op::SetXmpIntent` |
 //! | 1004 | dedicated managed Copy publication provenance | `Photo.managed_copy` |
 //! | 1005 | distinguish camera timing evidence from filesystem dates | `Photo.capture_provenance`, `Op::SetCaptureProvenance` |
+//! | 1006 | durable last marks-only Review receipt | `Catalog.last_cull_receipt`, `Op::SetCullReceipt` |
 //!
 //! Teststrip numbers its own formats from 1001 and reads LightCraft's up to [`LIGHTCRAFT_VERSION`]. LightCraft goes on
 //! counting from there, so a number between the two is its, unknown here, and refused as newer; and LightCraft refuses
@@ -220,7 +221,8 @@ const CONFIRMED_PEOPLE_FORMAT_VERSION: u32 = 1002;
 const XMP_OUTBOX_FORMAT_VERSION: u32 = 1003;
 const MANAGED_COPY_FORMAT_VERSION: u32 = 1004;
 const CAPTURE_PROVENANCE_FORMAT_VERSION: u32 = 1005;
-pub const VERSION: u32 = CAPTURE_PROVENANCE_FORMAT_VERSION;
+const CULL_RECEIPT_FORMAT_VERSION: u32 = 1006;
+pub const VERSION: u32 = CULL_RECEIPT_FORMAT_VERSION;
 /// The newest of LightCraft's own formats this build reads (see the module docs).
 pub const LIGHTCRAFT_VERSION: u32 = INFRARED_FORMAT_VERSION;
 
@@ -1310,6 +1312,23 @@ impl Journal {
         Self::open_as(store, policy, progress, resolve, lost, true, false)
     }
 
+    // Ordinary failures are counted by the caller. A decorated failure must
+    // abort the open: a valid CRC cannot authorize partial or fictional marks.
+    fn replay_cull_checked(catalog: &mut Catalog, op: Op, seq: u64) -> Result<Result<()>> {
+        let decorated = crate::cull_receipt::contains(&op);
+        let done = catalog.replay_numbered(op, seq);
+        if decorated && done.is_err() {
+            return Err(CatalogError::Corrupt(format!("invalid Cull receipt in {LOG} record {seq}")));
+        }
+        Ok(done)
+    }
+
+    fn retire_mended_receipt(catalog: &mut Catalog, report: &LoadReport) {
+        if !report.lost.is_empty() {
+            catalog.retire_cull_receipt();
+        }
+    }
+
     fn open_as(
         mut store: Box<dyn Store>,
         policy: SnapshotPolicy,
@@ -1335,6 +1354,7 @@ impl Journal {
         if j.store.appends_in_place() {
             j.policy = policy;
         }
+        Self::retire_mended_receipt(&mut catalog, &report);
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
         let mut unprotected_infrared = predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared));
@@ -1381,6 +1401,7 @@ impl Journal {
             {
                 return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
             }
+            let gap = record.as_ref().is_some_and(|(seq, _)| *seq > j.seq.saturating_add(1));
             match record {
                 Some((seq, op)) if seq <= j.seq => {
                     // already in the snapshot
@@ -1391,7 +1412,14 @@ impl Journal {
                     unprotected_infrared = unprotected_infrared || (predates_infrared && has_infrared(&op));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
-                    let done = if report.lost.is_empty() { catalog.replay_op(op) } else { catalog.replay_what_is_left(op) };
+                    let done = if report.lost.is_empty() {
+                        Self::replay_cull_checked(&mut catalog, op, seq)?
+                    } else {
+                        // Mended catalogs cannot carry historical recovery authority.
+                        catalog.retire_cull_receipt();
+                        catalog.replay_what_is_left(op)
+                    };
+
                     if done.is_err() {
                         report.failed += 1;
                     } else {
@@ -1411,7 +1439,7 @@ impl Journal {
                         }
                     }
                     // (a spent resync budget means the line was not fully looked at: kept as damage, not cut as a torn tail)
-                    if rest_has_good || resync_budget == 0 {
+                    if ((gap || has_nl) && catalog.last_cull_receipt().is_some()) || rest_has_good || resync_budget == 0 {
                         damaged_at = Some(pos);
                     }
                     break;
@@ -1434,6 +1462,9 @@ impl Journal {
             progress.upgrade();
         }
         if let Some(at) = damaged_at {
+            // A recovered prefix after a gap/damaged middle record cannot
+            // authorize reversal of an earlier subjective decision.
+            catalog.retire_cull_receipt();
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
             match older {
@@ -1534,6 +1565,10 @@ impl Journal {
         match &saved {
             Some(_) => catalog.repair_tables(&mut report.repaired),
             None => report.repaired = catalog.repair(),
+        }
+        if (version < CULL_RECEIPT_FORMAT_VERSION && catalog.last_cull_receipt().is_some()) || catalog.validate_snapshot_receipt(seq) {
+            catalog.retire_cull_receipt();
+            report.repaired.push("invalid Cull marks receipt retired".into());
         }
         for r in &report.repaired {
             log::warn!("{SNAPSHOT}: {r}");
@@ -1841,9 +1876,11 @@ impl Journal {
         let xmp_outbox = behind < XMP_OUTBOX_FORMAT_VERSION;
         let managed_copy = behind < MANAGED_COPY_FORMAT_VERSION;
         let capture_evidence = behind < CAPTURE_PROVENANCE_FORMAT_VERSION;
+        let cull_receipt = behind < CULL_RECEIPT_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetCullReceipt { .. } if cull_receipt => return true,
                 Op::SetXmpIntent { .. } if xmp_outbox => return true,
                 Op::SetCaptureProvenance { .. } if capture_evidence => return true,
                 Op::AddPhoto { photo } if capture_evidence && !photo.capture_provenance.is_unknown() => return true,
@@ -1877,7 +1914,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents, managed Copy publication or capture date provenance"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, automatic XMP intents, managed Copy publication, capture date provenance, or Cull receipts"
             )));
         }
         let t0 = web_time::Instant::now();
@@ -1885,6 +1922,7 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
+            crate::cull_receipt::validate_record(op, seq)?;
             let line = if self.behind.is_some() && has_own_facts(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PhotoWithFacts { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
@@ -1991,6 +2029,9 @@ impl Journal {
         }
         let t0 = web_time::Instant::now();
         let seq = self.seq.checked_add(unlogged).ok_or_else(|| CatalogError::Corrupt(format!("{SNAPSHOT}: op counter overflow")))?;
+        if catalog.last_cull_receipt().is_some_and(|r| r.decision_sequence > seq || !r.matches_marks(catalog, true)) {
+            return Err(CatalogError::Invalid("Invalid Cull receipt for snapshot".into()));
+        }
         if let Err(e) = self.keep_before_upgrade() {
             // not upgraded without its way back; try again later like any failed snapshot
             self.stats.failed_snapshots += 1;
@@ -2038,13 +2079,16 @@ impl Journal {
             return Ok(());
         }
         let t0 = web_time::Instant::now();
+        if catalog.last_cull_receipt().is_some_and(|r| r.decision_sequence > self.seq || !r.matches_marks(catalog, true)) {
+            return Err(CatalogError::Invalid("Invalid Cull receipt for background snapshot".into()));
+        }
         if let Err(e) = self.keep_before_upgrade() {
             self.stats.failed_snapshots += 1;
             self.retry_at_records = self.log_records + self.policy.max_records;
             return Err(e);
         }
-        let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
         let seq = self.seq;
+        let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
         let (draft, hold) = (self.draft(catalog, seq), self.hold.clone());
         let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(move || write_snapshot(writer.as_mut(), seq, draft, &hold));
         let worker = match spawned {
@@ -2202,6 +2246,7 @@ impl Journal {
     pub fn restore_catalog(&mut self, current: &Catalog, mut catalog: Catalog) -> Result<Catalog> {
         self.wait()?;
         catalog.retire_xmp_for_restore(current);
+        catalog.retire_cull_receipt();
         let now = self.set_aside(current)?;
         self.put_back(&catalog, None, now)?;
         Ok(catalog)
@@ -2218,6 +2263,7 @@ impl Journal {
         }
         let (mut catalog, saved) = read_point(self.store.as_mut(), name, progress)?;
         catalog.retire_xmp_for_restore(current);
+        catalog.retire_cull_receipt();
         self.hold = name.to_string();
         let restored = self.set_aside(current).and_then(|text| self.put_back(&catalog, saved, text));
         self.hold.clear();

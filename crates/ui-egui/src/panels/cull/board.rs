@@ -887,8 +887,10 @@ pub(super) fn start_sitting(app: &mut LightcraftApp) {
 }
 fn adopt_run(app: &mut LightcraftApp, r: Value) {
     let hints = app.cull_view.hints;
+    let recovery = app.cull_view.recovery.retired();
     app.cull_view = State {
         mode: Mode::Start,
+        recovery,
         serial: r["run"].as_u64().unwrap_or(0),
         generation: app.session.library_generation(),
         hints,

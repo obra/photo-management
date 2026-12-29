@@ -1,5 +1,5 @@
 //! Commands shared by the desktop, CLI and MCP for one cull run.
-use lightcraft_catalog::{ColorLabel, Op, PhotoId};
+use lightcraft_catalog::{ColorLabel, Op, PhotoId, cull_receipt::Decision};
 use lightcraft_cull::board::Board;
 use lightcraft_cull::run::{Mark, Moved, Place, Run, Scope};
 use lightcraft_preview::Hash128;
@@ -206,7 +206,7 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     let cursor = s.cull_cursor();
     let lesson = s.cull_lesson(&plan, observed);
     let frames = s.cull_run.as_ref().map_or(0, |r| r.run.stops().frames(plan.stop as usize).len());
-    let changed = s.cull_flags(plan.marks(), "Commit stack")?;
+    let changed = s.cull_stage_marks(plan.marks(), "Commit stack", plan.keep, Decision::Keep, &plan.left_out, lesson.is_some())?;
     let movement = s.cull_run.as_mut().map(|r| r.run.committed_plan(&plan));
     if changed {
         s.cull_paced(plan.stop, movement == Some(Moved::Finished), frames);
@@ -272,7 +272,12 @@ fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> 
     require_picture(s, p, key, "cull decision")?;
     s.cull_refresh_recommendations(3);
     let cursor = s.cull_cursor();
-    let changed = s.cull_flags([(key, mark)], label)?;
+    let decision = match mark {
+        Mark::Pick => Decision::Pick,
+        Mark::Reject => Decision::Reject,
+        Mark::None => Decision::Clear,
+    };
+    let changed = s.cull_stage_marks([(key, mark)], label, key, decision, &[], false)?;
     // An unlinked explicit decision changes only the physical RAW. A picked
     // companion keeps the exposure picked; a still-open companion prevents
     // the exposure from becoming rejected. The run never invents a mark.
@@ -302,6 +307,15 @@ fn scope(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = p.get("scope").map(|v| serde_json::from_value::<Scope>(v.clone()).map_err(|_| bad("cull.scope", "unknown scope"))).transpose()?;
     let from_start =
         p.get("fromStart").map(|v| v.as_bool().ok_or_else(|| bad("cull.scope", "fromStart must be true or false"))).transpose()?.unwrap_or(false);
+    let scope_transition = s.cull_run.as_ref().is_some_and(|cull| {
+        let current = cull.run.scope();
+        from_start || scope.unwrap_or_else(|| current.next()) != current
+    });
+    if scope_transition {
+        // A failed retirement must not publish another scope or allow a
+        // later return to this one to revive an old displayed ticket.
+        s.retire_cull_scope()?;
+    }
     // Even choosing the same scope can reset its transient shown classes
     // (NeverSeen) or restart the review. Treat each explicit scope request
     // as a new presentation without changing legacy page semantics.
@@ -759,6 +773,18 @@ fn taste_reset(s: &mut Session, p: &Value) -> Result<Value> {
     s.cull_taste.forget();
     taste(s, p)
 }
+fn undo_last_info(s: &mut Session, _p: &Value) -> Result<Value> {
+    s.sync_cull();
+    Ok(match s.cull_undo_ticket() {
+        Some((ticket, marks)) => json!({"available":true,"ticket":ticket,"marks":marks,"positionRestored":false}),
+        None => json!({"available":false}),
+    })
+}
+fn undo_last(s: &mut Session, p: &Value) -> Result<Value> {
+    let ticket: cull_run::UndoTicket = serde_json::from_value(p.clone()).map_err(|_| bad("cull.undoLast", "supply the current exact undo ticket"))?;
+    let count = s.cull_undo_last(ticket)?;
+    Ok(json!({"marksRestored":count,"positionRestored":false}))
+}
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -766,6 +792,8 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(query "cull.start","Start cull run",[],None,"{ids?,id?,name?,restart?,observedOnly?:false,sourceOnly?:false}",always,start)
         },
         cmd!(read "cull.state","Cull run state",[],None,"{}",always,state),
+        cmd!(read "cull.undoLastInfo","Last recoverable Review marks",[],None,"{} -> available, ticket, marks",always,undo_last_info),
+        cmd!(query "cull.undoLast","Undo last review marks",[],None,"Exact ticket from cull.undoLastInfo (marks only, no position restoration)",has_run,undo_last),
         cmd!(query "cull.refreshStacks","Refresh discovered stacks",[],None,"{} — update existing run stacks without changing flags or adding photos",has_run,refresh_stacks),
         cmd!(query "cull.survey","Pump cull survey",[],None,"{visible?:[id],pause?:false,stopsAhead?:3} -> state, verdict, surveyActive, comparing",has_run,survey),
         cmd!(query "cull.presented","Acknowledge displayed cull picture",[],None,"{run,libraryGeneration,photo,stamp} -> decisionSeen (requires exact Decision/Full picture)",has_run,presented),

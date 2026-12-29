@@ -397,6 +397,7 @@ impl Op {
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. }
             | Op::SetXmpIntent { .. }
+            | Op::SetCullReceipt { .. }
             | Op::SetLibrarySettings { .. } => {}
         }
     }

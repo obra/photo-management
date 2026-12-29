@@ -815,6 +815,7 @@ fn op_variants_are_versioned() {
             Op::SetStopHint { .. } | Op::SetFileFacts { .. } | Op::ChangeAlbumPhotos { .. } | Op::SetLibrarySettings { .. } => 1001,
             Op::SetXmpIntent { .. } => 1003,
             Op::SetCaptureProvenance { .. } => 1005,
+            Op::SetCullReceipt { .. } => 1006,
         }
     }
     /// v1001: `Photo.modified`, `quick_hash`, `ingest` and `stop_hint`, and `Catalog.settings`; v30: `DevelopSettings.infrared`.
@@ -827,8 +828,8 @@ fn op_variants_are_versioned() {
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 1005;
-    let newest = since(&Op::SetCaptureProvenance { id: PhotoId(1), captured: None, provenance: crate::CaptureProvenance::Unknown });
+    const NEWEST_FIELDS: u32 = 1006;
+    let newest = since(&Op::SetCullReceipt { receipt: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -2331,4 +2332,537 @@ fn capture_provenance_change_and_undo_are_exact_and_stale_evidence_is_refused() 
     c.apply(undo).unwrap();
     assert_eq!(c.photo(id).unwrap().captured, new);
     assert_eq!(c.photo(id).unwrap().capture_provenance, CaptureProvenance::UserDeclared);
+}
+
+fn receipt_fixture(c: &Catalog, seq: u64) -> (PhotoId, Op) {
+    use crate::cull_receipt::{CullReceipt, Decision, PhysicalMark};
+    let id = c.photos().next().unwrap().id;
+    let r = CullReceipt {
+        version: 1,
+        decision_sequence: seq,
+        run_serial: 1,
+        partition_epoch: 1,
+        decision: Decision::Pick,
+        chosen: id,
+        stop: 0,
+        scope: lightcraft_cull::run::Scope::All,
+        kind: lightcraft_cull::stops::Why::Single,
+        leads: vec![id],
+        left_out: vec![],
+        outside_run: vec![],
+        marks: vec![PhysicalMark { lead: id, id, before: Flag::None, after: Flag::Pick }],
+        pairs_linked: c.settings().pairs,
+        stack_gap_ms: c.settings().stack_gap_ms,
+    };
+    (id, Op::Batch { ops: vec![Op::SetFlag { id, flag: Flag::Pick }, Op::SetCullReceipt { receipt: Some(Box::new(r)) }] })
+}
+
+#[test]
+fn cull_receipt_migration_and_replay_exact() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1005, &base, ""));
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BLOCK: AtomicBool = AtomicBool::new(true);
+    BLOCK.store(true, Ordering::SeqCst);
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && BLOCK.load(Ordering::SeqCst) };
+    let (mut journal, mut c, _) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(c.last_cull_receipt().is_none());
+    assert!(c.cull_receipt_clear_op().is_none());
+    let (id, record) = receipt_fixture(&c, journal.seq() + 1);
+    let clear = Op::SetCullReceipt { receipt: None };
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&clear)));
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&record)));
+    assert!(journal.append(std::slice::from_ref(&record)).is_err());
+    assert!(journal.append(&[clear]).is_err());
+    assert!(c.apply_new(record.clone()).is_err());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    // Unblock the same journal still behind 1005. Its first new-format
+    // transaction is in the actual upgrade snapshot, not a separate append.
+    BLOCK.store(false, Ordering::SeqCst);
+    let mut j = journal;
+    let inverse = c.apply_cull_decision(record, j.seq() + 1).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert!(c.last_cull_receipt().is_some());
+    j.snapshot_with_unlogged(&c, 1).unwrap();
+    drop(j);
+    assert_eq!(snapshot_version(&files), 1006);
+    let (mut j, mut c, _) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(c.last_cull_receipt().unwrap().decision_sequence, j.seq());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    c.apply(inverse.clone()).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    assert!(c.last_cull_receipt().is_none());
+    j.append(&[inverse]).unwrap();
+    drop(j);
+    let (_, c, _) = Journal::open(Box::new(files)).unwrap();
+    assert!(c.last_cull_receipt().is_none());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+}
+
+#[test]
+fn cull_receipt_nested_invalidation_and_rolled_back_edit() {
+    let (mut c, _, _) = legacy_parts();
+    let (id, record) = receipt_fixture(&c, 3);
+    c.apply_cull_decision(record.clone(), 3).unwrap();
+    let saved = c.last_cull_receipt().cloned();
+    // Invalid nested user injection refused before any flag change.
+    assert!(c.apply_new(Op::Batch { ops: vec![Op::SetRating { id, rating: 3 }, record] }).is_err());
+    assert_eq!(c.photo(id).unwrap().rating, 0);
+    assert_eq!(c.last_cull_receipt(), saved.as_ref());
+    // A successful rollback must not retire the old authority.
+    let failed = Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }, Op::SetFlag { id: PhotoId(99999), flag: Flag::Reject }] };
+    assert!(c.apply(failed).is_err());
+    assert_eq!(c.last_cull_receipt(), saved.as_ref());
+    assert_eq!(c.photo(id).unwrap().rating, 0);
+    c.apply(Op::Batch { ops: vec![Op::Batch { ops: vec![Op::SetRating { id, rating: 4 }] }] }).unwrap();
+    assert!(c.last_cull_receipt().is_none());
+}
+
+#[test]
+fn cull_receipt_requires_exact_transaction_and_sequence() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+    let (mut j, mut c, _) = Journal::open(Box::new(files.clone())).unwrap();
+    let (id, mut record) = receipt_fixture(&c, j.seq() + 1);
+    let Op::Batch { ops } = &mut record else { panic!("fixture") };
+    let receipt = ops.pop().unwrap();
+    assert!(j.append(std::slice::from_ref(&receipt)).is_err());
+    assert!(c.apply_cull_decision(Op::Batch { ops: vec![Op::SetFlag { id, flag: Flag::Reject }, receipt.clone()] }, j.seq() + 1).is_err());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    ops.push(receipt);
+    c.apply_cull_decision(record.clone(), j.seq() + 1).unwrap();
+    j.append(std::slice::from_ref(&record)).unwrap();
+    assert!(j.append(&[record]).is_err()); // reused decision seq
+    drop(j);
+    let (_, c, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert!(c.last_cull_receipt().is_some());
+}
+
+#[test]
+fn cull_receipt_partly_applied_replay_retires_authority() {
+    let (mut c, _, _) = legacy_parts();
+    let ids: Vec<_> = c.photos().map(|p| p.id).collect();
+    let stack = c.alloc_stack_id();
+    c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
+    let (_, record) = receipt_fixture(&c, 4);
+    c.apply_cull_decision(record, 4).unwrap();
+    let start = c.clone();
+    // Exact existing catalog partial-rollback mechanism, not a mocked error:
+    // removing a photo then its stack makes stack rollback fail before photo rollback.
+    let torn = Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }, Op::SetRating { id: PhotoId(9999), rating: 1 }] };
+    assert!(matches!(c.apply(torn.clone()), Err(CatalogError::PartlyApplied { .. })));
+    assert!(c.last_cull_receipt().is_none());
+    let mut replayed = start;
+    assert_eq!(replayed.replay(&Catalog::op_to_log_line(&torn)).unwrap(), 1);
+    assert!(replayed.last_cull_receipt().is_none());
+    assert_eq!(replayed.to_snapshot(), c.to_snapshot());
+}
+
+#[test]
+fn cull_receipt_background_ack_and_bounds() {
+    let (mut c, _, _) = legacy_parts();
+    let (id, record) = receipt_fixture(&c, 3);
+    c.apply_cull_decision(record, 3).unwrap();
+    let receipt = c.last_cull_receipt().cloned().unwrap();
+    c.apply(Op::Batch {
+        ops: vec![
+            Op::SetAnalysis { id, analysis: Some(Analysis::default()) },
+            Op::SetXmpIntent { id, expected: None, value: Some(XmpIntent { version: 1, pending: true }) },
+        ],
+    })
+    .unwrap();
+    assert_eq!(c.last_cull_receipt(), Some(&receipt));
+    c.apply(Op::SetXmpIntent { id, expected: Some(XmpIntent { version: 1, pending: true }), value: Some(XmpIntent { version: 1, pending: false }) })
+        .unwrap();
+    assert_eq!(c.last_cull_receipt(), Some(&receipt));
+    let mut oversized = serde_json::to_value(&receipt).unwrap();
+    oversized["leads"] = serde_json::json!(vec![id; 257]);
+    assert!(serde_json::from_value::<crate::cull_receipt::CullReceipt>(oversized).is_err());
+    let mut malformed = receipt;
+    malformed.marks.push(malformed.marks[0]);
+    assert!(malformed.validate().is_err());
+}
+
+#[test]
+fn cull_receipt_crc_valid_bad_authority_refuses_before_replay() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+    let (_, record) = receipt_fixture(&base, 4); // actual record sequence 3
+    let log = format!("{}\n", encode_record(3, &record));
+    files.set(LOG, log.into_bytes());
+    assert!(Journal::open(Box::new(files)).is_err());
+}
+
+#[test]
+fn cull_receipt_segment_tables_and_restore_retirement() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore { folders: true, ..Default::default() };
+    files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+    let open = || {
+        Journal::open_with(Box::new(files.clone()), SnapshotPolicy { inline_settings: 0, ..Default::default() }, &std::sync::Arc::default(), || {
+            Err(CatalogError::Invalid("no old settings".into()))
+        })
+        .unwrap()
+    };
+    let (mut j, mut c, _) = open();
+    let (id, record) = receipt_fixture(&c, j.seq() + 1);
+    c.apply_cull_decision(record.clone(), j.seq() + 1).unwrap();
+    j.append(&[record]).unwrap();
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // Force the same segmented snapshot policy after reopen.
+    let (mut j, c, _) = open();
+    assert!(c.last_cull_receipt().is_some());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    let restored = j.restore_catalog(&c, c.clone()).unwrap();
+    assert!(restored.last_cull_receipt().is_none());
+    drop(j);
+    let (_, c, _) = open();
+    assert!(c.last_cull_receipt().is_none());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+}
+
+#[test]
+fn cull_receipt_cannot_be_fabricated_by_generic_apply_or_unnumbered_replay() {
+    let (mut c, _, _) = legacy_parts();
+    let (id, record) = receipt_fixture(&c, 3);
+    let Op::Batch { ops } = &record else { panic!("fixture") };
+    let standalone = ops.last().unwrap().clone();
+    assert!(c.replay(&Catalog::op_to_log_line(&record)).is_err());
+    assert!(c.apply(record.clone()).is_err());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    assert!(c.last_cull_receipt().is_none());
+    // Even a matching current poststate cannot prove the actual old mark.
+    c.apply(Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    assert!(c.apply(standalone.clone()).is_err());
+    assert!(c.apply_cull_decision(standalone, 3).is_err());
+    assert!(c.last_cull_receipt().is_none());
+    // Nor may a fabricated terminal receipt be combined with incomplete
+    // flags or after-state-only ops.
+    assert!(c.apply_cull_decision(record, 3).is_err());
+    assert!(c.last_cull_receipt().is_none());
+}
+
+#[test]
+fn cull_receipt_fabrication_cannot_cross_first_upgrade_snapshot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BLOCK: AtomicBool = AtomicBool::new(true);
+    BLOCK.store(true, Ordering::SeqCst);
+    let (base, _, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(1005, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT && BLOCK.load(Ordering::SeqCst) };
+    let (mut j, mut c, _) = Journal::open(Box::new(store)).unwrap();
+    let (id, record) = receipt_fixture(&c, j.seq() + 1);
+    let Op::Batch { ops } = record else { panic!("fixture") };
+    c.apply(Op::SetFlag { id, flag: Flag::Pick }).unwrap();
+    assert!(c.apply(ops.last().unwrap().clone()).is_err());
+    BLOCK.store(false, Ordering::SeqCst);
+    j.snapshot_with_unlogged(&c, 1).unwrap();
+    drop(j);
+    let (_, c, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert!(c.last_cull_receipt().is_none());
+}
+
+#[test]
+fn cull_receipt_scope_order_and_action_must_be_coherent() {
+    use crate::cull_receipt::{Decision, PhysicalMark};
+    use lightcraft_cull::stops::Why;
+    let (c, _, _) = legacy_parts();
+    let ids: Vec<_> = c.photos().map(|p| p.id).collect();
+    let (id, record) = receipt_fixture(&c, 3);
+    let other = ids[1];
+    let Op::Batch { ops } = record else { panic!("fixture") };
+    let Op::SetCullReceipt { receipt: Some(mut receipt) } = ops.last().unwrap().clone() else { panic!("fixture") };
+    receipt.kind = Why::Burst;
+    // Full ordered stop includes the protected in-run sibling.
+    receipt.leads = vec![other, id];
+    receipt.left_out = vec![other];
+    receipt.marks.push(PhysicalMark { lead: other, id: other, before: Flag::None, after: Flag::None });
+    assert!(receipt.validate().is_ok());
+    let mut corrupt = receipt.clone();
+    corrupt.left_out = vec![PhotoId(999)];
+    assert!(corrupt.validate().is_err());
+    let mut corrupt = receipt.clone();
+    corrupt.outside_run = vec![other];
+    assert!(corrupt.validate().is_err());
+    let mut corrupt = receipt.clone();
+    corrupt.left_out = vec![other, other];
+    assert!(corrupt.validate().is_err());
+    let mut corrupt = receipt.clone();
+    corrupt.chosen = PhotoId(999);
+    assert!(corrupt.validate().is_err());
+    let mut corrupt = receipt.clone();
+    corrupt.decision = Decision::Reject;
+    assert!(corrupt.validate().is_err());
+    let mut corrupt = receipt.clone();
+    corrupt.marks[1].after = Flag::Reject;
+    assert!(corrupt.validate().is_err());
+    receipt.left_out.clear();
+    receipt.leads = vec![id];
+    receipt.outside_run = vec![other];
+    assert!(receipt.validate().is_ok());
+    receipt.marks[1].after = Flag::Reject;
+    assert!(receipt.validate().is_err());
+}
+
+#[test]
+fn cull_receipt_damage_retires_but_torn_final_append_keeps_prior_authority() {
+    let (base, _, _) = legacy_parts();
+    let (id, record) = receipt_fixture(&base, 3);
+    let prefix = format!("{}\n", encode_record(3, &record));
+    let gap = format!("{}\n", encode_record(5, &Op::SetRating { id, rating: 4 }));
+    for (tail, damaged) in [
+        ("{\"seq\":4,\"crc\":".to_string(), false),
+        (gap.clone(), true), // complete CRC-valid final gap is not torn append
+        (format!("bad incomplete middle\n{gap}"), true),
+    ] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+        files.set(LOG, format!("{prefix}{tail}").into_bytes());
+        let (_, c, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.damaged.is_some(), damaged);
+        assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+        assert_eq!(c.last_cull_receipt().is_none(), damaged);
+        let (_, c, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(c.last_cull_receipt().is_none(), damaged);
+    }
+}
+
+#[test]
+fn cull_receipt_wrong_xmp_rolls_back_and_refuses_numbered_open() {
+    let (mut c, _, _) = legacy_parts();
+    let base = c.clone();
+    let (id, mut record) = receipt_fixture(&c, 3);
+    let Op::Batch { ops } = &mut record else { panic!("fixture") };
+    // Existing stale queue CAS fails after valid flag op (not an obsolete
+    // acknowledgment no-op). Batch must roll back before minting authority.
+    ops.insert(
+        1,
+        Op::SetXmpIntent { id, expected: Some(XmpIntent { version: 9, pending: false }), value: Some(XmpIntent { version: 10, pending: true }) },
+    );
+    assert!(c.apply_cull_decision(record.clone(), 3).is_err());
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    assert!(c.last_cull_receipt().is_none());
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+    files.set(LOG, format!("{}\n", encode_record(3, &record)).into_bytes());
+    assert!(Journal::open(Box::new(files)).is_err());
+}
+
+#[test]
+fn cull_receipt_pending_sequence_cannot_cross_background_segment_snapshot() {
+    let (base, _, _) = legacy_parts();
+    let files = MemStore { folders: true, background: true, ..Default::default() };
+    files.set(SNAPSHOT, snap_at(VERSION, &base, ""));
+    let open = || {
+        Journal::open_with(Box::new(files.clone()), SnapshotPolicy { inline_settings: 0, ..Default::default() }, &std::sync::Arc::default(), || {
+            Err(CatalogError::Invalid("no old settings".into()))
+        })
+        .unwrap()
+    };
+    let (mut j, mut c, _) = open();
+    let (id, record) = receipt_fixture(&c, j.seq() + 1);
+    c.apply_cull_decision(record.clone(), j.seq() + 1).unwrap();
+    assert!(j.snapshot_in_background(&c).is_err());
+    assert!(j.snapshot(&c).is_err());
+    j.append(&[record]).unwrap();
+    j.snapshot_in_background(&c).unwrap();
+    assert!(j.snapshot_running());
+    j.wait().unwrap();
+    drop(j);
+    let (mut j, mut c, _) = open();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert!(c.last_cull_receipt().is_some());
+    let clear = c.cull_receipt_clear_op().unwrap();
+    c.apply(clear.clone()).unwrap();
+    j.append(&[clear]).unwrap();
+    j.snapshot_in_background(&c).unwrap();
+    assert!(j.snapshot_running());
+    j.wait().unwrap();
+    drop(j);
+    let (_, c, _) = open();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert!(c.last_cull_receipt().is_none());
+}
+
+#[test]
+fn cull_receipt_combined_xmp_inverse_is_flags_only() {
+    let (mut c, _, _) = legacy_parts();
+    let (id, mut record) = receipt_fixture(&c, 3);
+    let Op::Batch { ops } = &mut record else { panic!("fixture") };
+    ops.insert(1, Op::SetXmpIntent { id, expected: None, value: Some(XmpIntent { version: 1, pending: true }) });
+    let inverse = c.apply_cull_decision(record, 3).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);
+    assert_eq!(c.xmp_pending(id), Some(1));
+    c.apply(inverse).unwrap();
+    assert_eq!(c.photo(id).unwrap().flag, Flag::None);
+    assert_eq!(c.xmp_pending(id), Some(1)); // generic marks inverse did not rewind generation
+    assert!(c.last_cull_receipt().is_none());
+}
+
+#[test]
+fn cull_receipt_actual_pair_membership_and_mixed_marks_are_exact() {
+    use crate::cull_receipt::{CullReceipt, Decision, PhysicalMark};
+    let mut c = Catalog::new();
+    let mut settings = *c.settings();
+    settings.pairs = true;
+    c.apply(Op::SetLibrarySettings { settings }).unwrap();
+    let mut ids = Vec::new();
+    for (name, kind) in [("a.NEF", MediaKind::Raw), ("a.JPG", MediaKind::Image), ("b.JPG", MediaKind::Image)] {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(
+            id,
+            Source::File { path: format!("/authored/{name}") },
+            name,
+            if kind == MediaKind::Raw { "NEF" } else { "JPEG" },
+            48,
+            32,
+            "2026-01-01",
+        );
+        p.kind = kind;
+        p.captured = Some("2026-01-01T10:00:00".into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id);
+    }
+    let [raw, jpeg, other] = ids.as_slice() else { panic!("fixture") };
+    assert_eq!(c.shown_for(*jpeg), *raw);
+    assert_eq!(c.companions(*raw), &[*jpeg]);
+    c.apply(Op::SetFlag { id: *jpeg, flag: Flag::Reject }).unwrap();
+    let receipt = CullReceipt {
+        version: 1,
+        decision_sequence: 6,
+        run_serial: 1,
+        partition_epoch: 1,
+        decision: Decision::Pick,
+        chosen: *raw,
+        stop: 0,
+        scope: lightcraft_cull::run::Scope::All,
+        kind: lightcraft_cull::stops::Why::Single,
+        leads: vec![*raw],
+        left_out: vec![],
+        outside_run: vec![],
+        marks: vec![
+            PhysicalMark { lead: *raw, id: *raw, before: Flag::None, after: Flag::Pick },
+            PhysicalMark { lead: *raw, id: *jpeg, before: Flag::Reject, after: Flag::Pick },
+        ],
+        pairs_linked: settings.pairs,
+        stack_gap_ms: settings.stack_gap_ms,
+    };
+    let batch = |r: CullReceipt| Op::Batch {
+        ops: r
+            .marks
+            .iter()
+            .filter(|m| m.before != m.after)
+            .map(|m| Op::SetFlag { id: m.id, flag: m.after })
+            .chain(std::iter::once(Op::SetCullReceipt { receipt: Some(Box::new(r.clone())) }))
+            .collect(),
+    };
+    let mut incomplete = receipt.clone();
+    incomplete.marks.pop();
+    assert!(c.apply_cull_decision(batch(incomplete), 6).is_err());
+    // Complete actual pair membership and matching current flags are not
+    // enough: a linked explicit Pick must also mark the companion.
+    let mut partial_linked = receipt.clone();
+    partial_linked.marks[1].after = Flag::Reject;
+    assert!(c.apply_cull_decision(batch(partial_linked), 6).is_err());
+    assert_eq!([c.photo(*raw).unwrap().flag, c.photo(*jpeg).unwrap().flag], [Flag::None, Flag::Reject]);
+    assert!(c.last_cull_receipt().is_none());
+    let mut forged = receipt.clone();
+    forged.marks[1].id = *other;
+    forged.marks[1].before = Flag::None;
+    assert!(c.apply_cull_decision(batch(forged), 6).is_err());
+    let inverse = c.apply_cull_decision(batch(receipt), 6).unwrap();
+    assert_eq!([c.photo(*raw).unwrap().flag, c.photo(*jpeg).unwrap().flag, c.photo(*other).unwrap().flag], [Flag::Pick, Flag::Pick, Flag::None]);
+    c.apply(inverse).unwrap();
+    assert_eq!([c.photo(*raw).unwrap().flag, c.photo(*jpeg).unwrap().flag, c.photo(*other).unwrap().flag], [Flag::None, Flag::Reject, Flag::None]);
+}
+
+#[test]
+fn cull_receipt_implicit_peers_obey_exact_linked_and_bracket_policy() {
+    use crate::cull_receipt::{CullReceipt, Decision, PhysicalMark};
+    use lightcraft_cull::stops::Why;
+    // linked, bracket, companion before, companion after, expected success
+    let cases = [
+        (true, false, Flag::None, Flag::Reject, true),
+        (true, false, Flag::None, Flag::None, false),
+        (true, false, Flag::Reject, Flag::Reject, false),
+        (false, false, Flag::None, Flag::None, false),
+        (false, true, Flag::None, Flag::None, true),
+        (false, true, Flag::Reject, Flag::Reject, false),
+        (true, true, Flag::None, Flag::Pick, true),
+        (true, true, Flag::None, Flag::None, false),
+        (true, true, Flag::Pick, Flag::Pick, false),
+    ];
+    for (linked, bracket, companion_before, companion_after, allowed) in cases {
+        let mut c = Catalog::new();
+        let mut settings = *c.settings();
+        settings.pairs = linked;
+        c.apply(Op::SetLibrarySettings { settings }).unwrap();
+        let mut ids = Vec::new();
+        for (name, kind) in [("a.NEF", MediaKind::Raw), ("a.JPG", MediaKind::Image), ("b.JPG", MediaKind::Image)] {
+            let id = c.alloc_photo_id();
+            let mut p = Photo::new(
+                id,
+                Source::File { path: format!("/authored/{name}") },
+                name,
+                if kind == MediaKind::Raw { "NEF" } else { "JPEG" },
+                48,
+                32,
+                "2026-01-01",
+            );
+            p.kind = kind;
+            p.captured = Some("2026-01-01T10:00:00".into());
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            ids.push(id);
+        }
+        let [raw, jpeg, chosen] = ids.as_slice() else { panic!("fixture") };
+        assert_eq!(c.shown_for(*jpeg), *raw);
+        assert_eq!(c.companions(*raw), &[*jpeg]);
+        c.apply(Op::SetFlag { id: *jpeg, flag: companion_before }).unwrap();
+        let peer_after = if bracket { Flag::Pick } else { Flag::Reject };
+        let receipt = CullReceipt {
+            version: 1,
+            decision_sequence: 6,
+            run_serial: 1,
+            partition_epoch: 1,
+            decision: Decision::Keep,
+            chosen: *chosen,
+            stop: 0,
+            scope: lightcraft_cull::run::Scope::All,
+            kind: if bracket { Why::Bracket } else { Why::Burst },
+            leads: vec![*raw, *chosen],
+            left_out: vec![],
+            outside_run: vec![],
+            marks: vec![
+                PhysicalMark { lead: *raw, id: *raw, before: Flag::None, after: peer_after },
+                PhysicalMark { lead: *raw, id: *jpeg, before: companion_before, after: companion_after },
+                PhysicalMark { lead: *chosen, id: *chosen, before: Flag::None, after: Flag::Pick },
+            ],
+            pairs_linked: settings.pairs,
+            stack_gap_ms: settings.stack_gap_ms,
+        };
+        let mut ops: Vec<_> = receipt.marks.iter().filter(|m| m.before != m.after).map(|m| Op::SetFlag { id: m.id, flag: m.after }).collect();
+        ops.push(Op::SetCullReceipt { receipt: Some(Box::new(receipt)) });
+        let result = c.apply_cull_decision(Op::Batch { ops }, 6);
+        assert_eq!(result.is_ok(), allowed, "linked={linked}, bracket={bracket}, before={companion_before:?}, after={companion_after:?}");
+        if let Ok(inverse) = result {
+            assert!(c.last_cull_receipt().is_some());
+            assert_eq!(
+                [c.photo(*raw).unwrap().flag, c.photo(*jpeg).unwrap().flag, c.photo(*chosen).unwrap().flag],
+                [peer_after, companion_after, Flag::Pick]
+            );
+            c.apply(inverse).unwrap();
+        }
+        assert_eq!(
+            [c.photo(*raw).unwrap().flag, c.photo(*jpeg).unwrap().flag, c.photo(*chosen).unwrap().flag],
+            [Flag::None, companion_before, Flag::None]
+        );
+        assert!(c.last_cull_receipt().is_none());
+    }
 }

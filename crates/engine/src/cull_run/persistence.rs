@@ -18,6 +18,9 @@ pub(super) struct Membership {
     pub name: String,
     pub source: String,
     pub partition: lightcraft_cull::stops::FrozenStops,
+    /// Zero/missing denotes pre-receipt membership. Never invent an epoch on restore.
+    #[serde(default)]
+    pub partition_epoch: u64,
     /// Exact companion membership at freeze time; older paired runs must be
     /// restarted rather than guessing which originals they contained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,6 +30,8 @@ pub(super) struct Membership {
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Checkpoint {
     pub serial: u64,
+    #[serde(default)]
+    pub partition_epoch: u64,
     /// Catalog journal sequence required by this cursor; old files lack it.
     #[serde(default)]
     pub catalog_sequence: Option<u64>,
@@ -118,7 +123,7 @@ enum Message {
         catalog_sequence: Option<u64>,
     },
     Flush(mpsc::Sender<io::Result<()>>),
-    Repartition(lightcraft_cull::stops::FrozenStops),
+    Repartition(lightcraft_cull::stops::FrozenStops, u64),
 }
 
 #[derive(Debug)]
@@ -151,8 +156,8 @@ impl Writer {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
-    pub fn repartition(&self, partition: lightcraft_cull::stops::FrozenStops) {
-        if self.tx.send(Message::Repartition(partition)).is_err() {
+    pub fn repartition(&self, partition: lightcraft_cull::stops::FrozenStops, epoch: u64) {
+        if self.tx.send(Message::Repartition(partition, epoch)).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -266,8 +271,10 @@ impl Worker {
                     }
                     self.update(position, plain, states, pace, *taste, catalog_sequence);
                 }
-                Ok(Message::Repartition(partition)) => {
+                Ok(Message::Repartition(partition, epoch)) => {
                     self.membership.partition = partition;
+                    self.membership.partition_epoch = epoch;
+                    self.checkpoint.partition_epoch = epoch;
                     self.repartitioned = true;
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
@@ -334,6 +341,7 @@ mod tests {
         };
         let mut checkpoint = Checkpoint {
             serial: 1,
+            partition_epoch: 0,
             position: saved.clone(),
             plain: false,
             pace: Default::default(),

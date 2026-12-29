@@ -356,7 +356,7 @@ fn identity(p: Pair) -> (u64, u64, u64, u64, u64, u64) {
 /// In a batched host click, the first primary release must follow the down.
 /// A stale up followed by a fresh down is not a complete new click. AX
 /// activation is handled separately by the exact response ID.
-fn ordered_pointer_click(response: &egui::Response) -> bool {
+pub(super) fn ordered_pointer_click(response: &egui::Response) -> bool {
     let ctx = &response.ctx;
     let order = ctx.input(|input| {
         let mut down = None;

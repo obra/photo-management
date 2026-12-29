@@ -15,6 +15,7 @@ mod calendar;
 mod keys;
 mod pictures;
 mod reads;
+mod recovery;
 mod review_chrome;
 #[cfg(test)]
 mod tests;
@@ -64,6 +65,7 @@ pub(crate) struct Presentation {
     ab: Option<ab::Proof>,
     board_window: Option<(u64, u64)>,
     board_rows: Vec<(u32, Vec<u64>)>,
+    recovery: Option<recovery::Proof>,
 }
 
 pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
@@ -79,7 +81,8 @@ pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
     }
 }
 
-pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, p: Presentation, hidden: bool) {
+pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, mut p: Presentation, hidden: bool) {
+    recovery::complete(app, ctx, p.recovery.take(), hidden);
     if app.cull_view.mode == Mode::AB {
         ab::revoke_for_input(app, ctx);
     }
@@ -197,6 +200,7 @@ pub(crate) struct State {
     busy: bool,
     rail_photo: Option<u64>,
     sibling_anchor: Option<SiblingAnchor>,
+    recovery: recovery::State,
 }
 impl Default for State {
     fn default() -> Self {
@@ -231,6 +235,7 @@ impl Default for State {
             busy: false,
             rail_photo: None,
             sibling_anchor: None,
+            recovery: Default::default(),
         }
     }
 }
@@ -387,7 +392,9 @@ fn enter_with_policy(app: &mut LightcraftApp, p: &Value, source_lens: bool) -> R
     let response = if stale { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
     let serial = response["run"].as_u64().unwrap_or_default();
     let hints = app.ui.settings.cull_key_hints;
-    app.cull_view = State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, ..Default::default() };
+    let recovery = app.cull_view.recovery.retired();
+    app.cull_view =
+        State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, recovery, ..Default::default() };
     app.ui.view = ViewMode::Cull;
     app.ui.fullscreen = false;
     app.ui.tool.clear();
@@ -590,6 +597,7 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
     }
     match app.cull_view.mode {
         Mode::Start => {
+            app.cull_view.recovery.retire();
             app.cull_view.mode = Mode::Stage;
             app.cull_view.message = None;
         }
@@ -612,6 +620,7 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
 /// that bypass the review button helpers and return to the same pair before
 /// another paint. Read queries and renderer acknowledgments are not gestures.
 pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
+    recovery::before_command(app, id);
     let covered = ab::covered(app);
     if app.cull_view.mode == Mode::AB
         && (covered
@@ -630,10 +639,17 @@ pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
     }
 }
 
+/// Hidden/logic-only root viewport metadata can retire a cold recovery
+/// without a new body or inspection of the previous UI input.
+pub(crate) fn recovery_logic_boundary(app: &mut LightcraftApp, ctx: &egui::Context) {
+    recovery::logic_boundary(app, ctx);
+}
+
 /// An explicit host resize/scale or direct dialog dismissal is not
-/// routed through run_typed. Revoke AB input authority before returning to
+/// routed through run_typed. Revoke input authority before returning to
 /// a script which may submit another command ahead of the next paint.
 pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
+    app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB {
         ab::retire(app);
     }
@@ -642,6 +658,7 @@ pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
 /// Only transient UI input/ready proof is invalidated. The frozen run,
 /// scope, observed decisions and current cursor stay in the engine.
 pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    app.cull_view.recovery.retire();
     app.cull_view.ab.invalidate();
     app.cull_view.armed = None;
     app.cull_view.displayed = None;
@@ -654,6 +671,7 @@ pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
 }
 
 pub(crate) fn back(app: &mut LightcraftApp) {
+    app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB {
         ab::retire(app);
     }
@@ -669,6 +687,7 @@ pub(crate) fn back(app: &mut LightcraftApp) {
     }
 }
 pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
+    app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB || mode == Mode::AB {
         ab::retire(app);
     }
@@ -718,7 +737,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     let Some(initial) = snapshot(app) else { return };
     if app.cull_view.serial != initial.target.run || app.cull_view.generation != initial.target.generation {
         let hints = app.cull_view.hints;
-        app.cull_view = State { serial: initial.target.run, generation: initial.target.generation, hints, ..Default::default() };
+        let recovery = app.cull_view.recovery.retired();
+        app.cull_view = State { serial: initial.target.run, generation: initial.target.generation, hints, recovery, ..Default::default() };
     }
     if source_mismatch(app) {
         app.cull_view.armed = None;
@@ -1031,7 +1051,9 @@ fn metric(ui: &mut Ui, number: usize, label: &str, color: egui::Color32) {
 }
 fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
-    card(ui, 580.0, 380.0, |ui| {
+    let recovery = recovery::prepare(app, ui.ctx());
+    let height = if recovery.is_some() { 416.0 } else { 380.0 };
+    card(ui, 580.0, height, |ui| {
         ui.label(RichText::new(tr("YOUR NEXT SITTING")).small().strong().color(selection_color(ui.ctx())));
         ui.label(RichText::new(tr("Ready to cull")).size(30.0).strong());
         ui.label(RichText::new(&s.name).color(t.text_label).size(14.0));
@@ -1060,6 +1082,7 @@ fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             action(app, "cull.option", json!({"plain":plain}));
         }
         ui.add_space(12.0);
+        recovery::draw(app, ui, recovery);
         let label = if app.cull_view.resumed { "Resume culling" } else { "Start culling" };
         if control(ui, "start", &keyed(app, label, "cullView.start"), "Start culling (Return)", true) {
             commit_return(app);

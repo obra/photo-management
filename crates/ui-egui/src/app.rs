@@ -1440,6 +1440,7 @@ impl LightcraftApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         crate::shortcuts::note_os(ctx);
         self.drain_ui_completions(ctx);
+        panels::cull::recovery_logic_boundary(self, ctx);
         self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
