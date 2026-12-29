@@ -416,7 +416,13 @@ fn fill(s: &mut Session) {
         if !eligible(s, id) || already(s, id) {
             continue;
         }
-        queue(s, Want { id, edge: CULL_EDGE, class: if keep { Class::Keep } else { Class::Rest }, priority: u8::from(keep) }, false);
+        // A targeted, explicit Reads request already decodes the member at
+        // canonical size. Retain those pixels even for a decided photo, so
+        // a later opt-in Library aesthetic request need not read the original
+        // or enter Review. Automatic archive Rest work remains Thumb-only.
+        let targeted = s.survey.scan.as_ref().is_some_and(|scan| !scan.all);
+        let class = if keep || targeted { Class::Keep } else { Class::Rest };
+        queue(s, Want { id, edge: CULL_EDGE, class, priority: u8::from(keep) }, false);
     }
 }
 
@@ -1382,6 +1388,116 @@ mod tests {
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
         Ok(())
     }
+    #[test]
+    fn explicit_decided_reads_keep_canonical_for_cold_library_aesthetics_but_auto_rest_does_not() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("aesthetic-explicit-decided-retention");
+        let paths = [dir.join("file.jpg"), dir.join("render.jpg"), dir.join("auto-rest.jpg")];
+        for (i, path) in paths.iter().enumerate() {
+            fixture(path, 13 + i * 17);
+        }
+        let lib = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).map_err(|e| e.to_string())?;
+        s.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        let [file, render, auto_rest] = [ids[0], ids[1], ids[2]];
+        s.execute("develop.set", &json!({"ids":[render],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
+        for (id, flag, rating) in [(file, "pick", 4), (render, "reject", 2), (auto_rest, "reject", 1)] {
+            s.execute("photo.flag", &json!({"ids":[id],"flag":flag})).map_err(|e| e.to_string())?;
+            s.execute("photo.rate", &json!({"ids":[id],"rating":rating})).map_err(|e| e.to_string())?;
+        }
+        // No Review warm/priority, model disabled, no implicit aesthetic request.
+        s.survey_scan(Some(vec![file, render]), false).map_err(|e| e.to_string())?;
+        finish(&mut s);
+        assert_eq!(s.survey.decoded, 2);
+        assert_eq!(s.survey_of(file)["source"], "File");
+        assert_eq!(s.survey_of(render)["source"], "Render");
+        let pack = s.survey.resources.as_ref().and_then(|r| r.pack.as_ref()).ok_or("fixture pack")?;
+        for id in [file, render] {
+            let recipe = key(s.catalog.photo(id).ok_or("fixture photo")?);
+            assert!(pack.contains(Kind::Cull, cache_key(recipe, Kind::Cull)), "explicit decided read discarded its canonical pixels");
+            assert!(s.aesthetic_reading(id).is_none(), "no model activation from ordinary reads");
+        }
+        assert_eq!(s.survey_of(auto_rest)["status"], "notAnalyzed");
+        // Invoke the ordinary automatic scan using its normal owner-side condition,
+        // after the explicit targeted work finished; the unrequested decided row stays Rest.
+        s.survey.auto_count = None;
+        finish(&mut s);
+        assert_eq!(s.survey.decoded, 3);
+        assert_eq!(s.survey_of(auto_rest)["status"], "measured");
+        let pack = s.survey.resources.as_ref().and_then(|r| r.pack.as_ref()).ok_or("fixture pack")?;
+        let recipe = key(s.catalog.photo(auto_rest).ok_or("auto fixture")?);
+        assert!(pack.contains(Kind::Thumb, cache_key(recipe, Kind::Thumb)));
+        assert!(!pack.contains(Kind::Cull, cache_key(recipe, Kind::Cull)), "automatic decided scans remain Thumb-only");
+        s.close_library().map_err(|e| e.to_string())?;
+        drop(s);
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::rename(path, dir.join(format!("offline-{i}.jpg"))).map_err(|e| e.to_string())?;
+        }
+        assert_cold_targeted_aesthetics(&lib, [file, render, auto_rest])?;
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn assert_cold_targeted_aesthetics(lib: &std::path::Path, [file, render, auto_rest]: [PhotoId; 3]) -> Result<(), String> {
+        // A cold session, without normal survey pump, Review or originals.
+        let mut cold = Session::new().with_fs();
+        cold.open_library(lib, false).map_err(|e| e.to_string())?;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        cold.aesthetics.set_test_model(
+            crate::aesthetic_work::ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?,
+            Arc::new(move |_| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let mut logits = [0.0; 10];
+                logits[n.min(9)] = 8.0;
+                lightcraft_faces::aesthetic::read_logits(logits).map_err(|e| e.to_string())
+            }),
+        );
+        let mut readings = Vec::new();
+        for id in [file, render] {
+            cold.aesthetic_request(Some(id));
+            assert!(cold.aesthetic_reading(if id == file { render } else { file }).is_none(), "old selection cannot display");
+            let start = Instant::now();
+            let score = loop {
+                cold.aesthetic_pump();
+                if let Some(score) = cold.aesthetic_reading(id) {
+                    break score.mean;
+                }
+                if start.elapsed().as_secs() >= 20 {
+                    return Err("cold Library canonical score missing".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            };
+            readings.push(score);
+        }
+        assert_ne!(readings[0], readings[1]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        cold.aesthetic_request(Some(auto_rest));
+        for _ in 0..10 {
+            cold.aesthetic_pump();
+        }
+        assert!(cold.aesthetic_reading(render).is_none());
+        assert!(cold.aesthetic_reading(auto_rest).is_none(), "missing Cull is not authority for an aesthetic decode");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cold.survey.decoded, 0);
+        assert_eq!(cold.survey.completed, 0);
+        assert!(cold.survey.pending.is_empty() && cold.survey.flight.is_empty());
+        for (id, flag, rating) in [(file, Flag::Pick, 4), (render, Flag::Reject, 2), (auto_rest, Flag::Reject, 1)] {
+            let photo = cold.catalog.photo(id).ok_or("fixture photo")?;
+            assert_eq!(photo.flag, flag);
+            assert_eq!(photo.rating, rating);
+        }
+        cold.aesthetic_request(Some(file));
+        assert_eq!(cold.aesthetic_reading(file).map(|reading| reading.mean), Some(readings[0]));
+        cold.set_aesthetic_enabled(false);
+        assert!(cold.aesthetic_reading(file).is_none() && cold.aesthetic_reading(render).is_none());
+        cold.close_library().map_err(|e| e.to_string())?;
+        drop(cold);
+        Ok(())
+    }
+
     #[test]
     fn aesthetic_request_after_resident_read_reuses_pack_without_normal_survey_or_original() -> Result<(), String> {
         let dir = crate::tests_xmp::temp_dir("aesthetic-pack-session");
