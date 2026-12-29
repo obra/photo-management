@@ -171,6 +171,7 @@ fn unnamed_port_select_all_then_type_and_return_names_exact_keys_in_one_undo() {
 #[test]
 fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     let mut p = Panel::new();
+    p.view.ctx.enable_accesskit();
     p.list = Unnamed::default();
     p.frame(vec![], Pass::Real);
     p.frame(vec![], Pass::Real);
@@ -190,7 +191,15 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.frame(vec![], Pass::Real);
     p.target("unnamed:selectAll");
     assert!(!p.rects.iter().any(|(id, _)| id == "unnamed:openSettings"));
-    assert!(p.view.painted_text().join(" ").contains("Click faces to select them"));
+    let text = p.view.painted_text().join(" ");
+    assert!(text.contains("Select faces to name"));
+    assert!(!text.contains("Click faces to select them"));
+    let tree = p.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.role() == egui::accesskit::Role::Label
+            && node.value() == Some("Select faces to name")
+            && node.description().is_some_and(|description| description.contains("Click faces to select them"))
+    }));
     p.list.faces.clear();
     p.list.ready = true;
     for pending in [7, 0] {
@@ -205,6 +214,7 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
 #[test]
 fn until_the_first_order_is_ready_the_section_says_so_and_offers_nothing_to_select() {
     let mut p = Panel::new();
+    p.view.ctx.enable_accesskit();
     p.list.ordered = false;
     p.list.ordering = true;
     p.frame(vec![], Pass::Real);
@@ -213,7 +223,15 @@ fn until_the_first_order_is_ready_the_section_says_so_and_offers_nothing_to_sele
     // a newer order being worked out leaves the last one on screen
     p.list.ordered = true;
     p.frame(vec![], Pass::Real);
-    assert!(p.view.painted_text().join(" ").contains("Faces that look alike are next to each other"));
+    let text = p.view.painted_text().join(" ");
+    assert!(text.contains("Similar faces grouped · Select to name"));
+    assert!(!text.contains("Faces that look alike are next to each other"));
+    let tree = p.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.role() == egui::accesskit::Role::Label
+            && node.value() == Some("Similar faces grouped · Select to name")
+            && node.description().is_some_and(|description| description.contains("Faces that look alike are next to each other"))
+    }));
     p.target("unnamed:selectAll");
 }
 
