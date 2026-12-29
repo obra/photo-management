@@ -107,6 +107,10 @@ craft-jxl = { workspace = true }
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 
+# Kernel topology observer capability proof only; no runtime semantic activation.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rustix = { workspace = true, features = ["event"] }
+
 # the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

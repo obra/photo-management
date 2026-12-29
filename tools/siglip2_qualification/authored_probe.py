@@ -13,6 +13,7 @@ from runner import (REVISION,GIB,host_check,assert_offline,budget,
                     run_stage,mac_stage_command,bounded_json,save_report,validate_gate)
 
 TEST='survey::native::tests::semantic_authored_two_jpeg_real_retrieval'
+ROOTED_TEST='survey::native::tests::semantic_authored_two_rooted_jpeg_real_retrieval'
 KEYS={'schema','eligible','covered','unsearchable','rank_slots','scores',
       'initial_ms','elapsed_ms','remaining_ms','image_load_ms','image_ms',
       'tokenizer_ms','text_load_ms','text_ms'}
@@ -102,7 +103,8 @@ def private_directory(path):
  s=path.lstat()
  if not stat.S_ISDIR(s.st_mode) or s.st_mode&0o077 or s.st_uid!=os.geteuid():raise ValueError('private supervisor staging required')
 
-def supervise(work,platform,binary,paired_report):
+def supervise(work,platform,binary,paired_report,rooted=False):
+ if rooted and platform!='linux-x86_64':raise ValueError('rooted authored research is Linux x86-64 only')
  private_directory(work)
  private_directory(work/'source')
  # Must have been obtained during the current controlled acquisition and
@@ -125,7 +127,7 @@ def supervise(work,platform,binary,paired_report):
                    HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_DATASETS_OFFLINE='1',
                    HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',
                    RAYON_NUM_THREADS='2',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1')
- report={'schema':1,'scope':'authored-controlled-research-only','platform':platform,'source_revision':REVISION,'status':'failed'}
+ report={'schema':1,'scope':'rooted-authored-controlled-research-only' if rooted else 'authored-controlled-research-only','platform':platform,'source_revision':REVISION,'status':'failed'}
  def stage(name,cmd,cap,seconds):
   result=run_stage(name,mac_stage_command(cmd) if platform=='macos-arm64' else cmd,work,cap,seconds)
   report[name]=result
@@ -133,7 +135,7 @@ def supervise(work,platform,binary,paired_report):
  try:
   # The native trial is single-process/synchronous research, not deployed
   # worker admission. Cap process-tree RSS at the 2 GiB nominal reservation.
-  stage('authored-native',[str(binary),TEST,'--exact','--ignored','--nocapture','--test-threads=1'],2*GIB,180)
+  stage('authored-native',[str(binary),ROOTED_TEST if rooted else TEST,'--exact','--ignored','--nocapture','--test-threads=1'],2*GIB,180)
   log=work/'authored-native.log'
   if log.stat().st_size>4*1024**2:raise ValueError('authored native log bound')
   native=parse_native(log.read_text(encoding='utf8'))
@@ -153,6 +155,7 @@ def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('mode',choices=['supervise','reference']);p.add_argument('--work',required=True,type=Path)
  p.add_argument('--platform',choices=['linux-x86_64','macos-arm64']);p.add_argument('--binary',type=Path);p.add_argument('--paired-report',type=Path)
+ p.add_argument('--rooted',action='store_true')
  a=p.parse_args()
  try:
   if not a.work.is_absolute():raise ValueError('owned absolute work required')
@@ -162,7 +165,7 @@ def main():
    assert_offline(native)
    reference_stage(a.work);return 0
   if a.platform is None or a.binary is None or a.paired_report is None:raise ValueError('missing explicit arguments')
-  return 0 if supervise(a.work,a.platform,a.binary,a.paired_report) else 1
+  return 0 if supervise(a.work,a.platform,a.binary,a.paired_report,a.rooted) else 1
  except Exception as e:
   print('authored research refused:',type(e).__name__,flush=True)
   return 1
