@@ -522,6 +522,9 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
     let width = room.width();
     let measure = |label: &str, size: f32| ui.painter().layout_no_wrap(label.to_owned(), t.semibold(size), t.text).size().x;
     let brand = 44.0 + measure("teststrip", 18.0);
+    // The mock's brand-to-task gutter has room for the same source-dock
+    // toggle as the compact shell. Plan it explicitly for longer labels.
+    let sidebar_room = HIT + GAP;
     let mut modes =
         std::array::from_fn::<_, 3, _>(|i| (measure(tr(crate::shell_nav::TASKS[i].1), 14.0) + 32.0).max(if i == 2 { 116.0 } else { 108.0 }));
     let status = crate::archive_ui::toolbar_status(app);
@@ -530,8 +533,9 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
     let mut add = (measure(tr("Add photos"), 13.0) + 32.0).max(144.0);
     let warning = if app.session.unsaved().is_some() { HIT + GAP } else { 0.0 };
     let menu = if app.native_menu { 0.0 } else { 48.0 + GAP };
-    let available =
-        |modes: &[f32; 3], archive: f32, add: f32| width - brand - modes.iter().sum::<f32>() - archive - add - warning - menu - 8.0 * 12.0;
+    let available = |modes: &[f32; 3], archive: f32, add: f32| {
+        width - brand - sidebar_room - modes.iter().sum::<f32>() - archive - add - warning - menu - 8.0 * 12.0
+    };
     if available(&modes, archive, add) < 128.0 {
         modes = [80.0; 3];
         archive = 128.0;
@@ -543,13 +547,21 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
         Rect::from_min_size(pos2(if rtl { room.right() - offset - w } else { room.left() + offset }, room.center().y - h / 2.0), vec2(w, h))
     };
     review_brand(ui, at(0.0, brand, 38.0), true);
+    let sidebar = app.ui.left_panel;
+    draw_icon_command(
+        app,
+        ui,
+        at(brand + GAP, HIT, HIT),
+        TitleIconCommand { id: "sidebar", icon: Icon::Sidebar, tip: "Show/hide My Photos panel", command: "view.leftPanel" },
+        sidebar,
+    );
     let add_start = width - add;
     let search_start = add_start - 14.0 - search;
     let menu_start = search_start - menu;
     let warn_start = menu_start - warning;
     let archive_limit = warn_start - 12.0 - archive;
     let tabs = modes.iter().sum::<f32>() + 24.0;
-    let min_task = brand + 12.0;
+    let min_task = brand + sidebar_room + 12.0;
     let preferred_task = (245.0 - room.left()).max(min_task);
     let mut cursor = preferred_task.min((archive_limit - tabs - 12.0).max(min_task));
     for (i, (id, label, tip, task)) in crate::shell_nav::TASKS.into_iter().enumerate() {

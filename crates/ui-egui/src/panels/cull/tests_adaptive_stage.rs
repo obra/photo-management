@@ -1087,3 +1087,56 @@ fn wide_review_hidden_card_and_progress_are_actual_reference_geometry() {
     assert_eq!(marks(&h), physical);
     assert_eq!(frozen_partition(&h), partition);
 }
+
+/// Six landscape exposures fit three across in two rows. Four columns waste
+/// two slots and fit materially smaller photos without freeing any height.
+fn check_five_six_compare_geometry(h: &mut Headless, ids: &[PhotoId], size: [f32; 2]) {
+    h.size = egui::vec2(size[0], size[1]);
+    h.step();
+    let id = |id: PhotoId| format!("cull:multi-image:{}", id.0);
+    assert!(h.step_until(WAIT, |h| ids.iter().all(|&p| crate::control::widget_rect(&h.app, &id(p)).is_some())));
+    let images = ids.iter().map(|&p| rect(h, &id(p))).collect::<Vec<_>>();
+    assert!(images.iter().all(|r| r.width() > size[0] * 0.185 && r.height() > 100.0), "actual photos must use the available width: {images:?}");
+    for row in images.chunks(3) {
+        assert!(row.windows(2).all(|p| p[0].right() < p[1].left() && (p[0].center().y - p[1].center().y).abs() <= 1.0));
+    }
+    let first = images[0].union(images[2]);
+    let last = images[3].union(*images.last().unwrap());
+    assert!(last.top() > first.bottom(), "the second row is a separate row");
+    assert!((first.center().x - last.center().x).abs() <= 1.0, "the last row must be centered");
+    assert!(rect(h, "cull:keep").top() >= last.bottom());
+}
+
+#[test]
+fn compare_five_and_six_landscape_frames_use_three_columns_without_changing_review_scope() {
+    for n in [5, 6] {
+        let lib = SyntheticLibrary::with_dimensions(if n == 5 { "compare-five-fit" } else { "compare-six-fit" }, n, [960, 640]);
+        let mut app = lib.on_disk_app();
+        let mut ids = app.session.visible_cloned();
+        ids.sort_unstable();
+        app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+        let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+        h.app.run("view.cull", json!({"ids":ids,"name":"Authored contact comparison"})).unwrap();
+        key(&mut h, "Enter");
+        let target = snapshot(&h).target;
+        let partition = frozen_partition(&h);
+        let physical = marks(&h);
+        let selection = h.app.session.selection.clone();
+        key(&mut h, "C");
+        assert_eq!(h.app.cull_view.mode, Mode::Compare);
+        // Use frozen frame order, not filename or fixture import order.
+        let order = snapshot(&h).frames.iter().map(|f| PhotoId(f.id)).collect::<Vec<_>>();
+        assert_eq!(order.len(), n);
+        for size in [[1600.0, 1000.0], [1025.0, 800.0]] {
+            check_five_six_compare_geometry(&mut h, &order, size);
+            assert_eq!(snapshot(&h).target, target);
+            assert_eq!(frozen_partition(&h), partition);
+            assert_eq!(marks(&h), physical);
+        }
+        key(&mut h, "C");
+        assert_eq!(h.app.cull_view.mode, Mode::Stage);
+        assert_eq!(snapshot(&h).target, target);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(marks(&h), physical);
+    }
+}

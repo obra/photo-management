@@ -2195,3 +2195,92 @@ mod cold_marks {
         assert!(!available(&mut h));
     }
 }
+
+#[test]
+fn unarmed_saved_choice_relayout_retires_only_new_geometry_authority() {
+    let lib = SyntheticLibrary::with_photos("saved-choice-layout-proof", 3);
+    let mut app = lib.app();
+    let ids = app.session.visible_cloned();
+    app.run("view.cull", json!({"ids":ids,"name":"Saved"})).unwrap();
+    let mut choice = super::new_saved_selection_choice(&app).unwrap();
+    let host = super::ChoiceViewport {
+        inner: Some([1025.0_f32.to_bits(), 700.0_f32.to_bits()]),
+        outer: None,
+        native_scale: Some(1.0_f32.to_bits()),
+        focused: true,
+    };
+    let painted = [1025.0_f32.to_bits(), 700.0_f32.to_bits(), 1.0_f32.to_bits()];
+    let old = super::SavedNewProof {
+        nonce: choice.nonce,
+        host,
+        painted,
+        id: egui::Id::unique("foregone-new"),
+        hit: egui::Rect::from_min_size(egui::pos2(453.0, 389.0), egui::vec2(119.0, 30.0)),
+    };
+    choice.viewport = Some(host);
+    choice.painted = Some(painted);
+    choice.displayed_new = Some(old.clone());
+    let semantic = choice.target;
+    super::retire_saved_new_layout(&mut choice, false);
+    assert!(!choice.revoked, "unarmed, same-host geometry settle is not a semantic source change");
+    assert_ne!(choice.nonce, old.nonce, "old native IDs cannot activate renewed choice");
+    assert!(choice.pressed_new.is_none() && choice.displayed_new.is_none(), "new body needs a completed receipt");
+    assert_eq!(choice.target, semantic);
+    assert!(choice.scope.matches(&app.session));
+    assert!(choice.viewport == Some(host));
+    assert_eq!(choice.painted, Some(painted));
+
+    // Same geometry drift after a real press gives up the entire ticket,
+    // rather than permitting a carried release on the renewed button.
+    let mut held = super::new_saved_selection_choice(&app).unwrap();
+    held.displayed_new = Some(old.clone());
+    held.pressed_new = Some(old.clone());
+    super::retire_saved_new_layout(&mut held, false);
+    assert!(held.revoked && held.displayed_new.is_none() && held.pressed_new.is_none());
+    let mut raw_pointer = super::new_saved_selection_choice(&app).unwrap();
+    raw_pointer.displayed_new = Some(old);
+    super::retire_saved_new_layout(&mut raw_pointer, true);
+    assert!(raw_pointer.revoked && raw_pointer.displayed_new.is_none() && raw_pointer.pressed_new.is_none());
+}
+
+#[test]
+fn retired_same_host_choice_native_ax_id_cannot_start_new_review() {
+    let lib = SyntheticLibrary::with_photos("saved-choice-layout-ax", 8);
+    let mut h = Headless::new(lib.app(), [1280.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    let original = h.app.run("view.cull", json!({"ids":&ids[..3],"name":"Saved"})).unwrap();
+    assert!(h.settle(TIMEOUT));
+    for id in ["lens:grid", "lens:cull"] {
+        let r = h.request("ui.clickWidget", json!({"id":id}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.saved_selection_choice.as_ref().is_some_and(|c| c.displayed_new.is_some())));
+    let old = crate::control::widget_hit(&h.app, "cull:start-new-source").unwrap().id.accesskit_id();
+    // Exercise the exact idle same-host proof retirement seam, which the
+    // actual compact cold route does on a two-point accepted layout settle.
+    let choice = h.app.cull_view.saved_selection_choice.as_mut().unwrap();
+    super::retire_saved_new_layout(choice, false);
+    h.app.cull_view.presentation.saved_new = None;
+    assert!(h.step_until(TIMEOUT, |h| {
+        h.app.cull_view.saved_selection_choice.as_ref().is_some_and(|c| c.displayed_new.is_some())
+            && crate::control::widget_hit(&h.app, "cull:start-new-source").is_some_and(|w| w.id.accesskit_id() != old)
+    }));
+    let fresh = crate::control::widget_hit(&h.app, "cull:start-new-source").unwrap().id.accesskit_id();
+    let click = |h: &mut Headless, id: egui::accesskit::NodeId| {
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id,
+            data: None,
+        }));
+        h.step();
+    };
+    click(&mut h, old);
+    assert_eq!(h.app.run("cull.state", json!({})).unwrap()["run"], original["run"]);
+    click(&mut h, fresh);
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    assert_ne!(state["run"], original["run"]);
+    assert_eq!(state["shown"], 8);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
