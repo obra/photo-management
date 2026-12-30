@@ -894,9 +894,9 @@ fn assert_wide_review_static_chrome(h: &Headless, photo: egui::Rect, snapshot_be
         assert!(near(hit.center().y, 79.0, 4.0) && !hit.intersects(photo));
     }
     let reads = real_worktable_hit(h, "cull:reads-toggle");
-    assert!(near(reads.left(), 1249.0, 3.0) && near(reads.top(), 119.0, 3.0) && near(reads.width(), 167.0, 3.0) && near(reads.height(), 35.0, 3.0));
+    assert!(near(reads.left(), 1205.0, 3.0) && near(reads.top(), 119.0, 3.0) && near(reads.width(), 94.0, 3.0) && near(reads.height(), 35.0, 3.0));
     let zoom = real_worktable_hit(h, "cull:zoom");
-    assert!(near(zoom.left(), 1305.0, 3.0) && near(zoom.top(), 188.0, 3.0) && !zoom.intersects(photo) && !reads.intersects(photo));
+    assert!(near(zoom.left(), 1305.0, 3.0) && near(zoom.top(), 119.0, 3.0) && !zoom.intersects(photo) && !reads.intersects(photo));
     let text = h.painted_text();
     for phrase in
         ["FRAME 3 OF 6 SHOWN", "Preview available", "Group 2 of 3", "Manual group", "Reversible · no files moved or deleted", "1 Already picked"]
@@ -922,8 +922,11 @@ fn assert_wide_review_static_chrome(h: &Headless, photo: egui::Rect, snapshot_be
             _ => None,
         })
         .and_then(|i| snapshot_before.frames.iter().find(|f| f.index == i))
-        .map_or_else(|| "No recommendation shown".to_owned(), |f| format!("Recommended frame {}", f.index + 1));
-    assert!(text.iter().any(|v| v == &recommendation));
+        .map(|f| format!("Recommended frame {}", f.index + 1));
+    if let Some(recommendation) = recommendation {
+        assert!(text.iter().any(|v| v == &recommendation));
+    }
+    assert!(!text.iter().any(|v| v == "No recommendation shown"));
 
     assert!(!text.iter().any(|v| v.contains("0 Left alone") || v.contains("0 Already picked") || v == "Faces" || v == "Whole photo"));
     assert!(access_contains(h, "Technical reads · Closed"));
@@ -1078,8 +1081,8 @@ fn wide_review_hidden_card_and_progress_are_actual_reference_geometry() {
         "actual full progress track"
     );
     let snap = snapshot(&h);
-    let remaining = snap.counts.photos - snap.counts.picked - snap.counts.rejected;
-    assert!(h.painted_text().iter().any(|v| v == &format!("{remaining} photographs left")));
+    let done = snap.counts.picked + snap.counts.rejected;
+    assert!(h.painted_text().iter().any(|v| v == &format!("{done}/{} decided", snap.counts.photos)));
     assert!(h.painted_text().iter().any(|v| v == "Left unchanged"));
     assert_eq!(marks(&h), physical);
     assert_eq!(frozen_partition(&h), partition);
