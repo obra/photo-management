@@ -83,7 +83,119 @@ fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
         let picture = |p: &Photo| p.kind == MediaKind::Image && ["JPEG", "JPG", "HEIC", "HEIF", "HIF"].contains(&&*p.format.to_uppercase());
         found.extend(files.iter().filter(|p| picture(p) && agree(raw, p)).map(|p| (p.id, raw.id)));
     }
+    // Independent, deliberately unoptimized oracle over the full live
+    // sibling family. The product uses the existing by-folder/name index.
+    let eligible = |p: &&Photo| {
+        p.kind == MediaKind::Raw || (p.kind == MediaKind::Image && ["JPEG", "JPG", "HEIC", "HEIF", "HIF"].contains(&&*p.format.to_uppercase()))
+    };
+    let mut families: BTreeMap<(String, String), Vec<(bool, &Photo)>> = BTreeMap::new();
+    for ((folder, stem, local, deleted), files) in &names {
+        if *local || *deleted {
+            continue;
+        }
+        let mut dir = crate::query::split_path(folder, true);
+        if !dir.absolute {
+            continue;
+        }
+        let Some(role) = dir.parts.pop() else {
+            continue;
+        };
+        let is_raw = role.eq_ignore_ascii_case("raw");
+        if !is_raw && !role.eq_ignore_ascii_case("jpeg") {
+            continue;
+        }
+        let parent = crate::query::folder_key(&format!("{}/{}", dir.prefix, dir.parts.join("/")));
+        for &p in files.iter().filter(|p| eligible(p)) {
+            families.entry((parent.clone(), stem.clone())).or_default().push((is_raw, p));
+        }
+    }
+    for ((parent, stem), candidates) in families {
+        if names.get(&(parent, stem, false, false)).is_some_and(|rows| rows.iter().any(|p| eligible(p))) {
+            continue;
+        }
+        let [(ar, a), (br, b)] = candidates.as_slice() else {
+            continue;
+        };
+        let (raw, jpeg) = match (*ar, *br, a.kind, b.kind) {
+            (true, false, MediaKind::Raw, MediaKind::Image) => (*a, *b),
+            (false, true, MediaKind::Image, MediaKind::Raw) => (*b, *a),
+            _ => continue,
+        };
+        if exact_role_evidence(raw, jpeg) {
+            found.insert(jpeg.id, raw.id);
+        }
+    }
     found
+}
+
+fn exact_role_evidence(raw: &Photo, jpeg: &Photo) -> bool {
+    fn name(p: &Photo) -> Option<&str> {
+        let Source::File { path } = &p.source else { return None };
+        // Independent source-syntax oracle. A lexical folder normalization
+        // must not turn a drive/current-directory relative path into an
+        // absolute source; only ordinary drive and UNC syntax are admitted.
+        let normalized = path.replace('\\', "/");
+        let components: Vec<_> = normalized.split('/').collect();
+        let absolute = if normalized.starts_with("//") {
+            components.len() >= 5
+                && !components[2].is_empty()
+                && !components[3].is_empty()
+                && ![".", "..", "?"].contains(&components[2])
+                && ![".", "..", "?"].contains(&components[3])
+                && components[2..4].iter().all(|part| !part.chars().any(|c| c.is_control() || ":*?<>|\"".contains(c)))
+        } else if let Some(drive) = components.first() {
+            (path.starts_with('/') && !normalized.starts_with("//"))
+                || (drive.len() == 2 && drive.ends_with(':') && drive.as_bytes()[0].is_ascii_alphabetic() && components.len() > 1)
+        } else {
+            false
+        };
+        if !absolute {
+            return None;
+        }
+        let leaf = path.rsplit(['/', '\\']).next()?;
+        if leaf != p.file_name {
+            return None;
+        }
+        Some(leaf.rsplit_once('.')?.0)
+    }
+    fn known(s: &str) -> bool {
+        let t = s.trim();
+        t.chars().any(|c| c.is_alphanumeric() && c != '0')
+            && !["unknown", "none", "null", "n/a", "na", "undefined", "not available", "not specified"].iter().any(|x| t.eq_ignore_ascii_case(x))
+    }
+    fn precise(p: &Photo) -> Option<(&str, &str, &str)> {
+        if p.capture_provenance != CaptureProvenance::RecordedMetadata {
+            return None;
+        }
+        let date = p.captured.as_deref()?;
+        let prefix = date.get(..19)?;
+        if prefix.len() != 19
+            || !prefix.bytes().zip(b"0000-00-00T00:00:00").all(|(x, y)| if *y == b'0' { x.is_ascii_digit() } else { x == *y })
+            || lightcraft_meta::DateTime::parse_iso(date).is_none()
+            || !crate::dates::ends_as_a_time_does(date)
+        {
+            return None;
+        }
+        let tail = date.get(19..)?.strip_prefix('.')?;
+        let end = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if end == 0 {
+            return None;
+        }
+        Some((prefix, tail[..end].trim_end_matches('0'), &tail[end..]))
+    }
+    let same = |a: &str, b: &str| known(a) && known(b) && a.trim().eq_ignore_ascii_case(b.trim());
+    let long = |p: &Photo| u64::from(p.width.max(p.height));
+    let short = |p: &Photo| u64::from(p.width.min(p.height));
+    name(raw).is_some()
+        && name(raw) == name(jpeg)
+        && precise(raw).is_some()
+        && precise(raw) == precise(jpeg)
+        && same(&raw.meta.serial_number, &jpeg.meta.serial_number)
+        && same(&raw.meta.make, &jpeg.meta.make)
+        && same(&raw.meta.camera, &jpeg.meta.camera)
+        && short(raw) > 0
+        && short(jpeg) > 0
+        && long(raw) * short(jpeg) == long(jpeg) * short(raw)
 }
 
 /// The pairs kept are the ones found slowly, asked from either side.
@@ -458,4 +570,214 @@ fn known_filesystem_fallback_is_not_contrary_capture_time_for_same_exposure() {
     c.apply(inverse).unwrap();
     assert_eq!(c.companion_of(PhotoId(2)), None);
     assert_eq!(c.stops().photos(), 2);
+}
+
+fn role_file(id: u64, folder: &str, name: &str) -> Photo {
+    let mut p = file(id, name);
+    p.source = Source::File { path: format!("{folder}/{name}") };
+    p.captured = Some("2016-05-14T10:00:00.123".into());
+    p.capture_provenance = CaptureProvenance::RecordedMetadata;
+    p.meta.make = "Authored".into();
+    p.meta.camera = "MatrixCam".into();
+    p.meta.serial_number = "body-1".into();
+    if p.kind == MediaKind::Raw {
+        p.flag = Flag::Reject;
+        p.rating = 4;
+    } else {
+        p.flag = Flag::Pick;
+        p.rating = 3;
+    }
+    p
+}
+
+fn assert_role_pair(c: &Catalog, expected: bool) {
+    assert_eq!(c.companion_of(PhotoId(2)), expected.then_some(PhotoId(1)));
+    assert_eq!(c.companions(PhotoId(1)), if expected { &[PhotoId(2)][..] } else { &[] });
+    assert_eq!(c.photo(PhotoId(1)).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Reject, 4, false)));
+    assert_eq!(c.photo(PhotoId(2)).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Pick, 3, false)));
+    pairs_agree(c).unwrap();
+}
+
+#[test]
+fn sibling_role_pair_requires_explicit_roles_same_parent_and_exact_known_evidence() {
+    for (raw_dir, jpg_dir, expected) in [
+        ("/shoot/RAW", "/shoot/JPEG", true),
+        ("/shoot/raw", "/shoot/jPeG", true),
+        ("/shoot/RAW", "/other/JPEG", false),
+        ("/shoot/RAWfiles", "/shoot/JPEG", false),
+        ("/shoot/RAW", "/shoot/JPEG/edited", false),
+        ("/shoot/RAW", "/shoot/JPG", false),
+        ("/shoot/JPEG", "/shoot/RAW", false),
+        ("shoot/RAW", "shoot/JPEG", false),
+    ] {
+        let c = library(vec![role_file(1, raw_dir, "SAME.NEF"), role_file(2, jpg_dir, "SAME.JPG")]);
+        assert_role_pair(&c, expected);
+        assert_eq!(shown(&c, "").len(), if expected { 1 } else { 2 });
+    }
+    for (date, expected) in [
+        ("2016-05-14T10:00:00.123000", true),
+        ("2016-05-14T10:00:00.956", false),
+        ("2016-05-14T10:00:00", false),
+        ("2016-05-14T10:00:00.123+00:00", false),
+        ("2016-02-30T10:00:00.123", false),
+        ("2016-05-14T10:00:00.bad", false),
+    ] {
+        let a = role_file(1, "/shoot/RAW", "SAME.NEF");
+        let mut b = role_file(2, "/shoot/JPEG", "SAME.JPG");
+        b.captured = Some(date.into());
+        assert_role_pair(&library(vec![a, b]), expected);
+    }
+}
+
+#[test]
+fn sibling_role_pair_demands_absolute_original_source_paths() {
+    for (raw_dir, jpg_dir, expected) in [
+        ("C:shoot/RAW", "C:shoot/JPEG", false),
+        ("C:shoot/RAW", "C:/shoot/JPEG", false),
+        ("C:/shoot/RAW", "C:shoot/JPEG", false),
+        ("C:/shoot/RAW", "C:/shoot/JPEG", true),
+        ("C:\\shoot\\RAW", "C:\\shoot\\JPEG", true),
+        ("//server/share/shoot/RAW", "//server/share/shoot/JPEG", true),
+        ("//server/RAW", "//server/JPEG", false),
+        ("//server?/share/shoot/RAW", "//server?/share/shoot/JPEG", false),
+        ("//server/share*/shoot/RAW", "//server/share*/shoot/JPEG", false),
+        ("//?/C:/shoot/RAW", "C:/shoot/JPEG", false),
+        ("//./C:/shoot/RAW", "C:/shoot/JPEG", false),
+        ("\\shoot/RAW", "/shoot/JPEG", false),
+    ] {
+        let c = library(vec![role_file(1, raw_dir, "SAME.NEF"), role_file(2, jpg_dir, "SAME.JPG")]);
+        assert_eq!(c.companion_of(PhotoId(2)), expected.then_some(PhotoId(1)), "{raw_dir:?}, {jpg_dir:?}");
+        assert_role_pair(&c, expected);
+    }
+    // Existing same-folder semantics intentionally stay unchanged, including
+    // the previous canonical spelling of relative drive source paths.
+    let c = library(vec![role_file(1, "C:shoot", "SAME.NEF"), role_file(2, "C:/shoot", "SAME.JPG")]);
+    assert_role_pair(&c, true);
+    // Uncertain source syntax is not evidence for a new pair and cannot
+    // make an otherwise competing root record disappear from the index.
+    let mut c = library(vec![role_file(1, "C:/shoot/RAW", "SAME.NEF"), role_file(2, "C:/shoot/JPEG", "SAME.JPG")]);
+    assert_role_pair(&c, true);
+    let remove = c.apply(Op::AddPhoto { photo: Box::new(role_file(3, "C:shoot", "SAME.JPG")) }).unwrap();
+    assert_role_pair(&c, false);
+    c.apply(remove).unwrap();
+    assert_role_pair(&c, true);
+}
+
+#[test]
+fn sibling_role_pair_abstains_at_unknown_or_contradictory_body_shape_and_stem() {
+    for problem in [
+        "missing serial",
+        "zero serial",
+        "placeholder serial",
+        "different serial",
+        "missing model",
+        "different model",
+        "missing make",
+        "different make",
+        "declared time",
+        "no dimensions",
+        "near but unequal ratio",
+        "different stem",
+        "case variant stem",
+        "path mismatch",
+    ] {
+        let mut a = role_file(1, "/shoot/RAW", "SAME.NEF");
+        let mut b = role_file(2, "/shoot/JPEG", "SAME.JPG");
+        match problem {
+            "missing serial" => b.meta.serial_number.clear(),
+            "zero serial" => {
+                a.meta.serial_number = "000000".into();
+                b.meta.serial_number = "000000".into();
+            }
+            "placeholder serial" => {
+                a.meta.serial_number = "unknown".into();
+                b.meta.serial_number = "unknown".into();
+            }
+            "different serial" => b.meta.serial_number = "body-2".into(),
+            "missing model" => b.meta.camera.clear(),
+            "different model" => b.meta.camera = "other".into(),
+            "missing make" => b.meta.make.clear(),
+            "different make" => b.meta.make = "other".into(),
+            "declared time" => b.capture_provenance = CaptureProvenance::UserDeclared,
+            "no dimensions" => b.width = 0,
+            "near but unequal ratio" => b.width = 5999,
+            "different stem" => b = role_file(2, "/shoot/JPEG", "OTHER.JPG"),
+            "case variant stem" => b = role_file(2, "/shoot/JPEG", "same.JPG"),
+            "path mismatch" => b.source = Source::File { path: "/shoot/JPEG/WRONG.JPG".into() },
+            _ => unreachable!(),
+        }
+        let c = library(vec![a, b]);
+        assert_eq!(c.companion_of(PhotoId(2)), None, "{problem}");
+        assert_role_pair(&c, false);
+    }
+    let a = role_file(1, "/shoot/RAW", "SAME.NEF");
+    let mut b = role_file(2, "/shoot/JPEG", "SAME.JPG");
+    b.width = 3000;
+    b.height = 2000;
+    assert_role_pair(&library(vec![a, b]), true);
+}
+
+#[test]
+fn sibling_role_pair_incremental_contenders_and_same_folder_precedence_are_exact() {
+    let mut c = library(vec![role_file(1, "/shoot/RAW", "SAME.NEF"), role_file(2, "/shoot/JPEG", "SAME.JPG")]);
+    assert_role_pair(&c, true);
+    let mut list = Listing::of(&c, Filter::default(), Sort::default(), false);
+    // A photo with incomplete facts still competes. It cannot make an
+    // arbitrary previously folded candidate remain hidden.
+    let mut contender = role_file(3, "/shoot", "SAME.JPG");
+    contender.meta.serial_number.clear();
+    contender.captured = None;
+    let remove = c.apply(Op::AddPhoto { photo: Box::new(contender) }).unwrap();
+    assert_role_pair(&c, false);
+    list.refresh(&c, None);
+    assert_eq!(**list.photos(), c.query(&Filter::default(), &Sort::default()));
+    assert_eq!(list.photos().len(), 3);
+    let _ = c.apply(Op::SetDeleted { id: PhotoId(3), deleted: true }).unwrap();
+    assert_role_pair(&c, true);
+    c.apply(Op::SetDeleted { id: PhotoId(3), deleted: false }).unwrap();
+    assert_role_pair(&c, false);
+    let rename = c
+        .apply(Op::SetFile { id: PhotoId(3), source: Source::File { path: "/shoot/DIFFERENT.JPG".into() }, file_name: "DIFFERENT.JPG".into() })
+        .unwrap();
+    assert_role_pair(&c, true);
+    c.apply(rename).unwrap();
+    assert_role_pair(&c, false);
+    c.apply(remove).unwrap();
+    assert_role_pair(&c, true);
+    // A new case variant role with an incomplete candidate likewise vetoes.
+    let mut contender = role_file(4, "/shoot/rAw", "SAME.NEF");
+    contender.capture_provenance = CaptureProvenance::Unknown;
+    let remove = c.apply(Op::AddPhoto { photo: Box::new(contender) }).unwrap();
+    assert_role_pair(&c, false);
+    c.apply(remove).unwrap();
+    assert_role_pair(&c, true);
+    // Preserve real same-folder precedence, even when the sibling is equally strong.
+    let remove = c.apply(Op::AddPhoto { photo: Box::new(role_file(5, "/shoot/RAW", "SAME.JPG")) }).unwrap();
+    assert_eq!(c.companion_of(PhotoId(5)), Some(PhotoId(1)));
+    assert_eq!(c.companion_of(PhotoId(2)), None);
+    assert_eq!(c.photo(PhotoId(1)).map(|p| (p.flag, p.rating)), Some((Flag::Reject, 4)));
+    assert_eq!(c.photo(PhotoId(2)).map(|p| (p.flag, p.rating)), Some((Flag::Pick, 3)));
+    pairs_agree(&c).unwrap();
+    c.apply(remove).unwrap();
+    assert_role_pair(&c, true);
+    // An unrelated copy under another immediate parent cannot compete.
+    c.apply(Op::AddPhoto { photo: Box::new(role_file(6, "/elsewhere/RAW", "SAME.NEF")) }).unwrap();
+    assert_role_pair(&c, true);
+    // Metadata editing revokes the match; exact inverse restores only membership.
+    let inverse =
+        c.apply(Op::capture_with_provenance(PhotoId(2), Some("2016-05-14T10:00:00.956".into()), CaptureProvenance::RecordedMetadata)).unwrap();
+    assert_role_pair(&c, false);
+    c.apply(inverse).unwrap();
+    assert_role_pair(&c, true);
+}
+
+#[test]
+fn sibling_role_pair_late_import_and_reload_index_agree() {
+    let mut c = library(vec![role_file(1, "/shoot/RAW", "SAME.NEF")]);
+    assert_eq!(shown(&c, ""), vec![1]);
+    c.apply(Op::AddPhoto { photo: Box::new(role_file(2, "/shoot/JPEG", "SAME.JPG")) }).unwrap();
+    assert_role_pair(&c, true);
+    let snapshot = c.to_snapshot();
+    let reopened = Catalog::from_snapshot(&snapshot).unwrap();
+    assert_role_pair(&reopened, true);
 }

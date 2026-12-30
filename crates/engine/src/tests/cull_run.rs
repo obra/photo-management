@@ -2064,3 +2064,72 @@ fn assert_exact_precise_pair_marks(s: &Session, raw: PhotoId, jpeg: PhotoId) {
     assert_eq!(s.catalog.photo(raw).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Reject, 4, false)));
     assert_eq!(s.catalog.photo(jpeg).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Pick, 3, false)));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sibling_role_pair_late_root_contender_revokes_frozen_scope_across_reopen() {
+    use lightcraft_catalog::{CaptureProvenance, MediaKind};
+    let dir = super::TestDir::new("sibling-role-pair-cull-reopen");
+    let (raw, jpeg, old_ticket, inverse);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        call(&mut s, "library.pairs", json!({"on":true}));
+        raw = s.catalog.alloc_photo_id();
+        jpeg = s.catalog.alloc_photo_id();
+        let make = |id, folder: &str, name: &str, format, kind, flag, rating| {
+            let date = "2016-05-14T10:00:00.123";
+            let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{folder}/{name}") }, name, format, 6000, 4000, date);
+            p.kind = kind;
+            p.captured = Some(date.into());
+            p.capture_provenance = CaptureProvenance::RecordedMetadata;
+            p.meta.make = "Authored".into();
+            p.meta.camera = "MatrixCam".into();
+            p.meta.serial_number = "body-1".into();
+            p.flag = flag;
+            p.rating = rating;
+            p
+        };
+        s.commit(
+            "Role pair",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(make(raw, "RAW", "SAME.NEF", "NEF", MediaKind::Raw, Flag::Reject, 4)) },
+                    Op::AddPhoto { photo: Box::new(make(jpeg, "JPEG", "SAME.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3)) },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+        let old = call(&mut s, "cull.start", json!({"sourceOnly":true}));
+        old_ticket = old["run"].clone();
+        assert_eq!(old["counts"]["photos"], 1);
+        s.flush_cull().unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let mut contender = make(id, ".", "SAME.JPG", "JPEG", MediaKind::Image, Flag::None, 0);
+        contender.meta.serial_number.clear();
+        contender.captured = None;
+        s.commit("Late ambiguous root contender", Op::AddPhoto { photo: Box::new(contender) }).unwrap();
+        inverse = s.undo.last().unwrap().op.clone();
+        assert_eq!(s.catalog.companion_of(jpeg), None);
+        assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+        assert!(s.execute("cull.commit", &json!({"run":old_ticket,"photo":raw.0})).is_err());
+        assert_exact_precise_pair_marks(&s, raw, jpeg);
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), None);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":old_ticket,"photo":raw.0})).is_err());
+    let fresh = call(&mut s, "cull.start", json!({"sourceOnly":true,"restart":true}));
+    assert_eq!(fresh["counts"]["photos"], 3);
+    s.commit("Restore exact pair", inverse).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    for ticket in [old_ticket, fresh["run"].clone()] {
+        assert!(s.execute("cull.commit", &json!({"run":ticket,"photo":raw.0})).is_err());
+    }
+    assert_exact_precise_pair_marks(&s, raw, jpeg);
+    s.close_library().unwrap();
+}

@@ -6,7 +6,10 @@
 //! their camera wrote doesn't tell them apart: the capture time (including known recorded subseconds), the camera and the shape of the frame agree wherever
 //! both files say. So a JPEG that was cropped or made another day is a photo of its own, and so is every file that is no
 //! JPEG or HEIF. A name that two raws have pairs nothing, as there is no saying which of them leads, and no raw is ever
-//! hidden. Photos in Recently Deleted are never paired: what is about to go for good is all shown.
+//! hidden. Photos in Recently Deleted are never newly grouped across folders.
+//! The only cross-folder exception is an exact, unique recorded capture in
+//! explicitly named immediate sibling RAW and JPEG directories. Unknown or
+//! competing evidence abstains, and ordinary same-folder matches take precedence.
 //!
 //! Which photos are pairs is worked out from the columns ([`crate::columns`]) and kept there; a library can turn it off
 //! ([`crate::LibrarySettings::pairs`]).
@@ -16,7 +19,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::columns::{self, Chunk, Columns, ROWS, Row, TimeKey, facts, tag};
-use crate::{Catalog, Flag, Photo, PhotoId};
+use crate::photo_map::PhotoMap;
+use crate::{Catalog, Flag, Photo, PhotoId, Source};
 
 const EMPTY: u32 = u32::MAX;
 
@@ -42,6 +46,21 @@ pub(crate) struct Folders {
     /// By the number of a folder's text, the first one that names the same folder.
     first: Vec<u32>,
     by_key: HashMap<String, u32>,
+    /// Only explicit immediate sibling role directories have a family.
+    by_parent: HashMap<String, usize>,
+    families: Vec<Family>,
+    as_role: HashMap<u32, usize>,
+    as_root: HashMap<u32, usize>,
+}
+
+/// Per-folder, not per-photo: canonical role folder numbers, incl. any
+/// case-distinct spelling on a case-sensitive filesystem. The small role
+/// vocabulary bounds raw/JPEG variants to at most 8/16 respectively.
+#[derive(Clone, Default)]
+struct Family {
+    raw: Vec<u32>,
+    jpeg: Vec<u32>,
+    root: Option<u32>,
 }
 
 /// What the two files of a pair have in common.
@@ -67,9 +86,48 @@ impl Folders {
         let folders = Arc::make_mut(folders);
         for text in pool.iter().skip(folders.first.len()) {
             let number = u32::try_from(folders.first.len()).unwrap_or(EMPTY);
-            let first = *folders.by_key.entry(crate::query::folder_key(text)).or_insert(number);
+            let key = crate::query::folder_key(text);
+            let first = *folders.by_key.entry(key.clone()).or_insert(number);
             folders.first.push(first);
+            if first == number {
+                folders.note_family(&key, number);
+            }
         }
+    }
+
+    fn note_family(&mut self, key: &str, folder: u32) {
+        let mut path = crate::query::split_path(key, true);
+        if path.absolute
+            && let Some(role) = path.parts.pop()
+            && (role.eq_ignore_ascii_case("raw") || role.eq_ignore_ascii_case("jpeg"))
+        {
+            let parent = crate::query::folder_key(&format!("{}/{}", path.prefix, path.parts.join("/")));
+            let index = *self.by_parent.entry(parent.clone()).or_insert_with(|| {
+                let index = self.families.len();
+                self.families.push(Family::default());
+                index
+            });
+            let family = &mut self.families[index];
+            if role.eq_ignore_ascii_case("raw") {
+                family.raw.push(folder);
+            } else {
+                family.jpeg.push(folder);
+            }
+            self.as_role.insert(folder, index);
+            // A real root directory can appear before or after either role.
+            if let Some(&root) = self.by_key.get(&parent) {
+                family.root = Some(root);
+                self.as_root.insert(root, index);
+            }
+        }
+        if let Some(&index) = self.by_parent.get(key) {
+            self.families[index].root = Some(folder);
+            self.as_root.insert(folder, index);
+        }
+    }
+
+    fn affected_families(&self, folder: u32) -> impl Iterator<Item = usize> + '_ {
+        [self.as_role.get(&folder), self.as_root.get(&folder)].into_iter().flatten().copied()
     }
 
     /// The number the folder with `number` goes by, however it is spelled there.
@@ -167,6 +225,81 @@ fn same_shape(a: u32, b: u32) -> bool {
     shape(a) == 0 || shape(b) == 0 || shape(a).abs_diff(shape(b)) <= SHAPE_SLACK
 }
 
+/// Strict original source syntax for a new cross-folder fold. The existing
+/// lexical folder index intentionally also accepts drive-relative paths; it
+/// is not authority for cross-folder matching. Refuse device/verbatim forms
+/// rather than assuming their path interpretation.
+fn absolute_role_source(path: &str) -> bool {
+    let sep = |b: u8| matches!(b, b'/' | b'\\');
+    let bytes = path.as_bytes();
+    if let [a, b, ..] = bytes
+        && sep(*a)
+        && sep(*b)
+    {
+        let mut parts = path.get(2..).unwrap_or_default().split(['/', '\\']);
+        let valid = |p: &str| !p.is_empty() && !matches!(p, "." | "..") && !p.chars().any(|c| c.is_control() || ":*?<>|\"".contains(c));
+        return parts.next().is_some_and(valid) && parts.next().is_some_and(valid) && parts.next().is_some();
+    }
+    if let [drive, b':', separator, ..] = bytes
+        && drive.is_ascii_alphabetic()
+        && sep(*separator)
+    {
+        return true;
+    }
+    path.starts_with('/')
+}
+
+/// A stronger cross-folder match cannot borrow the rounded shape or
+/// zone-free ordering key used by the older same-folder rule. Compare the
+/// two exact current Photo records, never their file contents.
+fn role_evidence(raw: &Photo, jpeg: &Photo) -> bool {
+    fn stem(p: &Photo) -> Option<&str> {
+        let Source::File { path } = &p.source else { return None };
+        if !absolute_role_source(path) {
+            return None;
+        }
+        let leaf = path.rsplit(['/', '\\']).next()?;
+        if leaf != p.file_name {
+            return None;
+        }
+        leaf.rsplit_once('.').map(|(stem, _)| stem).filter(|stem| !stem.is_empty())
+    }
+    fn precise(p: &Photo) -> Option<(&str, &str, &str)> {
+        if p.capture_provenance != crate::CaptureProvenance::RecordedMetadata {
+            return None;
+        }
+        let iso = p.captured.as_deref()?;
+        if columns::plain_time(iso) != Some(19) || !crate::dates::ends_as_a_time_does(iso) || lightcraft_meta::DateTime::parse_iso(iso).is_none() {
+            return None;
+        }
+        let tail = iso.get(19..)?.strip_prefix('.')?;
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        // Trailing zeros are equivalent, but compare every represented digit
+        // and the exact zone spelling instead of truncating to TimeKey.
+        (digits > 0).then_some((iso.get(..19)?, tail.get(..digits)?.trim_end_matches('0'), tail.get(digits..)?))
+    }
+    fn known(s: &str) -> bool {
+        let s = s.trim();
+        s.chars().any(|c| c.is_alphanumeric() && c != '0')
+            && !["unknown", "none", "null", "n/a", "na", "undefined", "not available", "not specified"].iter().any(|x| s.eq_ignore_ascii_case(x))
+    }
+    let same = |a: &str, b: &str| known(a) && known(b) && a.trim().eq_ignore_ascii_case(b.trim());
+    let (rw, rh) = (u64::from(raw.width.max(raw.height)), u64::from(raw.width.min(raw.height)));
+    let (jw, jh) = (u64::from(jpeg.width.max(jpeg.height)), u64::from(jpeg.width.min(jpeg.height)));
+    raw.in_library()
+        && jpeg.in_library()
+        && stem(raw).is_some()
+        && stem(raw) == stem(jpeg)
+        && precise(raw).is_some()
+        && precise(raw) == precise(jpeg)
+        && same(&raw.meta.serial_number, &jpeg.meta.serial_number)
+        && same(&raw.meta.make, &jpeg.meta.make)
+        && same(&raw.meta.camera, &jpeg.meta.camera)
+        && rh != 0
+        && jh != 0
+        && rw * jh == jw * rh
+}
+
 impl Columns {
     fn row(&self, row: u32) -> Option<Row> {
         self.chunks.get(row as usize / ROWS)?.row(row as usize % ROWS)
@@ -229,6 +362,41 @@ impl Columns {
         rows
     }
 
+    fn live_named<'a>(&'a self, pairs: &'a Pairs, folder: u32, stem: &'a str) -> impl Iterator<Item = u32> + 'a {
+        pairs
+            .table
+            .probe(hash_of(folder, stem))
+            .map(|(_, row)| row)
+            .filter(move |row| self.key(*row) == Some((folder, stem)) && self.tags_at(*row as usize) & (tag::LOCAL | tag::DELETED) == 0)
+    }
+
+    fn only_role(&self, pairs: &Pairs, folders: &[u32], stem: &str, tag_bit: u32) -> Option<u32> {
+        let mut rows = folders.iter().flat_map(|folder| self.live_named(pairs, *folder, stem));
+        let row = rows.next()?;
+        (rows.next().is_none() && self.tags_at(row as usize) & tag_bit != 0).then_some(row)
+    }
+
+    /// At most two full records are consulted, and even incomplete candidates
+    /// compete. A root original blocks cross-folder pairing; root and role
+    /// same-folder pairs themselves remain governed by match_up.
+    fn sibling_match(&self, pairs: &Pairs, family: usize, stem: &str, photos: &PhotoMap) -> Option<[Found; 2]> {
+        let family = self.folders.families.get(family)?;
+        if family.root.is_some_and(|folder| self.live_named(pairs, folder, stem).next().is_some()) {
+            return None;
+        }
+        let raw = self.only_role(pairs, &family.raw, stem, tag::RAW)?;
+        let jpeg = self.only_role(pairs, &family.jpeg, stem, tag::PICTURE)?;
+        let a = photos.get(&self.id_at(raw as usize)?)?;
+        let b = photos.get(&self.id_at(jpeg as usize)?)?;
+        if !role_evidence(a, b) {
+            return None;
+        }
+        Some([
+            Found { row: raw, tags: tag::PAIRED, partner: jpeg, several: Vec::new() },
+            Found { row: jpeg, tags: tag::PAIR, partner: raw, several: Vec::new() },
+        ])
+    }
+
     /// How the rows of one name are paired.
     fn match_up(&self, rows: &[u32]) -> Vec<Found> {
         let alone = |row: u32| Found { row, tags: 0, partner: 0, several: Vec::new() };
@@ -280,7 +448,7 @@ impl Columns {
 
     /// Photo `id`, which went by `was`, is what its row says now: pair it, and those it was or is named like, anew. The
     /// photos that are paired otherwise than before go to `paired`.
-    pub(crate) fn pair_anew(&mut self, id: PhotoId, was: Option<Member>, paired: &mut Vec<PhotoId>) {
+    pub(crate) fn pair_anew(&mut self, id: PhotoId, was: Option<Member>, paired: &mut Vec<PhotoId>, photos: &PhotoMap) {
         let is = self.member(id);
         let Some(row) = self.row_of(id).and_then(|row| u32::try_from(row).ok()) else { return };
         let Some(mut pairs) = self.pairs.take() else { return };
@@ -302,9 +470,7 @@ impl Columns {
         if is.is_none() {
             found.push(Found { row, tags: 0, partner: 0, several: Vec::new() });
         }
-        for m in [was.filter(|was| is.as_ref() != Some(was)), is].iter().flatten() {
-            found.extend(self.match_up(&self.named(&pairs, m.folder, &m.stem)));
-        }
+        self.find_affected(&pairs, was, is, photos, &mut found);
         for f in found {
             let row = f.row as usize;
             if self.set_found(&mut pairs, f) {
@@ -314,8 +480,50 @@ impl Columns {
         self.pairs = Some(pairs);
     }
 
+    fn find_affected(&self, pairs: &Pairs, was: Option<Member>, is: Option<Member>, photos: &PhotoMap, found: &mut Vec<Found>) {
+        let mut names: Vec<Member> = [was.filter(|was| is.as_ref() != Some(was)), is].into_iter().flatten().collect();
+        let mut families = Vec::new();
+        for m in &names {
+            for family in self.folders.affected_families(m.folder) {
+                let key = (family, m.stem.clone());
+                if !families.contains(&key) {
+                    families.push(key);
+                }
+            }
+        }
+        // Recompute ordinary same-folder matches for every affected role
+        // folder with this exact stem, not the whole sibling family/catalog.
+        for (family, stem) in &families {
+            let f = &self.folders.families[*family];
+            for folder in f.raw.iter().chain(&f.jpeg).copied() {
+                let m = Member { folder, stem: stem.clone() };
+                if !names.contains(&m) {
+                    names.push(m);
+                }
+            }
+        }
+        for m in names {
+            found.extend(self.match_up(&self.named(pairs, m.folder, &m.stem)));
+        }
+        // A sibling match is possible only when exactly two live candidates
+        // exist, so neither can have a same-folder match. Replace the two
+        // provisional results before publishing; don't transiently unpair a
+        // retained sibling on a flag-only or metadata-only update.
+        for (family, stem) in families {
+            if let Some(matches) = self.sibling_match(pairs, family, &stem, photos) {
+                for one in matches {
+                    if let Some(at) = found.iter_mut().find(|f| f.row == one.row) {
+                        *at = one;
+                    } else {
+                        found.push(one);
+                    }
+                }
+            }
+        }
+    }
+
     /// Find the pairs among all photos when constructing the derived exposure index.
-    pub(crate) fn pair(&mut self) {
+    pub(crate) fn pair(&mut self, photos: &PhotoMap) {
         let mut pairs = Pairs::default();
         let at: Vec<usize> = (0..self.chunks.len()).collect();
         // (row, hash), chunk by chunk
@@ -336,6 +544,16 @@ impl Columns {
                     // (each name once, from its first raw)
                     if rows.len() > 1 && rows.iter().find(|row| self.tags_at(**row as usize) & tag::RAW != 0) == Some(&raw) {
                         found.extend(self.match_up(&rows).into_iter().filter(|f| f.tags != 0));
+                    }
+                    // At most once per live RAW name in an explicit RAW
+                    // role folder. Other case-variant role folders are
+                    // bounded by the role vocabulary and use the same table.
+                    if let Some(&family) = self.folders.as_role.get(&folder)
+                        && self.folders.families[family].raw.contains(&folder)
+                        && rows.iter().find(|row| self.tags_at(**row as usize) & (tag::RAW | tag::DELETED | tag::LOCAL) == tag::RAW) == Some(&raw)
+                        && let Some(matches) = self.sibling_match(&pairs, family, stem, photos)
+                    {
+                        found.extend(matches);
                     }
                 }
             }
