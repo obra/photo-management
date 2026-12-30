@@ -1355,6 +1355,9 @@ mod tests {
     ))]
     #[test]
     fn semantic_retained_preview_offline_scope_and_cancel() -> Result<(), String> {
+        if std::env::var("TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP").ok().as_deref() == Some("1") {
+            crate::semantic_service::authored_probe::retained_preview_research_headroom()?;
+        }
         let dir = crate::tests_xmp::temp_dir("semantic-retained-preview-offline");
         let result = (|| {
             let (mut s, members) = retained_preview_fixture(&dir)?;
@@ -1378,6 +1381,7 @@ mod tests {
         let source = crate::semantic_service::authored_probe::ResearchSource::open_from_supervised_stage()?;
         let dir = crate::tests_xmp::temp_dir("semantic-authored-retained-preview");
         let result = (|| {
+            crate::semantic_service::authored_probe::authored_phase("retained_fixture");
             let (s, members) = retained_preview_fixture(&dir)?;
             s.semantic_test_retained_preview_retrieval(members, source)?;
             assert_eq!(s.survey.decoded, 2);

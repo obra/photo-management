@@ -9,6 +9,26 @@ def good():
              image_load_ms=200,image_ms=[400,380],tokenizer_ms=700,text_load_ms=800,text_ms=130)
 
 class AuthoredProbeTests(unittest.TestCase):
+ def test_bounded_actual_admission_failure_diagnostic(self):
+  from authored_probe import native_diagnostics
+  gib=1024**3
+  sample=dict(total_bytes=7*gib,available_bytes=2*gib,available_kind='conservative_mac_file_backed_estimate',
+   pressure_level=1,cache_bytes=3*gib//2,research_floor_bytes=6*gib,product_floor_bytes=8*gib,
+   required_headroom_bytes=7*gib//2,supervised_mac_research_only=True,product_admitted=False,research_admitted=False)
+  marker='semantic_authored_admission '
+  raw='secret /private/path\nsemantic_authored_phase memory_admission\n'+marker+json.dumps(sample)
+  got=native_diagnostics(raw,'failed')
+  self.assertEqual(got['failure_class'],'memory_admission_refused')
+  self.assertEqual(got['admission_samples'],[sample])
+  self.assertNotIn('private',json.dumps(got))
+  sample.update(available_bytes=4*gib,research_admitted=True)
+  got=native_diagnostics('semantic_authored_phase memory_admission\n'+marker+json.dumps(sample)+'\nsemantic_authored_phase stage_weights','failed')
+  self.assertEqual(got['failure_class'],'native_stage_weights')
+  self.assertEqual(got['admission_samples'][0]['product_admitted'],False)
+  self.assertEqual(native_diagnostics('secret error','failed')['failure_class'],'native_launch_or_before_marker')
+  self.assertEqual(native_diagnostics('semantic_authored_phase /private/path','failed')['failure_class'],'diagnostics_invalid')
+  self.assertEqual(native_diagnostics('', 'rss_cap')['failure_class'],'supervisor_rss_cap')
+
  def test_retained_preview_marker_never_asserts_current_original(self):
   row=dict(good(),preview_only=True,original_availability_verified=False)
   marker='semantic_retained_preview_probe '

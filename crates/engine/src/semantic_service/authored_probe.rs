@@ -33,7 +33,16 @@ const FILES: [&str; 7] = [
     "special_tokens_map.json",
 ];
 
+pub(crate) fn authored_phase(name: &'static str) {
+    println!("\nsemantic_authored_phase {name}");
+}
+
+pub(crate) fn retained_preview_research_headroom() -> Result<(), String> {
+    admission().map(|_| ())
+}
+
 fn admission() -> Result<u64, String> {
+    authored_phase("memory_admission");
     // Not an OS-enforced cap. The isolated supervisor additionally bounds
     // process-tree RSS and time; this test does not implement a work permit.
     provider::research_memory_admission().ok_or_else(|| "research memory admission refused".into())
@@ -105,6 +114,7 @@ struct StagedHandles {
 
 impl ResearchSource {
     fn open_staged_handles() -> Result<StagedHandles, String> {
+        authored_phase("consent");
         // These test-only variables indicate an explicit supervised research
         // invocation, not installed or byte-origin approval. Never usable
         // in product. Actual origin is the same isolated runner's pinned
@@ -115,6 +125,7 @@ impl ResearchSource {
             return Err("explicit authored research scope required".into());
         }
         admission()?;
+        authored_phase("stage_root");
         let value = std::env::var_os("TESTSTRIP_SEMANTIC_AUTHORED_WORK").ok_or("supervised research path required")?;
         let path = Path::new(&value);
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or("research parent required")?;
@@ -123,10 +134,13 @@ impl ResearchSource {
             open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|_| "research parent open refused")?,
         );
         let work = private_dir(File::from(openat(&parent, name, dir_flags(), Mode::empty()).map_err(|_| "research root open refused")?))?;
+        authored_phase("stage_source_directory");
         let source = private_dir(File::from(openat(&work, "source", dir_flags(), Mode::empty()).map_err(|_| "research source directory refused")?))?;
+        authored_phase("stage_output_directory");
         let output = private_dir(File::from(
             openat(&work, "authored-probe-pixels", dir_flags(), Mode::empty()).map_err(|_| "research output directory refused")?,
         ))?;
+        authored_phase("stage_inventory");
         let mut expected = FILES.map(str::to_owned).to_vec();
         expected.sort_unstable();
         if names(&source)? != expected || !names(&output)?.is_empty() {
@@ -135,7 +149,9 @@ impl ResearchSource {
         // Retain the owned read-only file across both sequential tower
         // loads. No reopening model path or writing source. Tokenizer read
         // is bounded and completed before the presence-limited request.
+        authored_phase("stage_weights");
         let weights = opened_child(&source, "model.safetensors", MODEL_BYTES)?;
+        authored_phase("stage_tokenizer");
         let tokenizer = opened_child(&source, "tokenizer.json", TOKENIZER_BYTES)?;
         Ok(StagedHandles { weights, tokenizer, output })
     }
@@ -145,6 +161,7 @@ impl ResearchSource {
             return Err("anonymous stage copy must use its exact research test".into());
         }
         let StagedHandles { weights, tokenizer: tokenizer_file, output } = Self::open_staged_handles()?;
+        authored_phase("tokenizer_bytes");
         let mut tokenizer = Vec::new();
         tokenizer_file.take(TOKENIZER_BYTES + 1).read_to_end(&mut tokenizer).map_err(|_| "research tokenizer read refused")?;
         if tokenizer.len() as u64 != TOKENIZER_BYTES {
@@ -407,6 +424,7 @@ impl super::retained_preview_search::PreviewMath for RetainedResearchMath<'_> {
         if self.image.is_none() {
             let start = Instant::now();
             let budget = admission().map_err(|_| Refusal::Capacity)?;
+            authored_phase("image_load");
             self.image = Some(self.source.load_tower(Tower::Image, budget).map_err(|_| Refusal::BadVector)?);
             self.image_load_ms = ms(start.elapsed());
         }
@@ -414,6 +432,7 @@ impl super::retained_preview_search::PreviewMath for RetainedResearchMath<'_> {
         let native = self.image.as_ref().ok_or(Refusal::Inactive)?;
         self.source.write_private(if slot == 0 { "red.rgb" } else { "blue.rgb" }, &input.rgb).map_err(|_| Refusal::NoWitness)?;
         self.sizes[slot] = input.size;
+        authored_phase("image_inference");
         let embedding = native.image_embedding(&input.image).map_err(|_| Refusal::BadVector)?;
         self.image_ms[slot] = ms(start.elapsed());
         Ok(*embedding.values())
@@ -422,13 +441,16 @@ impl super::retained_preview_search::PreviewMath for RetainedResearchMath<'_> {
     fn text(&mut self, query: &str) -> Result<[f32; DIM], Refusal> {
         drop(self.image.take());
         let start = Instant::now();
+        authored_phase("text_prepare");
         let tokens = self.source.prepare_query(query).map_err(|_| Refusal::BadQuery)?;
         self.tokenizer_ms = ms(start.elapsed());
         let start = Instant::now();
         let budget = admission().map_err(|_| Refusal::Capacity)?;
+        authored_phase("text_load");
         let text = self.source.load_tower(Tower::Text, budget).map_err(|_| Refusal::BadVector)?;
         self.text_load_ms = ms(start.elapsed());
         let start = Instant::now();
+        authored_phase("text_inference");
         let value = text.text_embedding(&tokens).map_err(|_| Refusal::BadVector)?;
         self.text_ms = ms(start.elapsed());
         Ok(*value.values())
@@ -452,6 +474,7 @@ impl Session {
         };
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let start = Instant::now();
+        authored_phase("retained_rank");
         let answer = rank_previews(self, true, QUERY, &cancelled, &mut math).map_err(refused)?;
         assert_eq!(answer.display_scope, DISPLAY_SCOPE);
         assert_eq!(answer.eligible, 2);
@@ -463,6 +486,7 @@ impl Session {
             rank_slots[slot] = idx;
             scores[idx] = score;
         }
+        authored_phase("publish_scalar");
         source.write_private("sizes.json", &serde_json::to_vec(&math.sizes).map_err(|_| "preview sizes refused")?)?;
         let elapsed_ms = ms(start.elapsed());
         if elapsed_ms >= 15_000 {

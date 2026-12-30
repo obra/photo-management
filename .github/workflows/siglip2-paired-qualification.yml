@@ -173,7 +173,14 @@ jobs:
           cargo test --locked --target '${{ matrix.target }}' -p lightcraft-engine --lib --features local-semantic-pilot --no-run --message-format=json \
             | python3 tools/siglip2_qualification/select_preview_engine.py --workspace "$GITHUB_WORKSPACE" --target '${{ matrix.target }}' > "$RUNNER_TEMP/teststrip-siglip2/engine-test-path"
           engine="$(cat "$RUNNER_TEMP/teststrip-siglip2/engine-test-path")"
-          RUST_MIN_STACK=16777216 "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
+          if [[ '${{ matrix.platform }}' == macos-arm64 ]]; then
+            # Actual measured research-only headroom before any source
+            # acquisition, inside the same deny-network sandbox profile.
+            env TESTSTRIP_SEMANTIC_QUALIFICATION_ONLY=75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2 TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH=1 TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP=1 RUST_MIN_STACK=16777216 \
+              sandbox-exec -p '(version 1)(allow default)(deny network*)' "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
+          else
+            RUST_MIN_STACK=16777216 "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
+          fi
       - name: Isolated wheel-only reference environment, no model
         timeout-minutes: 12
         shell: bash
@@ -244,7 +251,7 @@ jobs:
           clean=( env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 RUST_MIN_STACK=16777216 OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false )
           case '${{ matrix.platform }}' in
             linux-x86_64) sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- "${clean[@]}" "${args[@]}" ;;
-            macos-arm64) command -v sandbox-exec; "${clean[@]}" "${args[@]}" ;;
+            macos-arm64) command -v sandbox-exec; "${clean[@]}" "${args[@]}" --mac-retained-research-cap ;;
           esac
       - name: Upload only scalar retained-preview report
         if: always() && steps.authorize_trigger.outcome == 'success' && steps.exact_checkout.outcome == 'success'

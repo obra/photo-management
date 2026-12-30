@@ -74,17 +74,86 @@ fn memory_admission(total: Option<u64>, linux_available: Option<u64>, cache_budg
     Ok(TWO_GIB)
 }
 
-/// Model-free resource check for the isolated authored research test. The
-/// production authorization and REVIEWED=None are unchanged.
+/// Test-only measured reclaimable-memory estimate. Apple XNU free_count
+/// may include speculative pages, and Chromium's available approximation
+/// subtracts them then adds file-backed. Subtract even if vm_stat already
+/// excluded some speculative pages: conservative, no double-count; no
+/// inactive/purgeable/compressed/swap addition.
+#[cfg(test)]
+fn mac_available_estimate(text: &str, total: u64) -> Option<u64> {
+    let page = text.lines().next()?.split("page size of ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()?;
+    if !matches!(page, 4096 | 16384) {
+        return None;
+    }
+    let read = |name: &str| {
+        let mut rows = text.lines().filter_map(|line| line.split_once(':')).filter(|(label, _)| label.trim() == name);
+        let value = rows.next()?.1.trim().trim_end_matches('.').parse::<u64>().ok()?;
+        rows.next().is_none().then_some(value)
+    };
+    let free = read("Pages free")?;
+    let speculative = read("Pages speculative")?;
+    let file = read("File-backed pages")?;
+    let available = free.saturating_sub(speculative).checked_add(file)?.checked_mul(page)?;
+    (available <= total).then_some(available)
+}
+
+#[cfg(test)]
+fn mac_research_admission(total: Option<u64>, available: Option<u64>, cache: u64, pressure: Option<u64>) -> Option<u64> {
+    let required = TWO_GIB.checked_add(cache.max(1 << 30))?;
+    if total? < (6 << 30) || available? < required || pressure != Some(1) {
+        return None;
+    }
+    Some(TWO_GIB)
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+fn mac_research_sample(total: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let vm = std::process::Command::new("/usr/bin/vm_stat").output().ok().filter(|o| o.status.success() && o.stdout.len() <= 16 * 1024);
+    let available = vm.and_then(|o| mac_available_estimate(std::str::from_utf8(&o.stdout).ok()?, total?));
+    let pressure = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success() && o.stdout.len() <= 32)
+        .and_then(|o| std::str::from_utf8(&o.stdout).ok()?.trim().parse().ok());
+    (available, pressure)
+}
+
+/// Model-free resource check for isolated authored research only. The
+/// product authorization and EIGHT_GIB floor are unchanged. Explicitly
+/// supervised retained Mac tests may use the existing paired research
+/// host floor of six GiB, with measured current headroom and normal
+/// pressure, because the supervisor separately caps native RSS at 2 GiB.
+/// Unknown measurements refuse; no ordinary product caller reaches this.
 #[cfg(test)]
 pub(super) fn research_memory_admission() -> Option<u64> {
-    memory_admission(
-        crate::memory::total_ram().map(|n| n as u64),
-        crate::memory::available_ram(),
-        crate::memory::budget() as u64,
-        cfg!(target_os = "linux"),
-    )
-    .ok()
+    let total = crate::memory::total_ram().map(|n| n as u64);
+    let available = if cfg!(target_os = "linux") { crate::memory::available_ram() } else { None };
+    let cache = crate::memory::budget() as u64;
+    let product = memory_admission(total, available, cache, cfg!(target_os = "linux")).ok();
+    let small = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var("TESTSTRIP_SEMANTIC_QUALIFICATION_ONLY").ok().as_deref() == Some(DESCRIPTOR.revision)
+        && std::env::var("TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH").ok().as_deref() == Some("1")
+        && std::env::var("TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP").ok().as_deref() == Some("1");
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (mac_available, pressure) = if small { mac_research_sample(total) } else { (None, None) };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let (mac_available, pressure): (Option<u64>, Option<u64>) = (None, None);
+    let result = if small { mac_research_admission(total, mac_available, cache, pressure) } else { product };
+    if std::env::var("TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH").ok().as_deref() == Some("1") {
+        println!(
+            "\nsemantic_authored_admission {}",
+            serde_json::json!({
+                "total_bytes":total,"available_bytes":if small {mac_available} else {available},
+                "available_kind":if small {"conservative_mac_file_backed_estimate"} else if cfg!(target_os="linux") {"linux_effective_available"} else {"not_measured"},
+                "pressure_level":pressure,"cache_bytes":cache,
+                "research_floor_bytes":if small {6u64<<30}else{EIGHT_GIB},
+                "product_floor_bytes":EIGHT_GIB,"required_headroom_bytes":TWO_GIB.checked_add(cache.max(1<<30)),
+                "supervised_mac_research_only":small,"product_admitted":product.is_some(),"research_admitted":result.is_some()
+            })
+        );
+    }
+    result
 }
 
 fn authorize(
