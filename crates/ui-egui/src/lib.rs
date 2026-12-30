@@ -169,6 +169,9 @@ pub struct LightcraftApp {
     pub(crate) exposure_inspection: Option<(u64, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     pub services: Services,
     pub renderer: render::Renderer,
+    /// One separate display-only historical keeper texture; never a renderer slot.
+    offline_keeper_texture: Option<(lightcraft_catalog::PhotoId, std::sync::Arc<lightcraft_raster::Rgba8>, egui::TextureHandle)>,
+    offline_keeper_request: Option<(u64, lightcraft_catalog::PhotoId, [u64; 3])>,
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,

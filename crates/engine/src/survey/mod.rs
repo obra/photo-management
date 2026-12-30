@@ -31,6 +31,16 @@ pub struct CullPicture {
     pub stamp: lightcraft_preview::Hash128,
 }
 
+/// Historical cached catalog rendition. This deliberately carries no original,
+/// analysis, Cull decision, semantic, or render-source authority.
+pub struct OfflineKeeperDisplay(Arc<Rgba8>);
+
+impl OfflineKeeperDisplay {
+    pub fn image(&self) -> &Arc<Rgba8> {
+        &self.0
+    }
+}
+
 // The quick identity does not change when deferred whole-file hashing lands. Settings and
 // recorded modification time distinguish a new render or an original replaced and reloaded.
 #[cfg(not(target_arch = "wasm32"))]
@@ -90,6 +100,12 @@ impl crate::Session {
     pub fn survey_prioritize(&mut self, _warm: &[PhotoId], _visible: &[PhotoId]) {}
     pub fn survey_pump(&mut self, _pause: bool) -> bool {
         false
+    }
+    pub fn offline_keeper_waiting(&self) -> bool {
+        false
+    }
+    pub fn offline_keeper_picture(&mut self, _requested: Option<(PhotoId, [u64; 3])>) -> Option<OfflineKeeperDisplay> {
+        None
     }
     pub fn cull_picture(&mut self, _id: PhotoId, _target: usize) -> Option<CullPicture> {
         None

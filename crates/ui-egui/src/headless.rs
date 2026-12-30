@@ -522,6 +522,9 @@ impl Headless {
     /// queued input)?
     pub fn busy(&self) -> bool {
         crate::panels::cull::busy(&self.app)
+            // A selected historical preview uses its own worker, never the
+            // renderer's in-flight count. A scripted settle must wait for it.
+            || (self.app.offline_keeper_request.is_some() && self.app.session.offline_keeper_waiting())
             || self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0

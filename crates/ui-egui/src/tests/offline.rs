@@ -306,3 +306,34 @@ fn smart_preview_status_checks_files_off_the_ui_thread() {
     assert_eq!(calls.on(ui), 0);
     assert!(h.app.tasks.is_empty());
 }
+
+/// The historical receipt is an optional display, not a new default for
+/// every known-gone Pick. A real existing normal thumbnail must remain painted
+/// even when the selected photo has no survey pack at all.
+#[test]
+fn ordinary_cached_thumbnail_survives_missing_selected_pick_without_historical_receipt() {
+    let library = crate::tests_fixtures::SyntheticLibrary::new("offline-cached-thumb");
+    let mut app = library.app(); // intentionally no on-disk survey pack
+    let id = app.session.active().expect("exact selected photo");
+    app.session.execute("photo.flag", &json!({"ids":[id.0],"flag":"pick"})).unwrap();
+    app.ui.view = ViewMode::PhotoGrid;
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.renderer.thumb(id).is_some()), "ordinary online thumbnail rendered");
+    let texture = h.app.renderer.thumb(id).unwrap().id();
+    let painted = |h: &Headless| h.view.painted_shapes().iter().any(|s| matches!(s, egui::Shape::Mesh(mesh) if mesh.texture_id == texture));
+    assert!(h.step_until(t, painted), "ordinary online thumbnail painted");
+
+    let file = &library.paths()[0];
+    let path = file.to_str().unwrap();
+    std::fs::rename(file, file.with_extension("offline")).unwrap();
+    h.app.session.media.availability.invalidate(path);
+    let _ = h.app.session.media.availability.exists(path);
+    assert!(h.step_until(t, |h| h.app.session.media.availability.is_gone(path)));
+    assert!(h.app.offline_keeper_route(id), "same physical selected Pick and known gone");
+    for _ in 0..4 {
+        h.step();
+        assert!(painted(&h), "normal cached thumbnail not blanked by a missing historical receipt");
+        assert!(!h.app.offline_keeper_drawn(id), "no historical display authority manufactured");
+    }
+}

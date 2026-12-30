@@ -321,6 +321,27 @@ impl Availability {
         Some((st.gone_generation, paths))
     }
 
+    /// A selected historical display may use absence already recorded for its exact path.
+    /// This neither asks the filesystem nor observes contents. A prior generation is
+    /// renewed only when the complete retained suffix excludes any change to that path.
+    /// A missing suffix or target gone/back/gone ABA retires the prior observation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn display_gone_observation(&self, path: &str, prior: Option<u64>) -> Option<u64> {
+        let st = lock(&self.state);
+        if !st.gone.contains(path) {
+            return None;
+        }
+        if let Some(prior) = prior {
+            if prior < st.gone_log_floor || prior > st.gone_generation {
+                return None;
+            }
+            if st.gone_log.iter().rev().take_while(|(generation, _)| *generation > prior).any(|(_, changed)| changed == path) {
+                return None;
+            }
+        }
+        Some(st.gone_generation)
+    }
+
     /// Paths waiting for the worker.
     pub fn pending(&self) -> usize {
         lock(&self.state).queue.len()

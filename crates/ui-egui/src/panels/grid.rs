@@ -1362,6 +1362,10 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)), fill: style == GalleryStyle::EditorialFill };
     let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
     let mut spoken = photo_spoken(&app.session.catalog, &photo);
+    if onscreen && app.offline_keeper_route(id) && app.offline_keeper_drawn(id) {
+        spoken.push_str(", ");
+        spoken.push_str(crate::i18n::tr("Original offline · cached preview"));
+    }
     if thumb_loading(app, id) {
         spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
     }
@@ -1712,6 +1716,33 @@ pub(super) fn paint_cell_thumbnail(
     flags: ThumbFlags,
 ) -> (Rect, Option<String>) {
     let ThumbFlags { state, onscreen, ppp, aspect, fill } = flags;
+    if onscreen
+        && app.offline_keeper_route(id)
+        && let Some((texture, dims)) = app.offline_keeper_screen(p.ctx(), id)
+    {
+        // Fit, rather than crop: this is a historical rendition, not a
+        // promise of full-resolution current pixels.
+        let shown = super::detail::fit_texture_rect(img_rect, dims);
+        p.image(texture, shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        cell_selection_ring(app, p, t, shown, state);
+        let badge = Rect::from_min_size(shown.min + vec2(4.0, 4.0), vec2((shown.width() - 8.0).clamp(0.0, 112.0), 18.0));
+        if badge.width() >= 46.0 && shown.height() >= 24.0 {
+            let label = if badge.width() >= 100.0 { "Cached preview" } else { "Cached" };
+            p.with_clip_rect(shown).rect_filled(badge, 3.0, t.chrome);
+            p.with_clip_rect(badge).text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::i18n::tr(label),
+                Tokens::role_ctx(p.ctx(), TypeRole::Caption),
+                t.text,
+            );
+            crate::widgets::register_geometry(p.ctx(), format!("grid:offlineCached:{}", id.0), badge);
+        }
+        return (shown, None);
+    }
+    // Pending, unavailable, or refused historical receipt: leave the
+    // existing thumbnail/render route alone. It can already show normal
+    // memory/disk cache pixels, including for legacy Rest-only picks.
     let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
     request_thumb(app, id, size, if onscreen { 10 } else { 5 });
     let (photo_rect, failure) = if let Some(tex) = app.renderer.thumb(id) {
@@ -1749,7 +1780,7 @@ pub(crate) fn thumb_may_arrive(app: &LightcraftApp, id: PhotoId) -> bool {
 /// Whether `id`'s cell is waiting for its thumbnail: none is drawn, none failed, and one can still arrive (what the
 /// loading cue shows, and what the cell's and the filmstrip tile's accessible names say).
 pub(crate) fn thumb_loading(app: &LightcraftApp, id: PhotoId) -> bool {
-    app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_none() && thumb_may_arrive(app, id)
+    !app.offline_keeper_drawn(id) && app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_none() && thumb_may_arrive(app, id)
 }
 
 /// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
