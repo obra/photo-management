@@ -1495,16 +1495,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn offline_keeper_cold_display_only_retained_pick_and_refuses_rest_recipe_selection_and_receipt() -> Result<(), String> {
-        let _guard = KEEPER_TESTS.lock().map_err(|e| e.to_string())?;
-        let dir = crate::tests_xmp::temp_dir("offline-keeper-display");
-        let paths = [dir.join("keeper.jpg"), dir.join("rest.jpg")];
-        fixture(&paths[0], 7);
-        fixture(&paths[1], 23);
-        let lib = dir.join("library");
+    fn warm_keeper_and_rest_fixture(paths: &[PathBuf; 2], lib: &Path) -> Result<[PhotoId; 2], String> {
         let mut warm = Session::new().with_fs();
-        warm.open_library(&lib, false).map_err(|e| e.to_string())?;
+        warm.open_library(lib, false).map_err(|e| e.to_string())?;
         warm.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
         let ids = warm.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
         let [keeper, rest]: [PhotoId; 2] = ids.try_into().map_err(|_| "two exact members")?;
@@ -1523,6 +1516,93 @@ mod tests {
         assert!(!pack.contains(Kind::Cull, cache_key(recipe(rest)?, Kind::Cull)));
         warm.close_library().map_err(|e| e.to_string())?;
         drop(warm);
+        Ok([keeper, rest])
+    }
+
+    fn assert_keeper_availability_aba(cold: &mut Session, keeper: PhotoId, paths: &[PathBuf; 2], owner: [u64; 3]) -> Result<(), String> {
+        // An unrelated original going back and gone while we display this exact
+        // Pick cannot invalidate its receipt. The original target's own ABA does.
+        let rest_path = paths[1].to_str().ok_or("rest fixture path")?;
+        let keeper_path = paths[0].to_str().ok_or("keeper fixture path")?;
+        cold.media.availability.found(rest_path);
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found back");
+        cold.media.availability.invalidate(rest_path);
+        let _ = cold.media.availability.exists(rest_path);
+        let start = Instant::now();
+        while !cold.media.availability.is_gone(rest_path) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found gone");
+
+        // No frame or picture call between found-back and found-gone: tests
+        // the exact original ABA rather than a visible route interruption.
+        cold.media.availability.found(keeper_path);
+        cold.media.availability.invalidate(keeper_path);
+        let _ = cold.media.availability.exists(keeper_path);
+        let start = Instant::now();
+        while !cold.media.availability.is_gone(keeper_path) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "same exact original ABA retires historical receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "retired request cannot silently follow ABA");
+        Ok(())
+    }
+
+    fn assert_keeper_receipt_replacements(cold: &mut Session, keeper: PhotoId) -> Result<(), String> {
+        // A different display owner retires a prior display even if the target is the same.
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none());
+        let _ = await_keeper(cold, keeper, [2, 1, 1])?;
+        let resources = cold.survey.resources.as_ref().ok_or("cold resources")?;
+        let recipe = key(cold.catalog.photo(keeper).ok_or("keeper")?);
+        let entry = resources.store.get(keeper, recipe).ok_or("actual Reads row")?;
+        resources.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "replacement row retires prior display receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "the retired request never follows a replacement");
+        let _ = await_keeper(cold, keeper, [3, 1, 1])?;
+        let pack = cold.survey.resources.as_ref().and_then(|r| r.pack.as_ref()).ok_or("cold pack")?;
+        let packed = cache_key(recipe, Kind::Cull);
+        let resident = pack.resident_witness(Kind::Cull, packed).ok_or("current resident")?;
+        let prior = pack.read_exact_resident(&resident).ok_or("derived record")?;
+        // A new pack record at the same key is not the old accepted receipt.
+        // This is only an authored derived-cache mutation, no original read.
+        pack.put(Kind::Cull, packed, (prior.width, prior.height), prior.bytes(), Class::Keep).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "replacement pack retires prior display receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "no relookup on the stale request");
+        let store = &cold.survey.resources.as_ref().ok_or("cold resources")?.store;
+        let mut unknown = (*entry).clone();
+        unknown.source = Source::Unknown;
+        store.put(keeper, unknown).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [4, 1, 1]))).is_none(), "unknown source cannot authorize historical display");
+        assert!(cold.survey.keeper_display.flight.is_none(), "no worker for unknown source");
+        cold.survey.resources.as_ref().ok_or("cold resources")?.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn assert_keeper_selection_and_recipe(cold: &mut Session, keeper: PhotoId, rest: PhotoId) -> Result<(), String> {
+        cold.execute("library.select", &json!({"ids":[rest],"active":rest})).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 2, 1]))).is_none(), "wrong selected physical member");
+        assert!(cold.offline_keeper_picture(Some((rest, [2, 2, 1]))).is_none(), "Rest Thumb cannot substitute");
+        cold.execute("library.select", &json!({"ids":[keeper],"active":keeper})).map_err(|e| e.to_string())?;
+        let _ = await_keeper(cold, keeper, [2, 3, 1])?;
+        assert!(cold.offline_keeper_picture(None).is_none(), "leaving the route retires the display");
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none());
+        let _ = await_keeper(cold, keeper, [2, 3, 1])?;
+        cold.execute("develop.set", &json!({"ids":[keeper],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none(), "different rendition cannot use the prior kept recipe");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_keeper_cold_display_only_retained_pick_and_refuses_rest_recipe_selection_and_receipt() -> Result<(), String> {
+        let _guard = KEEPER_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("offline-keeper-display");
+        let paths = [dir.join("keeper.jpg"), dir.join("rest.jpg")];
+        fixture(&paths[0], 7);
+        fixture(&paths[1], 23);
+        let lib = dir.join("library");
+        let [keeper, rest] = warm_keeper_and_rest_fixture(&paths, &lib)?;
         for (i, path) in paths.iter().enumerate() {
             std::fs::rename(path, dir.join(format!("offline-{i}.jpg"))).map_err(|e| e.to_string())?;
         }
@@ -1561,71 +1641,11 @@ mod tests {
         assert!(cold.aesthetic_reading(keeper).is_none());
         assert_eq!(probes.load(Ordering::SeqCst), probes_before);
 
-        // An unrelated original going back and gone while we display this exact
-        // Pick cannot invalidate its receipt. The original target's own ABA does.
-        let rest_path = paths[1].to_str().ok_or("rest fixture path")?;
-        let keeper_path = paths[0].to_str().ok_or("keeper fixture path")?;
-        cold.media.availability.found(rest_path);
-        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found back");
-        cold.media.availability.invalidate(rest_path);
-        let _ = cold.media.availability.exists(rest_path);
-        let start = Instant::now();
-        while !cold.media.availability.is_gone(rest_path) {
-            assert!(start.elapsed().as_secs() < 5);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found gone");
-
-        // No frame or picture call between found-back and found-gone: tests
-        // the exact original ABA rather than a visible route interruption.
-        cold.media.availability.found(keeper_path);
-        cold.media.availability.invalidate(keeper_path);
-        let _ = cold.media.availability.exists(keeper_path);
-        let start = Instant::now();
-        while !cold.media.availability.is_gone(keeper_path) {
-            assert!(start.elapsed().as_secs() < 5);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "same exact original ABA retires historical receipt");
-        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "retired request cannot silently follow ABA");
+        assert_keeper_availability_aba(&mut cold, keeper, &paths, owner)?;
         probes_before = probes.load(Ordering::SeqCst);
 
-        // A different display owner retires a prior display even if the target is the same.
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none());
-        let _ = await_keeper(&mut cold, keeper, [2, 1, 1])?;
-        let resources = cold.survey.resources.as_ref().ok_or("cold resources")?;
-        let recipe = key(cold.catalog.photo(keeper).ok_or("keeper")?);
-        let entry = resources.store.get(keeper, recipe).ok_or("actual Reads row")?;
-        resources.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "replacement row retires prior display receipt");
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "the retired request never follows a replacement");
-        let _ = await_keeper(&mut cold, keeper, [3, 1, 1])?;
-        let pack = cold.survey.resources.as_ref().and_then(|r| r.pack.as_ref()).ok_or("cold pack")?;
-        let packed = cache_key(recipe, Kind::Cull);
-        let resident = pack.resident_witness(Kind::Cull, packed).ok_or("current resident")?;
-        let prior = pack.read_exact_resident(&resident).ok_or("derived record")?;
-        // A new pack record at the same key is not the old accepted receipt.
-        // This is only an authored derived-cache mutation, no original read.
-        pack.put(Kind::Cull, packed, (prior.width, prior.height), prior.bytes(), Class::Keep).map_err(|e| e.to_string())?;
-        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "replacement pack retires prior display receipt");
-        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "no relookup on the stale request");
-        let store = &cold.survey.resources.as_ref().ok_or("cold resources")?.store;
-        let mut unknown = (*entry).clone();
-        unknown.source = Source::Unknown;
-        store.put(keeper, unknown).map_err(|e| e.to_string())?;
-        assert!(cold.offline_keeper_picture(Some((keeper, [4, 1, 1]))).is_none(), "unknown source cannot authorize historical display");
-        assert!(cold.survey.keeper_display.flight.is_none(), "no worker for unknown source");
-        cold.survey.resources.as_ref().ok_or("cold resources")?.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
-        cold.execute("library.select", &json!({"ids":[rest],"active":rest})).map_err(|e| e.to_string())?;
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 2, 1]))).is_none(), "wrong selected physical member");
-        assert!(cold.offline_keeper_picture(Some((rest, [2, 2, 1]))).is_none(), "Rest Thumb cannot substitute");
-        cold.execute("library.select", &json!({"ids":[keeper],"active":keeper})).map_err(|e| e.to_string())?;
-        let _ = await_keeper(&mut cold, keeper, [2, 3, 1])?;
-        assert!(cold.offline_keeper_picture(None).is_none(), "leaving the route retires the display");
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none());
-        let _ = await_keeper(&mut cold, keeper, [2, 3, 1])?;
-        cold.execute("develop.set", &json!({"ids":[keeper],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
-        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none(), "different rendition cannot use the prior kept recipe");
+        assert_keeper_receipt_replacements(&mut cold, keeper)?;
+        assert_keeper_selection_and_recipe(&mut cold, keeper, rest)?;
         assert_eq!(cold.survey.decoded, 0);
         assert_eq!(cold.survey.completed, 0);
         assert_eq!(probes.load(Ordering::SeqCst), probes_before);
