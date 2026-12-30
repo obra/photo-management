@@ -594,7 +594,7 @@ fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, commit: &mut 
     // files independent here; a deliberately staged decision can unify them.
     for row in &mut commit.rows {
         row.pick.retain(|key| {
-            if crate::cull_run::divergent_flags(catalog, *key) {
+            if crate::cull_run::mixed_file_marks(catalog, *key) {
                 row.left_out.push(*key);
                 false
             } else {
