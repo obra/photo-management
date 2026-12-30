@@ -24,6 +24,7 @@ pub(super) struct Job {
     pub retired: Arc<AtomicBool>,
     pub target: usize,
     pub thumb_only: bool,
+    pub fresh_aesthetic: bool,
     pub original_edge: usize,
     pub class: Class,
     pub origin: Origin,
@@ -193,9 +194,15 @@ fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
         }
         before = Some(stat);
     }
+    if job.retired.load(Ordering::Acquire) {
+        return Err("survey request retired".into());
+    }
     let mut embedded_fallback = None;
     let direct = if let (true, Some(path)) = (job.jpeg, path) { decode_file(path, target).map(|img| (img, Source::File)) } else { None };
     let direct = direct.or_else(|| {
+        if job.retired.load(Ordering::Acquire) {
+            return None;
+        }
         let (path, loader) = job.embedded.as_ref()?;
         let img = loader(path, target)?;
         if img.width.max(img.height)
@@ -209,6 +216,8 @@ fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
     });
     let (image, source) = if let Some(direct) = direct {
         direct
+    } else if job.retired.load(Ordering::Acquire) {
+        return Err("survey request retired".into());
     } else if let Some(job) = job.render.take() {
         match job.run().rendered {
             Ok(result) => (result.image, Source::Render),
@@ -372,6 +381,16 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
                 evidence = Some(CanonicalEvidence::JpegRoundTrip);
             }
         }
+        if job.fresh_aesthetic
+            && (existing.is_some()
+                || job.store.forgotten(job.id)
+                || !decoded
+                || cull_bytes.is_none()
+                || quality == Quality::StandIn
+                || job.pack.as_ref().is_none_or(|p| p.contains(Kind::Cull, cache_key(job.key, Kind::Cull))))
+        {
+            return Err("fresh aesthetics requires a new canonical pair".into());
+        }
         let thumb = if let Some(pack) = &job.pack { read_pack(pack, Kind::Thumb, cache_key(job.key, Kind::Thumb)) } else { None }
             .unwrap_or_else(|| if cull.width.max(cull.height) > THUMB_EDGE { fit_for_display(&cull, THUMB_EDGE, THUMB_EDGE) } else { cull.clone() });
         let mut error = unavailable;
@@ -407,6 +426,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             }
             let _ = pack.tidy(1 << 20);
         }
+        if job.fresh_aesthetic && (written_cull.is_none() || error.is_some()) {
+            return Err(error.unwrap_or_else(|| "fresh canonical picture was not retained".into()));
+        }
         let need_measure = !job.store.forgotten(job.id) && quality != Quality::StandIn;
         let mut semantic_pair = None;
         let frame = if need_measure
@@ -427,6 +449,9 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         } else {
             None
         };
+        if job.fresh_aesthetic && semantic_pair.is_none() {
+            return Err(error.unwrap_or_else(|| "fresh canonical reading was not retained".into()));
+        }
         // Only fixed target jobs supply a candidate; a full viewport decode
         // and any unavailable/stand-in representation cannot change this score.
         let aesthetic = prepare_aesthetic(&mut job, &cull, measured_source, quality, evidence);
@@ -467,6 +492,7 @@ mod tests {
             retired: Arc::new(AtomicBool::new(false)),
             target: CULL_EDGE,
             thumb_only: false,
+            fresh_aesthetic: false,
             original_edge: 1728,
             class: Class::Run,
             origin: Origin::File { path: path.clone() },
