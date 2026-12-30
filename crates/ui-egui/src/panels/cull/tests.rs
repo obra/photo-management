@@ -2284,3 +2284,56 @@ fn retired_same_host_choice_native_ax_id_cannot_start_new_review() {
     assert_eq!(state["shown"], 8);
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }
+
+#[test]
+fn keep_press_and_deferred_authority_retire_when_mixed_peer_converges() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind, Op, Photo, Source};
+    let (lib, mut app, ids) = nearby_photos("held-keep-mixed-peer", 2);
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpg = app.session.catalog.alloc_photo_id();
+    for (id, name, format, kind) in [(raw, "Mixed.DNG", "DNG", MediaKind::Raw), (jpg, "Mixed.JPG", "JPEG", MediaKind::Image)] {
+        let path = lib.paths()[0].parent().unwrap().join(name);
+        let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, name, format, 64, 48, "2026-01-01T10:00:00.200");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T10:00:00.200".into());
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    app.session.catalog.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+    app.session.catalog.apply(Op::SetRating { id: jpg, rating: 4 }).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpg), Some(raw));
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap();
+    }
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":[ids[0].0,ids[1].0,raw.0,jpg.0]})).unwrap();
+    key(&mut h, "Enter");
+    h.step();
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[0].0}));
+    h.step();
+    h.step();
+    let staged = super::target(&h.app).unwrap();
+    let at = h.app.widgets.iter().find(|(id, _)| id == "cull:keep").unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+    h.app.session.catalog.apply(Op::SetRating { id: jpg, rating: 0 }).unwrap();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.app.cull_view.armed.is_none(), "old held Keep cannot arm newly broadened scope");
+    h.app.session.catalog.apply(Op::SetRating { id: jpg, rating: 4 }).unwrap();
+    h.step();
+    h.step();
+    key(&mut h, "Enter");
+    assert_eq!(h.app.cull_view.armed, Some(staged), "fresh unread Keep arms exact visible scope");
+    h.app.session.catalog.apply(Op::SetRating { id: jpg, rating: 0 }).unwrap();
+    h.step();
+    h.step();
+    assert!(h.app.cull_view.armed.is_none(), "deferred Keep retires on scope change");
+    assert_eq!(super::target(&h.app), Some(staged));
+    for id in [ids[0], ids[1], raw, jpg] {
+        assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
+    }
+}

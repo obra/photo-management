@@ -355,7 +355,11 @@ pub(super) fn dock(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rec
         }
         _ => fallback.to_owned(),
     };
-    let r = button(ui, keep_rect, Control { id: "keep", text: &label, spoken: &name, key: &key, icon: None, face: Face::Primary });
+    let r = ui
+        .push_id(super::keep_widget_key(app), |ui| {
+            button(ui, keep_rect, Control { id: "keep", text: &label, spoken: &name, key: &key, icon: None, face: Face::Primary })
+        })
+        .inner;
     if release_pointer_focus(&r).clicked() {
         commit_return(app);
     }
