@@ -206,5 +206,9 @@ mod schema;
     any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
 ))]
 pub use native::{QualificationTokenizer, QualificationTower};
+#[cfg(all(feature = "anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+mod anonymous;
+#[cfg(all(feature = "anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+pub use anonymous::{AnonymousQualificationTokenizer, AnonymousQualificationWeights};
 #[cfg(test)]
 mod tests;

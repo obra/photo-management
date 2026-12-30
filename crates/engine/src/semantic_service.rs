@@ -28,6 +28,10 @@ use std::{
 ))]
 mod provider;
 
+// Isolated host/mount research; ordinary application builds have no observer.
+#[cfg(test)]
+pub(crate) mod mount_authority;
+
 const MAX_PHYSICAL: usize = 2048;
 const MAX_ROWS: usize = 512;
 const MAX_PILOT_EXPOSURES: usize = 8;
