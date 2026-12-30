@@ -167,6 +167,11 @@ pub struct LightcraftApp {
     pub(crate) contact_sheet: contact_sheet::State,
     /// One deliberately inspected physical member of an exposure in Detail (library, lead, member).
     pub(crate) exposure_inspection: Option<(u64, lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
+    /// Grid-only, inspect-only physical exposure disclosure.
+    pub(crate) exposure_disclosure: Option<panels::grid::ExposureDisclosure>,
+    pub(crate) exposure_disclosure_serial: u64,
+    pub(crate) exposure_disclosure_closing: bool,
+    pub(crate) exposure_disclosure_press: Option<egui::Id>,
     pub services: Services,
     pub renderer: render::Renderer,
     /// One separate display-only historical keeper texture; never a renderer slot.
