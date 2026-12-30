@@ -86,13 +86,20 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
  phase("fixture_marks");
  session.execute("photo.rate",&json!({"ids":[ids[0].0],"rating":4})).unwrap();
  session.execute("photo.flag",&json!({"ids":[ids[1].0],"flag":"pick"})).unwrap();
- assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs after real marks and before detaching originals");
+ // Named mark commands intentionally preserve selection and do not
+ // republish the visible query. Scope capture must refuse stale view
+ // authority, then recover only after an exact published Library view.
+ assert_eq!(session.selection,lightcraft_engine::Selection::new(ids.clone(),Some(ids[0])));
+ assert!(matches!(session.selected_preview_coverage(),Err(e) if e=="Select one to eight visible exposures."));
+ assert_eq!(session.wait_for_view(),2);
+ assert_eq!(session.selection,lightcraft_engine::Selection::new(ids.clone(),Some(ids[0])));
+ assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs after marks and exact Library republish");
  assert_eq!(session.catalog.photo(ids[0]).unwrap().rating,4);
  assert_eq!(session.catalog.photo(ids[1]).unwrap().flag,lightcraft_catalog::Flag::Pick);
  phase("fixture_detach");
  for path in &paths{std::fs::rename(path,path.with_extension("offline")).unwrap();session.media.availability.invalidate(path.to_str().unwrap());assert!(session.media.availability.is_offline(path.to_str().unwrap()));}
  phase("fixture_visible");
- let mut app=LightcraftApp::new(session,Services::default());app.session.set_async_views(false);app.session.visible();app.session.selection=lightcraft_engine::Selection::new(ids.clone(),Some(ids[0]));app.ui.settings.gpu=false;app.ui.view=app.ui.grid();
+ let mut app=LightcraftApp::new(session,Services::default());app.session.set_async_views(false);assert_eq!(app.session.wait_for_view(),2);app.session.selection=lightcraft_engine::Selection::new(ids.clone(),Some(ids[0]));app.ui.settings.gpu=false;app.ui.view=app.ui.grid();
  phase("modal_open");
  app.run("dialog.semanticPreview",json!({})).unwrap();
  phase("scope_coverage");
