@@ -9,6 +9,15 @@ def good():
              image_load_ms=200,image_ms=[400,380],tokenizer_ms=700,text_load_ms=800,text_ms=130)
 
 class AuthoredProbeTests(unittest.TestCase):
+ def test_retained_preview_marker_never_asserts_current_original(self):
+  row=dict(good(),preview_only=True,original_availability_verified=False)
+  marker='semantic_retained_preview_probe '
+  self.assertEqual(parse_native(marker+json.dumps(row),retained_preview=True),row)
+  for field,value in [('preview_only',False),('original_availability_verified',True)]:
+   with self.assertRaises(ValueError):parse_native(marker+json.dumps(dict(row,**{field:value})),retained_preview=True)
+  with self.assertRaises(ValueError):parse_native(marker+json.dumps(row))
+  with self.assertRaises(ValueError):parse_native('semantic_authored_probe '+json.dumps(good()),retained_preview=True)
+
  def test_exact_native_schema_and_original_deadline(self):
   row=good()
   self.assertEqual(parse_native('semantic_authored_probe '+json.dumps(row)+'\n'),row)

@@ -673,9 +673,28 @@ impl Session {
             && self.survey.verdict_job.is_none()
     }
 
-    /// Owner-side no-I/O observation. Only the current exposed physical lead's
-    /// actual newly committed pair can witness a semantic row.
+    /// Live-source semantic witness is still presence-limited. Retained
+    /// preview identity below cannot manufacture a PresenceWitness.
     pub(crate) fn semantic_witness(&self, member: PhotoId) -> Option<crate::semantic_service::Witness> {
+        let photo = self.catalog.photo(member).filter(|p| p.in_library() && !p.is_video())?;
+        let presence = self.media.availability.semantic_presence(photo.library_file()?)?;
+        let cache = self.semantic_retained_preview_witness(member)?;
+        Some(crate::semantic_service::Witness::new(crate::semantic_service::WitnessInputs {
+            member: cache.member,
+            recipe: cache.recipe,
+            pack: cache.pack,
+            store: cache.store,
+            resident: cache.resident,
+            entry: cache.entry,
+            reads_epoch: cache.reads_epoch,
+            presence,
+        }))
+    }
+
+    /// Owner-side no-I/O observation of the actual retained ordinary-worker
+    /// pair. No source lookup or presence/online assertion; no cold legacy
+    /// independently persisted pair reconstruction. Historical previews only.
+    pub(crate) fn semantic_retained_preview_witness(&self, member: PhotoId) -> Option<crate::semantic_service::RetainedPreviewWitness> {
         if self.survey.retired.load(Ordering::Acquire)
             || !self.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.library_identity))
             || self.catalog.shown_for(member) != member
@@ -683,7 +702,6 @@ impl Session {
             return None;
         }
         let photo = self.catalog.photo(member).filter(|p| p.in_library() && !p.is_video())?;
-        let presence = self.media.availability.semantic_presence(photo.library_file()?)?;
         let recipe = key(photo);
         let resources = self.survey.resources.as_ref()?;
         let pack = resources.pack.as_ref()?;
@@ -704,7 +722,7 @@ impl Session {
             return None;
         }
         let reads_epoch = resources.store.semantic_epoch()?;
-        Some(crate::semantic_service::Witness::new(crate::semantic_service::WitnessInputs {
+        Some(crate::semantic_service::RetainedPreviewWitness {
             member,
             recipe,
             pack: pack.clone(),
@@ -712,8 +730,7 @@ impl Session {
             resident,
             entry,
             reads_epoch,
-            presence,
-        }))
+        })
     }
 
     /// The existing People worker owns region/embedding persistence; survey only lends
@@ -1292,6 +1309,82 @@ mod tests {
         })();
         // This directory consists solely of the authored scratch catalog and
         // JPEGs; cleanup is independent of the success of the model run.
+        std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
+        result
+    }
+
+    // Supported native capability, without claiming a mount or current
+    // original. Real ordinary worker creates canonical preview receipts;
+    // authored originals are then physically moved out of their paths.
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    fn retained_preview_fixture(dir: &Path) -> Result<(Session, [PhotoId; 2]), String> {
+        let paths = [dir.join("a.jpg"), dir.join("b.jpg")];
+        for (path, p) in paths.iter().zip([[255, 0, 0, 255], [0, 127, 255, 255]]) {
+            let image = lightcraft_raster::Rgba8 { width: 224, height: 224, data: vec![p; 224 * 224] };
+            std::fs::write(path, lightcraft_preview::encode_jpeg(&image).ok_or("authored JPEG")?).map_err(|_| "authored write refused")?;
+        }
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("library"), false).map_err(|_| "fixture catalog refused")?;
+        s.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|_| "fixture import refused")?;
+        let members = paths
+            .iter()
+            .map(|p| s.catalog.photos().find(|photo| photo.library_file() == p.to_str()).map(|photo| photo.id).ok_or("fixture member"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let members: [PhotoId; 2] = members.try_into().map_err(|_| "fixture count")?;
+        s.survey_scan(Some(members.to_vec()), false).map_err(|_| "fixture scan refused")?;
+        s.survey_prioritize(&members, &[]);
+        finish(&mut s);
+        s.visible();
+        s.selection = crate::Selection::new(members.to_vec(), Some(members[0]));
+        assert_eq!(s.survey.decoded, 2);
+        assert!(members.iter().all(|&id| s.semantic_retained_preview_witness(id).is_some()));
+        for path in &paths {
+            std::fs::rename(path, path.with_extension("offline")).map_err(|_| "fixture detach refused")?;
+            s.media.availability.invalidate(path.to_str().ok_or("fixture path")?);
+        }
+        assert!(members.iter().all(|&id| s.semantic_witness(id).is_none()));
+        Ok((s, members))
+    }
+
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
+    fn semantic_retained_preview_offline_scope_and_cancel() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("semantic-retained-preview-offline");
+        let result = (|| {
+            let (mut s, members) = retained_preview_fixture(&dir)?;
+            crate::semantic_service::retained_preview_search::model_free_lifecycle(&s, members)?;
+            assert_eq!(s.survey.decoded, 2, "preview search must not schedule original reads");
+            s.survey_forget(members[1]).map_err(|_| "fixture forget refused")?;
+            assert!(s.semantic_retained_preview_witness(members[1]).is_none());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
+        result
+    }
+
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
+    #[ignore = "explicit supervised pinned-model retained-preview-only test"]
+    fn semantic_authored_retained_preview_real_retrieval() -> Result<(), String> {
+        let source = crate::semantic_service::authored_probe::ResearchSource::open_from_supervised_stage()?;
+        let dir = crate::tests_xmp::temp_dir("semantic-authored-retained-preview");
+        let result = (|| {
+            let (s, members) = retained_preview_fixture(&dir)?;
+            s.semantic_test_retained_preview_retrieval(members, source)?;
+            assert_eq!(s.survey.decoded, 2);
+            assert!(members.iter().all(|&id| s.semantic_witness(id).is_none()));
+            assert!(!lightcraft_semantic::production_available());
+            Ok(())
+        })();
         std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
         result
     }

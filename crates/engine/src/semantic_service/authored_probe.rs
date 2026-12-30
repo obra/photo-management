@@ -384,7 +384,104 @@ impl RootedOwner {
     }
 }
 
+/// Real native math for historical preview-only test. The staged source is
+/// the reviewed runner's same-run research input, not a product installation.
+struct RetainedResearchMath<'a> {
+    source: &'a ResearchSource,
+    members: [PhotoId; 2],
+    image: Option<QualificationTower>,
+    sizes: [[usize; 2]; 2],
+    image_load_ms: u64,
+    image_ms: [u64; 2],
+    tokenizer_ms: u64,
+    text_load_ms: u64,
+    text_ms: u64,
+}
+
+impl super::retained_preview_search::PreviewMath for RetainedResearchMath<'_> {
+    fn image(&mut self, member: PhotoId, input: &super::retained_preview_search::PreviewInput) -> Result<[f32; DIM], Refusal> {
+        let slot = self.members.iter().position(|&id| id == member).ok_or(Refusal::OutsideScope)?;
+        if input.size != [224, 224] {
+            return Err(Refusal::NoWitness);
+        }
+        if self.image.is_none() {
+            let start = Instant::now();
+            let budget = admission().map_err(|_| Refusal::Capacity)?;
+            self.image = Some(self.source.load_tower(Tower::Image, budget).map_err(|_| Refusal::BadVector)?);
+            self.image_load_ms = ms(start.elapsed());
+        }
+        let start = Instant::now();
+        let native = self.image.as_ref().ok_or(Refusal::Inactive)?;
+        self.source.write_private(if slot == 0 { "red.rgb" } else { "blue.rgb" }, &input.rgb).map_err(|_| Refusal::NoWitness)?;
+        self.sizes[slot] = input.size;
+        let embedding = native.image_embedding(&input.image).map_err(|_| Refusal::BadVector)?;
+        self.image_ms[slot] = ms(start.elapsed());
+        Ok(*embedding.values())
+    }
+
+    fn text(&mut self, query: &str) -> Result<[f32; DIM], Refusal> {
+        drop(self.image.take());
+        let start = Instant::now();
+        let tokens = self.source.prepare_query(query).map_err(|_| Refusal::BadQuery)?;
+        self.tokenizer_ms = ms(start.elapsed());
+        let start = Instant::now();
+        let budget = admission().map_err(|_| Refusal::Capacity)?;
+        let text = self.source.load_tower(Tower::Text, budget).map_err(|_| Refusal::BadVector)?;
+        self.text_load_ms = ms(start.elapsed());
+        let start = Instant::now();
+        let value = text.text_embedding(&tokens).map_err(|_| Refusal::BadVector)?;
+        self.text_ms = ms(start.elapsed());
+        Ok(*value.values())
+    }
+}
+
 impl Session {
+    /// Separate report marker. Never asserted to be original-source rank.
+    pub(crate) fn semantic_test_retained_preview_retrieval(&self, members: [PhotoId; 2], source: ResearchSource) -> Result<(), String> {
+        use super::retained_preview_search::{DISPLAY_SCOPE, rank_previews};
+        let mut math = RetainedResearchMath {
+            source: &source,
+            members,
+            image: None,
+            sizes: [[0; 2]; 2],
+            image_load_ms: 0,
+            image_ms: [0; 2],
+            tokenizer_ms: 0,
+            text_load_ms: 0,
+            text_ms: 0,
+        };
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let start = Instant::now();
+        let answer = rank_previews(self, true, QUERY, &cancelled, &mut math).map_err(refused)?;
+        assert_eq!(answer.display_scope, DISPLAY_SCOPE);
+        assert_eq!(answer.eligible, 2);
+        assert_eq!(answer.hits.len(), 2);
+        let mut scores = [0.; 2];
+        let mut rank_slots = [0usize; 2];
+        for (slot, (id, score)) in answer.hits.into_iter().enumerate() {
+            let idx = members.iter().position(|&member| member == id).ok_or("preview result outside selection")?;
+            rank_slots[slot] = idx;
+            scores[idx] = score;
+        }
+        source.write_private("sizes.json", &serde_json::to_vec(&math.sizes).map_err(|_| "preview sizes refused")?)?;
+        let elapsed_ms = ms(start.elapsed());
+        if elapsed_ms >= 15_000 {
+            return Err("preview search deadline refused".into());
+        }
+        println!(
+            "\nsemantic_retained_preview_probe {}",
+            serde_json::json!({
+                "schema": 1, "eligible": 2, "covered": 2, "unsearchable": 0,
+                "rank_slots": rank_slots, "scores": scores, "initial_ms": 15_000,
+                "elapsed_ms": elapsed_ms, "remaining_ms": 15_000 - elapsed_ms,
+                "image_load_ms": math.image_load_ms, "image_ms": math.image_ms,
+                "tokenizer_ms": math.tokenizer_ms, "text_load_ms": math.text_load_ms, "text_ms": math.text_ms,
+                "preview_only": true, "original_availability_verified": false
+            })
+        );
+        Ok(())
+    }
+
     pub(crate) fn semantic_test_real_authored_retrieval(&mut self, members: [PhotoId; 2], source: ResearchSource) -> Result<(), String> {
         self.visible();
         self.selection = crate::Selection::new(members.to_vec(), Some(members[0]));

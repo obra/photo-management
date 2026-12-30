@@ -16,6 +16,8 @@ TEST='survey::native::tests::semantic_authored_two_jpeg_real_retrieval'
 ROOTED_TEST='survey::native::tests::semantic_authored_two_rooted_jpeg_real_retrieval'
 ANONYMOUS_TEST='survey::native::tests::semantic_authored_two_rooted_jpeg_anonymous_stage_copy_retrieval'
 ANONYMOUS_SCOPE='rooted-authored-anonymous-stage-copy-research-only'
+RETAINED_TEST='survey::native::tests::semantic_authored_retained_preview_real_retrieval'
+RETAINED_SCOPE='retained-preview-only-authored-controlled-research'
 STAGE_COPY_BYTES=1_500_800_904+34_363_039
 STAGE_COPY_MS_LIMIT=90_000
 KEYS={'schema','eligible','covered','unsearchable','rank_slots','scores',
@@ -34,16 +36,20 @@ def no_duplicates(pairs):
 def scores_ok(s):
  return type(s) is list and len(s)==2 and all(type(v) in (int,float) and math.isfinite(v) and -1.000001<=v<=1.000001 for v in s)
 
-def parse_native(raw,anonymous_stage_copy=False):
+def parse_native(raw,anonymous_stage_copy=False,retained_preview=False):
  if len(raw)>4*1024**2:raise ValueError('native log bound')
- linked,anonymous='semantic_authored_probe ','semantic_authored_anonymous_stage_copy '
- marker,other=(anonymous,linked) if anonymous_stage_copy else (linked,anonymous)
+ linked,anonymous,retained='semantic_authored_probe ','semantic_authored_anonymous_stage_copy ','semantic_retained_preview_probe '
+ if anonymous_stage_copy and retained_preview:raise ValueError('distinct research modes required')
+ marker=retained if retained_preview else anonymous if anonymous_stage_copy else linked
+ others={linked,anonymous,retained}-{marker}
  lines=raw.splitlines()
  matches=[line[len(marker):] for line in lines if line.startswith(marker)]
- if any(line.startswith(other) for line in lines) or len(matches)!=1 or len(matches[0])>4096:raise ValueError('exact bounded native record required')
+ if any(line.startswith(other) for line in lines for other in others) or len(matches)!=1 or len(matches[0])>4096:raise ValueError('exact bounded native record required')
  r=json.loads(matches[0],object_pairs_hook=no_duplicates)
  expected=KEYS|{'stage_copy_ms','stage_copy_bytes'} if anonymous_stage_copy else KEYS
+ if retained_preview:expected=KEYS|{'preview_only','original_availability_verified'}
  if type(r) is not dict or set(r)!=expected:raise ValueError('native scalar schema')
+ if retained_preview and (r['preview_only'] is not True or r['original_availability_verified'] is not False):raise ValueError('historical preview scope must not assert source availability')
  if anonymous_stage_copy and (type(r['stage_copy_bytes']) is not int or r['stage_copy_bytes']!=STAGE_COPY_BYTES
     or type(r['stage_copy_ms']) is not int or not 0<=r['stage_copy_ms']<STAGE_COPY_MS_LIMIT):
   raise ValueError('anonymous stage copy bound')
@@ -113,7 +119,8 @@ def private_directory(path):
  s=path.lstat()
  if not stat.S_ISDIR(s.st_mode) or s.st_mode&0o077 or s.st_uid!=os.geteuid():raise ValueError('private supervisor staging required')
 
-def supervise(work,platform,binary,paired_report,rooted=False,anonymous_stage_copy=False):
+def supervise(work,platform,binary,paired_report,rooted=False,anonymous_stage_copy=False,retained_preview=False):
+ if retained_preview and (rooted or anonymous_stage_copy):raise ValueError('retained preview mode cannot assert current source')
  if anonymous_stage_copy and not rooted:raise ValueError('anonymous stage copy requires the rooted scope')
  if rooted and platform!='linux-x86_64':raise ValueError('rooted authored research is Linux x86-64 only')
  if not anonymous_stage_copy and 'TESTSTRIP_SEMANTIC_ANONYMOUS_STAGE_COPY' in os.environ:raise ValueError('anonymous stage copy requires exact dispatch')
@@ -142,7 +149,7 @@ def supervise(work,platform,binary,paired_report,rooted=False,anonymous_stage_co
                    HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',
                    RAYON_NUM_THREADS='2',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1')
  if anonymous_stage_copy:os.environ['TESTSTRIP_SEMANTIC_ANONYMOUS_STAGE_COPY']='1'
- scope=ANONYMOUS_SCOPE if anonymous_stage_copy else ('rooted-authored-controlled-research-only' if rooted else 'authored-controlled-research-only')
+ scope=RETAINED_SCOPE if retained_preview else ANONYMOUS_SCOPE if anonymous_stage_copy else ('rooted-authored-controlled-research-only' if rooted else 'authored-controlled-research-only')
  report={'schema':1,'scope':scope,'platform':platform,'source_revision':REVISION,'status':'failed'}
  def stage(name,cmd,cap,seconds):
   result=run_stage(name,mac_stage_command(cmd) if platform=='macos-arm64' else cmd,work,cap,seconds)
@@ -151,11 +158,11 @@ def supervise(work,platform,binary,paired_report,rooted=False,anonymous_stage_co
  try:
   # The native trial is single-process/synchronous research, not deployed
   # worker admission. Cap process-tree RSS at the 2 GiB nominal reservation.
-  native_test=ANONYMOUS_TEST if anonymous_stage_copy else (ROOTED_TEST if rooted else TEST)
+  native_test=RETAINED_TEST if retained_preview else ANONYMOUS_TEST if anonymous_stage_copy else (ROOTED_TEST if rooted else TEST)
   stage('authored-native',[str(binary),native_test,'--exact','--ignored','--nocapture','--test-threads=1'],2*GIB,180)
   log=work/'authored-native.log'
   if log.stat().st_size>4*1024**2:raise ValueError('authored native log bound')
-  native=parse_native(log.read_text(encoding='utf8'),anonymous_stage_copy)
+  native=parse_native(log.read_text(encoding='utf8'),anonymous_stage_copy,retained_preview)
   report['native']=native
   stage('authored-reference',[sys.executable,str(Path(__file__).resolve()),'reference','--work',str(work)],budget(platform),900)
   oracle=bounded_json(work/'authored-reference.json')
@@ -172,7 +179,7 @@ def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('mode',choices=['supervise','reference']);p.add_argument('--work',required=True,type=Path)
  p.add_argument('--platform',choices=['linux-x86_64','macos-arm64']);p.add_argument('--binary',type=Path);p.add_argument('--paired-report',type=Path)
- p.add_argument('--rooted',action='store_true');p.add_argument('--anonymous-stage-copy',action='store_true')
+ p.add_argument('--rooted',action='store_true');p.add_argument('--anonymous-stage-copy',action='store_true');p.add_argument('--retained-previews',action='store_true')
  a=p.parse_args()
  try:
   if not a.work.is_absolute():raise ValueError('owned absolute work required')
@@ -182,7 +189,7 @@ def main():
    assert_offline(native)
    reference_stage(a.work);return 0
   if a.platform is None or a.binary is None or a.paired_report is None:raise ValueError('missing explicit arguments')
-  return 0 if supervise(a.work,a.platform,a.binary,a.paired_report,a.rooted,a.anonymous_stage_copy) else 1
+  return 0 if supervise(a.work,a.platform,a.binary,a.paired_report,a.rooted,a.anonymous_stage_copy,a.retained_previews) else 1
  except Exception as e:
   print('authored research refused:',type(e).__name__,flush=True)
   return 1
