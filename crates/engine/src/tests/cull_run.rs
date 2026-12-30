@@ -3062,7 +3062,7 @@ fn hdr_refresh_and_cold_case(rating_only: bool) {
     hdr_mixed_apply_fresh(&mut s, ids, rating_only);
     assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::Reject]);
     check_pair(&s);
-    hdr_mixed_finish_history(s, &*dir, ids, rating_only, check_pair);
+    hdr_mixed_finish_history(s, &dir, ids, rating_only, check_pair);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
