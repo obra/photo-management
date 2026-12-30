@@ -1141,9 +1141,8 @@ mod tests {
                 let off = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "cull:board:apply:0").unwrap().1;
                 assert_eq!(off, rect, "style does not resize the disabled hit target");
                 if let Some(update) = &view.accesskit {
-                    disabled_spoken |= update.nodes.iter().any(|(_, node)| {
-                        node.role() == Role::Button && node.label() == Some(full) && node.is_disabled()
-                    });
+                    disabled_spoken |=
+                        update.nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some(full) && node.is_disabled());
                 }
             }
             assert!(disabled_spoken, "same real row control still signals disabled");

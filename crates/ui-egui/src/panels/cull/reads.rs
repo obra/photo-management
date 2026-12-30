@@ -793,19 +793,22 @@ mod tests {
                 for i in 0..3 {
                     view.run(HeadlessView::raw_input(vec2(width, 220.0), 1.0, i as f64, vec![]), draw);
                     if let Some(update) = &view.accesskit {
-                        spoken |= update.nodes.iter().any(|(_, n)| {
-                            n.label().or(n.value()).is_some_and(|s| s.contains(full) && (!early || s.contains(words::EARLY)))
-                        });
+                        spoken |= update
+                            .nodes
+                            .iter()
+                            .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(full) && (!early || s.contains(words::EARLY))));
                     }
                     assert!(!view.painted_text().iter().any(|text| text.contains(full)), "idle long explanation");
                 }
                 assert!(spoken, "the full reason and early-read qualifier must remain accessible");
-                let heading = view.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.job.text == title && !t.galley.elided => {
-                        Some((t.visual_bounding_rect(), shape.clip_rect))
-                    }
-                    _ => None,
-                }).expect("short actual headline painted without elision");
+                let heading = view
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == title && !t.galley.elided => Some((t.visual_bounding_rect(), shape.clip_rect)),
+                        _ => None,
+                    })
+                    .expect("short actual headline painted without elision");
                 assert!(heading.1.contains_rect(heading.0) && heading.0.right() <= width, "{heading:?}");
                 let targets = crate::widgets::take_registry(&view.ctx);
                 let first = targets.iter().find(|(id, _)| id == "cull:meter:focus").unwrap().1;
@@ -860,7 +863,13 @@ mod tests {
             assert_eq!(verdict_heading(&snap, &v, clear_best(&v)), title, "{reason:?}");
             assert!(verdict_detail(&v, Some(&frame), Some(0)).contains(&words::verdict(&v).to_string()));
         }
-        let clear = Verdict { best: Best::Clear(0), reason: Reason::Sharper { percent: Some(20), over: 2 }, frames: vec![frame; 3], people: vec![], early: true };
+        let clear = Verdict {
+            best: Best::Clear(0),
+            reason: Reason::Sharper { percent: Some(20), over: 2 },
+            frames: vec![frame; 3],
+            people: vec![],
+            early: true,
+        };
         assert_eq!(verdict_heading(&snap, &clear, clear_best(&clear)), "Best · Frame 1 · Early");
         let mut hidden = snap.clone();
         hidden.frames.retain(|f| f.index != 0);
