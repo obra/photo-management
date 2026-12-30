@@ -3,7 +3,7 @@
 //! Both files stay photos of the library, with ids of their own. The raw leads, and the other one is its *companion*:
 //! no list shows it, no count counts it, and what a search asks of a file ("JPEG", a file's extension) it may find on
 //! either. Two files are a pair when they are in one folder under one name but for the extension, in any case, and what
-//! their camera wrote doesn't tell them apart: the capture time, the camera and the shape of the frame agree wherever
+//! their camera wrote doesn't tell them apart: the capture time (including known recorded subseconds), the camera and the shape of the frame agree wherever
 //! both files say. So a JPEG that was cropped or made another day is a photo of its own, and so is every file that is no
 //! JPEG or HEIF. A name that two raws have pairs nothing, as there is no saying which of them leads, and no raw is ever
 //! hidden. Photos in Recently Deleted are never paired: what is about to go for good is all shown.
@@ -174,7 +174,13 @@ impl Columns {
 
     fn agree(&self, a: &Row, b: &Row) -> bool {
         let time = |r: &Row| if r.facts.bits & facts::bit::CLOCK_UNTRUSTED != 0 { 0 } else { r.captured };
-        same_time(time(a), time(b)) && same_shape(a.facts.bits, b.facts.bits) && self.same_camera(a, b)
+        let (a_time, b_time) = (time(a), time(b));
+        let precise = |r: &Row| r.facts.bits & facts::bit::KNOWN_SUBSECOND != 0;
+        // The derived flag requires RecordedMetadata and a valid canonical fraction.
+        // TimeKey preserves seven fractional digits. Missing fractions still count as unknown;
+        // explicit .000 is evidence, not the same thing as missing subseconds.
+        let fractions_agree = !precise(a) || !precise(b) || a_time == b_time;
+        same_time(a_time, b_time) && fractions_agree && same_shape(a.facts.bits, b.facts.bits) && self.same_camera(a, b)
     }
 
     fn same_camera(&self, a: &Row, b: &Row) -> bool {
