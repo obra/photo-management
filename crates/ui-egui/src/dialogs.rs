@@ -911,6 +911,9 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         app.renderer.forget_imports();
         app.review_listed = None;
     }
+    if matches!(at_start, Dialog::Settings { .. }) && (close || dlg != *at_start) {
+        crate::panels::settings::models::retire_local_if_pending(app);
+    }
     app.ui.dialog = if close { None } else { Some(dlg) };
 }
 

@@ -31,6 +31,7 @@ pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
 mod map;
+pub(crate) mod models;
 mod performance;
 mod slideshow;
 mod widgets;
@@ -64,13 +65,26 @@ pub const TABS: &[(&str, &str)] = &[
     ("interface", "Interface"),
     ("slideshow", "Slideshow"),
     ("map", "Map"),
+    ("models", "AI Models"),
+    ("agents", "AI Agents"),
+];
+
+pub(crate) const MODEL_DETAILS: &[(&str, &str)] = &[
     ("faces", "Faces"),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ("aesthetics", "Aesthetics"),
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
-    ("agents", "AI Agents"),
 ];
+pub(crate) fn known_tab(tab: &str) -> bool {
+    TABS.iter().chain(MODEL_DETAILS).any(|(id, _)| *id == tab)
+}
+fn model_detail(tab: &str) -> bool {
+    MODEL_DETAILS.iter().any(|(id, _)| *id == tab)
+}
+fn canonical_tab(tab: &str) -> &str {
+    if model_detail(tab) { "models" } else { tab }
+}
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
 const CACHE_SIZES: [u32; 8] = [512, 1024, 2048, 4096, 8192, 51_200, 204_800, 0];
@@ -87,6 +101,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "interface" => interface_tab(app, ui, &t),
         "slideshow" => slideshow_tab(app, ui, &t, true),
         "map" => map_tab(app, ui, &t),
+        "models" => {
+            let _ = models::draw(app, ui, &t);
+        }
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         "aesthetics" => crate::panels::aesthetics::settings_tab(app, ui, &t),
@@ -139,6 +156,18 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     // The page drawn is the one that was open when the frame began: a tab clicked now opens on
     // the next frame, so a text box on the page being left is drawn once more and saves what was
     // typed in it (the click took the focus from it).
+    if tab == "models"
+        && controls::live(ui)
+        && ui.is_enabled()
+        && !ui.ctx().will_discard()
+        && let Some(group) = app.ai_models_ui.focus.take()
+    {
+        ui.ctx().data_mut(|d| {
+            d.remove::<Filter>(egui::Id::unique("settings-filter"));
+            d.insert_temp(egui::Id::unique(GOTO), ("models", group.to_owned()));
+        });
+        models::clear_review(ui.ctx());
+    }
     let shown = tab.clone();
     // The filter, above the tabs it looks through. What is typed is kept from one frame of the
     // window to the next only: Settings opened again starts with it empty.
@@ -194,8 +223,14 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap.inline, gap.row);
         for (id, label) in TABS {
-            if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, shown == *id && !filtering).clicked() {
+            if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, canonical_tab(&shown) == *id && !filtering).clicked() {
+                if *id != "models" || shown != "models" {
+                    models::retire_local_if_pending(app);
+                    app.ai_models_settings_epoch = app.ai_models_settings_epoch.wrapping_add(1);
+                    models::clear_review(ui.ctx());
+                }
                 *tab = id.to_string();
+                app.ai_models_ui.dirty = true;
                 ui.ctx().request_repaint();
                 // (a tab opened is its page asked for: the filter gives way)
                 filter.text.clear();
@@ -205,6 +240,10 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     ui.separator();
     // With something typed, the page gives way to the sections found, of whatever tab.
     let words = filter.text.trim().to_lowercase();
+    if !words.is_empty() && controls::live(ui) && !ui.ctx().will_discard() {
+        models::retire_local_if_pending(app);
+        models::clear_review(ui.ctx());
+    }
     let now = ui.input(|i| i.time);
     let found = (!words.is_empty()).then(|| filter.found(app, &words, now));
     let mut goto = None;
@@ -230,48 +269,80 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             pinned = true;
         }
     }
-    let mut page = |ui: &mut egui::Ui| match &found {
-        Some(found) => goto = results(ui, found, &words, open_first, to_first),
-        None => {
-            // (a section chosen that starts its tab, with no heading of its own: the page goes to its top)
-            if ui
-                .data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO)))
-                .is_some_and(|(to, section)| to == tab.as_str() && section.is_empty())
-            {
-                ui.scroll_to_cursor(Some(egui::Align::TOP));
-            }
-            if pinned {
-                slideshow_tab(app, ui, &Tokens::get(ui.ctx()), false);
-            } else {
-                body(app, ui, shown.as_str());
-            }
-            // (what the page took: wider than the room for it would mean a control is cut off)
-            register(ui, "settings:page", ui.min_rect());
-        }
-    };
-    if room < PAGE_MIN_HEIGHT {
-        page(ui);
+    let mut model_action = None;
+    let pin_models = shown == "models" && found.is_none() && height >= 260.0 && ui.available_width() >= 360.0;
+    if pin_models {
+        model_action = models::draw_pinned(app, ui, &Tokens::get(ui.ctx()), height);
     } else {
-        // A page that goes on below shows its scroll handle all the time: without it, a page a
-        // line or two too long looks cut off, not scrollable.
-        ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
-        let salt = if found.is_some() { "found" } else { shown.as_str() };
-        let area = egui::ScrollArea::vertical()
-            .id_salt(("settings-page", salt))
-            .max_height(height)
-            .min_scrolled_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(gap.tight);
-                page(ui);
-            });
-        register(ui, "settings:pageRoom", area.inner_rect);
+        let mut page = |ui: &mut egui::Ui| match &found {
+            Some(found) => goto = results(ui, found, &words, open_first, to_first),
+            None => {
+                // (a section chosen that starts its tab, with no heading of its own: the page goes to its top)
+                if ui
+                    .data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO)))
+                    .is_some_and(|(to, section)| to == tab.as_str() && section.is_empty())
+                {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+                if pinned {
+                    slideshow_tab(app, ui, &Tokens::get(ui.ctx()), false);
+                } else if shown == "models" {
+                    model_action = models::draw(app, ui, &Tokens::get(ui.ctx()));
+                } else {
+                    if model_detail(&shown) && controls::button(ui, "settingsModelsBack", "Back to AI Models", true) && !ui.ctx().will_discard() {
+                        models::retire_local_if_pending(app);
+                        app.ai_models_settings_epoch = app.ai_models_settings_epoch.wrapping_add(1);
+                        *tab = "models".into();
+                        app.ai_models_ui.dirty = true;
+                        models::clear_review(ui.ctx());
+                        ui.ctx().request_repaint();
+                    }
+                    body(app, ui, shown.as_str());
+                }
+                // (what the page took: wider than the room for it would mean a control is cut off)
+                register(ui, "settings:page", ui.min_rect());
+            }
+        };
+        if room < PAGE_MIN_HEIGHT {
+            page(ui);
+        } else {
+            // A page that goes on below shows its scroll handle all the time: without it, a page a
+            // line or two too long looks cut off, not scrollable.
+            ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
+            let salt = if found.is_some() { "found" } else { shown.as_str() };
+            let area = egui::ScrollArea::vertical()
+                .id_salt(("settings-page", salt))
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(gap.tight);
+                    page(ui);
+                });
+            register(ui, "settings:pageRoom", area.inner_rect);
+        }
+    }
+    if let Some(action) = model_action {
+        if *tab == "models"
+            && matches!(&app.ui.dialog,Some(crate::state::Dialog::Settings{tab}) if tab=="models")
+            && ui.is_enabled()
+            && !ui.ctx().will_discard()
+            && !reading_for_filter(ui.ctx())
+        {
+            models::dispatch(app, ui.ctx(), tab, action);
+        } else {
+            models::clear_review(ui.ctx());
+        }
     }
     // A section chosen from what was found: its tab opens (on the next frame, as a clicked tab
     // does), the filter is emptied, and the section's heading is scrolled to when it is drawn.
     let goto_id = egui::Id::unique(GOTO);
     if let Some((to, section)) = goto {
+        models::retire_local_if_pending(app);
+        app.ai_models_settings_epoch = app.ai_models_settings_epoch.wrapping_add(1);
         *tab = to.to_string();
+        app.ai_models_ui.dirty = true;
+        models::clear_review(ui.ctx());
         filter.text.clear();
         ui.data_mut(|d| d.insert_temp(goto_id, (to, section)));
         ui.ctx().request_repaint();
@@ -329,7 +400,7 @@ impl Filter {
 impl Section {
     /// The name of the section's tab, in the language shown.
     fn tab_name(&self) -> &'static str {
-        TABS.iter().find(|(id, _)| *id == self.tab).map_or("", |(_, label)| crate::i18n::tr(label))
+        TABS.iter().chain(MODEL_DETAILS).find(|(id, _)| *id == self.tab).map_or("", |(_, label)| crate::i18n::tr(label))
     }
 
     /// Whether the section, with the name of its tab, has every word of `words` (lower case).
@@ -382,7 +453,7 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
     // (tall enough that no page is cut off: what is outside the screen is not drawn)
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(PAGE_SIZE.x + 32.0, 20_000.0));
     let mut all = Vec::new();
-    for (tab, _) in TABS {
+    for (tab, _) in TABS.iter().chain(MODEL_DETAILS) {
         // (on the window's clock: what a page remembers with the time it asked is not left stamped
         // with another)
         let input = egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() };

@@ -3162,48 +3162,41 @@ fn ai_masks_without_the_model_offer_the_download() {
         assert_eq!(h.app.ui.dialog, None);
         return;
     }
-    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("object".into(), "new".into())), error: None }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    h.step();
+    h.settle(T);
     assert!(!h.app.session.segmenter.download_status().running, "nothing downloads without a yes");
     if h.app.session.segmenter.mirrors().is_empty() {
-        // no location configured in this build: no Download button (only Close), and an agent
-        // confirming anyway gets the reason; the dialog stays
-        h.step();
-        // …but a way to install it by hand: the guide, and the model folder (created on demand)
-        assert!(h.app.widgets.iter().any(|(id, _)| id == "link:samHelp"), "no installation guide link");
+        assert!(!h.app.widgets.iter().any(|(id, _)| id == "button:modelsReviewSam"));
+        assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
         let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let log = shown.clone();
         h.app.services.open_with = Some(Box::new(move |p: &str, editor: &str| {
-            assert_eq!(editor, "", "open the model directory with the default application");
+            assert_eq!(editor, "");
             log.lock().unwrap().push(p.to_string());
             Ok(())
         }));
         h.step();
-        let r = h.request("ui.clickWidget", json!({"id": "button:samFolder"}), T);
+        h.settle(T);
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "link:samHelp"));
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "link:samLicense"));
+        let r = h.request("ui.clickWidget", json!({"id":"button:samFolder"}), T);
         assert_eq!(r["ok"], true, "{r}");
-        assert!(dir.is_dir(), "the model folder is created to be shown");
+        assert!(dir.is_dir());
         assert_eq!(*shown.lock().unwrap(), vec![dir.to_string_lossy().to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
-        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
-        assert_eq!(r["ok"], false, "{r}");
-        let r = h.request("ui.dialog.confirm", json!({}), T);
-        assert_eq!(r["ok"], false, "{r}");
-        assert!(r["error"].as_str().unwrap_or_default().contains("LIGHTCRAFT_SAM3_MIRRORS"), "{r}");
-        assert!(matches!(h.app.ui.dialog, Some(Dialog::SamModel { .. })), "stays open");
     } else {
-        // with a mirror: Download starts it in the background (here it fails: nothing listens)
-        let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
-        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "button:modelsReviewSam"));
+        assert!(!h.app.session.segmenter.download_status().running);
     }
-    // (a frame with the message laid out, so the buttons are where they are drawn)
+    let r = h.request("ui.key", json!({"key":"Escape"}), T);
+    assert_eq!(r["ok"], true);
     h.step();
-    h.step();
-    let r = h.request("ui.clickWidget", json!({"id": "button:dialogCancel"}), T);
-    assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.dialog, None);
     // Describe asks too
     let r = h.request("ui.clickWidget", json!({"id": "maskNew:prompt"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(h.app.ui.dialog, Some(Dialog::SamModel { then: Some(("prompt".into(), "new".into())), error: None }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
     assert_eq!(h.app.ui.describe, None);
     // a click command from an agent gets the not-installed error at once, and the app offers the model
     let e = h.app.run("mask.add", json!({"kind": "prompt", "text": "sky"})).unwrap_err();

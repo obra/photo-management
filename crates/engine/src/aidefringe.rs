@@ -712,6 +712,11 @@ pub enum PhotoState {
 }
 
 impl Session {
+    /// Last presence observed by the existing defringe status refresh. No new file read.
+    pub(crate) fn aidefringe_inventory_present(&self) -> Option<bool> {
+        self.aidefringe.seen.map(|_| self.aidefringe.installed.is_some())
+    }
+
     /// Where the defringe model is installed.
     pub fn aidefringe_models_dir(&self) -> Option<PathBuf> {
         self.aidefringe.models_dir.clone().or_else(models_dir)

@@ -180,6 +180,7 @@ impl LightcraftApp {
         panels::library_problem::import_waiting(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
+        crate::panels::settings::models::retire_stale(self);
         tasks::poll(self, ctx);
         // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
@@ -193,6 +194,10 @@ impl LightcraftApp {
         self.prep_index_wake(ctx, now);
         panels::aidefringe::pump_background(self, ctx, now);
         panels::faces::pump_background(self, ctx, now);
+        if import_tick_allowed(ctx) {
+            let running = self.session.ai_models_pump();
+            crate::dialogs::settings::models::refresh(self, ctx, now, running);
+        }
         panels::locations::pump(self, ctx, now);
         focus_scan::pump(self, ctx, now);
         ingest::pump(self, ctx, now);

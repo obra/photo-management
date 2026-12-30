@@ -102,8 +102,17 @@ fn a_model_is_installed_from_settings_after_its_terms_are_shown() {
     let painted = h.painted_text();
     assert!(painted.iter().any(|s| s == "Trained on nothing at all."), "the notice is shown: {painted:?}");
     assert!(h.app.session.execute("aiDefringe.status", &json!({})).unwrap()["model"].is_null(), "nothing installed before accepting");
-    click(&mut h, "aidefringe:accept");
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    let id = h.app.session.active().unwrap();
+    let before = h.app.session.develop_of(id).unwrap().optics.ai_defringe_enabled();
+    click(&mut h, "check:modelsSelectLocal");
+    assert!(h.app.session.execute("aiDefringe.status", &json!({})).unwrap()["model"].is_null());
+    click(&mut h, "button:modelsAcceptSelected");
+    assert_eq!(h.app.session.develop_of(id).unwrap().optics.ai_defringe_enabled(), before);
     assert_eq!(h.app.session.execute("aiDefringe.status", &json!({})).unwrap()["model"]["name"], "Test push");
+    h.app.run("app.settings", json!({"tab":"aidefringe"})).unwrap();
+    h.step();
+    h.step();
     click(&mut h, "aidefringe:remove");
     assert!(h.app.session.execute("aiDefringe.status", &json!({})).unwrap()["model"].is_null());
     let _ = std::fs::remove_dir_all(&dir);

@@ -86,20 +86,18 @@ fn model() -> Value {
 fn download_release_opens_terms_once_without_starting_a_fetch() {
     let mut frames = Frames::new();
     let mut app = app();
-    let model = model();
+    let mut model = model();
+    model["id"] = json!("sface-2021dec");
     frames.settle(|ui| draw_model(ui, &mut app, &model, None));
-    frames.click("faces:download:port110-model", PointerButton::Secondary, 0.0, |ui| {
+    frames.click("faces:download:sface-2021dec", PointerButton::Secondary, 0.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
     assert!(app.ui.dialog.is_none(), "a secondary click must not download");
-    frames.click("faces:download:port110-model", PointerButton::Primary, 0.0, |ui| {
+    frames.click("faces:download:sface-2021dec", PointerButton::Primary, 0.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
-    let Some(Dialog::FaceModel { info, accepted, path }) = app.ui.dialog.clone() else { panic!("terms did not open") };
-    assert_eq!(info["download"], "port110-model");
-    assert!(!accepted);
-    assert!(path.is_empty());
-    assert!(install(&mut app, &path, &info, false).is_err());
+    assert_eq!(app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert_eq!(app.session.ai_models_snapshot()["batch"]["state"], "idle");
     assert!(app.session.face_downloads.snapshot().is_empty());
     assert!(app.caches.faces_dl_watch.is_empty());
 }
@@ -108,12 +106,13 @@ fn download_release_opens_terms_once_without_starting_a_fetch() {
 fn download_uses_sdk_primary_release_after_a_long_hold() {
     let mut frames = Frames::new();
     let mut app = app();
-    let model = model();
+    let mut model = model();
+    model["id"] = json!("sface-2021dec");
     frames.settle(|ui| draw_model(ui, &mut app, &model, None));
-    frames.click("faces:download:port110-model", PointerButton::Primary, 1.0, |ui| {
+    frames.click("faces:download:sface-2021dec", PointerButton::Primary, 1.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
-    assert!(matches!(app.ui.dialog, Some(Dialog::FaceModel { accepted: false, .. })));
+    assert_eq!(app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
     assert!(app.session.face_downloads.snapshot().is_empty());
 }
 

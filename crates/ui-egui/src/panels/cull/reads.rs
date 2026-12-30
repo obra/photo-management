@@ -76,7 +76,7 @@ fn face_setup(app: &mut LightcraftApp, ui: &mut Ui) {
             "Face readings need a separate, optional detector. It runs locally and does not identify anyone.",
             "Set up face readings…",
             "app.settings",
-            json!({"tab":"faces"}),
+            json!({"tab":"models","model":"yunet-2023mar"}),
         ),
         DetectorSetup::Read => (
             "The face detector is installed. Refresh the library readings locally; photos and decisions stay in place.",
@@ -998,7 +998,7 @@ mod tests {
         // The actionable setup remains real even when its explanatory prose
         // is moved to hover / Settings.
         assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:faceSetup"}), timeout)["ok"], true);
-        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "faces"));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "models"));
         let list = h.app.session.execute("faces.models.list", &json!({})).unwrap();
         assert!(list["models"].as_array().unwrap().iter().all(|m| m["installed"] == false));
         assert_eq!(list["enabled"], false);

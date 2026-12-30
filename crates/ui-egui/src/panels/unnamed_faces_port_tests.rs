@@ -176,7 +176,7 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.frame(vec![], Pass::Real);
     p.frame(vec![], Pass::Real);
     p.click("unnamed:openSettings");
-    assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
+    assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "models".into() }));
     p.app.ui.dialog = None;
     let face = UnnamedFace {
         photo: 17,

@@ -641,3 +641,41 @@ fn the_cpu_only_switch_is_kept_and_bad_values_are_refused() {
     assert_eq!(again.execute("faces.gpu", &json!({"cpuOnly": false})).unwrap()["cpuOnly"], false);
     let _ = std::fs::remove_dir_all(d);
 }
+
+#[test]
+fn central_local_terms_bind_the_inspected_notice_without_enabling() {
+    let d = temp("central-face-terms");
+    let mut s = session(&d);
+    let f = model_file(&d, "Mine.onnx", 512);
+    let inspected = s.execute("faces.models.inspect", &json!({"path":f})).unwrap();
+    let terms = inspected["approvalTerms"].clone();
+    assert!(terms.is_object());
+    let mut wrong = terms.clone();
+    wrong["licence"]["notice"] = json!("different visible terms");
+    assert!(s.execute("faces.models.install", &json!({"path":f,"acceptedTerms":wrong,"acknowledged":true,"activate":false})).is_err());
+    assert!(!d.join("models").exists());
+    assert!(s.execute("faces.models.install", &json!({"path":f,"acceptedTerms":terms,"acknowledged":true,"activate":true})).is_err());
+    let before = s.execute("faces.models.list", &json!({})).unwrap();
+    s.execute("faces.models.install", &json!({"path":f,"acceptedTerms":terms,"acknowledged":true,"activate":false})).unwrap();
+    let after = s.execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!(before["enabled"], after["enabled"]);
+    assert_eq!(before["embedder"], after["embedder"]);
+    assert!(after["models"].as_array().unwrap().iter().any(|m| m["installed"] == true));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn local_approval_refuses_dangling_enabled_recognizer_with_empty_destination() {
+    let d = temp("central-face-empty-enabled");
+    let mut s = session(&d);
+    let f = model_file(&d, "Mine.onnx", 512);
+    let inspected = s.execute("faces.models.inspect", &json!({"path":f})).unwrap();
+    let terms = inspected["approvalTerms"].clone();
+    let id = terms["id"].as_str().unwrap();
+    let dir = d.join("models");
+    std::fs::create_dir_all(dir.join(id)).unwrap();
+    std::fs::write(dir.join("settings.json"), json!({"enabled":true,"embedder":id}).to_string()).unwrap();
+    assert!(s.execute("faces.models.install", &json!({"path":f,"acceptedTerms":terms,"acknowledged":true,"activate":false})).is_err());
+    assert!(!dir.join(id).join("model.onnx").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -194,7 +194,7 @@ fn solitary_stage_keeps_real_reads_setup_and_only_collapses_in_stage_mode() {
     key(&mut h, "/");
     assert_no_stack_rail(&h, ids[0]);
     ask(&mut h, "ui.clickWidget", json!({"id":"cull:faceSetup"}));
-    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "faces"));
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { ref tab }) if tab == "models"));
     key(&mut h, "Escape");
     assert!(h.app.ui.dialog.is_none());
     // The change is deliberately Stage-only. Other existing modes retain

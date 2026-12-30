@@ -755,6 +755,10 @@ pub struct Session {
     pub face_models_dir: Option<std::path::PathBuf>,
     /// Face model downloads started this session (the staged files wait in `<face_models_dir>/.downloads`).
     pub face_downloads: face_download::Downloads,
+    pub(crate) ai_models: cmd::ai_models::Batch,
+    pub(crate) ai_model_approvals: cmd::ai_models::ApprovalStore,
+    pub(crate) ai_custom_model: Option<cmd::ai_models::CustomInstall>,
+    pub(crate) ai_models_nima_accepted: bool,
     /// The lens database download ([`lensfun_download`]).
     pub lensfun: lensfun_download::Download,
     /// The host may offer the lens database at its start, and fetch it after the user's yes
@@ -1115,6 +1119,10 @@ impl Session {
             aidefringe: Default::default(),
             face_models_dir: None,
             face_downloads: Default::default(),
+            ai_models: Default::default(),
+            ai_model_approvals: Default::default(),
+            ai_custom_model: None,
+            ai_models_nima_accepted: false,
             lensfun: Default::default(),
             lens_auto_download: false,
             place_names: Default::default(),
@@ -1260,6 +1268,13 @@ impl Session {
                     | "ingest.resume"
                     | "ingest.cancel"
                     | "activity.cancel"
+                    | "ai.models.setup"
+                    | "ai.models.ensure"
+                    | "ai.models.forgetApproval"
+                    | "ai.models.approveSelected"
+                    | "ai.models.enableAesthetics"
+                    | "ai.models.disableAesthetics"
+                    | "ai.models.cancel"
                     | "edit.undo"
                     | "edit.redo"
                     | "library.save"

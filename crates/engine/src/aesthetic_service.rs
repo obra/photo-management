@@ -533,6 +533,7 @@ impl crate::Session {
         if enabled && !acknowledged {
             return;
         }
+        self.ai_models_nima_accepted = enabled && embedded_aesthetic_available();
         self.aesthetic_observe_library_context(None, false);
         self.aesthetics.retire_library();
         self.aesthetics.model = None;

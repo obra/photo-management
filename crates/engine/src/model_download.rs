@@ -30,6 +30,7 @@ pub(crate) struct ApprovedDownload {
     pub spec: Download,
     pub manifest: DenoiserManifest,
     pub entry: Option<&'static str>,
+    pub install_only: bool,
 }
 
 /// Where a download stands.
@@ -152,6 +153,11 @@ impl Downloads {
     }
 
     /// Every download this session has started and not discarded, by model id.
+    /// Read a particular job, including a Cancelled terminal state.
+    pub(crate) fn status(&self, id: &str) -> Option<State> {
+        self.jobs.get(id).map(|job| job.get())
+    }
+
     pub fn snapshot(&self) -> Vec<(String, State)> {
         let mut all: Vec<_> = self.jobs.iter().map(|(id, j)| (id.clone(), j.get())).filter(|(_, s)| *s != State::Cancelled).collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -288,7 +294,7 @@ pub(crate) fn approved_fixture(id: &str, bytes: &[u8]) -> ApprovedDownload {
     manifest.licence.name = "Approved test licence".into();
     manifest.sha256 = Some(spec.sha256.clone());
     manifest.size_bytes = Some(spec.size_bytes);
-    ApprovedDownload { spec, manifest, entry: None }
+    ApprovedDownload { spec, manifest, entry: None, install_only: false }
 }
 
 // Two stacked cfgs (not `all(test, …)`): clippy only recognises a plain `cfg(test)`

@@ -152,7 +152,8 @@ fn a_picked_model_file_is_checked_without_holding_the_window() {
     assert_eq!(picks.load(Ordering::Relaxed), 1, "no second pick while a file is checked");
     release.send(()).unwrap();
     assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::DenoiseModel { info, .. }) if info["model"]["id"] == "mine"), "{:?}", h.app.ui.dialog);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert!(crate::panels::settings::models::local_info(&h.app).is_some_and(|info| info["model"]["id"] == "mine"));
 
     // Settings left for another dialog during the check: that one stays
     h.app.ui.dialog = settings.clone();
@@ -166,6 +167,19 @@ fn a_picked_model_file_is_checked_without_holding_the_window() {
     assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
     assert_eq!(h.app.ui.dialog, Some(Dialog::About));
     assert!(h.app.ui.toast.is_some(), "how the check ended is said");
+
+    // A→B→A route changes within one frame do not revive the preceding inspected file.
+    h.app.ui.dialog = settings.clone();
+    h.settle(SETTLE);
+    let (release, hold) = std::sync::mpsc::channel();
+    h.app.caches.denoise.hold_check = Some(hold);
+    click(&mut h);
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    h.app.run("app.settings", json!({"tab":"denoise"})).unwrap();
+    release.send(()).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert_eq!(h.app.ui.dialog, settings);
+    assert!(crate::panels::settings::models::local_info(&h.app).is_none());
 
     // another library opened during a check that refuses the file: a toast says so there too
     std::fs::write(&onnx, b"other weights").unwrap();
@@ -939,19 +953,14 @@ fn adding_a_face_model_shows_its_terms_and_installs_only_once_accepted() {
     assert_eq!(open(&mut h, &model)["ok"], true);
     h.settle(SETTLE);
     h.step();
-    let Some(dlg) = h.app.ui.dialog.clone() else { panic!("no dialog") };
-    let Dialog::FaceModel { info, accepted, .. } = &dlg else { panic!("{dlg:?}") };
-    assert!(!accepted);
-    assert_eq!(info["kind"], "draft");
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["kind"], "draft");
     assert!(!dir.join("models").exists());
-    // OK does nothing yet
-    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_err());
-    assert!(!dir.join("models").exists());
-    // ticking the box and confirming installs it
-    let r = h.request("ui.clickWidget", json!({"id": "check:faceModel.accept"}), t);
-    assert_eq!(r["ok"], true, "{r}");
+    assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelectLocal"}), t)["ok"], true);
     h.step();
-    assert!(matches!(&h.app.ui.dialog, Some(Dialog::FaceModel { accepted: true, .. })));
+    assert!(!dir.join("models").exists());
+    assert!(h.step_until(SETTLE, |h| crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled)));
     // Consent is accepted, but no model is installed until confirmation. Keep this UI
     // fixture on the CPU so it does not start an unrelated background GPU probe.
     let models = dir.join("models");
@@ -960,13 +969,15 @@ fn adding_a_face_model_shows_its_terms_and_installs_only_once_accepted() {
     assert_eq!(h.app.session.execute("faces.gpu", &json!({})).unwrap()["cpuOnly"], true);
     let before_confirm = h.app.session.execute("faces.models.list", &json!({})).unwrap();
     assert!(before_confirm["models"].as_array().unwrap().iter().all(|m| m["installed"] != true), "{before_confirm}");
-    let r = h.request("ui.dialog.confirm", json!({}), t);
+    let r = h.request("ui.clickWidget", json!({"id":"button:modelsAcceptSelected"}), t);
     assert_eq!(r["ok"], true, "{r}");
+    h.step();
     let listed = h.app.run("faces.models.list", json!({})).unwrap();
-    assert!(listed["models"].as_array().unwrap().iter().any(|m| m["installed"] == true && m["known"] == false), "{listed}");
-    // installed, in use and recognition on: back in Settings ▸ Faces, where the scan can be watched
-    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "faces".into() }));
-    assert_eq!(listed["enabled"], true);
+    assert!(listed["models"].as_array().unwrap().iter().any(|m| m["installed"] == true && m["known"] == false));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert_eq!(listed["enabled"], before_confirm["enabled"]);
+    assert_eq!(listed["embedder"], before_confirm["embedder"]);
+    assert!(crate::panels::settings::models::local_info(&h.app).is_none());
     h.app.ui.dialog = None;
 
     // a file that is not a usable model says why and offers no install
@@ -974,8 +985,9 @@ fn adding_a_face_model_shows_its_terms_and_installs_only_once_accepted() {
     std::fs::write(&junk, b"not a model").unwrap();
     assert_eq!(open(&mut h, &junk)["ok"], true);
     h.step();
-    let Some(Dialog::FaceModel { info, .. }) = h.app.ui.dialog.clone() else { panic!("no dialog") };
-    assert_eq!(info["kind"], "unsupported");
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["kind"], "unsupported");
+    assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
     // a path that does not exist is an error, not a dialog
     h.app.ui.dialog = None;
     assert_eq!(open(&mut h, &dir.join("nope.onnx"))["ok"], false);
@@ -996,13 +1008,12 @@ fn detect_faces_without_the_detector_offers_the_download_and_fetches_nothing_bef
 
     let r = h.app.run("faces.detect", json!({}));
     assert!(r.is_err(), "no detector yet");
-    let Some(dlg) = h.app.ui.dialog.clone() else { panic!("the download was not offered") };
-    let Dialog::FaceModel { info, accepted, .. } = &dlg else { panic!("{dlg:?}") };
-    assert!(!accepted);
-    assert_eq!((info["download"].as_str(), info["host"].as_str()), (Some("yunet-2023mar"), Some("github.com")));
-    assert_eq!(info["model"]["licence"]["name"], "MIT");
-    // OK without accepting the terms starts nothing
-    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_err());
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    let snap = h.app.session.ai_models_snapshot();
+    let detector = snap["approvalOffers"].as_array().unwrap().iter().find(|r| r["offer"]["id"] == "yunet-2023mar").unwrap();
+    assert_eq!(detector["offer"]["licence"]["name"], "MIT");
+    assert!(detector["offer"]["sourceUrl"].as_str().unwrap().contains("github.com"));
+    assert_eq!(snap["batch"]["state"], "idle");
     assert!(h.app.session.face_downloads.snapshot().is_empty());
     assert!(!dir.join("models").join(".downloads").exists());
     assert!(h.app.caches.faces_dl_watch.is_empty());
@@ -1042,12 +1053,16 @@ fn download_shows_the_terms_first_and_fetches_nothing_until_accepted() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    let Some(dlg) = h.app.ui.dialog.clone() else { panic!("no dialog") };
-    let Dialog::FaceModel { path, info, accepted } = &dlg else { panic!("the terms did not replace Settings: {dlg:?}") };
-    assert_eq!((info["download"].as_str(), *accepted, path.as_str()), (Some("sface-2021dec"), false, ""));
-    assert_eq!(info["model"]["licence"]["commercial"], "unknown");
-    // OK does nothing until the terms are accepted, and nothing has been fetched
-    assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_err());
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert!(
+        h.app.session.ai_models_snapshot()["approvalOffers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["offer"]["id"] == "sface-2021dec" && row["offer"]["licence"]["commercial"] == "unknown")
+    );
+    assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
     assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
     // cancelling leaves it that way
     h.request("ui.key", json!({"key": "escape"}), t);
@@ -1105,7 +1120,7 @@ fn people_and_the_name_box_offer_to_set_face_recognition_up() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "faces".into() }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
     h.app.ui.dialog = None;
 
     // the loupe's name box offers it too, and its button leaves for Settings with the box closed
@@ -1123,7 +1138,7 @@ fn people_and_the_name_box_offer_to_set_face_recognition_up() {
     h.step();
     h.step();
     assert!(h.app.ui.name_edit.is_none());
-    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "faces".into() }));
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
     h.app.ui.dialog = None;
 
     // a model installed but recognition off: "Turn on" does it on the spot

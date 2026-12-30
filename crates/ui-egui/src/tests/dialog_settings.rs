@@ -83,7 +83,7 @@ fn the_window_keeps_its_size_and_place_from_tab_to_tab() {
         // Given the first tab, when every other tab is opened in turn
         show(&mut h, "general");
         let first = rect(&h, "dialog:window");
-        for (tab, _) in TABS {
+        for (tab, _) in TABS.iter().chain(crate::panels::settings::MODEL_DETAILS) {
             show(&mut h, tab);
             // Then the window has not moved or changed size
             let now = rect(&h, "dialog:window");
@@ -100,7 +100,7 @@ fn every_tab_keeps_its_controls_inside_the_window() {
     for size in SIZES {
         let mut h = demo(size);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
-        for (tab, _) in TABS {
+        for (tab, _) in TABS.iter().chain(crate::panels::settings::MODEL_DETAILS) {
             // When a tab is opened
             show(&mut h, tab);
             // Then the Settings window lies inside the app window
@@ -467,4 +467,200 @@ fn unqualified_aesthetics_settings_never_offers_a_fake_model_or_enables_it() {
     assert_eq!(h.app.session.aesthetic_status(), lightcraft_engine::AestheticStatus::Off);
     assert!(h.painted_text().iter().any(|s| s.contains("No qualified local model")));
     assert!(!h.app.widgets.iter().any(|(id, _)| id == "settings:aestheticEnable" || id == "settings:aestheticInstall"));
+}
+
+#[test]
+fn ai_models_is_one_tab_with_reachable_legacy_details() {
+    let mut h = demo([1280.0, 800.0]);
+    show(&mut h, "models");
+    let has = |h: &Headless, name: &str| h.app.widgets.iter().any(|(id, _)| id == name);
+    for name in ["heading:Face readings", "heading:Aesthetics", "heading:RAW denoise", "heading:AI masks", "heading:AI defringe"] {
+        assert!(has(&h, name), "missing {name}");
+    }
+    for (tab, heading) in [
+        ("faces", "heading:Face recognition"),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ("aesthetics", "heading:Aesthetics"),
+        ("denoise", "heading:AI Denoise"),
+        ("aidefringe", "heading:AI Defringe"),
+    ] {
+        show(&mut h, tab);
+        assert!(has(&h, "button:settingsTab-models"));
+        for old in ["faces", "aesthetics", "denoise", "aidefringe"] {
+            assert!(!has(&h, &format!("button:settingsTab-{old}")));
+        }
+        assert!(has(&h, heading));
+        assert!(has(&h, "button:settingsModelsBack"));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:settingsModelsBack"}), T)["ok"], true);
+        h.settle(T);
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "models".into() }));
+    }
+}
+#[test]
+fn ai_models_licence_review_is_local_and_retires_on_route_aba() {
+    let tmp = TempFolder::new("ai-models-review");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    let face = tmp.0.join("faces");
+    let denoise = tmp.0.join("denoise");
+    std::fs::create_dir_all(&face).unwrap();
+    std::fs::create_dir_all(&denoise).unwrap();
+    s.face_models_dir = Some(face);
+    s.set_denoise_models_dir(Some(denoise));
+    let mut h = headless(s, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let select = "check:modelsSelect-yunet-2023mar";
+    let accept = "button:modelsAcceptSelected";
+    // after same fresh face/denoise dirs + show models:
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    let review = |h: &mut Headless| {
+        assert_eq!(h.request("ui.clickWidget", json!({"id":select}), T)["ok"], true);
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
+    };
+    review(&mut h);
+    assert!(h.painted_text().iter().any(|s| s.contains("MIT")));
+    assert!(h.painted_text().iter().any(|s| s.contains("github.com")));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    h.app.run("app.settings", json!({"tab":"models"})).unwrap();
+    h.step();
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    review(&mut h);
+    let current = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    assert_ne!(old, current);
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: old.accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":select}), T)["ok"], true);
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    // Optional manual/unqualified checkboxes absent in this phase. embedded NIMA only when embedded_aesthetic_available; selected row displays real licence and zero transfer.
+}
+
+#[test]
+fn ai_models_local_receipt_repick_retires_stale_native_accept() {
+    let tmp = TempFolder::new("ai-models-local-aba");
+    let mut sess = lightcraft_engine::Session::new().with_fs();
+    sess.face_models_dir = Some(tmp.0.join("faces"));
+    let a = tmp.0.join("A.onnx");
+    let b = tmp.0.join("B.onnx");
+    std::fs::write(&a, lightcraft_faces::synthetic::tiny_embedder_model(64)).unwrap();
+    std::fs::write(&b, lightcraft_faces::synthetic::tiny_embedder_model(96)).unwrap();
+    let mut h = headless(sess, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    h.app.run("dialog.faceModel", json!({"path":a.to_string_lossy()})).unwrap();
+    h.settle(T);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelectLocal"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled)));
+    let old = crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").unwrap().id;
+    h.app.run("dialog.faceModel", json!({"path":b.to_string_lossy()})).unwrap();
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: old.accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    assert!(!tmp.0.join("faces").exists());
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    h.app.run("app.settings", json!({"tab":"models"})).unwrap();
+    h.settle(T);
+    assert!(crate::panels::settings::models::local_info(&h.app).is_none());
+    assert!(!tmp.0.join("faces").exists());
+}
+
+#[test]
+fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
+    let tmp = TempFolder::new("pinned-model-bar");
+    for size in [[1280.0, 800.0], [900.0, 560.0]] {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.face_models_dir = Some(tmp.0.join("faces"));
+        s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+        let mut h = headless(s, size);
+        h.view.ctx.enable_accesskit();
+        show(&mut h, "models");
+        let bar = "settings:modelsApprovalBar";
+        let accept = "button:modelsAcceptSelected";
+        let first = "check:modelsSelect-yunet-2023mar";
+        let people = "check:modelsSelect-auraface-v1";
+        let pinned = h.app.widgets.iter().any(|(id, _)| id == bar);
+        if size[0] == 1280.0 {
+            assert!(pinned, "normal Settings should pin model approval");
+        }
+        let room = rect(&h, "settings:pageRoom");
+        let scroll = |h: &mut Headless, dy: f32| {
+            h.events.push(egui::Event::PointerMoved(room.center()));
+            h.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            h.step();
+        };
+        let visible = |h: &Headless, id: &str| {
+            crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled && hit.interact_rect.intersect(room).is_positive())
+        };
+        for _ in 0..12 {
+            if visible(&h, first) {
+                break;
+            }
+            scroll(&mut h, -120.0);
+        }
+        assert!(visible(&h, first));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
+        h.step();
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
+        let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+        let old_rect = rect(&h, accept);
+        if pinned {
+            assert!(rect(&h, bar).contains_rect(old_rect));
+            assert!(rect(&h, bar).max.y <= room.min.y + 1.0);
+        }
+        for _ in 0..20 {
+            if visible(&h, people) {
+                break;
+            }
+            scroll(&mut h, -120.0);
+        }
+        assert!(visible(&h, people), "optional model terms must be reachable");
+        if pinned {
+            assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
+        }
+        assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
+        assert_eq!(h.request("ui.clickWidget", json!({"id":people}), T)["ok"], true);
+        h.step();
+        if !pinned {
+            for _ in 0..20 {
+                if visible(&h, accept) {
+                    break;
+                }
+                scroll(&mut h, 120.0);
+            }
+            assert!(visible(&h, accept));
+        }
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled && hit.id != old)));
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: old.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+        assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+    }
 }

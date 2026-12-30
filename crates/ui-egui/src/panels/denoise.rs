@@ -261,6 +261,17 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
                 .wrap(),
             );
             ui.ctx().accesskit_node_builder(warning.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            if app.session.ai_models_can_restore_rawnind(id) {
+                let r = crate::button::Button::new("Restore exact saved model").widget("denoise:restoreModel").show(ui);
+                if r.clicked() && live && ui.is_enabled() && !ui.ctx().will_discard() && crate::widgets::on_live_layer(&r) {
+                    if let Ok(v) = app.run("ai.models.ensure", json!({"id":"rawnind-bayer-rawmakase","photo":id.0}))
+                        && let Some(detail) = v["detail"].as_str()
+                    {
+                        app.ui.status = detail.to_owned();
+                    }
+                    let _ = app.run("app.settings", json!({"tab":"models","model":"rawnind-bayer-rawmakase"}));
+                }
+            }
         }
     });
     available
@@ -397,9 +408,12 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
 
 /// Checks the model file at `path` on a worker thread (it may hash the whole file), then [`model_checked`].
 fn check_model(app: &mut LightcraftApp, path: String) {
+    use crate::panels::settings::models;
+    let Some(token) = models::begin_check(app) else {
+        return;
+    };
     app.caches.denoise.rejected = None;
-    let job = app.session.denoise_inspect_job(path);
-    let library = app.session.library_generation();
+    let job = app.session.denoise_inspect_job(path.clone());
     #[cfg(test)]
     let hold = app.caches.denoise.hold_check.take();
     let work = move || {
@@ -407,38 +421,51 @@ fn check_model(app: &mut LightcraftApp, path: String) {
         let _ = hold.map(|hold| hold.recv());
         lightcraft_engine::guard::catch(CHECK_LABEL, job).and_then(|r| r.map_err(|e| plain(&e)))
     };
-    let started = crate::tasks::spawn(app, CHECK_LABEL, Some("modelCheck"), work, move |app, ctx, checked| model_checked(app, ctx, library, checked));
-    if let Err(e) = started {
+    let started =
+        crate::tasks::spawn(app, CHECK_LABEL, Some("modelCheck"), work, move |app, ctx, checked| model_checked(app, ctx, token, path, checked));
+    if let Err(e) = started
+        && models::finish_check(app, token)
+    {
         app.caches.denoise.rejected = Some(e);
     }
 }
-
-/// The picked file's terms open only where the user still waits for them: Settings ▸ AI Denoise, in the `library` the
-/// file was picked in. Anywhere else a toast says how the check ended.
-fn model_checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, checked: Result<Value, String>) {
-    let waiting =
-        matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "denoise") && app.session.library_generation() == library;
+fn model_checked(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    token: crate::panels::settings::models::LocalCheck,
+    path: String,
+    checked: Result<Value, String>,
+) {
+    use crate::panels::settings::models::{self, LocalKind};
+    let waiting = models::finish_check(app, token);
     match checked {
-        Ok(mut info) if waiting => {
-            // the model list stayed usable during the check: a model removed or installed meanwhile changes what the
-            // installer will do, so ask it the way it asks
+        Ok(mut info) if waiting && info["path"].as_str() == Some(path.as_str()) => {
             if let Some(id) = info["model"]["id"].as_str().map(str::to_owned) {
                 app.caches.denoise.epoch += 1;
                 info["alreadyInstalled"] = json!(app.session.denoise_model_present(&id));
             }
-            app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
+            if let Err(e) = models::open_local(app, LocalKind::Denoise, path, info) {
+                app.toast_error(ctx, e);
+            }
         }
         Ok(_) => app.toast(ctx, tr("The model file is checked but not installed. To install it, choose it again in Settings → AI Denoise.")),
         Err(why) => {
-            if !waiting {
-                app.toast_error(ctx, sentence(tr(&why)));
-            }
-            // under the button of the library the file was picked in only
-            if app.session.library_generation() == library {
+            if waiting {
                 app.caches.denoise.rejected = Some(why);
+            } else {
+                app.toast_error(ctx, sentence(tr(&why)));
             }
         }
     }
+}
+pub(crate) fn install_local_approved(app: &mut LightcraftApp, path: &str, info: &Value) -> Result<Value, String> {
+    app.caches.denoise.epoch += 1;
+    let result =
+        app.run("denoise.models.install", json!({"path":path,"inspectedModel":info["model"],"acknowledged":true,"background":true,"activate":false}));
+    if result.is_ok() {
+        app.caches.denoise.dl_watch.push("local-install".into());
+    }
+    result
 }
 
 /// Install from file…, and what became of the file picked with it: being checked, or why it was refused.
@@ -446,6 +473,9 @@ fn install_from_file(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, run
     let can_install = runtime && app.services.pick_denoise_model.is_some();
     let checking = app.tasks.is_running(CHECK_LABEL);
     if install_button(ui, can_install, installing || checking)
+        && crate::panels::settings::controls::live(ui)
+        && !crate::panels::settings::reading_for_filter(ui.ctx())
+        && !ui.ctx().will_discard()
         && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(true).into_iter().next())
     {
         check_model(app, path);
@@ -481,11 +511,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "This build cannot run your own denoise models.");
     }
     let all: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
-    let downloads = app
-        .session
-        .execute("denoise.models.downloads", &json!({}))
-        .map(|v| v["downloads"].as_array().cloned().unwrap_or_default())
-        .unwrap_or_default();
+    let downloads = app.session.denoise_download_snapshot()["downloads"].as_array().cloned().unwrap_or_default();
     heading(ui, t, "Your own model (optional)");
     let installing = downloads.iter().any(|d| d["id"] == "local-install" && d["state"].as_str() == Some("installing"));
     install_from_file(app, ui, t, runtime, installing);
@@ -918,6 +944,10 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
 /// Pressing Download: the model's terms first, in the licence dialog. Accepting them starts the download;
 /// nothing is fetched before.
 fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
+    if m["id"] == "rawnind-bayer-rawmakase" {
+        let _ = app.run("app.settings", json!({"tab":"models","model":"rawnind-bayer-rawmakase"}));
+        return;
+    }
     let info = json!({
         "kind": "known",
         "domain": "denoise",

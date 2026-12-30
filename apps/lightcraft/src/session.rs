@@ -286,6 +286,7 @@ pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) ->
         s = s.with_default_lens_database().with_lens_auto_download();
     }
     s.face_models_dir = lightcraft_engine::config::default_face_models_dir();
+    s.configure_ai_model_approvals(lightcraft_engine::config::config_dir().map(|d| d.join("ai-models-consent.json")));
     s.slide_templates_dir = lightcraft_engine::config::config_dir().map(|d| d.join(lightcraft_engine::slide_template::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;

@@ -155,37 +155,34 @@ pub(crate) fn settings_tab(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
         if status == AestheticStatus::Failed {
             hint(ui, t, "The local model did not pass its reference test.");
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("idealo NIMA · Apache-2.0"));
-            if ui.link(tr("Licence")).clicked()
-                && !measuring
-                && let Some(open) = app.services.open_url.as_mut()
-            {
-                let _ = open("https://github.com/idealo/image-quality-assessment/blob/dceaf7c2d218bc6e80b21d6e147e3b56a21b7f31/LICENSE");
+        let accepted = app.ai_models_ui.session_accepted();
+        let response = ui.button(tr(if accepted {
+            if status == AestheticStatus::Failed { "Retry" } else { "Enable for this session" }
+        } else {
+            "Review model terms…"
+        }));
+        crate::widgets::register_response(if accepted { "settings:aestheticEnable" } else { "settings:aestheticReview" }, response.rect, &response);
+        if analyze_clicked(ui, &response) && !measuring {
+            let result = if accepted {
+                app.run("ai.models.enableAesthetics", serde_json::json!({}))
+            } else {
+                app.run("app.settings", serde_json::json!({"tab":"models","model":"idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1"}))
+            };
+            app.ai_models_ui.dirty = true;
+            if let Err(e) = result {
+                app.toast_error(ui.ctx(), e);
             }
-        });
-        hint(ui, t, "The author's model licence does not settle training-data rights. Inference is local.");
-        let consent_id = ui.scope_id().with("embedded-aesthetic-consent-v1");
-        let mut acknowledged = ui.data(|data| data.get_temp::<bool>(consent_id)).unwrap_or(false);
-        let consent = ui.checkbox(&mut acknowledged, tr("I accept the model licence"));
-        crate::widgets::register_response("settings:aestheticConsent", consent.rect, &consent);
-        if consent.changed() && !measuring {
-            ui.data_mut(|data| data.insert_temp(consent_id, acknowledged));
-        }
-        let response =
-            ui.add_enabled(acknowledged, egui::Button::new(tr(if status == AestheticStatus::Failed { "Retry" } else { "Enable for this session" })));
-        crate::widgets::register_response("settings:aestheticEnable", response.rect, &response);
-        if response.clicked() && !measuring && acknowledged {
-            ui.data_mut(|data| data.remove::<bool>(consent_id));
-            app.session.set_aesthetic_enabled_with_consent(true, true);
             ui.ctx().request_repaint();
         }
     }
     if matches!(status, AestheticStatus::Ready | AestheticStatus::Failed | AestheticStatus::Loading) {
         let response = ui.button(tr("Disable"));
         crate::widgets::register_response("settings:aestheticDisable", response.rect, &response);
-        if response.clicked() && !measuring {
-            app.session.set_aesthetic_enabled(false);
+        if analyze_clicked(ui, &response) && !measuring {
+            if let Err(e) = app.run("ai.models.disableAesthetics", serde_json::json!({})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            app.ai_models_ui.dirty = true;
             ui.ctx().request_repaint();
         }
     }
