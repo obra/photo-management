@@ -1,5 +1,5 @@
 use super::{
-    CULL_EDGE, CullPicture, Quality, THUMB_EDGE, key,
+    CULL_EDGE, CullPicture, OfflineKeeperDisplay, Quality, THUMB_EDGE, key,
     worker::{Job, Product, SemanticPair},
 };
 use crate::{
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, Sender},
 };
 use web_time::Instant;
@@ -130,11 +130,148 @@ impl PartialEq for ReadIdentity {
 type Signature = Vec<ReadIdentity>;
 type Judged = (Signature, Verdict);
 
+// One display-only request; a route change does not start another worker
+// behind the retired one. No source path is handed to the worker.
+type DisplayRequest = (PhotoId, [u64; 3]);
+type DisplayAnswer = (Arc<DisplayReceipt>, Option<OfflineKeeperDisplay>);
+
+#[derive(Default)]
+struct KeeperDisplay {
+    wanted: Option<DisplayRequest>,
+    serial: u64,
+    blocked: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    flight: Option<Receiver<DisplayAnswer>>,
+    answer: Option<DisplayAnswer>,
+    // Block the actual admitted worker before its retained-pack read in a
+    // deterministic lifecycle test; entirely absent from non-test builds.
+    #[cfg(test)]
+    before_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct DisplayReceipt {
+    request: DisplayRequest,
+    serial: u64,
+    recipe: Hash128,
+    gone: AtomicU64,
+    pack: Arc<PackStore>,
+    store: Arc<Store>,
+    resident: lightcraft_preview::pack::ResidentWitness,
+    entry: Arc<crate::reads::Entry>,
+}
+
+fn display_photo(s: &Session, id: PhotoId) -> Option<&lightcraft_catalog::Photo> {
+    if s.active() != Some(id) || s.selection.ids.as_slice() != [id] {
+        return None;
+    }
+    let p = s.catalog.photo(id)?.as_ref();
+    (p.in_library() && !p.is_video() && p.copy_of.is_none() && p.flag == Flag::Pick && s.media.availability.is_gone(p.library_file()?)).then_some(p)
+}
+
+impl DisplayReceipt {
+    fn capture(s: &Session, request: DisplayRequest) -> Option<Self> {
+        let (id, _) = request;
+        let p = display_photo(s, id)?;
+        let recipe = key(p);
+        let gone = s.media.availability.display_gone_observation(p.library_file()?, None)?;
+        let resources = s.survey.resources.as_ref()?;
+        let pack = resources.pack.as_ref()?;
+        let entry = resources.store.get(id, recipe)?;
+        let packed = cache_key(recipe, Kind::Cull);
+        let resident = pack.resident_witness(Kind::Cull, packed)?;
+        let (w, h) = resident.dimensions();
+        let (ew, eh) = entry.summary.size();
+        if !matches!(entry.source, Source::File | Source::Render)
+            || entry.source != entry.summary.source()
+            || !entry.summary.is_current()
+            || w == 0
+            || h == 0
+            || w.max(h) > CULL_EDGE as u32
+            || (w, h) != (u32::from(ew), u32::from(eh))
+            || resident.bytes() > 32 << 20
+            || super::worker::picture_quality(w.max(h) as usize, p.width.max(p.height) as usize, entry.source) == Quality::StandIn
+            || pack.info(Kind::Cull, packed)?.class != Class::Keep
+            || s.survey.flight.contains_key(&id)
+        {
+            return None;
+        }
+        Some(Self {
+            request,
+            serial: s.survey.keeper_display.serial,
+            recipe,
+            gone: AtomicU64::new(gone),
+            pack: pack.clone(),
+            store: resources.store.clone(),
+            resident,
+            entry,
+        })
+    }
+
+    // Owner identities and an existing in-memory index receipt, never a
+    // comparison against original contents. Cold entries are historical only.
+    fn current(&self, s: &Session) -> bool {
+        let id = self.request.0;
+        if s.survey.retired.load(Ordering::Acquire)
+            || !s.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &s.library_identity))
+            || s.survey.keeper_display.wanted != Some(self.request)
+            || s.survey.keeper_display.serial != self.serial
+            || display_photo(s, id).is_none_or(|p| key(p) != self.recipe)
+            || s.survey.flight.contains_key(&id)
+        {
+            return false;
+        }
+        let Some(path) = display_photo(s, id).and_then(|p| p.library_file()) else { return false };
+        let Some(gone) = s.media.availability.display_gone_observation(path, Some(self.gone.load(Ordering::Relaxed))) else { return false };
+        self.gone.store(gone, Ordering::Relaxed);
+        let Some(resources) = s.survey.resources.as_ref() else { return false };
+        resources.pack.as_ref().is_some_and(|p| Arc::ptr_eq(&self.pack, p))
+            && Arc::ptr_eq(&self.store, &resources.store)
+            && self.store.get(id, self.recipe).is_some_and(|e| Arc::ptr_eq(&self.entry, &e))
+            && self.pack.info(Kind::Cull, cache_key(self.recipe, Kind::Cull)).is_some_and(|info| info.class == Class::Keep)
+            && self.resident.is_current(&self.pack)
+    }
+
+    fn read(&self, retired: &AtomicBool, cancel: &AtomicBool, gate: &lightcraft_preview::WriteGate) -> Option<OfflineKeeperDisplay> {
+        let (w, h) = self.resident.dimensions();
+        let (w, h) = (w as usize, h as usize);
+        let work = crate::memory::work_gate();
+        let _memory = work.acquire(64usize.saturating_mul(1 << 20).saturating_add(self.resident.bytes() as usize * 2));
+        if retired.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) || !gate() {
+            return None;
+        }
+        let picture = self.pack.read_exact_resident(&self.resident)?;
+        if cancel.load(Ordering::Acquire) || retired.load(Ordering::Acquire) {
+            return None;
+        }
+        if lightcraft_preview::jpeg_dims(picture.bytes()) != Some((w, h)) {
+            return None;
+        }
+        let decoded = lightcraft_preview::decode_jpeg(picture.bytes())?;
+        ((decoded.width, decoded.height) == (w, h)).then(|| OfflineKeeperDisplay(Arc::new(decoded)))
+    }
+}
+
+// Bound the physical worker even through library close/reopen. Dropping a
+// Session cannot cancel a positioned read already inside the OS.
+static DISPLAY_BUSY: AtomicBool = AtomicBool::new(false);
+struct DisplayPermit;
+impl DisplayPermit {
+    fn take() -> Option<Self> {
+        DISPLAY_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+    }
+}
+impl Drop for DisplayPermit {
+    fn drop(&mut self) {
+        DISPLAY_BUSY.store(false, Ordering::Release);
+    }
+}
+
 pub struct Survey {
     retired: Arc<AtomicBool>,
     library: Option<Arc<()>>,
     opening: Option<Receiver<Resources>>,
     resources: Option<Resources>,
+    keeper_display: KeeperDisplay,
     pending: VecDeque<Want>,
     queued: HashSet<PhotoId>,
     flight: HashMap<PhotoId, Flight>,
@@ -185,6 +322,7 @@ impl Default for Survey {
             library: None,
             opening: None,
             resources: None,
+            keeper_display: KeeperDisplay::default(),
             pending: VecDeque::new(),
             queued: HashSet::new(),
             flight: HashMap::new(),
@@ -906,6 +1044,96 @@ impl Session {
             .offer_pack(key, &self.activity, move || super::worker::prepare_pack_only(interest, &pack, packed, source, original_edge, dimensions))
     }
 
+    pub fn offline_keeper_waiting(&self) -> bool {
+        self.survey.opening.is_some() || self.survey.keeper_display.flight.is_some() || DISPLAY_BUSY.load(Ordering::Acquire)
+    }
+
+    /// Selected physical Pick only. A separately observed missing original is
+    /// required; this path never asks the availability worker for a probe.
+    /// The UI passes its observed route/selection owner epochs and None when
+    /// leaving the route. No original load or survey queue is issued here.
+    pub fn offline_keeper_picture(&mut self, requested: Option<(PhotoId, [u64; 3])>) -> Option<OfflineKeeperDisplay> {
+        let requested = requested.filter(|(id, _)| display_photo(self, *id).is_some());
+        if requested.is_some() {
+            follow(self); // open the existing derived store, not a source scan
+        }
+        if self.survey.keeper_display.wanted != requested {
+            let display = &mut self.survey.keeper_display;
+            display.serial = display.serial.saturating_add(1);
+            display.wanted = requested;
+            display.blocked = false;
+            display.answer = None;
+            if let Some(cancel) = &display.cancel {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        if let Some(rx) = &self.survey.keeper_display.flight {
+            match rx.try_recv() {
+                Ok(answer) => {
+                    self.survey.keeper_display.flight = None;
+                    self.survey.keeper_display.cancel = None;
+                    if answer.0.current(self) {
+                        self.survey.keeper_display.answer = Some(answer);
+                    } else if answer.0.serial == self.survey.keeper_display.serial {
+                        self.survey.keeper_display.blocked = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.survey.keeper_display.flight = None;
+                    self.survey.keeper_display.cancel = None;
+                    self.survey.keeper_display.blocked = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let request = requested?;
+        if self.survey.keeper_display.serial == u64::MAX || self.survey.keeper_display.blocked {
+            return None;
+        }
+        if let Some((receipt, picture)) = &self.survey.keeper_display.answer {
+            if receipt.current(self) {
+                return picture.as_ref().map(|p| OfflineKeeperDisplay(p.0.clone()));
+            }
+            self.survey.keeper_display.answer = None;
+            self.survey.keeper_display.blocked = true;
+            return None;
+        }
+        if self.survey.keeper_display.flight.is_some() {
+            return None;
+        }
+        let receipt = Arc::new(DisplayReceipt::capture(self, request)?);
+        let permit = DisplayPermit::take()?;
+        let retired = self.survey.retired.clone();
+        let activity = self.activity.clone();
+        let gate = self.library.as_ref()?.survey_gate()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        #[cfg(test)]
+        let before_read = self.survey.keeper_display.before_read.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("keeper-display".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(hook) = before_read {
+                    hook();
+                }
+                let picture = receipt.read(&retired, &worker_cancel, &gate);
+                let picture = picture.filter(|_| !retired.load(Ordering::Acquire) && !worker_cancel.load(Ordering::Acquire) && gate());
+                if !retired.load(Ordering::Acquire) {
+                    let _ = tx.send((receipt, picture));
+                }
+                drop(permit);
+                activity.wake();
+            })
+            .is_ok()
+        {
+            self.survey.keeper_display.flight = Some(rx);
+            self.survey.keeper_display.cancel = Some(cancel);
+        }
+        None
+    }
+
     pub fn cull_picture(&mut self, id: PhotoId, target: usize) -> Option<CullPicture> {
         follow(self);
         let p = self.catalog.photo(id)?;
@@ -1127,8 +1355,11 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static KEEPER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn fixture(path: &Path, shift: usize) {
-        let (width, height) = (1728, 1152);
+        fixture_size(path, shift, (1728, 1152));
+    }
+    fn fixture_size(path: &Path, shift: usize, (width, height): (usize, usize)) {
         let data = (0..width * height)
             .map(|i| {
                 let x = (i % width + shift) % width;
@@ -1146,6 +1377,281 @@ mod tests {
             assert!(start.elapsed().as_secs() < 60, "survey did not finish");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn await_keeper(s: &mut Session, id: PhotoId, owner: [u64; 3]) -> Result<super::super::OfflineKeeperDisplay, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(preview) = s.offline_keeper_picture(Some((id, owner))) {
+                return Ok(preview);
+            }
+            if start.elapsed().as_secs() >= 10 {
+                return Err("offline keeper picture did not arrive".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn warm_offline_fixture(dir: &Path, size: (usize, usize)) -> Result<(PathBuf, PathBuf, PhotoId), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let original = dir.join("original.jpg");
+        fixture_size(&original, 7, size);
+        let library = dir.join("library");
+        let mut warm = Session::new().with_fs();
+        warm.open_library(&library, false).map_err(|e| e.to_string())?;
+        warm.execute("library.import", &json!({"paths":[original],"mode":"add"})).map_err(|e| e.to_string())?;
+        let id = warm.catalog.photos().next().ok_or("fixture member")?.id;
+        warm.execute("photo.flag", &json!({"ids":[id],"flag":"pick"})).map_err(|e| e.to_string())?;
+        warm.survey_scan(Some(vec![id]), false).map_err(|e| e.to_string())?;
+        finish(&mut warm);
+        let resources = warm.survey.resources.as_ref().ok_or("fixture resources")?;
+        let pack = resources.pack.as_ref().ok_or("fixture pack")?;
+        let recipe = key(warm.catalog.photo(id).ok_or("fixture row")?);
+        assert_eq!(pack.info(Kind::Cull, cache_key(recipe, Kind::Cull)).ok_or("retained Cull")?.class, Class::Keep);
+        warm.close_library().map_err(|e| e.to_string())?;
+        drop(warm);
+        std::fs::rename(&original, dir.join("disconnected.jpg")).map_err(|e| e.to_string())?;
+        Ok((library, original, id))
+    }
+
+    fn open_offline_fixture(s: &mut Session, library: &Path, original: &Path, id: PhotoId) -> Result<(), String> {
+        s.open_library(library, false).map_err(|e| e.to_string())?;
+        s.execute("library.select", &json!({"ids":[id],"active":id})).map_err(|e| e.to_string())?;
+        s.media.availability.set_probe(Arc::new(|_| false));
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let path = original.to_str().ok_or("fixture path")?;
+        let _ = s.media.availability.exists(path);
+        let start = Instant::now();
+        // Open actual cold retained resources without asking for a display
+        // (and without giving any source job paths to the display worker).
+        loop {
+            follow(s);
+            if s.media.availability.is_gone(path) && s.survey.resources.is_some() {
+                return Ok(());
+            }
+            if start.elapsed().as_secs() >= 10 {
+                return Err("cold retained resources/availability did not arrive".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn offline_keeper_worker_retirement_holds_global_permit_across_colliding_library_ids() -> Result<(), String> {
+        let _guard = KEEPER_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("offline-keeper-retired-worker");
+        let (a, pa, id) = warm_offline_fixture(&dir.join("first"), (1728, 1152))?;
+        let (b, pb, second_id) = warm_offline_fixture(&dir.join("second"), (1152, 1728))?;
+        assert_eq!(id, second_id, "two independent real catalogs allocate the same numeric ID");
+        let mut cold = Session::new().with_fs();
+        open_offline_fixture(&mut cold, &a, &pa, id)?;
+
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        cold.survey.keeper_display.before_read = Some(Arc::new(move || {
+            let _ = entered.send(());
+            // Bounded even if the test fails before it releases the held worker.
+            let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let owner = [1, 1, 1];
+        let start = Instant::now();
+        while cold.survey.keeper_display.flight.is_none() {
+            assert!(cold.offline_keeper_picture(Some((id, owner))).is_none());
+            assert!(start.elapsed().as_secs() < 10, "actual worker not admitted");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        entered_rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
+        let cancel = cold.survey.keeper_display.cancel.as_ref().ok_or("admitted cancel")?.clone();
+        let retired = cold.survey.retired.clone();
+        assert!(DISPLAY_BUSY.load(Ordering::Acquire));
+        assert!(cold.offline_keeper_picture(None).is_none());
+        assert!(cancel.load(Ordering::Acquire), "route exit actually signals the blocked worker");
+        assert!(cold.offline_keeper_picture(Some((id, [2, 1, 1]))).is_none());
+        assert!(Arc::ptr_eq(cold.survey.keeper_display.cancel.as_ref().ok_or("old worker still held")?, &cancel));
+
+        // Close and open a different real catalog while the old worker remains
+        // inside the gate. Numeric member and UI epochs intentionally collide.
+        cold.close_library().map_err(|e| e.to_string())?;
+        assert!(retired.load(Ordering::Acquire), "closed library retired the old survey");
+        open_offline_fixture(&mut cold, &b, &pb, second_id)?;
+        assert!(cold.offline_keeper_picture(Some((second_id, owner))).is_none());
+        assert!(cold.survey.keeper_display.flight.is_none(), "global permit still belongs to old physical worker");
+        assert!(DISPLAY_BUSY.load(Ordering::Acquire));
+        release.send(()).map_err(|e| e.to_string())?;
+
+        let second = await_keeper(&mut cold, second_id, owner)?;
+        assert_eq!(
+            (second.image().width, second.image().height),
+            (1152, 1728),
+            "only this catalog's historical portrait may arrive; old catalog was landscape"
+        );
+        assert_eq!(cold.survey.decoded, 0);
+        assert_eq!(cold.survey.completed, 0);
+        assert!(cold.survey_decision_stamp(second_id).is_none());
+        assert!(cold.semantic_witness(second_id).is_none());
+        drop(cold);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn warm_keeper_and_rest_fixture(paths: &[PathBuf; 2], lib: &Path) -> Result<[PhotoId; 2], String> {
+        let mut warm = Session::new().with_fs();
+        warm.open_library(lib, false).map_err(|e| e.to_string())?;
+        warm.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
+        let ids = warm.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        let [keeper, rest]: [PhotoId; 2] = ids.try_into().map_err(|_| "two exact members")?;
+        for id in [keeper, rest] {
+            warm.execute("photo.flag", &json!({"ids":[id],"flag":"pick"})).map_err(|e| e.to_string())?;
+        }
+        warm.survey_scan(Some(vec![keeper]), false).map_err(|e| e.to_string())?;
+        finish(&mut warm);
+        warm.survey.auto_count = None;
+        finish(&mut warm);
+        let resources = warm.survey.resources.as_ref().ok_or("fixture resources")?;
+        let pack = resources.pack.as_ref().ok_or("fixture pack")?;
+        let recipe = |id| warm.catalog.photo(id).map(|photo| key(photo)).ok_or("fixture recipe");
+        assert_eq!(pack.info(Kind::Cull, cache_key(recipe(keeper)?, Kind::Cull)).ok_or("kept cull")?.class, Class::Keep);
+        assert_eq!(pack.info(Kind::Thumb, cache_key(recipe(rest)?, Kind::Thumb)).ok_or("rest thumb")?.class, Class::Rest);
+        assert!(!pack.contains(Kind::Cull, cache_key(recipe(rest)?, Kind::Cull)));
+        warm.close_library().map_err(|e| e.to_string())?;
+        drop(warm);
+        Ok([keeper, rest])
+    }
+
+    fn assert_keeper_availability_aba(cold: &mut Session, keeper: PhotoId, paths: &[PathBuf; 2], owner: [u64; 3]) -> Result<(), String> {
+        // An unrelated original going back and gone while we display this exact
+        // Pick cannot invalidate its receipt. The original target's own ABA does.
+        let rest_path = paths[1].to_str().ok_or("rest fixture path")?;
+        let keeper_path = paths[0].to_str().ok_or("keeper fixture path")?;
+        cold.media.availability.found(rest_path);
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found back");
+        cold.media.availability.invalidate(rest_path);
+        let _ = cold.media.availability.exists(rest_path);
+        let start = Instant::now();
+        while !cold.media.availability.is_gone(rest_path) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_some(), "unrelated original found gone");
+
+        // No frame or picture call between found-back and found-gone: tests
+        // the exact original ABA rather than a visible route interruption.
+        cold.media.availability.found(keeper_path);
+        cold.media.availability.invalidate(keeper_path);
+        let _ = cold.media.availability.exists(keeper_path);
+        let start = Instant::now();
+        while !cold.media.availability.is_gone(keeper_path) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "same exact original ABA retires historical receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, owner))).is_none(), "retired request cannot silently follow ABA");
+        Ok(())
+    }
+
+    fn assert_keeper_receipt_replacements(cold: &mut Session, keeper: PhotoId) -> Result<(), String> {
+        // A different display owner retires a prior display even if the target is the same.
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none());
+        let _ = await_keeper(cold, keeper, [2, 1, 1])?;
+        let resources = cold.survey.resources.as_ref().ok_or("cold resources")?;
+        let recipe = key(cold.catalog.photo(keeper).ok_or("keeper")?);
+        let entry = resources.store.get(keeper, recipe).ok_or("actual Reads row")?;
+        resources.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "replacement row retires prior display receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 1, 1]))).is_none(), "the retired request never follows a replacement");
+        let _ = await_keeper(cold, keeper, [3, 1, 1])?;
+        let pack = cold.survey.resources.as_ref().and_then(|r| r.pack.as_ref()).ok_or("cold pack")?;
+        let packed = cache_key(recipe, Kind::Cull);
+        let resident = pack.resident_witness(Kind::Cull, packed).ok_or("current resident")?;
+        let prior = pack.read_exact_resident(&resident).ok_or("derived record")?;
+        // A new pack record at the same key is not the old accepted receipt.
+        // This is only an authored derived-cache mutation, no original read.
+        pack.put(Kind::Cull, packed, (prior.width, prior.height), prior.bytes(), Class::Keep).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "replacement pack retires prior display receipt");
+        assert!(cold.offline_keeper_picture(Some((keeper, [3, 1, 1]))).is_none(), "no relookup on the stale request");
+        let store = &cold.survey.resources.as_ref().ok_or("cold resources")?.store;
+        let mut unknown = (*entry).clone();
+        unknown.source = Source::Unknown;
+        store.put(keeper, unknown).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [4, 1, 1]))).is_none(), "unknown source cannot authorize historical display");
+        assert!(cold.survey.keeper_display.flight.is_none(), "no worker for unknown source");
+        cold.survey.resources.as_ref().ok_or("cold resources")?.store.put(keeper, (*entry).clone()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn assert_keeper_selection_and_recipe(cold: &mut Session, keeper: PhotoId, rest: PhotoId) -> Result<(), String> {
+        cold.execute("library.select", &json!({"ids":[rest],"active":rest})).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 2, 1]))).is_none(), "wrong selected physical member");
+        assert!(cold.offline_keeper_picture(Some((rest, [2, 2, 1]))).is_none(), "Rest Thumb cannot substitute");
+        cold.execute("library.select", &json!({"ids":[keeper],"active":keeper})).map_err(|e| e.to_string())?;
+        let _ = await_keeper(cold, keeper, [2, 3, 1])?;
+        assert!(cold.offline_keeper_picture(None).is_none(), "leaving the route retires the display");
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none());
+        let _ = await_keeper(cold, keeper, [2, 3, 1])?;
+        cold.execute("develop.set", &json!({"ids":[keeper],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
+        assert!(cold.offline_keeper_picture(Some((keeper, [2, 3, 1]))).is_none(), "different rendition cannot use the prior kept recipe");
+        Ok(())
+    }
+
+    #[test]
+    fn offline_keeper_cold_display_only_retained_pick_and_refuses_rest_recipe_selection_and_receipt() -> Result<(), String> {
+        let _guard = KEEPER_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("offline-keeper-display");
+        let paths = [dir.join("keeper.jpg"), dir.join("rest.jpg")];
+        fixture(&paths[0], 7);
+        fixture(&paths[1], 23);
+        let lib = dir.join("library");
+        let [keeper, rest] = warm_keeper_and_rest_fixture(&paths, &lib)?;
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::rename(path, dir.join(format!("offline-{i}.jpg"))).map_err(|e| e.to_string())?;
+        }
+
+        let mut cold = Session::new().with_fs();
+        cold.open_library(&lib, false).map_err(|e| e.to_string())?;
+        cold.execute("library.select", &json!({"ids":[keeper],"active":keeper})).map_err(|e| e.to_string())?;
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = probes.clone();
+        cold.media.availability.set_probe(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        cold.media.availability.run_in_background(Arc::new(|| {}));
+        assert!(cold.offline_keeper_picture(Some((keeper, [1, 1, 1]))).is_none(), "unknown is not evidence of offline");
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "display must not ask availability");
+        for path in &paths {
+            let path = path.to_str().ok_or("fixture path")?;
+            let _ = cold.media.availability.exists(path); // separate ordinary availability observer
+            let start = Instant::now();
+            while !cold.media.availability.is_gone(path) {
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let mut probes_before = probes.load(Ordering::SeqCst);
+        let owner = [1, 1, 1];
+        let picture = await_keeper(&mut cold, keeper, owner)?;
+        assert_eq!((picture.image().width, picture.image().height), (1728, 1152));
+        assert_eq!(cold.survey.decoded, 0);
+        assert_eq!(cold.survey.completed, 0);
+        assert!(cold.survey.pending.is_empty() && cold.survey.flight.is_empty());
+        assert!(cold.survey.pictures.peek(&keeper).is_none() && cold.survey.thumbs.peek(&keeper).is_none());
+        assert!(cold.survey_decision_stamp(keeper).is_none());
+        assert!(cold.semantic_witness(keeper).is_none());
+        assert!(cold.aesthetic_reading(keeper).is_none());
+        assert_eq!(probes.load(Ordering::SeqCst), probes_before);
+
+        assert_keeper_availability_aba(&mut cold, keeper, &paths, owner)?;
+        probes_before = probes.load(Ordering::SeqCst);
+
+        assert_keeper_receipt_replacements(&mut cold, keeper)?;
+        assert_keeper_selection_and_recipe(&mut cold, keeper, rest)?;
+        assert_eq!(cold.survey.decoded, 0);
+        assert_eq!(cold.survey.completed, 0);
+        assert_eq!(probes.load(Ordering::SeqCst), probes_before);
+        drop(cold);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     #[test]

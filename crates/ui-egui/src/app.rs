@@ -93,6 +93,8 @@ impl LightcraftApp {
             exposure_inspection: None,
             services,
             renderer: render::Renderer::default(),
+            offline_keeper_texture: None,
+            offline_keeper_request: None,
             perf: Perf::default(),
             caches: Caches::default(),
             integrated_titlebar: false,
@@ -510,6 +512,11 @@ impl LightcraftApp {
         self.ui.note_right();
         self.ui.note_grid();
         self.selection_changes();
+        if view_before != self.ui.view || source_before != self.session.source {
+            self.clear_offline_keeper();
+        } else {
+            self.reconcile_offline_keeper();
+        }
         crate::contact_sheet::reconcile(self);
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
@@ -1434,6 +1441,92 @@ impl LightcraftApp {
         stopped && idle
     }
 
+    /// A physical Pick with known missing original, in Library only. A
+    /// known actual smart preview keeps its existing independent behavior.
+    /// The established Smart Preview availability check may warm its own
+    /// derived-file cache; the historical route asks no original probe.
+    pub(crate) fn offline_keeper_route(&self, id: lightcraft_catalog::PhotoId) -> bool {
+        if cfg!(target_arch = "wasm32")
+            || self.session.active() != Some(id)
+            || self.session.selection.ids.as_slice() != [id]
+            || (self.session.catalog.shown_for(id) != id && self.inspected_exposure_member() != Some(id))
+            || self.ui.workstation() != state::Workstation::Library
+            || !(self.ui.view.is_grid()
+                || (self.ui.view == state::ViewMode::Detail
+                    && self.ui.before_after == state::BeforeAfter::Off
+                    && matches!(self.ui.zoom, state::Zoom::Fit)))
+            || self.session.interaction.is_some()
+        {
+            return false;
+        }
+        let Some(p) = self.session.catalog.photo(id) else { return false };
+        p.in_library()
+            && !p.is_video()
+            && p.copy_of.is_none()
+            && p.flag == lightcraft_catalog::Flag::Pick
+            && p.library_file().is_some_and(|path| self.session.media.availability.is_gone(path))
+            && !self.session.media.smart_dir.as_ref().is_some_and(|dir| self.session.media.smart_availability.exists(dir, p))
+    }
+
+    fn clear_offline_keeper(&mut self) {
+        if self.offline_keeper_request.take().is_some() {
+            let _ = self.session.offline_keeper_picture(None);
+        }
+        self.offline_keeper_texture = None;
+    }
+
+    fn offline_keeper_owner(&mut self) -> [u64; 3] {
+        let route = match self.ui.view {
+            state::ViewMode::PhotoGrid => 1,
+            state::ViewMode::SquareGrid => 2,
+            _ => 3, // the route predicate already restricts this to Library Detail
+        };
+        [self.ui.workstation_revision, self.selection_changes(), route]
+    }
+
+    fn reconcile_offline_keeper(&mut self) {
+        let Some((generation, member, owner)) = self.offline_keeper_request else {
+            // A cancelled, bounded read may have finished since the route
+            // left; drain its retired result without opening anything.
+            let _ = self.session.offline_keeper_picture(None);
+            return;
+        };
+        if generation != self.session.library_generation() || !self.offline_keeper_route(member) || self.offline_keeper_owner() != owner {
+            self.clear_offline_keeper();
+        }
+    }
+
+    pub(crate) fn offline_keeper_screen(&mut self, ctx: &egui::Context, id: lightcraft_catalog::PhotoId) -> Option<(egui::TextureId, [usize; 2])> {
+        if !self.offline_keeper_route(id) {
+            self.clear_offline_keeper();
+            return None;
+        }
+        let owner = self.offline_keeper_owner();
+        self.offline_keeper_request = Some((self.session.library_generation(), id, owner));
+        let Some(picture) = self.session.offline_keeper_picture(Some((id, owner))) else {
+            self.offline_keeper_texture = None;
+            // Includes a pending derived-store open or globally bounded worker.
+            if self.session.offline_keeper_waiting() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+            return None;
+        };
+        let image = picture.image();
+        if image.width.max(image.height) > self.max_texture_side {
+            self.offline_keeper_texture = None;
+            return None;
+        }
+        if !self.offline_keeper_texture.as_ref().is_some_and(|(member, old, _)| *member == id && std::sync::Arc::ptr_eq(old, image)) {
+            let texture = ctx.load_texture("historical keeper preview", render::color_image(image), egui::TextureOptions::LINEAR);
+            self.offline_keeper_texture = Some((id, image.clone(), texture));
+        }
+        self.offline_keeper_texture.as_ref().map(|(_, img, tex)| (tex.id(), [img.width, img.height]))
+    }
+
+    pub(crate) fn offline_keeper_drawn(&self, id: lightcraft_catalog::PhotoId) -> bool {
+        self.offline_keeper_texture.as_ref().is_some_and(|(member, _, _)| *member == id)
+    }
+
     /// Background and queue work. Called before layout on every host pass and, while the window is
     /// hidden, from `Context::run_logic`. It may read the refreshed viewport fields only: never
     /// `i.time`, events, keys or dropped files.
@@ -1442,6 +1535,7 @@ impl LightcraftApp {
         self.drain_ui_completions(ctx);
         panels::cull::recovery_logic_boundary(self, ctx);
         self.ui.note_grid();
+        self.reconcile_offline_keeper();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         if self.egui_ctx.is_none() {

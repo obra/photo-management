@@ -191,12 +191,36 @@ pub enum Gesture {
     },
 }
 
-/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
-/// full-screen aware), crop overlays and the render requests for the current view, or, when no
-/// photo is active, the empty-library message if the library is empty and "No photo selected"
-/// otherwise.
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
+/// A photo-first, fit-only historical display. No normal renderer slot,
+/// image geometry for edit tools, navigator, zoom promise or inference.
+fn show_offline_keeper(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    canvas: Rect,
+    id: PhotoId,
+    photo: &lightcraft_catalog::Photo,
+    (texture, dims): (egui::TextureId, [usize; 2]),
+) {
+    look_ahead::clear(app);
+    app.image_rect = None;
+    app.after_pane = None;
+    app.region_view = None;
+    app.region_before_view = None;
+    let resp = ui.interact(canvas, egui::Id::unique("offline-keeper-loupe"), Sense::hover());
+    announce_photo(app, &resp, photo);
+    let shown = fit_texture_rect(canvas.shrink(loupe_margin(app.ui.fullscreen, false)), dims);
+    ui.painter().image(texture, shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    app.loupe_shown = Some((id, "offlineCached"));
+    if !app.ui.fullscreen && app.inspected_exposure_member() == Some(id) {
+        info::inspected_exposure_badge(ui, canvas, &photo.format, app.session.catalog.settings().pairs);
+    }
+    let text = crate::i18n::tr("Original offline · cached preview");
+    let pill = loupe_pill(ui, canvas, shown, None, "loupe:offlineCached", text, true);
+    ui.interact(pill, egui::Id::unique("offline-keeper-label"), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+}
+
+fn detail_canvas(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (Rect, bool) {
     let full = ui.max_rect();
     let fullscreen = app.ui.fullscreen;
     let show_film = app.ui.filmstrip && !fullscreen;
@@ -206,12 +230,30 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if show_film {
         filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
+    (canvas, fullscreen)
+}
+
+/// Draw the Develop loupe: the optional filmstrip, the fitted or zoomed photo (before/after and
+/// full-screen aware), crop overlays and the render requests for the current view, or, when no
+/// photo is active, the empty-library message if the library is empty and "No photo selected"
+/// otherwise.
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let (canvas, fullscreen) = detail_canvas(app, ui);
     let Some(id) = app.session.active() else {
         look_ahead::clear(app);
         show_no_photo(app, ui, canvas);
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    if app.offline_keeper_route(id)
+        && let Some(picture) = app.offline_keeper_screen(ui.ctx(), id)
+    {
+        show_offline_keeper(app, ui, canvas, id, &photo, picture);
+        return;
+    }
+    // A historical request without a positive receipt never replaces the
+    // pre-existing renderer or its ordinary cached display.
     brief_info(app, ui.ctx(), id);
     let d = (*photo.develop).clone();
     // Hide the mask handles along with their effects. Full-screen preview hides all tools.
