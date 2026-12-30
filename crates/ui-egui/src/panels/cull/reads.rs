@@ -215,7 +215,7 @@ fn cue_meter(ui: &mut Ui, id: &str, about: About, cue: Cue) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full));
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &full);
     crate::widgets::register_response(id, row, &response);
-    egui::Tooltip::for_widget(&response).width(220.0).gap(8.0).show(|ui| ui.label(&full));
+    egui::Tooltip::for_enabled(&response).width(220.0).gap(8.0).show(|ui| ui.label(&full));
 }
 
 fn badge(ui: &mut Ui, face: usize, key: &str, about: About, cue: Cue) {
@@ -638,6 +638,40 @@ mod tests {
             shown |= view.painted_text().iter().any(|s| s.contains(expected));
         }
         assert!(shown, "actual hover must disclose the full reading: {expected}");
+    }
+
+    #[test]
+    fn whole_photo_tooltips_are_hover_only_and_do_not_cover_other_rows() {
+        use crate::headless::HeadlessView;
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
+        let abouts = [About::Focus, About::Motion, About::Light];
+        let cue = Cue::is(Level::Good);
+        let expected = abouts.map(|about| format!("{}: {}", tr(words::name(about)), tr(words::cue(about, cue))));
+        let draw = |ui: &mut Ui| {
+            for about in abouts {
+                detail_row(ui, about, cue);
+            }
+        };
+        let mut motion = None;
+        // Even after the tooltip delay, an untouched inspector must paint
+        // only the quiet metric labels and meters, not its hover-only text.
+        for i in 0..3 {
+            view.run(HeadlessView::raw_input(vec2(260.0, 180.0), 1.0, i as f64, vec![]), draw);
+            let painted = view.painted_text();
+            assert!(expected.iter().all(|e| !painted.iter().any(|s| s.contains(e))), "idle tooltips: {painted:?}");
+            motion = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "cull:meter:motion").map(|(_, r)| r);
+        }
+        let point = motion.expect("real Motion meter").center();
+        let mut shown = false;
+        for i in 0..10 {
+            let events = if i == 0 { vec![egui::Event::PointerMoved(point)] } else { vec![] };
+            view.run(HeadlessView::raw_input(vec2(260.0, 180.0), 1.0, 3.0 + i as f64 * 0.25, events), draw);
+            let painted = view.painted_text();
+            shown |= painted.iter().any(|s| s.contains(&expected[1]));
+            assert!(!painted.iter().any(|s| s.contains(&expected[0]) || s.contains(&expected[2])), "unhovered tooltips: {painted:?}");
+        }
+        assert!(shown, "hovering Motion still discloses its full reading");
     }
 
     fn meter_colors(view: &crate::headless::HeadlessView, bound: Rect) -> [Color32; 3] {
