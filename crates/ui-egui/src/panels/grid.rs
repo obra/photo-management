@@ -1522,7 +1522,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
             if resp.is_some() && host::live(ui) && ui.ctx().viewport_id() == egui::ViewportId::ROOT && ui.clip_rect().contains_rect(mark) {
                 let badge = ui.interact(
                     mark,
-                    ui.id().with((
+                    ui.scope_id().with((
                         "exposure-disclosure",
                         app.session.library_generation(),
                         app.ui.workstation_revision,
@@ -1972,10 +1972,10 @@ fn begin_exposure_disclosure(app: &mut LightcraftApp, ctx: &egui::Context, lead:
     }
     dismiss_exposure_disclosure(app, ctx);
     app.cull_view.armed = None;
-    if app.session.active() != Some(lead) || app.session.selection.ids.as_slice() != [lead] {
-        if app.run("library.select", json!({"ids":[lead.0],"active":lead.0})).is_err() {
-            return;
-        }
+    if (app.session.active() != Some(lead) || app.session.selection.ids.as_slice() != [lead])
+        && app.run("library.select", json!({"ids":[lead.0],"active":lead.0})).is_err()
+    {
+        return;
     }
     let companions = app.session.catalog.companions(lead);
     if companions.is_empty() {
