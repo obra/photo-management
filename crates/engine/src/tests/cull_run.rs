@@ -1986,3 +1986,81 @@ fn durable_cull_scope_transition_cannot_aba_but_noop_preserves_ticket() {
     assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
     s.close_library().unwrap();
 }
+
+// Use the actual persisted catalog and old Review ticket; never touch original files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recorded_subsecond_split_revokes_frozen_pair_scope_across_reopen() {
+    use lightcraft_catalog::{CaptureProvenance, MediaKind};
+    let dir = super::TestDir::new("precise-pair-cull-reopen");
+    let (raw, jpeg, old_ticket, inverse);
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        call(&mut s, "library.pairs", json!({"on":true}));
+        raw = s.catalog.alloc_photo_id();
+        jpeg = s.catalog.alloc_photo_id();
+        let make = |id, name: &str, format, kind, flag, rating| {
+            let date = "2016-05-14T10:00:00.123";
+            let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, name, format, 6000, 4000, date);
+            p.kind = kind;
+            p.captured = Some(date.into());
+            p.capture_provenance = CaptureProvenance::RecordedMetadata;
+            p.flag = flag;
+            p.rating = rating;
+            p
+        };
+        s.commit(
+            "Precise pair",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(make(raw, "SAME.NEF", "NEF", MediaKind::Raw, Flag::Reject, 4)) },
+                    Op::AddPhoto { photo: Box::new(make(jpeg, "SAME.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3)) },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+        let old = call(&mut s, "cull.start", json!({"sourceOnly":true}));
+        assert_eq!(old["counts"]["photos"], 1);
+        old_ticket = old["run"].clone();
+        s.flush_cull().unwrap();
+        s.commit(
+            "Recorded timestamp correction",
+            Op::capture_with_provenance(jpeg, Some("2016-05-14T10:00:00.956".into()), CaptureProvenance::RecordedMetadata),
+        )
+        .unwrap();
+        inverse = s.undo.last().unwrap().op.clone();
+        assert_eq!(s.catalog.companion_of(jpeg), None);
+        assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+        assert!(s.execute("cull.commit", &json!({"run":old_ticket,"photo":raw.0})).is_err());
+        assert_exact_precise_pair_marks(&s, raw, jpeg);
+        s.close_library().unwrap();
+    }
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), None);
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    assert!(s.execute("cull.commit", &json!({"run":old_ticket,"photo":raw.0})).is_err());
+    assert_exact_precise_pair_marks(&s, raw, jpeg);
+    let fresh = call(&mut s, "cull.start", json!({"sourceOnly":true,"restart":true}));
+    assert_ne!(fresh["run"], old_ticket);
+    assert_eq!(fresh["counts"]["photos"], 2);
+    // Current-session replay of the exact returned inverse proves a refold does
+    // not resurrect either old decision scope or rewrite the physical marks.
+    s.commit("Restore precise timestamp", inverse).unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+    for ticket in [old_ticket, fresh["run"].clone()] {
+        assert!(s.execute("cull.commit", &json!({"run":ticket,"photo":raw.0})).is_err());
+    }
+    assert_exact_precise_pair_marks(&s, raw, jpeg);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_exact_precise_pair_marks(s: &Session, raw: PhotoId, jpeg: PhotoId) {
+    assert_eq!(s.catalog.photo(raw).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Reject, 4, false)));
+    assert_eq!(s.catalog.photo(jpeg).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Pick, 3, false)));
+}

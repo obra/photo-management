@@ -26,7 +26,28 @@ pub(crate) fn time_parts(t: Option<&str>) -> Vec<u32> {
 fn agree(raw: &Photo, other: &Photo) -> bool {
     let parts = |p: &Photo| if p.capture_provenance.clock_untrusted() { Vec::new() } else { time_parts(p.captured.as_deref()) };
     let (a, b) = (parts(raw), parts(other));
-    let times = a.iter().zip(&b).all(|(a, b)| a == b);
+    let fractional = |p: &Photo, parts: &[u32]| {
+        if p.capture_provenance != CaptureProvenance::RecordedMetadata {
+            return None;
+        }
+        let iso = p.captured.as_deref()?;
+        if parts.len() != 6
+            || iso.as_bytes().get(10) != Some(&b'T')
+            || !crate::dates::ends_as_a_time_does(iso)
+            || lightcraft_meta::DateTime::parse_iso(iso).is_none()
+        {
+            return None;
+        }
+        let digits: String = iso.get(19..)?.strip_prefix('.')?.chars().take_while(char::is_ascii_digit).take(7).collect();
+        let n = digits.len();
+        let value = digits.parse::<u32>().ok()?;
+        Some(value * 10u32.pow(7 - n as u32))
+    };
+    let fractions_agree = match (fractional(raw, &a), fractional(other, &b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    let times = fractions_agree && a.iter().zip(&b).all(|(a, b)| a == b);
     let serial = |p: &Photo| Some(p.meta.serial_number.trim().to_lowercase()).filter(|s| s.chars().any(|c| c != '0'));
     let camera = |p: &Photo| p.meta.camera.trim().to_lowercase();
     let cameras = match (serial(raw), serial(other)) {
@@ -158,6 +179,105 @@ fn what_is_not_of_one_press_is_not_a_pair() {
     assert_eq!(with(&|p| p.format = "HEIF".into()), 1, "a camera HEIF companion");
     assert_eq!(with(&|p| p.source = Source::File { path: "/other/DSC_1.JPG".into() }), 2, "in another folder");
     assert_eq!(shown(&library(vec![file(1, "DSC_1.NEF"), file(2, "DSC_1.JPG"), file(3, "dsc_1.nef")]), "").len(), 3, "two raws of one name");
+}
+
+/// Distinct precise recorded instants within one second must not hide either original.
+#[test]
+fn precise_subseconds_disagree_only_when_both_are_known() {
+    let captured = |fraction: &str| Some(format!("2016-05-14T10:00:00{fraction}"));
+    for (a, b, paired) in [
+        (".123", ".956", false),
+        (".000", ".956", false),
+        (".123", ".123", true),
+        (".123", ".123000", true),
+        (".123+01:00", ".956+01:00", false),
+        (".123", "", true),
+        ("", ".956", true),
+        (".123", ".invalid", true),
+    ] {
+        let mut raw = file(1, "same.nef");
+        let mut jpeg = file(2, "same.jpg");
+        raw.captured = captured(a);
+        jpeg.captured = captured(b);
+        raw.capture_provenance = CaptureProvenance::RecordedMetadata;
+        jpeg.capture_provenance = CaptureProvenance::RecordedMetadata;
+        raw.flag = Flag::Reject;
+        raw.rating = 4;
+        jpeg.flag = Flag::Pick;
+        jpeg.rating = 3;
+        let c = library(vec![raw, jpeg]);
+        assert_eq!(c.companion_of(PhotoId(2)), paired.then_some(PhotoId(1)), "{a} vs {b}");
+        assert_eq!(shown(&c, "").len(), if paired { 1 } else { 2 });
+        assert_eq!(c.photo(PhotoId(1)).map(|p| (p.flag, p.rating)), Some((Flag::Reject, 4)));
+        assert_eq!(c.photo(PhotoId(2)).map(|p| (p.flag, p.rating)), Some((Flag::Pick, 3)));
+        pairs_agree(&c).unwrap();
+    }
+}
+
+#[test]
+fn malformed_recorded_calendar_and_zone_do_not_supply_precise_subseconds() {
+    for (a, b) in [
+        ("2016-02-30T10:00:00.123", "2016-02-30T10:00:00.956"),
+        ("2016-05-14T10:00:00.123+99:99", "2016-05-14T10:00:00.956+99:99"),
+        ("2016-05-14T10:00:00.123+01:60", "2016-05-14T10:00:00.956+01:60"),
+    ] {
+        let mut raw = file(1, "same.nef");
+        let mut jpeg = file(2, "same.jpg");
+        raw.captured = Some(a.into());
+        jpeg.captured = Some(b.into());
+        raw.capture_provenance = CaptureProvenance::RecordedMetadata;
+        jpeg.capture_provenance = CaptureProvenance::RecordedMetadata;
+        let c = library(vec![raw, jpeg]);
+        assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)), "{a} vs {b}: prior same-second behavior");
+        pairs_agree(&c).unwrap();
+    }
+}
+
+#[test]
+fn unknown_declared_and_filesystem_subseconds_do_not_create_new_pair_evidence() {
+    for provenance in [CaptureProvenance::Unknown, CaptureProvenance::UserDeclared, CaptureProvenance::FileModified] {
+        for raw_has_recorded_time in [true, false] {
+            let mut raw = file(1, "same.nef");
+            raw.captured = Some("2016-05-14T10:00:00.123".into());
+            let mut jpeg = file(2, "same.jpg");
+            jpeg.captured = Some("2016-05-14T10:00:00.956".into());
+            raw.capture_provenance = if raw_has_recorded_time { CaptureProvenance::RecordedMetadata } else { provenance };
+            jpeg.capture_provenance = if raw_has_recorded_time { provenance } else { CaptureProvenance::RecordedMetadata };
+            let c = library(vec![raw, jpeg]);
+            assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)), "{provenance:?}, raw recorded: {raw_has_recorded_time}");
+            pairs_agree(&c).unwrap();
+        }
+    }
+}
+
+#[test]
+fn late_precise_conflict_unpairs_without_changing_physical_marks() {
+    let mut raw = file(1, "same.nef");
+    raw.captured = Some("2016-05-14T10:00:00.123".into());
+    raw.capture_provenance = CaptureProvenance::RecordedMetadata;
+    raw.flag = Flag::Reject;
+    let mut jpeg = file(2, "same.jpg");
+    jpeg.captured = Some("2016-05-14T10:00:00".into());
+    jpeg.capture_provenance = CaptureProvenance::RecordedMetadata;
+    jpeg.flag = Flag::Pick;
+    let mut c = library(vec![raw]);
+    c.apply(Op::AddPhoto { photo: Box::new(jpeg) }).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    let undo = c.apply(Op::capture_with_provenance(PhotoId(2), Some("2016-05-14T10:00:00.956".into()), CaptureProvenance::RecordedMetadata)).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), None);
+    assert_eq!(shown(&c, ""), [1, 2]);
+    assert_eq!(Catalog::from_snapshot(&c.to_snapshot()).unwrap().companion_of(PhotoId(2)), None);
+    assert_eq!(c.photo(PhotoId(1)).map(|p| p.flag), Some(Flag::Reject));
+    assert_eq!(c.photo(PhotoId(2)).map(|p| p.flag), Some(Flag::Pick));
+    let provenance_undo = c
+        .apply(Op::SetCaptureProvenance { id: PhotoId(2), captured: Some("2016-05-14T10:00:00.956".into()), provenance: CaptureProvenance::Unknown })
+        .unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    c.apply(provenance_undo).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), None);
+    c.apply(undo).unwrap();
+    assert_eq!(c.companion_of(PhotoId(2)), Some(PhotoId(1)));
+    pairs_agree(&c).unwrap();
 }
 
 /// A list on the screen follows a photo that becomes a companion of another, and one that is none any more.

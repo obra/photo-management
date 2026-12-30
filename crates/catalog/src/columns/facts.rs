@@ -3,7 +3,7 @@
 use lightcraft_meta::RegionKind;
 
 use super::put;
-use crate::{MediaKind, Photo, StopHint};
+use crate::{CaptureProvenance, MediaKind, Photo, StopHint};
 
 /// No number: the photo doesn't say.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -22,6 +22,8 @@ pub(crate) mod bit {
     pub(crate) const FACES: u32 = 1 << 12;
     /// Displayed date is a known filesystem fallback, not camera time.
     pub(crate) const CLOCK_UNTRUSTED: u32 = 1 << 13;
+    /// Valid recorded local capture time includes an explicit fractional second (including .000).
+    pub(crate) const KNOWN_SUBSECOND: u32 = 1 << 14;
     /// [`super::shape`], from here up.
     pub(crate) const SHAPE_AT: u32 = 16;
 }
@@ -46,6 +48,14 @@ impl Facts {
         let number = |v: Option<f32>| v.filter(|v| !v.is_nan()).map_or(NONE, f32::to_bits);
         // (a camera steps in thirds or halves; a half is told from its neighbours, which is all that is asked)
         let bias = m.exposure_bias.filter(|b| b.is_finite()).map(|b| (b * 3.0).round() as i8);
+        let known_subsecond = p.capture_provenance == CaptureProvenance::RecordedMetadata
+            && p.captured.as_deref().is_some_and(|iso| {
+                super::plain_time(iso) == Some(19)
+                    && iso.as_bytes().get(19) == Some(&b'.')
+                    && iso.as_bytes().get(20).is_some_and(u8::is_ascii_digit)
+                    && crate::dates::ends_as_a_time_does(iso)
+                    && lightcraft_meta::DateTime::parse_iso(iso).is_some()
+            });
         let marks = [
             (bias.is_some(), bit::BIASED),
             (p.stop_hint == StopHint::Break, bit::BREAK),
@@ -53,6 +63,7 @@ impl Facts {
             (crate::rules::valid_gps(m.gps).is_some(), bit::GPS),
             (m.regions.iter().any(|r| r.kind == RegionKind::Face), bit::FACES),
             (p.capture_provenance.clock_untrusted(), bit::CLOCK_UNTRUSTED),
+            (known_subsecond, bit::KNOWN_SUBSECOND),
         ];
         let bits = marks.into_iter().filter(|(on, _)| *on).fold(0, |all, (_, b)| all | b);
         Facts {
