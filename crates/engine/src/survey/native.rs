@@ -103,6 +103,20 @@ struct Finished {
     class: Class,
     result: Result<Product, String>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AnalyzeContext {
+    member: PhotoId,
+    selected: PhotoId,
+    selection_generation: u64,
+    recipe: Hash128,
+    detail: bool,
+}
+
+struct AnalyzeFlight {
+    context: AnalyzeContext,
+    cancelled: Arc<AtomicBool>,
+}
+
 struct Flight {
     volume: String,
     since: Instant,
@@ -275,6 +289,14 @@ pub struct Survey {
     pending: VecDeque<Want>,
     queued: HashSet<PhotoId>,
     flight: HashMap<PhotoId, Flight>,
+    // Host-only fresh exposure action; never part of the ordinary scan queue.
+    analyze_context: Option<AnalyzeContext>,
+    analyze_nonce: u64,
+    analyze_cancelled_context: Option<AnalyzeContext>,
+    analyze_flight: Option<AnalyzeFlight>,
+    // Bounded fail-closed set: a failed fresh pair is not cold-pack authority
+    // in this session. Further explicit clicks stop at capacity.
+    analyze_failed: HashSet<(PhotoId, Hash128)>,
     tx: Sender<Finished>,
     rx: Receiver<Finished>,
     // Actual joint worker receipt, never rebuilt from cold cache.
@@ -326,6 +348,11 @@ impl Default for Survey {
             pending: VecDeque::new(),
             queued: HashSet::new(),
             flight: HashMap::new(),
+            analyze_context: None,
+            analyze_nonce: 0,
+            analyze_cancelled_context: None,
+            analyze_flight: None,
+            analyze_failed: HashSet::new(),
             tx,
             rx,
             semantic_pairs: Lru::new(512),
@@ -361,6 +388,9 @@ impl Default for Survey {
 impl Drop for Survey {
     fn drop(&mut self) {
         self.retired.store(true, Ordering::Release);
+        if let Some(flight) = &self.analyze_flight {
+            flight.cancelled.store(true, Ordering::Release);
+        }
     }
 }
 fn follow(s: &mut Session) {
@@ -625,6 +655,7 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
         retired: s.survey.retired.clone(),
         target,
         thumb_only: w.edge <= THUMB_EDGE,
+        fresh_aesthetic: false,
         original_edge: p.width.max(p.height) as usize,
         class: w.class,
         origin: p.source.clone(),
@@ -717,6 +748,27 @@ fn collect(s: &mut Session) {
     let mut looks = Vec::new();
     while let Ok(done) = s.survey.rx.try_recv() {
         s.survey.flight.remove(&done.id);
+        if s.survey.analyze_flight.as_ref().is_some_and(|f| f.context.member == done.id) {
+            let Some(flight) = s.survey.analyze_flight.take() else { continue };
+            s.survey.analyze_nonce = next_analyze_nonce();
+            let joint = done.result.as_ref().ok().and_then(|product| product.semantic_pair.as_ref()).is_some_and(|pair| {
+                s.survey.resources.as_ref().and_then(|r| r.pack.as_ref().map(|pack| pair.current(done.id, done.key, pack, &r.store))).unwrap_or(false)
+            });
+            let partial = s.survey.resources.as_ref().is_some_and(|r| {
+                r.store.get(done.id, done.key).is_some()
+                    || r.pack.as_ref().is_some_and(|pack| pack.contains(Kind::Cull, cache_key(done.key, Kind::Cull)))
+            });
+            if !joint && partial {
+                s.survey.analyze_failed.insert((done.id, done.key));
+            }
+            // Never deliver an expired owned source result to the aesthetic service.
+            if flight.cancelled.load(Ordering::Acquire)
+                || current_analyze_context(s, flight.context.member, flight.context.detail) != Some(flight.context)
+                || s.survey.analyze_context != Some(flight.context)
+            {
+                continue;
+            }
+        }
         if s.catalog.photo(done.id).is_none_or(|p| key(p) != done.key) {
             continue;
         }
@@ -728,6 +780,7 @@ fn collect(s: &mut Session) {
                     && !s.survey.retired.load(Ordering::Acquire)
                     && pair.current(done.id, done.key, pack, &resources.store)
                 {
+                    s.survey.analyze_failed.remove(&(done.id, done.key));
                     s.survey.semantic_pairs.insert(done.id, pair, 1);
                 }
                 if let Some(attempt) = product.aesthetic {
@@ -802,7 +855,153 @@ fn collect(s: &mut Session) {
     }
 }
 
+// The token is UI-local authority, not a cache key or persisted identifier.
+// Never reuse a retired native button for a different exposure/consent/action.
+fn next_analyze_nonce() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn current_analyze_context(s: &Session, member: PhotoId, detail: bool) -> Option<AnalyzeContext> {
+    if s.view_updating() {
+        return None;
+    }
+    if !s.survey.library.as_ref().is_some_and(|lib| Arc::ptr_eq(lib, &s.library_identity)) || s.survey.retired.load(Ordering::Acquire) {
+        return None;
+    }
+    let [selected] = s.selection.ids.as_slice() else { return None };
+    if s.selection.active != Some(*selected) || member != if detail { *selected } else { s.catalog.shown_for(*selected) } {
+        return None;
+    }
+    let photo = s.catalog.photo(member).filter(|p| p.in_library() && !p.is_video())?;
+    let path = photo.library_file()?;
+    if s.media.availability.is_gone(path) {
+        return None;
+    }
+    let recipe = key(photo);
+    // Interest proves the qualified (or private test) runner still owns this exact member.
+    s.aesthetics.interest(member, recipe)?;
+    Some(AnalyzeContext { member, selected: *selected, selection_generation: s.selection.ids.generation(), recipe, detail })
+}
+
 impl Session {
+    /// Trusted UI host observation. Not a serializable command and never a source read.
+    pub(crate) fn aesthetic_observe_library_context(&mut self, member: Option<PhotoId>, detail: bool) {
+        if member.is_some() {
+            follow(self);
+        }
+        let context = member.and_then(|id| current_analyze_context(self, id, detail));
+        if context != self.survey.analyze_context {
+            self.aesthetic_cancel_fresh();
+            self.survey.analyze_cancelled_context = None;
+            self.survey.analyze_nonce = next_analyze_nonce();
+        }
+        self.survey.analyze_context = context;
+    }
+
+    /// Fresh pair only: legacy Reads without Cull or partial writes require paired
+    /// transactional repair. Do not guess that any dash is safe to remeasure.
+    pub fn aesthetic_analyze_available(&self, member: PhotoId) -> bool {
+        let Some(context) = self.survey.analyze_context.filter(|c| c.member == member) else { return false };
+        if current_analyze_context(self, member, context.detail) != Some(context)
+            || self.survey.analyze_flight.is_some()
+            || self.survey.analyze_failed.len() >= 512
+            || self.survey.analyze_failed.contains(&(member, context.recipe))
+            || !self.semantic_survey_idle()
+            || self.faces.in_flight.contains(&member)
+            || self.survey.errors.get(&member).is_some_and(|(k, _, at)| *k == context.recipe && at.elapsed().as_secs() < 30)
+        {
+            return false;
+        }
+        let Some(resources) = &self.survey.resources else { return false };
+        let Some(pack) = &resources.pack else { return false };
+        matches!(pack.access(), Access::ReadWrite)
+            && resources.store.writable()
+            && !resources.store.forgotten(member)
+            && resources.store.get(member, context.recipe).is_none()
+            && !pack.contains(Kind::Cull, cache_key(context.recipe, Kind::Cull))
+    }
+
+    /// Stable only while the exact observed Library selection and action
+    /// lifetime are owned. Bind native widget IDs to this value.
+    pub fn aesthetic_analyze_nonce(&self, member: PhotoId) -> Option<u64> {
+        let context = self.survey.analyze_context.filter(|c| c.member == member)?;
+        (current_analyze_context(self, member, context.detail) == Some(context)).then_some(self.survey.analyze_nonce)
+    }
+
+    pub fn aesthetic_analyze_busy(&self, member: PhotoId) -> bool {
+        self.survey.analyze_flight.as_ref().is_some_and(|f| f.context.member == member && !f.cancelled.load(Ordering::Acquire))
+    }
+
+    pub fn aesthetic_cancel_fresh(&mut self) {
+        if let Some(flight) = &self.survey.analyze_flight
+            && !flight.cancelled.swap(true, Ordering::AcqRel)
+        {
+            self.survey.analyze_cancelled_context = Some(flight.context);
+            self.survey.analyze_nonce = next_analyze_nonce();
+        }
+    }
+
+    /// A single synchronous owner admission, but never a blocking decode or
+    /// ordinary queue/scan. The existing single worker flight slot is shared
+    /// with normal work until this worker actually drains.
+    pub fn aesthetic_analyze_fresh(&mut self, member: PhotoId) -> bool {
+        if !self.aesthetic_analyze_available(member) {
+            return false;
+        }
+        let Some(context) = self.survey.analyze_context else { return false };
+        let Some(p) = self.catalog.photo(member) else { return false };
+        let vol = volume(&p.source);
+        let prior = self.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut self.media.availability, prior);
+        let made = make_job(self, Want { id: member, edge: CULL_EDGE, class: Class::Keep, priority: 1 });
+        self.media.availability = visible;
+        let Some(mut job) = made else { return false };
+        if job.key != context.recipe {
+            return false;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Survey drop also retires this per-click flag. No unrelated worker is retired.
+        job.retired = cancelled.clone();
+        // Do not offer an in-flight speculative tensor. Only the normal exact
+        // persisted pair may subsequently feed the existing pack-only provider.
+        job.aesthetic = None;
+        job.fresh_aesthetic = true;
+        // This consent is for aesthetics, not additional face inference.
+        job.detector = None;
+        job.detected = None;
+        let tx = self.survey.tx.clone();
+        let activity = self.activity.clone();
+        let recipe = context.recipe;
+        self.survey.flight.insert(member, Flight { volume: vol, since: Instant::now() });
+        self.survey.analyze_cancelled_context = None;
+        self.survey.analyze_nonce = next_analyze_nonce();
+        self.survey.analyze_flight = Some(AnalyzeFlight { context, cancelled });
+        if let Err(e) = std::thread::Builder::new().name("survey-photo".into()).spawn(move || {
+            let result = crate::guard::catch("analyzing a photo", || super::worker::run(job)).and_then(|x| x);
+            let _ = tx.send(Finished { id: member, key: recipe, class: Class::Keep, result });
+            activity.wake();
+        }) {
+            self.survey.flight.remove(&member);
+            self.survey.analyze_flight = None;
+            self.survey.errors.insert(member, (recipe, e.to_string(), Instant::now()));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn aesthetic_collect_fresh(&mut self) -> bool {
+        if let Some(flight) = &self.survey.analyze_flight {
+            if self.survey.analyze_context != Some(flight.context)
+                || current_analyze_context(self, flight.context.member, flight.context.detail) != Some(flight.context)
+            {
+                self.aesthetic_cancel_fresh();
+            }
+            collect(self); // drains completions, never fills or dispatches a normal scan.
+        }
+        self.survey.analyze_flight.is_some()
+    }
+
     /// No pumping or resource opening. First supervised semantic preflight
     /// may only use a settled survey with no queued, in-flight or scan work.
     /// This is not an admission permit; the future host must prevent new
@@ -1021,6 +1220,12 @@ impl Session {
     pub(crate) fn aesthetic_supply_pack(&mut self) -> bool {
         let Some((member, recipe)) = self.aesthetics.pack_target() else { return false };
         follow(self);
+        if self.survey.analyze_failed.contains(&(member, recipe)) {
+            return false;
+        }
+        if self.survey.analyze_cancelled_context.is_some_and(|c| c.member == member && c.recipe == recipe && self.survey.analyze_context == Some(c)) {
+            return false;
+        }
         let Some(resources) = self.survey.resources.as_ref() else { return self.survey.opening.is_some() };
         if self.survey.flight.contains_key(&member) {
             return false;
@@ -1338,6 +1543,9 @@ impl Session {
             return Err(crate::EngineError::Other("unknown photo".into()));
         }
         self.semantic_withdraw();
+        if self.survey.analyze_flight.as_ref().is_some_and(|f| f.context.member == id) {
+            self.aesthetic_cancel_fresh();
+        }
         self.survey.semantic_pairs.remove(&id);
         let Some(res) = &self.survey.resources else {
             return Err(crate::EngineError::Other("survey store is not ready".into()));
@@ -1853,6 +2061,85 @@ mod tests {
         s.media.availability.found(a_path);
         s.semantic_test_answer_inactive();
         assert_eq!(s.survey.decoded, 2, "rank tests never add a source decode");
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // No survey_scan, survey_pump, cull_picture or ordinary archive scheduling.
+    #[test]
+    fn library_fresh_analyze_is_one_explicit_canonical_read() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("aesthetic-library-fresh-click");
+        let paths = [dir.join("a.jpg"), dir.join("b.jpg")];
+        fixture(&paths[0], 13);
+        fixture(&paths[1], 37);
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.execute("library.import", &json!({"paths":paths,"mode":"add"})).map_err(|e| e.to_string())?;
+        let ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        let (a, b) = (ids[0], ids[1]);
+        s.selection.ids = vec![a].into();
+        s.selection.active = Some(a);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        s.aesthetics.set_test_model(
+            crate::aesthetic_work::ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                lightcraft_faces::aesthetic::read_logits([0.0; 10]).map_err(|e| e.to_string())
+            }),
+        );
+        let started = Instant::now();
+        while !s.aesthetic_analyze_available(a) {
+            s.aesthetic_request_library(Some(a), false);
+            s.aesthetic_pump();
+            assert!(started.elapsed().as_secs() < 10, "fresh explicit action never became available");
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let initial_nonce = s.aesthetic_analyze_nonce(a).ok_or("initial Analyze owner")?;
+        // Selection/paint/poll alone is intentionally powerless.
+        for _ in 0..20 {
+            s.aesthetic_request_library(Some(a), false);
+            s.aesthetic_pump();
+        }
+        assert_eq!(s.survey.decoded, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(s.aesthetic_analyze_nonce(a), Some(initial_nonce));
+        assert_eq!(s.survey_of(a)["status"], "notAnalyzed");
+        s.selection.ids.push(b);
+        s.aesthetic_request_library(Some(a), false);
+        assert!(!s.aesthetic_analyze_available(a));
+        assert_eq!(s.aesthetic_analyze_nonce(a), None);
+        assert!(!s.aesthetic_analyze_fresh(a));
+        s.selection.ids = vec![a].into();
+        s.aesthetic_request_review(Some(a));
+        assert!(!s.aesthetic_analyze_fresh(a), "Review cannot borrow a Library action");
+        s.aesthetic_request_library(Some(a), false);
+        let new_nonce = s.aesthetic_analyze_nonce(a).ok_or("renewed Analyze owner")?;
+        assert_ne!(initial_nonce, new_nonce);
+        assert!(!s.aesthetic_analyze_fresh(b));
+        assert!(s.aesthetic_analyze_fresh(a));
+        assert_ne!(s.aesthetic_analyze_nonce(a), Some(new_nonce));
+        assert!(!s.aesthetic_analyze_fresh(a), "double click must not dispatch another source");
+        let started = Instant::now();
+        while s.aesthetic_reading(a).is_none() {
+            s.aesthetic_request_library(Some(a), false);
+            s.aesthetic_pump();
+            assert!(started.elapsed().as_secs() < 20, "selected click never produced canonical score");
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert_eq!(s.survey.decoded, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s.survey_of(a)["source"], "File");
+        assert_eq!(s.survey_of(b)["status"], "notAnalyzed");
+        assert!(!s.aesthetic_analyze_available(a));
+        assert!(s.survey.scan.is_none() && s.survey.pending.is_empty() && s.survey.queued.is_empty());
+        for id in ids {
+            let p = s.catalog.photo(id).ok_or("fixture photo")?;
+            assert_eq!(p.flag, Flag::None);
+            assert_eq!(p.rating, 0);
+        }
         drop(s);
         std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
         Ok(())

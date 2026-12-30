@@ -38,7 +38,7 @@ pub(crate) fn update_request(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.ui.view == ViewMode::Cull {
         app.session.aesthetic_request_review(member);
     } else {
-        app.session.aesthetic_request(member);
+        app.session.aesthetic_request_library(member, app.ui.view == ViewMode::Detail);
     }
 }
 
@@ -57,6 +57,49 @@ pub(crate) fn show(app: &LightcraftApp, ui: &mut Ui, id: PhotoId, widget: &str) 
     }
     let value = app.session.aesthetic_reading(id).map(|r| r.mean);
     meter(ui, widget, value);
+}
+
+/// The sole explicit source admission belongs in the Library inspector, not
+/// in paint-only Review meters or automatic selection/hover logic.
+pub(crate) fn show_library(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
+    show(app, ui, id, "library:meter:aesthetics");
+    if app.session.aesthetic_status() != AestheticStatus::Ready || app.defer_previews(ui.ctx()) || app.ui.quit {
+        return;
+    }
+    let Some(nonce) = app.session.aesthetic_analyze_nonce(id) else { return };
+    let route = app.ui.workstation_revision;
+    if app.session.aesthetic_analyze_busy(id) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let button = analyze_button(ui, id, nonce, route, true);
+            crate::widgets::register_response("library:aesthetics:cancel", button.rect, &button);
+            if analyze_clicked(ui, &button) && app.session.aesthetic_analyze_nonce(id) == Some(nonce) {
+                app.session.aesthetic_cancel_fresh();
+            }
+        });
+    } else if app.session.aesthetic_analyze_available(id) {
+        let button = analyze_button(ui, id, nonce, route, false);
+        crate::widgets::register_response("library:aesthetics:analyze", button.rect, &button);
+        if analyze_clicked(ui, &button) && app.session.aesthetic_analyze_nonce(id) == Some(nonce) {
+            app.session.aesthetic_analyze_fresh(id);
+            ui.ctx().request_repaint();
+        }
+        let help = tr("Analyze this photo locally. May read the original.");
+        crate::widgets::screen_reader_name(ui.ctx(), button.id, help);
+        button.on_hover_text(help);
+    }
+}
+
+fn analyze_button(ui: &mut Ui, member: PhotoId, nonce: u64, route: u64, cancel: bool) -> egui::Response {
+    ui.push_id(("library-aesthetic-action", member, nonce, route, cancel), |ui| ui.small_button(tr(if cancel { "Cancel" } else { "Analyze" }))).inner
+}
+
+fn analyze_clicked(ui: &Ui, button: &egui::Response) -> bool {
+    button.clicked()
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+        && !ui.ctx().will_discard()
+        && crate::widgets::on_live_layer(button)
 }
 
 fn meter(ui: &mut Ui, widget: &str, mean: Option<f32>) {
@@ -184,6 +227,66 @@ mod tests {
         let x = at.x.max(0.0) as usize;
         let y = at.y.max(0.0) as usize;
         (image.pixels[y * image.size[0] + x], view.painted_text())
+    }
+
+    fn native_action_frame(view: &mut HeadlessView, member: PhotoId, nonce: u64, cancel: bool, events: Vec<egui::Event>) -> (egui::Id, Rect, bool) {
+        let mut result = (egui::Id::NULL, Rect::NOTHING, false);
+        let time = view.frames() as f64 / 60.0;
+        view.run(HeadlessView::raw_input(vec2(260.0, 100.0), 1.0, time, events), |ui| {
+            let button = analyze_button(ui, member, nonce, 1, cancel);
+            result.0 = button.id;
+            result.1 = button.interact_rect;
+            result.2 |= analyze_clicked(ui, &button);
+        });
+        result
+    }
+
+    fn pointer(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn ax_click(id: egui::Id) -> egui::Event {
+        egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id.accesskit_id(),
+            data: None,
+        })
+    }
+
+    #[test]
+    fn library_analyze_retired_native_press_and_ax_do_not_activate_new_selection() {
+        let mut view = HeadlessView::new();
+        view.ctx.enable_accesskit();
+        let (a, b) = (PhotoId(1), PhotoId(2));
+        native_action_frame(&mut view, a, 1, false, vec![]);
+        let (old, hit, _) = native_action_frame(&mut view, a, 1, false, vec![]);
+        let at = hit.center();
+        native_action_frame(&mut view, a, 1, false, vec![egui::Event::PointerMoved(at)]);
+        assert!(!native_action_frame(&mut view, a, 1, false, vec![pointer(at, true)]).2);
+        let (fresh, fresh_hit, clicked) = native_action_frame(&mut view, b, 2, false, vec![]);
+        assert_ne!(old, fresh);
+        assert_eq!(hit, fresh_hit, "same real button location");
+        assert!(!clicked);
+        assert!(!native_action_frame(&mut view, b, 2, false, vec![pointer(at, false)]).2);
+        assert!(!native_action_frame(&mut view, b, 2, false, vec![ax_click(old)]).2);
+        assert!(native_action_frame(&mut view, b, 2, false, vec![ax_click(fresh)]).2);
+    }
+
+    #[test]
+    fn library_analyze_retired_same_photo_and_cancel_ax_are_distinct() {
+        let mut view = HeadlessView::new();
+        view.ctx.enable_accesskit();
+        let id = PhotoId(1);
+        native_action_frame(&mut view, id, 1, false, vec![]);
+        let (old, _, _) = native_action_frame(&mut view, id, 1, false, vec![]);
+        let (new, _, _) = native_action_frame(&mut view, id, 3, false, vec![]);
+        assert_ne!(old, new, "return to same member with a fresh owner nonce");
+        assert!(!native_action_frame(&mut view, id, 3, false, vec![ax_click(old)]).2);
+        let (cancel, _, _) = native_action_frame(&mut view, id, 4, true, vec![]);
+        assert_ne!(new, cancel);
+        assert!(!native_action_frame(&mut view, id, 4, true, vec![ax_click(new)]).2);
+        assert!(native_action_frame(&mut view, id, 4, true, vec![ax_click(cancel)]).2);
     }
 
     #[test]

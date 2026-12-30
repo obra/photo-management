@@ -533,6 +533,7 @@ impl crate::Session {
         if enabled && !acknowledged {
             return;
         }
+        self.aesthetic_observe_library_context(None, false);
         self.aesthetics.retire_library();
         self.aesthetics.model = None;
         if enabled {
@@ -551,13 +552,22 @@ impl crate::Session {
     /// exact already-kept canonical pack may supply it. Disabled or unsuitable
     /// input has no reading.
     pub fn aesthetic_request(&mut self, member: Option<PhotoId>) {
+        self.aesthetic_observe_library_context(None, false);
         self.aesthetics.request(&self.catalog, &self.library_identity, member);
+    }
+
+    /// Only the Library owner may establish fresh-source click context.
+    /// Like the generic request, merely observing it must never read an original.
+    pub fn aesthetic_request_library(&mut self, member: Option<PhotoId>, detail: bool) {
+        self.aesthetics.request(&self.catalog, &self.library_identity, member);
+        self.aesthetic_observe_library_context(member, detail);
     }
 
     /// Review wants only the exact staged member; unstarted Review-only
     /// work retires when another request replaces it. Running inference is
     /// allowed to finish and cache only if its canonical receipt is valid.
     pub fn aesthetic_request_review(&mut self, member: Option<PhotoId>) {
+        self.aesthetic_observe_library_context(None, false);
         self.aesthetics.request_with_policy(&self.catalog, &self.library_identity, member, true);
     }
 
@@ -569,8 +579,9 @@ impl crate::Session {
     /// Non-blocking host tick; normal survey pump also calls it. No IO here.
     pub fn aesthetic_pump(&mut self) -> bool {
         self.aesthetics.sync_library(&self.library_identity);
+        let fresh = self.aesthetic_collect_fresh();
         let busy = self.aesthetics.pump(&self.catalog, &self.activity);
-        busy | self.aesthetic_supply_pack()
+        busy | fresh | self.aesthetic_supply_pack()
     }
 }
 
