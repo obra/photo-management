@@ -110,7 +110,7 @@ fn slowly(c: &Catalog) -> BTreeMap<PhotoId, PhotoId> {
         }
     }
     for ((parent, stem), candidates) in families {
-        if names.get(&(parent, stem, false, false)).is_some_and(|rows| rows.iter().any(|p| eligible(p))) {
+        if names.get(&(parent, stem, false, false)).is_some_and(|rows| rows.iter().any(&eligible)) {
             continue;
         }
         let [(ar, a), (br, b)] = candidates.as_slice() else {
@@ -665,49 +665,65 @@ fn sibling_role_pair_demands_absolute_original_source_paths() {
 
 #[test]
 fn sibling_role_pair_abstains_at_unknown_or_contradictory_body_shape_and_stem() {
+    #[derive(Debug)]
+    enum Problem {
+        MissingSerial,
+        ZeroSerial,
+        PlaceholderSerial,
+        DifferentSerial,
+        MissingModel,
+        DifferentModel,
+        MissingMake,
+        DifferentMake,
+        DeclaredTime,
+        NoDimensions,
+        NearButUnequalRatio,
+        DifferentStem,
+        CaseVariantStem,
+        PathMismatch,
+    }
     for problem in [
-        "missing serial",
-        "zero serial",
-        "placeholder serial",
-        "different serial",
-        "missing model",
-        "different model",
-        "missing make",
-        "different make",
-        "declared time",
-        "no dimensions",
-        "near but unequal ratio",
-        "different stem",
-        "case variant stem",
-        "path mismatch",
+        Problem::MissingSerial,
+        Problem::ZeroSerial,
+        Problem::PlaceholderSerial,
+        Problem::DifferentSerial,
+        Problem::MissingModel,
+        Problem::DifferentModel,
+        Problem::MissingMake,
+        Problem::DifferentMake,
+        Problem::DeclaredTime,
+        Problem::NoDimensions,
+        Problem::NearButUnequalRatio,
+        Problem::DifferentStem,
+        Problem::CaseVariantStem,
+        Problem::PathMismatch,
     ] {
         let mut a = role_file(1, "/shoot/RAW", "SAME.NEF");
         let mut b = role_file(2, "/shoot/JPEG", "SAME.JPG");
         match problem {
-            "missing serial" => b.meta.serial_number.clear(),
-            "zero serial" => {
+            Problem::MissingSerial => b.meta.serial_number.clear(),
+            Problem::ZeroSerial => {
                 a.meta.serial_number = "000000".into();
                 b.meta.serial_number = "000000".into();
             }
-            "placeholder serial" => {
+            Problem::PlaceholderSerial => {
                 a.meta.serial_number = "unknown".into();
                 b.meta.serial_number = "unknown".into();
             }
-            "different serial" => b.meta.serial_number = "body-2".into(),
-            "missing model" => b.meta.camera.clear(),
-            "different model" => b.meta.camera = "other".into(),
-            "missing make" => b.meta.make.clear(),
-            "different make" => b.meta.make = "other".into(),
-            "declared time" => b.capture_provenance = CaptureProvenance::UserDeclared,
-            "no dimensions" => b.width = 0,
-            "near but unequal ratio" => b.width = 5999,
-            "different stem" => b = role_file(2, "/shoot/JPEG", "OTHER.JPG"),
-            "case variant stem" => b = role_file(2, "/shoot/JPEG", "same.JPG"),
-            "path mismatch" => b.source = Source::File { path: "/shoot/JPEG/WRONG.JPG".into() },
-            _ => unreachable!(),
+            Problem::DifferentSerial => b.meta.serial_number = "body-2".into(),
+            Problem::MissingModel => b.meta.camera.clear(),
+            Problem::DifferentModel => b.meta.camera = "other".into(),
+            Problem::MissingMake => b.meta.make.clear(),
+            Problem::DifferentMake => b.meta.make = "other".into(),
+            Problem::DeclaredTime => b.capture_provenance = CaptureProvenance::UserDeclared,
+            Problem::NoDimensions => b.width = 0,
+            Problem::NearButUnequalRatio => b.width = 5999,
+            Problem::DifferentStem => b = role_file(2, "/shoot/JPEG", "OTHER.JPG"),
+            Problem::CaseVariantStem => b = role_file(2, "/shoot/JPEG", "same.JPG"),
+            Problem::PathMismatch => b.source = Source::File { path: "/shoot/JPEG/WRONG.JPG".into() },
         }
         let c = library(vec![a, b]);
-        assert_eq!(c.companion_of(PhotoId(2)), None, "{problem}");
+        assert_eq!(c.companion_of(PhotoId(2)), None, "{problem:?}");
         assert_role_pair(&c, false);
     }
     let a = role_file(1, "/shoot/RAW", "SAME.NEF");
