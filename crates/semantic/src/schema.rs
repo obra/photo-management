@@ -14,7 +14,7 @@ use std::{
     os::unix::fs::MetadataExt,
 };
 pub(super) const MAX_HEADER: usize = 4 * 1024 * 1024;
-const MAX_BYTES: u64 = 1_600_000_000;
+pub(super) const MAX_BYTES: u64 = 1_600_000_000;
 const MAX_ELEMENTS: usize = 200_000_000;
 const MAX_NAMES: usize = 512;
 const HEADROOM: u64 = 192 * 1024 * 1024;
@@ -204,12 +204,25 @@ pub(super) struct Weights {
     tower: Tower,
 }
 impl Weights {
-    pub(super) fn open(mut file: File, tower: Tower, budget: u64) -> Result<Self> {
+    pub(super) fn open(file: File, tower: Tower, budget: u64) -> Result<Self> {
         admit(tower, budget)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_BYTES || meta.len() < 9 {
             return Err(Error::Model("bounded owned regular file required"));
         }
+        Self::open_admitted(file, meta.len(), tower)
+    }
+
+    #[cfg(all(feature = "anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn open_anonymous(file: super::AnonymousQualificationWeights, tower: Tower, budget: u64) -> Result<Self> {
+        admit(tower, budget)?;
+        let (file, len) = file.into_parts();
+        Self::open_admitted(file, len, tower)
+    }
+
+    // The two distinct admissions above are the only entrances. Both use
+    // the same bounded parser and exact full checkpoint tensor inventory.
+    fn open_admitted(mut file: File, file_len: u64, tower: Tower) -> Result<Self> {
         file.seek(SeekFrom::Start(0))?;
         let mut b = [0u8; 8];
         file.read_exact(&mut b)?;
@@ -218,7 +231,7 @@ impl Weights {
             return Err(Error::Model("header length"));
         }
         let start = 8u64.checked_add(len as u64).ok_or(Error::Model("header overflow"))?;
-        let data = meta.len().checked_sub(start).ok_or(Error::Model("truncated header"))?;
+        let data = file_len.checked_sub(start).ok_or(Error::Model("truncated header"))?;
         let mut h = vec![0u8; len];
         file.read_exact(&mut h)?;
         let entries = validate_header(&h, data, &expected_schema())?;

@@ -1,4 +1,4 @@
-name: Optional SigLIP2 rooted authored retrieval proof (reports only)
+name: Optional SigLIP2 anonymous rooted authored retrieval proof (reports only)
 
 # Explicit owner-labelled, same-origin ready research PR only. No push,
 # synchronize, ordinary PR, dispatch, fork, package or model publication.
@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: siglip2-rooted-authored-retrieval-proof
+  group: siglip2-anonymous-rooted-authored-retrieval-proof
   cancel-in-progress: false
 
 jobs:
@@ -29,12 +29,12 @@ jobs:
       github.event.sender.id == 45416 &&
       github.event_name == 'pull_request' &&
       github.event.action == 'labeled' &&
-      github.event.label.name == 'dot-qualify-rooted-semantic' &&
+      github.event.label.name == 'dot-qualify-anonymous-semantic' &&
       github.event.pull_request.state == 'open' &&
       toJSON(github.event.pull_request.draft) == 'false' &&
       github.event.pull_request.user.login == 'obra' &&
       github.event.pull_request.user.id == 45416 &&
-      github.event.pull_request.head.ref == 'dot/semantic-rooted-authored-retrieval-proof' &&
+      github.event.pull_request.head.ref == 'dot/semantic-anonymous-rooted-retrieval-proof' &&
       github.event.pull_request.head.repo.full_name == 'obra/photo-management' &&
       github.event.pull_request.head.repo.id == 1510560201 &&
       github.event.pull_request.head.repo.owner.login == 'obra' &&
@@ -99,11 +99,11 @@ jobs:
           require(os.environ.get("GITHUB_ACTOR") == owner and os.environ.get("GITHUB_ACTOR_ID") == str(owner_id))
           require(os.environ.get("GITHUB_TRIGGERING_ACTOR") == owner)
           require(os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", os.environ.get("GITHUB_REF", "")) is not None)
-          require(event.get("action") == "labeled" and event.get("label", {}).get("name") == "dot-qualify-rooted-semantic")
+          require(event.get("action") == "labeled" and event.get("label", {}).get("name") == "dot-qualify-anonymous-semantic")
           pr = event.get("pull_request", {})
           require(pr.get("state") == "open" and pr.get("draft") is False and exact_owner(pr.get("user", {})))
           head, base = pr.get("head", {}), pr.get("base", {})
-          require(head.get("ref") == "dot/semantic-rooted-authored-retrieval-proof" and base.get("ref") == "main")
+          require(head.get("ref") == "dot/semantic-anonymous-rooted-retrieval-proof" and base.get("ref") == "main")
           require(exact_repo(head.get("repo") or {}) and exact_repo(base.get("repo") or {}))
           selected = os.environ.get("QUALIFICATION_SOURCE_COMMIT", "")
           require(re.fullmatch(r"[0-9a-f]{40}", selected) is not None and selected == head.get("sha"))
@@ -140,9 +140,9 @@ jobs:
           set -euo pipefail
           umask 077
           root="$RUNNER_TEMP/teststrip-siglip2"
-          cargo test --locked -p lightcraft-semantic --target x86_64-unknown-linux-gnu --features native-siglip2
+          cargo test --locked -p lightcraft-semantic --target x86_64-unknown-linux-gnu --features anonymous-install-qualification
           cargo build --locked --release --target x86_64-unknown-linux-gnu -p lightcraft-semantic --features native-siglip2 --example qualification
-          cargo test --locked -p lightcraft-engine --target x86_64-unknown-linux-gnu --lib --features local-semantic-pilot --no-run --message-format=json \
+          cargo test --locked -p lightcraft-engine --target x86_64-unknown-linux-gnu --lib --features local-semantic-anonymous-install-qualification --no-run --message-format=json \
             | /usr/bin/python3 tools/siglip2_qualification/rooted_authored_workflow.py select --workspace "$GITHUB_WORKSPACE" > "$root/engine-test-path"
       - name: Isolated pinned wheel-only reference environment, no model
         timeout-minutes: 12
@@ -159,7 +159,7 @@ jobs:
           cd tools/siglip2_qualification
           "${clean[@]}" "$py" security.py dependencies linux-x86_64
           "${clean[@]}" "$py" -m unittest test_runner test_security test_reference_preflight test_paired_gate test_authored_probe test_rooted_authored_workflow
-      - name: Prove network boundary, host headroom and real rooted owner refusal before acquisition
+      - name: Prove network boundary, disk headroom, anonymous copy capability and rooted owner refusal before acquisition
         timeout-minutes: 4
         shell: bash
         run: |
@@ -180,7 +180,7 @@ jobs:
           root="$RUNNER_TEMP/teststrip-siglip2"
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
             "$root/venv/bin/python" tools/siglip2_qualification/runner.py fetch --work "$root" --platform linux-x86_64 --report "$RUNNER_TEMP/teststrip-siglip2-report/qualification.json"
-      - name: Actual paired reference then rooted authored retrieval, in one offline namespace
+      - name: Actual paired reference then anonymous stage copy and rooted authored retrieval, in one offline namespace
         timeout-minutes: 75
         shell: bash
         run: |
@@ -209,9 +209,9 @@ jobs:
           sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- "${clean[@]}" \
             /bin/bash -euc '
               "$1" "$2/runner.py" proof --work "$3" --platform linux-x86_64 --report "$4" --binary "$5"
-              "$1" "$2/authored_probe.py" supervise --rooted --work "$3" --platform linux-x86_64 --paired-report "$4" --binary "$6"
+              "$1" "$2/authored_probe.py" supervise --rooted --anonymous-stage-copy --work "$3" --platform linux-x86_64 --paired-report "$4" --binary "$6"
             ' authored "$py" "$tools" "$root" "$paired" "$reference" "$engine"
-      - name: Export only bounded sanitized rooted authored scalar JSON
+      - name: Export only bounded sanitized rooted anonymous staging-copy scalar JSON
         id: validate_report
         if: always() && steps.authorize_trigger.outcome == 'success' && steps.exact_checkout.outcome == 'success'
         shell: bash
@@ -227,7 +227,7 @@ jobs:
         if: always() && steps.validate_report.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: teststrip-siglip2-rooted-authored-retrieval-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/teststrip-siglip2-export/rooted-authored-retrieval.json
+          name: teststrip-siglip2-rooted-anonymous-stage-copy-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teststrip-siglip2-export/rooted-anonymous-stage-copy-retrieval.json
           if-no-files-found: error
           retention-days: 7

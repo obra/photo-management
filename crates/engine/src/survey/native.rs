@@ -1419,6 +1419,41 @@ mod tests {
         result
     }
 
+    #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "explicit supervised anonymous staging-copy rooted authored research only"]
+    fn semantic_authored_two_rooted_jpeg_anonymous_stage_copy_retrieval() -> Result<(), String> {
+        use crate::semantic_service::authored_probe::ResearchSource;
+        // Staging copy completes before the original 15s photo owner starts.
+        let source = ResearchSource::open_anonymous_from_supervised_stage()?;
+        let dir = crate::tests_xmp::temp_dir("semantic-rooted-authored-anonymous-stage-copy");
+        let result = (|| {
+            let (mut s, members, owner) = rooted_authored_fixture(&dir)?;
+            s.semantic_test_rooted_authored_retrieval(members, source, owner)?;
+            assert_eq!(s.survey.decoded, 2, "no additional original decode");
+            assert!(!lightcraft_semantic::production_available());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).map_err(|_| "rooted fixture cleanup refused")?;
+        result
+    }
+
+    #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "explicit authored Linux anonymous copy and rooted owner capability; no model bytes"]
+    fn semantic_rooted_authored_anonymous_copy_owner_retirement_refuses_rank_publication() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("semantic-rooted-authored-anonymous-copy-owner-refusal");
+        let result = (|| {
+            crate::semantic_service::authored_probe::anonymous_stage_copy_preflight(&dir)?;
+            let (mut s, members, owner) = rooted_authored_fixture(&dir)?;
+            s.semantic_test_rooted_owner_retirement(members, owner)?;
+            assert_eq!(s.survey.decoded, 2);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).map_err(|_| "rooted fixture cleanup refused")?;
+        result
+    }
+
     #[cfg(all(feature = "local-semantic-pilot", target_os = "linux", target_arch = "x86_64"))]
     #[test]
     #[ignore = "explicit authored Linux mount/openat2 capability; no model bytes"]

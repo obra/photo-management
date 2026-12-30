@@ -86,6 +86,8 @@ craft-fonts-build = { workspace = true }
 [features]
 # Opt-in pilot authorization boundary only; no production model activation.
 local-semantic-pilot = ["dep:lightcraft-semantic"]
+# Authored research integration only. Provider approval stays disabled.
+local-semantic-anonymous-install-qualification = ["local-semantic-pilot", "lightcraft-semantic/anonymous-install-qualification"]
 # Explicit optional pinned-model CI flavor, never a default feature.
 embedded-aesthetics-v1 = ["lightcraft-faces/embedded-aesthetics-v1"]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.

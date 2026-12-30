@@ -5,7 +5,12 @@
 //! an installed provider, host worker, or catalog-wide search.
 use super::{ExplicitPreflight, ModelSpace, Refusal, RowJob, Session, provider};
 use lightcraft_catalog::PhotoId;
-use lightcraft_semantic::{DESCRIPTOR, DIM, PreparedImage, QualificationTokenizer, QualificationTower, Tower};
+#[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+use lightcraft_semantic::{AnonymousQualificationTokenizer, AnonymousQualificationWeights};
+use lightcraft_semantic::{DESCRIPTOR, DIM, PreparedImage, PreparedTokens, QualificationTokenizer, QualificationTower, Tower};
+#[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+#[path = "anonymous_stage_copy.rs"]
+mod anonymous_stage_copy;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use std::{
     fs::File,
@@ -74,14 +79,32 @@ fn names(dir: &File) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+enum ResearchMath {
+    Linked {
+        weights: File,
+        tokenizer: Vec<u8>,
+    },
+    #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    AnonymousStageCopy {
+        weights: File,
+        tokenizer: File,
+        copy_ms: u64,
+    },
+}
+
 pub(crate) struct ResearchSource {
+    math: ResearchMath,
+    output: File,
+}
+
+struct StagedHandles {
     weights: File,
-    tokenizer: Vec<u8>,
+    tokenizer: File,
     output: File,
 }
 
 impl ResearchSource {
-    pub(crate) fn open_from_supervised_stage() -> Result<Self, String> {
+    fn open_staged_handles() -> Result<StagedHandles, String> {
         // These test-only variables indicate an explicit supervised research
         // invocation, not installed or byte-origin approval. Never usable
         // in product. Actual origin is the same isolated runner's pinned
@@ -113,13 +136,91 @@ impl ResearchSource {
         // loads. No reopening model path or writing source. Tokenizer read
         // is bounded and completed before the presence-limited request.
         let weights = opened_child(&source, "model.safetensors", MODEL_BYTES)?;
-        let tokenizer_file = opened_child(&source, "tokenizer.json", TOKENIZER_BYTES)?;
+        let tokenizer = opened_child(&source, "tokenizer.json", TOKENIZER_BYTES)?;
+        Ok(StagedHandles { weights, tokenizer, output })
+    }
+
+    pub(crate) fn open_from_supervised_stage() -> Result<Self, String> {
+        if std::env::var_os("TESTSTRIP_SEMANTIC_ANONYMOUS_STAGE_COPY").is_some() {
+            return Err("anonymous stage copy must use its exact research test".into());
+        }
+        let StagedHandles { weights, tokenizer: tokenizer_file, output } = Self::open_staged_handles()?;
         let mut tokenizer = Vec::new();
         tokenizer_file.take(TOKENIZER_BYTES + 1).read_to_end(&mut tokenizer).map_err(|_| "research tokenizer read refused")?;
         if tokenizer.len() as u64 != TOKENIZER_BYTES {
             return Err("research tokenizer length refused".into());
         }
-        Ok(Self { weights, tokenizer, output })
+        Ok(Self { math: ResearchMath::Linked { weights, tokenizer }, output })
+    }
+
+    /// Explicit native staged-copy qualification only. The source was fetched
+    /// once by the same-run controlled runner; opened named stage handles are
+    /// consumed, and the native math thereafter uses only anonymous inputs.
+    #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn open_anonymous_from_supervised_stage() -> Result<Self, String> {
+        if std::env::var("TESTSTRIP_SEMANTIC_ANONYMOUS_STAGE_COPY").ok().as_deref() != Some("1") {
+            return Err("explicit anonymous stage copy research required".into());
+        }
+        let StagedHandles { weights, tokenizer, output } = Self::open_staged_handles()?;
+        anonymous_stage_copy::require_disk(&output, MODEL_BYTES + TOKENIZER_BYTES)?;
+        let start = Instant::now();
+        let deadline = start + anonymous_stage_copy::COPY_TIME;
+        // The named stage descriptors are consumed in these two copies. No
+        // second native model-path lookup and no fallback upon refusal.
+        let weights = anonymous_stage_copy::copy_asset(&output, MODEL_BYTES, weights, deadline)?;
+        let tokenizer = anonymous_stage_copy::copy_asset(&output, TOKENIZER_BYTES, tokenizer, deadline)?;
+        // Confirm typed math admission before issuing any photo scope. The
+        // same actual read-only object handles are retained by this source.
+        AnonymousQualificationWeights::from_opened_fixture(weights.try_clone().map_err(|_| "anonymous weight clone refused")?, DESCRIPTOR.revision)
+            .map_err(|_| "anonymous weight input refused")?;
+        AnonymousQualificationTokenizer::from_opened_fixture(
+            tokenizer.try_clone().map_err(|_| "anonymous tokenizer clone refused")?,
+            DESCRIPTOR.revision,
+        )
+        .map_err(|_| "anonymous tokenizer input refused")?;
+        let copy_ms = ms(start.elapsed());
+        if copy_ms >= ms(anonymous_stage_copy::COPY_TIME) {
+            return Err("anonymous stage copy time refused".into());
+        }
+        Ok(Self { math: ResearchMath::AnonymousStageCopy { weights, tokenizer, copy_ms }, output })
+    }
+
+    fn load_tower(&self, tower: Tower, budget: u64) -> lightcraft_semantic::Result<QualificationTower> {
+        match &self.math {
+            ResearchMath::Linked { weights, .. } => {
+                QualificationTower::load_from_opened_file(weights.try_clone()?, DESCRIPTOR.revision, tower, budget)
+            }
+            #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+            ResearchMath::AnonymousStageCopy { weights, .. } => QualificationTower::load_from_anonymous_fixture(
+                AnonymousQualificationWeights::from_opened_fixture(weights.try_clone()?, DESCRIPTOR.revision)?,
+                tower,
+                budget,
+            ),
+        }
+    }
+
+    fn prepare_query(&self, query: &str) -> lightcraft_semantic::Result<PreparedTokens> {
+        let tokenizer = match &self.math {
+            ResearchMath::Linked { tokenizer, .. } => QualificationTokenizer::from_approved_json(tokenizer, DESCRIPTOR.revision)?,
+            #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+            ResearchMath::AnonymousStageCopy { tokenizer, .. } => QualificationTokenizer::from_anonymous_fixture(
+                AnonymousQualificationTokenizer::from_opened_fixture(tokenizer.try_clone()?, DESCRIPTOR.revision)?,
+            )?,
+        };
+        tokenizer.prepare(query)
+    }
+
+    fn emit_report(&self, row: serde_json::Value) {
+        match &self.math {
+            ResearchMath::Linked { .. } => println!("\nsemantic_authored_probe {row}"),
+            #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+            ResearchMath::AnonymousStageCopy { copy_ms, .. } => {
+                let mut row = row;
+                row["stage_copy_ms"] = (*copy_ms).into();
+                row["stage_copy_bytes"] = (MODEL_BYTES + TOKENIZER_BYTES).into();
+                println!("\nsemantic_authored_anonymous_stage_copy {row}");
+            }
+        }
     }
 
     fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -359,13 +460,7 @@ impl Session {
         let mut sizes = [[0usize; 2]; 2];
         let mut image_ms = [0u64; 2];
         let image_load_start = Instant::now();
-        let model = QualificationTower::load_from_opened_file(
-            source.weights.try_clone().map_err(|_| "research retained model clone refused")?,
-            DESCRIPTOR.revision,
-            Tower::Image,
-            budget,
-        )
-        .map_err(|_| "authored image model load refused")?;
+        let model = source.load_tower(Tower::Image, budget).map_err(|_| "authored image model load refused")?;
         let image_load_ms = ms(image_load_start.elapsed());
         for (slot, member) in members.into_iter().enumerate() {
             let row = self.semantic_issue(member).map_err(refused)?;
@@ -394,21 +489,12 @@ impl Session {
             .map(|ready| ready.query.as_str())
             .ok_or("research query retired")?;
         let tokenizer_start = Instant::now();
-        let tokenizer =
-            QualificationTokenizer::from_approved_json(&source.tokenizer, DESCRIPTOR.revision).map_err(|_| "authored tokenizer refused")?;
-        let tokens = tokenizer.prepare(query).map_err(|_| "authored tokenization refused")?;
-        drop(tokenizer);
+        let tokens = source.prepare_query(query).map_err(|_| "authored tokenizer or tokenization refused")?;
         let tokenizer_ms = ms(tokenizer_start.elapsed());
         self.semantic_current_rows().map_err(refused)?;
         rooted_gate(self, false)?;
         let text_load_start = Instant::now();
-        let model = QualificationTower::load_from_opened_file(
-            source.weights.try_clone().map_err(|_| "research retained model clone refused")?,
-            DESCRIPTOR.revision,
-            Tower::Text,
-            budget,
-        )
-        .map_err(|_| "authored text model load refused")?;
+        let model = source.load_tower(Tower::Text, budget).map_err(|_| "authored text model load refused")?;
         let text_load_ms = ms(text_load_start.elapsed());
         self.semantic_current_rows().map_err(refused)?;
         rooted_gate(self, false)?;
@@ -446,17 +532,31 @@ impl Session {
             return Err("authored owner missed original presence expiry".into());
         }
         // Bounded measured result only. No source paths, vectors or text.
-        println!(
-            "\nsemantic_authored_probe {}",
-            serde_json::json!({
-                "schema": 1, "eligible": 2, "covered": 2, "unsearchable": 0,
-                "rank_slots": expected, "scores": scores, "initial_ms": initial_ms, "elapsed_ms": elapsed_ms,
-                "remaining_ms": remaining_ms, "image_load_ms": image_load_ms, "image_ms": image_ms,
-                "tokenizer_ms": tokenizer_ms, "text_load_ms": text_load_ms, "text_ms": text_ms
-            })
-        );
+        source.emit_report(serde_json::json!({
+            "schema": 1, "eligible": 2, "covered": 2, "unsearchable": 0,
+            "rank_slots": expected, "scores": scores, "initial_ms": initial_ms, "elapsed_ms": elapsed_ms,
+            "remaining_ms": remaining_ms, "image_load_ms": image_load_ms, "image_ms": image_ms,
+            "tokenizer_ms": tokenizer_ms, "text_load_ms": text_load_ms, "text_ms": text_ms
+        }));
         Ok(())
     }
+}
+
+/// Exercise this exact copy/reader route on the supported runner's owned
+/// scratch before acquiring any model, inside the existing rooted preflight.
+#[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn anonymous_stage_copy_preflight(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|_| "private anonymous fixture directory")?;
+    let root = private_dir(File::from(open(dir, dir_flags(), Mode::empty()).map_err(|_| "private anonymous fixture open refused")?))?;
+    anonymous_stage_copy::require_disk(&root, MODEL_BYTES + TOKENIZER_BYTES)?;
+    let deadline = Instant::now() + anonymous_stage_copy::COPY_TIME;
+    let asset = anonymous_stage_copy::copy_asset(&root, 9, &[0u8; 9][..], deadline)?;
+    AnonymousQualificationWeights::from_opened_fixture(asset, DESCRIPTOR.revision).map_err(|_| "anonymous preflight typed input refused")?;
+    assert!(anonymous_stage_copy::copy_asset(&root, 9, &[0u8; 8][..], deadline).is_err());
+    assert!(anonymous_stage_copy::copy_asset(&root, 9, &[0u8; 10][..], deadline).is_err());
+    assert!(names(&root)?.is_empty());
+    Ok(())
 }
 
 /// Mechanical source tests are not installed/provider authentication. Tiny

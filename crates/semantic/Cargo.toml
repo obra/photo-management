@@ -12,6 +12,8 @@ workspace = true
 [features]
 default = []
 native-siglip2 = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:safetensors", "dep:serde", "dep:serde_json"]
+# Explicit authored qualification only; never enabled by local-semantic-pilot.
+anonymous-install-qualification = ["native-siglip2", "dep:rustix"]
 
 [dependencies]
 thiserror.workspace = true
@@ -23,6 +25,9 @@ tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy
 safetensors = { version = "=0.8.0", default-features = false, features = ["std"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [[example]]
 name = "qualification"

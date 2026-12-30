@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import rooted_authored_workflow as a
 from test_authored_probe import good
-from authored_probe import compare_result
+from authored_probe import compare_result, ANONYMOUS_SCOPE, STAGE_COPY_BYTES
 from security import REV, expected_dependencies, STAGES, TOLS
 
 COMMIT = 'a' * 40
@@ -24,9 +24,9 @@ WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/siglip2-root
 
 def event():
     return {'action': 'labeled', 'repository': REPO, 'sender': OWNER,
-            'label': {'name': 'dot-qualify-rooted-semantic'},
+            'label': {'name': 'dot-qualify-anonymous-semantic'},
             'pull_request': {'state': 'open', 'draft': False, 'user': OWNER,
-                'head': {'ref': 'dot/semantic-rooted-authored-retrieval-proof', 'repo': REPO, 'sha': COMMIT},
+                'head': {'ref': 'dot/semantic-anonymous-rooted-retrieval-proof', 'repo': REPO, 'sha': COMMIT},
                 'base': {'ref': 'main', 'repo': REPO}}}
 
 
@@ -41,7 +41,7 @@ def context(event_path):
 
 def stage(name):
     return {'stage': name, 'status': 'passed', 'exit_code': 0,
-            'seconds': 2.0, 'peak_sampled_rss_bytes': 1000}
+            'seconds': 6.0 if name == 'authored-native' else 2.0, 'peak_sampled_rss_bytes': 1000}
 
 
 def paired_gate():
@@ -79,8 +79,8 @@ def paired():
 
 
 def authored():
-    native = good()
-    return {'schema': 1, 'scope': 'rooted-authored-controlled-research-only', 'platform': 'linux-x86_64',
+    native = dict(good(), stage_copy_bytes=STAGE_COPY_BYTES, stage_copy_ms=2100)
+    return {'schema': 1, 'scope': ANONYMOUS_SCOPE, 'platform': 'linux-x86_64',
             'source_revision': REV, 'status': 'passed', 'authored-native': stage('authored-native'),
             'authored-reference': stage('authored-reference'), 'native': native,
             'gate': compare_result(native, [.3001, .0999])}
@@ -106,10 +106,12 @@ class GuardTests(unittest.TestCase):
             lambda e: e.update(action='synchronize'),
             lambda e: e['label'].update(name='ci'),
             lambda e: e['label'].update(name='dot-qualify-authored-semantic'),
+            lambda e: e['label'].update(name='dot-qualify-rooted-semantic'),
             lambda e: e['sender'].update(login='Obra'),
             lambda e: e['pull_request'].update(draft=True),
             lambda e: e['pull_request']['head'].update(ref='dot/qualify-siglip2'),
             lambda e: e['pull_request']['head'].update(ref='dot/semantic-authored-retrieval-proof'),
+            lambda e: e['pull_request']['head'].update(ref='dot/semantic-rooted-authored-retrieval-proof'),
             lambda e: e['pull_request']['head'].update(sha='b'*40),
             lambda e: e['pull_request']['head']['repo'].update(fork=True),
             lambda e: e['repository'].update(private=True),
@@ -139,7 +141,7 @@ class SelectionTests(unittest.TestCase):
                'package_id': 'path+'+str((root/'crates/engine').as_uri())+'#lightcraft-engine@0.24.0',
                'manifest_path': str(root/'crates/engine/Cargo.toml'),
                'target': {'kind':['lib'], 'crate_types':['lib'], 'name':'lightcraft_engine', 'src_path':str(source), 'test':True},
-               'profile': {'test':True}, 'features':['local-semantic-pilot'],
+               'profile': {'test':True}, 'features':['local-semantic-anonymous-install-qualification', 'local-semantic-pilot'],
                'executable': str(executable)}
         return row, executable
 
@@ -152,7 +154,7 @@ class SelectionTests(unittest.TestCase):
             finish = {'reason':'build-finished', 'success':True}
             self.assertEqual(a.select_binary(self.records(row, finish), Path(temp)), exe)
             for rows in ([row], [row,row,finish], [row,dict(finish,success=False)],
-                         [dict(row,features=[]),finish], [dict(row,profile={'test':False}),finish],
+                         [dict(row,features=[]),finish], [dict(row,features=['local-semantic-pilot']),finish], [dict(row,profile={'test':False}),finish],
                          [dict(row,executable='/bin/true'),finish], [dict(row,package_id='registry+untrusted'),finish]):
                 with self.assertRaises(ValueError):
                     a.select_binary(self.records(*rows), Path(temp))
@@ -224,8 +226,9 @@ class PreflightTests(unittest.TestCase):
                 self.assertFalse((work/'source').exists())
                 (work/(name+'.log')).write_text(exact_preflight_log())
                 return stage(name)
-            with patch.dict(os.environ, {'TMPDIR':str(work/'tmp')}), patch.object(a, 'run_stage', side_effect=run) as trial:
+            with patch.dict(os.environ, {'TMPDIR':str(work/'tmp')}), patch.object(a, 'host_check') as host, patch.object(a, 'run_stage', side_effect=run) as trial:
                 a.run_preflight(root, root)
+                host.assert_called_once_with(work, a.PLATFORM, 7*a.GIB)
                 self.assertEqual(json.loads((work/'rooted-owner-refusal.json').read_text()), preflight())
                 with self.assertRaises(ValueError):
                     a.run_preflight(root, root)
@@ -261,8 +264,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(out['rooted-owner-refusal'], preflight())
         with self.assertRaises(ValueError):
             a.sanitize(authored(), paired(), dict(preflight(),test_count=0), COMMIT)
-        with self.assertRaises(ValueError):
-            a.sanitize(dict(authored(),scope='authored-controlled-research-only'), paired(), preflight(), COMMIT)
+        for wrong_scope in ('authored-controlled-research-only', 'rooted-authored-controlled-research-only'):
+            with self.assertRaises(ValueError):
+                a.sanitize(dict(authored(),scope=wrong_scope), paired(), preflight(), COMMIT)
         bad = authored()
         bad['gate']['reference_scores'] = [.3] * 768
         with self.assertRaises(ValueError):
@@ -272,6 +276,8 @@ class ExportTests(unittest.TestCase):
         for change in (
             lambda r: r.update(path='/private/local'),
             lambda r: r['native'].update(photo_path='/private/local'),
+            lambda r: r['native'].update(stage_copy_bytes=1),
+            lambda r: r['native'].update(stage_copy_ms=89_999),
             lambda r: r['authored-native'].update(peak_sampled_rss_bytes=2*1024**3+1),
             lambda r: r['authored-reference'].update(seconds=901),
             lambda r: r['gate'].update(maximum_score_delta=.25),
@@ -298,7 +304,7 @@ class ExportTests(unittest.TestCase):
             prior.write_text(json.dumps(paired()))
             rooted.write_text(json.dumps(preflight()))
             a.export_report(probe, prior, rooted, out, COMMIT)
-            self.assertEqual(json.loads(out.read_text())['scope'], 'rooted-authored-controlled-research-only')
+            self.assertEqual(json.loads(out.read_text())['scope'], ANONYMOUS_SCOPE)
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(FileExistsError):
                 a.export_report(probe, prior, rooted, out, COMMIT)
@@ -322,13 +328,13 @@ class ExportTests(unittest.TestCase):
                 a.export_from_run(root,COMMIT)
             (work/'rooted-owner-refusal.json').write_text(json.dumps(preflight()))
             a.export_from_run(root, COMMIT)
-            self.assertTrue((export/'rooted-authored-retrieval.json').is_file())
-            (export/'rooted-authored-retrieval.json').unlink()
+            self.assertTrue((export/'rooted-anonymous-stage-copy-retrieval.json').is_file())
+            (export/'rooted-anonymous-stage-copy-retrieval.json').unlink()
             export.rmdir()
             export.symlink_to(prior, target_is_directory=True)
             with self.assertRaises(ValueError):
                 a.export_from_run(root, COMMIT)
-            self.assertFalse((prior/'rooted-authored-retrieval.json').exists())
+            self.assertFalse((prior/'rooted-anonymous-stage-copy-retrieval.json').exists())
 
     def test_complete_but_failed_comparison_export_is_honest(self):
         bad = authored()

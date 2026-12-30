@@ -1,7 +1,7 @@
 """Model-free schema tests for the optional authored probe supervisor."""
 import unittest
 import json
-from authored_probe import parse_native, compare_result
+from authored_probe import parse_native, compare_result, STAGE_COPY_BYTES, STAGE_COPY_MS_LIMIT
 
 def good():
  return dict(schema=1,eligible=2,covered=2,unsearchable=0,rank_slots=[0,1],
@@ -17,6 +17,19 @@ class AuthoredProbeTests(unittest.TestCase):
     parse_native('semantic_authored_probe '+json.dumps(dict(row,**{field:value})))
   with self.assertRaises(ValueError):
    parse_native('\n'.join(['semantic_authored_probe '+json.dumps(row)]*2))
+ def test_anonymous_stage_copy_requires_distinct_record_and_fixed_bytes(self):
+  row=dict(good(),stage_copy_bytes=STAGE_COPY_BYTES,stage_copy_ms=2100)
+  marker='semantic_authored_anonymous_stage_copy '
+  record=marker+json.dumps(row)
+  self.assertEqual(parse_native(record,True),row)
+  for bad in ('semantic_authored_probe '+json.dumps(row),record+'\nsemantic_authored_probe '+json.dumps(good()),
+              marker+json.dumps(good()),record+'\n'+record):
+   with self.assertRaises(ValueError):parse_native(bad,True)
+  with self.assertRaises(ValueError):parse_native(record)
+  for field,value in [('stage_copy_bytes',STAGE_COPY_BYTES-1),('stage_copy_ms',STAGE_COPY_MS_LIMIT),
+                      ('stage_copy_ms',True),('stage_copy_ms',-1),('source_path','private')]:
+   with self.subTest(field=field),self.assertRaises(ValueError):
+    parse_native(marker+json.dumps(dict(row,**{field:value})),True)
  def test_oracle_must_be_independent_and_robust(self):
   self.assertTrue(compare_result(good(),[.3001,.0999])['pass'])
   self.assertFalse(compare_result(good(),[.31,.1])['pass'])

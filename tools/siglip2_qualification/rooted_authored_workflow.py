@@ -7,16 +7,16 @@ import re
 import stat
 import sys
 
-from authored_probe import compare_result, parse_native
-from runner import assert_offline, run_stage, save_report
+from authored_probe import compare_result, parse_native, ANONYMOUS_SCOPE, STAGE_COPY_BYTES
+from runner import assert_offline, host_check, run_stage, save_report
 from security import REV, read_report, validate_report, integer, number, keys, need, unique
 
 GIB = 1024**3
 RUNNER = 'ubuntu-24.04'
 PLATFORM = 'linux-x86_64'
 TARGET = 'x86_64-unknown-linux-gnu'
-ROOTED_SCOPE = 'rooted-authored-controlled-research-only'
-PREFLIGHT_TEST = 'survey::native::tests::semantic_rooted_authored_owner_retirement_refuses_rank_publication'
+ROOTED_SCOPE = ANONYMOUS_SCOPE
+PREFLIGHT_TEST = 'survey::native::tests::semantic_rooted_authored_anonymous_copy_owner_retirement_refuses_rank_publication'
 PREFLIGHT_STAGE = 'rooted-owner-refusal'
 PREFLIGHT_CAP = (2 * 1024**3, 90)
 MAX_CARGO_BYTES = 64 * 1024**2
@@ -66,7 +66,7 @@ def select_binary(stream, workspace):
              and target.get('crate_types') == ['lib'] and target.get('test') is True
              and type(event.get('package_id')) is str
              and re.fullmatch(package_pattern, event['package_id']) is not None
-             and event.get('features') == ['local-semantic-pilot']
+             and sorted(event.get('features', [])) == ['local-semantic-anonymous-install-qualification', 'local-semantic-pilot']
              and type(event.get('executable')) is str)
         exe = Path(event['executable'])
         # Cargo 1.101 can report its per-unit build output instead of the
@@ -145,6 +145,9 @@ def run_preflight(run_temp, workspace):
     need(os.environ.get('TMPDIR') == str(work / 'tmp'))
     need(not (work / 'source').exists() and not (work / 'rooted-owner-refusal.json').exists())
     exe = selected_preflight_binary(work, workspace)
+    # Existing host admission with extra disk room for both named staged
+    # source and anonymous copy, before fetching any model.
+    host_check(work, PLATFORM, 7 * GIB)
     rss, seconds = PREFLIGHT_CAP
     row = run_stage(PREFLIGHT_STAGE, [str(exe), PREFLIGHT_TEST, '--exact', '--ignored',
                     '--test-threads=1', '--color', 'never'], work, rss, seconds)
@@ -186,7 +189,11 @@ def sanitize(probe, paired, preflight, source_commit):
              and integer(row['peak_sampled_rss_bytes'], 1, rss))
         stages[name] = row
 
-    native = parse_native('semantic_authored_probe ' + json.dumps(probe['native'], allow_nan=False))
+    native = parse_native('semantic_authored_anonymous_stage_copy ' + json.dumps(probe['native'], allow_nan=False), True)
+    need(paired['sizes_bytes']['model.safetensors'] == 1_500_800_904
+         and paired['sizes_bytes']['tokenizer.json'] == 34_363_039
+         and native['stage_copy_bytes'] == STAGE_COPY_BYTES
+         and native['stage_copy_ms'] + native['elapsed_ms'] <= 1000 * stages['authored-native']['seconds'] + 1000)
     gate = probe['gate']
     keys(gate, {'pass', 'reference_scores', 'maximum_score_delta', 'reference_red_margin',
                 'robust_reference_red_first', 'native_red_first', 'score_delta_limit', 'reference_margin_floor'})
@@ -229,7 +236,7 @@ def export_from_run(run_temp, source_commit):
         st = path.lstat()
         need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and st.st_mode & 0o077 == 0)
     export_report(work / 'authored-probe-report.json', prior / 'qualification.json',
-                  work / 'rooted-owner-refusal.json', export / 'rooted-authored-retrieval.json', source_commit)
+                  work / 'rooted-owner-refusal.json', export / 'rooted-anonymous-stage-copy-retrieval.json', source_commit)
 
 
 def main():

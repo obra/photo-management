@@ -127,3 +127,9 @@ fn request_explicit_source(consent: bool) -> Result<ApprovedInstalledSource, Ref
 #[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
+
+// Linux authored capability only. No provider installed-source constructor
+// is reachable from this probe or from ordinary application builds.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "install_lease_probe.rs"]
+mod install_lease_probe;

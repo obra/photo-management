@@ -6216,6 +6216,7 @@ version = "0.24.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "rustix 1.1.6",
  "safetensors",
  "serde",
  "serde_json",
