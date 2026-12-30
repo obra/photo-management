@@ -319,7 +319,7 @@ pub(super) fn right_context(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, 
         .cull_view
         .verdict
         .as_ref()
-        .filter(|v| !v.early && !s.bracket)
+        .filter(|v| !v.early && !s.bracket && !s.keep_scope.is_some_and(|p| p.exposure_variation))
         .and_then(super::reads::clear_best)
         .and_then(|i| s.frames.iter().find(|f| f.index == i))
         .map(|f| format!("{} {}", tr("Recommended frame"), f.index + 1));
@@ -495,4 +495,88 @@ pub(super) fn hidden_icon(p: &egui::Painter, rect: Rect, color: Color32) {
     ));
     p.circle_stroke(rect.center(), rect.width() * 0.19, stroke);
     p.line_segment([pt(0.18, 0.85), pt(0.85, 0.15)], stroke);
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::*;
+    use lightcraft_catalog::{CaptureProvenance, MediaKind, Op, Photo, Source};
+    use lightcraft_reads::{Best, Cue, FrameVerdict, Gap, Reason, Verdict};
+
+    #[test]
+    fn right_context_never_recommends_a_protected_exposure_variant() {
+        for (label, times, biases, protected, bracket, uncertain) in [
+            ("protected", [0.2, 0.05, 0.8], [0., 0., 0.], true, false, false),
+            ("uncertain", [0.2, 0.05, 0.8], [0., 0., 0.], true, false, true),
+            ("ordinary", [0.2, 0.2, 0.2], [0., 0., 0.], false, false, false),
+            ("bracket", [1. / 6400., 1. / 3200., 1. / 1600.], [-1.66, -0.66, 0.33], false, true, false),
+        ] {
+            let mut session = lightcraft_engine::Session::new();
+            let ids: [_; 3] = std::array::from_fn(|i| {
+                let id = session.catalog.alloc_photo_id();
+                let name = format!("IMG_{:04}.CR3", 9814 + i);
+                let when = ["2023-09-13T07:07:46.330-05:00", "2023-09-13T07:07:46.650-05:00", "2023-09-13T07:07:46.840-05:00"][i];
+                let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, &name, "CR3", 4000, 6000, when);
+                p.kind = MediaKind::Raw;
+                p.captured = Some(when.into());
+                p.capture_provenance = CaptureProvenance::RecordedMetadata;
+                p.meta.make = "Camera".into();
+                p.meta.camera = "Camera example".into();
+                p.meta.serial_number = "fixture-body".into();
+                p.meta.focal_mm = Some(33.);
+                p.meta.flash = Some(false);
+                p.meta.iso = Some(100);
+                p.meta.aperture = Some(11.);
+                p.meta.exposure_time = Some(times[i]);
+                p.meta.shutter = lightcraft_meta::format_exposure_time(times[i]).unwrap();
+                p.meta.exposure_bias = Some(biases[i]);
+                session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+                id
+            });
+            session.execute("cull.start", &json!({"ids":ids})).unwrap();
+            // Establish the actual engine guard before the uncertain case
+            // changes the authoritative display in this same frozen group.
+            let mut app = LightcraftApp::new(session, crate::Services::default());
+            let initial = super::super::snapshot(&app).unwrap();
+            assert_eq!(initial.keep_scope.unwrap().exposure_variation, protected, "{label}");
+            if uncertain {
+                let mut meta = app.session.catalog.photo(ids[1]).unwrap().meta.clone();
+                meta.shutter = "1/5".into();
+                app.session.commit("fixture shutter edit", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+            }
+            let s = super::super::snapshot(&app).unwrap();
+            assert_eq!(s.frames.len(), 3, "{label}");
+            assert_eq!(s.bracket, bracket, "{label}");
+            assert_eq!(s.keep_scope.unwrap().exposure_variation, protected, "{label}");
+            assert_eq!(s.keep_scope.unwrap().exposure_protection_uncertain, uncertain, "{label}");
+            // Inject a genuine clear raw technical verdict at the paint seam:
+            // no pixels are required here, and the native renderer must not
+            // turn such a technical ranking into a protected keeper claim.
+            let absent = Cue::none(Gap::NoRead);
+            let frame = FrameVerdict { standing: None, issues: vec![], region: None, focus: absent, motion: absent, light: absent, faces: vec![] };
+            app.cull_view.verdict = Some(Verdict {
+                best: Best::Clear(0),
+                reason: Reason::Sharper { percent: None, over: 1 },
+                frames: vec![frame; 3],
+                people: vec![],
+                early: false,
+            });
+            assert_eq!(super::super::reads::clear_best(app.cull_view.verdict.as_ref().unwrap()), Some(0));
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            crate::theme::apply(&ctx);
+            crate::app::install_runtime(&ctx).unwrap();
+            for width in [1025.0, 1280.0, 1600.0] {
+                let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0));
+                let mut recommended = false;
+                for _ in 0..3 {
+                    let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
+                    let out = ctx.run_ui(input, |ui| right_context(&mut app, ui, &s, area));
+                    recommended =
+                        out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Recommended frame 1"));
+                }
+                assert_eq!(recommended, !protected && !bracket, "{label}, {width}");
+            }
+        }
+    }
 }
