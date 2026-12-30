@@ -571,9 +571,11 @@ mod recommendation_tests {
                 let mut recommended = false;
                 for _ in 0..3 {
                     let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
-                    let out = ctx.run_ui(input, |ui| right_context(&mut app, ui, &s, area));
+                    let mut out = ctx.run_ui(input, |ui| right_context(&mut app, ui, &s, area));
                     recommended =
                         out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Recommended frame 1"));
+                    // This direct shape witness intentionally has no texture renderer.
+                    out.textures_delta.clear();
                 }
                 assert_eq!(recommended, !protected && !bracket, "{label}, {width}");
             }
