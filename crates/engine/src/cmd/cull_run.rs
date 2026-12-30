@@ -664,7 +664,7 @@ fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, cull: &cull_r
             row.left_out.append(&mut row.reject);
         }
         row.pick.retain(|key| {
-            if crate::cull_run::divergent_flags(catalog, *key) {
+            if crate::cull_run::mixed_file_marks(catalog, *key) {
                 row.left_out.push(*key);
                 false
             } else {

@@ -54,6 +54,36 @@ impl Target {
     }
 }
 
+/// The exact decision scope of the last accepted body, not an authority
+/// to re-evaluate the group after a delayed picture or held gesture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeepAuthority {
+    target: Target,
+    revision: u64,
+    workstation: u64,
+    plan: Value,
+}
+
+fn keep_authority(app: &LightcraftApp) -> Option<KeepAuthority> {
+    if !matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
+        return None;
+    }
+    let plan = app.session.cull_run.as_ref()?.plan(&app.session.catalog)?;
+    Some(KeepAuthority {
+        target: target(app)?,
+        revision: app.session.catalog.revision,
+        workstation: app.ui.workstation_revision,
+        plan: serde_json::to_value(plan).ok()?,
+    })
+}
+
+// The widget identity itself changes when a painted mark scope changes,
+// so a held native button cannot activate a freshly broadened Keep.
+fn keep_widget_key(app: &LightcraftApp) -> Option<(u64, u64, u64, u64, u64, String)> {
+    let a = keep_authority(app)?;
+    Some((a.target.generation, a.target.run, a.target.photo, a.workstation, a.revision, a.plan.to_string()))
+}
+
 /// Observations from one drawn body. The host completion queue accepts
 /// this only after that egui pass survives layout discard, and applies it
 /// before reading input for the next frame.
@@ -63,6 +93,7 @@ pub(crate) struct Presentation {
     workstation_revision: u64,
     shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
     stage: Option<(Target, bool)>,
+    keep_authority: Option<KeepAuthority>,
     ab_revision: Option<u64>,
     ab: Option<ab::Proof>,
     board_window: Option<(u64, u64)>,
@@ -91,12 +122,16 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         ab::revoke_for_input(app, ctx);
     }
     let Some(context) = p.context else {
+        app.cull_view.displayed_keep = None;
+        app.cull_view.armed = None;
         if app.cull_view.mode == Mode::AB && (hidden || ab::covered(app) || app.ui.view != ViewMode::Cull) {
             ab::retire(app);
         }
         return;
     };
     if p.workstation_revision != app.ui.workstation_revision {
+        app.cull_view.displayed_keep = None;
+        app.cull_view.armed = None;
         return; // a prior Review/Archive route cannot provide current readiness
     }
     let valid = app.ui.view == ViewMode::Cull
@@ -106,6 +141,7 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         && app.ui.dialog.is_none()
         && !source_mismatch(app);
     if !valid {
+        app.cull_view.displayed_keep = None;
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
         if app.cull_view.mode == Mode::AB {
@@ -146,13 +182,15 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo)) && (!paired_paint || ab::ready(app));
         app.cull_view.displayed = (current == Some(staged)).then_some(staged);
         app.cull_view.displayed_ready = ready;
+        let authority = keep_authority(app);
+        app.cull_view.displayed_keep = p.keep_authority.filter(|a| Some(a) == authority.as_ref() && current == Some(staged));
         if let Some(current) = current {
-            if app.cull_view.take_armed(current, ready) {
+            if let Some(frozen) = app.cull_view.take_armed_keep(current, ready) {
                 let mut params = current.params();
-                if app.cull_view.mode == Mode::AB {
-                    let Some(plan) = ab::active_expected_plan(app) else { return };
-                    params["expectedPlan"] = plan;
+                if app.cull_view.mode == Mode::AB && ab::active_expected_plan(app).as_ref() != Some(&frozen.plan) {
+                    return;
                 }
+                params["expectedPlan"] = frozen.plan;
                 command(app, "cull.commit", params);
                 ctx.request_repaint();
             }
@@ -340,6 +378,8 @@ pub(crate) struct State {
     pub(crate) armed: Option<Target>,
     displayed: Option<Target>,
     displayed_ready: bool,
+    displayed_keep: Option<KeepAuthority>,
+    armed_keep: Option<KeepAuthority>,
     presentation: Presentation,
     generation: u64,
     serial: u64,
@@ -376,6 +416,8 @@ impl Default for State {
             armed: None,
             displayed: None,
             displayed_ready: false,
+            displayed_keep: None,
+            armed_keep: None,
             presentation: Presentation::default(),
             generation: 0,
             serial: 0,
@@ -408,6 +450,14 @@ impl Default for State {
     }
 }
 impl State {
+    fn take_armed_keep(&mut self, target: Target, ready: bool) -> Option<KeepAuthority> {
+        if self.armed_keep.is_none() || self.armed_keep != self.displayed_keep {
+            self.armed = None;
+            self.armed_keep = None;
+            return None;
+        }
+        self.take_armed(target, ready).then(|| self.armed_keep.take()).flatten()
+    }
     fn take_armed(&mut self, target: Target, ready: bool) -> bool {
         if self.armed != Some(target) {
             self.armed = None;
@@ -673,14 +723,22 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
         app.cull_view.message = Some(tr("Wait for both comparison pictures").into());
         return;
     }
-    if id == "cull.commit" && app.cull_view.mode == Mode::AB {
-        let Some(plan) = ab::active_expected_plan(app) else {
+    let keep = if id == "cull.commit" {
+        let Some(a) = keep_authority(app).filter(|a| Some(a) == app.cull_view.displayed_keep.as_ref()) else {
+            app.cull_view.armed = None;
+            app.cull_view.message = Some(tr("Review decision scope changed; press Keep again").into());
+            return;
+        };
+        if app.cull_view.mode == Mode::AB && ab::active_expected_plan(app).as_ref() != Some(&a.plan) {
             app.cull_view.armed = None;
             app.cull_view.message = Some(tr("The exact comparison group scope is unavailable").into());
             return;
-        };
-        p["expectedPlan"] = plan;
-    }
+        }
+        p["expectedPlan"] = a.plan.clone();
+        Some(a)
+    } else {
+        None
+    };
     if let Some(t) = target(app)
         && matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label")
     {
@@ -689,6 +747,7 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
         if !app.cull_view.displayed_ready || app.cull_view.displayed != Some(t) || !app.session.cull_seen_decision(PhotoId(t.photo)) {
             if id == "cull.commit" {
                 app.cull_view.armed = Some(t);
+                app.cull_view.armed_keep = keep;
                 app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
             } else {
                 app.cull_view.armed = None;
@@ -984,6 +1043,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         context: Some(s.target),
         workstation_revision: app.ui.workstation_revision,
         ab_revision: (app.cull_view.mode == Mode::AB).then(|| ab::revision(app)),
+        keep_authority: keep_authority(app),
         ..Default::default()
     };
     if let Some(pair) = ab::pair(app, &s) {
@@ -2129,7 +2189,10 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     companion_line(app, ui, s);
     ui.horizontal(|ui| {
         let (label, name) = keep_words(app, s);
-        if named_control_height(ui, "keep", &label, &name, true, Some(&name), if grouped { 40.0 } else { 30.0 }) {
+        if ui
+            .push_id(keep_widget_key(app), |ui| named_control_height(ui, "keep", &label, &name, true, Some(&name), if grouped { 40.0 } else { 30.0 }))
+            .inner
+        {
             commit_return(app);
         }
         key_control(app, ui, "cullView.skip", "Skip", false);
