@@ -121,6 +121,17 @@ fn one<'a>(stack: &Stack<'a>, track: &Track) -> Vec<(Seen<'a>, FaceCard)> {
         })
         .collect();
     versions(stack, &seen, &mut cards);
+    // A face's own clipped skin cannot support a positive sharpness meter,
+    // even if the surviving edges compare well. Keep the existing raw
+    // comparison, eye/pose cues, version and frame recommendation intact.
+    for (s, card) in seen.iter().zip(&mut cards) {
+        if card.light.level == Some(Level::Poor)
+            && unpack_share(s.note.blown) >= BLOWN_FACE
+            && matches!(card.sharpness.level, Some(Level::Good | Level::Fair))
+        {
+            card.sharpness = Cue::none(Gap::NoDetail);
+        }
+    }
     seen.into_iter().zip(cards).collect()
 }
 
@@ -352,4 +363,236 @@ fn versions(stack: &Stack, seen: &[Seen], cards: &mut [FaceCard]) {
     };
     let versions: Vec<Version> = (0..seen.len()).map(version).collect();
     cards.iter_mut().zip(versions).for_each(|(card, version)| card.version = version);
+}
+
+#[cfg(test)]
+mod clipping_validity_tests {
+    use super::*;
+    use crate::cells::Sums;
+    use crate::face::{ACROSS, DOWN, Face, Pose};
+    use crate::summary::{VERSION, pack, pack_level, pack_share};
+    use crate::{Best, Frame, Issue, Reading, Rect, Source, judge, verdict};
+
+    // Explicitly author measurement-domain inputs, not a fake detector or
+    // an image-level proof. The tile evidence stays comparable even when
+    // the same face's independently sampled skin is severely clipped.
+    fn measured(detail: [f32; 2], blown: [f32; 2], level: [f32; 2]) -> Frame {
+        let faces: Vec<Face> = (0..2)
+            .map(|i| {
+                let x = 0.18 + i as f32 * 0.44;
+                Face {
+                    rect: Rect::new(x, 0.3, x + 0.2, 0.6),
+                    eyes_apart: Some(80.0),
+                    pose: Some(Pose { yaw: 0.0, pitch: 0.0 }),
+                    open: [Some(1.0); 2],
+                    mouth: Some(0.8),
+                    level: level[i],
+                    blown: blown[i],
+                    tiles: vec![Sums { n: 100.0, fine: [detail[i].exp(), 0.0, detail[i].exp()], coarse: [1.0, 0.0, 1.0] }; ACROSS * DOWN],
+                    look: if i == 0 { vec![1.0, 0.0] } else { vec![0.0, 1.0] },
+                    ..Face::default()
+                }
+            })
+            .collect();
+        let mut summary = Summary {
+            version: VERSION,
+            source: Source::File,
+            size: [1024, 768],
+            look: 1,
+            middle: pack_level(0.5),
+            bright: pack_level(0.7),
+            subject: pack_level(0.5),
+            lit: pack_share(1.0),
+            detail: pack(Some(detail[0].max(detail[1]))),
+            faces: faces.iter().map(|f| FaceSummary::of(f, 0.0, 1024.0)).collect(),
+            ..Summary::default()
+        };
+        summary.set_bias(None);
+        Frame { summary, width: 1024, height: 768, faces, ..Frame::default() }
+    }
+
+    fn valid() -> Frame {
+        measured([0.8, 0.8], [0.0; 2], [0.5; 2])
+    }
+
+    #[test]
+    fn clipped_face_sharpness_abstains_after_full_refinement_without_changing_other_face_or_best() {
+        let reference = valid();
+        let clipped = measured([0.98, 0.8], [0.75, 0.0], [0.98, 0.5]);
+        let soft = measured([0.40, 0.40], [0.0; 2], [0.5; 2]);
+        let v = verdict(&[&reference, &clipped, &soft]);
+        assert!(!v.early);
+        let f = &v.frames[1];
+        // We have sharp-looking edges, a known severe specific face loss,
+        // a completely valid sibling, and an independent exposure warning.
+        assert!(unpack(clipped.summary.faces[0].detail) > unpack(reference.summary.faces[0].detail));
+        assert!(unpack_share(clipped.summary.faces[0].blown) >= BLOWN_FACE);
+        assert!(f.issues.contains(&Issue::BlownFace));
+        assert_eq!(f.faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(f.faces[0].version, Version::Behind);
+        assert_eq!(f.faces[0].facing, Cue::is(Level::Good));
+        assert_eq!(f.faces[0].sharpness, Cue::none(Gap::NoDetail));
+        assert_eq!(f.faces[1].light, Cue::is(Level::Good));
+        assert_eq!(f.faces[1].sharpness, Cue::is(Level::Good));
+        assert_eq!(v.frames[2].faces[0].sharpness, Cue::is(Level::Poor));
+        assert_eq!(v.best, Best::Clear(0));
+        // No whole-frame claim is inferred from a clipped individual face.
+        assert_eq!(f.focus, Cue::is(Level::Good));
+    }
+
+    #[test]
+    fn clipped_stored_comparison_never_publishes_fair_and_keeps_existing_needs_pixels() {
+        let reference = valid();
+        let clipped = measured([0.98, 0.8], [0.75, 0.0], [0.98, 0.5]);
+        let fair_clipped = measured([0.56, 0.8], [0.75, 0.0], [0.98, 0.5]);
+        let v = crate::verdict_stored(&[Some(reference.summary()), Some(clipped.summary())]);
+        assert!(v.early);
+        assert_eq!(v.frames[1].faces[0].sharpness, Cue::none(Gap::NeedsPixels));
+        let v = crate::verdict_stored(&[Some(reference.summary()), Some(fair_clipped.summary())]);
+        assert!(v.early);
+        assert_eq!(v.frames[1].faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(v.frames[1].faces[0].sharpness, Cue::none(Gap::NoDetail));
+        assert_eq!(v.frames[1].faces[1].sharpness, Cue::none(Gap::NeedsPixels));
+    }
+
+    #[test]
+    fn scene_clipping_dark_faces_and_below_threshold_highlights_do_not_mask_valid_sharpness() {
+        let reference = valid();
+        let mut scene_clip = valid();
+        scene_clip.summary.blown_area = pack_share(0.7);
+        scene_clip.summary.nearly_blown_area = pack_share(0.7);
+        scene_clip.summary.subject_blown = pack_share(0.7);
+        let dark = measured([0.8; 2], [0.0; 2], [0.04, 0.5]);
+        let highlight = measured([0.8; 2], [0.10, 0.0], [0.5; 2]);
+        let v = verdict(&[&reference, &scene_clip, &dark, &highlight]);
+        assert!(v.frames[1].issues.contains(&Issue::BlownArea));
+        assert_eq!(v.frames[2].faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(v.frames[3].faces[0].light, Cue::is(Level::Fair));
+        for frame in &v.frames {
+            assert!(frame.faces.iter().all(|c| c.sharpness == Cue::is(Level::Good)));
+        }
+    }
+
+    #[test]
+    fn intentional_exposure_bracket_retains_existing_independent_face_cues() {
+        let mut low = valid();
+        let mut high = measured([0.8; 2], [0.75, 0.0], [0.98, 0.5]);
+        let mut mid = valid();
+        low.summary.set_bias(Some(-3));
+        mid.summary.set_bias(Some(0));
+        high.summary.set_bias(Some(3));
+        let v = verdict(&[&low, &mid, &high]);
+        assert_eq!(v.frames[2].faces[0].light, Cue::none(Gap::Bracket));
+        assert_eq!(v.frames[2].faces[0].sharpness, Cue::is(Level::Good));
+    }
+
+    #[test]
+    fn quantized_face_clipping_threshold_is_local_and_does_not_mask_just_below() {
+        let reference = valid();
+        // Existing light threshold 0.12 is between the two adjacent
+        // representable sqrt-share codes 88 and 89.
+        let below = measured([0.8; 2], [unpack_share(88), 0.0], [0.5; 2]);
+        let above = measured([0.8; 2], [unpack_share(89), 0.0], [0.5; 2]);
+        assert_eq!(below.summary.faces[0].blown, 88);
+        assert_eq!(above.summary.faces[0].blown, 89);
+        assert!(unpack_share(88) < BLOWN_FACE && unpack_share(89) >= BLOWN_FACE);
+        let v = verdict(&[&reference, &below, &above]);
+        assert_eq!(v.frames[1].faces[0].light, Cue::is(Level::Fair));
+        assert_eq!(v.frames[1].faces[0].sharpness, Cue::is(Level::Good));
+        assert_eq!(v.frames[2].faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(v.frames[2].faces[0].sharpness, Cue::none(Gap::NoDetail));
+        assert_eq!(v.frames[2].faces[1].sharpness, Cue::is(Level::Good));
+    }
+
+    #[test]
+    fn clipped_background_face_cannot_mask_main_face_or_claim_whole_photo_loss() {
+        let demote = |mut f: Frame| {
+            f.faces[0].rect = Rect::new(0.18, 0.3, 0.26, 0.43);
+            f.faces[0].eyes_apart = Some(36.0);
+            f.summary.faces[0] = FaceSummary::of(&f.faces[0], f.noise, 1024.0);
+            f
+        };
+        let reference = demote(valid());
+        let clipped_background = demote(measured([0.8; 2], [0.7, 0.0], [0.5; 2]));
+        let v = verdict(&[&reference, &clipped_background, &reference]);
+        let frame = &v.frames[1];
+        assert!(!frame.faces[0].prominent && frame.faces[1].prominent);
+        assert_eq!(frame.faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(frame.faces[0].sharpness, Cue::none(Gap::NoDetail));
+        assert_eq!(frame.faces[1].light, Cue::is(Level::Good));
+        assert_eq!(frame.faces[1].sharpness, Cue::is(Level::Good));
+        assert!(!frame.issues.contains(&Issue::BlownFace));
+        assert_eq!(frame.light, Cue::is(Level::Good));
+    }
+
+    #[test]
+    fn cropped_landmarkless_guessed_seat_uses_its_own_measured_clipping_not_a_sibling() {
+        use crate::{FaceIn, Input, measure};
+        let (w, h) = (1024, 768);
+        let faces = [
+            FaceIn { rect: Rect::new(-0.1, 0.25, 0.30, 0.65), ..FaceIn::default() },
+            FaceIn { rect: Rect::new(0.62, 0.25, 0.85, 0.65), ..FaceIn::default() },
+        ];
+        // Authored pixels: a clipped stripe through the *cropped* face's
+        // guessed central seat, with no clipping near the second face.
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let value = if x < 150 && (230..510).contains(&y) {
+                    255
+                } else if (x / 6 + y / 6) % 2 == 0 {
+                    90
+                } else {
+                    150
+                };
+                rgb.extend([value; 3]);
+            }
+        }
+        let mut f = measure(&Input { rgb: &rgb, width: w, height: h, faces: &faces, source: Source::File, ..Input::default() });
+        assert_eq!(f.summary.faces.len(), 2);
+        assert_eq!(f.summary.faces[0].rect().x0, 0.0);
+        assert!(f.faces.iter().all(|f| f.eyes_apart.is_none()));
+        assert!(unpack_share(f.summary.faces[0].blown) >= BLOWN_FACE);
+        assert!(unpack_share(f.summary.faces[1].blown) < BLOWN_FACE);
+        let measured_blown = [f.summary.faces[0].blown, f.summary.faces[1].blown];
+        // Keep the actual measured face-local clipping, box and absence of
+        // landmarks; author **comparison-domain** tiles and finite appearance
+        // vectors so this witness isolates the positive-meter projection.
+        // The separate actual NASA gate qualifies image-domain refinement.
+        let comparison = valid();
+        f.noise = 0.0;
+        for (face, signal) in f.faces.iter_mut().zip(&comparison.faces) {
+            face.tiles = signal.tiles.clone();
+            face.look = signal.look.clone();
+        }
+        f.summary.detail = pack(Some(0.8));
+        f.summary.faces = f.faces.iter().map(|face| FaceSummary::of(face, 0.0, 1024.0)).collect();
+        assert_eq!([f.summary.faces[0].blown, f.summary.faces[1].blown], measured_blown);
+        let v = verdict(&[&f, &f, &f]);
+        assert!(!v.early);
+        assert_eq!(v.frames[0].faces[0].light, Cue::is(Level::Poor));
+        assert_eq!(v.frames[0].faces[0].sharpness, Cue::none(Gap::NoDetail));
+        assert_eq!(v.frames[0].faces[0].eyes, Cue::none(Gap::NoLandmarks));
+        assert_eq!(v.frames[0].faces[1].sharpness, Cue::is(Level::Good));
+    }
+
+    #[test]
+    fn sharpness_abstention_follows_exact_current_summary_and_recovers_without_sticky_state() {
+        let reference = valid();
+        let clipped = measured([0.8; 2], [0.75, 0.0], [0.98, 0.5]);
+        let recovered = valid();
+        let v = verdict(&[&reference, &clipped, &recovered]);
+        assert_eq!(v.frames[1].faces[0].sharpness, Cue::none(Gap::NoDetail));
+        let mut stale = clipped.clone();
+        stale.summary.version = VERSION + 1;
+        for unavailable in [Reading::Stored(stale.summary()), Reading::Full(&stale), Reading::Missing] {
+            let v = judge(&[Reading::Full(&reference), unavailable, Reading::Full(&recovered)]);
+            assert!(v.frames[1].faces.is_empty());
+            assert_eq!(v.frames[1].focus, Cue::none(Gap::NoRead));
+            assert_eq!(v.best, Best::Unread);
+        }
+        let v = verdict(&[&reference, &recovered, &recovered]);
+        assert_eq!(v.frames[1].faces[0].sharpness, Cue::is(Level::Good));
+        assert_eq!(v.frames[1].faces[0].light, Cue::is(Level::Good));
+    }
 }

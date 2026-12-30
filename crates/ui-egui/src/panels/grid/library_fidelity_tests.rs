@@ -429,13 +429,15 @@ fn compact_editorial_account_has_one_visible_count_and_exact_accessible_details(
     for width in [1100.0, 1025.0] {
         h.size = vec2(width, 700.0);
         assert!(h.step_until(WAIT, |h| {
-            has_ink(h, "12 photographs · 12 original files") && crate::control::widget_hit(&h.app, "account:cull").is_some_and(|hit| hit.enabled)
+            has_ink(h, "12 photographs · 12 original files")
+                && crate::control::widget_hit(&h.app, "grid:review-collection").is_some_and(|hit| hit.enabled)
         }));
         h.step();
         assert!(!has_ink(&h, "12 photos"), "body owns the visible source account at {width}");
-        assert!(has_ink(&h, "12 undecided"), "the exact separate Cull action remains visible");
-        assert!(crate::control::widget_hit(&h.app, "workspace:info").is_some_and(|hit| hit.enabled));
-        assert!(crate::control::widget_hit(&h.app, "workspace:keywords").is_some_and(|hit| hit.enabled));
+        assert!(!has_ink(&h, "12 undecided"), "the existing Review route replaces the duplicate account action");
+        assert!(crate::control::widget_hit(&h.app, "workspace:info").is_none());
+        assert!(crate::control::widget_hit(&h.app, "workspace:keywords").is_none());
+        assert!(crate::control::widget_hit(&h.app, "icon:libraryControls").is_some_and(|hit| hit.enabled));
         let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
         assert!(
             tree.update().nodes.iter().any(|(_, node)| {
@@ -465,11 +467,12 @@ fn compact_filtered_account_keeps_the_actual_clear_hidden_action() {
     command(&mut h, "library.filter", json!({"rating":5}));
     assert!(h.step_until(WAIT, |h| {
         has_ink(h, "0 shown · 12 photographs · 12 original files in source")
-            && crate::control::widget_hit(&h.app, "account:hidden").is_some_and(|hit| hit.enabled)
+            && crate::control::widget_hit(&h.app, "grid:scope").is_some_and(|hit| hit.enabled)
     }));
     assert!(h.app.session.visible_cloned().is_empty());
     assert!(!has_ink(&h, "12 photos"));
-    click(&mut h, "account:hidden");
+    click(&mut h, "grid:scope");
+    click(&mut h, "grid:scope-clear");
     assert_eq!(h.app.session.visible_cloned().len(), 12);
     assert_eq!(physical_marks(&h), before);
 }
@@ -705,4 +708,243 @@ fn editorial_fill_is_a_real_bounded_preview_crop_and_fit_switch_restores_the_edg
     let photo = h.app.session.catalog.photo(id).unwrap();
     assert_eq!(photo.develop.crop.geometry.rect, crop);
     assert_eq!(photo.history.len(), history);
+}
+
+fn assert_compact_shell_controls(h: &Headless, body: Rect, width: f32) {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let tree = tree.update();
+    let mut rects = Vec::new();
+    for (id, label) in [
+        ("grid:scope", "All photographs"),
+        ("grid:filters", "Filters"),
+        ("grid:review-collection", "Review collection"),
+        ("grid:resume", "Resume review"),
+        ("icon:libraryControls", "Show extra Library controls"),
+        ("grid:jump-date", "Jump to date"),
+    ] {
+        let hit = crate::control::widget_hit(&h.app, id).unwrap_or_else(|| panic!("missing {id} at {width}"));
+        let r = hit.interact_rect;
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center()), "clipped {id}: {r:?}");
+        assert!(body.expand(1.0).contains_rect(r), "{id} outside body");
+        let node = &tree.nodes.iter().find(|(node, _)| *node == hit.id.accesskit_id()).expect("actual native AX node").1;
+        assert_eq!(node.label(), Some(label), "{id}");
+        rects.push(r);
+    }
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            assert!(!a.intersect(*b).is_positive(), "overlapping live controls at {width}: {a:?} {b:?}");
+        }
+    }
+    for id in ["workspace:info", "workspace:keywords", "flag:pick", "button:copySettings", "icon:filter"] {
+        assert!(crate::control::widget_rect(&h.app, id).is_none(), "duplicate {id} at {width}");
+    }
+}
+
+/// The same ordinary saved sitting must retain an editorial gallery on
+/// either side of the 1240pt typography breakpoint. These are actual live
+/// hit rectangles and actual native access nodes, not proposed geometry.
+#[test]
+fn compact_library_keeps_saved_review_and_one_continuous_editorial_shell() {
+    let (_fixture, mut h) = gallery("compact-shell-saved-review", "paper");
+    click(&mut h, "grid:review-collection");
+    if crate::control::widget_hit(&h.app, "cull:start").is_some() {
+        click(&mut h, "cull:start");
+    }
+    assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, "cull:keep").is_some()));
+    click(&mut h, "cull:keep");
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    let (serial, staged) = (run.serial, run.staged());
+    click(&mut h, "lens:grid");
+    let saved = h.app.session.selection.clone();
+    let marks = physical_marks(&h);
+    let mut previous: Option<f32> = None;
+    for (width, height) in [(1025.0, 800.0), (1024.0, 700.0), (1239.0, 800.0), (1240.0, 800.0), (1600.0, 1000.0)] {
+        h.size = vec2(width, height);
+        assert!(h.settle(WAIT));
+        let body = h.app.canvas_rect.unwrap();
+        let viewport = rect(&h, "grid:scroll");
+        near(body.top(), 60.0, "one quiet title row");
+        assert!(viewport.height() >= height - 340.0, "{width}: {viewport:?}");
+        if width == 1240.0 {
+            assert!((viewport.height() - previous.unwrap_or_default()).abs() <= 8.0, "1240pt must not change gallery height by more than 8pt");
+        }
+        previous = Some(viewport.height());
+        // The saved Review card legitimately repeats the collection name.
+        // Classify the actual ink by its registered card, not by text alone.
+        let card = rect(&h, "grid:resume-card");
+        let title = rect(&h, "grid:title");
+        let titles = collection_title_ink(&h, viewport, body, rect(&h, "panel:left_panel"));
+        let (resume_titles, header_titles): (Vec<_>, Vec<_>) = titles.into_iter().partition(|r| card.contains_rect(*r));
+        assert_eq!(resume_titles.len(), 1, "one real saved Review card title at {width}: {resume_titles:?}");
+        assert_eq!(header_titles.len(), 1, "one real collection heading at {width}: {header_titles:?}");
+        assert!(title.expand(1.0).contains_rect(header_titles[0]), "the header title has its real registered geometry at {width}");
+        assert_compact_shell_controls(&h, body, width);
+        assert_eq!(h.app.session.selection, saved);
+        assert_eq!(physical_marks(&h), marks);
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), staged);
+    }
+    // Still the same explicit saved run, including the staged exposure.
+    h.size = vec2(1025.0, 800.0);
+    assert!(h.settle(WAIT));
+    click(&mut h, "grid:resume");
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().serial, serial);
+    assert_eq!(h.app.session.cull_run.as_ref().unwrap().staged(), staged);
+    assert_eq!(physical_marks(&h), marks);
+}
+
+#[test]
+fn compact_library_keeps_filter_focus_scroll_and_explicit_extra_controls() {
+    let (_fixture, mut h) = gallery("compact-shell-actions", "charcoal");
+    h.size = vec2(1025.0, 800.0);
+    assert!(h.settle(WAIT));
+    let before = physical_marks(&h);
+    // Scope clear replaces the hidden legacy account action.
+    command(&mut h, "library.filter", json!({"rating":5}));
+    assert!(h.app.session.visible_cloned().is_empty());
+    click(&mut h, "grid:scope");
+    click(&mut h, "grid:scope-clear");
+    assert_eq!(h.app.session.filter, Default::default());
+    assert_eq!(h.app.session.visible_cloned().len(), 12);
+    click(&mut h, "grid:filters");
+    assert!(h.app.ui.filter_bar);
+    let hit = crate::control::widget_hit(&h.app, "grid:filters").unwrap();
+    let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let tree = access.update();
+    let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).unwrap().1;
+    assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "grid:filters");
+    assert!(!h.app.ui.filter_bar);
+    click(&mut h, "icon:libraryControls");
+    for id in ["workspace:info", "workspace:keywords", "flag:pick"] {
+        assert!(crate::control::widget_hit(&h.app, id).is_some(), "explicit controls retain {id}");
+    }
+    // The unchanged 1025pt legacy bottom bar omits Copy before the
+    // rating/flag pill when the side groups leave insufficient room. The
+    // real Edit menu must still own both copy actions with an active photo.
+    assert!(crate::control::widget_hit(&h.app, "button:copySettings").is_none());
+    // The filter exercise may leave no active photo; explicitly select the
+    // witness for the independent Copy Settings route before its state check.
+    let active = h.app.session.visible_cloned()[0];
+    command(&mut h, "library.select", json!({"ids":[active],"active":active}));
+    let selection = h.app.session.selection.clone();
+    let clipboard = h.app.session.clipboard.clone();
+    let groups = h.app.session.copy_groups.clone();
+    assert_eq!(h.app.session.active(), Some(active));
+    let history = h.app.session.catalog.photo(active).unwrap().history.len();
+    click(&mut h, "menu:Edit");
+    for id in ["menuitem:develop.copy", "menuitem:dialog.copySettings"] {
+        let hit = crate::control::widget_hit(&h.app, id).expect("real Edit menu copy route");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "{id}");
+    }
+    click(&mut h, "menuitem:dialog.copySettings");
+    assert!(matches!(h.app.ui.dialog.as_ref(), Some(crate::state::Dialog::CopySettings { .. })));
+    click(&mut h, "button:dialogCancel");
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.clipboard, clipboard);
+    assert_eq!(h.app.session.copy_groups, groups);
+    assert_eq!(h.app.session.catalog.photo(active).unwrap().history.len(), history);
+    assert_eq!(physical_marks(&h), before);
+    command(&mut h, "view.libraryControls", json!({}));
+    assert!(crate::control::widget_rect(&h.app, "flag:pick").is_none());
+    // Existing keyboard alternatives remain actual routes from compact chrome.
+    let active = h.app.session.visible_cloned()[0];
+    command(&mut h, "library.select", json!({"ids":[active],"active":active}));
+    ask(&mut h, "ui.key", json!({"key":"3","cmd":true}));
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    ask(&mut h, "ui.key", json!({"key":"2","cmd":true}));
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    // The gallery continues to scroll, rather than replacing source/selection.
+    let selection = h.app.session.selection.clone();
+    ask(&mut h, "ui.set", json!({"thumbSize":320.0}));
+    let cursor = rect(&h, "grid:scroll").center();
+    ask(&mut h, "ui.move", json!({"x":cursor.x,"y":cursor.y}));
+    ask(&mut h, "ui.scroll", json!({"dy":-240.0,"source":"trackpad"}));
+    assert!(h.app.grid_scroll.unwrap_or_default() > 10.0);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(physical_marks(&h), before);
+}
+
+#[test]
+fn compact_library_resize_does_not_transfer_a_held_header_press() {
+    let (_fixture, mut h) = gallery("compact-header-held-press", "paper");
+    h.size = vec2(1239.0, 800.0);
+    assert!(h.settle(WAIT));
+    let marks = physical_marks(&h);
+    let old = rect(&h, "grid:filters").center();
+    h.events.push(egui::Event::PointerMoved(old));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: old, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.size = vec2(1240.0, 800.0);
+    h.step();
+    let new = rect(&h, "grid:review-collection").center();
+    h.events.push(egui::Event::PointerMoved(new));
+    h.events.push(egui::Event::PointerButton { pos: new, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert!(!h.app.ui.filter_bar);
+    assert_eq!(physical_marks(&h), marks);
+}
+
+fn assert_translated_title_targets(h: &Headless, lang: &str) {
+    let mut hits = Vec::new();
+    for (id, label) in [
+        ("lens:grid", "Library"),
+        ("lens:cull", "Review"),
+        ("workspace:develop", "Develop"),
+        ("archive:open", "Archive"),
+        ("icon:import", "Add photos"),
+        ("grid:filters", "Filters"),
+        ("grid:review-collection", "Review collection"),
+    ] {
+        let hit = crate::control::widget_hit(&h.app, id).expect("real translated control");
+        let r = hit.interact_rect;
+        assert!(h.view.ctx.content_rect().contains_rect(r) && r.width() >= 32.0 && r.height() >= 32.0, "{id}: {r:?}");
+        let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let tree = access.update();
+        let node = &tree.nodes.iter().find(|(node, _)| *node == hit.id.accesskit_id()).unwrap().1;
+        assert_eq!(node.label(), Some(crate::i18n::tr(label)), "{id}");
+        hits.push(r);
+    }
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            assert!(!a.intersect(*b).is_positive(), "{lang}: {a:?} {b:?}");
+        }
+    }
+}
+
+/// The compact owner must keep a real Filter even when the dock consumes
+/// one extra point and forces the older shell. Translated/shortened labels
+/// are a display adaptation only, never a change of action or selection.
+#[test]
+fn compact_library_dock_boundary_preserves_open_filter_and_native_title_geometry() {
+    let (_fixture, mut h) = gallery("compact-shell-dock-threshold", "paper");
+    h.size = vec2(1025.0, 800.0);
+    assert!(h.settle(WAIT));
+    let before = physical_marks(&h);
+    let selection = h.app.session.selection.clone();
+    click(&mut h, "grid:filters");
+    assert!(h.app.ui.filter_bar);
+    for (dock_width, quiet) in [(257.0, true), (258.0, false), (257.0, true)] {
+        ask(&mut h, "ui.set", json!({"leftPanel":true,"leftWidth":dock_width}));
+        near(h.app.ui.left_width, dock_width, "explicit dock width");
+        assert_eq!(crate::panels::topbar::library_reference(&h.app, &h.view.ctx), quiet);
+        assert!(h.app.ui.filter_bar);
+        let (live, retired) = if quiet { ("grid:filters", "icon:filter") } else { ("icon:filter", "grid:filters") };
+        let hit = crate::control::widget_hit(&h.app, live).expect("actual direct Filter");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
+        assert!(crate::control::widget_rect(&h.app, retired).is_none());
+    }
+    // Exercise the smaller integrated titlebar slot and real translations
+    // in native headless UI, not a claim about a Mac desktop screenshot.
+    h.app.integrated_titlebar = true;
+    for lang in ["de", "fi"] {
+        ask(&mut h, "ui.set", json!({"language":lang}));
+        assert_translated_title_targets(&h, lang);
+        assert!(h.app.ui.filter_bar);
+    }
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(physical_marks(&h), before);
 }

@@ -503,3 +503,23 @@ fn local_folder_header_text_and_controls_do_not_overlap() {
         }
     }
 }
+
+#[test]
+fn compact_editorial_resize_keeps_mixed_physical_raw_jpeg_records_and_exposures() {
+    let (mut h, ids) = paired_header_app(false);
+    header_command(&mut h, "photo.rate", serde_json::json!({"ids":[ids[0]],"rating":4}));
+    header_command(&mut h, "photo.rate", serde_json::json!({"ids":[ids[1]],"rating":2}));
+    header_command(&mut h, "library.select", serde_json::json!({"ids":[ids[1]],"active":ids[1]}));
+    let selection = h.app.session.selection.clone();
+    for width in [1025.0, 1239.0, 1240.0, 1600.0] {
+        h.size = vec2(width, 800.0);
+        assert!(h.settle(HEADER_TIMEOUT));
+        assert!(crate::control::widget_hit(&h.app, "grid:filters").is_some_and(|hit| hit.enabled));
+        assert_eq!(h.app.session.catalog.shown_for(ids[1]), ids[0]);
+        assert_eq!(h.app.session.visible_cloned().len(), 2);
+        assert_eq!(h.app.session.selection, selection);
+        assert_pair_marks(&h, ids);
+        assert_eq!(h.app.session.catalog.photo(ids[0]).unwrap().rating, 4);
+        assert_eq!(h.app.session.catalog.photo(ids[1]).unwrap().rating, 2);
+    }
+}

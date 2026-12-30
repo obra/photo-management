@@ -163,7 +163,9 @@ fn fullscreen_search_and_filter(width: u32, library: bool) {
     } else {
         (ViewMode::Detail, Workstation::Develop, "workspace:develop")
     };
-    let quiet = library && width == 1440;
+    // The two explicitly admitted PhotoGrid widths use the same single
+    // editorial shell. Develop still uses its actual legacy toolbar.
+    let quiet = library && matches!(width, 1200 | 1440);
     let (filter_id, actions_id) = if quiet { ("grid:filters", "menu:all") } else { ("icon:filter", "workspace:actions") };
     for fullscreen in [false, true, false] {
         assert_eq!(h.request("ui.clickWidget", json!({"id":workspace_id}), T)["ok"], true);
@@ -224,7 +226,7 @@ fn toggle_fullscreen_filter(
     let moved_to_library = !library && !enabled;
     assert_eq!(h.app.ui.view, if moved_to_library { ViewMode::PhotoGrid } else { view });
     play(h);
-    let after_filter = if (library || moved_to_library) && width == 1440 { "grid:filters" } else { "icon:filter" };
+    let after_filter = if (library || moved_to_library) && matches!(width, 1200 | 1440) { "grid:filters" } else { "icon:filter" };
     let _ = direct_fullscreen_filter(h, after_filter);
     moved_to_library
 }

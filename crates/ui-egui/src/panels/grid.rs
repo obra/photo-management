@@ -75,11 +75,13 @@ pub struct GridStats {
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t0 = web_time::Instant::now();
     let ribbon = app.ui.view == ViewMode::PhotoGrid && ui.available_width() >= 640.0 && ui.available_height() >= 440.0;
-    // A roomy editorial footer owns the real calendar button; compact and
-    // SquareGrid headers keep their existing date popover.
+    // A roomy editorial footer owns the real calendar button. Narrow
+    // fallback and SquareGrid headers keep their existing date popover.
     let ribbon_jump = ribbon
-        && ui.available_width() >= 1000.0
-        && ui.ctx().content_rect().width() >= 1240.0
+        && ((ui.available_width() >= 1000.0 && ui.ctx().content_rect().width() >= 1240.0)
+            || (ui.ctx().content_rect().width() < crate::panels::topbar::LIBRARY_REFERENCE_MIN_WIDTH
+                && ui.available_width() >= crate::panels::topbar::LIBRARY_COMPACT_BODY_MIN_WIDTH
+                && crate::panels::topbar::library_reference(app, ui.ctx())))
         && !(app.session.browse.is_some() && app.session.source == lightcraft_engine::LibrarySource::Folder);
     if ribbon {
         egui::Panel::bottom("library-time-ribbon").exact_size(66.0).frame(egui::Frame::NONE).show(ui, |ui| editorial::ribbon(app, ui, ribbon_jump));
