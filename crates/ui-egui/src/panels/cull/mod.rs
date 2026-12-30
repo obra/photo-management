@@ -1,6 +1,6 @@
 //! Dedicated culling workstation. The engine owns the frozen run and every
 //! decision; this view owns only display, focus, zoom and the pending Return.
-use egui::{RichText, Ui, pos2, vec2};
+use egui::{RichText, Ui, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_cull::run::{Counts, Mark, Position, Scope};
 use lightcraft_cull::stops::Why;

@@ -134,7 +134,7 @@ fn boundary(ui: &mut Ui) {
 }
 
 fn rail_width(ui: &Ui) -> f32 {
-    ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x).max(1.0)).max(1.0)
+    (ui.available_width().min(ui.clip_rect().right() - ui.cursor().min.x) - 1.0).max(1.0)
 }
 
 /// Very narrow rails may not have room for three honest bands. Retain a short
@@ -260,7 +260,7 @@ fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summ
     let width = rail_width(ui);
     let (header, _) = ui.allocate_exact_size(vec2(width, 42.0), egui::Sense::hover());
     let crop = Rect::from_min_size(header.min, vec2(42.0_f32.min(width), 42.0));
-    let response = ui.interact(crop, ui.id().with(("cull-face-crop", id.0, idx)), egui::Sense::click());
+    let response = ui.interact(crop, ui.scope_id().with(("cull-face-crop", id.0, idx)), egui::Sense::click());
     ui.painter().rect_filled(crop, 4.0, t.skeleton);
     let rect = summary.faces()[idx].rect();
     let uv = Rect::from_min_max(pos2(rect.x0, rect.y0), pos2(rect.x1, rect.y1));
@@ -295,7 +295,7 @@ fn face_card(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId, idx: usize, summ
         painter.galley(text_rect.min + vec2(0.0, 3.0), title, t.text);
         let caption = crate::widgets::one_line(&painter, tr(caption), egui::FontId::proportional(11.0), t.text_label, text_rect.width());
         painter.galley(text_rect.min + vec2(0.0, 22.0), caption, t.text_label);
-        let info = ui.interact(text_rect, ui.id().with(("cull-face-caption", id.0, idx)), egui::Sense::hover());
+        let info = ui.interact(text_rect, ui.scope_id().with(("cull-face-caption", id.0, idx)), egui::Sense::hover());
         info.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}: {detail}")));
         crate::widgets::screen_reader_name(ui.ctx(), info.id, &format!("{name}: {detail}"));
         info.on_hover_text(detail);
@@ -750,8 +750,12 @@ mod tests {
             view.ctx.enable_accesskit();
             let mut spoken = false;
             let mut geometry = Vec::new();
+            let mut clip = egui::Rect::NOTHING;
+            let mut content = egui::Rect::NOTHING;
             for i in 0..3 {
                 view.run(HeadlessView::raw_input(vec2(width, 260.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
+                    clip = ui.clip_rect();
+                    content = ui.available_rect_before_wrap();
                     face_card(&mut app, ui, id, 0, &summary, Some(&measured));
                 });
                 geometry = crate::widgets::take_registry(&view.ctx);
@@ -767,7 +771,10 @@ mod tests {
             for key in cues {
                 let name = format!("cull:face:1:cue:{key}");
                 let r = geometry.iter().find(|(id, _)| id == &name).unwrap().1;
-                assert!(r.is_positive() && r.right() <= width - 1.0);
+                assert!(
+                    r.is_positive() && r.right() <= width.min(content.right()).min(clip.right()) - 1.0,
+                    "{name}: width {width}, cue {r:?}, content {content:?}, clip {clip:?}"
+                );
                 assert!(r.bottom() - crop.top() <= 132.0, "compact evidence block: {r:?} {crop:?}");
             }
             let painted = view.painted_text();
