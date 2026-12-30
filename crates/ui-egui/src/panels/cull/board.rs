@@ -175,12 +175,15 @@ pub(super) fn control(ui: &mut Ui, id: &str, text: &str, tip: &str, enabled: boo
 
 fn control_named(ui: &mut Ui, id: &str, text: &str, tip: &str, enabled: bool, primary: bool, spoken: &str) -> bool {
     let t = Tokens::get(ui.ctx());
-    let label = RichText::new(tr(text)).color(if primary && enabled { t.photo_mark } else { t.text }).strong();
-    let b = egui::Button::new(label)
-        .min_size(vec2(0.0, 32.0))
-        .corner_radius(6.0)
-        .fill(if primary && enabled { t.photo_accent_fill } else { t.button })
-        .stroke(Stroke::new(1.0, if primary && enabled { t.photo_accent_fill } else { t.button_border }));
+    let (fill, ink, border) = if primary && enabled {
+        let (fill, ink) =
+            if id.starts_with("cull:board:") { super::selection_colors(t, ui.visuals().dark_mode) } else { (t.photo_accent_fill, t.photo_mark) };
+        (fill, ink, fill)
+    } else {
+        (t.button, t.text, t.button_border)
+    };
+    let label = RichText::new(tr(text)).color(ink).strong();
+    let b = egui::Button::new(label).min_size(vec2(0.0, 32.0)).corner_radius(6.0).fill(fill).stroke(Stroke::new(1.0, border));
     // A virtual row may move to another viewport slot, and its status
     // labels may change. Its real button must keep the same AX identity.
     let response = if id.starts_with("cull:board:") {
@@ -1071,6 +1074,82 @@ fn compact_sitting_card(app: &mut LightcraftApp, ui: &mut Ui, data: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_board_apply_paints_the_same_qualified_teal_primary_and_preserves_its_accessible_hit() {
+        use crate::headless::HeadlessView;
+        use crate::theme::ThemeKind;
+        use egui::accesskit::{Action, Role};
+
+        for kind in ThemeKind::ALL {
+            let mut view = HeadlessView::new();
+            crate::theme::apply_kind(&view.ctx, kind);
+            view.ctx.enable_accesskit();
+            let t = Tokens::for_kind(kind);
+            let (fill, ink) = super::super::selection_colors(t, kind.is_dark());
+            assert!(crate::button::contrast(ink, fill) >= 4.5);
+            let mut bound = None;
+            let mut spoken = false;
+            let mut clip = Rect::NOTHING;
+            let full = "Review stack 1 of 3 · Keep selected; reject other eligible undecided frames. Hidden and protected files stay unchanged.";
+            for i in 0..3 {
+                view.run(HeadlessView::raw_input(vec2(200.0, 150.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
+                    clip = ui.clip_rect();
+                    assert!(!control_named(ui, "cull:board:apply:0", "Keep + reject", full, true, true, full));
+                });
+                bound = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "cull:board:apply:0").map(|(_, rect)| rect);
+                if let Some(update) = &view.accesskit {
+                    spoken |= update.nodes.iter().any(|(_, node)| {
+                        node.role() == Role::Button && node.label() == Some(full) && node.supports_action(Action::Click) && !node.is_disabled()
+                    });
+                }
+            }
+            let rect = bound.expect("actual apply response");
+            assert!(rect.is_positive() && rect.height() >= 32.0 && clip.contains_rect(rect), "{kind:?} {rect:?}");
+            assert!(spoken, "real enabled row action remains accessible: {kind:?}");
+            let fill_painted = view.shapes.iter().any(|shape| {
+                if let egui::Shape::Rect(s) = &shape.shape {
+                    s.fill == fill
+                        && rect.expand(1.0).contains_rect(s.rect)
+                        && s.rect.width() >= rect.width() - 2.0
+                        && s.rect.height() >= rect.height() - 2.0
+                        && shape.clip_rect.contains_rect(s.rect)
+                } else {
+                    false
+                }
+            });
+            assert!(fill_painted, "{kind:?}: actual action must paint the editorial teal fill");
+            assert!(
+                view.painted_shapes().iter().any(|shape| {
+                    matches!(shape, egui::Shape::Text(t) if t.galley.job.text == "Keep + reject" && !t.galley.elided
+                        && rect.contains_rect(t.visual_bounding_rect()))
+                }),
+                "complete actual label stays inside the target"
+            );
+            // Sample inside the actual painted button, away from the ink
+            // and corners; a matching unrelated theme swatch is not enough.
+            let rgb = view.paint(&std::collections::HashMap::new());
+            let point = egui::pos2(rect.right() - 4.0, rect.center().y);
+            assert_eq!(rgb.pixels[point.y.floor() as usize * rgb.size[0] + point.x.floor() as usize], fill, "{kind:?}");
+            // Disabling the actual same action must not change its geometry
+            // or let a colored background imply that it became actionable.
+            let mut disabled_spoken = false;
+            for i in 0..3 {
+                view.run(HeadlessView::raw_input(vec2(200.0, 150.0), 1.0, 1.0 + i as f64 / 60.0, vec![]), |ui| {
+                    assert!(!control_named(ui, "cull:board:apply:0", "Keep + reject", full, false, true, full));
+                });
+                let off = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "cull:board:apply:0").unwrap().1;
+                assert_eq!(off, rect, "style does not resize the disabled hit target");
+                if let Some(update) = &view.accesskit {
+                    disabled_spoken |=
+                        update.nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some(full) && node.is_disabled());
+                }
+            }
+            assert!(disabled_spoken, "same real row control still signals disabled");
+            let rgb = view.paint(&std::collections::HashMap::new());
+            assert_ne!(rgb.pixels[point.y.floor() as usize * rgb.size[0] + point.x.floor() as usize], fill, "{kind:?}");
+        }
+    }
 
     #[test]
     fn continuous_viewport_is_bounded_and_point_precise_at_a_million_rows() {

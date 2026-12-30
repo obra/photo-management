@@ -361,11 +361,22 @@ fn verdict_heading(s: &Snapshot, v: &Verdict, best: Option<usize>) -> String {
             tr("Best frame hidden").to_owned()
         }
     } else {
-        let phrase = words::verdict(v);
-        phrase.fill(tr(phrase.text))
+        // Compact stack status, not a second description of each meter.
+        // verdict_detail retains the entire reason and its exact parameters.
+        match v.reason {
+            Reason::NotAlike { tied: 0 } => tr("Not comparable").to_owned(),
+            Reason::NotAlike { .. } => tr("Some not comparable").to_owned(),
+            Reason::NoDetail => tr("No detail to compare").to_owned(),
+            Reason::OnlyOneRead => tr("Not compared").to_owned(),
+            Reason::Sharper { .. } | Reason::OthersHaveIssues { .. } => tr("No clear best").to_owned(),
+            _ => {
+                let phrase = words::verdict(v);
+                phrase.fill(tr(phrase.text))
+            }
+        }
     };
     if v.early {
-        title.push_str(&format!(" · {}", tr(words::EARLY)));
+        title.push_str(&format!(" · {}", tr("Early")));
     }
     title
 }
@@ -380,9 +391,11 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
         let title = verdict_heading(s, v, best);
         let detail = verdict_detail(v, frame, index);
         let color = if best.is_some() && best == index { ShellPalette::current(ui.ctx()).accent } else { t.text };
-        let response = ui.add(egui::Label::new(RichText::new(&title).strong().color(color)).truncate());
+        // Keep the compact translated status visible; if a translation
+        // needs a little more room, wrap rather than elide its meaning.
+        let response = ui.add(egui::Label::new(RichText::new(&title).strong().color(color)).wrap());
         crate::widgets::screen_reader_name(ui.ctx(), response.id, &format!("{title}\n{detail}"));
-        response.on_hover_text(detail);
+        egui::Tooltip::for_enabled(&response).width(240.0).gap(8.0).show(|ui| ui.label(&detail));
         if let Some(f) = frame {
             for (about, cue) in [(About::Focus, f.focus), (About::Motion, f.motion), (About::Light, f.light)] {
                 detail_row(ui, about, cue);
@@ -736,6 +749,131 @@ mod tests {
         // The eyes' Poor reading is explicitly "Eyes may be closed", not
         // a blink classifier. All gap reasons must still be spoken verbatim.
         assert_meter_bands(About::Eyes, crate::theme::ThemeKind::Charcoal, true);
+    }
+
+    #[test]
+    fn compare_status_is_short_unelided_and_full_reason_is_hover_and_accessible_only() {
+        use crate::headless::HeadlessView;
+        use crate::tests::fixtures::SyntheticLibrary;
+        let lib = SyntheticLibrary::with_photos("compact-compare-status", 6);
+        let mut app = lib.app();
+        let ids = app.session.visible_cloned();
+        app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+        app.run("view.cull", json!({"ids":ids})).unwrap();
+        let snap = super::super::snapshot(&app).expect("real frozen six-frame snapshot");
+        assert_eq!(snap.frames.len(), 6);
+        // Precisely the categorical reason from the actual compact Compare
+        // witness; this is a renderer fixture, not a new quality inference.
+        let frame = FrameVerdict {
+            standing: None,
+            issues: vec![],
+            region: None,
+            focus: Cue::none(Gap::Different),
+            motion: Cue::none(Gap::Different),
+            light: Cue::is(Level::Good),
+            faces: vec![],
+        };
+        for width in [200.0, 244.0, 292.0] {
+            for early in [false, true] {
+                let verdict = Verdict {
+                    best: Best::Tied(vec![0, 3]),
+                    reason: Reason::NotAlike { tied: 2 },
+                    frames: vec![frame.clone(); 6],
+                    people: vec![],
+                    early,
+                };
+                let read = json!({"status":"measured"});
+                let mut view = HeadlessView::new();
+                crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Charcoal);
+                view.ctx.enable_accesskit();
+                let title = if early { "Some not comparable · Early" } else { "Some not comparable" };
+                let full = "Some are too different to compare";
+                let draw = |ui: &mut Ui| whole_photo(ui, &snap, &read, Some(&verdict), Some(&frame), Some(0));
+                let mut spoken = false;
+                for i in 0..3 {
+                    view.run(HeadlessView::raw_input(vec2(width, 220.0), 1.0, i as f64, vec![]), draw);
+                    if let Some(update) = &view.accesskit {
+                        spoken |= update
+                            .nodes
+                            .iter()
+                            .any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(full) && (!early || s.contains(words::EARLY))));
+                    }
+                    assert!(!view.painted_text().iter().any(|text| text.contains(full)), "idle long explanation");
+                }
+                assert!(spoken, "the full reason and early-read qualifier must remain accessible");
+                let heading = view
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == title && !t.galley.elided => Some((t.visual_bounding_rect(), shape.clip_rect)),
+                        _ => None,
+                    })
+                    .expect("short actual headline painted without elision");
+                assert!(heading.1.contains_rect(heading.0) && heading.0.right() <= width, "{heading:?}");
+                let targets = crate::widgets::take_registry(&view.ctx);
+                let first = targets.iter().find(|(id, _)| id == "cull:meter:focus").unwrap().1;
+                assert!(first.top() >= heading.0.bottom() && first.top() - heading.0.bottom() < 12.0, "no extra prose row");
+                for id in ["focus", "motion", "light"] {
+                    let row = targets.iter().find(|(key, _)| key == &format!("cull:meter:{id}")).unwrap().1;
+                    assert!(row.is_positive() && row.right() <= width, "{row:?}");
+                }
+                let mut hover = false;
+                for i in 0..10 {
+                    let events = if i == 0 { vec![egui::Event::PointerMoved(heading.0.center())] } else { vec![] };
+                    view.run(HeadlessView::raw_input(vec2(width, 220.0), 1.0, 3.0 + i as f64 * 0.25, events), draw);
+                    hover |= view.painted_text().iter().any(|text| text.contains(full));
+                }
+                assert!(hover, "the actual status hover reveals the full reason");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_verdict_headlines_keep_distinct_abstention_and_pending_semantics() {
+        use crate::tests::fixtures::SyntheticLibrary;
+        let lib = SyntheticLibrary::with_photos("compact-verdict-cases", 3);
+        let mut app = lib.app();
+        let ids = app.session.visible_cloned();
+        app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+        app.run("view.cull", json!({"ids":ids})).unwrap();
+        let snap = super::super::snapshot(&app).unwrap();
+        let frame = FrameVerdict {
+            standing: None,
+            issues: vec![],
+            region: None,
+            focus: Cue::none(Gap::Different),
+            motion: Cue::none(Gap::Different),
+            light: Cue::none(Gap::NoRead),
+            faces: vec![],
+        };
+        let cases = [
+            (Reason::NotAlike { tied: 0 }, "Not comparable"),
+            (Reason::NotAlike { tied: 2 }, "Some not comparable"),
+            (Reason::NoDetail, "No detail to compare"),
+            (Reason::OnlyOneRead, "Not compared"),
+            (Reason::TooClose { tied: 2 }, "Too close to call"),
+            (Reason::FocusMoved { tied: 2 }, "Sharp in different places"),
+            (Reason::Bracket, "Exposure bracket"),
+            (Reason::StillReading { read: 0, of: 3 }, "Not analyzed yet"),
+            (Reason::StillReading { read: 2, of: 3 }, "2 of 3 read"),
+            (Reason::OthersHaveIssues { issue: None, over: 1 }, "No clear best"),
+        ];
+        for (reason, title) in cases {
+            let v = Verdict { best: Best::Unread, reason, frames: vec![frame.clone(); 3], people: vec![], early: false };
+            assert_eq!(verdict_heading(&snap, &v, clear_best(&v)), title, "{reason:?}");
+            assert!(verdict_detail(&v, Some(&frame), Some(0)).contains(&words::verdict(&v).to_string()));
+        }
+        let clear = Verdict {
+            best: Best::Clear(0),
+            reason: Reason::Sharper { percent: Some(20), over: 2 },
+            frames: vec![frame; 3],
+            people: vec![],
+            early: true,
+        };
+        assert_eq!(verdict_heading(&snap, &clear, clear_best(&clear)), "Best · Frame 1 · Early");
+        let mut hidden = snap.clone();
+        hidden.frames.retain(|f| f.index != 0);
+        assert_eq!(verdict_heading(&hidden, &clear, clear_best(&clear)), "Best frame hidden · Early");
     }
 
     #[test]
