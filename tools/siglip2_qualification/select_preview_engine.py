@@ -44,19 +44,47 @@ def select(lines,workspace,target):
 def select_combined(lines,workspace,target):
     if target!='x86_64-unknown-linux-gnu':raise ValueError('combined Linux only')
     expected={'lightcraft_engine':('engine',['denoise','local-semantic-pilot']),'lightcraft_ui_egui':('ui-egui',['local-semantic-preview'])}
-    found={};finished=False
+    found={};finished=False;rejected=False
+    root=workspace/'target'/target/'debug'
+    def refuse(reason,exe=None):
+        nonlocal rejected
+        # Log only the first refusal, and only the public build-tree-relative
+        # shape (not arbitrary absolute paths). Continue draining Cargo JSON.
+        if not rejected:
+            shape='unavailable'
+            if exe is not None:
+                try:
+                    relative=str(exe.relative_to(root))
+                    shape=''.join(c if c.isascii() and (c.isalnum() or c in '/._-') else '?' for c in relative[:220])
+                except ValueError:
+                    shape='outside expected target debug root'
+            print(f'combined selector: {reason}; executable shape={shape}',file=sys.stderr)
+        rejected=True
     for row in cargo_rows(lines):
         t=row.get('target',{});name=t.get('name')
         if row.get('reason')=='build-finished':finished=row.get('success') is True
         if row.get('reason')!='compiler-artifact' or name not in expected or not row.get('profile',{}).get('test'):continue
         folder,features=expected[name]
-        if name in found or t.get('kind')!=['lib'] or t.get('src_path')!=str(workspace/'crates'/folder/'src/lib.rs') or row.get('features')!=features:raise ValueError('wrong combined artifact')
-        exe=Path(row['executable'])
-        if not re.fullmatch(re.escape(name)+r'-[0-9a-f]{16}',exe.name) or exe.parent!=workspace/'target'/target/'debug/deps':raise ValueError('wrong combined executable')
-        st=exe.lstat()
-        if not stat.S_ISREG(st.st_mode) or not st.st_mode&stat.S_IXUSR:raise ValueError('combined executable refused')
+        if name in found or t.get('kind')!=['lib'] or t.get('src_path')!=str(workspace/'crates'/folder/'src/lib.rs') or row.get('features')!=features:
+            refuse('wrong combined artifact');continue
+        raw=row.get('executable')
+        if not isinstance(raw,str):
+            refuse('missing combined executable');continue
+        exe=Path(raw)
+        m=re.fullmatch(re.escape(name)+r'-([0-9a-f]{16})',exe.name)
+        # Match the already proven single-engine selector's exact Cargo
+        # layouts. For each exact package, the build directory hash must be
+        # the very same hash as this executable's owned Cargo filename.
+        if not m or exe.parent not in (root/'deps',root/'build'/name.replace('_','-')/m.group(1)/'out'):
+            refuse('wrong combined executable',exe);continue
+        try:st=exe.lstat()
+        except OSError:
+            refuse('missing combined executable',exe);continue
+        if not stat.S_ISREG(st.st_mode) or not st.st_mode&stat.S_IXUSR:
+            refuse('combined executable refused',exe);continue
         found[name]=exe
-    if not finished or set(found)!=set(expected):raise ValueError('two exact combined executables required')
+        print(f'combined selector: {name} accepted layout='+('deps' if exe.parent==root/'deps' else 'exact-package-build-out'),file=sys.stderr)
+    if rejected or not finished or set(found)!=set(expected):raise ValueError('two exact successful combined executables required')
     return found['lightcraft_engine'],found['lightcraft_ui_egui']
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--workspace',required=True,type=Path);p.add_argument('--target',required=True)

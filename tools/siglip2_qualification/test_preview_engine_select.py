@@ -36,3 +36,27 @@ class Selector(unittest.TestCase):
                 fn(map(json.dumps,[record,dict(reason='build-finished',success=False)]),Path('/owned'),target)
             self.assertIn('error[E0616]: private field',stderr.getvalue())
             self.assertLessEqual(len(stderr.getvalue()),16384)
+    def test_combined_cargo_build_out_exact_package_and_executable_hash(self):
+        from select_preview_engine import select_combined
+        import contextlib,io
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);target='x86_64-unknown-linux-gnu';debug=root/'target'/target/'debug';rows=[]
+            for name,package,folder,features in [('lightcraft_engine','lightcraft-engine','engine',['denoise','local-semantic-pilot']),('lightcraft_ui_egui','lightcraft-ui-egui','ui-egui',['local-semantic-preview'])]:
+                suffix='0123456789abcdef'
+                exe=debug/'build'/package/suffix/'out'/(name+'-'+suffix)
+                exe.parent.mkdir(parents=True);exe.touch();exe.chmod(0o700)
+                rows.append(dict(reason='compiler-artifact',target=dict(name=name,kind=['lib'],src_path=str(root/'crates'/folder/'src/lib.rs')),profile={'test':True},features=features,executable=str(exe)))
+            finish=dict(reason='build-finished',success=True)
+            self.assertEqual(select_combined(map(json.dumps,rows+[finish]),root,target),tuple(Path(r['executable']) for r in rows))
+            for bad_parent in (debug/'build'/'other-package'/'0123456789abcdef'/'out',debug/'build'/'lightcraft-engine'/'1111111111111111'/'out'):
+                bad_parent.mkdir(parents=True);bad=bad_parent/'lightcraft_engine-0123456789abcdef';bad.touch();bad.chmod(0o700)
+                record=dict(rows[0],executable=str(bad));drained=[]
+                def records():
+                    for r in (record,rows[1],finish):
+                        drained.append(r);yield json.dumps(r)
+                stderr=io.StringIO()
+                with contextlib.redirect_stderr(stderr),self.assertRaises(ValueError):
+                    select_combined(records(),root,target)
+                self.assertEqual(len(drained),3)
+                self.assertIn('wrong combined executable',stderr.getvalue())
+                self.assertLess(len(stderr.getvalue()),1024)
