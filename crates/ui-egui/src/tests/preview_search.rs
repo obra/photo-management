@@ -159,9 +159,54 @@ fn selected_preview_ranked_thumbnails_select_library_exposure(){
  let(ticket,_repeat,repeat_ms)=search(&mut app,&ids);assert!(search_ms<15000&&repeat_ms<15000);assert_eq!(app.session.selected_preview_status(&first),SelectedPreviewStatus::Stopped);
  let marks=app.session.catalog.photos().map(|p|(p.id,p.flag,p.rating)).collect::<Vec<_>>();
  phase("ui_paint");
- let mut h=Headless::new(app,[1280.,800.],1.);h.step();h.step();assert_eq!(h.app.preview_search.textures.len(),2);
+ // Observe only fixed scalar presentation/scope state before the original
+ // assertions. Do not poll the real ticket early: selected_preview_status
+ // can withdraw stale authority and would perturb the first paint.
+ fn paint_observe(phase:&'static str,app:&mut LightcraftApp){
+   let preparation=match app.session.selected_preview_preparation_status(){
+     ModelPreparationStatus::Ready=>"ready",ModelPreparationStatus::NotPrepared=>"unprepared",
+     ModelPreparationStatus::Downloading{..}=>"downloading",ModelPreparationStatus::Stopping=>"stopping",
+     ModelPreparationStatus::Failed(_)=>"failed",
+   };
+   let coverage=app.session.selected_preview_coverage().ok();
+   let hits=app.widgets.iter().filter(|(id,rect)|id.starts_with("semanticPreviewHit:")&&rect.is_positive()
+     &&rect.min.x>=0.&&rect.min.y>=0.&&rect.max.x<=1280.&&rect.max.y<=800.).count();
+   println!("\nsemantic_real_owner_paint_event {}",json!({
+      "phase":phase,"preparation":preparation,"coverage":coverage,
+      "ui_ticket_present":app.preview_search.ticket.is_some(),
+      "dialog":matches!(app.ui.dialog,Some(Dialog::SemanticPreview)),
+      "textures":app.preview_search.textures.len(),"registered_hits":hits,
+   }));
+ }
+ paint_observe("before_constructor",&mut app);
+ let mut h=Headless::new(app,[1280.,800.],1.);
+ paint_observe("after_constructor",&mut h.app);
+ println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"before_frame1"}));
+ h.step();
+ paint_observe("after_frame1",&mut h.app);
+ println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"before_frame2"}));
+ h.step();
+ paint_observe("after_frame2",&mut h.app);
+ if h.app.preview_search.textures.len()!=2 {
+   // This is already the existing failing assertion path. Only here poll
+   // the actual owner (which can retire stale authority); no effect on a
+   // passing path and never fake readiness or relax an assertion.
+   let (owner,ready_counts)=match h.app.session.selected_preview_status(&ticket) {
+     SelectedPreviewStatus::Ready{eligible,covered,hits}=>("ready",Some([eligible,covered,hits.len()])),
+     SelectedPreviewStatus::Running=>("running",None),SelectedPreviewStatus::Stopped=>("stopped",None),
+     SelectedPreviewStatus::Failed(_)=>("failed",None),
+   };
+   println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"paint_failed_owner","owner":owner,"ready_counts":ready_counts}));
+ }
+ assert_eq!(h.app.preview_search.textures.len(),2);
  phase("ui_click");
- let r=h.request("ui.clickWidget",json!({"id":"semanticPreviewHit:2","count":1}),Duration::from_secs(10));assert_eq!(r["ok"],true,"{r}");h.step();
+ println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"before_click"}));
+ let r=h.request("ui.clickWidget",json!({"id":"semanticPreviewHit:2","count":1}),Duration::from_secs(10));
+ println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"click_returned","ok":r["ok"]==true}));
+ assert_eq!(r["ok"],true,"{r}");
+ println!("\nsemantic_real_owner_paint_event {}",json!({"phase":"before_click_frame"}));
+ h.step();
+ paint_observe("after_click_frame",&mut h.app);
  phase("ui_postcondition");
  assert!(h.app.ui.dialog.is_none());assert!(h.app.ui.view.is_grid());assert_eq!(h.app.session.selection,lightcraft_engine::Selection::single(ids[1]));
  assert_eq!(h.app.session.catalog.photos().map(|p|(p.id,p.flag,p.rating)).collect::<Vec<_>>(),marks);assert_eq!(h.app.session.selected_preview_status(&ticket),SelectedPreviewStatus::Stopped);

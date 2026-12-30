@@ -41,11 +41,46 @@ def parse(raw,platform):
     return {'status':'passed','native':n,'ui':u}
 PHASES={'qualification','fixture_create','fixture_library','fixture_import','fixture_marks','fixture_scan','fixture_detach','fixture_visible','modal_open','scope_coverage','consent_refusal','prepare_start','prepare_wait','prepare_ready','search_first','search_repeat','ui_paint','ui_click','ui_postcondition','publish_scalar','preflight_complete'}
 FAILURES={'memory_refused','busy','prepare_start_failed','cancelled','deadline','scratch_refused','disk_refused','publisher_refused','transport_failed','length_or_framing','descriptor_refused','tokenizer_memory','tokenizer_read','schema_refused','http_refused','prepare_failed','search_submit_refused','search_failed'}
+PAINT_EVENT='semantic_real_owner_paint_event '
+PAINT_BASE=('before_constructor','after_constructor','before_frame1','after_frame1',
+            'before_frame2','after_frame2')
+PAINT_CLICK=('before_click','click_returned','before_click_frame','after_click_frame')
+PAINT_FAILURE=('paint_failed_owner',)
+PAINT_SNAPSHOTS={'before_constructor','after_constructor','after_frame1','after_frame2','after_click_frame'}
+PAINT_STAGES={'before_frame1','before_frame2','before_click','before_click_frame'}
+def parse_paint_observation(raw):
+    # These can contain only fixed literals, bools or small bounded counts.
+    # No raw path, query, score, image, error message or free-form field.
+    if len(raw)>1024:raise ValueError('paint observation bound')
+    r=json.loads(raw,object_pairs_hook=unique)
+    if type(r) is not dict or type(r.get('phase')) is not str:raise ValueError('paint observation')
+    phase=r['phase']
+    def count(v,limit):return type(v) is int and 0<=v<=limit
+    if phase in PAINT_SNAPSHOTS:
+        if set(r)!={'phase','preparation','coverage','ui_ticket_present','dialog','textures','registered_hits'}:raise ValueError('paint snapshot schema')
+        if r['preparation'] not in ('ready','unprepared','downloading','stopping','failed'):raise ValueError('paint model status')
+        if type(r['ui_ticket_present']) is not bool or type(r['dialog']) is not bool:raise ValueError('paint snapshot bool')
+        if not count(r['textures'],64) or not count(r['registered_hits'],64):raise ValueError('paint display counts')
+        c=r['coverage']
+        if c is not None and (type(c) is not list or len(c)!=2 or not all(count(v,8) for v in c) or c[1]>c[0]):raise ValueError('paint coverage')
+    elif phase in PAINT_STAGES:
+        if set(r)!={'phase'}:raise ValueError('paint stage schema')
+    elif phase=='click_returned':
+        if set(r)!={'phase','ok'} or type(r['ok']) is not bool:raise ValueError('paint click result')
+    elif phase=='paint_failed_owner':
+        if set(r)!={'phase','owner','ready_counts'} or r['owner'] not in ('ready','stopped','running','failed'):raise ValueError('paint owner status')
+        c=r['ready_counts']
+        if r['owner']=='ready':
+            if type(c) is not list or len(c)!=3 or not all(count(v,8) for v in c) or not 0<=c[2]<=c[1]<=c[0]:raise ValueError('paint owner counts')
+        elif c is not None:raise ValueError('unexpected paint owner counts')
+    else:raise ValueError('paint observation phase')
+    return r
+
 def diagnostics(raw,stage_status):
     """No native private log leaves scratch: fixed literal phase/category only."""
     invalid=dict(last_phase='unknown',failure_class='diagnostics_invalid')
     if len(raw)>4*1024**2:return invalid
-    phases=[];failures=[]
+    phases=[];failures=[];paint=[]
     for line in raw.splitlines():
         if line.startswith('semantic_provision_phase '):
             v=line.removeprefix('semantic_provision_phase ')
@@ -55,13 +90,25 @@ def diagnostics(raw,stage_status):
             v=line.removeprefix('semantic_provision_failure ')
             if v not in FAILURES or failures:return invalid
             failures.append(v)
+        elif line.startswith(PAINT_EVENT):
+            try:
+                if len(paint)>=len(PAINT_BASE+PAINT_CLICK):return invalid
+                event=parse_paint_observation(line.removeprefix(PAINT_EVENT))
+                expected='ui_click' if event['phase'] in PAINT_CLICK else 'ui_paint'
+                if not phases or phases[-1]!=expected:return invalid
+                paint.append(event)
+            except (ValueError,TypeError,KeyError,RecursionError):return invalid
+    order=tuple(r['phase'] for r in paint)
+    if order and not any(order==whole[:len(order)] for whole in (PAINT_BASE+PAINT_CLICK,PAINT_BASE+PAINT_FAILURE)):return invalid
     phase=phases[-1] if phases else 'not_started'
     if stage_status=='passed':category=None
     elif stage_status in ('rss_cap','disk_cap','timeout','log_cap'):category='supervisor_'+stage_status
     elif failures:category=failures[0]
     elif phase=='not_started':category='native_launch_or_before_marker'
     else:category='native_'+phase
-    return dict(last_phase=phase,failure_class=category)
+    result=dict(last_phase=phase,failure_class=category)
+    if paint:result['paint_observations']=paint
+    return result
 
 def supervise(work,platform,paired,binary,dest):
     if any(k in os.environ for k in ('TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP','TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH','TESTSTRIP_SEMANTIC_QUALIFICATION_ONLY','TESTSTRIP_SEMANTIC_PROVISION_CAPACITY_ONLY')):raise ValueError('retained research environment forbidden')
