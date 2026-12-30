@@ -42,6 +42,8 @@ mod missing_sweep;
 pub mod motion;
 pub mod panels;
 pub mod pick;
+#[cfg(feature = "local-semantic-preview")]
+mod preview_search;
 pub mod recheck;
 pub mod region;
 pub mod reload;
@@ -465,6 +467,8 @@ pub struct LightcraftApp {
     pub(crate) shell_nav: shell_nav::State,
     pub(crate) archive_ui: archive_ui::State,
     pub(crate) search_assist: search_assist::State,
+    #[cfg(feature = "local-semantic-preview")]
+    pub(crate) preview_search: preview_search::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
     /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on

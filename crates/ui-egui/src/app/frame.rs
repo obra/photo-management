@@ -151,6 +151,8 @@ impl LightcraftApp {
         // Commands can arrive before the first task poll. They must write to this host's context.
         self.tasks.repaint = Some(ctx.clone());
         self.drain_control(ctx);
+        #[cfg(feature = "local-semantic-preview")]
+        crate::preview_search::reconcile(self);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
         self.apply_settings(ctx);

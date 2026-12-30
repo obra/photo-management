@@ -114,6 +114,8 @@ impl NameEdit {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
+    #[cfg(feature = "local-semantic-preview")]
+    SemanticPreview,
     /// Exact engine preview of a missing path, with explicitly checked records.
     RelinkGroup {
         library: u64,

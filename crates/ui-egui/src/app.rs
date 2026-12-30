@@ -227,6 +227,8 @@ impl LightcraftApp {
             shell_nav: crate::shell_nav::State::default(),
             archive_ui: crate::archive_ui::State::default(),
             search_assist: crate::search_assist::State::default(),
+            #[cfg(feature = "local-semantic-preview")]
+            preview_search: Default::default(),
             lightroom_last: None,
             other_drives_waiting: Vec::new(),
             other_drives_waiting_in: 0,
@@ -403,6 +405,8 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        #[cfg(feature = "local-semantic-preview")]
+        crate::preview_search::retire(self);
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
@@ -541,6 +545,8 @@ impl LightcraftApp {
     /// How many times the selection has been seen to change, counting a change to other photos and
     /// back as two. Each command and each finished UI pass looks at the selection.
     pub(crate) fn selection_changes(&mut self) -> u64 {
+        #[cfg(feature = "local-semantic-preview")]
+        let prior = self.selection_seen.2;
         let s = &self.session.selection;
         let fallback = if s.ids.is_empty() { s.active } else { None };
         if s.ids.generation() != self.selection_seen.0.generation() || fallback != self.selection_seen.1 {
@@ -551,6 +557,10 @@ impl LightcraftApp {
             }
             self.selection_seen.0 = s.ids.clone();
             self.selection_seen.1 = fallback;
+        }
+        #[cfg(feature = "local-semantic-preview")]
+        if prior != self.selection_seen.2 {
+            crate::preview_search::retire(self);
         }
         self.selection_seen.2
     }

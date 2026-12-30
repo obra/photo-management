@@ -585,6 +585,8 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
 }
 
 fn cancel_dialog(app: &mut LightcraftApp) -> Outcome {
+    #[cfg(feature = "local-semantic-preview")]
+    crate::preview_search::retire(app);
     if app.ui.dialog.is_some() {
         crate::panels::cull::ab_host_boundary(app);
     }
@@ -768,6 +770,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.workstation_revision = app.ui.workstation_revision;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
+                    #[cfg(feature = "local-semantic-preview")]
+                    crate::preview_search::retire(app);
                     app.ui = u;
                     // UiState replacement discards the old unnamed selection;
                     // the displayed cohort and captured press must not survive it.

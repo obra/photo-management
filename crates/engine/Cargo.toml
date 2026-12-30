@@ -88,6 +88,8 @@ craft-fonts-build = { workspace = true }
 [features]
 # Opt-in pilot authorization boundary only; no production model activation.
 local-semantic-pilot = ["dep:lightcraft-semantic"]
+# Authored research integration only. Provider approval stays disabled.
+local-semantic-anonymous-install-qualification = ["local-semantic-pilot", "lightcraft-semantic/anonymous-install-qualification"]
 # Explicit optional pinned-model CI flavor, never a default feature.
 embedded-aesthetics-v1 = ["lightcraft-faces/embedded-aesthetics-v1"]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
@@ -106,6 +108,10 @@ craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
 craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
+
+# Kernel topology observer capability proof only; no runtime semantic activation.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+rustix = { workspace = true, features = ["event"] }
 
 # the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
 [target.'cfg(unix)'.dependencies]

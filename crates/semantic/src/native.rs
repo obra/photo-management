@@ -7,7 +7,7 @@ use candle_nn::{Activation, Conv2d, Conv2dConfig, Embedding as Lookup, LayerNorm
 use std::fs::File;
 use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 const EPS: f64 = 1e-6;
-const TOKENIZER_CAP: usize = 36_000_000;
+pub(super) const TOKENIZER_CAP: usize = 36_000_000;
 const QUERY_CAP: usize = 2048;
 
 #[derive(Clone, Copy)]
@@ -240,6 +240,13 @@ pub struct QualificationTower {
     loaded: Loaded,
 }
 impl QualificationTower {
+    /// Header-only full typed checkpoint schema admission; no tower allocation.
+    pub fn validate_opened_file(file: File, revision: &str, budget: u64) -> Result<()> {
+        if revision != DESCRIPTOR.revision { return Err(Error::Model("unapproved source revision")); }
+        let _ = Weights::open(file, Tower::Text, budget)?;
+        Ok(())
+    }
+
     /// Caller supplies an owned read-only handle to the reviewed explicit staging
     /// file; scope/provenance is outside this math API, not inferred from header.
     /// Budget is approved conservative resident allocation ceiling; not a system
@@ -248,7 +255,21 @@ impl QualificationTower {
         if revision != DESCRIPTOR.revision {
             return Err(Error::Model("unapproved source revision"));
         }
-        let mut weights = Weights::open(file, tower, budget_bytes)?;
+        let weights = Weights::open(file, tower, budget_bytes)?;
+        Self::load_admitted(weights, tower)
+    }
+
+    /// Explicit Linux research qualification, not product enablement. This
+    /// consumes only a typed already-open anonymous descriptor, never a path.
+    /// Caller must own the supervised acquisition and serial worker lifetime;
+    /// descriptor admission alone is not installation provenance.
+    #[cfg(all(feature = "anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    pub fn load_from_anonymous_fixture(file: super::AnonymousQualificationWeights, tower: Tower, budget_bytes: u64) -> Result<Self> {
+        let weights = Weights::open_anonymous(file, tower, budget_bytes)?;
+        Self::load_admitted(weights, tower)
+    }
+
+    fn load_admitted(mut weights: Weights, tower: Tower) -> Result<Self> {
         let loaded = match tower {
             Tower::Image => Loaded::Image(Box::new(Vision::load(&mut weights)?)),
             Tower::Text => Loaded::Text(Box::new(Text::load(&mut weights)?)),
@@ -312,6 +333,20 @@ impl QualificationTokenizer {
         // remains an explicit release blocker.
         configure(Tokenizer::from_bytes(bytes).map_err(|_| Error::Model("tokenizer JSON"))?, VOCAB)
     }
+    /// Same fixed tokenizer parser, with a bounded, typed anonymous
+    /// descriptor obtained from this session's supervised fixture acquisition.
+    #[cfg(all(feature = "anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
+    pub fn from_anonymous_fixture(file: super::AnonymousQualificationTokenizer) -> Result<Self> {
+        use std::os::unix::fs::FileExt;
+        let (file, len) = file.into_parts();
+        let len = usize::try_from(len).map_err(|_| Error::Memory)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| Error::Memory)?;
+        bytes.resize(len, 0);
+        file.read_exact_at(&mut bytes, 0)?;
+        Self::from_approved_json(&bytes, DESCRIPTOR.revision)
+    }
+
     pub fn prepare(&self, text: &str) -> Result<PreparedTokens> {
         if text.len() > QUERY_CAP {
             return Err(Error::Input("query byte length"));
