@@ -523,3 +523,193 @@ fn compact_editorial_resize_keeps_mixed_physical_raw_jpeg_records_and_exposures(
         assert_eq!(h.app.session.catalog.photo(ids[1]).unwrap().rating, 2);
     }
 }
+
+#[test]
+fn physical_variant_disclosure_is_inspect_only_and_owns_popup_input() {
+    use lightcraft_catalog::{Flag, Op};
+    use serde_json::json;
+    let (mut h, [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.pairs", json!({"on":true}));
+    h.app
+        .session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetFlag { id: raw, flag: Flag::Reject },
+                Op::SetRating { id: raw, rating: 4 },
+                Op::SetFlag { id: jpeg, flag: Flag::Pick },
+                Op::SetRating { id: jpeg, rating: 3 },
+            ],
+        })
+        .unwrap();
+    header_command(&mut h, "library.select", json!({"ids":[raw.0],"active":raw.0}));
+    let badge = format!("exposureBadgeMixed:{}", raw.0);
+    let one = format!("variant:inspect:{}", raw.0);
+    let two = format!("variant:inspect:{}", jpeg.0);
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &badge).is_some()));
+    h.view.ctx.enable_accesskit();
+    let badge_hit = crate::control::widget_hit(&h.app, &badge).unwrap();
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: badge_hit.id.accesskit_id(),
+        data: None,
+    }));
+    h.events.push(egui::Event::Key {
+        key: egui::Key::P,
+        physical_key: Some(egui::Key::P),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert!(h.step_until(HEADER_TIMEOUT, |h| [&one, &two].iter().all(|id| crate::control::widget_hit(&h.app, id).is_some())));
+    assert!(h.painted_text().iter().any(|s| s.contains("Picked")));
+    assert!(h.painted_text().iter().any(|s| s.contains("Rejected")));
+    assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("variant:mark:") || id.starts_with("variant:rate:")));
+    let marks = |h: &crate::headless::Headless| {
+        [raw, jpeg].map(|id| {
+            let p = h.app.session.catalog.photo(id).unwrap();
+            (p.flag, p.rating)
+        })
+    };
+    let expected = [(Flag::Reject, 4), (Flag::Pick, 3)];
+    assert_eq!(marks(&h), expected, "same-batch AX disclosure activation must own the photo shortcut");
+    for key in ["P", "X", "5"] {
+        assert_eq!(h.request("ui.key", json!({"key":key}), HEADER_TIMEOUT)["ok"], true);
+        assert_eq!(marks(&h), expected, "popup must not mark a hidden exposure: {key}");
+    }
+    // The real host menu policy runs before dialog routing. The generic
+    // ui.menu.invoke RPC is not a test of this path.
+    for command in ["photo.flag", "photo.rejectStack", "photo.delete", "photo.deletePermanently", "dialog.rename"] {
+        let params = json!({"id":raw.0,"flag":"none"});
+        assert_eq!(crate::menubar::native_command_policy(&h.app, command), crate::menubar::NativeCommand::Blocked);
+        assert!(crate::menubar::run_item(&mut h.app, command, params).is_err());
+        assert!(h.app.ui.dialog.is_none());
+    }
+    assert_eq!(marks(&h), expected);
+    // Real command-boundary ABA retires the disclosure even before next paint.
+    let old_hit = crate::control::widget_hit(&h.app, &two).unwrap();
+    h.app.run("library.select", json!({"ids":[other.0],"active":other.0})).unwrap();
+    h.app.run("library.select", json!({"ids":[raw.0],"active":raw.0})).unwrap();
+    assert!(h.app.run("photo.flag", json!({"flag":"none"})).is_err(), "closing ownership survives same-batch ABA");
+    h.step();
+    assert!(crate::control::widget_hit(&h.app, &two).is_none());
+    assert_eq!(marks(&h), expected);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":badge}), HEADER_TIMEOUT)["ok"], true);
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &two).is_some()));
+    let new_hit = crate::control::widget_hit(&h.app, &two).unwrap();
+    assert_ne!(old_hit.id, new_hit.id, "a retired opening cannot share native row identity with fresh disclosure");
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: old_hit.id.accesskit_id(),
+        data: None,
+    }));
+    h.events.push(egui::Event::Key {
+        key: egui::Key::X,
+        physical_key: Some(egui::Key::X),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert!(h.app.ui.view.is_grid(), "stale AX row cannot inspect a later opening");
+    assert_eq!(marks(&h), expected);
+
+    assert_eq!(h.request("ui.clickWidget", json!({"id":two}), HEADER_TIMEOUT)["ok"], true);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert_eq!(h.app.session.active(), Some(jpeg));
+    assert_eq!(marks(&h), expected);
+    assert!(!h.app.session.visible().contains(&jpeg));
+    assert!(h.app.session.catalog.settings().pairs);
+}
+
+#[test]
+fn variant_badge_held_native_press_owns_shortcuts_until_release() {
+    use lightcraft_catalog::{Flag, Op};
+    use serde_json::json;
+    let (mut h, [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.pairs", json!({"on":true}));
+    h.app
+        .session
+        .catalog
+        .apply(Op::Batch { ops: vec![Op::SetFlag { id: raw, flag: Flag::Reject }, Op::SetFlag { id: jpeg, flag: Flag::Pick }] })
+        .unwrap();
+    header_command(&mut h, "library.select", json!({"ids":[other.0],"active":other.0}));
+    let badge = format!("exposureBadgeMixed:{}", raw.0);
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &badge).is_some()));
+    let at = crate::control::widget_hit(&h.app, &badge).unwrap().interact_rect.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.primary_down()));
+    assert!(h.app.exposure_disclosure_press.is_some());
+    h.events.push(egui::Event::Key {
+        key: egui::Key::P,
+        physical_key: Some(egui::Key::P),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert!(h.view.ctx.input(|i| i.pointer.primary_down()));
+    assert_eq!([raw, jpeg, other].map(|id| h.app.session.catalog.photo(id).unwrap().flag), [Flag::Reject, Flag::Pick, Flag::None]);
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &format!("variant:inspect:{}", jpeg.0)).is_some()));
+    assert!(h.app.exposure_disclosure_press.is_none());
+    assert_eq!([raw, jpeg, other].map(|id| h.app.session.catalog.photo(id).unwrap().flag), [Flag::Reject, Flag::Pick, Flag::None]);
+}
+
+#[test]
+fn held_variant_badge_cannot_reopen_after_filter_route_aba() {
+    use lightcraft_catalog::{Flag, Op};
+    use serde_json::json;
+    let (mut h, [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.pairs", json!({"on":true}));
+    h.app
+        .session
+        .catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetFlag { id: raw, flag: Flag::Reject },
+                Op::SetRating { id: raw, rating: 4 },
+                Op::SetFlag { id: jpeg, flag: Flag::Pick },
+                Op::SetRating { id: jpeg, rating: 3 },
+            ],
+        })
+        .unwrap();
+    header_command(&mut h, "library.filter", json!({"rating":4}));
+    header_command(&mut h, "library.select", json!({"ids":[raw.0],"active":raw.0}));
+    let badge = format!("exposureBadgeMixed:{}", raw.0);
+    let row = format!("variant:inspect:{}", jpeg.0);
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &badge).is_some()));
+    let hit = crate::control::widget_hit(&h.app, &badge).unwrap();
+    let at = hit.interact_rect.center();
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(h.app.exposure_disclosure_press.is_some());
+    let filter = h.app.session.filter.clone();
+    h.app.run("library.toggleFilters", json!({})).unwrap();
+    assert_ne!(h.app.session.filter, filter);
+    h.app.run("library.toggleFilters", json!({})).unwrap();
+    assert_eq!(h.app.session.filter, filter);
+    h.step();
+    assert!(h.app.exposure_disclosure_closing, "route retirement stays owned across held frame");
+    assert!(h.app.exposure_disclosure_press.is_some());
+    let current = crate::control::widget_hit(&h.app, &badge).unwrap();
+    assert_eq!(current.id, hit.id, "same badge native identity survived actual filter ABA");
+    assert!(current.interact_rect.contains(at));
+    h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.step();
+    assert!(crate::control::widget_hit(&h.app, &row).is_none(), "retired release must not open a fresh popup");
+    assert!(h.app.exposure_disclosure.is_none() && !h.app.exposure_disclosure_closing && h.app.exposure_disclosure_press.is_none());
+    assert_eq!([raw, jpeg, other].map(|id| h.app.session.catalog.photo(id).unwrap().flag), [Flag::Reject, Flag::Pick, Flag::None]);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":badge}), HEADER_TIMEOUT)["ok"], true);
+    assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &row).is_some()));
+}

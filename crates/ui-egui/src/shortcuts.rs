@@ -777,6 +777,9 @@ fn alt_digit_owner() -> egui::Id {
 /// the chord; a held chord reaches the app instead, and `handle` reads it back. While the shortcuts dialog records a binding,
 /// the same claim lets its recorder see the chord before Alt-code entry consumes the digit.
 pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
+    if crate::panels::grid::disclosure_owns_commands(app) || crate::panels::grid::disclosure_popup_open(ctx) {
+        return;
+    }
     if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
         return;
     }
@@ -948,6 +951,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // returns early. A stash of an earlier pass that never ran has lost its moment.
     let (held, nudged) = crate::panels::edit::take_horizontal(ctx);
     ctx.data_mut(|data| data.remove::<Deferred>(deferred_key()));
+    if crate::panels::grid::disclosure_owns_input(app, ctx) {
+        ctx.data_mut(|data| {
+            data.remove_temp::<Vec<&'static str>>(deferred_branch_key());
+        });
+        return;
+    }
     // Alt+digit presses the runtime held back for the app (see `hold_alt_digits`) come back as ordinary key events,
     // so the bindings below read them like any other key.
     for (key, text) in ALT_DIGITS {
@@ -1104,6 +1113,13 @@ fn deferred_key() -> egui::Id {
 /// a nudge that no row took is dropped before the deferred arrows run.
 pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     if ctx.will_discard() {
+        return;
+    }
+    if crate::panels::grid::finish_disclosure(app, ctx) {
+        ctx.data_mut(|data| {
+            data.remove_temp::<Vec<&'static str>>(deferred_branch_key());
+            data.remove_temp::<Deferred>(deferred_key());
+        });
         return;
     }
     crate::panels::edit::guard_value_nudge(app, ctx);

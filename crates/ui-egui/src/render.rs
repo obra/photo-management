@@ -2021,6 +2021,15 @@ impl Renderer {
         self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && t.quick.is_none())
     }
 
+    /// Current camera preview only, not any stand-in occupying this id's slot.
+    pub fn embedded_thumb_of_current(&self, photo: &Arc<lightcraft_catalog::Photo>) -> Option<&Tex> {
+        let (old, _, key) = self.embedded_thumbs.get(&photo.id)?;
+        if old.as_ptr() != Arc::as_ptr(photo) {
+            return None;
+        }
+        self.textures.get(&Slot::ThumbQuick(photo.id)).filter(|t| t.key == *key)
+    }
+
     pub fn queued(&self) -> usize {
         self.pool.queued() + self.queue.len()
     }

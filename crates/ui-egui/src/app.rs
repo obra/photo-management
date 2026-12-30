@@ -91,6 +91,10 @@ impl LightcraftApp {
             cull_view: Default::default(),
             contact_sheet: Default::default(),
             exposure_inspection: None,
+            exposure_disclosure: None,
+            exposure_disclosure_serial: 0,
+            exposure_disclosure_closing: false,
+            exposure_disclosure_press: None,
             services,
             renderer: render::Renderer::default(),
             offline_keeper_texture: None,
@@ -403,6 +407,16 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        if panels::grid::disclosure_owns_commands(self) {
+            if panels::grid::disclosure_blocks_mark(id) {
+                return Err(crate::i18n::tr("Close Exposure files before marking.").to_owned().into());
+            }
+            if panels::grid::disclosure_retires_route(id) {
+                // Even A → B → A between paints must retire the popup.
+                self.exposure_disclosure = None;
+                self.exposure_disclosure_closing = true;
+            }
+        }
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would

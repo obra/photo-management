@@ -1499,6 +1499,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     };
     let badge = crate::thumb::overlay(app, ui, &overlay);
     let auto = if stack.is_none() && onscreen { auto_stop_badge(app, ui, id, photo_rect) } else { None };
+    let mut opened_exposure = false;
     if let Some(label) = exposure_label(&app.session.catalog, id).filter(|_| photo_rect.width() > 54.0 && photo_rect.height() > 25.0) {
         let t = Tokens::get(ui.ctx());
         let mixed = exposure_mixed(&app.session.catalog, &photo);
@@ -1518,15 +1519,34 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
             let mark = Rect::from_min_size(pos2(photo_rect.right() - w - 5.0, photo_rect.top() + 5.0), vec2(w, 20.0));
             ui.painter().rect_filled(mark, 4.0, t.shade(170));
             ui.painter().galley(mark.center() - text.size() / 2.0, text, t.photo_mark);
-            if let Some(resp) = &resp {
-                crate::widgets::register_geometry(ui.ctx(), format!("exposureBadge{}:{}", if mixed { "Mixed" } else { "" }, id.0), mark);
-                if mixed && ui.rect_contains_pointer(mark) {
-                    let _ = resp.response.clone().on_hover_text(format!("{label} · {}", crate::i18n::tr("Mixed decisions")));
+            if resp.is_some() && host::live(ui) && ui.ctx().viewport_id() == egui::ViewportId::ROOT && ui.clip_rect().contains_rect(mark) {
+                let badge = ui.interact(
+                    mark,
+                    ui.id().with((
+                        "exposure-disclosure",
+                        app.session.library_generation(),
+                        app.ui.workstation_revision,
+                        app.session.selection.ids.generation(),
+                        app.session.catalog.revision,
+                        id.0,
+                    )),
+                    egui::Sense::click(),
+                );
+                let name = format!("{label} · {}", crate::i18n::tr(if mixed { "Mixed decisions · Exposure files" } else { "Exposure files" }));
+                badge.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, badge.enabled(), &name));
+                crate::widgets::screen_reader_name(ui.ctx(), badge.id, &name);
+                crate::widgets::register_response(format!("exposureBadge{}:{}", if mixed { "Mixed" } else { "" }, id.0), mark, &badge);
+                if badge.clicked() && badge.enabled() && badge.interact_rect.contains_rect(mark) && !ui.ctx().will_discard() {
+                    opened_exposure = true;
+                    begin_exposure_disclosure(app, ui.ctx(), id);
                 }
+                show_exposure_disclosure(app, &badge.on_hover_text(name), id);
             }
         }
     }
-    if let Some(resp) = &resp {
+    if let Some(resp) = &resp
+        && !opened_exposure
+    {
         cell_interaction(app, ui, resp, id, &photo, badge.or(auto));
     }
 }
@@ -1719,6 +1739,392 @@ pub(crate) fn exposure_label(catalog: &lightcraft_catalog::Catalog, id: PhotoId)
         (false, true) => "RAW+HEIF",
         _ => "RAW+files",
     })
+}
+
+/// No new mark or file authority. The only action in the disclosure is
+/// existing exact-original inspection. Marks are live physical facts.
+pub(crate) struct ExposureDisclosure {
+    scope: crate::contact_sheet::Scope,
+    library: u64,
+    workstation: u64,
+    selection: u64,
+    opening: u64,
+    anchor_pass: u64,
+    lead: PhotoId,
+    members: Vec<PhotoId>,
+    originals: Vec<(lightcraft_catalog::Source, String)>,
+    focus_pending: bool,
+}
+impl ExposureDisclosure {
+    fn matches(&self, app: &LightcraftApp) -> bool {
+        app.ui.view.is_grid()
+            && app.ui.dialog.is_none()
+            && !app.session.view_updating()
+            && !crate::panels::notices::blocks_input(app)
+            && !crate::panels::library_problem::blocks_dialog_input(app)
+            && !crate::library_open::blocks_input(app)
+            && self.scope.matches(&app.session)
+            && app.session.library_generation() == self.library
+            && app.ui.workstation_revision == self.workstation
+            && app.session.selection.ids.generation() == self.selection
+            && app.session.selection.ids.as_slice() == [self.lead]
+            && app.session.active() == Some(self.lead)
+            && app.session.catalog.shown_for(self.lead) == self.lead
+            && self.members.first() == Some(&self.lead)
+            && app.session.catalog.companions(self.lead) == &self.members[1..]
+            && self.members.iter().zip(&self.originals).all(|(id, (source, name))| {
+                app.session.catalog.photo(*id).is_some_and(|p| p.in_library() && &p.source == source && &p.file_name == name)
+            })
+    }
+}
+fn disclosure_popup_id() -> egui::Id {
+    egui::Id::unique("exposure-file-disclosure")
+}
+pub(crate) fn disclosure_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_id_open(ctx, disclosure_popup_id())
+}
+fn dismiss_exposure_disclosure(app: &mut LightcraftApp, ctx: &egui::Context) {
+    egui::Popup::close_id(ctx, disclosure_popup_id());
+    app.exposure_disclosure = None;
+    app.exposure_disclosure_closing = true;
+}
+pub(crate) fn disclosure_owns_commands(app: &LightcraftApp) -> bool {
+    app.exposure_disclosure.is_some() || app.exposure_disclosure_closing || app.exposure_disclosure_press.is_some()
+}
+pub(crate) fn disclosure_retires_route(id: &str) -> bool {
+    matches!(
+        id,
+        "edit.undo"
+            | "edit.redo"
+            | "library.open"
+            | "library.close"
+            | "library.source"
+            | "library.filter"
+            | "library.clearFilter"
+            | "library.toggleFilters"
+            | "library.sort"
+            | "library.select"
+            | "library.selectAll"
+            | "library.selectNone"
+            | "library.selectBy"
+            | "library.browse"
+            | "library.narrow"
+            | "library.next"
+            | "library.previous"
+            | "library.up"
+            | "library.down"
+            | "library.pairs"
+    ) || ["lens.", "view.", "workspace.", "archive.", "cull."].iter().any(|prefix| id.starts_with(prefix))
+}
+pub(crate) fn disclosure_blocks_mark(id: &str) -> bool {
+    matches!(
+        id,
+        "photo.pick"
+            | "photo.reject"
+            | "photo.unflag"
+            | "photo.flag"
+            | "photo.cycleFlag"
+            | "photo.increaseFlag"
+            | "photo.decreaseFlag"
+            | "photo.rate"
+            | "photo.increaseRating"
+            | "photo.decreaseRating"
+            | "photo.label"
+            | "photo.clearLabel"
+            | "photo.delete"
+            | "photo.restore"
+            | "photo.rename"
+            | "dialog.rename"
+            | "photo.rejectStack"
+            | "photo.deletePermanently"
+            | "photo.trashFiles"
+    )
+}
+
+/// Before any global shortcut, consume this disclosure's keyboard
+/// ownership (native focussed row activation still belongs to egui).
+/// A click on the already presented badge owns the same input batch.
+pub(crate) fn disclosure_owns_input(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    // Retain the exact accepted widget press through the physical release.
+    // A later frame with only a keyboard shortcut is still owned by it.
+    if app.exposure_disclosure_press.is_some() {
+        let ended = ctx.input(|i| {
+            !i.raw.focused
+                || i.viewport().focused == Some(false)
+                || i.events.iter().any(|e| {
+                    matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } | egui::Event::PointerGone)
+                })
+        });
+        if ended {
+            app.exposure_disclosure_press = None;
+            // Keep any retired-route tombstone through this draw: the
+            // native release can still be delivered to the old badge.
+        }
+        return true;
+    }
+    if app.exposure_disclosure_closing {
+        egui::Popup::close_id(ctx, disclosure_popup_id());
+        return true;
+    }
+    if disclosure_popup_open(ctx) {
+        app.cull_view.armed = None;
+        if app.exposure_disclosure.as_ref().is_none_or(|s| !s.matches(app)) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            dismiss_exposure_disclosure(app, ctx);
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Escape, .. })));
+        }
+        return true;
+    }
+    if app.exposure_disclosure.is_some() {
+        // Native dismissal happened in this pass; never hand the same
+        // keyboard batch through to the underlying view.
+        app.exposure_disclosure = None;
+        app.exposure_disclosure_closing = true;
+        return true;
+    }
+    if !disclosure_route_available(app, ctx) {
+        return false;
+    }
+    let focused = ctx.memory(|m| m.focused());
+    let events = ctx.input(|i| i.events.clone());
+    let mut press = None;
+    let mut owned = false;
+    for event in &events {
+        owned |= {
+            app.widget_hits.iter().any(|(id, hit)| {
+                if !id.starts_with("exposureBadge") || !hit.enabled {
+                    return false;
+                }
+                let rect = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+                let owns = |point| {
+                    rect.contains(point)
+                        && ctx.layer_id_at(point) == Some(hit.layer_id)
+                        && crate::control::widget_target_visible(ctx, Some(*hit), point)
+                };
+                match event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                        let accepted = owns(*pos);
+                        if accepted && *pressed {
+                            press = Some(hit.id);
+                        }
+                        accepted
+                    }
+                    egui::Event::AccessKitActionRequest(req) => {
+                        req.action == egui::accesskit::Action::Click
+                            && req.target_tree == egui::accesskit::TreeId::ROOT
+                            && req.target_node == hit.id.accesskit_id()
+                            && owns(rect.center())
+                    }
+                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. } => {
+                        focused == Some(hit.id) && owns(rect.center())
+                    }
+                    _ => false,
+                }
+            })
+        };
+    }
+    if ctx.input(|i| i.pointer.primary_down()) {
+        app.exposure_disclosure_press = press;
+    }
+    owned
+}
+
+/// Called after a completed main-window drawing pass. A virtualized or
+/// clipped anchor cannot carry a popup forward. Retain close ownership
+/// through this input batch before permitting fresh commands.
+pub(crate) fn finish_disclosure(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    if !(disclosure_owns_commands(app) || disclosure_popup_open(ctx)) {
+        return false;
+    }
+    if app.exposure_disclosure.as_ref().is_some_and(|s| !s.matches(app) || s.anchor_pass != ctx.cumulative_pass_nr()) {
+        dismiss_exposure_disclosure(app, ctx);
+    }
+    if !disclosure_popup_open(ctx) {
+        app.exposure_disclosure = None;
+        if app.exposure_disclosure_press.is_none() {
+            app.exposure_disclosure_closing = false;
+        }
+    }
+    true
+}
+
+fn disclosure_route_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.view.is_grid()
+        && ctx.viewport_id() == egui::ViewportId::ROOT
+        && app.ui.dialog.is_none()
+        && !app.session.view_updating()
+        && !crate::widgets::carrying(ctx)
+        && !crate::panels::notices::blocks_input(app)
+        && !crate::panels::library_problem::blocks_dialog_input(app)
+        && !crate::library_open::blocks_input(app)
+}
+
+fn begin_exposure_disclosure(app: &mut LightcraftApp, ctx: &egui::Context, lead: PhotoId) {
+    if app.exposure_disclosure_closing
+        || !disclosure_route_available(app, ctx)
+        || app.session.catalog.shown_for(lead) != lead
+        || app.session.catalog.companions(lead).is_empty()
+        || !app.session.visible_positions().contains_key(&lead)
+    {
+        return;
+    }
+    if app.exposure_disclosure.as_ref().is_some_and(|s| s.lead == lead && s.matches(app)) && disclosure_popup_open(ctx) {
+        return; // native popup toggles closed on the same anchor
+    }
+    dismiss_exposure_disclosure(app, ctx);
+    app.cull_view.armed = None;
+    if app.session.active() != Some(lead) || app.session.selection.ids.as_slice() != [lead] {
+        if app.run("library.select", json!({"ids":[lead.0],"active":lead.0})).is_err() {
+            return;
+        }
+    }
+    let companions = app.session.catalog.companions(lead);
+    if companions.is_empty() {
+        return;
+    }
+    // An uncommon large same-stem family remains inspectable in the
+    // existing context menu; do not silently discard a subset here.
+    if companions.len() > 15 {
+        app.toast_error(ctx, crate::i18n::tr("Use Exposure files in the context menu for this larger group."));
+        return;
+    }
+    let members: Vec<_> = std::iter::once(lead).chain(companions.iter().copied()).collect();
+    let Some(originals) = members
+        .iter()
+        .map(|id| app.session.catalog.photo(*id).filter(|p| p.in_library()).map(|p| (p.source.clone(), p.file_name.clone())))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    app.exposure_disclosure_serial = app.exposure_disclosure_serial.wrapping_add(1);
+    app.exposure_disclosure_closing = false;
+    app.exposure_disclosure = Some(ExposureDisclosure {
+        scope: crate::contact_sheet::Scope::new(&app.session),
+        opening: app.exposure_disclosure_serial,
+        anchor_pass: ctx.cumulative_pass_nr(),
+        originals,
+        library: app.session.library_generation(),
+        workstation: app.ui.workstation_revision,
+        selection: app.session.selection.ids.generation(),
+        lead,
+        members,
+        focus_pending: true,
+    });
+    if let Some(focused) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+    }
+}
+fn show_exposure_disclosure(app: &mut LightcraftApp, anchor: &egui::Response, lead: PhotoId) {
+    let Some(state) = app.exposure_disclosure.as_ref() else { return };
+    if state.lead != lead {
+        return;
+    }
+    if !state.matches(app)
+        || !disclosure_route_available(app, &anchor.ctx)
+        || anchor.ctx.viewport_id() != egui::ViewportId::ROOT
+        || !anchor.enabled()
+        || !anchor.interact_rect.contains_rect(anchor.rect)
+        || anchor.ctx.will_discard()
+    {
+        dismiss_exposure_disclosure(app, &anchor.ctx);
+        return;
+    }
+    let members = state.members.clone();
+    let owner = (state.library, state.workstation, state.selection, state.opening, state.lead.0);
+    let opening = state.opening;
+    if let Some(state) = app.exposure_disclosure.as_mut() {
+        state.anchor_pass = anchor.ctx.cumulative_pass_nr();
+    }
+    egui::Popup::menu(anchor).id(disclosure_popup_id()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(250.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::tr("Exposure files")).strong());
+            let linked = app.session.catalog.settings().pairs;
+            ui.label(egui::RichText::new(crate::i18n::tr(if linked { "Linked actions" } else { "Separate actions" })).small()).on_hover_text(
+                crate::i18n::tr(if linked {
+                    "Supported decisions still apply to linked files. Change Link actions in Settings to edit independently."
+                } else {
+                    "Supported decisions target individual files."
+                }),
+            );
+        });
+        let height = (ui.ctx().content_rect().height() - 110.0).clamp(100.0, 390.0);
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.push_id(owner, |ui| {
+                for id in members.iter().copied() {
+                    if !disclosure_popup_open(ui.ctx()) || app.exposure_disclosure.as_ref().is_none_or(|s| s.opening != opening || !s.matches(app)) {
+                        break;
+                    }
+                    disclosure_row(app, ui, lead, id);
+                }
+            });
+        });
+    });
+}
+fn disclosure_row(app: &mut LightcraftApp, ui: &mut egui::Ui, lead: PhotoId, id: PhotoId) {
+    let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let t = Tokens::get(ui.ctx());
+    ui.push_id(id.0, |ui| {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(86.0, 57.0), egui::Sense::hover());
+            let live = host::live(ui) && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(rect);
+            if live && (photo.kind != lightcraft_catalog::MediaKind::Raw || app.session.embedded_thumb_is_final(&photo)) {
+                request_thumb_with(app, id, 96, 10, false);
+            }
+            if let Some(tex) = app.renderer.thumb_of_current(&photo).or_else(|| app.renderer.embedded_thumb_of_current(&photo)) {
+                let shown = super::detail::fit_texture_rect(rect, tex.size);
+                ui.painter().image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if live {
+                    crate::widgets::register_geometry(ui.ctx(), format!("variant:thumbnail:{}", id.0), shown);
+                }
+            } else {
+                crate::thumb::paint_placeholder(ui.painter(), rect, &t);
+            }
+            ui.vertical(|ui| {
+                let kind = if photo.kind == lightcraft_catalog::MediaKind::Raw {
+                    "RAW"
+                } else if ["HEIC", "HEIF", "HIF"].iter().any(|f| photo.format.eq_ignore_ascii_case(f)) {
+                    "HEIF"
+                } else {
+                    "JPEG"
+                };
+                let r = ui.add(egui::Button::new(format!("{kind} · {}", photo.file_name)).frame(false).truncate()).on_hover_text(&photo.file_name);
+                let spoken = format!("{} {kind} {}", crate::i18n::tr("Inspect this original"), original_photo_spoken(&app.session.catalog, &photo));
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &spoken));
+                crate::widgets::screen_reader_name(ui.ctx(), r.id, &spoken);
+                let live = host::live(ui)
+                    && !ui.ctx().will_discard()
+                    && r.enabled()
+                    && r.interact_rect.contains_rect(r.rect)
+                    && ui.clip_rect().contains_rect(r.rect);
+                if live {
+                    crate::widgets::register_response(format!("variant:inspect:{}", id.0), r.rect, &r);
+                }
+                if live && app.exposure_disclosure.as_ref().is_some_and(|s| s.focus_pending) {
+                    r.request_focus();
+                    if let Some(s) = app.exposure_disclosure.as_mut() {
+                        s.focus_pending = false;
+                    }
+                }
+                if live && r.clicked() && app.exposure_disclosure.as_ref().is_some_and(|s| s.matches(app) && s.members.contains(&id)) {
+                    dismiss_exposure_disclosure(app, ui.ctx());
+                    inspect_exposure_file(app, ui.ctx(), lead, id);
+                }
+                let flag = match photo.flag {
+                    lightcraft_catalog::Flag::Pick => "Picked",
+                    lightcraft_catalog::Flag::Reject => "Rejected",
+                    lightcraft_catalog::Flag::None => "Unflagged",
+                };
+                let status = format!("{} · {} ★", crate::i18n::tr(flag), photo.rating);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(status).small());
+                    if let Some(label) = photo.label {
+                        let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 4.0, label_color(label));
+                    }
+                });
+            });
+        });
+    });
 }
 
 /// Inspect one exact member in Detail without changing any flag or adding a
