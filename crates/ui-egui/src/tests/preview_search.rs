@@ -67,14 +67,11 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
  phase("fixture_import");
  session.execute("library.import",&json!({"paths":paths,"mode":"add"})).unwrap();
  let ids=paths.iter().map(|p|session.catalog.photos().find(|photo|photo.library_file()==p.to_str()).unwrap().id).collect::<Vec<_>>();
- phase("fixture_marks");
- session.execute("photo.rate",&json!({"ids":[ids[0].0],"rating":4})).unwrap();
- session.execute("photo.flag",&json!({"ids":[ids[1].0],"flag":"pick"})).unwrap();
  phase("fixture_scan");
- // Match the real retained-preview worker fixture: a normal archive
- // scan may keep only Thumb for already-marked Rest photos. Explicitly
- // prioritize these two authored exposures before the scan is dispatched,
- // retaining their actual Cull+Reads pair without changing either mark.
+ // Match the actual passing retained native fixture: obtain the real
+ // Cull+Reads pair while both exposures are undecided. Mark them only
+ // after the scan, just like the native aesthetic fixture. This test
+ // exercises selected *retained* previews, not cold marked-photo scans.
  session.execute("reads.scan",&json!({"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>(),"wait":false})).unwrap();
  session.survey_prioritize(&ids,&[]);
  let scan_start=std::time::Instant::now();
@@ -85,7 +82,11 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
  session.set_async_views(false);
  session.visible();
  session.selection=lightcraft_engine::Selection::new(ids.clone(),Some(ids[0]));
- assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs before detaching originals");
+ assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs while undecided");
+ phase("fixture_marks");
+ session.execute("photo.rate",&json!({"ids":[ids[0].0],"rating":4})).unwrap();
+ session.execute("photo.flag",&json!({"ids":[ids[1].0],"flag":"pick"})).unwrap();
+ assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs after real marks and before detaching originals");
  assert_eq!(session.catalog.photo(ids[0]).unwrap().rating,4);
  assert_eq!(session.catalog.photo(ids[1]).unwrap().flag,lightcraft_catalog::Flag::Pick);
  phase("fixture_detach");
@@ -95,7 +96,10 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
  phase("modal_open");
  app.run("dialog.semanticPreview",json!({})).unwrap();
  phase("scope_coverage");
- assert_eq!(app.session.selected_preview_coverage().unwrap(),(2,2));assert_eq!(app.session.selected_preview_preparation_status(),ModelPreparationStatus::NotPrepared);
+ assert_eq!(app.session.selected_preview_coverage().unwrap(),(2,2));
+ assert_eq!(app.session.catalog.photo(ids[0]).unwrap().rating,4);
+ assert_eq!(app.session.catalog.photo(ids[1]).unwrap().flag,lightcraft_catalog::Flag::Pick);
+ assert_eq!(app.session.selected_preview_preparation_status(),ModelPreparationStatus::NotPrepared);
  phase("consent_refusal");
  assert!(app.session.start_selected_preview_preparation(false).is_err());
  (temp,paths,ids,app)
@@ -103,8 +107,10 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
 
 #[test]
 fn selected_preview_offline_authored_scope_preflight(){
- let(_temp,paths,_ids,mut app)=authored_offline_modal();
+ let(_temp,paths,ids,mut app)=authored_offline_modal();
  assert!(paths.iter().all(|p|!p.exists()));
+ assert_eq!(app.session.catalog.photo(ids[0]).unwrap().rating,4);
+ assert_eq!(app.session.catalog.photo(ids[1]).unwrap().flag,lightcraft_catalog::Flag::Pick);
  assert_eq!(app.session.selected_preview_coverage().unwrap(),(2,2));
  app.preview_search.query="a picture of a red square".into();
  crate::preview_search::submit(&mut app);
