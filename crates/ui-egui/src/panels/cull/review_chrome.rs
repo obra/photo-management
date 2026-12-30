@@ -386,11 +386,22 @@ fn keep_context(ui: &mut Ui, s: &Snapshot, rect: Rect, side: bool) {
     let mut context = wide_child(ui, "review-keep-context", rect, egui::Layout::top_down(egui::Align::Min));
     context.spacing_mut().item_spacing.y = 3.0;
     if let Some(plan) = s.keep_scope {
-        let label = match (plan.also_kept, plan.left_out) {
-            (0, 0) => None,
-            (n, 0) => Some(format!("{n} {}", tr("Already picked"))),
-            (0, n) => Some(format!("{n} {}", tr("Left out of Keep"))),
-            (picked, out) => Some(format!("{picked} {} · {out} {}", tr("Already picked"), tr("Left out of Keep"))),
+        let label = if plan.exposure_variation {
+            Some(
+                tr(if plan.exposure_protection_uncertain {
+                    "Exposure evidence uncertain · no bulk rejects"
+                } else {
+                    "Exposure variation · no bulk rejects"
+                })
+                .to_owned(),
+            )
+        } else {
+            match (plan.also_kept, plan.left_out) {
+                (0, 0) => None,
+                (n, 0) => Some(format!("{n} {}", tr("Already picked"))),
+                (0, n) => Some(format!("{n} {}", tr("Left out of Keep"))),
+                (picked, out) => Some(format!("{picked} {} · {out} {}", tr("Already picked"), tr("Left out of Keep"))),
+            }
         };
         if let Some(label) = label {
             context.add(egui::Label::new(RichText::new(&label).size(12.0).strong().color(p.text)).truncate()).on_hover_text(&label);

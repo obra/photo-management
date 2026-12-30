@@ -269,7 +269,17 @@ fn window_seen_args(state: &Value, view: &Value, quality: bool, stop: u32) -> Va
 
 fn window_commit_args(state: &Value, view: &Value, quality: bool, stop: u32) -> Value {
     let row = current_row(view, stop);
-    window_context(state, view, quality, json!({"stop":stop,"frames":row["frames"],"keep":row["keep"]}))
+    let mut args = window_context(state, view, quality, json!({"stop":stop,"frames":row["frames"],"keep":row["keep"]}));
+    if let Some(value) = row.get("protectionTicket") {
+        args["protectionTicket"] = value.clone();
+    }
+    if let Some(value) = row.get("exposureVariation") {
+        args["exposureVariation"] = value.clone();
+    }
+    if let Some(value) = row.get("exposureProtectionUncertain") {
+        args["exposureProtectionUncertain"] = value.clone();
+    }
+    args
 }
 
 fn expect_window(s: &Value, first: usize, total: usize, stops: &[u32]) {
@@ -2063,4 +2073,695 @@ fn recorded_subsecond_split_revokes_frozen_pair_scope_across_reopen() {
 fn assert_exact_precise_pair_marks(s: &Session, raw: PhotoId, jpeg: PhotoId) {
     assert_eq!(s.catalog.photo(raw).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Reject, 4, false)));
     assert_eq!(s.catalog.photo(jpeg).map(|p| (p.flag, p.rating, p.deleted)), Some((Flag::Pick, 3, false)));
+}
+
+fn exposure_variant_photos(canon: bool) -> [Photo; 3] {
+    std::array::from_fn(|i| {
+        let name = format!("IMG_{:04}.CR3", 9814 + i);
+        let times = if canon {
+            ["2023-09-13T07:07:46.330-05:00", "2023-09-13T07:07:46.650-05:00", "2023-09-13T07:07:46.840-05:00"]
+        } else {
+            ["2021-11-20T14:17:52.121", "2021-11-20T14:17:52.251", "2021-11-20T14:17:52.381"]
+        };
+        let mut p = Photo::new(PhotoId(i as u64 + 1), Source::File { path: format!("/nowhere/{name}") }, &name, "CR3", 4000, 6000, times[i]);
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.captured = Some(times[i].into());
+        p.capture_provenance = lightcraft_catalog::CaptureProvenance::RecordedMetadata;
+        p.meta.make = "Camera".into();
+        p.meta.camera = "Camera example".into();
+        p.meta.serial_number = "test body".into();
+        p.meta.focal_mm = Some(33.);
+        p.meta.flash = Some(false);
+        p.meta.iso = Some(if canon { 100 } else { 200 });
+        p.meta.aperture = Some(if canon { 11. } else { 2.8 });
+        p.meta.exposure_time = Some(if canon { [0.2, 0.05, 0.8][i] } else { [1. / 6400., 1. / 3200., 1. / 1600.][i] });
+        p.meta.shutter = lightcraft_meta::format_exposure_time(p.meta.exposure_time.unwrap()).unwrap();
+        p.meta.exposure_bias = Some(if canon { 0. } else { [-1.66, -0.66, 0.33][i] });
+        p
+    })
+}
+
+fn exposure_variant_catalog(photos: [Photo; 3]) -> (Session, [PhotoId; 3]) {
+    let mut s = Session::new();
+    let ids = photos.map(|mut p| {
+        p.id = s.catalog.alloc_photo_id();
+        let id = p.id;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    });
+    (s, ids)
+}
+
+#[test]
+fn exposure_variation_keeps_only_explicit_choice_without_reclassifying_the_burst() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    assert_eq!(state["why"], "burst");
+    for id in ids {
+        let cull = s.cull_run.as_ref().unwrap();
+        let plan = cull.plan_for(&s.catalog, id.0).unwrap();
+        let siblings: Vec<_> = ids.iter().filter(|&&p| p != id).map(|p| p.0).collect();
+        assert!(plan.exposure_variation);
+        assert!(plan.reject.is_empty() && plan.exposures.is_empty());
+        assert_eq!(plan.left_out, siblings);
+        let state = call(&mut s, "cull.go", json!({"photo":id.0}));
+        assert_eq!(state["plan"]["exposureVariation"], true);
+        assert_eq!(state["plan"]["rejected"], json!([]));
+        assert_eq!(state["plan"]["exposures"], json!([]));
+    }
+    s.cull_recommend(ids[0], Some(ids[1]));
+    assert!(s.cull_run.as_ref().unwrap().run().best(0).is_none());
+    let result = call(&mut s, "cull.commit", json!({"photo":ids[2].0}));
+    assert_eq!(result["rejected"], json!([]));
+    assert_eq!(result["exposureVariation"], true);
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::None, Flag::Pick]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+}
+
+#[test]
+fn known_compensation_bracket_keeps_all_exposures_unchanged() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(false));
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    assert_eq!(state["why"], "bracket");
+    assert_eq!(state["plan"]["rejected"], json!([]));
+    assert_eq!(state["plan"]["exposures"].as_array().unwrap().len(), 2);
+    assert_ne!(state["plan"]["exposureVariation"], true);
+}
+
+#[test]
+fn exposure_variation_legacy_and_continuous_board_keep_selected_only() {
+    for continuous in [false, true] {
+        let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+        let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+        if continuous {
+            let view = board_window(&mut s, &state, Some(0), Some(2));
+            assert_eq!(current_row(&view, 0)["exposureVariation"], true);
+            let chosen = window_choice(&mut s, &state, &view, false, ids[1]);
+            let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+            let args = window_commit_args(&state, &seen, false, 0);
+            call(&mut s, "cull.boardCommitRow", args);
+        } else {
+            let view = call(&mut s, "cull.board", json!({"rows":2}));
+            assert_eq!(view["rows"][0]["exposureVariation"], true);
+            call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
+            call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[ids[1].0]}]}));
+        }
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::Pick, Flag::None]);
+        call(&mut s, "edit.undo", json!({}));
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    }
+}
+
+#[test]
+fn exposure_variation_metadata_retirement_cannot_turn_old_keep_into_bulk_reject() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    let view = board_window(&mut s, &state, Some(0), Some(2));
+    let chosen = window_choice(&mut s, &state, &view, false, ids[1]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old = window_commit_args(&state, &seen, false, 0);
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.exposure_time = Some(0.2);
+    s.commit("metadata", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    assert!(s.execute("cull.boardCommitRow", &old).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    // During this exact open sitting, formerly protected siblings remain
+    // protected even if the metadata evidence no longer establishes variation.
+    assert!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap().reject.is_empty());
+}
+
+#[test]
+fn exposure_variation_manual_join_and_explicit_reject_keep_existing_authority() {
+    use lightcraft_catalog::StopHint;
+    let mut photos = exposure_variant_photos(true);
+    photos[1].stop_hint = StopHint::Join;
+    let (mut s, ids) = exposure_variant_catalog(photos);
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    assert!(!s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap().exposure_variation);
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    call(&mut s, "cull.reject", json!({"photo":ids[0].0}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Reject, Flag::None, Flag::None]);
+}
+
+#[test]
+fn exposure_variation_linked_raw_jpeg_keep_and_undo_exact_physical_marks() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    s.catalog.apply(Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+    let jpeg: [PhotoId; 3] = std::array::from_fn(|i| {
+        let id = s.catalog.alloc_photo_id();
+        let raw = s.catalog.photo(ids[i]).unwrap();
+        let name = format!("IMG_{:04}.JPG", 9814 + i);
+        let when = raw.captured.as_deref().unwrap();
+        let mut p = Photo::new(id, Source::File { path: format!("/nowhere/{name}") }, &name, "JPEG", 4000, 6000, when);
+        p.kind = MediaKind::Image;
+        p.captured = raw.captured.clone();
+        p.capture_provenance = raw.capture_provenance;
+        p.meta = raw.meta.clone();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert_eq!(s.catalog.companion_of(id), Some(ids[i]));
+        id
+    });
+    let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    assert_eq!(state["counts"]["photos"], 3);
+    assert_eq!(state["plan"]["exposureVariation"], true);
+    call(&mut s, "cull.commit", json!({"photo":ids[0].0}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::None; 3]);
+}
+
+#[test]
+fn exposure_variation_preserves_siblings_left_open_in_a_restricted_sitting() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    let state = call(&mut s, "cull.start", json!({"ids":[ids[0].0,ids[1].0]}));
+    assert_eq!(state["plan"]["rejected"], json!([]));
+    assert_eq!(state["plan"]["exposureVariation"], true);
+    call(&mut s, "cull.commit", json!({"photo":ids[0].0}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exposure_variation_freshly_recomputed_on_cold_resume_and_exact_marks_persist() {
+    let dir = super::TestDir::new("exposure-variation-cold");
+    let root = &*dir;
+    let ids;
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        ids = exposure_variant_photos(true).map(|mut p| {
+            p.id = s.catalog.alloc_photo_id();
+            let id = p.id;
+            s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            id
+        });
+        s.persist().unwrap();
+        call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+        assert_eq!(call(&mut s, "cull.go", json!({"photo":ids[1].0}))["plan"]["exposureVariation"], true);
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(root, false).unwrap();
+        let state = call(&mut s, "cull.state", json!({}));
+        assert_eq!(state["photo"], ids[1].0);
+        assert_eq!(state["plan"]["exposureVariation"], true);
+        call(&mut s, "cull.commit", json!({"photo":ids[1].0}));
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::Pick, Flag::None]);
+        s.close_library().unwrap();
+        s.release_library_lock();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(root, false).unwrap();
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::Pick, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cold_exposure_session(dir: &std::path::Path, ordinary: bool) -> (Session, [PhotoId; 3]) {
+    let mut s = Session::new().with_fs();
+    s.open_library(dir, false).unwrap();
+    let ids = exposure_variant_photos(true).map(|mut p| {
+        p.id = s.catalog.alloc_photo_id();
+        if ordinary {
+            p.meta.exposure_time = Some(0.2);
+            p.meta.shutter = "1/5".into();
+            // Authored fixture token only: no original file contents are
+            // read or hashed. Mirror the existing preview-only operation.
+            p.file_size = 1234;
+            p.content_hash = Some("authored-fixture-content-token".into());
+        }
+        let id = p.id;
+        s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    });
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    s.flush_cull().unwrap();
+    (s, ids)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exposure_guard_survives_metadata_edit_cold_reopen_and_old_ab_and_board_authority_is_refused() {
+    let dir = super::TestDir::new("exposure-guard-cold-edit");
+    let (mut s, ids) = cold_exposure_session(&dir, false);
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["plan"]["exposureVariation"], true);
+    let old_plan = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[1].0).unwrap());
+    let view = board_window(&mut s, &state, Some(0), Some(2));
+    let chosen = window_choice(&mut s, &state, &view, false, ids[1]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let old_board = window_commit_args(&state, &seen, false, 0);
+    // Change the authoritative shutter display only: the old exact tag now contradicts it.
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.shutter = "1/5".into();
+    s.commit("shutter edit", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["plan"]["exposureProtectionUncertain"], true);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let state = call(&mut s, "cull.state", json!({}));
+    assert_eq!(state["why"], "burst");
+    assert_eq!(state["plan"]["exposureProtectionUncertain"], true);
+    assert_eq!(state["plan"]["rejected"], json!([]));
+    assert!(s.execute("cull.keep", &json!({"left":ids[1].0,"expectedPlan":old_plan})).is_err());
+    // Deliberately reacquire the same board row. Rebind only the public
+    // run and library generation, never the stale protected opening ticket.
+    let view = board_window(&mut s, &state, Some(0), Some(2));
+    let chosen = window_choice(&mut s, &state, &view, false, ids[1]);
+    let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+    let mut old = old_board;
+    old["run"] = state["run"].clone();
+    old["libraryGeneration"] = state["libraryGeneration"].clone();
+    old["window"] = seen["window"].clone(); // same-looking row is not authority
+    assert!(s.execute("cull.boardCommitRow", &old).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    let new_plan = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[1].0).unwrap());
+    assert_ne!(old_plan.get("protectionTicket"), new_plan.get("protectionTicket"));
+    let result = call(&mut s, "cull.keep", json!({"left":ids[1].0,"expectedPlan":new_plan}));
+    assert_eq!(result["rejected"], json!([]));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::Pick, Flag::None]);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let undo = info["ticket"].clone();
+    call(&mut s, "cull.undoLast", undo.clone());
+    assert!(s.execute("cull.undoLast", &undo).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trusted_ordinary_cold_triplet_retains_bulk_reject_but_missing_or_stale_guard_fails_closed() {
+    for mode in ["trusted", "missing", "behind", "ahead", "mixed", "overlarge", "wrong_members", "version"] {
+        let dir = super::TestDir::new("exposure-ordinary-cold-envelope");
+        let (mut s, ids) = cold_exposure_session(&dir, true);
+        let run = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+        let mut meta = s.catalog.photo(ids[0]).unwrap().meta.clone();
+        meta.title = "benign catalog metadata edit".into();
+        s.commit("benign metadata", Op::SetMeta { id: ids[0], meta: Box::new(meta) }).unwrap();
+        let p = s.catalog.photo(ids[0]).unwrap().clone();
+        s.apply_system(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: p.preview_only.clone(),
+            preview_checked: "authored-preview-refresh".into(),
+        })
+        .unwrap();
+        call(&mut s, "cull.state", json!({}));
+        s.close_library().unwrap();
+        drop(s);
+        let path = dir.join("cull-runs").join(format!("run-{run}.state.json"));
+        if mode != "trusted" {
+            let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            match mode {
+                "missing" => {
+                    checkpoint.as_object_mut().unwrap().remove("exposure_guards");
+                }
+                "behind" => {
+                    checkpoint["catalog_sequence"] = json!(checkpoint["catalog_sequence"].as_u64().unwrap() - 1);
+                }
+                "ahead" => {
+                    checkpoint["catalog_sequence"] = json!(checkpoint["catalog_sequence"].as_u64().unwrap() + 1);
+                }
+                "mixed" => {
+                    checkpoint["partition_epoch"] = json!(checkpoint["partition_epoch"].as_u64().unwrap() + 1);
+                }
+                "overlarge" => {
+                    checkpoint["exposure_guards"]["trios"] = json!(vec![[ids[0].0, ids[1].0, ids[2].0]; 4097]);
+                }
+                "wrong_members" => {
+                    checkpoint["exposure_guards"]["trios"] = json!([[ids[0].0, ids[1].0, u64::MAX]]);
+                }
+                "version" => {
+                    checkpoint["exposure_guards"]["version"] = json!(255);
+                }
+                _ => unreachable!(),
+            }
+            lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        }
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let state = call(&mut s, "cull.state", json!({}));
+        assert_eq!(state["why"], "burst");
+        if mode == "trusted" {
+            assert_eq!(state["plan"]["rejected"].as_array().unwrap().len(), 2);
+            assert_ne!(state["plan"]["exposureVariation"], true);
+        } else {
+            assert_eq!(state["plan"]["rejected"], json!([]), "{mode}");
+            assert_eq!(state["plan"]["exposureProtectionUncertain"], true, "{mode}");
+            // Both real row commit routes preserve open siblings; no guessing
+            // from absent authority. Explicit new sitting can re-evaluate.
+            let before = ids.map(|id| flag(&s, id));
+            assert_eq!(before, [Flag::None; 3]);
+            call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0),"restart":true}));
+            assert_eq!(call(&mut s, "cull.state", json!({}))["plan"]["rejected"].as_array().unwrap().len(), 2);
+        }
+        s.close_library().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_uncertain_guard_applies_to_both_board_routes_and_multiple_explicit_keeps() {
+    for continuous in [false, true] {
+        let dir = super::TestDir::new("exposure-cold-board");
+        let (mut s, ids) = cold_exposure_session(&dir, false);
+        call(&mut s, "cull.state", json!({}));
+        let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+        meta.shutter = "1/5".into();
+        s.commit("changed shutter", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let state = call(&mut s, "cull.state", json!({}));
+        if continuous {
+            let view = board_window(&mut s, &state, Some(0), Some(2));
+            assert_eq!(current_row(&view, 0)["exposureProtectionUncertain"], true);
+            let a = window_choice(&mut s, &state, &view, false, ids[0]);
+            let b = call(&mut s, "cull.boardToggle", window_context(&state, &a, false, json!({"photo":ids[2].0})));
+            let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &b, false, 0));
+            call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+        } else {
+            let view = call(&mut s, "cull.board", json!({"rows":2}));
+            assert_eq!(view["rows"][0]["exposureProtectionUncertain"], true);
+            call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
+            call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[ids[0].0,ids[2].0]}]}));
+        }
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::Pick]);
+        s.close_library().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn same_measured_guard_across_native_reopen_needs_fresh_protected_ab_ticket() {
+    let dir = super::TestDir::new("exposure-same-guard-opening");
+    let (mut s, ids) = cold_exposure_session(&dir, false);
+    let old = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[1].0).unwrap());
+    assert_eq!(old["exposureVariation"], true);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let current = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[1].0).unwrap());
+    assert_eq!(current["reject"], old["reject"]);
+    assert_eq!(current["leftOut"], old["leftOut"]);
+    assert_eq!(current["exposureVariation"], old["exposureVariation"]);
+    assert_ne!(old["protectionTicket"], current["protectionTicket"]);
+    assert!(s.execute("cull.keep", &json!({"left":ids[1].0,"expectedPlan":old})).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    call(&mut s, "cull.keep", json!({"left":ids[1].0,"expectedPlan":current}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None, Flag::Pick, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[test]
+fn structure_undo_redo_cannot_erase_previous_guard_after_metadata_loss() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    assert_eq!(call(&mut s, "cull.state", json!({}))["plan"]["exposureVariation"], true);
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.shutter = "1/5".into();
+    s.commit("changed shutter", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    // The manual split explicitly replaces grouping; Undo restores the prior
+    // automatic triplet, but its old guard evidence cannot be silently lost.
+    call(&mut s, "cull.go", json!({"photo":ids[1].0}));
+    call(&mut s, "cull.splitStack", json!({"photo":ids[1].0}));
+    call(&mut s, "edit.undo", json!({}));
+    let state = call(&mut s, "cull.go", json!({"photo":ids[0].0}));
+    assert_eq!(state["why"], "burst");
+    assert_eq!(state["plan"]["exposureProtectionUncertain"], true);
+    assert_eq!(state["plan"]["rejected"], json!([]));
+    call(&mut s, "edit.redo", json!({}));
+    call(&mut s, "edit.undo", json!({}));
+    let state = call(&mut s, "cull.go", json!({"photo":ids[0].0}));
+    assert_eq!(state["plan"]["rejected"], json!([]));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn exposure_guard_durable_undo_restores_independent_mixed_physical_companions() {
+    use lightcraft_catalog::{LibrarySettings, MediaKind};
+    let dir = super::TestDir::new("exposure-genuine-mixed-undo");
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    s.commit("linked", Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+    let mut raw = [PhotoId(0); 3];
+    let mut jpeg = [PhotoId(0); 3];
+    for (i, mut p) in exposure_variant_photos(true).into_iter().enumerate() {
+        p.id = s.catalog.alloc_photo_id();
+        raw[i] = p.id;
+        p.flag = [Flag::Reject, Flag::Pick, Flag::None][i];
+        let mut q = p.clone();
+        q.id = s.catalog.alloc_photo_id();
+        jpeg[i] = q.id;
+        q.file_name = format!("IMG_{:04}.JPG", 9814 + i);
+        q.source = Source::File { path: format!("/nowhere/{}", q.file_name) };
+        q.kind = MediaKind::Image;
+        q.format = "JPEG".into();
+        q.flag = [Flag::None, Flag::Reject, Flag::None][i];
+        s.commit("fixture", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p) }, Op::AddPhoto { photo: Box::new(q) }] }).unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg[i]), Some(raw[i]));
+    }
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    call(&mut s, "cull.start", json!({"ids":raw.map(|id|id.0)}));
+    call(&mut s, "cull.go", json!({"photo":raw[0].0}));
+    let expected = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, raw[0].0).unwrap());
+    let result = call(&mut s, "cull.keep", json!({"left":raw[0].0,"expectedPlan":expected}));
+    assert_eq!(result["rejected"], json!([]));
+    assert_eq!(raw.map(|id| flag(&s, id)), [Flag::Pick, Flag::Pick, Flag::None]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::Pick, Flag::Reject, Flag::None]);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let ticket = info["ticket"].clone();
+    call(&mut s, "cull.undoLast", ticket.clone());
+    assert_eq!(raw.map(|id| flag(&s, id)), [Flag::Reject, Flag::Pick, Flag::None]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::None, Flag::Reject, Flag::None]);
+    assert!(s.execute("cull.undoLast", &ticket).is_err());
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn malformed_optional_guard_keeps_native_saved_sitting_and_marks_only_receipt() {
+    for invalid in [
+        json!("broken optional envelope"),
+        json!({"version":1,"partition_epoch":1,"trios":"bad","uncertain":false}),
+        json!({"version":1,"partition_epoch":1,"trios":[[1,2,"bad"]],"uncertain":false}),
+    ] {
+        let dir = super::TestDir::new("malformed-hdr-guard-saved-receipt");
+        let (mut s, ids) = cold_exposure_session(&dir, false);
+        let state = call(&mut s, "cull.state", json!({}));
+        let serial = state["run"].as_u64().unwrap();
+        let result = call(&mut s, "cull.commit", json!({"photo":ids[0].0}));
+        assert_eq!(result["rejected"], json!([]));
+        assert!(s.catalog.last_cull_receipt().is_some());
+        s.close_library().unwrap();
+        drop(s);
+        let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+        let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        checkpoint["exposure_guards"] = invalid;
+        lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        let state = call(&mut s, "cull.state", json!({}));
+        assert_eq!(state["active"], true);
+        assert_eq!(state["run"], serial);
+        assert_eq!(state["counts"]["photos"], 3);
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+        let info = call(&mut s, "cull.undoLastInfo", json!({}));
+        assert_eq!(info["available"], true);
+        let ticket = info["ticket"].clone();
+        call(&mut s, "cull.undoLast", ticket.clone());
+        assert!(s.execute("cull.undoLast", &ticket).is_err());
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+        s.close_library().unwrap();
+    }
+}
+
+#[test]
+fn same_partition_refresh_retires_old_legacy_board_paint_before_guard_reset() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    let view = call(&mut s, "cull.board", json!({"rows":2}));
+    assert_eq!(view["rows"][0]["exposureVariation"], true);
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":ids[0].0}));
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0)}));
+    let old = json!({"rows":[{"stop":0,"keep":[ids[0].0]}]});
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.shutter = "1/5".into();
+    s.commit("manual shutter", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["plan"]["exposureProtectionUncertain"], true);
+    // Group IDs and Why::Burst are unchanged, but the photographer explicitly
+    // chose to re-evaluate. The old painted protected row is not authority.
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(refreshed["why"], "burst");
+    assert_eq!(refreshed["plan"]["rejected"], json!([ids[1].0, ids[2].0]));
+    assert!(s.execute("cull.boardCommit", &old).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    let fresh = call(&mut s, "cull.board", json!({"rows":2}));
+    assert_ne!(fresh["rows"][0]["exposureVariation"], true);
+    let ticket = fresh["legacyPresentationTicket"].clone();
+    assert!(ticket.is_string());
+    // The old row tuple is identical in the new board. It may not arm it.
+    let old_seen = json!({"stop":0,"frames":ids.map(|id|id.0)});
+    assert!(s.execute("cull.boardSeen", &old_seen).is_err());
+    assert!(s.execute("cull.boardCommit", &old).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":ids[0].0,"legacyPresentationTicket":ticket}));
+    assert!(s.execute("cull.boardCommit", &old).is_err());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":ticket}));
+    let mut fresh_commit = old.clone();
+    fresh_commit["legacyPresentationTicket"] = ticket;
+    call(&mut s, "cull.boardCommit", fresh_commit);
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::Reject, Flag::Reject]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_hdr_reauthorization_survives_clean_reopen_and_fresh_multi_keep() {
+    let dir = super::TestDir::new("legacy-hdr-reauth-cold");
+    let (mut s, ids) = cold_exposure_session(&dir, false);
+    call(&mut s, "cull.state", json!({}));
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.shutter = "1/5".into();
+    s.commit("shutter changed", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    call(&mut s, "cull.refreshStacks", json!({}));
+    let view = call(&mut s, "cull.board", json!({"rows":2}));
+    let old = view["legacyPresentationTicket"].clone();
+    assert!(old.is_string());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let view = call(&mut s, "cull.board", json!({"rows":2}));
+    let ticket = view["legacyPresentationTicket"].clone();
+    assert!(ticket.is_string());
+    assert_ne!(ticket, old);
+    let seen = json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":old});
+    let commit = json!({"rows":[{"stop":0,"keep":[ids[0].0,ids[2].0]}],"legacyPresentationTicket":old});
+    assert!(s.execute("cull.boardSeen", &seen).is_err());
+    assert!(s.execute("cull.boardCommit", &commit).is_err());
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":ids[0].0,"legacyPresentationTicket":ticket}));
+    call(&mut s, "cull.boardToggle", json!({"photo":ids[2].0,"legacyPresentationTicket":ticket}));
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":ticket}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[ids[0].0,ids[2].0]}],"legacyPresentationTicket":ticket}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::Reject, Flag::Pick]);
+    s.close_library().unwrap();
+}
+
+#[test]
+fn legacy_hdr_reauthorization_does_not_change_ordinary_nontrio_row_contract() {
+    let (mut s, ids) = exposure_variant_catalog(exposure_variant_photos(true));
+    let a = add(&mut s, 100, "2023-09-15T10:00:00");
+    let b = add(&mut s, 101, "2023-09-15T10:00:01");
+    call(&mut s, "cull.start", json!({"ids":[ids[0].0,ids[1].0,ids[2].0,a.0,b.0]}));
+    call(&mut s, "cull.go", json!({"photo":ids[0].0}));
+    let mut meta = s.catalog.photo(ids[1]).unwrap().meta.clone();
+    meta.shutter = "1/5".into();
+    s.commit("changed exact duration", Op::SetMeta { id: ids[1], meta: Box::new(meta) }).unwrap();
+    call(&mut s, "cull.refreshStacks", json!({}));
+    let view = call(&mut s, "cull.board", json!({"rows":3}));
+    let row = view["rows"].as_array().unwrap().iter().find(|r| r["frames"] == json!([a.0, b.0])).unwrap();
+    let stop = row["stop"].as_u64().unwrap();
+    // Unrelated two-frame burst remains a legacy metadata-only row.
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":a.0}));
+    call(&mut s, "cull.boardSeen", json!({"stop":stop,"frames":[a.0,b.0]}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":stop,"keep":[a.0]}]}));
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ambiguous_duplicate_or_numeric_overflow_checkpoint_fails_closed_without_altering_marks() {
+    for invalid in [
+        r#","exposure_guards":null,"exposure_guards":null"#,
+        r#","exposure_guards":{"version":1e999,"partition_epoch":1,"trios":[],"uncertain":false,"legacy_reauth":false}"#,
+    ] {
+        let dir = super::TestDir::new("ambiguous-hdr-checkpoint");
+        let (mut s, ids) = cold_exposure_session(&dir, false);
+        let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+        call(&mut s, "cull.commit", json!({"photo":ids[0].0}));
+        s.close_library().unwrap();
+        drop(s);
+        let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+        let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        checkpoint.as_object_mut().unwrap().remove("exposure_guards");
+        let base = serde_json::to_string(&checkpoint).unwrap();
+        let raw = format!("{}{}{}", base.strip_suffix('}').unwrap(), invalid, "}");
+        lightcraft_catalog::safe_file::write_atomic(&path, raw.as_bytes()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
+        assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
+        assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+        s.close_library().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_exposure_ticket_rotates_on_repeated_refresh_even_with_old_zero_partition_epoch() {
+    let dir = super::TestDir::new("legacy-hdr-zero-epoch");
+    let (mut s, ids) = cold_exposure_session(&dir, false);
+    let serial = call(&mut s, "cull.state", json!({}))["run"].as_u64().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let path = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+    let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    checkpoint["partition_epoch"] = json!(0);
+    lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], true);
+    // Exact current measured evidence keeps protecting after each explicit
+    // refresh; authority must still rotate within this same opening/epoch.
+    call(&mut s, "cull.refreshStacks", json!({}));
+    let first = call(&mut s, "cull.board", json!({"rows":2}));
+    let old = first["legacyPresentationTicket"].clone();
+    assert!(old.is_string());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":old}));
+    call(&mut s, "cull.refreshStacks", json!({}));
+    let second = call(&mut s, "cull.board", json!({"rows":2}));
+    let fresh = second["legacyPresentationTicket"].clone();
+    assert!(fresh.is_string());
+    assert_ne!(old, fresh);
+    assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":old})).is_err());
+    assert!(s.execute("cull.boardCommit", &json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":old})).is_err());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":fresh}));
+    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":fresh}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
+    s.close_library().unwrap();
 }

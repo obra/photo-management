@@ -374,11 +374,19 @@ fn whole_photo(ui: &mut Ui, s: &Snapshot, read: &Value, verdict: Option<&Verdict
     let t = Tokens::get(ui.ctx());
     section(ui, "Whole photo", None);
     if let Some(v) = verdict {
-        let best = clear_best(v);
+        let variation = s.keep_scope.is_some_and(|plan| plan.exposure_variation);
+        let best = if variation { None } else { clear_best(v) };
         // One truthful headline: tie, abstention, bracket or clear
         // recommendation. No filled card competes with the real photograph.
-        let title = verdict_heading(s, v, best);
-        let detail = verdict_detail(v, frame, index);
+        let (title, detail) = if variation {
+            (
+                tr(if s.keep_scope.is_some_and(|p| p.exposure_protection_uncertain) { "Exposure evidence uncertain" } else { "Exposure variation" })
+                    .to_owned(),
+                tr("No bulk rejects; technical readings remain available.").to_owned(),
+            )
+        } else {
+            (verdict_heading(s, v, best), verdict_detail(v, frame, index))
+        };
         let color = if best.is_some() && best == index { ShellPalette::current(ui.ctx()).accent } else { t.text };
         let response = ui.add(egui::Label::new(RichText::new(&title).strong().color(color)).truncate());
         crate::widgets::screen_reader_name(ui.ctx(), response.id, &format!("{title}\n{detail}"));

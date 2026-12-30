@@ -213,7 +213,7 @@ fn ready(app: &LightcraftApp, row: &Value) -> bool {
         frames.iter().any(|id| match run.run().mark(*id) {
             Some(Mark::Pick) | None => false,
             Some(Mark::Reject) => keeps.contains(id),
-            Some(Mark::None) => true,
+            Some(Mark::None) => row["exposureVariation"] != true || keeps.contains(id),
         })
     });
     row["oversized"].is_null()
@@ -484,7 +484,10 @@ fn apply_row(app: &mut LightcraftApp, row: &Value) {
         app,
         json!({
             "stop":row["stop"],"frames":row["frames"],"keep":row["keep"],
-            "window":app.cull_view.board["window"],"requireDecisionQuality":true
+            "window":app.cull_view.board["window"],"requireDecisionQuality":true,
+            "exposureVariation":row["exposureVariation"].as_bool().unwrap_or(false),
+            "exposureProtectionUncertain":row["exposureProtectionUncertain"].as_bool().unwrap_or(false),
+            "protectionTicket":row["protectionTicket"]
         }),
     );
     if let Some(reply) = command(app, "cull.boardCommitRow", p) {
@@ -740,12 +743,26 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
             ui.label(RichText::new(format!("{hidden} {}", tr("hidden · left alone"))).size(12.0).color(t.caution));
         }
         let mut buttons = |ui: &mut Ui| {
-            let tip =
-                "Keep selected; reject other eligible undecided frames. Hidden and protected files stay unchanged. Return applies the focused row.";
+            let protected = row["exposureVariation"] == true;
+            let (label, tip) = if protected {
+                (
+                    "Keep selected",
+                    if row["exposureProtectionUncertain"] == true {
+                        "Exposure evidence uncertain; other decisions stay unchanged. Return applies the focused row."
+                    } else {
+                        "Exposure variation; other decisions stay unchanged. Return applies the focused row."
+                    },
+                )
+            } else {
+                (
+                    "Keep + reject",
+                    "Keep selected; reject other eligible undecided frames. Hidden and protected files stay unchanged. Return applies the focused row.",
+                )
+            };
             if control_named(
                 ui,
                 &format!("cull:board:apply:{stop}"),
-                "Keep + reject",
+                label,
                 tip,
                 full_row && ready(app, row),
                 true,

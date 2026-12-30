@@ -118,13 +118,21 @@ fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -
         .map(|key| json!({"id":key,"flag":run.mark(*key),"seen":run.is_seen(*key),"decisionSeen":s.cull_seen_decision(PhotoId(*key)),"skipped":run.is_skipped(*key)}))
         .collect();
     let verdict = s.cull_cached_verdict();
-    let plan = cull.plan(&s.catalog).map(|plan|json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out}));
+    let plan = cull.plan(&s.catalog).map(|plan| {
+        let mut value=json!({"kept":plan.keep,"alsoKept":plan.also_kept,"exposures":plan.exposures,"rejected":plan.reject,"wasRejected":plan.was_rejected,"leftOut":plan.left_out});
+        if plan.exposure_variation {
+            value["exposureVariation"]=json!(true);
+            if plan.exposure_protection_uncertain{value["exposureProtectionUncertain"]=json!(true);}
+            if let Some(ticket)=&plan.protection_ticket{value["protectionTicket"]=json!(ticket);}
+        }
+        value
+    });
     Ok(
         json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none(){None}else{run.best(pos.stop)} }),
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none() || cull.exposure_variation(&s.catalog,pos.stop as usize){None}else{run.best(pos.stop)} }),
     )
 }
 
@@ -184,6 +192,9 @@ fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
     Ok(key)
 }
 fn require_exact_plan(p: &Value, plan: &lightcraft_cull::run::Commit, cmd: &str) -> Result<()> {
+    if p.get("expectedPlan").is_some() && plan.exposure_variation && plan.protection_ticket.is_none() {
+        return Err(bad(cmd, "protected comparison needs a current opening ticket"));
+    }
     if let Some(expected) = p.get("expectedPlan")
         && serde_json::to_value(plan).ok().as_ref() != Some(expected)
     {
@@ -220,6 +231,12 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     r["wasRejected"] = json!(plan.was_rejected);
     r["rejected"] = json!(plan.reject);
     r["leftOut"] = json!(plan.left_out);
+    if plan.exposure_variation {
+        r["exposureVariation"] = json!(true);
+        if plan.exposure_protection_uncertain {
+            r["exposureProtectionUncertain"] = json!(true);
+        }
+    }
     Ok(r)
 }
 fn keep(s: &mut Session, p: &Value) -> Result<Value> {
@@ -427,7 +444,7 @@ fn board(s: &mut Session, p: &Value) -> Result<Value> {
         board.turn_to(&cull.run, page);
     }
     board.refresh(&cull.run);
-    board_state(cull, generation)
+    board_state(cull, generation, &s.catalog)
 }
 
 /// A draft or exact row tuple may remain identical across a photo edit,
@@ -472,10 +489,27 @@ fn board_window(s: &mut Session, p: &Value) -> Result<Value> {
         cull.clear_board();
         cull.board = Some(board);
     }
-    board_state(cull, generation)
+    board_state(cull, generation, &s.catalog)
 }
 
-fn board_state(cull: &mut cull_run::CullRun, generation: u64) -> Result<Value> {
+fn protect_board_recommendations(cull: &mut cull_run::CullRun, catalog: &lightcraft_catalog::Catalog) {
+    let protected: Vec<_> = cull
+        .board
+        .as_ref()
+        .into_iter()
+        .flat_map(|b| b.rows())
+        .filter_map(|row| (row.oversized.is_none() && cull.exposure_variation(catalog, row.stop as usize)).then_some(row.stop))
+        .collect();
+    for stop in protected {
+        cull.run.set_best(stop, None);
+    }
+    if let Some(board) = &mut cull.board {
+        board.refresh(&cull.run);
+    }
+}
+
+fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcraft_catalog::Catalog) -> Result<Value> {
+    protect_board_recommendations(cull, catalog);
     let token = cull.refresh_board_window_token()?;
     let board = cull.board.as_ref().ok_or_else(|| bad("cull.board", "board is not open"))?;
     let rows: Vec<Value> = board
@@ -486,15 +520,40 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64) -> Result<Value> {
                 // Hidden is deliberately unknown: not every member was scanned.
                 json!({"stop":r.stop,"oversized":n,"frames":[],"hidden":null,"proposed":null,"keep":[],"chosen":false,"onScreen":false})
             } else {
-                json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":r.proposed,"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen})
+                let protected=cull.exposure_variation(catalog,r.stop as usize);
+                let mut value=json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":if protected {None}else{r.proposed},"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen});
+                if protected {
+                    value["exposureVariation"]=json!(true);
+                    if cull.exposure_protection_uncertain(catalog,r.stop as usize){value["exposureProtectionUncertain"]=json!(true);}
+                    if let Some(ticket)=cull.exposure_protection_ticket(){value["protectionTicket"]=json!(ticket);}
+                }
+                value
             }
         })
         .collect();
     Ok(if let Some(token) = token {
         json!({"run":cull.serial,"libraryGeneration":generation,"firstRow":board.window_start(),"totalRows":board.stacks(),"window":token,"rows":rows})
     } else {
-        json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows})
+        let reauth = board.rows().iter().any(|row| cull.legacy_exposure_reauth(row.stop as usize));
+        let mut value = json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows});
+        if reauth {
+            value["legacyPresentationRequired"] = json!(true);
+            if let Some(ticket) = cull.exposure_protection_ticket() {
+                value["legacyPresentationTicket"] = json!(ticket);
+            }
+        }
+        value
     })
+}
+
+fn require_legacy_exposure_ticket(cull: &cull_run::CullRun, stop: u32, p: &Value, command: &str) -> Result<()> {
+    if cull.legacy_exposure_reauth(stop as usize) {
+        let ticket = cull.exposure_protection_ticket();
+        if ticket.is_none() || p.get("legacyPresentationTicket").and_then(Value::as_str) != ticket.as_deref() {
+            return Err(bad(command, "the re-evaluated row needs a current legacy presentation ticket; reopen the board"));
+        }
+    }
+    Ok(())
 }
 
 /// Refresh first: a stale token can never follow a change to row material,
@@ -508,6 +567,7 @@ fn board_context(s: &mut Session, p: &Value, command: &str) -> Result<bool> {
     retire_stale_window_stamps(s);
     let generation = s.library_generation();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
+    protect_board_recommendations(cull, &s.catalog);
     let board = cull.board.as_mut().ok_or_else(|| bad(command, "board is not open"))?;
     board.refresh(&cull.run);
     let token = cull.refresh_board_window_token()?;
@@ -536,6 +596,9 @@ fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
     require_picture(s, p, id, command)?;
     let generation = s.library_generation();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
+    if !continuous && let Some(stop) = cull.run.stops().stop_of(id) {
+        require_legacy_exposure_ticket(cull, stop as u32, p, command)?;
+    }
     let board = cull.board.as_mut().ok_or_else(|| bad(command, "no review board is open"))?;
     if !board.point_at(id) {
         return Err(bad(command, "the photo is not on this board view"));
@@ -544,13 +607,17 @@ fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
     if continuous && !applied {
         return Err(bad(command, "board row has changed"));
     }
-    board_state(cull, generation)
+    board_state(cull, generation, &s.catalog)
 }
 
 fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.boardSeen";
     let continuous = board_context(s, p, C)?;
     let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(C, "invalid stop"))?;
+    if !continuous {
+        let cull = s.cull_run.as_ref().ok_or_else(|| bad(C, "no cull run is open"))?;
+        require_legacy_exposure_ticket(cull, stop, p, C)?;
+    }
     let frames: Vec<u64> =
         serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the fully displayed frames"))?;
     let row_is_current = s
@@ -586,13 +653,16 @@ fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     if continuous && quality {
         cull.remember_board_window_stamps(&stamps);
     }
-    board_state(cull, generation)
+    board_state(cull, generation, &s.catalog)
 }
 
-fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, commit: &mut lightcraft_cull::board::PageCommit) {
+fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, cull: &cull_run::CullRun, commit: &mut lightcraft_cull::board::PageCommit) {
     // Board choices may include proposals and bracket defaults. Keep mixed
     // files independent here; a deliberately staged decision can unify them.
     for row in &mut commit.rows {
+        if cull.exposure_variation(catalog, row.stop as usize) {
+            row.left_out.append(&mut row.reject);
+        }
         row.pick.retain(|key| {
             if crate::cull_run::divergent_flags(catalog, *key) {
                 row.left_out.push(*key);
@@ -653,6 +723,10 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let cursor = s.cull_cursor();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "no cull run is open"))?;
+    protect_board_recommendations(cull, &s.catalog);
+    for row in &rows {
+        require_legacy_exposure_ticket(cull, row.stop, p, "cull.boardCommit")?;
+    }
     let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?;
     board.refresh(&cull.run);
     let mut choices = Vec::new();
@@ -675,7 +749,7 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
         choices.push(Choice { stop: row.stop, keep: row.keep });
     }
     let mut commit = plan(&cull.run, &choices);
-    protect_board_companions(&s.catalog, &mut commit);
+    protect_board_companions(&s.catalog, cull, &mut commit);
     let changed = s.cull_flags(commit.marks(), "Commit review board")?;
     let Some(cull) = &mut s.cull_run else { return Err(bad("cull.boardCommit", "board closed")) };
     if let Some(board) = &mut cull.board {
@@ -684,7 +758,7 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     s.remember_cull_cursor(cursor, changed);
     let generation = s.library_generation();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "board closed"))?;
-    let mut result = board_state(cull, generation)?;
+    let mut result = board_state(cull, generation, &s.catalog)?;
     result["changed"] = json!(commit.marks().count());
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
@@ -718,6 +792,23 @@ fn board_row_plan(s: &mut Session, p: &Value) -> Result<lightcraft_cull::board::
     {
         return Err(bad(C, "a row frame is stale or was not presented in this window at decision quality"));
     }
+    let protected = cull.exposure_variation(&s.catalog, stop as usize);
+    let ticket = protected.then(|| cull.exposure_protection_ticket()).flatten();
+    if protected && (ticket.is_none() || p.get("protectionTicket").and_then(Value::as_str) != ticket.as_deref())
+        || !protected && p.get("protectionTicket").is_some_and(|v| !v.is_null())
+    {
+        return Err(bad(C, "the protected row belongs to a different presentation"));
+    }
+    if let Some(uncertain) = p.get("exposureProtectionUncertain")
+        && uncertain.as_bool() != Some(cull.exposure_protection_uncertain(&s.catalog, stop as usize))
+    {
+        return Err(bad(C, "the displayed exposure protection changed"));
+    }
+    if let Some(expected) = p.get("exposureVariation")
+        && expected.as_bool() != Some(protected)
+    {
+        return Err(bad(C, "the displayed exposure variation protection changed"));
+    }
     board.plan_visible_row(&cull.run, stop).ok_or_else(|| bad(C, "nothing in this visible row can be committed"))
 }
 
@@ -726,7 +817,7 @@ fn board_commit_row(s: &mut Session, p: &Value) -> Result<Value> {
     board_row_plan(s, p)?;
     s.end_interaction()?;
     let mut commit = board_row_plan(s, p)?;
-    protect_board_companions(&s.catalog, &mut commit);
+    protect_board_companions(&s.catalog, s.cull_run.as_ref().ok_or_else(|| bad(C, "board closed"))?, &mut commit);
     let cursor = s.cull_cursor();
     let changed = s.cull_flags(commit.marks(), "Commit review row")?;
     let generation = s.library_generation();
@@ -736,7 +827,7 @@ fn board_commit_row(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.remember_cull_cursor(cursor, changed);
     let cull = s.cull_run.as_mut().ok_or_else(|| bad(C, "board closed"))?;
-    let mut result = board_state(cull, generation)?;
+    let mut result = board_state(cull, generation, &s.catalog)?;
     result["changed"] = json!(commit.marks().count());
     result["leftAlone"] = json!(commit.left_alone);
     Ok(result)
@@ -843,17 +934,17 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(query "cull.scope","What to show",[],None,"{scope?,fromStart?:false}",has_run,scope),
         cmd!(query "cull.option","Cull options",[],None,"{autoAdvance?,landOnBest?,plain?,observedOnly?}",has_run,option),
-        cmd!(query "cull.board","Review board (legacy pages)",[],None,"{page?,rows?}",has_run,board),
+        cmd!(query "cull.board","Review board (legacy pages)",[],None,"{page?,rows?} -> legacyPresentationTicket when re-evaluated automatic trio needs current row authority",has_run,board),
         cmd!(query "cull.boardWindow","Continuous review board window",[],None,"{firstRow?,rows?:1..100,run?,libraryGeneration?} -> {firstRow,totalRows,window,run,libraryGeneration,rows}",has_run,board_window),
-        cmd!(query "cull.boardToggle","Toggle a board keep",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,|s,p|board_choose(s,p,false)),
-        cmd!(query "cull.boardKeepOnly","Keep this board photo",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,|s,p|board_choose(s,p,true)),
-        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,window?,requireDecisionQuality?} (continuous requires run, generation, window)",has_run,board_seen),
+        cmd!(query "cull.boardToggle","Toggle a board keep",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?,legacyPresentationTicket?} (continuous requires run, generation, window; re-evaluated legacy row requires current ticket)",has_run,|s,p|board_choose(s,p,false)),
+        cmd!(query "cull.boardKeepOnly","Keep this board photo",[],None,"{photo,run?,libraryGeneration?,window?,requireDecisionQuality?,legacyPresentationTicket?} (continuous requires run, generation, window; re-evaluated legacy row requires current ticket)",has_run,|s,p|board_choose(s,p,true)),
+        cmd!(query "cull.boardSeen","Seen board row",[],None,"{stop,frames,run?,libraryGeneration?,window?,requireDecisionQuality?,legacyPresentationTicket?} (continuous requires run, generation, window; re-evaluated legacy row requires current ticket)",has_run,board_seen),
         cmd!(
             "cull.boardCommit",
             "Commit review board",
             [],
             None,
-            "{rows:[{stop,keep}],run?,libraryGeneration?,requireDecisionQuality?:false}",
+            "{rows:[{stop,keep}],run?,libraryGeneration?,requireDecisionQuality?:false,legacyPresentationTicket?} (re-evaluated legacy row requires current ticket)",
             has_run,
             board_commit
         ),
