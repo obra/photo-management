@@ -87,14 +87,15 @@ fn workspace_switcher_actual_geometry_and_accesskit() {
             assert!(crate::control::widget_rect(&h.app, id).is_none(), "retired global duplicate {id}");
         }
         assert!(crate::control::widget_rect(&h.app, "field:search").is_some());
-        if width >= 1200.0 {
+        let quiet = crate::panels::topbar::library_reference(&h.app, &h.view.ctx);
+        if quiet {
             assert!(crate::control::widget_rect(&h.app, "icon:filter").is_none());
             review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:libraryControls"}));
         }
         for id in ["icon:filter", "icon:sidebar"] {
             assert!(crate::control::widget_rect(&h.app, id).is_some(), "essential {id} remains reachable");
         }
-        if width >= 1200.0 {
+        if quiet {
             review_source_action(&mut h, "ui.clickWidget", json!({"id":"workspace:actions"}));
             review_source_action(&mut h, "ui.clickWidget", json!({"id":"shell-action:hide-library-controls"}));
         }

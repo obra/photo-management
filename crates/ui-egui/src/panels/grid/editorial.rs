@@ -17,17 +17,25 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
     let wide = ui.ctx().content_rect().width() >= crate::panels::topbar::LIBRARY_REFERENCE_MIN_WIDTH;
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), if wide { 114.0 } else { 94.0 }), Sense::hover());
+    let quiet = crate::panels::topbar::library_reference(app, ui.ctx());
+    // Keep the collection header's vertical allocation continuous across
+    // the typography breakpoint. Compact widths still use smaller type.
+    let tall = wide || quiet;
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), if tall { 114.0 } else { 94.0 }), Sense::hover());
     let p = ShellPalette::current(ui.ctx());
     let inset = gallery_inset(ui.ctx(), false);
     ui.painter().rect_filled(hr, 0.0, p.background);
     let x = hr.left() + inset;
-    let controls = wide && hr.width() >= crate::panels::topbar::LIBRARY_BODY_CONTROLS_MIN_WIDTH;
+    let full_controls = wide && hr.width() >= crate::panels::topbar::LIBRARY_BODY_CONTROLS_MIN_WIDTH;
+    let controls = full_controls || quiet;
     let edge = hr.right() - inset;
-    let y = hr.top() + if wide { 63.0 } else { 48.0 };
-    let review = Rect::from_min_size(pos2(edge - 204.0, y), vec2(204.0, 36.0));
-    let filters = Rect::from_min_size(pos2(review.left() - 114.0, y), vec2(104.0, 36.0));
-    let scope = Rect::from_min_size(pos2(filters.left() - 146.0, y), vec2(136.0, 36.0));
+    let y = hr.top() + if tall { 63.0 } else { 48.0 };
+    // The compact set uses the same semantic buttons and their real input
+    // owners. Filter fits as an icon; the two scope/review labels stay.
+    let (scope_w, filter_w, review_w) = if full_controls { (136.0, 104.0, 204.0) } else { (136.0, 36.0, 160.0) };
+    let review = Rect::from_min_size(pos2(edge - review_w, y), vec2(review_w, 36.0));
+    let filters = Rect::from_min_size(pos2(review.left() - 10.0 - filter_w, y), vec2(filter_w, 36.0));
+    let scope = Rect::from_min_size(pos2(filters.left() - 10.0 - scope_w, y), vec2(scope_w, 36.0));
     // Keep exact date navigation reachable, but let it sit above the action row
     // at wide sizes instead of competing for the collection title.
     let jump = Rect::from_min_size(pos2(edge - jump_width, hr.top() + 18.0), vec2(jump_width, 28.0));
@@ -36,12 +44,12 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     let room = (right - x).max(0.0);
     let full = crate::i18n::source_title(&app.session);
     let collection = if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) { "COLLECTION" } else { "LIBRARY" };
-    let eyebrow_y = hr.top() + if wide { 18.0 } else { 8.0 };
+    let eyebrow_y = hr.top() + if tall { 18.0 } else { 8.0 };
     ui.painter().text(pos2(x, eyebrow_y), Align2::LEFT_TOP, crate::i18n::tr(collection), Tokens::get(ui.ctx()).semibold(10.0), p.muted);
     let font = editorial_font(if wide { 49.0 } else { 39.0 });
     let title = widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), p.text).size().x);
     let title_rect = ui.painter().with_clip_rect(hr.intersect(ui.clip_rect())).text(
-        pos2(x, hr.top() + if wide { 32.0 } else { 20.0 }),
+        pos2(x, hr.top() + if tall { 32.0 } else { 20.0 }),
         Align2::LEFT_TOP,
         &title,
         font,
@@ -110,7 +118,7 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
         let scope_response = scope_ui.put(scope, egui::Button::new("").frame(false)).on_hover_text(translated);
         scope_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, scope_response.enabled(), translated));
         widgets::screen_reader_name(ui.ctx(), scope_response.id, translated);
-        paint_header_action(&scope_ui, scope, &scope_response, translated, Icon::ChevronDown);
+        paint_header_action(&scope_ui, scope, &scope_response, translated, Icon::ChevronDown, false);
         widgets::register_response("grid:scope", scope, &scope_response);
         let mut command = None;
         egui::Popup::menu(&scope_response).show(|ui| {
@@ -144,31 +152,39 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
 
 fn header_button(app: &LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, label: &str, icon: Icon) -> host::HostOutput {
     let translated = crate::i18n::tr(label);
+    let compact_filter = id == "grid:filters" && rect.width() <= 36.0;
+    let filtering = compact_filter && (app.ui.filter_bar || app.session.filter != Default::default() || app.session.narrow.is_some());
     let response = host::target(
         ui,
         ("library-header", app.session.library_generation(), app.ui.workstation_revision, id),
         rect,
-        host::Target::new(translated).tooltip(translated),
+        host::Target::new(translated).tooltip(translated).selected(compact_filter && app.ui.filter_bar),
     );
-    paint_header_action(ui, rect, &response.response, translated, icon);
+    paint_header_action(ui, rect, &response.response, translated, icon, filtering);
     widgets::register_response(id, rect, &response);
     response
 }
 
 /// One painted face for all three real Library actions. The accessible name,
 /// input owner and command remain the caller's existing response.
-fn paint_header_action(ui: &egui::Ui, rect: Rect, response: &egui::Response, translated: &str, icon: Icon) {
+fn paint_header_action(ui: &egui::Ui, rect: Rect, response: &egui::Response, translated: &str, icon: Icon, active: bool) {
     let palette = ShellPalette::current(ui.ctx());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let fill = if response.is_pointer_button_down_on() {
         palette.pressed
     } else if response.hovered() {
         palette.hover
+    } else if active {
+        palette.selected
     } else {
         palette.field
     };
     painter.rect_filled(rect, 5.0, fill);
     painter.rect_stroke(rect, 5.0, Stroke::new(1.0, if response.has_focus() { palette.focus } else { palette.divider }), StrokeKind::Inside);
+    if rect.width() <= 36.0 {
+        icons::paint(&painter, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, if active { palette.active } else { palette.text });
+        return;
+    }
     let font = Tokens::role(ui, TypeRole::Label);
     let width = |s: &str| painter.layout_no_wrap(s.to_owned(), font.clone(), palette.text).size().x;
     // Give long translations the full text area before falling back to
