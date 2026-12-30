@@ -685,3 +685,80 @@ fn first_review_from_a_painted_selection_stages_it_and_compatible_resume_keeps_t
     assert_review_context(&mut h, &context);
     assert!(physical_marks(&h) == marks, "Review changed exact physical marks");
 }
+
+// Authored compact contact sheet with multiple real collapsed groups. The
+// first post-key geometry sample must show the current logical card, not an
+// offscreen new selection while the previous animated glide catches up.
+#[test]
+fn keyboard_active_follow_reveals_collapsed_cards_without_disabling_other_motion() {
+    use lightcraft_catalog::Flag;
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("keyboard-active-follow-snap", 26, [640, 480]);
+    let app = lib.app();
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    let mut physical: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).collect();
+    physical.sort_unstable();
+    for ids in physical[..20].as_chunks::<2>().0 {
+        h.app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":true})).unwrap();
+    }
+    h.app.run("photo.flag", json!({"id":physical[1],"flag":"pick"})).unwrap();
+    h.app.run("photo.rate", json!({"id":physical[2],"rating":3})).unwrap();
+    h.app.run("photo.flag", json!({"id":physical[3],"flag":"reject"})).unwrap();
+    assert_eq!(h.app.session.catalog.photo(physical[1]).unwrap().flag, Flag::Pick);
+    h.app.run("view.reduceMotion", json!({"on":false})).unwrap();
+    h.app.run("view.theme", json!({"theme":"paper"})).unwrap();
+    h.app.run("view.photoGrid", json!({})).unwrap();
+    h.app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+    h.app.ui.thumb_size = 330.0;
+    let visible = h.app.session.visible_cloned();
+    assert_eq!(visible.len(), 16);
+    assert_eq!(visible[0], physical[0]);
+    h.app.run("library.select", json!({"ids":[visible[0]],"active":visible[0]})).unwrap();
+    assert!(h.settle(SETTLE));
+    let marks = physical_marks(&h);
+    assert!(viewport_card(&h, visible[0]).is_some());
+    // No settle between navigation keys. ui.widgets is the same actual
+    // first available geometry observation as the packaged paired gate.
+    for &expected in visible.iter().skip(1) {
+        assert_eq!(h.request("ui.key", json!({"key":"Right"}), T)["ok"], true);
+        assert_eq!(h.request("ui.inspect", json!({}), T)["ok"], true);
+        assert_eq!(h.request("ui.widgets", json!({"filter":"thumb:"}), T)["ok"], true);
+        assert_eq!(h.app.session.selection.active, Some(expected));
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[expected]);
+        let viewport = widget(&h, "grid:scroll").expect("real grid viewport");
+        let card = widget(&h, &format!("thumb:{}", expected.0)).expect("actual selected card");
+        assert!(viewport.expand(1.0).contains_rect(card), "active {expected:?} is clipped during fast browsing: {card:?} in {viewport:?}");
+        assert!(crate::control::widget_target_visible(
+            &h.view.ctx,
+            crate::control::widget_hit(&h.app, &format!("thumb:{}", expected.0)),
+            card.center()
+        ));
+    }
+    assert_eq!(physical_marks(&h), marks);
+    // Explicit manual scrolling must still own the viewport. The previous
+    // one-shot keyboard reveal must not follow the selection again.
+    assert!(h.settle(SETTLE));
+    let bottom = h.app.grid_scroll.unwrap();
+    let center = widget(&h, "grid:scroll").unwrap().center();
+    review_input(&mut h, "ui.move", json!({"x":center.x,"y":center.y}));
+    review_input(&mut h, "ui.scroll", json!({"dy":2000.0,"source":"trackpad"}));
+    assert!(h.app.grid_scroll.unwrap() < bottom - 100.0);
+    let manual = h.app.grid_scroll;
+    for _ in 0..8 {
+        h.step();
+    }
+    assert_eq!(h.app.grid_scroll, manual);
+    assert_eq!(h.app.session.selection.active, visible.last().copied());
+    assert!(viewport_card(&h, *visible.last().unwrap()).is_none());
+    assert_eq!(physical_marks(&h), marks);
+    // The global animation setting is not modified. An independent
+    // command-driven selection remains the ordinary glide path.
+    assert!(!h.app.reduce_motion());
+    assert!(h.view.ctx.global_style().scroll_animation.duration.max > 0.0);
+    h.app.run("library.select", json!({"ids":[visible[0]],"active":visible[0]})).unwrap();
+    assert!(h.settle(SETTLE));
+    let near = h.app.grid_scroll.unwrap();
+    h.app.run("library.select", json!({"ids":[visible[visible.len()-2]],"active":visible[visible.len()-2]})).unwrap();
+    h.step();
+    assert!(h.app.grid_scroll.unwrap() <= near + 100.0, "an ordinary source command should not borrow the keyboard snap");
+    assert_eq!(physical_marks(&h), marks);
+}

@@ -1082,7 +1082,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let rotate_fires = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
-        fire_command(app, ctx, &f, rotate_fires);
+        fire_input_command(app, ctx, &f, rotate_fires);
     }
 }
 
@@ -1137,7 +1137,7 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let rotate_fires = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
-        fire_command(app, ctx, &f, rotate_fires);
+        fire_input_command(app, ctx, &f, rotate_fires);
     }
     ctx.request_repaint();
 }
@@ -1308,7 +1308,9 @@ fn pressed_in(
         // on with the next photo) or `side_buttons_ignored`
         if !side_buttons_ignored && !i.pointer.any_down() {
             for button in &app.side_button_presses {
-                fire.push(if *button == egui::PointerButton::Extra1 { "library.previous" } else { "library.next" }.to_string());
+                // Retain input provenance: a mouse side-button uses the
+                // normal scroll-to-active path, not the keyboard-only reveal.
+                fire.push(if *button == egui::PointerButton::Extra1 { "pointer:library.previous" } else { "pointer:library.next" }.to_string());
             }
         }
         h_press = matches(i, Modifiers::NONE, Key::H) && !native("H") && !taken.contains(&(Modifiers::NONE, Key::H));
@@ -1426,6 +1428,31 @@ fn fire_alias(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: se
     {
         // an export that can't start (e.g. no folder), or a panel a locked workspace keeps, says why instead of doing nothing
         app.toast_error(ctx, e);
+    }
+}
+
+/// Only an actually dispatched discrete keyboard navigation that changes
+/// the active card may request the immediate grid-only reveal. A command
+/// invocation, mouse side-button or a rating/auto-advance does not acquire it.
+fn fire_input_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) {
+    if let Some(id) = f.strip_prefix("pointer:") {
+        fire_command(app, ctx, id, rotate_fires);
+        return;
+    }
+    let navigation = library_grid(app)
+        && !app.ui.fullscreen
+        && (matches!(f, "library.next" | "library.previous" | "library.up" | "library.down" | "grid:first" | "grid:last")
+            || f.starts_with("grid:extend:"));
+    let before = navigation.then(|| (app.ui.view, app.session.library_generation(), app.ui.workstation_revision, app.session.selection.active));
+    fire_command(app, ctx, f, rotate_fires);
+    if let Some((view, library, revision, active)) = before
+        && app.ui.view == view
+        && !app.ui.fullscreen
+        && app.session.library_generation() == library
+        && app.ui.workstation_revision == revision
+        && app.session.selection.active != active
+    {
+        crate::panels::grid::queue_keyboard_reveal(app, ctx);
     }
 }
 

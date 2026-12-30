@@ -344,6 +344,7 @@ pub(crate) fn anchor_unavailable(app: &mut LightcraftApp) {
 pub(crate) fn reconcile(app: &mut LightcraftApp) {
     let blocked = !unobstructed(app);
     app.caches.grid.reconcile_date_jump(&app.session, app.ui.view, app.ui.workstation_revision, blocked);
+    app.caches.grid.reconcile_keyboard_reveal(&app.session, app.ui.view, app.ui.workstation_revision, blocked || app.ui.fullscreen);
     let state = &mut app.contact_sheet;
     if state.pending.as_ref().is_some_and(|p| p.exact_destination && (p.view != app.ui.view || p.revision != app.ui.workstation_revision)) {
         state.pending = None;
