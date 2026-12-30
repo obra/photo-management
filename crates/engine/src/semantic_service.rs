@@ -28,6 +28,10 @@ use std::{
 ))]
 mod provider;
 
+// Isolated host/mount research; ordinary application builds have no observer.
+#[cfg(test)]
+pub(crate) mod mount_authority;
+
 const MAX_PHYSICAL: usize = 2048;
 const MAX_ROWS: usize = 512;
 const MAX_PILOT_EXPOSURES: usize = 8;
@@ -45,6 +49,42 @@ pub(crate) struct WitnessInputs {
     pub reads_epoch: u64,
     pub presence: PresenceWitness,
 }
+
+/// Exact identity of a retained canonical preview and its actual ordinary
+/// survey pair. This says NOTHING about the present original or its mount.
+/// In particular, an absent/offline original does not turn this historical
+/// display into an available original, editing source, or live Witness.
+pub(crate) struct RetainedPreviewWitness {
+    pub member: PhotoId,
+    pub recipe: Hash128,
+    pub pack: Arc<PackStore>,
+    pub store: Arc<Store>,
+    pub resident: ResidentWitness,
+    pub entry: Arc<Entry>,
+    pub reads_epoch: u64,
+}
+
+impl RetainedPreviewWitness {
+    fn same(&self, other: &Self) -> bool {
+        self.member == other.member
+            && self.recipe == other.recipe
+            && Arc::ptr_eq(&self.pack, &other.pack)
+            && Arc::ptr_eq(&self.store, &other.store)
+            && self.resident.same(&other.resident)
+            && Arc::ptr_eq(&self.entry, &other.entry)
+            && self.reads_epoch == other.reads_epoch
+            && self.resident.is_current(&self.pack)
+            && self.store.get(self.member, self.recipe).is_some_and(|current| Arc::ptr_eq(&self.entry, &current))
+            && self.store.semantic_epoch() == Some(self.reads_epoch)
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "local-semantic-pilot",
+    any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod retained_preview_search;
 
 /// Exact, ephemeral resource/location/Entry/availability identity. Never
 /// serialized, synthesized from matching dimensions, or compared via digest.
