@@ -29,6 +29,13 @@ class AuthoredProbeTests(unittest.TestCase):
   self.assertEqual(native_diagnostics('semantic_authored_phase /private/path','failed')['failure_class'],'diagnostics_invalid')
   self.assertEqual(native_diagnostics('', 'rss_cap')['failure_class'],'supervisor_rss_cap')
 
+ def test_async_owner_requires_distinct_joined_worker_record(self):
+  row=dict(good(),preview_only=True,original_availability_verified=False,worker_joined=True)
+  marker='semantic_retained_preview_worker_probe '
+  self.assertEqual(parse_native(marker+json.dumps(row),retained_worker=True),row)
+  with self.assertRaises(ValueError):parse_native(marker+json.dumps(dict(row,worker_joined=False)),retained_worker=True)
+  with self.assertRaises(ValueError):parse_native(marker+json.dumps(row),retained_preview=True)
+
  def test_retained_preview_marker_never_asserts_current_original(self):
   row=dict(good(),preview_only=True,original_availability_verified=False)
   marker='semantic_retained_preview_probe '

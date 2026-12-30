@@ -125,6 +125,8 @@ mod preset_favorites;
 mod preset_groups;
 mod preset_import;
 mod preview_limit;
+#[cfg(feature = "local-semantic-preview")]
+mod preview_search;
 mod print;
 mod profile_menu;
 mod profiles_layout;

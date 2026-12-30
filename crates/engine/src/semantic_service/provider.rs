@@ -25,7 +25,7 @@ const QUALIFIED_COMMIT: &str = "aefbfaf9f6377fb0c1865b5d76f4e2bbb3d328d1";
 const QUALIFICATION_RUN: u64 = 52372659213;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refusal {
+pub(super) enum Refusal {
     Consent,
     Unqualified,
     Memory,
@@ -43,6 +43,28 @@ struct InstalledFiles {
 pub(super) struct ApprovedInstalledSource {
     files: InstalledFiles,
     reviewed: ReviewedInstall,
+}
+
+impl ApprovedInstalledSource {
+    pub(super) fn load_tower(&self, kind: lightcraft_semantic::Tower) -> lightcraft_semantic::Result<lightcraft_semantic::QualificationTower> {
+        let budget = memory_admission(
+            crate::memory::total_ram().map(|n| n as u64),
+            crate::memory::available_ram(),
+            crate::memory::budget() as u64,
+            cfg!(target_os = "linux"),
+        )
+        .map_err(|_| lightcraft_semantic::Error::Memory)?;
+        lightcraft_semantic::QualificationTower::load_from_opened_file(
+            self.files.weights.try_clone()?,
+            self.reviewed.descriptor.revision,
+            kind,
+            budget,
+        )
+    }
+
+    pub(super) fn prepare_query(&self, query: &str) -> lightcraft_semantic::Result<lightcraft_semantic::PreparedTokens> {
+        lightcraft_semantic::QualificationTokenizer::from_approved_json(&self.files.tokenizer, self.reviewed.descriptor.revision)?.prepare(query)
+    }
 }
 
 fn reviewed_identity(review: &ReviewedInstall) -> bool {
@@ -177,7 +199,7 @@ fn authorize(
 /// The current product path has no authoritative asset source. No callback,
 /// path or externally supplied receipt can be passed through this boundary.
 /// The optional model crate remains qualification-only.
-fn request_explicit_source(consent: bool) -> Result<ApprovedInstalledSource, Refusal> {
+pub(super) fn request_explicit_source(consent: bool) -> Result<ApprovedInstalledSource, Refusal> {
     authorize(
         consent,
         REVIEWED,

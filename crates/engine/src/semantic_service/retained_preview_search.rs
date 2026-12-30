@@ -1,9 +1,15 @@
 //! Explicit preview-only proof on supported native runtimes. The whole
 //! synchronous test owns an immutable Session borrow; no event loop may
 //! restore a selection during it. Not an asynchronous UI worker or installer.
-use super::{MAX_PILOT_EXPOSURES, MAX_QUERY_BYTES, ModelSpace, RankedHit, Refusal, RetainedPreviewWitness, Scope, Session};
+#[cfg(test)]
+use super::{MAX_PILOT_EXPOSURES, MAX_QUERY_BYTES, ModelSpace, RankedHit, Scope, Session};
+use super::{Refusal, RetainedPreviewWitness};
+#[cfg(test)]
 use lightcraft_catalog::PhotoId;
-use lightcraft_semantic::{DIM, PreparedImage};
+#[cfg(test)]
+use lightcraft_semantic::DIM;
+use lightcraft_semantic::PreparedImage;
+#[cfg(test)]
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, Ordering},
@@ -12,6 +18,7 @@ use std::{
 
 pub(crate) const DISPLAY_SCOPE: &str = "Retained previews only — original availability not verified";
 
+#[cfg(test)]
 pub(crate) struct PreviewResult {
     pub(crate) eligible: usize,
     pub(crate) hits: Vec<(PhotoId, f64)>,
@@ -24,6 +31,7 @@ pub(super) struct PreviewInput {
     pub(super) size: [usize; 2],
 }
 
+#[cfg(test)]
 struct Request<'a> {
     session: &'a Session,
     scope: Scope,
@@ -32,6 +40,7 @@ struct Request<'a> {
     cancelled: &'a AtomicBool,
 }
 
+#[cfg(test)]
 impl<'a> Request<'a> {
     fn new(session: &'a Session, consent: bool, query: &str, cancelled: &'a AtomicBool) -> Result<Self, Refusal> {
         if !consent || cancelled.load(Ordering::Acquire) {
@@ -72,25 +81,33 @@ impl<'a> Request<'a> {
 
     fn prepared(&self, witness: &RetainedPreviewWitness) -> Result<PreviewInput, Refusal> {
         self.current()?;
-        let kept = witness.pack.read_exact_resident(&witness.resident).ok_or(Refusal::NoWitness)?;
-        let (w, h) = (kept.width as usize, kept.height as usize);
-        if lightcraft_preview::jpeg_dims(kept.bytes()) != Some((w, h)) || w.checked_mul(h).is_none() {
-            return Err(Refusal::NoWitness);
-        }
-        let decoded = lightcraft_preview::decode_jpeg(kept.bytes()).ok_or(Refusal::NoWitness)?;
-        if decoded.width != w || decoded.height != h || decoded.data.len() != w * h || decoded.data.iter().any(|p| p[3] != 255) {
-            return Err(Refusal::NoWitness);
-        }
-        let rgb: Vec<_> = decoded.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        let image = PreparedImage::from_rgb(w, h, &rgb).map_err(|_| Refusal::NoWitness)?;
+        let preview = prepare_retained(witness)?;
         self.current()?;
-        Ok(PreviewInput { image, rgb, size: [w, h] })
+        Ok(preview)
     }
+}
+
+/// Same qualified exact retained-pixel preparation, reusable by the
+/// worker without a Session or original path.
+pub(super) fn prepare_retained(witness: &RetainedPreviewWitness) -> Result<PreviewInput, Refusal> {
+    let kept = witness.pack.read_exact_resident(&witness.resident).ok_or(Refusal::NoWitness)?;
+    let (w, h) = (kept.width as usize, kept.height as usize);
+    if lightcraft_preview::jpeg_dims(kept.bytes()) != Some((w, h)) || w.checked_mul(h).is_none() {
+        return Err(Refusal::NoWitness);
+    }
+    let decoded = lightcraft_preview::decode_jpeg(kept.bytes()).ok_or(Refusal::NoWitness)?;
+    if decoded.width != w || decoded.height != h || decoded.data.len() != w * h || decoded.data.iter().any(|p| p[3] != 255) {
+        return Err(Refusal::NoWitness);
+    }
+    let rgb: Vec<_> = decoded.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let image = PreparedImage::from_rgb(w, h, &rgb).map_err(|_| Refusal::NoWitness)?;
+    Ok(PreviewInput { image, rgb, size: [w, h] })
 }
 
 /// Trait private to this test-only pilot. Qualification source cannot mint
 /// product installation authority. Image model is loaded once, then retired
 /// before the text model; callbacks check cancellation between rows.
+#[cfg(test)]
 pub(super) trait PreviewMath {
     fn image(&mut self, member: PhotoId, image: &PreviewInput) -> Result<[f32; DIM], Refusal>;
     fn text(&mut self, query: &str) -> Result<[f32; DIM], Refusal>;
@@ -99,6 +116,7 @@ pub(super) trait PreviewMath {
 /// One explicit computation, no Session mutation, no automatic survey,
 /// no presence probe, no original access. Returned ids label historical
 /// preview hits only, never imply the originals are online or editable.
+#[cfg(test)]
 pub(super) fn rank_previews(
     session: &Session,
     consent: bool,
@@ -124,6 +142,7 @@ pub(super) fn rank_previews(
     Ok(PreviewResult { eligible: request.rows.len(), hits: hits.into_iter().map(|h| (h.member, h.score)).collect(), display_scope: DISPLAY_SCOPE })
 }
 
+#[cfg(test)]
 pub(crate) fn model_free_lifecycle(session: &Session, members: [PhotoId; 2]) -> Result<(), String> {
     struct Toy<'a> {
         first: PhotoId,

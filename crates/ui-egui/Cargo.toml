@@ -9,6 +9,9 @@ description = "LightCraft egui frontend (Lightroom-style UI); swappable — noth
 [lints]
 workspace = true
 
+[features]
+local-semantic-preview = ["lightcraft-engine/local-semantic-pilot"]
+
 [dependencies]
 craft = { workspace = true }
 chrono = { workspace = true }

@@ -1376,6 +1376,23 @@ mod tests {
         any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
     ))]
     #[test]
+    fn semantic_retained_preview_worker_owner_lifecycle() -> Result<(), String> {
+        let dir = crate::tests_xmp::temp_dir("semantic-retained-preview-worker");
+        let result = (|| {
+            let (mut s, members) = retained_preview_fixture(&dir)?;
+            crate::semantic_service::preview_worker::tests::actual_retained_worker_lifecycle(&mut s, members)?;
+            assert_eq!(s.survey.decoded, 2);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
+        result
+    }
+
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
     #[ignore = "explicit supervised pinned-model retained-preview-only test"]
     fn semantic_authored_retained_preview_real_retrieval() -> Result<(), String> {
         let source = crate::semantic_service::authored_probe::ResearchSource::open_from_supervised_stage()?;
@@ -1384,6 +1401,28 @@ mod tests {
             crate::semantic_service::authored_probe::authored_phase("retained_fixture");
             let (s, members) = retained_preview_fixture(&dir)?;
             s.semantic_test_retained_preview_retrieval(members, source)?;
+            assert_eq!(s.survey.decoded, 2);
+            assert!(members.iter().all(|&id| s.semantic_witness(id).is_none()));
+            assert!(!lightcraft_semantic::production_available());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir).map_err(|_| "fixture cleanup refused")?;
+        result
+    }
+
+    #[cfg(all(
+        feature = "local-semantic-pilot",
+        any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+    ))]
+    #[test]
+    #[ignore = "explicit supervised pinned-model asynchronous retained worker proof"]
+    fn semantic_authored_retained_preview_worker_real_retrieval() -> Result<(), String> {
+        let source = crate::semantic_service::authored_probe::ResearchSource::open_from_supervised_stage()?;
+        let dir = crate::tests_xmp::temp_dir("semantic-authored-retained-worker-real");
+        let result = (|| {
+            crate::semantic_service::authored_probe::authored_phase("retained_fixture");
+            let (mut s, members) = retained_preview_fixture(&dir)?;
+            crate::semantic_service::preview_worker::tests::actual_retained_worker_model(&mut s, members, source)?;
             assert_eq!(s.survey.decoded, 2);
             assert!(members.iter().all(|&id| s.semantic_witness(id).is_none()));
             assert!(!lightcraft_semantic::production_available());

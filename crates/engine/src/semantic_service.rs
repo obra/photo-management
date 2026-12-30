@@ -80,7 +80,11 @@ impl RetainedPreviewWitness {
 }
 
 #[cfg(all(
-    test,
+    feature = "local-semantic-pilot",
+    any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub(crate) mod preview_worker;
+#[cfg(all(
     feature = "local-semantic-pilot",
     any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
 ))]
@@ -641,6 +645,11 @@ struct RowJob {
 /// permit and complete direct-public-field scope ABA guards remain blockers.
 impl Session {
     pub(crate) fn semantic_withdraw(&mut self) {
+        #[cfg(all(
+            feature = "local-semantic-pilot",
+            any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
+        ))]
+        self.preview_owner.withdraw();
         self.semantic.withdraw();
     }
 

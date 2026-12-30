@@ -206,6 +206,10 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 /// A dialog that only shows something: one Close, nothing to confirm or cancel. (Synchronize
 /// Folder is one when its folder turned out up to date.)
 pub(super) fn only_shows(dlg: &Dialog) -> bool {
+    #[cfg(feature = "local-semantic-preview")]
+    if matches!(dlg, Dialog::SemanticPreview) {
+        return true;
+    }
     matches!(
         dlg,
         Dialog::Archive

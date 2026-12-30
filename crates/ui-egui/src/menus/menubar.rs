@@ -299,6 +299,8 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.autoAdvance",
             "dialog.cull",
             "library.findSimilar",
+            #[cfg(feature = "local-semantic-preview")]
+            "dialog.semanticPreview",
             "---",
             "photo.rotateLeft",
             "photo.rotateRight",

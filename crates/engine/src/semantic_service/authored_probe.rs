@@ -202,7 +202,7 @@ impl ResearchSource {
         Ok(Self { math: ResearchMath::AnonymousStageCopy { weights, tokenizer, copy_ms }, output })
     }
 
-    fn load_tower(&self, tower: Tower, budget: u64) -> lightcraft_semantic::Result<QualificationTower> {
+    pub(super) fn load_tower(&self, tower: Tower, budget: u64) -> lightcraft_semantic::Result<QualificationTower> {
         match &self.math {
             ResearchMath::Linked { weights, .. } => {
                 QualificationTower::load_from_opened_file(weights.try_clone()?, DESCRIPTOR.revision, tower, budget)
@@ -216,7 +216,7 @@ impl ResearchSource {
         }
     }
 
-    fn prepare_query(&self, query: &str) -> lightcraft_semantic::Result<PreparedTokens> {
+    pub(super) fn prepare_query(&self, query: &str) -> lightcraft_semantic::Result<PreparedTokens> {
         let tokenizer = match &self.math {
             ResearchMath::Linked { tokenizer, .. } => QualificationTokenizer::from_approved_json(tokenizer, DESCRIPTOR.revision)?,
             #[cfg(all(feature = "local-semantic-anonymous-install-qualification", target_os = "linux", target_arch = "x86_64"))]
@@ -240,7 +240,7 @@ impl ResearchSource {
         }
     }
 
-    fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn write_private(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let mut f = File::from(
             openat(&self.output, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)
                 .map_err(|_| "research fixture output refused")?,
