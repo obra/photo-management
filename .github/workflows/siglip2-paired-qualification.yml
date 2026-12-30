@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: siglip2-paired-qualification
+  group: siglip2-selected-preview-ui-worker-qualification
   cancel-in-progress: false
 
 jobs:
