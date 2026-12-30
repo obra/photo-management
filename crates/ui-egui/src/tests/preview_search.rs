@@ -71,7 +71,23 @@ fn authored_offline_modal()->(tempfile::TempDir,[std::path::PathBuf;2],Vec<light
  session.execute("photo.rate",&json!({"ids":[ids[0].0],"rating":4})).unwrap();
  session.execute("photo.flag",&json!({"ids":[ids[1].0],"flag":"pick"})).unwrap();
  phase("fixture_scan");
- session.execute("reads.scan",&json!({"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>(),"wait":true})).unwrap();
+ // Match the real retained-preview worker fixture: a normal archive
+ // scan may keep only Thumb for already-marked Rest photos. Explicitly
+ // prioritize these two authored exposures before the scan is dispatched,
+ // retaining their actual Cull+Reads pair without changing either mark.
+ session.execute("reads.scan",&json!({"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>(),"wait":false})).unwrap();
+ session.survey_prioritize(&ids,&[]);
+ let scan_start=std::time::Instant::now();
+ while session.survey_pump(false){
+  assert!(scan_start.elapsed()<std::time::Duration::from_secs(60),"authored retained survey did not finish");
+  std::thread::sleep(std::time::Duration::from_millis(2));
+ }
+ session.set_async_views(false);
+ session.visible();
+ session.selection=lightcraft_engine::Selection::new(ids.clone(),Some(ids[0]));
+ assert_eq!(session.selected_preview_coverage().unwrap(),(2,2),"both actual retained pairs before detaching originals");
+ assert_eq!(session.catalog.photo(ids[0]).unwrap().rating,4);
+ assert_eq!(session.catalog.photo(ids[1]).unwrap().flag,lightcraft_catalog::Flag::Pick);
  phase("fixture_detach");
  for path in &paths{std::fs::rename(path,path.with_extension("offline")).unwrap();session.media.availability.invalidate(path.to_str().unwrap());assert!(session.media.availability.is_offline(path.to_str().unwrap()));}
  phase("fixture_visible");
