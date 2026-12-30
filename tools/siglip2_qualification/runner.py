@@ -53,6 +53,9 @@ def host_check(work,plat,floor=3*GIB):
  else:
   total=int(subprocess.check_output(['sysctl','-n','hw.memsize'],text=True))
   if total<6*GIB:raise ValueError('Mac physical memory headroom')
+def open_private_output(path):
+ # Explicit rather than inheriting per-step runner umask; no named retry.
+ return os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb')
 def fetch(work,plat):
  host_check(work,plat,5*GIB)
  src=work/'source';src.mkdir(mode=0o700)
@@ -72,7 +75,7 @@ def fetch(work,plat):
    length=response.headers.get('Content-Length')
    remaining=min(cap,1_650_000_000-total)
    if length is not None and not 0<int(length)<=remaining:raise FetchRefusal('declared_file_size_bound')
-   with p.open('xb') as f:count=copy_bounded(response,f,remaining,guard)
+   with open_private_output(p) as f:count=copy_bounded(response,f,remaining,guard)
    total+=count
    print('fetch completed file',name,count,flush=True)
  return {'source_revision':REVISION,'sizes_bytes':{p.name:p.stat().st_size for p in src.iterdir()},'total_bytes':total}

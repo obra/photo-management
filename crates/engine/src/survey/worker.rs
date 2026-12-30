@@ -90,6 +90,10 @@ fn file_stamp(path: &str) -> Option<(u64, Option<i64>)> {
 
 fn decode_file(path: &str, edge: usize) -> Option<Rgba8> {
     let mut file = crate::read_file::open_regular(path).ok()?;
+    decode_opened_jpeg(&mut file, edge)
+}
+
+fn decode_opened_jpeg(file: &mut std::fs::File, edge: usize) -> Option<Rgba8> {
     let len = file.metadata().ok()?.len();
     if len > MAX_JPEG_BYTES {
         return None;
@@ -300,7 +304,11 @@ fn prepare_aesthetic(job: &mut Job, cull: &Rgba8, source: Source, quality: Quali
     Some(interest.prepare(cull, source, canonical_quality, evidence))
 }
 
-pub(super) fn run(mut job: Job) -> Result<Product, String> {
+pub(super) fn run(job: Job) -> Result<Product, String> {
+    run_with_chooser(job, choose_image)
+}
+
+fn run_with_chooser(mut job: Job, choose: impl FnOnce(&mut Job) -> Result<(Rgba8, Source, bool), String>) -> Result<Product, String> {
     crate::memory::in_background(|| {
         if job.retired.load(Ordering::Acquire) {
             return Err("survey library closed".into());
@@ -329,7 +337,7 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
             }
         }
         let mut unavailable = None;
-        let (image, source, decoded) = match choose_image(&mut job) {
+        let (image, source, decoded) = match choose(&mut job) {
             Ok(p) => p,
             Err(e) => {
                 let kept = job.pack.as_ref().and_then(|pack| {
@@ -468,6 +476,69 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
     })
 }
 
+// Narrow authored proof only. Normal survey jobs always use choose_image;
+// this test adapter cannot be called by Session, an installed provider, or UI.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+use crate::semantic_service::mount_authority::rooted_jpeg::{FixtureHost, RootedJpeg};
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) struct RootedFixturePair {
+    source: RootedJpeg,
+    product: Product,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl RootedFixturePair {
+    fn consume(self, host: &FixtureHost, member: PhotoId, recipe: Hash128, pack: &Arc<PackStore>, store: &Arc<Store>) -> Result<(), String> {
+        if !self.product.semantic_pair.as_ref().is_some_and(|pair| pair.current(member, recipe, pack, store)) {
+            return Err("joint fixture pair no longer current".into());
+        }
+        self.source.consume(host)
+    }
+
+    /// The native test owner passes the actual Product through the ordinary
+    /// collector. Its receipt is neither cloned nor reconstructed; the
+    /// source guard is retained separately until the final rank action.
+    #[cfg(feature = "local-semantic-pilot")]
+    pub(super) fn split_for_authored_owner(self) -> (RootedJpeg, Product) {
+        (self.source, self.product)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn run_rooted_fixture(job: Job, mut source: RootedJpeg) -> Result<RootedFixturePair, String> {
+    let Origin::File { path } = &job.origin else { return Err("fixture source is not a file".into()) };
+    if !source.matches_fixture(job.id, Path::new(path))
+        || !job.jpeg
+        || job.thumb_only
+        || job.target != CULL_EDGE
+        || !job.keep_cull
+        || job.render.is_some()
+        || job.embedded.is_some()
+        || !job.old.is_empty()
+        || job.aesthetic.is_some()
+    {
+        return Err("fixture source/worker scope mismatch".into());
+    }
+    // No ordinary cache repair or cached row may gain this source authority.
+    let pack = job.pack.as_ref().ok_or("fixture PackStore unavailable")?;
+    if pack.contains(Kind::Cull, cache_key(job.key, Kind::Cull)) || job.store.get(job.id, job.key).is_some() {
+        return Err("fixture already has derived authority".into());
+    }
+    let product = run_with_chooser(job, |_| {
+        let image = source.read_once(|file| decode_opened_jpeg(file, CULL_EDGE))?;
+        Ok((image, Source::File, true))
+    })?;
+    source.check_after_worker()?;
+    if !product.decoded || product.picture.source != Source::File || product.error.is_some() {
+        return Err("fixture did not use direct canonical worker path".into());
+    }
+    if product.semantic_pair.is_none() {
+        return Err("joint fixture pair unavailable".into());
+    }
+    Ok(RootedFixturePair { source, product })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +583,156 @@ mod tests {
             aesthetic: None,
         }
     }
+    // Test-only guarded same-descriptor seam: no model, real user path, or
+    // production mount capability. Each test owns an authored disposable root.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod rooted_jpeg_tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        struct Fixture(PathBuf);
+        impl Fixture {
+            fn new(tag: &str) -> Result<Self, String> {
+                use std::os::unix::fs::DirBuilderExt;
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("teststrip-{tag}-{}-{serial}", std::process::id()));
+                std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| e.to_string())?;
+                let dir = Self(path);
+                let authored = encode_jpeg(&img()).ok_or("authored JPEG")?;
+                std::fs::write(dir.0.join("authored.jpg"), authored).map_err(|e| e.to_string())?;
+                Ok(dir)
+            }
+            fn path(&self) -> PathBuf {
+                self.0.join("authored.jpg")
+            }
+            fn stores(&self, tag: &str) -> Result<(Arc<PackStore>, Arc<Store>), String> {
+                Ok((
+                    Arc::new(PackStore::open(&self.0.join(format!("{tag}-pack")), &PackOptions::default()).map_err(|e| e.to_string())?),
+                    Arc::new(Store::open(&self.0.join(format!("{tag}-reads")), true).map_err(|e| e.to_string())?),
+                ))
+            }
+            fn rooted(&self, host: &mut FixtureHost) -> Result<RootedJpeg, String> {
+                RootedJpeg::open_fixture(host, PhotoId(1), &self.0, Path::new("authored.jpg"))
+            }
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        #[ignore = "explicit Linux unique-mount/openat2 capability on authored disposable fixtures"]
+        fn rooted_jpeg_exact_worker_pair_and_final_owner_consume() -> Result<(), String> {
+            let f = Fixture::new("rooted-semantic-worker")?;
+            let (pack, store) = f.stores("fresh")?;
+            let work = job(&f.path(), pack.clone(), store.clone(), true);
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            // The same actual bound File travels with the ordinary worker.
+            // No fallback/cache preflight path may manufacture this receipt.
+            let pair = std::thread::spawn(move || run_rooted_fixture(work, source)).join().map_err(|_| "fixture worker panicked")??;
+            assert!(pack.contains(Kind::Cull, cache_key(Hash128(91), Kind::Cull)));
+            assert_eq!(store.get(PhotoId(1), Hash128(91)).ok_or("measured row")?.source, Source::File);
+            assert!(host.current());
+            pair.consume(&host, PhotoId(1), Hash128(91), &pack, &store)?;
+            assert!(!host.current());
+            // An ordinary cached repetition cannot be elevated by a fresh observer.
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            assert!(run_rooted_fixture(job(&f.path(), pack, store, true), source).is_err());
+            assert!(!host.current());
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "explicit Linux unique-mount/openat2 capability on authored disposable fixtures"]
+        fn rooted_jpeg_refuses_escape_alias_and_late_worker_results() -> Result<(), String> {
+            let f = Fixture::new("rooted-semantic-refusal")?;
+            let outside = Fixture::new("rooted-semantic-outside")?;
+            std::os::unix::fs::symlink(outside.path(), f.0.join("alias.jpg")).map_err(|e| e.to_string())?;
+            std::fs::hard_link(outside.path(), f.0.join("hard.jpg")).map_err(|e| e.to_string())?;
+            for relative in ["alias.jpg", "hard.jpg", "../authored.jpg", "/authored.jpg"] {
+                let mut host = FixtureHost::new()?;
+                assert!(RootedJpeg::open_fixture(&mut host, PhotoId(1), &f.0, Path::new(relative)).is_err());
+                assert!(!host.current());
+            }
+            std::os::unix::fs::symlink(&outside.0, f.0.join("nested")).map_err(|e| e.to_string())?;
+            let mut host = FixtureHost::new()?;
+            assert!(RootedJpeg::open_fixture(&mut host, PhotoId(1), &f.0, Path::new("nested/authored.jpg")).is_err());
+            assert!(!host.current());
+
+            let root_alias = f.0.join("root-alias");
+            std::os::unix::fs::symlink(&outside.0, &root_alias).map_err(|e| e.to_string())?;
+            let mut host = FixtureHost::new()?;
+            assert!(RootedJpeg::open_fixture(&mut host, PhotoId(1), &root_alias, Path::new("authored.jpg")).is_err());
+            assert!(!host.current());
+
+            let (pack, store) = f.stores("wrong-member")?;
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            let mut wrong = job(&f.path(), pack.clone(), store.clone(), true);
+            wrong.id = PhotoId(2);
+            assert!(run_rooted_fixture(wrong, source).is_err());
+            assert!(store.get(PhotoId(2), Hash128(91)).is_none());
+
+            let (pack, store) = f.stores("late")?;
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            let work = job(&f.path(), pack.clone(), store.clone(), true);
+            let pair = std::thread::spawn(move || run_rooted_fixture(work, source)).join().map_err(|_| "fixture worker panicked")??;
+            host.retire();
+            let newer = FixtureHost::new()?;
+            assert!(pair.consume(&newer, PhotoId(1), Hash128(91), &pack, &store).is_err());
+            assert!(newer.current());
+
+            let (pack, store) = f.stores("changed-receipt")?;
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            let pair = run_rooted_fixture(job(&f.path(), pack.clone(), store.clone(), true), source)?;
+            let derived = encode_jpeg(&img()).ok_or("authored JPEG")?;
+            pack.put(Kind::Cull, cache_key(Hash128(91), Kind::Cull), (1728, 1152), &derived, Class::Keep).map_err(|e| e.to_string())?;
+            assert!(pair.consume(&host, PhotoId(1), Hash128(91), &pack, &store).is_err());
+            assert!(!host.current());
+            Ok(())
+        }
+        #[test]
+        #[ignore = "explicit Linux unique-mount/openat2 capability on authored disposable fixtures"]
+        fn rooted_jpeg_host_retirement_during_actual_reads_write_withholds_pair() -> Result<(), String> {
+            use std::sync::{Mutex, mpsc::sync_channel};
+            use std::time::Duration;
+            let f = Fixture::new("rooted-semantic-mid-write")?;
+            let (pack, store) = f.stores("mid-write")?;
+            let mut host = FixtureHost::new()?;
+            let source = f.rooted(&mut host)?;
+            let (entered, observed) = sync_channel(1);
+            let (release, released) = sync_channel(1);
+            let released = Mutex::new(released);
+            let first = AtomicBool::new(true);
+            store.set_gate(Arc::new(move || {
+                if first.swap(false, Ordering::AcqRel) {
+                    entered.try_send(()).is_ok() && released.lock().ok().is_some_and(|rx| rx.recv_timeout(Duration::from_secs(10)).is_ok())
+                } else {
+                    true
+                }
+            }));
+            let work = job(&f.path(), pack.clone(), store.clone(), true);
+            let thread = std::thread::spawn(move || run_rooted_fixture(work, source));
+            let saw_write = observed.recv_timeout(Duration::from_secs(10)).is_ok();
+            host.retire();
+            let _ = release.try_send(());
+            let outcome = thread.join().map_err(|_| "fixture worker panicked")?;
+            assert!(saw_write, "actual ordinary Reads write was reached");
+            assert!(outcome.is_err(), "host retirement cannot grant source-pair authority");
+            // The ordinary worker is still permitted to finish its already
+            // started derived writes; only semantic authorization is withheld.
+            assert!(pack.contains(Kind::Cull, cache_key(Hash128(91), Kind::Cull)));
+            assert_eq!(store.get(PhotoId(1), Hash128(91)).ok_or("ordinary measured row")?.source, Source::File);
+            Ok(())
+        }
+    }
+
     #[test]
     fn semantic_pair_is_only_issued_for_joint_new_canonical_writes() -> Result<(), String> {
         let dir = crate::tests_xmp::temp_dir("survey-semantic-joint");

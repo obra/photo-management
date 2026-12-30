@@ -14,6 +14,16 @@ class RunnerTests(unittest.TestCase):
   self.assertEqual(out.getvalue(),b'abc')
   with self.assertRaises(ValueError):copy_bounded(io.BytesIO(b'abc'),io.BytesIO(),2,lambda:None)
   with self.assertRaises(ValueError):copy_bounded(io.BytesIO(b''),io.BytesIO(),3,lambda:None)
+ def test_private_source_mode_does_not_depend_on_runner_umask(self):
+  import os,stat
+  from runner import open_private_output
+  with tempfile.TemporaryDirectory() as td:
+   p=Path(td)/'asset';old=os.umask(0)
+   try:
+    with open_private_output(p) as f:f.write(b'fixture')
+   finally:os.umask(old)
+   self.assertEqual(stat.S_IMODE(p.stat().st_mode),0o600)
+   with self.assertRaises(FileExistsError):open_private_output(p)
  def test_platform_budget(self):
   self.assertGreater(budget('linux-x86_64'),budget('macos-arm64'))
   with self.assertRaises(ValueError):budget('linux-arm64')

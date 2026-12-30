@@ -40,6 +40,10 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         return false;
     }
     match id {
+        #[cfg(feature = "local-semantic-preview")]
+        "dialog.semanticPreview" => {
+            app.ui.workstation() == crate::state::Workstation::Library && !app.session.selection.ids.is_empty() && app.ui.dialog.is_none()
+        }
         "workspace.develop" => crate::shell_nav::can_develop(app),
         "view.libraryControls" => app.ui.workstation() == crate::state::Workstation::Library,
         "library.selectOnlyActive" => app.session.active().is_some(),

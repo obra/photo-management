@@ -813,6 +813,8 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             picked: picked.get(),
         },
     );
+    #[cfg(feature = "local-semantic-preview")]
+    crate::preview_search::reconcile(app);
 }
 
 /// What a pass made of the open dialog: what its body asked for, the window it drew, and what the
@@ -962,6 +964,8 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
 fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
     match dlg {
         Dialog::Archive => "Archive",
+        #[cfg(feature = "local-semantic-preview")]
+        Dialog::SemanticPreview => "Search selected previews",
         Dialog::RelinkGroup { .. } => "Relink a missing photo",
         Dialog::TextPrompt { title, .. } => title.as_str(),
         Dialog::NewAlbum { folder: true, .. } => "Create Folder",
@@ -1103,6 +1107,8 @@ fn import_ok_label(opts: &crate::import::ImportDialog) -> String {
 /// The confirm labels that are one fixed phrase.
 fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'static str {
     match dlg {
+        #[cfg(feature = "local-semantic-preview")]
+        Dialog::SemanticPreview => "Close",
         // worded with a count or by the SAM state: `ok_label` builds them
         Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } | Dialog::RelinkGroup { .. } => "",
         Dialog::Archive => match app.ui.workstation() {
@@ -2684,6 +2690,8 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
 fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_max: f32, confirm: &mut bool, close: &mut bool, dlg: &mut Dialog) {
     match dlg {
         Dialog::Archive => crate::archive_ui::body(app, ui, body_max),
+        #[cfg(feature = "local-semantic-preview")]
+        Dialog::SemanticPreview => crate::preview_search::body(app, ui),
         Dialog::RelinkGroup { .. } => relink_group::body(app, ui, dlg, body_max),
         Dialog::AutoStack { .. } => auto_stack_body(app, ui, t, dlg),
         Dialog::Cull { .. } => cull_body(app, ui, t, dlg),

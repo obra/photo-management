@@ -409,6 +409,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         }
         Dialog::RemoveFolder { path, disk, .. } => app.run("library.removeFolder", json!({"path": path, "disk": disk})),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::confirm(app, d),
+        #[cfg(feature = "local-semantic-preview")]
+        Dialog::SemanticPreview => {
+            crate::preview_search::retire(app);
+            Ok(serde_json::Value::Null)
+        }
         Dialog::Archive
         | Dialog::About
         | Dialog::Shortcuts
