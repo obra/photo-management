@@ -2418,7 +2418,7 @@ fn trusted_ordinary_cold_triplet_retains_bulk_reject_but_missing_or_stale_guard_
                 "version" => {
                     checkpoint["exposure_guards"]["version"] = json!(255);
                 }
-                _ => unreachable!(),
+                _ => panic!("unknown checkpoint fixture mode: {mode}"),
             }
             lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         }
