@@ -757,7 +757,7 @@ fn compact_library_keeps_saved_review_and_one_continuous_editorial_shell() {
     click(&mut h, "lens:grid");
     let saved = h.app.session.selection.clone();
     let marks = physical_marks(&h);
-    let mut previous = None;
+    let mut previous: Option<f32> = None;
     for (width, height) in [(1025.0, 800.0), (1024.0, 700.0), (1239.0, 800.0), (1240.0, 800.0), (1600.0, 1000.0)] {
         h.size = vec2(width, height);
         assert!(h.settle(WAIT));
