@@ -167,20 +167,34 @@ fn review(app: &LightcraftApp) -> bool {
 /// toolbar's filter before the body can make room for its replacement.
 pub(crate) const LIBRARY_REFERENCE_MIN_WIDTH: f32 = 1240.0;
 pub(crate) const LIBRARY_BODY_CONTROLS_MIN_WIDTH: f32 = 1000.0;
+pub(crate) const LIBRARY_COMPACT_MIN_WIDTH: f32 = 1024.0;
+pub(crate) const LIBRARY_COMPACT_BODY_MIN_WIDTH: f32 = 760.0;
 
-/// A full-width editorial collection has room for a calm, single-row
-/// header. The compact/non-grid paths keep their proven full controls;
-/// the photographer can also explicitly reveal all controls on demand.
+/// A collection with sufficient body room uses calm single-row chrome.
+/// The compact plan preserves the same body actions; genuinely narrow or
+/// non-grid paths retain full controls, also available on demand.
 pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     // A browsed Local folder uses its own path/actions header instead of
     // the collection header. Keep the one direct toolbar Filter there.
-    library_reference_sidebar(app, ctx) && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
+    (library_reference_sidebar(app, ctx) || library_compact_reference(app, ctx))
+        && !(app.session.source == lightcraft_engine::LibrarySource::Folder && app.session.browse.is_some())
+}
+
+/// Extend only the single-chrome collection shell to compact desktops.
+/// Keep complex/native sidebar ownership unchanged at these widths.
+fn library_compact_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    let width = ctx.content_rect().width();
+    (LIBRARY_COMPACT_MIN_WIDTH..LIBRARY_REFERENCE_MIN_WIDTH).contains(&width) && library_editorial_room(app, ctx, LIBRARY_COMPACT_BODY_MIN_WIDTH)
 }
 
 /// Keep the same navigation input owner while selecting a Local folder.
 /// Its different grid/header actions must not replace the sidebar list or
 /// discard its keyboard focus midway through an ordinary source selection.
 pub(crate) fn library_reference_sidebar(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() >= LIBRARY_REFERENCE_MIN_WIDTH && library_editorial_room(app, ctx, LIBRARY_BODY_CONTROLS_MIN_WIDTH)
+}
+
+fn library_editorial_room(app: &LightcraftApp, ctx: &egui::Context, min_body: f32) -> bool {
     // Conservatively reserve each visible dock's saved width and its divider.
     // A temporarily narrowed/iconic/floating dock may leave more body room,
     // but a full toolbar is always preferable to losing the only direct Filter.
@@ -189,8 +203,7 @@ pub(crate) fn library_reference_sidebar(app: &LightcraftApp, ctx: &egui::Context
     let width = ctx.content_rect().width();
     app.ui.workstation() == crate::state::Workstation::Library
         && app.ui.view == crate::state::ViewMode::PhotoGrid
-        && width >= LIBRARY_REFERENCE_MIN_WIDTH
-        && width - left - right >= LIBRARY_BODY_CONTROLS_MIN_WIDTH
+        && width - left - right >= min_body
         && ctx.content_rect().height() >= 700.0
         && !app.session.catalog.is_empty()
         && !app.shell_nav.library_controls_open
@@ -521,7 +534,8 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
     let t = Tokens::get(ui.ctx());
     let width = room.width();
     let measure = |label: &str, size: f32| ui.painter().layout_no_wrap(label.to_owned(), t.semibold(size), t.text).size().x;
-    let brand = 44.0 + measure("teststrip", 18.0);
+    let mut brand = 44.0 + measure("teststrip", 18.0);
+    let mut wordmark = true;
     // The mock's brand-to-task gutter has room for the same source-dock
     // toggle as the compact shell. Plan it explicitly for longer labels.
     let sidebar_room = HIT + GAP;
@@ -533,20 +547,29 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
     let mut add = (measure(tr("Add photos"), 13.0) + 32.0).max(144.0);
     let warning = if app.session.unsaved().is_some() { HIT + GAP } else { 0.0 };
     let menu = if app.native_menu { 0.0 } else { 48.0 + GAP };
-    let available = |modes: &[f32; 3], archive: f32, add: f32| {
+    let available = |brand: f32, modes: &[f32; 3], archive: f32, add: f32| {
         width - brand - sidebar_room - modes.iter().sum::<f32>() - archive - add - warning - menu - 8.0 * 12.0
     };
-    if available(&modes, archive, add) < 128.0 {
+    if available(brand, &modes, archive, add) < 128.0 {
         modes = [80.0; 3];
         archive = 128.0;
         add = 44.0;
     }
-    let search = available(&modes, archive, add).clamp(128.0, 276.0);
+    if available(brand, &modes, archive, add) < 128.0 {
+        // Integrated native title buttons, long locale labels, or a visible
+        // unsaved indicator can reduce the usable row. The same task and
+        // Archive controls choose their existing icon-only paint at 44pt.
+        brand = 32.0;
+        wordmark = false;
+        modes = [44.0; 3];
+        archive = 44.0;
+    }
+    let search = available(brand, &modes, archive, add).clamp(128.0, 276.0);
     let rtl = craft::ui::runtime::env::Env::of(ui).direction.is_rtl();
     let at = |offset: f32, w: f32, h: f32| {
         Rect::from_min_size(pos2(if rtl { room.right() - offset - w } else { room.left() + offset }, room.center().y - h / 2.0), vec2(w, h))
     };
-    review_brand(ui, at(0.0, brand, 38.0), true);
+    review_brand(ui, at(0.0, brand, 38.0), wordmark);
     let sidebar = app.ui.left_panel;
     draw_icon_command(
         app,
