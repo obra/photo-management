@@ -992,15 +992,20 @@ mod issue1771 {
 
     #[test]
     fn issue1771_open_file_menu_keeps_enter() {
-        for (view, wide) in [(ViewMode::PhotoGrid, false), (ViewMode::SquareGrid, false), (ViewMode::PhotoGrid, true)] {
+        for (view, width, quiet) in [
+            (ViewMode::PhotoGrid, 1000, false),
+            (ViewMode::SquareGrid, 1200, false),
+            (ViewMode::PhotoGrid, 1200, true),
+            (ViewMode::PhotoGrid, 1440, true),
+        ] {
             let mut h = grid(view);
             let t = std::time::Duration::from_secs(20);
-            if wide {
-                assert_eq!(h.request("ui.resize", json!({"width":1440,"height":900}), t)["ok"], true);
-                h.step();
-                h.step();
-                // The wide default has the actual File submenu in Menu,
-                // rather than a second hidden menubar.
+            assert_eq!(h.request("ui.resize", json!({"width":width,"height":900}), t)["ok"], true);
+            h.step();
+            h.step();
+            if quiet {
+                // Both compact and wide quiet shells have the actual File
+                // submenu in Menu, rather than a second hidden menubar.
                 assert_eq!(h.request("ui.clickWidget", json!({"id":"menu:all"}), t)["ok"], true);
                 assert_eq!(h.request("ui.hoverWidget", json!({"id":"menusub:File"}), t)["ok"], true);
                 assert!(

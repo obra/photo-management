@@ -769,7 +769,15 @@ fn compact_library_keeps_saved_review_and_one_continuous_editorial_shell() {
             assert!((viewport.height() - previous.unwrap_or_default()).abs() <= 8.0, "1240pt must not change gallery height by more than 8pt");
         }
         previous = Some(viewport.height());
-        assert_eq!(collection_title_ink(&h, viewport, body, rect(&h, "panel:left_panel")).len(), 1);
+        // The saved Review card legitimately repeats the collection name.
+        // Classify the actual ink by its registered card, not by text alone.
+        let card = rect(&h, "grid:resume-card");
+        let title = rect(&h, "grid:title");
+        let titles = collection_title_ink(&h, viewport, body, rect(&h, "panel:left_panel"));
+        let (resume_titles, header_titles): (Vec<_>, Vec<_>) = titles.into_iter().partition(|r| card.contains_rect(*r));
+        assert_eq!(resume_titles.len(), 1, "one real saved Review card title at {width}: {resume_titles:?}");
+        assert_eq!(header_titles.len(), 1, "one real collection heading at {width}: {header_titles:?}");
+        assert!(title.expand(1.0).contains_rect(header_titles[0]), "the header title has its real registered geometry at {width}");
         assert_compact_shell_controls(&h, body, width);
         assert_eq!(h.app.session.selection, saved);
         assert_eq!(physical_marks(&h), marks);
@@ -808,9 +816,36 @@ fn compact_library_keeps_filter_focus_scroll_and_explicit_extra_controls() {
     click(&mut h, "grid:filters");
     assert!(!h.app.ui.filter_bar);
     click(&mut h, "icon:libraryControls");
-    for id in ["workspace:info", "workspace:keywords", "flag:pick", "button:copySettings"] {
+    for id in ["workspace:info", "workspace:keywords", "flag:pick"] {
         assert!(crate::control::widget_hit(&h.app, id).is_some(), "explicit controls retain {id}");
     }
+    // The unchanged 1025pt legacy bottom bar omits Copy before the
+    // rating/flag pill when the side groups leave insufficient room. The
+    // real Edit menu must still own both copy actions with an active photo.
+    assert!(crate::control::widget_hit(&h.app, "button:copySettings").is_none());
+    // The filter exercise may leave no active photo; explicitly select the
+    // witness for the independent Copy Settings route before its state check.
+    let active = h.app.session.visible_cloned()[0];
+    command(&mut h, "library.select", json!({"ids":[active],"active":active}));
+    let selection = h.app.session.selection.clone();
+    let clipboard = h.app.session.clipboard.clone();
+    let groups = h.app.session.copy_groups.clone();
+    assert_eq!(h.app.session.active(), Some(active));
+    let history = h.app.session.catalog.photo(active).unwrap().history.len();
+    click(&mut h, "menu:Edit");
+    for id in ["menuitem:develop.copy", "menuitem:dialog.copySettings"] {
+        let hit = crate::control::widget_hit(&h.app, id).expect("real Edit menu copy route");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()), "{id}");
+    }
+    click(&mut h, "menuitem:dialog.copySettings");
+    assert!(matches!(h.app.ui.dialog.as_ref(), Some(crate::state::Dialog::CopySettings { .. })));
+    click(&mut h, "button:dialogCancel");
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.clipboard, clipboard);
+    assert_eq!(h.app.session.copy_groups, groups);
+    assert_eq!(h.app.session.catalog.photo(active).unwrap().history.len(), history);
+    assert_eq!(physical_marks(&h), before);
     command(&mut h, "view.libraryControls", json!({}));
     assert!(crate::control::widget_rect(&h.app, "flag:pick").is_none());
     // Existing keyboard alternatives remain actual routes from compact chrome.
