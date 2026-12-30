@@ -1,0 +1,146 @@
+[
+  {
+    "slot": 0,
+    "file": "00.jpg",
+    "name": "sail",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Sailboat_in_the_ocean.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/d/d6/Sailboat_in_the_ocean.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work; explicit CC0 declaration",
+    "original_size": [
+      4000,
+      3000
+    ],
+    "derivative_size": [
+      768,
+      576
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 1,
+    "file": "01.jpg",
+    "name": "quebec",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Sailing_boat_on_the_Saint_Lawrence_at_Quebec_City.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/5/57/Sailing_boat_on_the_Saint_Lawrence_at_Quebec_City.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work; explicit CC0 declaration",
+    "original_size": [
+      5022,
+      3184
+    ],
+    "derivative_size": [
+      768,
+      487
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 2,
+    "file": "02.jpg",
+    "name": "cars",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Street_scene_with_walkway_and_cars_and_buildings_and_trees.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/0/05/Street_scene_with_walkway_and_cars_and_buildings_and_trees.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work; explicit CC0 declaration",
+    "original_size": [
+      2592,
+      1944
+    ],
+    "derivative_size": [
+      768,
+      576
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 3,
+    "file": "03.jpg",
+    "name": "port",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Barcelona_port_from_airoplane_20091030_01.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/2/24/Barcelona_port_from_airoplane_20091030_01.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "PD-self",
+    "license_evidence": "own work; copyright holder public domain release",
+    "original_size": [
+      3264,
+      2448
+    ],
+    "derivative_size": [
+      768,
+      576
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 4,
+    "file": "04.jpg",
+    "name": "planes",
+    "source_page": "https://commons.wikimedia.org/wiki/File:OHareAirportAirplanes.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/5/5d/OHareAirportAirplanes.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work; explicit CC0 declaration",
+    "original_size": [
+      4928,
+      3264
+    ],
+    "derivative_size": [
+      768,
+      509
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 5,
+    "file": "05.jpg",
+    "name": "bikes",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Bicycles_in_a_rack.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/5/56/Bicycles_in_a_rack.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work and explicit CC0 Universal declaration on linked page",
+    "original_size": [
+      5184,
+      3456
+    ],
+    "derivative_size": [
+      768,
+      512
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 6,
+    "file": "06.jpg",
+    "name": "bus",
+    "source_page": "https://commons.wikimedia.org/wiki/File:London_Bus_Route_100_bus.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/d/d7/London_Bus_Route_100_bus.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work and explicit CC0 Universal declaration on linked page",
+    "original_size": [
+      3056,
+      3056
+    ],
+    "derivative_size": [
+      768,
+      768
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  },
+  {
+    "slot": 7,
+    "file": "07.jpg",
+    "name": "sheep",
+    "source_page": "https://commons.wikimedia.org/wiki/File:Grazing_sheep_-_10_June_2025.jpg",
+    "original": "https://upload.wikimedia.org/wikipedia/commons/1/18/Grazing_sheep_-_10_June_2025.jpg?utm_source=commons.wikimedia.org&utm_campaign=index&utm_content=original",
+    "license": "CC0",
+    "license_evidence": "own work and explicit CC0 Universal declaration on linked page",
+    "original_size": [
+      4155,
+      2773
+    ],
+    "derivative_size": [
+      768,
+      513
+    ],
+    "derivative": "EXIF orientation applied, RGB, aspect-fit within 768x768 LANCZOS, JPEG quality92 4:4:4, no metadata"
+  }
+]

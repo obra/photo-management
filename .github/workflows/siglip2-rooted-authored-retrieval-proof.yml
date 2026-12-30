@@ -158,7 +158,9 @@ jobs:
           "${clean[@]}" "$py" -m pip check
           cd tools/siglip2_qualification
           "${clean[@]}" "$py" security.py dependencies linux-x86_64
-          "${clean[@]}" "$py" -m unittest test_runner test_security test_reference_preflight test_paired_gate test_authored_probe test_rooted_authored_workflow
+          # Exact rights-cleared textual fixture transport, no network or digest.
+          "${clean[@]}" "$py" natural_photos/encoded/decode_natural_photos.py natural_photos/encoded natural_photos
+          "${clean[@]}" "$py" -m unittest test_runner test_security test_reference_preflight test_paired_gate test_authored_probe test_rooted_authored_workflow test_natural_challenge
       - name: Prove network boundary, disk headroom, anonymous copy capability and rooted owner refusal before acquisition
         timeout-minutes: 4
         shell: bash
@@ -209,8 +211,13 @@ jobs:
           sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- "${clean[@]}" \
             /bin/bash -euc '
               "$1" "$2/runner.py" proof --work "$3" --platform linux-x86_64 --report "$4" --binary "$5"
-              "$1" "$2/authored_probe.py" supervise --rooted --anonymous-stage-copy --work "$3" --platform linux-x86_64 --paired-report "$4" --binary "$6"
-            ' authored "$py" "$tools" "$root" "$paired" "$reference" "$engine"
+              # Both scoped experiments consume the same paired stage. Do
+              # not suppress the natural-photo result if the rooted run fails.
+              status=0
+              "$1" "$2/authored_probe.py" supervise --rooted --anonymous-stage-copy --work "$3" --platform linux-x86_64 --paired-report "$4" --binary "$6" || status=1
+              "$1" "$2/natural_challenge.py" supervise --work "$3" --paired-report "$4" --binary "$5" --report "$7" || status=1
+              exit "$status"
+            ' authored "$py" "$tools" "$root" "$paired" "$reference" "$engine" "$RUNNER_TEMP/teststrip-siglip2-export/natural-photo-retrieval.json"
       - name: Export only bounded sanitized rooted anonymous staging-copy scalar JSON
         id: validate_report
         if: always() && steps.authorize_trigger.outcome == 'success' && steps.exact_checkout.outcome == 'success'
@@ -230,4 +237,13 @@ jobs:
           name: teststrip-siglip2-rooted-anonymous-stage-copy-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/teststrip-siglip2-export/rooted-anonymous-stage-copy-retrieval.json
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload only scalar natural-photo challenge findings
+        if: always() && steps.authorize_trigger.outcome == 'success' && steps.exact_checkout.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: teststrip-siglip2-natural-photo-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teststrip-siglip2-export/natural-photo-retrieval.json
+          if-no-files-found: ignore
           retention-days: 7
