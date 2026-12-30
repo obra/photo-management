@@ -713,3 +713,47 @@ fn held_variant_badge_cannot_reopen_after_filter_route_aba() {
     assert_eq!(h.request("ui.clickWidget", json!({"id":badge}), HEADER_TIMEOUT)["ok"], true);
     assert!(h.step_until(HEADER_TIMEOUT, |h| crate::control::widget_hit(&h.app, &row).is_some()));
 }
+
+#[test]
+fn disclosure_submits_partially_visible_thumb_but_not_hidden_one() {
+    use crate::tests_fixtures::SyntheticLibrary;
+    let lib = SyntheticLibrary::with_photos("disclosure-partial-thumb", 2);
+    let mut app = lib.app();
+    let ids: Vec<_> = app.session.catalog.photos().map(|p| p.id).collect();
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let draw = |app: &mut LightcraftApp, id, height: f32, time: f64| {
+        let mut clip = Rect::NOTHING;
+        let mut raw = HeadlessView::raw_input(vec2(480.0, 200.0), 1.0, time, vec![]);
+        app.install_framework(&ctx);
+        app.raw_input_hook(&ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                clip = ui.clip_rect().intersect(Rect::from_min_size(ui.available_rect_before_wrap().min, vec2(400.0, height)));
+                ui.set_clip_rect(clip);
+                super::disclosure_row(app, ui, ids[0], id);
+            });
+        });
+        out.textures_delta.clear();
+        (clip, crate::widgets::take_registry(&ctx))
+    };
+    let built = app.renderer.thumb_jobs_built;
+    let _ = draw(&mut app, ids[1], 0.0, 0.0);
+    assert_eq!(app.renderer.thumb_jobs_built, built, "fully concealed row must not request pixels");
+    let _ = draw(&mut app, ids[0], 45.0, 1.0 / 60.0);
+    assert_eq!(app.renderer.thumb_jobs_built, built + 1, "45 of 57 points visible is a real preview demand");
+    let until = std::time::Instant::now() + HEADER_TIMEOUT;
+    loop {
+        app.renderer.poll(&ctx, &mut app.session);
+        if app.renderer.thumb_of_current(app.session.catalog.photo(ids[0]).unwrap()).is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "authored thumbnail never arrived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (clip, widgets) = draw(&mut app, ids[0], 45.0, 2.0 / 60.0);
+    let name = format!("variant:thumbnail:{}", ids[0].0);
+    let shown = widgets.iter().find(|(id, _)| id == &name).unwrap().1;
+    assert!(shown.is_positive() && clip.contains_rect(shown) && shown.height() <= 45.0);
+}

@@ -2011,14 +2011,14 @@ impl Renderer {
 
     /// The rendered thumbnail of `photo` only when its pixels are a render of the photo as it is now: the last
     /// thumbnail job remembered for this photo was built from this very `Photo` (an edit, undo or reload moves it to
-    /// a new allocation, see [`Self::thumb_current`]) and the texture is that job's result. Never a quick or
-    /// embedded stand-in, nor a thumbnail kept from an older state of the photo.
+    /// a new allocation, see [`Self::thumb_current`]) and the texture is that job's result. An exact cached render promoted to Thumb is final, unlike an
+    /// embedded stand-in or a thumbnail kept from an older state of the photo.
     pub fn thumb_of_current(&self, photo: &Arc<lightcraft_catalog::Photo>) -> Option<&Tex> {
         let (old, _, key, _, _) = self.thumb_inputs.get(&photo.id)?;
         if old.as_ptr() != Arc::as_ptr(photo) {
             return None;
         }
-        self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && t.quick.is_none())
+        self.textures.get(&Slot::Thumb(photo.id)).filter(|t| t.key == *key && matches!(t.quick, None | Some(QuickSource::Cached)))
     }
 
     /// Current camera preview only, not any stand-in occupying this id's slot.

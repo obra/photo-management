@@ -2066,15 +2066,17 @@ fn disclosure_row(app: &mut LightcraftApp, ui: &mut egui::Ui, lead: PhotoId, id:
     ui.push_id(id.0, |ui| {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(86.0, 57.0), egui::Sense::hover());
-            let live = host::live(ui) && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(rect);
+            let visible = rect.intersect(ui.clip_rect());
+            let live = host::live(ui) && !ui.ctx().will_discard() && visible.is_positive();
             if live && (photo.kind != lightcraft_catalog::MediaKind::Raw || app.session.embedded_thumb_is_final(&photo)) {
                 request_thumb_with(app, id, 96, 10, false);
             }
             if let Some(tex) = app.renderer.thumb_of_current(&photo).or_else(|| app.renderer.embedded_thumb_of_current(&photo)) {
                 let shown = super::detail::fit_texture_rect(rect, tex.size);
                 ui.painter().image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                if live {
-                    crate::widgets::register_geometry(ui.ctx(), format!("variant:thumbnail:{}", id.0), shown);
+                let shown_visible = shown.intersect(ui.clip_rect());
+                if live && shown_visible.is_positive() {
+                    crate::widgets::register_geometry(ui.ctx(), format!("variant:thumbnail:{}", id.0), shown_visible);
                 }
             } else {
                 crate::thumb::paint_placeholder(ui.painter(), rect, &t);
