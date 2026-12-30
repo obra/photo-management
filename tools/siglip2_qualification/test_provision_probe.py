@@ -11,3 +11,14 @@ class Integrated(unittest.TestCase):
         c=dict(schema=1,total_bytes=7*1024**3,product_floor_bytes=8*1024**3,download_started=False,production_available=False)
         self.assertEqual(parse(CAPACITY+json.dumps(c),'macos-arm64')['status'],'capacity_refused')
         with self.assertRaises(ValueError):parse(CAPACITY+json.dumps(c)+'\n'+raw,'macos-arm64')
+
+    def test_bounded_phase_diagnostics_do_not_export_private_log(self):
+        from provision_probe import diagnostics
+        raw='secret example /private/input with token\nsemantic_provision_phase fixture_scan\nsemantic_provision_phase prepare_start\nsemantic_provision_failure memory_refused\n'
+        got=diagnostics(raw,'failed')
+        self.assertEqual(got,dict(last_phase='prepare_start',failure_class='memory_refused'))
+        self.assertNotIn('private',json.dumps(got))
+        self.assertEqual(diagnostics('secret payload','failed'),dict(last_phase='not_started',failure_class='native_launch_or_before_marker'))
+        self.assertEqual(diagnostics('semantic_provision_phase fixture_scan\nsemantic_provision_phase /private/path','failed'),dict(last_phase='unknown',failure_class='diagnostics_invalid'))
+        self.assertEqual(diagnostics('semantic_provision_failure evil-private-token','failed'),dict(last_phase='unknown',failure_class='diagnostics_invalid'))
+        self.assertEqual(diagnostics('semantic_provision_phase prepare_wait','rss_cap'),dict(last_phase='prepare_wait',failure_class='supervisor_rss_cap'))

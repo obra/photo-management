@@ -39,6 +39,30 @@ def parse(raw,platform):
     if type(s) is not list or len(s)!=2 or any(type(v) not in (float,int) or not math.isfinite(v) or not -1.000001<=v<=1.000001 for v in s) or s[0]-s[1]<=.006:raise ValueError('robust scores')
     scope(u,{'schema':1,'ranked_thumbnails':2,'clicked_rank':2},['selected_exact_exposure','grid_view','marks_unchanged','originals_absent','ticket_retired','textures_retired'],['original_availability_verified'])
     return {'status':'passed','native':n,'ui':u}
+PHASES={'qualification','fixture_create','fixture_library','fixture_import','fixture_marks','fixture_scan','fixture_detach','fixture_visible','modal_open','scope_coverage','consent_refusal','prepare_start','prepare_wait','prepare_ready','search_first','search_repeat','ui_paint','ui_click','ui_postcondition','publish_scalar','preflight_complete'}
+FAILURES={'memory_refused','busy','prepare_start_failed','cancelled','deadline','scratch_refused','disk_refused','publisher_refused','transport_failed','length_or_framing','descriptor_refused','tokenizer_memory','tokenizer_read','schema_refused','http_refused','prepare_failed','search_submit_refused','search_failed'}
+def diagnostics(raw,stage_status):
+    """No native private log leaves scratch: fixed literal phase/category only."""
+    invalid=dict(last_phase='unknown',failure_class='diagnostics_invalid')
+    if len(raw)>4*1024**2:return invalid
+    phases=[];failures=[]
+    for line in raw.splitlines():
+        if line.startswith('semantic_provision_phase '):
+            v=line.removeprefix('semantic_provision_phase ')
+            if v not in PHASES or len(phases)>=32:return invalid
+            phases.append(v)
+        elif line.startswith('semantic_provision_failure '):
+            v=line.removeprefix('semantic_provision_failure ')
+            if v not in FAILURES or failures:return invalid
+            failures.append(v)
+    phase=phases[-1] if phases else 'not_started'
+    if stage_status=='passed':category=None
+    elif stage_status in ('rss_cap','disk_cap','timeout','log_cap'):category='supervisor_'+stage_status
+    elif failures:category=failures[0]
+    elif phase=='not_started':category='native_launch_or_before_marker'
+    else:category='native_'+phase
+    return dict(last_phase=phase,failure_class=category)
+
 def supervise(work,platform,paired,binary,dest):
     if any(k in os.environ for k in ('TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP','TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH','TESTSTRIP_SEMANTIC_QUALIFICATION_ONLY','TESTSTRIP_SEMANTIC_PROVISION_CAPACITY_ONLY')):raise ValueError('retained research environment forbidden')
     prior=bounded_json(paired)
@@ -54,8 +78,15 @@ def supervise(work,platform,paired,binary,dest):
         cmd=[str(binary),MAC_TEST if mac else UI_TEST,'--exact','--ignored','--nocapture','--test-threads=1']
         result=run_stage('provision-native',mac_stage_command(cmd) if mac else cmd,work,2*GIB,680)
         report['native_stage']=result
+        native_log=work/'provision-native.log'
+        if native_log.is_file() and native_log.stat().st_size<=4*1024**2:
+            raw=native_log.read_text(encoding='utf8',errors='replace')
+            report['diagnostics']=diagnostics(raw,result['status'])
+        else:
+            raw=''
+            report['diagnostics']=dict(last_phase='unknown',failure_class='native_log_unavailable')
         if result['status']!='passed':return False
-        report.update(parse((work/'provision-native.log').read_text(encoding='utf8'),platform));return True
+        report.update(parse(native_log.read_text(encoding='utf8'),platform));return True
     finally:save_report(report,dest)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--work',type=Path,required=True);p.add_argument('--platform',choices=['linux-x86_64','macos-arm64'],required=True);p.add_argument('--paired-report',type=Path,required=True);p.add_argument('--binary',type=Path,required=True);p.add_argument('--report',type=Path,required=True)

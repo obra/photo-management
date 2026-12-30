@@ -162,6 +162,12 @@ jobs:
           RUST_MIN_STACK=16777216 "$engine" semantic_service::preview_worker::tests::retained_result_thumbnail_preserves_aspect_and_never_enlarges --exact --nocapture --test-threads=1
           RUST_MIN_STACK=16777216 "$engine" semantic_service::provider::provision::tests:: --nocapture --test-threads=1
           RUST_MIN_STACK=16777216 "$(cat "$root/ui-test-path")" tests::preview_search::selected_preview_modal_refuses_unprepared_model --exact --nocapture
+          # Exact two-photo offline setup used by the integrated trial,
+          # in a fresh private TMPDIR and clean environment before any model.
+          mkdir -m 700 "$root/model-free-provision-tmp"
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- \
+            env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" TMPDIR="$root/model-free-provision-tmp" RUST_MIN_STACK=16777216 OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 \
+            "$(cat "$root/ui-test-path")" tests::preview_search::selected_preview_offline_authored_scope_preflight --exact --nocapture --test-threads=1
       - name: Isolated wheel-only reference environment, no model
         timeout-minutes: 12
         shell: bash
