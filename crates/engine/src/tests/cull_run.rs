@@ -3059,19 +3059,29 @@ fn hdr_refresh_and_cold_case(rating_only: bool) {
     call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":ticket}));
     // The same row is freshly visible now; the old presentation is still not authority.
     assert!(s.execute("cull.boardCommit", &old_board).is_err());
-    if rating_only {
-        call(&mut s, "cull.go", json!({"photo":ids[0].0}));
-        let plan = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap());
-        call(&mut s, "cull.commit", json!({"photo":ids[0].0,"expectedPlan":plan}));
-    } else {
-        let state = call(&mut s, "cull.state", json!({}));
-        let view = board_window(&mut s, &state, Some(0), Some(2));
-        let chosen = window_choice(&mut s, &state, &view, false, ids[0]);
-        let seen = call(&mut s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
-        call(&mut s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
-    }
+    hdr_mixed_apply_fresh(&mut s, ids, rating_only);
     assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::Reject]);
     check_pair(&s);
+    hdr_mixed_finish_history(s, &*dir, ids, rating_only, check_pair);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hdr_mixed_apply_fresh(s: &mut Session, ids: [PhotoId; 3], rating_only: bool) {
+    if rating_only {
+        call(s, "cull.go", json!({"photo":ids[0].0}));
+        let plan = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap());
+        call(s, "cull.commit", json!({"photo":ids[0].0,"expectedPlan":plan}));
+    } else {
+        let state = call(s, "cull.state", json!({}));
+        let view = board_window(s, &state, Some(0), Some(2));
+        let chosen = window_choice(s, &state, &view, false, ids[0]);
+        let seen = call(s, "cull.boardSeen", window_seen_args(&state, &chosen, false, 0));
+        call(s, "cull.boardCommitRow", window_commit_args(&state, &seen, false, 0));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hdr_mixed_finish_history(mut s: Session, dir: &std::path::Path, ids: [PhotoId; 3], rating_only: bool, check_pair: impl Fn(&Session)) {
     if !rating_only {
         // Board uses ordinary history, not the durable staged Keep receipt.
         call(&mut s, "edit.undo", json!({}));
@@ -3080,7 +3090,7 @@ fn hdr_refresh_and_cold_case(rating_only: bool) {
         s.close_library().unwrap();
         drop(s);
         let mut s = Session::new().with_fs();
-        s.open_library(&*dir, false).unwrap();
+        s.open_library(dir, false).unwrap();
         assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
         assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
         check_pair(&s);
@@ -3090,7 +3100,7 @@ fn hdr_refresh_and_cold_case(rating_only: bool) {
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&*dir, false).unwrap();
+    s.open_library(dir, false).unwrap();
     let info = call(&mut s, "cull.undoLastInfo", json!({}));
     assert_eq!(info["available"], true);
     let undo = info["ticket"].clone();
