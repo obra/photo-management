@@ -2109,6 +2109,7 @@ fn sibling_role_pair_late_root_contender_revokes_frozen_scope_across_reopen() {
         let mut contender = make(id, ".", "SAME.JPG", "JPEG", MediaKind::Image, Flag::None, 0);
         contender.meta.serial_number.clear();
         contender.captured = None;
+        contender.capture_provenance = CaptureProvenance::Unknown;
         s.commit("Late ambiguous root contender", Op::AddPhoto { photo: Box::new(contender) }).unwrap();
         inverse = s.undo.last().unwrap().op.clone();
         assert_eq!(s.catalog.companion_of(jpeg), None);

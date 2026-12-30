@@ -743,6 +743,7 @@ fn sibling_role_pair_incremental_contenders_and_same_folder_precedence_are_exact
     let mut contender = role_file(3, "/shoot", "SAME.JPG");
     contender.meta.serial_number.clear();
     contender.captured = None;
+    contender.capture_provenance = CaptureProvenance::Unknown;
     let remove = c.apply(Op::AddPhoto { photo: Box::new(contender) }).unwrap();
     assert_role_pair(&c, false);
     list.refresh(&c, None);
