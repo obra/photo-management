@@ -26,3 +26,13 @@ class Selector(unittest.TestCase):
             self.assertEqual(run(rows+[finish]),tuple(Path(r['executable']) for r in rows))
             for bad in ([rows[0],finish],rows+[rows[0],finish],rows,[dict(rows[0],features=['local-semantic-pilot']),rows[1],finish]):
                 with self.assertRaises(ValueError):run(bad)
+    def test_compiler_error_diagnostic_survives_bounded_selector(self):
+        import contextlib,io
+        from select_preview_engine import select_combined
+        record=dict(reason='compiler-message',message=dict(level='error',rendered='error[E0616]: private field\n'+'x'*40000))
+        for fn,target in ((select,'x86_64-unknown-linux-gnu'),(select_combined,'x86_64-unknown-linux-gnu')):
+            stderr=io.StringIO()
+            with contextlib.redirect_stderr(stderr),self.assertRaises(ValueError):
+                fn(map(json.dumps,[record,dict(reason='build-finished',success=False)]),Path('/owned'),target)
+            self.assertIn('error[E0616]: private field',stderr.getvalue())
+            self.assertLessEqual(len(stderr.getvalue()),16384)

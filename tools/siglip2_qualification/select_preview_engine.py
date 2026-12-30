@@ -2,13 +2,29 @@
 from pathlib import Path
 import argparse,json,os,re,stat,sys
 
+def cargo_rows(lines):
+    # Preserve compiler failures while stdout remains exclusively executable
+    # paths. Public CI source only; bounded stderr and no diagnostic artifact.
+    remaining=16384
+    for line in lines:
+        row=json.loads(line)
+        if row.get('reason')=='compiler-message' and remaining:
+            message=row.get('message',{})
+            if message.get('level')=='error':
+                rendered=message.get('rendered') or message.get('message')
+                if isinstance(rendered,str):
+                    bounded=''.join('compiler: '+part+'\n' for part in rendered[:remaining].splitlines())
+                    bounded=bounded[:remaining]
+                    sys.stderr.write(bounded)
+                    remaining-=len(bounded)
+        yield row
+
 def select(lines,workspace,target):
     if target not in ('x86_64-unknown-linux-gnu','aarch64-apple-darwin'):
         raise ValueError('unsupported target')
     candidates=[];finished=False
     root=workspace/'target'/target/'debug'
-    for line in lines:
-        row=json.loads(line)
+    for row in cargo_rows(lines):
         if row.get('reason')=='build-finished':finished=row.get('success') is True
         t=row.get('target',{})
         if row.get('reason')!='compiler-artifact' or t.get('name')!='lightcraft_engine' or not row.get('profile',{}).get('test'):
@@ -29,8 +45,8 @@ def select_combined(lines,workspace,target):
     if target!='x86_64-unknown-linux-gnu':raise ValueError('combined Linux only')
     expected={'lightcraft_engine':('engine',['denoise','local-semantic-pilot']),'lightcraft_ui_egui':('ui-egui',['local-semantic-preview'])}
     found={};finished=False
-    for line in lines:
-        row=json.loads(line);t=row.get('target',{});name=t.get('name')
+    for row in cargo_rows(lines):
+        t=row.get('target',{});name=t.get('name')
         if row.get('reason')=='build-finished':finished=row.get('success') is True
         if row.get('reason')!='compiler-artifact' or name not in expected or not row.get('profile',{}).get('test'):continue
         folder,features=expected[name]

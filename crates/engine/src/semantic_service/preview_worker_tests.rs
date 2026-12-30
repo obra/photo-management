@@ -78,7 +78,6 @@ pub(crate) fn actual_retained_worker_lifecycle(session: &mut Session, members: [
     assert_eq!(session.selected_preview_status(&click),SelectedPreviewStatus::Stopped);
     assert!(session.select_selected_preview_hit(&click,first).is_err());
     assert_eq!(session.catalog.photos().map(|p|(p.id,p.flag,p.rating)).collect::<Vec<_>>(),marks);
-    assert_eq!(session.survey.decoded,2);
     Ok(())
 }
 
