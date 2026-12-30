@@ -2328,7 +2328,7 @@ fn exposure_guard_survives_metadata_edit_cold_reopen_and_old_ab_and_board_author
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     let state = call(&mut s, "cull.state", json!({}));
     assert_eq!(state["why"], "burst");
     assert_eq!(state["plan"]["exposureProtectionUncertain"], true);
@@ -2353,7 +2353,7 @@ fn exposure_guard_survives_metadata_edit_cold_reopen_and_old_ab_and_board_author
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     let info = call(&mut s, "cull.undoLastInfo", json!({}));
     assert_eq!(info["available"], true);
     let undo = info["ticket"].clone();
@@ -2363,7 +2363,7 @@ fn exposure_guard_survives_metadata_edit_cold_reopen_and_old_ab_and_board_author
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
     assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
     s.close_library().unwrap();
@@ -2423,7 +2423,7 @@ fn trusted_ordinary_cold_triplet_retains_bulk_reject_but_missing_or_stale_guard_
             lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         }
         let mut s = Session::new().with_fs();
-        s.open_library(&dir, false).unwrap();
+        s.open_library(&*dir, false).unwrap();
         let state = call(&mut s, "cull.state", json!({}));
         assert_eq!(state["why"], "burst");
         if mode == "trusted" {
@@ -2456,7 +2456,7 @@ fn saved_uncertain_guard_applies_to_both_board_routes_and_multiple_explicit_keep
         s.close_library().unwrap();
         drop(s);
         let mut s = Session::new().with_fs();
-        s.open_library(&dir, false).unwrap();
+        s.open_library(&*dir, false).unwrap();
         let state = call(&mut s, "cull.state", json!({}));
         if continuous {
             let view = board_window(&mut s, &state, Some(0), Some(2));
@@ -2486,7 +2486,7 @@ fn same_measured_guard_across_native_reopen_needs_fresh_protected_ab_ticket() {
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     let current = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[1].0).unwrap());
     assert_eq!(current["reject"], old["reject"]);
     assert_eq!(current["leftOut"], old["leftOut"]);
@@ -2529,7 +2529,7 @@ fn exposure_guard_durable_undo_restores_independent_mixed_physical_companions() 
     use lightcraft_catalog::{LibrarySettings, MediaKind};
     let dir = super::TestDir::new("exposure-genuine-mixed-undo");
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     s.commit("linked", Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
     let mut raw = [PhotoId(0); 3];
     let mut jpeg = [PhotoId(0); 3];
@@ -2560,7 +2560,7 @@ fn exposure_guard_durable_undo_restores_independent_mixed_physical_companions() 
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     let info = call(&mut s, "cull.undoLastInfo", json!({}));
     assert_eq!(info["available"], true);
     let ticket = info["ticket"].clone();
@@ -2593,7 +2593,7 @@ fn malformed_optional_guard_keeps_native_saved_sitting_and_marks_only_receipt() 
         checkpoint["exposure_guards"] = invalid;
         lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
         let mut s = Session::new().with_fs();
-        s.open_library(&dir, false).unwrap();
+        s.open_library(&*dir, false).unwrap();
         let state = call(&mut s, "cull.state", json!({}));
         assert_eq!(state["active"], true);
         assert_eq!(state["run"], serial);
@@ -2663,7 +2663,7 @@ fn legacy_hdr_reauthorization_survives_clean_reopen_and_fresh_multi_keep() {
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     let view = call(&mut s, "cull.board", json!({"rows":2}));
     let ticket = view["legacyPresentationTicket"].clone();
     assert!(ticket.is_string());
@@ -2723,7 +2723,7 @@ fn ambiguous_duplicate_or_numeric_overflow_checkpoint_fails_closed_without_alter
         let raw = format!("{}{}{}", base.strip_suffix('}').unwrap(), invalid, "}");
         lightcraft_catalog::safe_file::write_atomic(&path, raw.as_bytes()).unwrap();
         let mut s = Session::new().with_fs();
-        s.open_library(&dir, false).unwrap();
+        s.open_library(&*dir, false).unwrap();
         assert_eq!(call(&mut s, "cull.state", json!({}))["active"], false);
         assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
         assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
@@ -2744,7 +2744,7 @@ fn legacy_exposure_ticket_rotates_on_repeated_refresh_even_with_old_zero_partiti
     checkpoint["partition_epoch"] = json!(0);
     lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
-    s.open_library(&dir, false).unwrap();
+    s.open_library(&*dir, false).unwrap();
     assert_eq!(call(&mut s, "cull.state", json!({}))["active"], true);
     // Exact current measured evidence keeps protecting after each explicit
     // refresh; authority must still rotate within this same opening/epoch.
