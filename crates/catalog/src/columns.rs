@@ -727,7 +727,7 @@ impl Columns {
         out.restack(cat);
         Folders::follow(&mut out.folders, &out.pools.folder);
         // Exposure recognition is part of the view, not a file-action preference.
-        out.pair();
+        out.pair(&cat.photos);
         log::info!("catalog: columns of {} photos made in {:.1} ms", cat.photos.len(), t.elapsed().as_secs_f64() * 1e3);
         out
     }
@@ -839,13 +839,13 @@ impl Columns {
 
     /// Photo `id` is `p` now (`None`: it is gone). The photos (`id` may be one) that are paired otherwise for it go to
     /// `paired`. `false`: there is no place for it, and the columns have to be made anew.
-    fn refresh(&mut self, id: PhotoId, p: Option<&Photo>, paired: &mut Vec<PhotoId>) -> bool {
+    fn refresh(&mut self, id: PhotoId, photos: &crate::photo_map::PhotoMap, paired: &mut Vec<PhotoId>) -> bool {
         let was = self.member(id);
-        if !self.put(id, p) {
+        if !self.put(id, photos.get(&id).map(|p| &**p)) {
             return false;
         }
         Folders::follow(&mut self.folders, &self.pools.folder);
-        self.pair_anew(id, was, paired);
+        self.pair_anew(id, was, paired, photos);
         true
     }
 
@@ -1061,7 +1061,7 @@ impl Kept {
         let mut paired = Vec::new();
         for id in std::mem::take(&mut self.stale) {
             let columns = self.columns.get_mut()?;
-            if !columns.refresh(id, photos.get(&id).map(|p| &**p), &mut paired) {
+            if !columns.refresh(id, photos, &mut paired) {
                 self.columns.take();
                 return None;
             }
