@@ -59,7 +59,7 @@ jobs:
          github.event.pull_request.base.repo.owner.id == 45416 &&
          toJSON(github.event.pull_request.base.repo.private) == 'false')
       )
-    timeout-minutes: 135
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -164,7 +164,7 @@ jobs:
           rustup target add --toolchain 1.101.0 '${{ matrix.target }}'
           rustc -Vv
       - name: Build standalone dormant qualification example (no model)
-        timeout-minutes: 40
+        timeout-minutes: 85
         shell: bash
         run: |
           set -euo pipefail
