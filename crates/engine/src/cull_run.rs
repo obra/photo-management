@@ -122,18 +122,24 @@ pub(crate) fn targets(catalog: &Catalog, key: u64) -> Vec<PhotoId> {
     std::iter::once(lead).chain(catalog.companions(lead).iter().copied()).collect()
 }
 
-/// Differences in flags are a file-level choice, not permission for a
-/// stack or bracket's implicit decisions to overwrite either file.
-pub(crate) fn divergent_flags(catalog: &Catalog, key: u64) -> bool {
+/// Any independent physical mark is evidence of file-level choice, not
+/// permission for a stack, bracket, or Board to overwrite either file.
+pub(crate) fn mixed_file_marks(catalog: &Catalog, key: u64) -> bool {
     let lead = catalog.shown_for(PhotoId(key));
-    let Some(raw) = catalog.photo(lead) else { return false };
-    catalog.companions(lead).iter().filter_map(|id| catalog.photo(*id)).any(|p| p.flag != raw.flag)
+    let Some(raw) = catalog.photo(lead) else { return true };
+    if !raw.in_library() {
+        return true;
+    }
+    catalog
+        .companions(lead)
+        .iter()
+        .any(|id| catalog.photo(*id).is_none_or(|p| !p.in_library() || (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
 }
 
 /// An unlinked paired exposure cannot be implicitly rejected: changing
 /// only the displayed RAW would not decide the exposure as a whole.
 pub(crate) fn may_implicitly_reject(catalog: &Catalog, key: u64) -> bool {
-    !divergent_flags(catalog, key) && (catalog.settings().pairs || catalog.companions(catalog.shown_for(PhotoId(key))).is_empty())
+    !mixed_file_marks(catalog, key) && (catalog.settings().pairs || catalog.companions(catalog.shown_for(PhotoId(key))).is_empty())
 }
 
 fn source_with_pair_mode(source: String, pairs: bool) -> String {
@@ -314,9 +320,9 @@ impl CullRun {
 
     fn protect_plan(catalog: &Catalog, mut plan: Commit) -> Commit {
         // The staged keep is explicit. Every other automatic pick/reject
-        // leaves independent conflicting companion flags unchanged.
+        // leaves independent conflicting companion marks unchanged.
         plan.exposures.retain(|key| {
-            if divergent_flags(catalog, *key) {
+            if mixed_file_marks(catalog, *key) {
                 plan.left_out.push(*key);
                 false
             } else {
@@ -459,8 +465,20 @@ impl CullRun {
         // For a known delta keys is sorted and includes each shown exposure
         // lead. Unknown deltas conservatively retire paint but keep drafts.
         let window_physical_changed = self.board.as_ref().is_some_and(|board| {
-            board.window_epoch().is_some()
-                && (unknown_flag_changes || board.rows().iter().any(|row| row.frames.iter().any(|key| keys.binary_search(key).is_ok())))
+            if board.window_epoch().is_none() {
+                return false;
+            }
+            let touches = |keys: &[u64]| board.rows().iter().any(|row| row.frames.iter().any(|key| keys.binary_search(key).is_ok()));
+            if unknown_flag_changes || touches(&keys) {
+                return true;
+            }
+            let Some(changed) = catalog.photos_changed_since(self.revision, Aspects::RATING.with(Aspects::LABEL)) else {
+                return true;
+            };
+            let mut relevant: Vec<_> = changed.into_iter().flat_map(|id| [id.0, catalog.shown_for(id).0]).collect();
+            relevant.sort_unstable();
+            relevant.dedup();
+            touches(&relevant)
         });
         if window_physical_changed {
             self.invalidate_window_presentation();
@@ -1018,6 +1036,15 @@ impl Session {
         }
         let shown: Vec<usize> =
             input.frames.iter().enumerate().filter(|(_, id)| run.shows(id.0) && self.cull_seen_decision(**id)).map(|(i, _)| i).collect();
+        // An intentionally protected physical rendition is not a negative
+        // preference example. Abstain rather than teaching from incomplete
+        // exposure decisions even when its lead was genuinely displayed.
+        if shown.iter().any(|i| {
+            let key = input.frames[*i].0;
+            plan.left_out.contains(&key) && mixed_file_marks(&self.catalog, key)
+        }) {
+            return None;
+        }
         let kept = shown
             .iter()
             .enumerate()
