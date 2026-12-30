@@ -100,6 +100,38 @@ type RunsKey = (u64, Option<SortKey>, GroupBy);
 /// and a date parse; past this, reading the whole list is as quick).
 const MAX_FOLLOWED: usize = 4096;
 
+/// A one-shot, view-scoped request from the actual keyboard dispatcher.
+struct KeyboardReveal {
+    scope: crate::contact_sheet::Scope,
+    view: ViewMode,
+    revision: u64,
+    issued_pass: u64,
+}
+
+impl KeyboardReveal {
+    fn matches(&self, session: &lightcraft_engine::Session, view: ViewMode, revision: u64) -> bool {
+        self.view == view && self.revision == revision && self.scope.matches(session)
+    }
+}
+
+pub(crate) fn queue_keyboard_reveal(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT
+        || ctx.input(|i| i.viewport().visible() == Some(false))
+        || app.session.view_updating()
+        || !app.ui.view.is_grid()
+        || app.ui.fullscreen
+        || !crate::contact_sheet::unobstructed(app)
+    {
+        return;
+    }
+    app.caches.grid.keyboard_reveal = Some(KeyboardReveal {
+        scope: crate::contact_sheet::Scope::new(&app.session),
+        view: app.ui.view,
+        revision: app.ui.workstation_revision,
+        issued_pass: ctx.cumulative_pass_nr(),
+    });
+}
+
 /// What the grid derives from the visible photos, kept across frames. Everything is keyed by the
 /// session's layout generation ([`lightcraft_engine::Session::visible_layout_shared`]), which
 /// changes when order, crops, orientation, dates or stacks change, not when unrelated flags or
@@ -118,6 +150,7 @@ pub struct GridCache {
     large: Option<virtual_grid::VirtualGrid>,
     selection_summary: selection_summary::Cache,
     date_jump: date_jump::Cache,
+    keyboard_reveal: Option<KeyboardReveal>,
     editorial_ribbon: editorial::Ribbon,
     stop_badges: HashMap<PhotoId, Option<StopBadge>>,
     stop_badge_key: Option<(u64, u64, u64)>,
@@ -127,6 +160,18 @@ pub struct GridCache {
 }
 
 impl GridCache {
+    pub(crate) fn reconcile_keyboard_reveal(&mut self, session: &lightcraft_engine::Session, view: ViewMode, revision: u64, blocked: bool) {
+        if self.keyboard_reveal.as_ref().is_some_and(|ticket| blocked || !ticket.matches(session, view, revision)) {
+            self.keyboard_reveal = None;
+        }
+    }
+
+    fn take_keyboard_reveal(&mut self, session: &lightcraft_engine::Session, view: ViewMode, revision: u64, pass: u64) -> bool {
+        self.keyboard_reveal
+            .take()
+            .is_some_and(|ticket| pass >= ticket.issued_pass && pass - ticket.issued_pass <= 2 && ticket.matches(session, view, revision))
+    }
+
     pub(crate) fn reconcile_date_jump(&mut self, session: &lightcraft_engine::Session, view: ViewMode, revision: u64, blocked: bool) {
         if blocked {
             self.date_jump.invalidate();
@@ -486,6 +531,27 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         return;
     }
     crate::contact_sheet::begin_grid(app, ui, generation, &ids);
+    // The virtual grid already reveals the active card directly in f64
+    // geometry. Consume the same ticket there, without changing its scroll.
+    let keyboard_reveal = if app.caches.grid.keyboard_reveal.is_some()
+        && host::live(ui)
+        && !ui.ctx().will_discard()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && !ui.ctx().input(|i| i.viewport().visible() == Some(false))
+        && !app.ui.fullscreen
+        && !app.session.view_updating()
+        && crate::contact_sheet::unobstructed(app)
+    {
+        // Like contact_sheet::begin_grid, trust only the actual current list,
+        // not an order acquired before a header command in the same pass.
+        let (current_generation, current_ids) = app.session.visible_layout_shared();
+        current_generation == generation
+            && Arc::ptr_eq(&current_ids, &ids)
+            && !app.session.view_updating()
+            && app.caches.grid.take_keyboard_reveal(&app.session, app.ui.view, app.ui.workstation_revision, ui.ctx().cumulative_pass_nr())
+    } else {
+        false
+    };
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
     let target = app.ui.thumb_size;
@@ -548,7 +614,18 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     let limit = (total_h - scroll_rect.height()).max(0.0);
     let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, wheel != egui::Vec2::ZERO || !pages.is_empty());
     let returned = restore_offset.is_some() || user_won;
-    let follow = if returned { Follow::Stay } else { follow };
+    // A concurrent wheel/page/touch/scrollbar gesture owns the viewport,
+    // not a pending active-card reveal. No keyboard ticket survives it.
+    let manual = keyboard_reveal && (wheel != egui::Vec2::ZERO || !pages.is_empty() || ui.input(|i| i.pointer.any_down()));
+    let follow = if returned || manual {
+        Follow::Stay
+    } else if keyboard_reveal && follow == Follow::Stay {
+        // A measuring/discarded pass may already have recorded Seen. The
+        // live exact ticket still owns this one actual reveal.
+        Follow::Active
+    } else {
+        follow
+    };
     let active_cell = match follow {
         Follow::Stay => None,
         Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
@@ -559,6 +636,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         Follow::NewOrder | Follow::Stay => None,
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
+    let snap = keyboard_reveal && follow == Follow::Active && scroll_to.is_some();
     let mut active_seen = false;
     let mut visible_ids = HashSet::new();
     let mut visited = 0u64;
@@ -567,8 +645,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         // Set an explicit offset before layout. A delta/scroll_to_rect could
         // preserve an old animated target or choose a different alignment.
         scroll_area = scroll_area.vertical_scroll_offset(offset);
-    } else if user_won || follow == Follow::NewOrder {
-        // A previous glide targets rectangles in the old order. If the new active
+    } else if user_won || manual || snap || follow == Follow::NewOrder {
+        // A previous glide targets rectangles in the old order or an older
+        // active card. A discrete keyboard reveal must not inherit it. If the new active
         // cell is already visible, egui's scroll_to_rect produces zero delta and
         // leaves that old animation running. Cancel its target at the last painted
         // offset before applying the user's wheel/pages or asking the new
@@ -586,7 +665,14 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
-            ui.scroll_to_rect(r.translate(origin.to_vec2()), None);
+            let target = r.translate(origin.to_vec2());
+            if snap {
+                // Same alignment/visibility policy as the usual follow;
+                // bypass only this scroll request's animation.
+                ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+            } else {
+                ui.scroll_to_rect(target, None);
+            }
         } else if to_top {
             ui.scroll_to_rect(Rect::from_min_size(origin, vec2(1.0, 1.0)), Some(egui::Align::Min));
         }
@@ -636,9 +722,12 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
     // for and may still be gliding (`SCROLL_SETTLE`)
     let now = ui.ctx().input(|i| i.time);
-    let settled = if returned {
+    let settled = if returned || manual {
         // Do not carry an obsolete active-follow glide into the next reorder.
         (active_seen, 0.0)
+    } else if snap {
+        // This reveal jumps; it has no pending half-second glide.
+        (true, 0.0)
     } else if scroll_to.is_some() {
         (true, now + SCROLL_SETTLE)
     } else if to_top {
