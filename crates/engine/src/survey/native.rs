@@ -1432,6 +1432,21 @@ mod tests {
         result
     }
 
+    #[cfg(all(feature="local-semantic-pilot",target_os="macos",target_arch="aarch64"))]
+    #[test]
+    #[ignore = "capacity-only actual product refusal, no model download"]
+    fn semantic_real_preparation_capacity_only()->Result<(),String>{
+        if std::env::var("TESTSTRIP_SEMANTIC_PROVISION_CAPACITY_ONLY").as_deref()!=Ok("1"){return Err("Explicit capacity-only qualification required.".into())}
+        let total=crate::memory::total_ram().ok_or("Unknown product capacity.")? as u64;
+        if total>=8u64<<30{return Err("Capacity-only host is above floor; no model attempted.".into())}
+        let mut s=Session::new();
+        assert!(s.start_selected_preview_preparation(false).is_err());
+        assert_eq!(s.start_selected_preview_preparation(true).unwrap_err(),"Not enough memory for local search.");
+        assert_eq!(s.selected_preview_preparation_status(),crate::ModelPreparationStatus::NotPrepared);
+        println!("\nsemantic_real_preparation_capacity_refused {}",serde_json::json!({"schema":1,"total_bytes":total,"product_floor_bytes":8u64<<30,"download_started":false,"production_available":false}));
+        Ok(())
+    }
+
     // Test-only coherent owned cohort. No measured cache, no survey queue,
     // no ordinary pathname decode, and no second source read for inference.
     #[cfg(all(feature = "local-semantic-pilot", target_os = "linux", target_arch = "x86_64"))]

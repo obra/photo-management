@@ -240,6 +240,13 @@ pub struct QualificationTower {
     loaded: Loaded,
 }
 impl QualificationTower {
+    /// Header-only full typed checkpoint schema admission; no tower allocation.
+    pub fn validate_opened_file(file: File, revision: &str, budget: u64) -> Result<()> {
+        if revision != DESCRIPTOR.revision { return Err(Error::Model("unapproved source revision")); }
+        let _ = Weights::open(file, Tower::Text, budget)?;
+        Ok(())
+    }
+
     /// Caller supplies an owned read-only handle to the reviewed explicit staging
     /// file; scope/provenance is outside this math API, not inferred from header.
     /// Budget is approved conservative resident allocation ceiling; not a system

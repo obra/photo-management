@@ -2691,7 +2691,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
     match dlg {
         Dialog::Archive => crate::archive_ui::body(app, ui, body_max),
         #[cfg(feature = "local-semantic-preview")]
-        Dialog::SemanticPreview => crate::preview_search::body(app, ui),
+        Dialog::SemanticPreview => *close |= crate::preview_search::body(app, ui),
         Dialog::RelinkGroup { .. } => relink_group::body(app, ui, dlg, body_max),
         Dialog::AutoStack { .. } => auto_stack_body(app, ui, t, dlg),
         Dialog::Cull { .. } => cull_body(app, ui, t, dlg),

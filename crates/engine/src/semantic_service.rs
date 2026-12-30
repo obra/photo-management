@@ -26,7 +26,7 @@ use std::{
     feature = "local-semantic-pilot",
     any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
 ))]
-mod provider;
+pub(crate) mod provider;
 
 // Isolated host/mount research; ordinary application builds have no observer.
 #[cfg(test)]

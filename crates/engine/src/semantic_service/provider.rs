@@ -36,13 +36,14 @@ pub(super) enum Refusal {
 /// they cannot be supplied by Session, CLI, UI, manifest, or an arbitrary path.
 struct InstalledFiles {
     weights: File,
-    tokenizer: Vec<u8>,
+    tokenizer: std::sync::Arc<[u8]>,
 }
 /// Unforgeable outside this module. Deliberately no public constructors and
 /// no inference or byte/path getters until the next qualified integration.
 pub(super) struct ApprovedInstalledSource {
     files: InstalledFiles,
     reviewed: ReviewedInstall,
+    _stage: Option<std::sync::Arc<provision::Stage>>,
 }
 
 impl ApprovedInstalledSource {
@@ -193,7 +194,7 @@ fn authorize(
     if !bounded_files(&files) {
         return Err(Refusal::InvalidSource);
     }
-    Ok(ApprovedInstalledSource { files, reviewed })
+    Ok(ApprovedInstalledSource { files, reviewed, _stage: None })
 }
 
 /// The current product path has no authoritative asset source. No callback,
@@ -224,3 +225,6 @@ mod tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "install_lease_probe.rs"]
 mod install_lease_probe;
+
+#[path = "provision.rs"]
+pub(crate) mod provision;

@@ -1,23 +1,16 @@
-name: Optional selected-preview UI worker (paired CPU reports only)
+name: Optional integrated Linux local preview UI (draft-only reports)
 
-# Explicit owner-only main dispatch or same-repo dedicated qualification PR label.
+# Explicit owner-only dedicated draft PR label; Linux research only.
 # No ordinary push, synchronize, fork, model or package publication.
 on:
   pull_request:
     types: [labeled]
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      qualify_pinned_model:
-        type: boolean
-        default: false
-        required: true
-        description: 'Run optional pinned public FP32 SigLIP2 proof on both native platforms'
 
 permissions:
   contents: read
 concurrency:
-  group: siglip2-selected-preview-ui-worker-qualification
+  group: siglip2-integrated-preview-ui-linux-draft-qualification
   cancel-in-progress: false
 
 jobs:
@@ -34,18 +27,14 @@ jobs:
       github.triggering_actor == 'obra' &&
       github.event.sender.login == 'obra' &&
       github.event.sender.id == 45416 &&
-      (
-        (github.event_name == 'workflow_dispatch' &&
-         github.ref == 'refs/heads/main' &&
-         inputs.qualify_pinned_model) ||
-        (github.event_name == 'pull_request' &&
+      (github.event_name == 'pull_request' &&
          github.event.action == 'labeled' &&
-         github.event.label.name == 'dot-qualify-preview-ui-worker' &&
+         github.event.label.name == 'dot-qualify-preview-provision' &&
          github.event.pull_request.state == 'open' &&
-         toJSON(github.event.pull_request.draft) == 'false' &&
+         toJSON(github.event.pull_request.draft) == 'true' &&
          github.event.pull_request.user.login == 'obra' &&
          github.event.pull_request.user.id == 45416 &&
-         github.event.pull_request.head.ref == 'dot/semantic-preview-ui-worker-proof' &&
+         github.event.pull_request.head.ref == 'dot/semantic-preview-provision-proof' &&
          github.event.pull_request.head.repo.full_name == 'obra/photo-management' &&
          github.event.pull_request.head.repo.id == 1510560201 &&
          github.event.pull_request.head.repo.owner.login == 'obra' &&
@@ -58,7 +47,6 @@ jobs:
          github.event.pull_request.base.repo.owner.login == 'obra' &&
          github.event.pull_request.base.repo.owner.id == 45416 &&
          toJSON(github.event.pull_request.base.repo.private) == 'false')
-      )
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -69,14 +57,9 @@ jobs:
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
             jobs: '2'
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            platform: macos-arm64
-            jobs: '1'
     runs-on: ${{ matrix.runner }}
     env:
-      QUALIFICATION_SOURCE_COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      QUALIFY_MAIN_INPUT: ${{ inputs.qualify_pinned_model || false }}
+      QUALIFICATION_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha }}
       RUSTUP_TOOLCHAIN: '1.101.0'
       CARGO_BUILD_JOBS: ${{ matrix.jobs }}
       CARGO_INCREMENTAL: '0'
@@ -119,15 +102,12 @@ jobs:
           selected = os.environ.get("QUALIFICATION_SOURCE_COMMIT", "")
           require(re.fullmatch("[0-9a-f]{40}", selected) is not None)
           kind = os.environ.get("GITHUB_EVENT_NAME")
-          if kind == "workflow_dispatch":
-              require(os.environ.get("GITHUB_REF") == "refs/heads/main" and os.environ.get("QUALIFY_MAIN_INPUT") == "true")
-              require(selected == os.environ.get("GITHUB_SHA"))
-          elif kind == "pull_request":
-              require(event.get("action") == "labeled" and event.get("label", {}).get("name") == "dot-qualify-preview-ui-worker")
+          if kind == "pull_request":
+              require(event.get("action") == "labeled" and event.get("label", {}).get("name") == "dot-qualify-preview-provision")
               pr = event.get("pull_request", {})
-              require(pr.get("state") == "open" and pr.get("draft") is False and exact_owner(pr.get("user", {})))
+              require(pr.get("state") == "open" and pr.get("draft") is True and exact_owner(pr.get("user", {})))
               head, base = pr.get("head", {}), pr.get("base", {})
-              require(head.get("ref") == "dot/semantic-preview-ui-worker-proof" and base.get("ref") == "main")
+              require(head.get("ref") == "dot/semantic-preview-provision-proof" and base.get("ref") == "main")
               require(exact_repo(head.get("repo") or {}) and exact_repo(base.get("repo") or {}))
               require(head["repo"].get("fork") is False and selected == head.get("sha"))
           else:
@@ -170,19 +150,18 @@ jobs:
           set -euo pipefail
           cargo test --locked -p lightcraft-semantic --target '${{ matrix.target }}' --features native-siglip2
           cargo build --locked --release --target '${{ matrix.target }}' -p lightcraft-semantic --features native-siglip2 --example qualification
-          cargo test --locked --target '${{ matrix.target }}' -p lightcraft-engine --lib --features local-semantic-pilot --no-run --message-format=json \
-            | python3 tools/siglip2_qualification/select_preview_engine.py --workspace "$GITHUB_WORKSPACE" --target '${{ matrix.target }}' > "$RUNNER_TEMP/teststrip-siglip2/engine-test-path"
-          engine="$(cat "$RUNNER_TEMP/teststrip-siglip2/engine-test-path")"
-          if [[ '${{ matrix.platform }}' == macos-arm64 ]]; then
-            # Actual measured research-only headroom before any source
-            # acquisition, inside the same deny-network sandbox profile.
-            env TESTSTRIP_SEMANTIC_QUALIFICATION_ONLY=75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2 TESTSTRIP_SEMANTIC_AUTHORED_RESEARCH=1 TESTSTRIP_SEMANTIC_MAC_RETAINED_RESEARCH_CAP=1 RUST_MIN_STACK=16777216 \
-              sandbox-exec -p '(version 1)(allow default)(deny network*)' "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
-          else
-            RUST_MIN_STACK=16777216 "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
-          fi
+          root="$RUNNER_TEMP/teststrip-siglip2"
+          cargo test --locked --target '${{ matrix.target }}' -p lightcraft-engine -p lightcraft-ui-egui --features lightcraft-engine/local-semantic-pilot,lightcraft-ui-egui/local-semantic-preview --lib --no-run --message-format=json \
+            | python3 tools/siglip2_qualification/select_preview_engine.py --combined --workspace "$GITHUB_WORKSPACE" --target '${{ matrix.target }}' > "$root/combined-test-paths"
+          mapfile -t bins < "$root/combined-test-paths"; [[ ${#bins[@]} == 2 ]]
+          printf '%s\n' "${bins[0]}" > "$root/engine-test-path"
+          printf '%s\n' "${bins[1]}" > "$root/ui-test-path"
+          engine="$(cat "$root/engine-test-path")"
+          RUST_MIN_STACK=16777216 "$engine" survey::native::tests::semantic_retained_preview_offline_scope_and_cancel --exact --nocapture --test-threads=1
           RUST_MIN_STACK=16777216 "$engine" survey::native::tests::semantic_retained_preview_worker_owner_lifecycle --exact --nocapture --test-threads=1
-          cargo test --locked --target '${{ matrix.target }}' -p lightcraft-ui-egui --features local-semantic-preview tests::preview_search::selected_preview_modal_refuses_unprepared_model -- --exact --nocapture
+          RUST_MIN_STACK=16777216 "$engine" semantic_service::preview_worker::tests::retained_result_thumbnail_preserves_aspect_and_never_enlarges --exact --nocapture --test-threads=1
+          RUST_MIN_STACK=16777216 "$engine" semantic_service::provider::provision::tests:: --nocapture --test-threads=1
+          RUST_MIN_STACK=16777216 "$(cat "$root/ui-test-path")" tests::preview_search::selected_preview_modal_refuses_unprepared_model --exact --nocapture
       - name: Isolated wheel-only reference environment, no model
         timeout-minutes: 12
         shell: bash
@@ -200,7 +179,7 @@ jobs:
           "${clean[@]}" "$py" -m pip check
           cd tools/siglip2_qualification
           "${clean[@]}" "$py" security.py dependencies '${{ matrix.platform }}'
-          "${clean[@]}" "$py" -m unittest test_runner test_security test_reference_preflight test_paired_gate test_authored_probe test_preview_engine_select
+          "${clean[@]}" "$py" -m unittest test_runner test_security test_reference_preflight test_paired_gate test_authored_probe test_preview_engine_select test_provision_probe
       - name: Prove offline boundary and host headroom before model acquisition
         timeout-minutes: 2
         shell: bash
@@ -221,6 +200,7 @@ jobs:
           root="$RUNNER_TEMP/teststrip-siglip2"
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 "$root/venv/bin/python" tools/siglip2_qualification/runner.py fetch --work "$root" --platform '${{ matrix.platform }}' --report "$RUNNER_TEMP/teststrip-siglip2-report/qualification.json"
       - name: Independent paired offline CPU proof
+        id: paired_offline
         timeout-minutes: 56
         shell: bash
         run: |
@@ -241,26 +221,22 @@ jobs:
               # Trusted supervisor only; each stage is sandboxed and rechecks network denial.
               "${clean[@]}" "${args[@]}" ;;
           esac
-      - name: Actual explicit selected retained-preview test (offline originals, no original availability claim)
+      - name: Actual Linux preparation, repeat and UI click
+        if: success() && steps.paired_offline.outcome == 'success'
         timeout-minutes: 20
         shell: bash
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/teststrip-siglip2"
-          py="$root/venv/bin/python"
-          engine="$(cat "$root/engine-test-path")"
-          args=( "$py" "$GITHUB_WORKSPACE/tools/siglip2_qualification/authored_probe.py" supervise --retained-worker --work "$root" --platform '${{ matrix.platform }}' --paired-report "$RUNNER_TEMP/teststrip-siglip2-report/qualification.json" --binary "$engine" )
-          clean=( env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 RUST_MIN_STACK=16777216 OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false )
-          case '${{ matrix.platform }}' in
-            linux-x86_64) sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups -- "${clean[@]}" "${args[@]}" ;;
-            macos-arm64) command -v sandbox-exec; "${clean[@]}" "${args[@]}" --mac-retained-research-cap ;;
-          esac
-      - name: Upload only scalar retained-preview report
+          binary="$(cat "$root/ui-test-path")"
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$root/home" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 RUST_MIN_STACK=16777216 OMP_NUM_THREADS=2 RAYON_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 \
+            "$root/venv/bin/python" "$GITHUB_WORKSPACE/tools/siglip2_qualification/provision_probe.py" --work "$root" --platform '${{ matrix.platform }}' --paired-report "$RUNNER_TEMP/teststrip-siglip2-report/qualification.json" --binary "$binary" --report "$RUNNER_TEMP/teststrip-siglip2-export/provision-preview.json"
+      - name: Upload only scalar integrated preparation and UI report
         if: always() && steps.authorize_trigger.outcome == 'success' && steps.exact_checkout.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: teststrip-siglip2-retained-preview-worker-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/teststrip-siglip2/authored-probe-report.json
+          name: teststrip-siglip2-provision-preview-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teststrip-siglip2-export/provision-preview.json
           if-no-files-found: ignore
           retention-days: 7
       - name: Validate and export qualification report only

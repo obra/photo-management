@@ -2,7 +2,7 @@
 //! persistent index, original path, automatic marks, or external model API.
 use super::{
     MAX_PILOT_EXPOSURES, MAX_QUERY_BYTES, ModelSpace, Refusal, RetainedPreviewWitness, Scope, Session,
-    provider::{ApprovedInstalledSource, request_explicit_source},
+    provider::ApprovedInstalledSource,
     retained_preview_search::{PreviewInput, prepare_retained},
 };
 use lightcraft_catalog::PhotoId;
@@ -32,7 +32,24 @@ pub struct SelectedPreviewHit {
     pub member: PhotoId,
     /// Relative model ranking only, not probability or identity.
     pub score: f64,
+    thumbnail: Thumbnail,
 }
+impl SelectedPreviewHit {
+    pub fn thumbnail_size(&self)->[usize;2]{self.thumbnail.size}
+    pub fn thumbnail_rgb(&self)->&[u8]{&self.thumbnail.rgb}
+}
+#[derive(Clone,PartialEq)]
+struct Thumbnail{size:[usize;2],rgb:Arc<[u8]>}
+impl std::fmt::Debug for Thumbnail{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("Thumbnail").field("size",&self.size).finish_non_exhaustive()}}
+fn thumbnail([w,h]:[usize;2],rgb:&[u8])->Result<Thumbnail,Refusal>{
+ if w==0||h==0||w.checked_mul(h).and_then(|n|n.checked_mul(3))!=Some(rgb.len()){return Err(Refusal::NoWitness)}
+ let edge=w.max(h);let sw=if edge<=160{w}else{(w*160/edge).max(1)};let sh=if edge<=160{h}else{(h*160/edge).max(1)};
+ if [sw,sh]==[w,h]{return Ok(Thumbnail{size:[w,h],rgb:Arc::from(rgb)})}
+ let mut out=Vec::with_capacity(sw*sh*3);
+ for y in 0..sh{let y0=y*h/sh;let y1=(y+1)*h/sh;for x in 0..sw{let x0=x*w/sw;let x1=(x+1)*w/sw;let mut sum=[0u64;3];for yy in y0..y1{for xx in x0..x1{let p=(yy*w+xx)*3;for c in 0..3{sum[c]+=u64::from(rgb[p+c]);}}}let count=((y1-y0)*(x1-x0)) as u64;out.extend(sum.map(|v|((v+count/2)/count)as u8));}}
+ Ok(Thumbnail{size:[sw,sh],rgb:out.into()})
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SelectedPreviewStatus {
@@ -63,9 +80,9 @@ struct Flight {
     _slot: Arc<Slot>,
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
-struct Slot;
+pub(super) struct Slot;
 impl Slot {
-    fn acquire() -> Option<Arc<Self>> {
+    pub(super) fn acquire() -> Option<Arc<Self>> {
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Arc::new(Self))
     }
 }
@@ -151,12 +168,12 @@ fn rank(
         checkpoint(cancel, deadline)?;
         let feature = math.image(id, &input)?;
         checkpoint(cancel, deadline)?;
-        values.push((id, space.normalize(&feature)?));
+        values.push((id, space.normalize(&feature)?, thumbnail(input.size,&input.rgb)?));
     }
     let text = space.normalize(&math.text(&query)?)?;
     checkpoint(cancel, deadline)?;
     let mut hits =
-        values.into_iter().map(|(member, image)| Ok(SelectedPreviewHit { member, score: image.dot(&text)? })).collect::<Result<Vec<_>, Refusal>>()?;
+        values.into_iter().map(|(member, image, thumbnail)| Ok(SelectedPreviewHit { member, score: image.dot(&text)?, thumbnail })).collect::<Result<Vec<_>, Refusal>>()?;
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.member.cmp(&b.member)));
     checkpoint(cancel, deadline)?;
     Ok(hits)
@@ -183,7 +200,7 @@ impl Session {
         if eligible != covered {
             return Err("Some selected exposures have no retained preview.".into());
         }
-        let source = request_explicit_source(true).map_err(|e| match e {
+        let source = self.semantic_provision.issue().map_err(|e| match e {
             super::provider::Refusal::Memory => "Not enough memory for local search.".to_string(),
             _ => "Local model not prepared.".to_string(),
         })?;
@@ -253,6 +270,13 @@ impl Session {
             return SelectedPreviewStatus::Stopped;
         }
         self.preview_owner.current.as_ref().map_or(SelectedPreviewStatus::Stopped, |c| c.status.clone())
+    }
+
+    /// Exact current represented exposure only; no source, mark or edit command.
+    pub fn select_selected_preview_hit(&mut self,ticket:&SelectedPreviewTicket,member:PhotoId)->Result<(),String>{
+        if self.interaction_serial().is_some(){return Err("Finish the current edit before selecting a preview.".into())}
+        match self.selected_preview_status(ticket){SelectedPreviewStatus::Ready{hits,..} if hits.iter().any(|h|h.member==member)=>{},_=>return Err("Preview result is no longer current.".into())}
+        self.preview_owner.withdraw();self.selection=crate::Selection::single(member);self.active_mask=None;self.active_spot=None;Ok(())
     }
 
     /// The exact action is retired immediately; its worker stays reserved

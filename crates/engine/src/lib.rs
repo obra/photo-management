@@ -40,6 +40,8 @@ pub use archive::inventory::{GroupBy as ArchiveStorageBy, InventoryRequest as Ar
     any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
 ))]
 pub use semantic_service::preview_worker::{SelectedPreviewHit, SelectedPreviewStatus, SelectedPreviewTicket};
+#[cfg(all(feature="local-semantic-pilot",any(all(target_os="linux",target_arch="x86_64"),all(target_os="macos",target_arch="aarch64"))))]
+pub use semantic_service::provider::provision::ModelPreparationStatus;
 pub mod availability;
 pub mod camera_detail;
 pub(crate) mod camera_preview;
@@ -784,6 +786,8 @@ pub struct Session {
         any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
     ))]
     preview_owner: semantic_service::preview_worker::Owner,
+    #[cfg(all(feature="local-semantic-pilot",any(all(target_os="linux",target_arch="x86_64"),all(target_os="macos",target_arch="aarch64"))))]
+    semantic_provision: semantic_service::provider::provision::Owner,
     /// Adding an archive in place (`ingest.start`), and the record of every import before.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) ingest: ingest::Ingest,
@@ -1142,6 +1146,8 @@ impl Session {
                 any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64"))
             ))]
             preview_owner: Default::default(),
+            #[cfg(all(feature="local-semantic-pilot",any(all(target_os="linux",target_arch="x86_64"),all(target_os="macos",target_arch="aarch64"))))]
+            semantic_provision: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ingest: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

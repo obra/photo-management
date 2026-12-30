@@ -54,14 +54,13 @@ pub(crate) fn actual_retained_worker_lifecycle(session: &mut Session, members: [
     session.cancel_selected_preview_search(&old);
     assert_eq!(session.selected_preview_status(&old), SelectedPreviewStatus::Stopped);
     wait_join(session);
-    assert_eq!(
-        session.selected_preview_status(&new),
-        SelectedPreviewStatus::Ready {
-            eligible: 2,
-            covered: 2,
-            hits: vec![SelectedPreviewHit { member: first, score: 1. }, SelectedPreviewHit { member: members[1], score: 0. }],
-        }
-    );
+    let SelectedPreviewStatus::Ready{eligible:2,covered:2,hits}=session.selected_preview_status(&new) else{panic!("expected actual retained hits")};
+    assert_eq!(hits.iter().map(|h|(h.member,h.score)).collect::<Vec<_>>(),vec![(first,1.),(members[1],0.)]);
+    assert_eq!(hits[0].thumbnail_size(),[160,160]);
+    assert!(hits[0].thumbnail_rgb().chunks_exact(3).all(|p|p[0]>200&&p[2]<50));
+    assert!(hits[1].thumbnail_rgb().chunks_exact(3).all(|p|p[2]>200&&p[0]<50));
+    assert!(session.select_selected_preview_hit(&old,first).is_err());
+    assert!(session.select_selected_preview_hit(&new,PhotoId(u64::MAX)).is_err());
     // Observe changed selection and restore exact saved clone: never revive.
     let saved = session.selection.clone();
     session.selection = crate::Selection::single(members[1]);
@@ -72,6 +71,14 @@ pub(crate) fn actual_retained_worker_lifecycle(session: &mut Session, members: [
     session.execute_fn("fixture.command", |_| Ok(serde_json::Value::Null)).map_err(|e| e.to_string())?;
     wait_join(session);
     assert_eq!(session.selected_preview_status(&command), SelectedPreviewStatus::Stopped);
+    let marks=session.catalog.photos().map(|p|(p.id,p.flag,p.rating)).collect::<Vec<_>>();
+    let click=session.start_preview_with("red",simple(first))?;wait_join(session);
+    session.select_selected_preview_hit(&click,members[1])?;
+    assert_eq!(session.selection,crate::Selection::single(members[1]));
+    assert_eq!(session.selected_preview_status(&click),SelectedPreviewStatus::Stopped);
+    assert!(session.select_selected_preview_hit(&click,first).is_err());
+    assert_eq!(session.catalog.photos().map(|p|(p.id,p.flag,p.rating)).collect::<Vec<_>>(),marks);
+    assert_eq!(session.survey.decoded,2);
     Ok(())
 }
 
@@ -181,3 +188,5 @@ pub(crate) fn actual_retained_worker_model(
     );
     Ok(())
 }
+
+#[test]fn retained_result_thumbnail_preserves_aspect_and_never_enlarges(){let t=thumbnail([320,100],&vec![72;320*100*3]).unwrap();assert_eq!(t.size,[160,50]);assert_eq!(t.rgb.len(),160*50*3);assert!(t.rgb.iter().all(|&v|v==72));assert_eq!(thumbnail([2,1],&[1,2,3,4,5,6]).unwrap().rgb.as_ref(),&[1,2,3,4,5,6]);assert!(thumbnail([0,1],&[]).is_err());}
