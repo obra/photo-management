@@ -1306,6 +1306,7 @@ fn editorial_library_reference_shell_and_context_controls() {
         ("archive:open", "Archive"),
         ("icon:import", "Add photos"),
         ("menu:all", "Menu"),
+        ("icon:sidebar", "Show/hide My Photos panel"),
     ];
     let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
     let tree = tree.update();
@@ -1332,7 +1333,7 @@ fn editorial_library_reference_shell_and_context_controls() {
             assert!(!a.intersect(*b).is_positive());
         }
     }
-    for id in ["workspace:info", "workspace:keywords", "icon:appearance", "icon:sidebar", "flag:pick", "button:copySettings"] {
+    for id in ["workspace:info", "workspace:keywords", "icon:appearance", "flag:pick", "button:copySettings"] {
         assert!(crate::control::widget_rect(&h.app, id).is_none(), "quiet Library must not duplicate {id}");
     }
     let text = h.painted_text();
@@ -1356,4 +1357,385 @@ fn editorial_library_reference_shell_and_context_controls() {
     assert!(crate::control::widget_rect(&h.app, "flag:pick").is_none());
     assert_eq!(review_physical_marks(&h.app), marks);
     assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+}
+
+// Append to crates/ui-egui/src/shell_nav_tests.rs; uncompiled RED proposal.
+#[test]
+fn generic_review_never_replaces_a_saved_explicit_stack_on_native_close_reopen() {
+    use crate::state::Workstation;
+    use lightcraft_catalog::Filter;
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-explicit-cold-choice", 12, [640, 480]);
+    let app = lib.on_disk_app();
+    let mut h = Headless::new(app, [1280.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let dir = std::path::PathBuf::from(h.app.run("library.info", json!({})).unwrap()["path"].as_str().unwrap());
+    for &id in &ids[0..11] {
+        h.app.run("photo.rate", json!({"id":id,"rating":3})).unwrap();
+    }
+    h.app.run("photo.flag", json!({"id":ids[1],"flag":"pick"})).unwrap();
+    h.app.run("stack.group", json!({"ids":&ids[7..12],"top":ids[7],"collapsed":true})).unwrap();
+    let album = h.app.run("album.create", json!({"name":"Authored review source","ids":ids})).unwrap()["id"].as_u64().unwrap();
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"album","id":album}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":1,"ratingOp":"atLeast","wait":true}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.sort","params":{"key":"fileName","ascending":true,"group":"none"}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.select","params":{"ids":[ids[7]],"active":ids[7]}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"view.photoGrid"}));
+    let context = (h.app.session.source, h.app.session.sort, h.app.session.selection.clone());
+    assert_ne!(h.app.session.filter, Filter::default());
+    let started = h.app.run("view.cull", json!({"ids":&ids[7..11],"name":"Stack"})).unwrap();
+    let original = h.app.run("cull.go", json!({"photo":ids[8],"run":started["run"],"libraryGeneration":started["libraryGeneration"]})).unwrap();
+    assert_eq!(original["photo"], ids[8].0);
+    let partition = review_partition(&h.app);
+    let marks = review_physical_marks(&h.app);
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:start"}));
+    let _ = settled_finish_stage(&mut h, ids[8]);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"review:finish"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    h.app.session.close_library().unwrap();
+    drop(h);
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir, false).unwrap();
+    let mut cold = Headless::new(LightcraftApp::new(s, Services::default()), [1280.0, 800.0], 1.0);
+    review_source_action(&mut cold, "engine.execute", json!({"command":"view.photoGrid"}));
+    // Existing native ViewFile contract; no silent filter resurrection.
+    assert_eq!((cold.app.session.source, cold.app.session.sort, cold.app.session.selection.clone()), context);
+    assert_eq!(cold.app.session.filter, Filter::default());
+    assert_review_resume_preserved(&mut cold, &original, &partition);
+    // RED in baseline: generic Review constructs a sourceOnly run.
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut cold, &original, &partition);
+    assert_eq!(review_physical_marks(&cold.app), marks);
+    assert!(crate::control::widget_hit(&cold.app, "cull:keep").is_none());
+    assert!(crate::control::widget_hit(&cold.app, "cull:resume-saved").is_some());
+    assert!(crate::control::widget_hit(&cold.app, "cull:start-new-source").is_some());
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:resume-saved"}));
+    assert_review_resume_preserved(&mut cold, &original, &partition);
+    if crate::control::widget_hit(&cold.app, "cull:start").is_some() {
+        review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:start"}));
+    }
+    let _ = settled_finish_stage(&mut cold, ids[8]);
+    assert_review_resume_preserved(&mut cold, &original, &partition);
+    assert_eq!(review_physical_marks(&cold.app), marks);
+    assert_eq!(cold.app.session.filter, Filter::default(), "frozen resume need not filter Library");
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"review:finish"}));
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut cold, &original, &partition);
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:start-new-source"}));
+    let fresh = cold.app.run("cull.state", json!({})).unwrap();
+    assert_ne!(fresh["run"], original["run"]);
+    assert_eq!(fresh["shown"], 12);
+    assert_eq!(review_physical_marks(&cold.app), marks);
+    cold.app.session.close_library().unwrap();
+}
+
+#[test]
+fn pending_explicit_stack_choice_blocks_shortcuts_and_revokes_changed_source() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-explicit-choice-guards", 8, [640, 480]);
+    let app = lib.app();
+    let mut h = Headless::new(app, [1280.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("stack.group", json!({"ids":&ids[..3],"top":ids[0],"collapsed":true})).unwrap();
+    review_source_action(&mut h, "engine.execute", json!({"command":"view.photoGrid"}));
+    let original = h.app.run("view.cull", json!({"ids":&ids[..3],"name":"Stack"})).unwrap();
+    let partition = review_partition(&h.app);
+    let marks = review_physical_marks(&h.app);
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert!(crate::control::widget_hit(&h.app, "cull:resume-saved").is_some());
+    for key in ["cullView.start", "cullView.pick", "cullView.reject", "cullView.undo", "cullView.scope", "cullView.auto", "cullView.board"] {
+        h.app.run(key, json!({})).unwrap();
+        assert_review_resume_preserved(&mut h, &original, &partition);
+        assert_eq!(review_physical_marks(&h.app), marks);
+    }
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"picks"}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"all"}}));
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert!(crate::control::widget_hit(&h.app, "cull:resume-saved").is_none(), "away-and-back source must revoke the pending choice");
+    assert!(crate::control::widget_hit(&h.app, "cull:start-new-source").is_none());
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:cancel-saved-choice"}));
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert!(crate::control::widget_hit(&h.app, "cull:resume-saved").is_some());
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:cancel-saved-choice"}));
+    assert_eq!(review_physical_marks(&h.app), marks);
+}
+
+#[test]
+fn generic_review_retains_unfinished_selection_with_an_empty_display_scope() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-empty-selection-choice", 8, [640, 480]);
+    let mut h = Headless::new(lib.app(), [1280.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("view.cull", json!({"ids":&ids[..3],"name":"Stack"})).unwrap();
+    let original = h.app.run("cull.scope", json!({"scope":"picks"})).unwrap();
+    assert!(original["photo"].is_null());
+    assert_eq!(original["shown"], 0);
+    assert!(h.app.session.cull_run.as_ref().unwrap().run().counts().to_go() > 0);
+    let partition = review_partition(&h.app);
+    let marks = review_physical_marks(&h.app);
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert!(crate::control::widget_hit(&h.app, "cull:resume-saved").is_none());
+    assert!(crate::control::widget_hit(&h.app, "cull:start-new-source").is_some());
+    assert!(crate::control::widget_hit(&h.app, "cull:cancel-saved-choice").is_some());
+    h.app.run("cullView.start", json!({})).unwrap();
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:cancel-saved-choice"}));
+    assert_eq!(review_physical_marks(&h.app), marks);
+}
+
+#[test]
+fn explicit_selection_choice_revokes_when_named_album_membership_changes_and_returns() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("review-album-membership-aba", 8, [640, 480]);
+    let mut h = Headless::new(lib.app(), [1280.0, 800.0], 1.0);
+    let ids = h.app.session.visible_cloned();
+    let album = h.app.run("album.create", json!({"name":"Authored source","ids":&ids[..4]})).unwrap()["id"].as_u64().unwrap();
+    review_source_action(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"album","id":album}}));
+    review_source_action(&mut h, "engine.execute", json!({"command":"view.photoGrid"}));
+    let original = h.app.run("view.cull", json!({"ids":&ids[..3],"name":"Stack"})).unwrap();
+    let partition = review_partition(&h.app);
+    let marks = review_physical_marks(&h.app);
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+    assert!(crate::control::widget_hit(&h.app, "cull:start-new-source").is_some());
+    // Both mutations before another paint; the final source identity is
+    // unchanged, but the old replacement gesture is no longer authorized.
+    h.app.run("album.addPhotos", json!({"id":album,"ids":[ids[5]]})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    assert_review_resume_preserved(&mut h, &original, &partition);
+    assert_eq!(review_physical_marks(&h.app), marks);
+    assert!(crate::control::widget_hit(&h.app, "cull:resume-saved").is_none());
+    assert!(crate::control::widget_hit(&h.app, "cull:start-new-source").is_none());
+    assert!(crate::control::widget_hit(&h.app, "cull:cancel-saved-choice").is_some());
+}
+
+mod saved_new_native_choice {
+    use super::*;
+
+    const NEW: &str = "cull:start-new-source";
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn open(tag: &str) -> (crate::tests::fixtures::SyntheticLibrary, Headless, serde_json::Value) {
+        let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions(tag, 8, [640, 480]);
+        let mut h = Headless::new(lib.app(), [1280.0, 800.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let ids = h.app.session.visible_cloned();
+        let original = h.app.run("view.cull", json!({"ids":&ids[..3],"name":"Stack"})).unwrap();
+        assert!(h.settle(WAIT));
+        review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+        review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+        assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, NEW).is_some()));
+        h.step();
+        (lib, h, original)
+    }
+
+    fn pointer(h: &mut Headless, at: egui::Pos2, pressed: bool) {
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+
+    fn press(h: &mut Headless) -> egui::Pos2 {
+        let at = crate::control::widget_rect(&h.app, NEW).unwrap().center();
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        pointer(h, at, true);
+        assert!(h.view.ctx.input(|i| i.pointer.primary_down()));
+        at
+    }
+
+    fn logic(h: &mut Headless, size: egui::Vec2, focused: bool) {
+        let mut raw = crate::headless::HeadlessView::raw_input(size, h.pixels_per_point, h.time, vec![]);
+        raw.focused = focused;
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+        let ctx = h.view.ctx.clone();
+        let _ = ctx.run_logic(&raw, |ctx| h.app.logic(ctx));
+    }
+
+    fn ax_click(h: &mut Headless, node: egui::accesskit::NodeId) {
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: node,
+            data: None,
+        }));
+        h.step();
+    }
+
+    fn ax_node(h: &Headless) -> egui::accesskit::NodeId {
+        let node = crate::control::widget_hit(&h.app, NEW).unwrap().id.accesskit_id();
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let button = &tree.update().nodes.iter().find(|(id, _)| *id == node).unwrap().1;
+        assert_eq!(button.role(), egui::accesskit::Role::Button);
+        assert!(button.supports_action(egui::accesskit::Action::Click));
+        node
+    }
+
+    #[test]
+    fn accepted_new_pointer_replaces_only_on_release() {
+        let (_lib, mut h, original) = open("saved-new-live-pointer");
+        let partition = review_partition(&h.app);
+        let marks = review_physical_marks(&h.app);
+        let at = press(&mut h);
+        assert_review_resume_preserved(&mut h, &original, &partition);
+        pointer(&mut h, at, false);
+        let state = h.app.run("cull.state", json!({})).unwrap();
+        assert_ne!(state["run"], original["run"]);
+        assert_eq!(state["shown"], 8);
+        assert_eq!(review_physical_marks(&h.app), marks);
+    }
+
+    #[test]
+    fn resize_and_focus_aba_between_native_press_and_release_cannot_replace_saved_run() {
+        for (tag, resize) in [("saved-new-resize-aba", true), ("saved-new-focus-aba", false)] {
+            let (_lib, mut h, original) = open(tag);
+            let partition = review_partition(&h.app);
+            let marks = review_physical_marks(&h.app);
+            let old = ax_node(&h);
+            let at = press(&mut h);
+            let size = h.size;
+            logic(&mut h, if resize { size + egui::vec2(80.0, 40.0) } else { size }, resize);
+            logic(&mut h, size, true);
+            pointer(&mut h, at, false);
+            assert_review_resume_preserved(&mut h, &original, &partition);
+            ax_click(&mut h, old);
+            assert_review_resume_preserved(&mut h, &original, &partition);
+            assert_eq!(review_physical_marks(&h.app), marks);
+            assert!(crate::control::widget_hit(&h.app, NEW).is_none());
+            // Back remains actionable. A fresh choice has a fresh native ID.
+            review_source_action(&mut h, "ui.clickWidget", json!({"id":"cull:cancel-saved-choice"}));
+            review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:cull"}));
+            h.step();
+            let fresh = ax_node(&h);
+            assert_ne!(old, fresh);
+            ax_click(&mut h, old);
+            assert_review_resume_preserved(&mut h, &original, &partition);
+            ax_click(&mut h, fresh);
+            assert_ne!(h.app.run("cull.state", json!({})).unwrap()["run"], original["run"]);
+            assert_eq!(review_physical_marks(&h.app), marks);
+        }
+    }
+}
+
+/// The editorial title must offer the same direct sidebar control as the
+/// compact shell. The photographer chooses the larger contact sheet; the
+/// exact source, filter, selection, flags and saved sidebar width don't move.
+#[test]
+fn library_sidebar_toggle_is_accessible_and_preserves_contact_sheet_at_wide_and_compact_sizes() {
+    use crate::state::{RightPanel, ViewMode, Workstation};
+    use egui::accesskit::Role;
+    let sizes = [[1280.0, 800.0], [1600.0, 1000.0], [1025.0, 700.0]];
+    for (i, size) in sizes.into_iter().enumerate() {
+        let tag = format!("library-sidebar-toggle-{i}");
+        let fixture = crate::tests::fixtures::SyntheticLibrary::with_dimensions(&tag, 26, [640, 480]);
+        let mut app = fixture.app();
+        app.ui.view = ViewMode::PhotoGrid;
+        app.ui.left_panel = true;
+        app.ui.right = RightPanel::None;
+        app.ui.language = crate::i18n::Locale::En;
+        app.ui.follow_system_language = false;
+        let mut h = Headless::new(app, size, 1.0);
+        h.view.ctx.enable_accesskit();
+        h.app.run("view.theme", json!({"theme":"paper"})).unwrap();
+        let mut ids = h.app.session.visible_cloned();
+        ids.sort_unstable();
+        let album = h.app.run("album.create", json!({"name":"Contact sheet","ids":ids})).unwrap()["id"].as_u64().unwrap();
+        h.app.run("library.source", json!({"kind":"album","id":album})).unwrap();
+        h.app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+        h.app.run("photo.rate", json!({"ids":&ids[..25],"rating":3})).unwrap();
+        h.app.run("photo.flag", json!({"id":ids[1],"flag":"pick"})).unwrap();
+        h.app.run("library.filter", json!({"rating":1,"ratingOp":"atLeast","wait":true})).unwrap();
+        h.app.run("library.select", json!({"ids":[ids[0]],"active":ids[0]})).unwrap();
+        assert!(h.settle(std::time::Duration::from_secs(20)));
+        let context = (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone());
+        let marks = review_physical_marks(&h.app);
+        let saved_width = h.app.ui.left_width;
+        let grid = |h: &Headless| crate::control::widget_rect(&h.app, "grid:scroll").unwrap();
+        let assert_toggle = |h: &Headless| {
+            let hit = crate::control::widget_hit(&h.app, "icon:sidebar").expect("direct Library sidebar control");
+            let r = hit.interact_rect;
+            assert!(hit.enabled && r.width() >= 32.0 && r.height() >= 32.0 && r.is_positive());
+            assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center()));
+            assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "icon:sidebar").count(), 1);
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+            let tree = tree.update();
+            let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).unwrap().1;
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.label(), Some("Show/hide My Photos panel"));
+            if size[0] >= 1280.0 {
+                let library = crate::control::widget_hit(&h.app, "lens:grid").unwrap();
+                assert!((library.interact_rect.left() - 245.0).abs() <= 2.0, "the existing editorial task anchor must not move");
+            }
+            for id in ["lens:grid", "lens:cull", "workspace:develop", "archive:open", "field:search", "menu:all", "icon:import"] {
+                if let Some(other) = crate::control::widget_hit(&h.app, id) {
+                    assert!(!r.intersect(other.interact_rect).is_positive(), "{size:?}: sidebar overlaps {id}");
+                }
+            }
+        };
+        assert_toggle(&h); // RED at 1280/1600 on original wide shell.
+        let open = grid(&h);
+        let context_unchanged = |h: &Headless| {
+            assert_eq!(h.app.ui.workstation(), Workstation::Library);
+            assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone()), context);
+            assert_eq!(review_physical_marks(&h.app), marks);
+            assert_eq!(h.app.ui.left_width, saved_width);
+        };
+        review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:sidebar"}));
+        assert!(!h.app.ui.left_panel);
+        let closed = grid(&h);
+        assert!(closed.width() >= open.width() + 180.0, "toggle must release the real source dock");
+        assert_toggle(&h);
+        context_unchanged(&h);
+        review_source_action(&mut h, "ui.key", json!({"key":"L","cmd":true,"shift":true}));
+        assert!(h.app.ui.left_panel);
+        assert_eq!(grid(&h), open);
+        assert_toggle(&h);
+        context_unchanged(&h);
+        review_source_action(&mut h, "ui.key", json!({"key":"L","cmd":true,"shift":true}));
+        assert_eq!(grid(&h), closed);
+        review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:sidebar"}));
+        assert!(h.app.ui.left_panel);
+        assert_eq!(grid(&h), open);
+        assert_toggle(&h);
+        context_unchanged(&h);
+    }
+}
+
+#[test]
+fn compact_cold_generic_review_choice_survives_two_completed_bodies() {
+    let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("compact-cold-choice-live", 12, [640, 480]);
+    let mut warm = Headless::new(lib.on_disk_app(), [1025.0, 700.0], 1.0);
+    let ids = warm.app.session.visible_cloned();
+    let dir = std::path::PathBuf::from(warm.app.run("library.info", json!({})).unwrap()["path"].as_str().unwrap());
+    warm.app.run("stack.group", json!({"ids":&ids[7..12],"top":ids[7],"collapsed":true})).unwrap();
+    let original = warm.app.run("view.cull", json!({"ids":&ids[7..12],"name":"Stack"})).unwrap();
+    let original = warm.app.run("cull.go", json!({"photo":ids[8],"run":original["run"],"libraryGeneration":original["libraryGeneration"]})).unwrap();
+    assert!(warm.settle(std::time::Duration::from_secs(20)));
+    let partition = review_partition(&warm.app);
+    let marks = review_physical_marks(&warm.app);
+    warm.app.session.close_library().unwrap();
+    drop(warm);
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(dir, false).unwrap();
+    let mut app = LightcraftApp::new(s, Services::default());
+    crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+    let mut cold = Headless::new(app, [1025.0, 700.0], 1.0);
+    assert!(cold.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"lens:cull"}));
+    for _ in 0..4 {
+        cold.step();
+        assert_review_resume_preserved(&mut cold, &original, &partition);
+        assert_eq!(review_physical_marks(&cold.app), marks);
+        for id in ["cull:resume-saved", "cull:start-new-source", "cull:cancel-saved-choice"] {
+            assert!(crate::control::widget_hit(&cold.app, id).is_some(), "compact cold choice lost {id} after a completed body");
+        }
+    }
+    review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:resume-saved"}));
+    assert_review_resume_preserved(&mut cold, &original, &partition);
 }

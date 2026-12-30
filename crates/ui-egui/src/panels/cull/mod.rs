@@ -68,6 +68,7 @@ pub(crate) struct Presentation {
     board_window: Option<(u64, u64)>,
     board_rows: Vec<(u32, Vec<u64>)>,
     recovery: Option<recovery::Proof>,
+    saved_new: Option<SavedNewProof>,
 }
 
 pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
@@ -85,6 +86,7 @@ pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
 
 pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, mut p: Presentation, hidden: bool) {
     recovery::complete(app, ctx, p.recovery.take(), hidden);
+    complete_saved_new(app, ctx, p.saved_new.take(), hidden);
     if app.cull_view.mode == Mode::AB {
         ab::revoke_for_input(app, ctx);
     }
@@ -170,6 +172,168 @@ struct SiblingAnchor {
     cell_width: u32,
 }
 
+/// A generic Review entry cannot reinterpret a frozen explicit selection as
+/// the whole current source. This ticket owns only the two visible choices,
+/// not a photo decision or persisted scope.
+struct SavedSelectionChoice {
+    target: Target,
+    scope: crate::contact_sheet::Scope,
+    catalog_revision: u64,
+    nonce: u64,
+    revoked: bool,
+    viewport: Option<ChoiceViewport>,
+    painted: Option<[u32; 3]>,
+    displayed_new: Option<SavedNewProof>,
+    pressed_new: Option<SavedNewProof>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SavedNewProof {
+    nonce: u64,
+    host: ChoiceViewport,
+    painted: [u32; 3],
+    id: egui::Id,
+    hit: egui::Rect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChoiceViewport {
+    inner: Option<[u32; 2]>,
+    outer: Option<[u32; 2]>,
+    native_scale: Option<u32>,
+    focused: bool,
+}
+
+fn choice_viewport(ctx: &egui::Context) -> Option<ChoiceViewport> {
+    ctx.input(|i| {
+        if i.raw.viewport_id != egui::ViewportId::ROOT || i.viewport().visible() == Some(false) {
+            return None;
+        }
+        Some(ChoiceViewport {
+            inner: i.viewport().inner_rect.map(|r| [r.width().to_bits(), r.height().to_bits()]),
+            outer: i.viewport().outer_rect.map(|r| [r.width().to_bits(), r.height().to_bits()]),
+            native_scale: i.viewport().native_pixels_per_point.map(f32::to_bits),
+            focused: i.raw.focused,
+        })
+    })
+}
+
+fn reconcile_choice_viewport(app: &mut LightcraftApp, ctx: &egui::Context, establish: bool) {
+    if !pending_saved_choice(app) {
+        return;
+    }
+    let current = choice_viewport(ctx);
+    let Some(choice) = &mut app.cull_view.saved_selection_choice else { return };
+    if choice.viewport.is_some() && choice.viewport != current {
+        choice.revoked = true;
+    }
+    if establish {
+        let size = ctx.content_rect().size();
+        let painted = [size.x.to_bits(), size.y.to_bits(), ctx.pixels_per_point().to_bits()];
+        if choice.painted.is_some_and(|previous| previous != painted) {
+            choice.revoked = true;
+        }
+        if !choice.revoked && choice.viewport.is_none() {
+            choice.viewport = current;
+            choice.painted = Some(painted);
+        }
+    }
+}
+
+fn selection_source(source: &str) -> bool {
+    serde_json::from_str::<Value>(source).ok().is_some_and(|v| v.get("source").is_none() && v.get("selection").is_some())
+}
+
+fn valid_selection_source(source: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(source) else { return false };
+    let Some(object) = v.as_object() else { return false };
+    let Some(ids) = v.get("selection").and_then(Value::as_array) else { return false };
+    !ids.is_empty()
+        && object.keys().all(|key| matches!(key.as_str(), "selection" | "pairMode"))
+        && v.get("pairMode").is_none_or(|pair| pair == true)
+        && ids.iter().all(|id| id.as_u64().is_some_and(|id| id != 0))
+        && ids.windows(2).all(|pair| pair[0].as_u64() < pair[1].as_u64())
+}
+
+// The retained run can be unfinished while its current display scope is
+// empty. Preserve its identity even when there is no staged frame.
+fn saved_choice_target(app: &LightcraftApp) -> Option<Target> {
+    let run = app.session.cull_run.as_ref()?;
+    Some(Target { generation: app.session.library_generation(), run: run.serial, photo: run.staged().unwrap_or(0) })
+}
+
+fn next_saved_choice_nonce() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn new_saved_selection_choice(app: &LightcraftApp) -> Option<SavedSelectionChoice> {
+    Some(SavedSelectionChoice {
+        target: saved_choice_target(app)?,
+        scope: crate::contact_sheet::Scope::new(&app.session),
+        catalog_revision: app.session.catalog.revision,
+        nonce: next_saved_choice_nonce(),
+        revoked: false,
+        viewport: None,
+        painted: None,
+        displayed_new: None,
+        pressed_new: None,
+    })
+}
+
+fn pending_saved_choice(app: &LightcraftApp) -> bool {
+    app.ui.view == ViewMode::Cull && app.cull_view.saved_selection_choice.is_some()
+}
+
+fn saved_choice_current(app: &LightcraftApp) -> bool {
+    pending_saved_choice(app)
+        && !ab::covered(app)
+        && !app.session.view_updating()
+        && app.cull_view.saved_selection_choice.as_ref().is_some_and(|choice| {
+            !choice.revoked
+                && saved_choice_target(app) == Some(choice.target)
+                && choice.scope.matches(&app.session)
+                && choice.catalog_revision == app.session.catalog.revision
+        })
+}
+
+fn revoke_saved_choice(app: &mut LightcraftApp) {
+    if let Some(choice) = &mut app.cull_view.saved_selection_choice {
+        choice.revoked = true;
+        choice.displayed_new = None;
+        choice.pressed_new = None;
+    }
+}
+
+fn reconcile_saved_choice(app: &mut LightcraftApp) {
+    if pending_saved_choice(app) && !saved_choice_current(app) {
+        revoke_saved_choice(app);
+    }
+}
+
+fn saved_choice_can_resume(app: &LightcraftApp) -> bool {
+    saved_choice_current(app)
+        && app.session.cull_run.as_ref().is_some_and(|run| {
+            run.run().observed_only()
+                && valid_selection_source(run.source_key())
+                && run.pair_scope_matches(&app.session.catalog)
+                && run.staged().is_some_and(|id| app.session.catalog.photo(PhotoId(id)).is_some())
+        })
+}
+
+fn resume_saved_selection(app: &mut LightcraftApp) {
+    if !saved_choice_can_resume(app) {
+        revoke_saved_choice(app);
+        return;
+    }
+    // No cull.start: keep exactly the catalog-owned serial, target, frozen
+    // partition, and marks. A new actual Stage paint must earn readiness.
+    clear_route_input(app);
+    app.cull_view.saved_selection_choice = None;
+    app.cull_view.mode = Mode::Stage;
+    app.cull_view.message = None;
+}
+
 /// View-only state, not part of a library or undo history.
 pub(crate) struct State {
     pub(crate) mode: Mode,
@@ -180,6 +344,7 @@ pub(crate) struct State {
     generation: u64,
     serial: u64,
     resumed: bool,
+    saved_selection_choice: Option<SavedSelectionChoice>,
     reads: bool,
     reads_explicit: bool,
     reads_grouped: bool,
@@ -215,6 +380,7 @@ impl Default for State {
             generation: 0,
             serial: 0,
             resumed: false,
+            saved_selection_choice: None,
             reads: true,
             reads_explicit: false,
             reads_grouped: false,
@@ -389,14 +555,25 @@ fn enter_with_policy(app: &mut LightcraftApp, p: &Value, source_lens: bool) -> R
     params["observedOnly"] = json!(true);
     // Returning to Cull must show its explicit restart offer for a stale
     // legacy grouping, rather than silently replacing the run or bouncing to Grid.
+    let saved_selection = source_lens
+        && params["restart"] != true
+        && app.session.cull_run.as_ref().is_some_and(|run| selection_source(run.source_key()) && run.run().counts().to_go() > 0);
     let stale = params["restart"] != true
         && (app.session.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&app.session.catalog)) || (source_lens && source_mismatch(app)));
-    let response = if stale { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
-    let serial = response["run"].as_u64().unwrap_or_default();
+    let response = if stale || saved_selection { app.run("cull.state", json!({}))? } else { app.run("cull.start", params)? };
+    let saved_selection_choice = if saved_selection { new_saved_selection_choice(app) } else { None };
+    let serial = saved_selection_choice.as_ref().map_or_else(|| response["run"].as_u64().unwrap_or_default(), |choice| choice.target.run);
     let hints = app.ui.settings.cull_key_hints;
     let recovery = app.cull_view.recovery.retired();
-    app.cull_view =
-        State { serial, generation: app.session.library_generation(), resumed: old == Some(serial), hints, recovery, ..Default::default() };
+    app.cull_view = State {
+        serial,
+        generation: app.session.library_generation(),
+        resumed: old == Some(serial),
+        saved_selection_choice,
+        hints,
+        recovery,
+        ..Default::default()
+    };
     app.ui.view = ViewMode::Cull;
     app.ui.fullscreen = false;
     app.ui.tool.clear();
@@ -457,6 +634,10 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
 /// A change to the source/filter is not a change to a frozen run. Refuse
 /// decisions until the person explicitly starts a run from the new source.
 pub(crate) fn source_mismatch(app: &LightcraftApp) -> bool {
+    // A pending choice owns no Stage/Board/recovery decision authority.
+    if pending_saved_choice(app) {
+        return true;
+    }
     let Some(run) = app.session.cull_run.as_ref() else {
         return false;
     };
@@ -593,6 +774,9 @@ pub(crate) fn menu_decision(app: &mut LightcraftApp, id: &str, p: &Value) -> Opt
 }
 
 pub(crate) fn commit_return(app: &mut LightcraftApp) {
+    if pending_saved_choice(app) {
+        return; // only a native choice button may resolve this route
+    }
     if source_mismatch(app) {
         let _ = enter(app, &json!({"sourceOnly":true,"restart":true}));
         return;
@@ -623,6 +807,13 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
 /// another paint. Read queries and renderer acknowledgments are not gestures.
 pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
     recovery::before_command(app, id);
+    // Explicit engine mutations keep their existing behavior; invalidate
+    // this UI choice even when a mutation returns to the same staged ID.
+    if id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.summary" | "cull.undoLastInfo" | "cull.taste" | "cull.presented" | "cull.survey")
+    {
+        revoke_saved_choice(app);
+    }
+    reconcile_saved_choice(app);
     let covered = ab::covered(app);
     if app.cull_view.mode == Mode::AB
         && (covered
@@ -634,6 +825,7 @@ pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
     covered
 }
 pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
+    reconcile_saved_choice(app);
     if app.cull_view.mode == Mode::AB && (covered_before || ab::covered(app) || source_mismatch(app)) {
         // Even if a direct Control cancel closes the modal before another
         // paint, the command that opened it already retired the proof.
@@ -644,6 +836,7 @@ pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
 /// Hidden/logic-only root viewport metadata can retire a cold recovery
 /// without a new body or inspection of the previous UI input.
 pub(crate) fn recovery_logic_boundary(app: &mut LightcraftApp, ctx: &egui::Context) {
+    reconcile_choice_viewport(app, ctx, false);
     recovery::logic_boundary(app, ctx);
 }
 
@@ -651,6 +844,7 @@ pub(crate) fn recovery_logic_boundary(app: &mut LightcraftApp, ctx: &egui::Conte
 /// routed through run_typed. Revoke input authority before returning to
 /// a script which may submit another command ahead of the next paint.
 pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
+    revoke_saved_choice(app);
     app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB {
         ab::retire(app);
@@ -660,6 +854,7 @@ pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
 /// Only transient UI input/ready proof is invalidated. The frozen run,
 /// scope, observed decisions and current cursor stay in the engine.
 pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    revoke_saved_choice(app);
     app.cull_view.recovery.retire();
     app.cull_view.ab.invalidate();
     app.cull_view.armed = None;
@@ -689,6 +884,9 @@ pub(crate) fn back(app: &mut LightcraftApp) {
     }
 }
 pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
+    if pending_saved_choice(app) {
+        return;
+    }
     app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB || mode == Mode::AB {
         ab::retire(app);
@@ -721,6 +919,10 @@ fn strip_window(current: usize, len: usize, width: f32) -> std::ops::Range<usize
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
+    if pending_saved_choice(app) {
+        saved_selection_card(app, ui);
+        return;
+    }
     if app.session.cull_run.is_none() {
         ui.vertical_centered(|ui| {
             ui.heading(tr("Cull this source"));
@@ -1058,6 +1260,175 @@ fn metric(ui: &mut Ui, number: usize, label: &str, color: egui::Color32) {
         ui.label(RichText::new(tr(label)).size(12.0).color(Tokens::get(ui.ctx()).text_label));
     });
 }
+fn saved_choice_control(ui: &mut Ui, id: &str, label: &str, tip: &str, primary: bool) -> bool {
+    ui.push_id(id, |ui| control(ui, id, label, tip, primary)).inner
+}
+
+fn saved_new_valid(app: &LightcraftApp, ctx: &egui::Context, proof: &SavedNewProof) -> bool {
+    saved_choice_current(app)
+        && !crate::shortcuts::popup_open(app, ctx)
+        && choice_viewport(ctx) == Some(proof.host)
+        && proof.host.focused
+        && app.cull_view.saved_selection_choice.as_ref().is_some_and(|choice| choice.nonce == proof.nonce && choice.painted == Some(proof.painted))
+}
+
+fn complete_saved_new(app: &mut LightcraftApp, ctx: &egui::Context, shown: Option<SavedNewProof>, hidden: bool) {
+    if !pending_saved_choice(app) {
+        return;
+    }
+    if let Some(proof) = shown
+        && !hidden
+        && saved_new_valid(app, ctx, &proof)
+    {
+        if let Some(choice) = &mut app.cull_view.saved_selection_choice {
+            choice.displayed_new = Some(proof);
+        }
+    } else if hidden || app.cull_view.saved_selection_choice.as_ref().is_some_and(|choice| choice.displayed_new.is_some()) {
+        // An accepted body disappeared, was covered, or no longer owns its
+        // control. A previous press or accessibility node cannot replace it.
+        revoke_saved_choice(app);
+    }
+}
+
+/// A completed body may settle by a few points while the same host, source,
+/// selection, revision and frozen run still own the choice. It must not
+/// authorize a click at the old rectangle, but an unarmed layout settle is
+/// not a source change. Re-key the native controls and require a new completed
+/// proof; a held/pressed pointer still retires the whole ticket.
+fn retire_saved_new_layout(choice: &mut SavedSelectionChoice, pointer_active: bool) {
+    if choice.pressed_new.is_some() || pointer_active {
+        choice.revoked = true;
+    } else {
+        choice.nonce = next_saved_choice_nonce();
+    }
+    choice.displayed_new = None;
+    choice.pressed_new = None;
+}
+
+fn saved_new_clicked(app: &mut LightcraftApp, ui: &mut Ui, nonce: u64) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let label = tr("Start new review");
+    let tip = tr("Freeze a new review of the current source");
+    let response = ui
+        .push_id("start-new-source", |ui| {
+            ui.add(
+                egui::Button::new(RichText::new(label).size(13.0).color(t.text).strong())
+                    .fill(t.cell)
+                    .stroke(egui::Stroke::new(1.0, t.divider))
+                    .corner_radius(6.0)
+                    .min_size(vec2(36.0, 30.0)),
+            )
+        })
+        .inner
+        .on_hover_text(tip);
+    crate::widgets::register_response("cull:start-new-source", response.rect, &response);
+    if ui.is_sizing_pass() || ui.ctx().will_discard() {
+        return false;
+    }
+    let Some(host) = choice_viewport(ui.ctx()) else { return false };
+    let size = ui.ctx().content_rect().size();
+    let proof = SavedNewProof {
+        nonce,
+        host,
+        painted: [size.x.to_bits(), size.y.to_bits(), ui.ctx().pixels_per_point().to_bits()],
+        id: response.id,
+        hit: response.interact_rect,
+    };
+    if !response.enabled() || !proof.hit.is_positive() || !crate::widgets::on_live_layer(&response) || !saved_new_valid(app, ui.ctx(), &proof) {
+        revoke_saved_choice(app);
+        return false;
+    }
+    let Some(choice) = &mut app.cull_view.saved_selection_choice else { return false };
+    if choice.displayed_new.as_ref().is_some_and(|prior| *prior != proof) {
+        // saved_new_valid above already checked exact semantic authority,
+        // live host/viewport, focus, and absence of a popup. Invalidate even
+        // an AX/keyboard click reported in this drifting body, not just pointer
+        // input. The fresh nonce makes any old native accessibility ID stale.
+        let pointer_active = ui.ctx().input(|i| i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released());
+        retire_saved_new_layout(choice, pointer_active);
+        app.cull_view.presentation.saved_new = None;
+        ui.ctx().request_repaint();
+        return false;
+    }
+    app.cull_view.presentation.saved_new = Some(proof.clone());
+    if choice.displayed_new.as_ref() != Some(&proof) {
+        return false;
+    }
+    if ui.ctx().input(|i| i.pointer.primary_pressed()) && !response.clicked() && response.is_pointer_button_down_on() {
+        choice.pressed_new = Some(proof.clone());
+    }
+    if !release_pointer_focus(&response).clicked() {
+        if ui.ctx().input(|i| i.pointer.primary_released()) {
+            choice.pressed_new = None;
+        }
+        return false;
+    }
+    let owns = if crate::widgets::pointer_clicked(&response) {
+        choice.pressed_new.as_ref() == Some(&proof) || ab::ordered_pointer_click(&response)
+    } else {
+        !ui.ctx().input(|i| i.pointer.primary_down())
+    };
+    choice.pressed_new = None;
+    owns
+}
+
+fn saved_selection_card(app: &mut LightcraftApp, ui: &mut Ui) {
+    reconcile_saved_choice(app);
+    let established = !ui.is_sizing_pass() && !ui.ctx().will_discard();
+    reconcile_choice_viewport(app, ui.ctx(), established);
+    let Some(choice) = app.cull_view.saved_selection_choice.as_ref() else { return };
+    let nonce = choice.nonce;
+    let current = saved_choice_current(app);
+    let resume = saved_choice_can_resume(app);
+    let name = app.session.cull_run.as_ref().map_or_else(String::new, |run| run.name.clone());
+    let new_source = crate::i18n::source_title(&app.session);
+    let live = !ui.is_sizing_pass()
+        && !ui.ctx().will_discard()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && ui.ctx().input(|i| i.viewport().visible() != Some(false))
+        && !ab::covered(app);
+    ui.push_id(("saved-selection-choice", nonce), |ui| {
+        card(ui, 480.0, 270.0, |ui| {
+            ui.label(RichText::new(tr("Saved review")).size(26.0).strong());
+            if current {
+                ui.label(&name);
+                if resume
+                    && saved_choice_control(ui, "resume-saved", tr("Resume saved stack"), "Continue the exact saved group", true)
+                    && live
+                    && !ui.ctx().will_discard()
+                {
+                    reconcile_choice_viewport(app, ui.ctx(), false);
+                    resume_saved_selection(app);
+                    return;
+                }
+                if !resume {
+                    ui.label(tr("The saved group cannot be resumed safely."));
+                }
+                ui.add_space(12.0);
+                ui.label(&new_source);
+                if saved_new_clicked(app, ui, nonce) && live && !ui.ctx().will_discard() {
+                    reconcile_choice_viewport(app, ui.ctx(), false);
+                    if !saved_choice_current(app) {
+                        return;
+                    }
+                    if let Err(error) = enter(app, &json!({"sourceOnly":true,"restart":true})) {
+                        app.toast_error(ui.ctx(), error);
+                    }
+                    return;
+                }
+            } else {
+                ui.label(tr("The source changed. Return to the library to choose again."));
+            }
+            if saved_choice_control(ui, "cancel-saved-choice", tr("Back to Library"), "Return without changing the saved review", false)
+                && live
+                && !ui.ctx().will_discard()
+            {
+                back(app);
+            }
+        });
+    });
+}
+
 fn start_card(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let t = Tokens::get(ui.ctx());
     let recovery = recovery::prepare(app, ui.ctx());

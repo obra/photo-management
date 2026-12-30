@@ -89,6 +89,12 @@ pub(crate) fn run(app: &mut LightcraftApp, id: &str) -> Result<Value, String> {
     if app.ui.view != ViewMode::Cull {
         return Err("Open Cull first".into());
     }
+    if super::pending_saved_choice(app) {
+        if id == "cullView.back" {
+            back(app);
+        }
+        return Ok(Value::Null);
+    }
     // A second Return may leave the same armed intention in place; every
     // other action, including a mode change, disarms.
     if id != "cullView.start" {
@@ -252,6 +258,15 @@ pub(crate) fn handle_keys(app: &mut LightcraftApp, ctx: &egui::Context) -> bool 
         events.retain(|event| !escape(event));
     } else if window_cancel && !events.iter().any(escape) {
         events.push(egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    }
+    if super::pending_saved_choice(app) {
+        app.cull_view.armed = None;
+        // Enter/Space belong to the native focused choice controls. Never
+        // dispatch the legacy mismatch Return (which starts a new run).
+        if events.iter().any(escape) {
+            back(app);
+        }
+        return true;
     }
     if super::source_mismatch(app) {
         app.cull_view.armed = None;

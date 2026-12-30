@@ -551,18 +551,38 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
         ids.len().max(1)
     } else if ids.len() <= 4 {
         2
+    } else if ids.len() <= 6 {
+        // Five or six still need exactly two rows at three columns.
+        // Four columns only shrink every fitted landscape and create gaps.
+        3
     } else {
         4
     };
-    let rows = ids.len().max(1).div_ceil(cols);
+    let count = ids.len();
+    let rows = count.max(1).div_ceil(cols);
     let size = vec2(area.width() / cols as f32, area.height() / rows as f32);
     let mut ready = false;
     for (i, id) in ids.into_iter().enumerate() {
-        let origin = area.left_top() + vec2((i % cols) as f32 * size.x, (i / cols) as f32 * size.y);
+        let row_start = i / cols * cols;
+        // Only center the short five-frame row; retain other established
+        // grid layouts and all frozen frame ordering.
+        let missing = if count == 5 { cols - (count - row_start).min(cols) } else { 0 };
+        let x = (i % cols) as f32 * size.x + missing as f32 * size.x * 0.5;
+        let origin = area.left_top() + vec2(x, (i / cols) as f32 * size.y);
         let rect = Rect::from_min_size(origin, size).shrink(5.0);
         let resp = ui.allocate_rect(rect, egui::Sense::click());
         super::release_pointer_focus(&resp);
-        let observed = tile(app, ui, id, rect, zoom && mode != Mode::Grid);
+        let tile_zoom = zoom && mode != Mode::Grid;
+        let px = edge(app, PhotoId(id), tile_zoom);
+        let pic = draw(app, ui, PhotoId(id), rect, px, tile_zoom);
+        if !tile_zoom
+            && let Some(pic) = pic.as_ref().filter(|p| p.decision_ready())
+            && !ui.ctx().will_discard()
+            && ui.clip_rect().contains_rect(pic.fitted(rect))
+        {
+            crate::widgets::register_geometry(ui.ctx(), format!("cull:multi-image:{id}"), pic.fitted(rect));
+        }
+        let observed = finish_tile(app, ui, id, rect, tile_zoom, pic);
         if id == s.target.photo {
             ready = observed;
             ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0, super::selection_color(ui.ctx())), egui::StrokeKind::Inside);
