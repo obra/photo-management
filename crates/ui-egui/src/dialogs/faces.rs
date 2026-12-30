@@ -172,7 +172,7 @@ impl Setup {
                 Some(("Face recognition is off. Turn it on to get name suggestions and see look-alike faces together.", "Turn on name suggestions"))
             }
             Setup::GetModel => {
-                Some(("Face recognition needs a model to suggest names: a one-time download, in Settings.", "Set up face recognition"))
+                Some(("Face recognition needs a compatible model to suggest names. Set it up in Settings.", "Set up face recognition"))
             }
             Setup::Running | Setup::Unavailable => None,
         }
@@ -483,7 +483,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                                     open_page(app, url);
                                 }
                             }
-                            if !host.is_empty() {
+                            if !host.is_empty() && (m["fromCatalog"] == true || id == "yunet-2023mar") {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = format!(
                                     "Shows the model's terms, then downloads {} from {host} and installs it{}. Nothing else is sent.",
@@ -590,7 +590,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
 /// nothing is fetched before.
 pub fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
     if let Some(id) = m["id"].as_str()
-        && matches!(id, "yunet-2023mar" | "sface-2021dec" | "auraface-v1")
+        && id == "yunet-2023mar"
     {
         let _ = app.run("app.settings", json!({"tab":"models","model":id}));
         return;

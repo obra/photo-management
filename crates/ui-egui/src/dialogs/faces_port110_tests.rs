@@ -87,13 +87,14 @@ fn download_release_opens_terms_once_without_starting_a_fetch() {
     let mut frames = Frames::new();
     let mut app = app();
     let mut model = model();
-    model["id"] = json!("sface-2021dec");
+    model["id"] = json!("yunet-2023mar");
+    model["role"] = json!("detector");
     frames.settle(|ui| draw_model(ui, &mut app, &model, None));
-    frames.click("faces:download:sface-2021dec", PointerButton::Secondary, 0.0, |ui| {
+    frames.click("faces:download:yunet-2023mar", PointerButton::Secondary, 0.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
     assert!(app.ui.dialog.is_none(), "a secondary click must not download");
-    frames.click("faces:download:sface-2021dec", PointerButton::Primary, 0.0, |ui| {
+    frames.click("faces:download:yunet-2023mar", PointerButton::Primary, 0.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
     assert_eq!(app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
@@ -107,12 +108,27 @@ fn download_uses_sdk_primary_release_after_a_long_hold() {
     let mut frames = Frames::new();
     let mut app = app();
     let mut model = model();
-    model["id"] = json!("sface-2021dec");
+    model["id"] = json!("yunet-2023mar");
+    model["role"] = json!("detector");
     frames.settle(|ui| draw_model(ui, &mut app, &model, None));
-    frames.click("faces:download:sface-2021dec", PointerButton::Primary, 1.0, |ui| {
+    frames.click("faces:download:yunet-2023mar", PointerButton::Primary, 1.0, |ui| {
         draw_model(ui, &mut app, &model, None);
     });
     assert_eq!(app.ui.dialog, Some(Dialog::Settings { tab: "models".into() }));
+    assert!(app.session.face_downloads.snapshot().is_empty());
+}
+
+#[test]
+fn unqualified_recognition_rows_offer_the_source_page_but_not_a_builtin_download() {
+    let mut frames = Frames::new();
+    let mut app = app();
+    for id in ["sface-2021dec", "auraface-v1"] {
+        let mut model = model();
+        model["id"] = json!(id);
+        frames.settle(|ui| draw_model(ui, &mut app, &model, None));
+        assert!(frames.rects.iter().any(|(name, _)| name == &format!("faces:get:{id}")));
+        assert!(!frames.rects.iter().any(|(name, _)| name == &format!("faces:download:{id}")));
+    }
     assert!(app.session.face_downloads.snapshot().is_empty());
 }
 

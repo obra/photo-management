@@ -289,14 +289,6 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
                 } else if shown == "models" {
                     model_action = models::draw(app, ui, &Tokens::get(ui.ctx()));
                 } else {
-                    if model_detail(&shown) && controls::button(ui, "settingsModelsBack", "Back to AI Models", true) && !ui.ctx().will_discard() {
-                        models::retire_local_if_pending(app);
-                        app.ai_models_settings_epoch = app.ai_models_settings_epoch.wrapping_add(1);
-                        *tab = "models".into();
-                        app.ai_models_ui.dirty = true;
-                        models::clear_review(ui.ctx());
-                        ui.ctx().request_repaint();
-                    }
                     body(app, ui, shown.as_str());
                 }
                 // (what the page took: wider than the room for it would mean a control is cut off)

@@ -490,8 +490,8 @@ fn ai_models_is_one_tab_with_reachable_legacy_details() {
             assert!(!has(&h, &format!("button:settingsTab-{old}")));
         }
         assert!(has(&h, heading));
-        assert!(has(&h, "button:settingsModelsBack"));
-        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:settingsModelsBack"}), T)["ok"], true);
+        // Use the already visible AI Models tab to return instead of adding a redundant button that consumes page height.
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:settingsTab-models"}), T)["ok"], true);
         h.settle(T);
         assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "models".into() }));
     }
@@ -549,6 +549,7 @@ fn ai_models_licence_review_is_local_and_retires_on_route_aba() {
 #[test]
 fn ai_models_local_receipt_repick_retires_stale_native_accept() {
     let tmp = TempFolder::new("ai-models-local-aba");
+    std::fs::create_dir_all(&tmp.0).unwrap();
     let mut sess = lightcraft_engine::Session::new().with_fs();
     sess.face_models_dir = Some(tmp.0.join("faces"));
     let a = tmp.0.join("A.onnx");
@@ -565,6 +566,9 @@ fn ai_models_local_receipt_repick_retires_stale_native_accept() {
     h.app.run("dialog.faceModel", json!({"path":b.to_string_lossy()})).unwrap();
     h.settle(T);
     assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["fileName"], "B.onnx");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelectLocal"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled && hit.id != old)));
     h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
         action: egui::accesskit::Action::Click,
         target_tree: egui::accesskit::TreeId::ROOT,
@@ -573,6 +577,7 @@ fn ai_models_local_receipt_repick_retires_stale_native_accept() {
     }));
     h.step();
     assert!(!tmp.0.join("faces").exists());
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["fileName"], "B.onnx");
     h.app.run("app.settings", json!({"tab":"general"})).unwrap();
     h.app.run("app.settings", json!({"tab":"models"})).unwrap();
     h.settle(T);
@@ -593,7 +598,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
         let bar = "settings:modelsApprovalBar";
         let accept = "button:modelsAcceptSelected";
         let first = "check:modelsSelect-yunet-2023mar";
-        let people = "check:modelsSelect-auraface-v1";
+        let people = "button:modelsDetails-sface-2021dec";
         let pinned = h.app.widgets.iter().any(|(id, _)| id == bar);
         if size[0] == 1280.0 {
             assert!(pinned, "normal Settings should pin model approval");
@@ -636,12 +641,26 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             }
             scroll(&mut h, -120.0);
         }
-        assert!(visible(&h, people), "optional model terms must be reachable");
+        assert!(visible(&h, people), "recognition detail must be reachable");
+        for id in ["check:modelsSelect-sface-2021dec", "check:modelsSelect-auraface-v1"] {
+            assert!(!crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled));
+        }
+        assert!(h.painted_text().iter().any(|s| s.contains("Built-in download is not qualified")));
+
         if pinned {
             assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
         }
         assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
-        assert_eq!(h.request("ui.clickWidget", json!({"id":people}), T)["ok"], true);
+        for _ in 0..20 {
+            if visible(&h, first) {
+                break;
+            }
+            scroll(&mut h, 120.0);
+        }
+        assert!(visible(&h, first));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
+        h.step();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
         h.step();
         if !pinned {
             for _ in 0..20 {

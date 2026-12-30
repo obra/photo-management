@@ -1044,7 +1044,10 @@ fn download_shows_the_terms_first_and_fetches_nothing_until_accepted() {
     h.settle(SETTLE);
     h.step();
     let runtime = h.app.session.execute("faces.models.list", &json!({})).unwrap()["runtime"] == true;
-    let r = h.request("ui.clickWidget", json!({"id": "faces:download:sface-2021dec"}), t);
+    for id in ["faces:download:sface-2021dec", "faces:download:auraface-v1"] {
+        assert_eq!(h.request("ui.clickWidget", json!({"id":id}), t)["ok"], false);
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "faces:download:yunet-2023mar"}), t);
     if !runtime {
         assert_eq!(r["ok"], false, "a build that cannot run the model offers no download: {r}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1060,7 +1063,7 @@ fn download_shows_the_terms_first_and_fetches_nothing_until_accepted() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["offer"]["id"] == "sface-2021dec" && row["offer"]["licence"]["commercial"] == "unknown")
+            .any(|row| row["offer"]["id"] == "yunet-2023mar" && row["offer"]["licence"]["commercial"] == "yes")
     );
     assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
     assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));

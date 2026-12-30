@@ -251,7 +251,8 @@ fn a_failing_download_ends_with_an_error_and_never_blocks() {
     assert!(!st.finished);
     assert!(!st.cancelled, "a failure is not a cancel");
     let e = st.error.unwrap();
-    assert!(e.contains("not found"), "{e}");
+    assert_eq!(e, "Could not download the SAM 3 model. Check connection and publisher access, then retry.");
+    assert!(!e.contains(&base), "configured source address was exposed: {e}");
     assert!(!s.segmenter.installed());
     // nothing was left behind under a real name, and no error page was saved
     for f in ["model.safetensors", "vocab.json", "merges.txt", "vocab.json.part"] {

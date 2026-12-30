@@ -696,7 +696,7 @@ fn configured_source_progress_and_failure_hide_private_paths() {
     let f = FileSpec { name: "model.bin", size: Some(3), sha256: None, max: 3 };
     let opts = Options { private_source: true, ..quick() };
     let mut seen = vec![];
-    download(&[f.clone()], &[file_url(&src)], &dst, &opts, &AtomicBool::new(false), &mut |p| seen.push(p.clone())).unwrap();
+    download(std::slice::from_ref(&f), &[file_url(&src)], &dst, &opts, &AtomicBool::new(false), &mut |p| seen.push(p.clone())).unwrap();
     assert!(!seen.is_empty() && seen.iter().all(|p| p.mirror == "configured source"));
     let error = download(&[f], &[file_url(&bad)], &dst2, &opts, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
     assert!(!error.to_string().contains("private-source-absent-marker"));

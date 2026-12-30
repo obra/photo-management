@@ -496,14 +496,9 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "This version can't store your own denoise models. Use the desktop app for that.");
         return;
     }
-    hint(
-        ui,
-        t,
-        "Cleans noise out of raw photos before the picture is built: the AI Denoise Amount slider under Detail sets how much of it you see. \
-         Your files are never changed and no extra files are made in your library: the cleaned picture is cached data that is made again when needed.",
-    );
+    hint(ui, t, "Denoises RAW before rendering. Adjust AI Denoise Amount in Detail. Originals stay untouched; results are cached.");
     let runtime = list["runtime"].as_bool() == Some(true);
-    hint(ui, t, "The default applies when a photo is first denoised. Photos with a saved method keep it.");
+    hint(ui, t, "The default applies to new denoising; saved methods are kept.");
     if list["model"].is_null() {
         hint(ui, t, "Default for new denoising: the built-in denoiser.");
     }

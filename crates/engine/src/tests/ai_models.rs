@@ -176,20 +176,25 @@ fn nima_acceptance_is_inert_until_explicit_session_enable() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
-fn optional_recognition_is_selected_only_and_never_part_of_recommended_setup() {
+fn unqualified_recognition_is_visible_but_not_a_built_in_approval() {
     let home = super::TestDir::new("optional-model-selected");
     let mut s = Session::new();
     s.face_models_dir = Some(home.join("faces"));
     let snap = s.ai_models_snapshot();
-    assert!(snap["recommendedPlan"]["items"].as_array().unwrap().iter().all(|r| r["id"] != "sface-2021dec" && r["id"] != "auraface-v1"));
-    let item = approval_for(&s, "sface-2021dec");
-    let batch = s.execute("ai.models.approveSelected", &json!({"schema":1,"items":[item],"acknowledged":true})).unwrap();
-    assert_eq!(batch["total"], 1);
-    assert!(s.ai_models.holds("sface-2021dec"));
-    assert!(!s.ai_models.holds("yunet-2023mar"));
-    assert!(s.face_downloads.snapshot().is_empty());
+    for manifest in [lightcraft_faces::known::sface(), lightcraft_faces::known::auraface()] {
+        let id = &manifest.id;
+        assert!(!snap["recommendedPlan"]["items"].as_array().unwrap().iter().any(|r| r["id"] == *id));
+        assert!(!snap["approvalOffers"].as_array().unwrap().iter().any(|r| r["offer"]["id"] == *id));
+        assert!(snap["models"].as_array().unwrap().iter().any(|r| r["id"] == *id && r["state"] == "unavailable"));
+        let descriptor = lightcraft_faces::known::download(id).unwrap();
+        let item = json!({"offer":{"id":id,"version":manifest.version,"sourceUrl":descriptor.url,"sizeBytes":descriptor.size_bytes,"licence":manifest.licence},"action":"installOnly"});
+        for items in [vec![item.clone()], vec![approval_for(&s, "yunet-2023mar"), item]] {
+            assert!(s.execute("ai.models.approveSelected", &json!({"schema":1,"items":items,"acknowledged":true})).is_err());
+            assert_eq!(s.ai_models_snapshot()["batch"]["state"], "idle");
+            assert!(s.face_downloads.snapshot().is_empty());
+        }
+    }
     assert!(!home.join("faces").exists());
-    s.execute("ai.models.cancel", &json!({})).unwrap();
 }
 
 #[test]

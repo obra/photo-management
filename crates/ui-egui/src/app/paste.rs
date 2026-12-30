@@ -108,10 +108,16 @@ mod tests {
             app.paste_feedback(&Err(missing));
             assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("The SAM 3 model is not installed"));
             if lightcraft_engine::segment::Segmenter::AVAILABLE {
-                assert_eq!(app.ui.dialog, Some(state::Dialog::SamModel { then: None, error: None }));
+                assert_eq!(app.ui.dialog, Some(state::Dialog::Settings { tab: "models".into() }));
+                assert_eq!(app.ai_models_ui.focus, Some("AI masks"));
             } else {
                 assert_eq!(app.ui.dialog.is_some(), open_paste_dialog, "no offer without AI masks in this build");
             }
+            assert!(!app.ui.sam_downloading);
+            assert!(!app.session.segmenter.download_status().running);
+            assert!(!app.session.segmenter.busy());
+            assert!(app.session.segmenter.pending_clicks().is_none());
+            assert_eq!(app.session.ai_models_snapshot()["batch"]["state"], "idle");
         }
     }
 

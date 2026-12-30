@@ -44,11 +44,6 @@ impl Rec {
             Self::RawNind => None,
         }
     }
-    fn optional_admitted(self, s: &Session) -> bool {
-        !self.is_optional()
-            || (crate::face_download::ApprovedInstallOnly::builtin(self.id()).is_some()
-                && self.root(s).is_some_and(|d| face_models::approved_destination(&d, self.id(), SELECTED).is_ok()))
-    }
     fn offer(self) -> Option<Value> {
         match self {
             Self::YuNet | Self::SFace | Self::AuraFace => {
@@ -95,7 +90,7 @@ impl Rec {
         !self.installed(s) && self.root(s).is_some_and(|d| d.join(self.id()).exists())
     }
     fn missing(self, s: &Session) -> bool {
-        self.supported(s) && !self.installed(s) && !self.conflict(s) && self.optional_admitted(s)
+        !self.is_optional() && self.supported(s) && !self.installed(s) && !self.conflict(s)
     }
 }
 fn missing(s: &Session) -> Vec<Rec> {
@@ -109,6 +104,11 @@ fn plan_for(rows: &[Rec]) -> Value {
 
 const SELECTED: &str = "ai.models.approveSelected";
 fn download_approval(r: Rec) -> Option<Value> {
+    // The published weights' recognition provenance is not independently qualified for the first release.
+    // Keep the existing explicit user-supplied / separately reviewed catalogue paths, not a built-in batch offer.
+    if r.is_optional() {
+        return None;
+    }
     Some(json!({"offer":r.offer()?,"action":"installOnly"}))
 }
 const RECEIPT_CAP: u64 = 32 << 10;
@@ -299,10 +299,8 @@ impl ApprovalStore {
         if rows.is_empty() && remember.is_empty() {
             return Ok(vec![]);
         }
-        if remember.is_empty() {
-            if !self.record_present()? {
-                return Ok(vec![]);
-            }
+        if remember.is_empty() && !self.record_present()? {
+            return Ok(vec![]);
         }
         self.edit(!remember.is_empty(), |doc| {
             let mut attempts = Vec::new();
@@ -445,9 +443,6 @@ fn validate_selected(s: &Session, p: &Value) -> std::result::Result<(Vec<Rec>, b
                     );
                 }
             } else {
-                if !r.optional_admitted(s) {
-                    return Err("The optional recognition model cannot be installed without changing an enabled recognition setting. Disable recognition first.".into());
-                }
                 rows.push(r);
             }
         }
@@ -625,10 +620,10 @@ impl Batch {
     }
     // Keep a stalled disk read owned by this batch even if the user cancels. Do not start another until it has returned.
     fn reap_disk(&mut self) -> bool {
-        if let Some((_, rx)) = &self.disk {
-            if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                return false;
-            }
+        if let Some((_, rx)) = &self.disk
+            && matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return false;
         }
         self.disk = None;
         true
@@ -680,10 +675,10 @@ impl Batch {
                 false
             }
             Job::Installed if r.installed_exact(s) => {
-                if !self.stop {
-                    if let Some((_, attempt)) = self.approval_attempts.iter().find(|(model, _)| *model == r) {
-                        s.ai_model_approvals.clear_attempt(r, *attempt);
-                    }
+                if !self.stop
+                    && let Some((_, attempt)) = self.approval_attempts.iter().find(|(model, _)| *model == r)
+                {
+                    s.ai_model_approvals.clear_attempt(r, *attempt);
                 }
                 self.done(r);
                 true
@@ -814,8 +809,7 @@ fn rec_row(s: &Session, r: Rec, installed_version: Option<&str>) -> Value {
     let offer = r.offer().unwrap_or(Value::Null);
     let (name, provenance) = match r {
         Rec::YuNet | Rec::SFace | Rec::AuraFace => {
-            let m = r.face_manifest().expect("face model");
-            (m.name, m.provenance)
+            r.face_manifest().map(|m| (m.name, m.provenance)).unwrap_or_else(|| (r.id().into(), String::new()))
         }
         Rec::RawNind => {
             lightcraft_denoise::known::find(RAWNIND).map(|k| (k.manifest.name, k.manifest.provenance)).unwrap_or(("RawNIND".into(), String::new()))
@@ -823,7 +817,9 @@ fn rec_row(s: &Session, r: Rec, installed_version: Option<&str>) -> Value {
     };
     let is_installed = installed_version.is_some();
     let conflict = !is_installed && r.root(s).is_some_and(|d| d.join(r.id()).exists());
-    let (state, detail) = if !r.supported(s) {
+    let (state, detail) = if r.is_optional() && !is_installed {
+        ("unavailable", "Built-in download is not qualified. Review a compatible model you provide in People settings.")
+    } else if !r.supported(s) {
         ("unavailable", "Model download is not supported in this build.")
     } else if s.ai_models.state.busy() && (s.ai_models.queue.contains(&r) || s.ai_models.disk.as_ref().is_some_and(|(x, _)| *x == r)) {
         ("queued", "")
@@ -839,13 +835,7 @@ fn rec_row(s: &Session, r: Rec, installed_version: Option<&str>) -> Value {
         }
     };
     let version_mismatch = installed_version.is_some_and(|v| offer["version"].as_str() != Some(v));
-    let detail = if version_mismatch {
-        "An existing version is installed. Setup will not replace it."
-    } else if r.is_optional() && !is_installed && !r.optional_admitted(s) {
-        "Recognition settings or an existing folder prevent install-only setup. Review People settings."
-    } else {
-        detail
-    };
+    let detail = if version_mismatch { "An existing version is installed. Setup will not replace it." } else { detail };
     json!({"id":r.id(),"name":name,"feature":if r==Rec::YuNet{"Face readings"}else if r.is_optional(){"People recognition"}else{"RAW denoise"},"sizeBytes":if version_mismatch{Value::Null}else{offer["sizeBytes"].clone()},"sourceHost":if version_mismatch{Value::Null}else{host(&offer["sourceUrl"])},"licence":if version_mismatch{Value::Null}else{offer["licence"].clone()},"provenance":if version_mismatch{Value::Null}else{json!(provenance)},"kind":if r.is_optional(){"optional"}else{"recommended"},"state":state,"detail":detail,"versionMismatch":version_mismatch})
 }
 fn other_row(id: &str, name: &str, feature: &str, bytes: Option<u64>, kind: &str, state: &str, detail: &str) -> Value {
@@ -1017,13 +1007,9 @@ impl Session {
             },
             "Choose or inspect a compatible local model in feature settings.",
         ));
-        let mut optional_offers = Vec::new();
         for r in OPTIONAL {
             let version = installed.iter().find(|m| m.manifest.id == r.id()).map(|m| m.manifest.version.as_str());
             rows.push(rec_row(self, r, version));
-            if version.is_none() && r.supported(self) && r.optional_admitted(self) {
-                optional_offers.extend(download_approval(r));
-            }
         }
         rows.push(other_row(
             "semantic-preview",
@@ -1035,7 +1021,6 @@ impl Session {
             "Not yet qualified for this build.",
         ));
         let mut approval_offers: Vec<_> = needed.iter().copied().filter_map(download_approval).collect();
-        approval_offers.extend(optional_offers);
         approval_offers.extend(nima_approval());
         json!({"schema":1,"models":rows,"recommendedPlan":plan_for(&needed),"approvalOffers":approval_offers,"aesthetics":aesthetics_status(self),"rememberedApprovals":self.ai_model_approvals.snapshot(),"approvalStorage":self.ai_model_approvals.status(),"samSetup":sam_setup,"customSetup":self.ai_custom_model.as_ref().map(|j|j.snapshot(self)),"batch":self.ai_models.snapshot(self)})
     }
