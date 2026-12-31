@@ -455,3 +455,33 @@ fn a_skipped_virtual_copy_is_reported_by_the_id_named() {
     assert_eq!(r["skipped"][0]["id"], 3, "{r}");
     assert!(r["skipped"][0]["why"].as_str().unwrap().contains("no focal length"), "{r}");
 }
+
+#[test]
+fn equal_ranked_conflicting_named_profiles_are_refused_in_either_order() {
+    let camera = r#"<camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>"#;
+    let lens = |k1: &str| {
+        format!(
+            r#"<lens><maker>Testcam</maker><model>Testcam 35mm f/2</model><mount>T</mount><cropfactor>1</cropfactor>
+            <calibration><distortion model="poly5" focal="35" k1="{k1}" k2="0.001" /></calibration></lens>"#
+        )
+    };
+    let name = "Testcam 35mm f/2";
+    let read_db = |a: &str, b: &str| lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{a}{b}</lensdatabase>")).unwrap();
+    let (a, b) = (lens("-0.04"), lens("0.04"));
+    let shot = shot(("Testcam", "Testcam TC-1"), Some(35.0), None);
+    for db in [read_db(&a, &b), read_db(&b, &a)] {
+        assert_eq!(choices(&db, "Testcam", "Testcam TC-1"), [name]);
+        assert!(chosen(&db, name, &shot).unwrap_err().contains("conflicting calibrations"));
+        // No partial operation replaces the photo's stored chosen correction or its Lens field.
+        let mut s = Session::new();
+        let mut p = raw(1, "Previously Chosen");
+        p.embedded_lens = Some(Box::new(chosen_lens()));
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(crate::cmd::lens_choice::ops_for(&s, PhotoId(1), &db, name, &file(Some(35.0))).is_err());
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert_eq!(p.meta.lens, "Previously Chosen");
+        assert_eq!(p.embedded_lens.as_deref(), Some(&chosen_lens()));
+    }
+    // Identical calibration duplicates are not ambiguous.
+    assert_eq!(chosen(&read_db(&a, &a), name, &shot).unwrap(), chosen(&read_db(&a, ""), name, &shot).unwrap());
+}

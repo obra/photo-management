@@ -7092,6 +7092,7 @@ fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
         file: String::new(),
         look: None,
         imported_as: None,
+        cube_input_range: None,
     };
     s.lut_profiles = vec![lut("a", "Films"), lut("b", "Films"), lut("c", "Imported")];
     let group_of = |s: &Session, id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.group.clone());

@@ -145,3 +145,7 @@ curtain; #1060: −9.3). Fine detail under the grain is kept (detail gain
 - **24 MP NEF → PNG on the Ryzen 5 7545U / Radeon 740M** (median of three): no grain 2.07 s, grain
   50 / 25 / 50 2.10 s on the GPU; 2.72 s and 2.88 s CPU-only. Grain costs main +0.03 s on the GPU
   and +0.10 s CPU-only, #1060 +1.81 s and +3.54 s.
+
+### Varying the grain pattern
+
+Right-click the Effects heading and choose **Vary Grain** on an original library photo with grain enabled. This changes the grain realization, not its amount, size, roughness, or other adjustments. The choice is saved with that photo and can be undone or redone. It does not affect other selected photos even with Auto Sync enabled. Existing edits and previously copied/pasted grain settings keep their seeds; explicitly copying the Effects settings can still copy a seed. The sequence is deterministic per catalog ID, not globally unique across libraries.

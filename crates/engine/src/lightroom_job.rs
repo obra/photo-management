@@ -1013,6 +1013,7 @@ mod tests {
             file: String::new(),
             look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
             imported_as: None,
+            cube_input_range: None,
         });
         let preset = lightcraft_develop::Preset {
             id: "user.job-kept".into(),

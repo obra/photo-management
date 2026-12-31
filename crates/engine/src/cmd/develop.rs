@@ -26,6 +26,21 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+/// Explicitly change the realization of grain, not the amount or style of the effect.
+fn has_vary_grain(s: &Session) -> std::result::Result<(), String> {
+    let photo = s.active().and_then(|id| s.catalog.photo(id)).ok_or("no active photo")?;
+    if !photo.in_library() || photo.is_video() || photo.copy_of.is_some() {
+        return Err("Vary Grain requires an original library photo".into());
+    }
+    if s.interaction.is_some() {
+        return Err("Finish the current adjustment first".into());
+    }
+    if !photo.develop.section_enabled("effects") || !photo.develop.grain.amount.is_finite() || photo.develop.grain.amount <= 0.0 {
+        return Err("Enable grain first".into());
+    }
+    Ok(())
+}
+
 fn check_infrared(s: &Session, id: PhotoId, profile: &str, command: &str) -> Result<()> {
     if !s.catalog.photo(id).is_some_and(|p| p.fitted_look()) {
         return Err(bad(command, "Infrared camera look requires a RAW photo whose colour is fitted from its embedded preview"));
@@ -663,6 +678,44 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
+        cmd!(
+            "develop.varyGrain",
+            "Vary Grain",
+            [],
+            None,
+            "{id: active original library photo} — changes only its grain seed, even with Auto Sync",
+            has_vary_grain,
+            |s, p| {
+                let id = active(s, "develop.varyGrain")?;
+                if p.get("id").and_then(Value::as_u64) != Some(id.0) || p.get("ids").is_some() {
+                    return Err(bad("develop.varyGrain", "give only the current active photo id"));
+                }
+                let photo = s.catalog.photo(id).ok_or_else(|| bad("develop.varyGrain", "no active photo"))?;
+                let before = photo.develop.clone();
+                let first_edit = photo.history.is_empty();
+                let mut d = (*before).clone();
+                // An odd, nonzero stride gives each ordinary catalog ID its own reproducible sequence.
+                // No clock, random service, file content or cross-photo mutation enters the seed.
+                let stride = (id.0 as u32).wrapping_mul(2).wrapping_add(1);
+                d.grain.seed = d.grain.seed.wrapping_add(stride);
+                let settings = std::sync::Arc::new(d);
+                let label = "Vary Grain";
+                // This is a one-field edit, not a setting carry or a geometry change. Keep all
+                // other fields (including unresolved legacy masks and Auto WB numbers) exactly.
+                let mut ops = vec![Op::SetDevelop { id, settings: settings.clone(), label: label.into(), edited: Some((s.clock)()) }];
+                if first_edit {
+                    ops.push(Op::PushHistory {
+                        id,
+                        step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true },
+                    });
+                }
+                ops.push(Op::PushHistory { id, step: lightcraft_catalog::HistoryStep { label: label.into(), settings, start: false } });
+                // Deliberately bypass set_develop's Auto Sync fan-out: an explicit vary operation
+                // is a single-photo edit. Normal history, invalidation and undo still apply.
+                s.commit_keeping_wb(label, Op::Batch { ops })?;
+                ok()
+            }
+        ),
         cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
             let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
             let label = edit_label(p, "develop.merge")?.to_string();
