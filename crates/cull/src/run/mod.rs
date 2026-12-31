@@ -118,6 +118,16 @@ pub struct Commit {
     pub left_out: Vec<Key>,
     /// The photo stands alone: this is only a pick.
     pub single: bool,
+    /// The engine preserved uncertain meaningful exposure variations.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exposure_variation: bool,
+    /// Prior or unavailable guard evidence prevents an implicit reject; no
+    /// current positive exposure diagnosis is asserted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exposure_protection_uncertain: bool,
+    /// The exact protected decision belongs to this open review partition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protection_ticket: Option<String>,
 }
 
 impl Commit {
@@ -559,6 +569,9 @@ impl Run {
             reject: Vec::new(),
             left_out: Vec::new(),
             single: range.len() == 1,
+            exposure_variation: false,
+            exposure_protection_uncertain: false,
+            protection_ticket: None,
         };
         let (shown, is_bracket) = (self.shown_classes(), self.stops.why(stop) == Why::Bracket);
         for sibling in range.filter(|sibling| *sibling != pos) {

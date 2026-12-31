@@ -35,6 +35,8 @@ pub(super) struct Checkpoint {
     /// Catalog journal sequence required by this cursor; old files lack it.
     #[serde(default)]
     pub catalog_sequence: Option<u64>,
+    #[serde(default, deserialize_with = "super::exposure_variation::deserialize_envelope", skip_serializing_if = "Option::is_none")]
+    pub exposure_guards: Option<super::exposure_variation::Envelope>,
     pub position: Saved,
     pub plain: bool,
     #[serde(default)]
@@ -113,6 +115,12 @@ pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
 }
 
 #[derive(Debug)]
+pub(super) struct GuardUpdate {
+    pub catalog_sequence: Option<u64>,
+    pub exposure_guards: super::exposure_variation::Envelope,
+}
+
+#[derive(Debug)]
 enum Message {
     Update {
         position: Saved,
@@ -120,7 +128,7 @@ enum Message {
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
         taste: Box<lightcraft_cull::taste::Taste>,
-        catalog_sequence: Option<u64>,
+        guard: GuardUpdate,
     },
     Flush(mpsc::Sender<io::Result<()>>),
     Repartition(lightcraft_cull::stops::FrozenStops, u64),
@@ -150,9 +158,9 @@ impl Writer {
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
         taste: lightcraft_cull::taste::Taste,
-        catalog_sequence: Option<u64>,
+        guard: GuardUpdate,
     ) {
-        if self.tx.send(Message::Update { position, plain, states, pace, taste: Box::new(taste), catalog_sequence }).is_err() {
+        if self.tx.send(Message::Update { position, plain, states, pace, taste: Box::new(taste), guard }).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -234,9 +242,10 @@ impl Worker {
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
         taste: lightcraft_cull::taste::Taste,
-        catalog_sequence: Option<u64>,
+        guard: GuardUpdate,
     ) {
-        self.checkpoint.catalog_sequence = catalog_sequence;
+        self.checkpoint.catalog_sequence = guard.catalog_sequence;
+        self.checkpoint.exposure_guards = Some(guard.exposure_guards);
         self.checkpoint.pace = pace;
         self.checkpoint.taste = taste;
         self.checkpoint.position = position;
@@ -265,16 +274,17 @@ impl Worker {
             }
             let timeout = if self.dirty { due.saturating_duration_since(Instant::now()) } else { Duration::from_secs(60) };
             match rx.recv_timeout(timeout) {
-                Ok(Message::Update { position, plain, states, pace, taste, catalog_sequence }) => {
+                Ok(Message::Update { position, plain, states, pace, taste, guard }) => {
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
                     }
-                    self.update(position, plain, states, pace, *taste, catalog_sequence);
+                    self.update(position, plain, states, pace, *taste, guard);
                 }
                 Ok(Message::Repartition(partition, epoch)) => {
                     self.membership.partition = partition;
                     self.membership.partition_epoch = epoch;
                     self.checkpoint.partition_epoch = epoch;
+                    self.checkpoint.exposure_guards = None; // no authority until matching update arrives
                     self.repartitioned = true;
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
@@ -347,6 +357,7 @@ mod tests {
             pace: Default::default(),
             taste: Default::default(),
             catalog_sequence: Some(12),
+            exposure_guards: None,
         };
         assert!(!checkpoint.recover_catalog(12));
         assert_eq!(checkpoint.position, saved);
@@ -358,5 +369,70 @@ mod tests {
         assert!(checkpoint.position.skipped.contains(71));
         assert!(checkpoint.position.seen.contains(71));
         assert_eq!(checkpoint.catalog_sequence, Some(11));
+    }
+
+    #[test]
+    fn malformed_optional_guard_preserves_other_checkpoint_fields_and_caps_storage_during_decode() {
+        use serde_json::json;
+        let saved = Saved { photo: Some(72), ..Default::default() };
+        let checkpoint = Checkpoint {
+            serial: 7,
+            partition_epoch: 2,
+            position: saved.clone(),
+            plain: false,
+            pace: Default::default(),
+            taste: Default::default(),
+            catalog_sequence: Some(17),
+            exposure_guards: None,
+        };
+        let mut value = serde_json::to_value(&checkpoint).unwrap();
+        let good = json!({"version":1,"partition_epoch":2,"trios":[[1,2,3]],"uncertain":false,"legacy_reauth":false});
+        value["exposure_guards"] = good.clone();
+        let loaded: Checkpoint = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(loaded.exposure_guards.unwrap().trios, vec![[1, 2, 3]]);
+        let cases = [
+            json!(false),
+            json!("not an envelope"),
+            json!([1, 2, 3]),
+            json!({"version":1,"partition_epoch":2,"trios":"bad","uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[1,"bad",3]],"uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[1,2]],"uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[1,2,3,4]],"uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[1,2,3],{"a":[{"b":null}]}],"uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[-1,2,3]],"uncertain":false}),
+            json!({"version":1,"partition_epoch":2,"trios":[[1,2,3]],"uncertain":"bad"}),
+            json!({"version":1,"partition_epoch":2,"trios":vec![[1,2,3];4097],"uncertain":false}),
+        ];
+        for mut guard in cases {
+            if let Some(object) = guard.as_object_mut() {
+                object.insert("legacy_reauth".into(), json!(false));
+            }
+            value["exposure_guards"] = guard;
+            // Use actual streaming JSON deserializer, not Value's visitor.
+            let loaded: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(loaded.exposure_guards.is_none());
+            assert_eq!(loaded.serial, 7);
+            assert_eq!(loaded.partition_epoch, 2);
+            assert_eq!(loaded.catalog_sequence, Some(17));
+            assert_eq!(loaded.position, saved);
+        }
+        value["exposure_guards"] = json!({"version":1,"partition_epoch":2,"trios":vec![[1,2,3];4096],"uncertain":false,"legacy_reauth":false});
+        let loaded: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(loaded.exposure_guards.unwrap().trios.len(), 4096);
+        // Invalid whole JSON, including truncated field, remains an actual
+        // checkpoint parse failure, not a guessed valid cursor.
+        assert!(serde_json::from_str::<Checkpoint>("{\"serial\":7,\"exposure_guards\":{").is_err());
+        let base = serde_json::to_string(&checkpoint).unwrap();
+        let raw_prefix = base.strip_suffix('}').unwrap();
+        // The derived outer Checkpoint rejects duplicate top-level keys;
+        // serde_json without arbitrary_precision rejects 1e999 before the
+        // optional number visitor. Neither is a trustworthy saved envelope.
+        let duplicate = format!("{}{}{}", raw_prefix, r#","exposure_guards":null,"exposure_guards":null"#, "}");
+        let overflow = format!(
+            "{}{}{}",
+            raw_prefix, r#","exposure_guards":{"version":1e999,"partition_epoch":2,"trios":[],"uncertain":false,"legacy_reauth":false}"#, "}"
+        );
+        assert!(serde_json::from_str::<Checkpoint>(&duplicate).is_err());
+        assert!(serde_json::from_str::<Checkpoint>(&overflow).is_err());
     }
 }
