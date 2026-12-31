@@ -500,7 +500,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
             crate::widgets::register_response("unnamed:openSettings", b.response.rect, &b.response);
         }
         if real && b.clicked() {
-            let _ = app.run("app.settings", json!({"tab": "faces"}));
+            let _ = app.run("app.settings", json!({"tab":"models","model":"people"}));
         }
     } else if let Some(r) = select_all {
         let all = app.ui.unnamed_selected.len() == list.faces.len();

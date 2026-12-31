@@ -95,6 +95,8 @@ impl LightcraftApp {
             exposure_disclosure_serial: 0,
             exposure_disclosure_closing: false,
             exposure_disclosure_press: None,
+            ai_models_ui: Default::default(),
+            ai_models_settings_epoch: 0,
             services,
             renderer: render::Renderer::default(),
             offline_keeper_texture: None,
@@ -1412,9 +1414,9 @@ impl LightcraftApp {
     }
 
     /// Open the dialog offering the SAM 3 download (never downloads by itself).
-    pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>) {
+    pub fn offer_sam_download(&mut self, _then: Option<(&str, &str)>) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. })) {
-            self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), error: None });
+            let _ = self.run("app.settings", serde_json::json!({"tab":"models","model":"sam3"}));
         }
     }
 

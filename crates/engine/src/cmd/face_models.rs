@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::face_download::{self, State};
+use crate::face_download::{self, ApprovedInstallOnly, FaceCatalogApproval, InstallIntent, State};
 use crate::{EngineError, Result, Session};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -120,15 +120,31 @@ fn download_spec(s: &Session, id: &str) -> Option<known::Download> {
     known::download(id).or_else(|| s.face_catalog.entries.iter().find(|e| e.manifest.id == id).and_then(catalog::Entry::download))
 }
 
+fn approved_catalog(s: &Session, id: &str) -> Option<ApprovedInstallOnly> {
+    s.face_catalog.entries.iter().find(|e| e.manifest.id == id).and_then(ApprovedInstallOnly::from_catalog)
+}
+fn download_host(s: &Session, id: &str) -> Option<String> {
+    known::download(id).map(|d| d.host().to_owned()).or_else(|| approved_catalog(s, id).and_then(|a| a.safe_host()))
+}
 fn row(s: &Session, m: &ModelManifest, installed: bool, selected: bool, accepted: &Value) -> Value {
     let from_catalog = s.face_catalog.entries.iter().any(|e| e.manifest.id == m.id);
+    let approved = if from_catalog { approved_catalog(s, &m.id) } else { None };
+    let licence = if let Some(a) = &approved {
+        a.safe_licence()
+    } else if from_catalog {
+        json!({"name":m.licence.name,"commercial":m.licence.commercial,"notice":m.licence.notice,"url":null})
+    } else {
+        json!(m.licence)
+    };
+    let source = if from_catalog { approved.as_ref().and_then(|a| a.public_link(m.source.as_deref())) } else { m.source.clone() };
     json!({
         "id": m.id,
         "name": m.name,
+        "version": m.version,
         "role": m.role,
-        "licence": m.licence,
+        "licence": licence,
         "provenance": m.provenance,
-        "source": m.source,
+        "source": source,
         "sizeBytes": m.size_bytes,
         "sha256": m.sha256,
         // how fast it is as a multiple of a ResNet-100 model (computers differ, ratios between models hardly do), and
@@ -139,7 +155,7 @@ fn row(s: &Session, m: &ModelManifest, installed: bool, selected: bool, accepted
         // from the user's own catalog file
         "fromCatalog": from_catalog,
         // a pinned address LightCraft can fetch it from (the user presses Download), and which site that is
-        "downloadHost": download_spec(s, &m.id).map(|d| known::host(&d.url).to_string()),
+        "downloadHost": download_host(s,&m.id),
         "installed": installed,
         "selected": selected,
         "accepted": accepted,
@@ -219,6 +235,16 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
+fn approval_terms(ins: &Inspection) -> Option<Value> {
+    let (kind, m, assumptions) = match &ins.suggestion {
+        Suggestion::Known(m) => ("known", m, Vec::<String>::new()),
+        Suggestion::Draft { manifest, assumptions } => ("draft", manifest, assumptions.clone()),
+        Suggestion::Unsupported(_) => return None,
+    };
+    Some(
+        json!({"kind":kind,"id":m.id,"name":m.name,"version":m.version,"role":m.role,"licence":m.licence,"provenance":m.provenance,"source":m.source,"sizeBytes":ins.size,"assumptions":assumptions}),
+    )
+}
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.models.inspect";
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
@@ -241,6 +267,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         "assumptions": assumptions,
         "reason": reason,
         "alreadyInstalled": already,
+        "approvalTerms": approval_terms(&ins),
     }))
 }
 
@@ -251,6 +278,29 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let activate = p.get("activate").and_then(Value::as_bool).unwrap_or(true);
     refresh_catalog(s);
     let ins = inspect_file(path, C, None, &catalog_manifests(s))?;
+    if let Some(terms) = p.get("acceptedTerms") {
+        if !terms.is_object() || approval_terms(&ins).as_ref() != Some(terms) {
+            return Err(bad(C, "Model terms differ. Choose the file again to review them."));
+        }
+        if activate {
+            return Err(bad(C, "Local approval installs the model without enabling recognition."));
+        }
+        if let Some(id) = terms["id"].as_str() {
+            let dir = models_dir(s, C)?;
+            approved_recognition_settings(&dir, id, C)?;
+            let dst = dir.join(id);
+            match std::fs::symlink_metadata(&dst) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(m)
+                    if m.is_dir()
+                        && !m.file_type().is_symlink()
+                        && std::fs::symlink_metadata(dst.join("model.onnx")).is_ok_and(|f| f.is_file() && !f.file_type().is_symlink())
+                        && installed_models(&dir).iter().any(|r| r.manifest.id == id) => {}
+                Ok(_) => return Err(bad(C, "An incomplete or linked model folder needs review before replacement.")),
+                Err(e) => return Err(fail("could not inspect the model destination", e)),
+            }
+        }
+    }
     install_file(s, C, Path::new(path), ins, acknowledged, activate, false)
 }
 
@@ -264,6 +314,9 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
         Suggestion::Known(m) | Suggestion::Draft { manifest: m, .. } => m,
         Suggestion::Unsupported(why) => return Err(bad(c, format!("this model cannot be used yet: {why}"))),
     };
+    if !verified && s.ai_models_holds(&m.id) {
+        return Err(bad(c, "This model is reserved by AI Models setup."));
+    }
     if !matches!(m.role, Role::Embedder | Role::Detector) {
         return Err(bad(c, "only face detection and recognition models can be installed"));
     }
@@ -337,19 +390,127 @@ fn plain(e: &EngineError) -> String {
     }
 }
 
-/// Install every download that has arrived: each was accepted when it was started, so it is installed, chosen and
-/// switched on without another question. Called by `faces.models.downloads` and by every frame's `faces.pump`.
+// A dangling selected enabled ID must not become a working recognizer merely
+// because install-only supplied its missing weights. No settings are changed.
+pub(super) fn approved_destination(dir: &Path, id: &str, c: &str) -> Result<()> {
+    match std::fs::symlink_metadata(dir.join(id)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(bad(c, "that model destination already exists")),
+        Err(e) => return Err(fail("could not inspect the model destination", e)),
+    }
+    approved_recognition_settings(dir, id, c)
+}
+fn approved_recognition_settings(dir: &Path, id: &str, c: &str) -> Result<()> {
+    let settings_path = dir.join("settings.json");
+    let settings = match std::fs::symlink_metadata(&settings_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FaceSettings::default(),
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => read_capped(&settings_path, 4096)
+            .and_then(|b| serde_json::from_slice::<FaceSettings>(&b).ok())
+            .ok_or_else(|| bad(c, "Could not read existing face settings; review them before installing."))?,
+        Ok(_) => return Err(bad(c, "Could not read existing face settings; review them before installing.")),
+        Err(e) => return Err(fail("could not inspect existing face settings", e)),
+    };
+    if settings.enabled && settings.embedder.as_deref() == Some(id) {
+        return Err(bad(c, "this model is selected for enabled recognition; disable recognition first"));
+    }
+    Ok(())
+}
+
+// Called only by the manager after exact approved static descriptor and
+// disk checks. No new public command, arbitrary URL, catalog, or activation.
+pub(super) fn start_approved_install_only(s: &mut Session, id: &str) -> Result<Value> {
+    const C: &str = "ai.models.setup";
+    let approved = ApprovedInstallOnly::builtin(id).ok_or_else(|| bad(C, "not an approved built-in recognition model"))?;
+    if cfg!(target_arch = "wasm32") {
+        return Err(bad(C, "the web build downloads no models"));
+    }
+    let dir = models_dir(s, C)?;
+    approved_destination(&dir, id, C)?;
+    let host = approved.spec().host().to_string();
+    s.face_downloads.start_approved(approved, &dir, &s.activity).map_err(|e| bad(C, e))?;
+    Ok(json!({"started": id, "from":host}))
+}
+
+pub(super) fn prepare_catalog_approval(s: &mut Session, id: &str) -> Result<FaceCatalogApproval> {
+    const C: &str = "ai.models.prepareCatalog";
+    if cfg!(target_arch = "wasm32") {
+        return Err(bad(C, "Model downloads are unavailable in this build."));
+    }
+    refresh_catalog(s);
+    let approved = s
+        .face_catalog
+        .entries
+        .iter()
+        .find(|e| e.manifest.id == id)
+        .and_then(ApprovedInstallOnly::from_catalog)
+        .ok_or_else(|| bad(C, "No admitted configured model with that ID."))?;
+    let root = models_dir(s, C)?;
+    approved_destination(&root, id, C)?;
+    Ok(FaceCatalogApproval { approved, root })
+}
+pub(super) fn start_catalog_approval(s: &mut Session, offer: FaceCatalogApproval) -> Result<Value> {
+    const C: &str = "ai.models.acceptCatalog";
+    let id = offer.approved.spec().id.clone();
+    let current = prepare_catalog_approval(s, &id)?;
+    if current.root != offer.root || current.approved != offer.approved {
+        return Err(bad(C, "The configured model terms or source changed. Review them again."));
+    }
+    let safe = offer.safe_summary();
+    s.face_downloads.start_approved(offer.approved, &offer.root, &s.activity).map_err(|_| bad(C, "Could not start configured model download."))?;
+    Ok(json!({"started":true,"id":id,"name":safe["name"],"sizeBytes":safe["sizeBytes"]}))
+}
+fn approved_staging_path(s: &Session, approved: &ApprovedInstallOnly) -> Option<PathBuf> {
+    s.face_models_dir.as_ref().map(|d| d.join(face_download::STAGING).join(&approved.spec().file_name))
+}
+
+fn finish_approved(s: &mut Session, c: &str, id: &str, path: &Path, sha: &str, approved: &ApprovedInstallOnly) -> Result<Value> {
+    let spec = approved.spec();
+    if id != spec.id || sha != spec.sha256 || approved_staging_path(s, approved).as_deref() != Some(path) {
+        return Err(bad(c, "the completed download is not the approved model"));
+    }
+    let dir = models_dir(s, c)?;
+    approved_destination(&dir, id, c)?;
+    // Existing verified transfer receipt is reused; inspect_file does not
+    // hash the file again when given known_sha. Check exact current size and
+    // model manifest against immutable approval, never mutable catalog.
+    let ins = inspect_file(&path.to_string_lossy(), c, Some(sha), std::slice::from_ref(approved.manifest()))?;
+    if ins.size != spec.size_bytes || ins.file_name != spec.file_name || !matches!(&ins.suggestion,Suggestion::Known(m) if m == approved.manifest()) {
+        return Err(bad(c, "the completed model does not match its approved descriptor"));
+    }
+    install_file(s, c, path, ins, true, false, true)
+}
+/// Install every arrived download. Legacy direct downloads retain their
+/// existing activate-on-success behavior; manager-owned approved recognition
+/// models are install-only, even when completion is pumped outside the manager.
 pub(super) fn finish_downloads(s: &mut Session) {
     const C: &str = "faces.models.download";
     let extra = catalog_manifests(s);
-    for (id, path, sha) in s.face_downloads.finished() {
-        let outcome = inspect_file(&path.to_string_lossy(), C, Some(&sha), &extra).and_then(|ins| install_file(s, C, &path, ins, true, true, true));
+    for (id, path, sha, intent) in s.face_downloads.finished_with_intent() {
+        let (outcome, cleanup) = match &intent {
+            InstallIntent::LegacyActivate | InstallIntent::LegacyCatalogActivate => {
+                (inspect_file(&path.to_string_lossy(), C, Some(&sha), &extra).and_then(|ins| install_file(s, C, &path, ins, true, true, true)), true)
+            }
+            InstallIntent::ApprovedInstallOnly(approved) => {
+                let cleanup = approved_staging_path(s, approved).as_deref() == Some(path.as_path());
+                (finish_approved(s, C, &id, &path, &sha, approved), cleanup)
+            }
+        };
         match outcome {
             Ok(_) => s.face_downloads.set_outcome(&id, State::Installed),
             Err(e) => {
-                // a file that cannot be installed is of no use to anyone: throw it away, say why
-                let _ = std::fs::remove_file(&path);
-                s.face_downloads.set_outcome(&id, State::Failed(plain(&e)));
+                if cleanup {
+                    let _ = std::fs::remove_file(&path);
+                }
+                let private = matches!(&intent, InstallIntent::LegacyCatalogActivate)
+                    || matches!(&intent,InstallIntent::ApprovedInstallOnly(a) if a.is_catalog());
+                s.face_downloads.set_outcome(
+                    &id,
+                    State::Failed(if private {
+                        "Configured model could not be installed; review its source and local model settings.".into()
+                    } else {
+                        plain(&e)
+                    }),
+                );
             }
         }
     }
@@ -357,9 +518,16 @@ pub(super) fn finish_downloads(s: &mut Session) {
 
 /// `faces.models.download {id, acknowledged: true}`: fetch a model LightCraft knows an address for, in the background;
 /// when it has arrived and checked out it is installed.
+pub(super) fn start_recommended_detector(s: &mut Session) -> Result<Value> {
+    download(s, &json!({"id": known::YUNET_ID, "acknowledged": true}))
+}
+
 fn download(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.models.download";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models_holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     let dir = models_dir(s, C)?;
     refresh_catalog(s);
     let spec = download_spec(s, id)
@@ -376,24 +544,29 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
     if installed_models(&dir).iter().any(|i| i.manifest.id == spec.id) {
         return Err(bad(C, "that model is already installed"));
     }
-    let host = spec.host().to_string();
+    let host = download_host(s, id).ok_or_else(|| bad(C, "No admitted configured model source."))?;
     let name = known::all()
         .into_iter()
         .find(|m| m.id == spec.id)
         .map(|m| m.name)
         .or_else(|| s.face_catalog.entries.iter().find(|e| e.manifest.id == spec.id).map(|e| e.manifest.name.clone()))
         .unwrap_or_else(|| spec.id.clone());
-    s.face_downloads.start(spec, &dir, &s.activity, &name).map_err(|e| bad(C, e))?;
+    if let Some(approved) = approved_catalog(s, id) {
+        s.face_downloads.start_legacy_catalog(approved, &dir, &s.activity).map_err(|_| bad(C, "Could not start configured model download."))?;
+    } else {
+        s.face_downloads.start(spec, &dir, &s.activity, &name).map_err(|e| bad(C, e))?;
+    }
     Ok(json!({"started": id, "from": host}))
 }
 
 fn download_row(s: &Session, id: &str, state: &State) -> Value {
-    let from = download_spec(s, id).map(|d| d.host().to_string());
+    let from = download_host(s, id);
+    let custom = s.face_catalog.entries.iter().any(|e| e.manifest.id == id) || s.ai_models_catalog_pending(id);
     match state {
         State::Running { bytes, total } => json!({"id": id, "state": "running", "bytes": bytes, "total": total, "from": from}),
-        State::Done { path, .. } => json!({"id": id, "state": "done", "path": path.display().to_string(), "from": from}),
+        State::Done { path, .. } => json!({"id": id, "state": "done", "path": if custom{None}else{Some(path.display().to_string())}, "from": from}),
         State::Installed => json!({"id": id, "state": "installed", "from": from}),
-        State::Failed(why) => json!({"id": id, "state": "failed", "error": why, "from": from}),
+        State::Failed(why) => json!({"id":id,"state":"failed","error":if custom{"Configured model setup did not complete."}else{why},"from":from}),
         State::Cancelled => json!({"id": id, "state": "cancelled", "from": from}),
     }
 }
@@ -401,14 +574,24 @@ fn download_row(s: &Session, id: &str, state: &State) -> Value {
 /// `faces.models.downloads`: where each download stands (a finished one is installed first).
 fn downloads(s: &mut Session, _: &Value) -> Result<Value> {
     finish_downloads(s);
-    let all: Vec<Value> = s.face_downloads.snapshot().iter().map(|(id, st)| download_row(s, id, st)).collect();
-    Ok(json!({"running": s.face_downloads.running(), "downloads": all}))
+    Ok(s.face_models_download_snapshot())
 }
 
 /// `faces.models.downloadCancel {id}`: stop a download, or clear a finished one (a staged file is deleted).
+impl Session {
+    /// Read current model job status without advancing a download/installation.
+    pub fn face_models_download_snapshot(&self) -> Value {
+        let all: Vec<Value> = self.face_downloads.snapshot().iter().map(|(id, st)| download_row(self, id, st)).collect();
+        json!({"running":self.face_downloads.running(),"downloads":all})
+    }
+}
+
 fn download_cancel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.models.downloadCancel";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models_holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     Ok(json!({"discarded": s.face_downloads.discard(id)}))
 }
 
@@ -471,6 +654,9 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.models.remove";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models_holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     let dir = models_dir(s, C)?;
     if !manifest::valid_id(id) {
         return Err(bad(C, "not a model id"));
@@ -554,4 +740,120 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "faces.models.select", "Choose Face Recognition Model", [], None, "{id: installed recogniser | null}", always, select),
         cmd!(query "faces.enable", "Face Recognition On/Off", [], None, "{enabled?: bool} (toggles when omitted)", always, enable),
     ]
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod approved_install_only_tests {
+    use super::*;
+    use crate::face_download::ApprovedInstallOnly;
+
+    fn stage_test_embedder(s: &mut Session, name: &str, dim: u64, fake_receipt: &str) -> String {
+        let dir = s.face_models_dir.as_ref().unwrap().join(face_download::STAGING);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        // This is a test-only injection of the worker's completion receipt.
+        // The real download worker still verifies its pinned descriptor.
+        let ins = inspect_file(&path.to_string_lossy(), "test", Some(fake_receipt), &[]).unwrap();
+        let Suggestion::Draft { manifest, .. } = ins.suggestion else { panic!("expected synthetic draft") };
+        let id = manifest.id.clone();
+        let spec = known::Download {
+            id: id.clone(),
+            url: format!("https://example.invalid/test/{name}"),
+            file_name: name.into(),
+            size_bytes: ins.size,
+            sha256: fake_receipt.into(),
+        };
+        let approved = ApprovedInstallOnly::test_fixture(spec, manifest);
+        s.face_downloads.arrived_approved_for_test(approved, path, fake_receipt);
+        id
+    }
+
+    #[test]
+    fn accepted_install_only_completion_does_not_select_or_enable_recognition() {
+        let d = crate::tests::TestDir::new("approved-face-install-only");
+        let mut s = Session::new();
+        let dir = d.join("models");
+        s.face_models_dir = Some(dir.clone());
+        let first = stage_test_embedder(&mut s, "first.onnx", 64, &"1".repeat(64));
+        finish_downloads(&mut s);
+        assert_eq!(s.face_downloads.status(&first), Some(State::Installed));
+        assert!(dir.join(&first).join("model.onnx").is_file());
+        let rec = installed_models(&dir).into_iter().find(|m| m.manifest.id == first).unwrap();
+        assert_eq!(rec.accepted["selfTest"]["ok"], true);
+        assert!(!dir.join("settings.json").exists(), "install-only did not create settings");
+        assert!(!read_settings(&dir).enabled);
+        assert!(read_settings(&dir).embedder.is_none());
+
+        // The earlier model only becomes active after distinct explicit feature controls.
+        s.execute("faces.models.select", &json!({"id":first})).unwrap();
+        s.execute("faces.enable", &json!({"enabled":true})).unwrap();
+        set_cpu_only(&dir, true).unwrap();
+        let second = stage_test_embedder(&mut s, "second.onnx", 96, &"2".repeat(64));
+        finish_downloads(&mut s);
+        assert_eq!(s.face_downloads.status(&second), Some(State::Installed));
+        let a = read_settings(&dir);
+        assert_eq!(a.embedder.as_deref(), Some(first.as_str()));
+        assert!(a.enabled && a.cpu_only);
+
+        let third = stage_test_embedder(&mut s, "third.onnx", 128, &"3".repeat(64));
+        // An intentional setting change while transfer was pending wins.
+        s.execute("faces.enable", &json!({"enabled":false})).unwrap();
+        finish_downloads(&mut s);
+        assert_eq!(s.face_downloads.status(&third), Some(State::Installed));
+        drop(s);
+        let mut reopened = Session::new();
+        reopened.face_models_dir = Some(dir.clone());
+        let b = read_settings(&dir);
+        assert_eq!(b.embedder.as_deref(), Some(first.as_str()));
+        assert!(!b.enabled && b.cpu_only);
+        let listed = reopened.execute("faces.models.list", &json!({})).unwrap();
+        assert_eq!(listed["enabled"], false);
+        assert_eq!(listed["embedder"], first);
+        assert!(installed_models(&dir).iter().any(|m| m.manifest.id == second));
+        assert!(installed_models(&dir).iter().any(|m| m.manifest.id == third));
+    }
+
+    #[test]
+    fn approved_builtin_rejects_non_builtin_and_wrong_completion_size_without_enabling() {
+        let d = crate::tests::TestDir::new("approved-face-descriptor");
+        let mut s = Session::new();
+        let dir = d.join("models");
+        s.face_models_dir = Some(dir.clone());
+        for id in ["yunet-2023mar", "custom-draft", "https://example.invalid/model"] {
+            assert!(start_approved_install_only(&mut s, id).is_err());
+        }
+        assert!(!dir.exists(), "no storage or transfer after refused descriptor");
+        let staging = dir.join(face_download::STAGING);
+        std::fs::create_dir_all(&staging).unwrap();
+        for id in ["sface-2021dec", "auraface-v1"] {
+            let approved = ApprovedInstallOnly::builtin(id).unwrap();
+            let path = staging.join(&approved.spec().file_name);
+            let receipt = approved.spec().sha256.clone();
+            std::fs::write(&path, b"wrong size, not a built-in model").unwrap();
+            // Even a test-injected nominal descriptor must fail the current size gate.
+            s.face_downloads.arrived_approved_for_test(approved, path, &receipt);
+            finish_downloads(&mut s);
+            assert!(matches!(s.face_downloads.status(id), Some(State::Failed(_))));
+            assert!(!dir.join(id).exists());
+        }
+        assert!(!dir.join("settings.json").exists());
+    }
+    #[test]
+    fn approved_model_refuses_unreadable_or_dangling_enabled_settings() {
+        let d = crate::tests::TestDir::new("approved-face-settings");
+        let mut s = Session::new();
+        let dir = d.join("models");
+        s.face_models_dir = Some(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), b"invalid settings").unwrap();
+        assert!(start_approved_install_only(&mut s, "sface-2021dec").is_err());
+        assert!(s.face_downloads.snapshot().is_empty());
+        write_settings(&dir, &FaceSettings { enabled: true, embedder: Some("sface-2021dec".into()), ..Default::default() }).unwrap();
+        assert!(start_approved_install_only(&mut s, "sface-2021dec").is_err());
+        assert!(s.face_downloads.snapshot().is_empty());
+        assert!(!dir.join(face_download::STAGING).exists());
+        assert_eq!(read_settings(&dir).embedder.as_deref(), Some("sface-2021dec"));
+    }
 }

@@ -18,6 +18,122 @@ use std::time::Duration;
 use crate::activity::{Activity, Cancel, TaskHandle, Unit};
 
 use lightcraft_faces::known::Download;
+use lightcraft_faces::{
+    known,
+    manifest::{ModelManifest, Role},
+};
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ApprovedInstallOnly {
+    spec: Download,
+    manifest: ModelManifest,
+    catalog: bool,
+}
+impl ApprovedInstallOnly {
+    pub(crate) fn builtin(id: &str) -> Option<Self> {
+        if !matches!(id, "sface-2021dec" | "auraface-v1") {
+            return None;
+        }
+        let spec = known::download(id)?;
+        let manifest = known::all().into_iter().find(|m| m.id == id && m.role == Role::Embedder)?;
+        (manifest.size_bytes == Some(spec.size_bytes) && manifest.sha256.as_deref() == Some(spec.sha256.as_str())).then_some(Self {
+            spec,
+            manifest,
+            catalog: false,
+        })
+    }
+    pub(crate) fn from_catalog(entry: &lightcraft_faces::catalog::Entry) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = entry;
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let spec = entry.download()?;
+            let manifest = entry.manifest.clone();
+            let authority = spec.url.strip_prefix("https://")?.split('/').next()?;
+            if authority.contains('@') {
+                return None;
+            }
+            let url = lightcraft_fetch::http::Url::parse(&spec.url).ok()?;
+            if !url.tls || url.host.is_empty() || manifest.role != Role::Embedder || known::all().iter().any(|m| m.id == manifest.id) {
+                return None;
+            }
+            Some(Self { spec, manifest, catalog: true })
+        }
+    }
+    pub(crate) fn safe_host(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let u = lightcraft_fetch::http::Url::parse(&self.spec.url).ok()?;
+            Some(if u.port == 443 { u.host } else { format!("{}:{}", u.host, u.port) })
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+    pub(crate) fn public_link(&self, url: Option<&str>) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let link = url?;
+            if link.contains(['?', '#', '@']) {
+                return None;
+            }
+            let u = lightcraft_fetch::http::Url::parse(link).ok()?;
+            let source = lightcraft_fetch::http::Url::parse(&self.spec.url).ok()?;
+            if !u.tls || (u.host == source.host && u.port == source.port && u.path.split('?').next() == source.path.split('?').next()) {
+                return None;
+            }
+            Some(link.to_owned())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = url;
+            None
+        }
+    }
+    pub(crate) fn safe_licence(&self) -> serde_json::Value {
+        let l = &self.manifest.licence;
+        serde_json::json!({"name":l.name,"commercial":l.commercial,"notice":l.notice,"url":self.public_link(l.url.as_deref())})
+    }
+    pub(crate) fn is_catalog(&self) -> bool {
+        self.catalog
+    }
+    pub(crate) fn spec(&self) -> &Download {
+        &self.spec
+    }
+    pub(crate) fn manifest(&self) -> &ModelManifest {
+        &self.manifest
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fixture(spec: Download, manifest: ModelManifest) -> Self {
+        Self { spec, manifest, catalog: false }
+    }
+}
+
+/// A reviewed user-configured catalogue entry; complete source URLs and descriptor remain private.
+pub struct FaceCatalogApproval {
+    pub(crate) approved: ApprovedInstallOnly,
+    pub(crate) root: PathBuf,
+}
+impl FaceCatalogApproval {
+    pub fn safe_summary(&self) -> serde_json::Value {
+        let m = self.approved.manifest();
+        #[cfg(not(target_arch = "wasm32"))]
+        let origin = lightcraft_fetch::http::Url::parse(&self.approved.spec().url).ok().map(|u| format!("https://{}:{}", u.host, u.port));
+        #[cfg(target_arch = "wasm32")]
+        let origin: Option<String> = None;
+        serde_json::json!({"id":m.id,"name":m.name,"version":m.version,"sizeBytes":m.size_bytes,"licence":self.approved.safe_licence(),"provenance":m.provenance,"origin":origin})
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) enum InstallIntent {
+    #[default]
+    LegacyActivate,
+    LegacyCatalogActivate,
+    ApprovedInstallOnly(Box<ApprovedInstallOnly>),
+}
 
 /// The folder inside the models folder where a downloaded file waits to be installed. Its name starts with a dot, so it
 /// can never be a model's own folder (ids start with a letter or digit).
@@ -59,11 +175,18 @@ struct Shared {
     task: Option<TaskHandle>,
     /// The name of the staged file (empty for a job made without a transfer).
     file: String,
+    intent: InstallIntent,
 }
 
 impl Shared {
     fn new(total: u64) -> Self {
-        Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel: Arc::new(AtomicBool::new(false)), task: None, file: String::new() }
+        Shared {
+            state: Mutex::new(State::Running { bytes: 0, total }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: None,
+            file: String::new(),
+            intent: InstallIntent::LegacyActivate,
+        }
     }
 
     fn set(&self, s: State) {
@@ -109,6 +232,22 @@ impl Downloads {
     /// first is downloading or waits to be installed.
     /// The activity stack shows it (as `name`) until the thread ends; its ✕ stops it like [`Downloads::discard`].
     pub fn start(&mut self, spec: Download, models_dir: &Path, activity: &Activity, name: &str) -> Result<(), String> {
+        self.start_with_intent(spec, models_dir, activity, name, InstallIntent::LegacyActivate)
+    }
+    pub(crate) fn start_legacy_catalog(&mut self, approved: ApprovedInstallOnly, models_dir: &Path, activity: &Activity) -> Result<(), String> {
+        let spec = approved.spec().clone();
+        let name = approved.manifest().name.clone();
+        self.start_with_intent(spec, models_dir, activity, &name, InstallIntent::LegacyCatalogActivate)
+    }
+    pub(crate) fn start_approved(&mut self, approved: ApprovedInstallOnly, models_dir: &Path, activity: &Activity) -> Result<(), String> {
+        let spec = approved.spec().clone();
+        if self.status(&spec.id).is_some_and(|st| matches!(st, State::Running { .. } | State::Done { .. })) {
+            return Err("that model already has a live download".into());
+        }
+        let name = approved.manifest().name.clone();
+        self.start_with_intent(spec, models_dir, activity, &name, InstallIntent::ApprovedInstallOnly(Box::new(approved)))
+    }
+    fn start_with_intent(&mut self, spec: Download, models_dir: &Path, activity: &Activity, name: &str, intent: InstallIntent) -> Result<(), String> {
         if self.jobs.get(spec.id.as_str()).is_some_and(|j| matches!(j.get(), State::Running { .. })) {
             return Err("that model is already downloading".into());
         }
@@ -128,7 +267,7 @@ impl Downloads {
         task.progress(0, spec.size_bytes);
         let total = spec.size_bytes;
         let file = spec.file_name.clone();
-        let shared = Arc::new(Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel, task: Some(task.handle()), file });
+        let shared = Arc::new(Shared { state: Mutex::new(State::Running { bytes: 0, total }), cancel, task: Some(task.handle()), file, intent });
         let worker = shared.clone();
         let id = spec.id.clone();
         std::thread::Builder::new()
@@ -154,7 +293,21 @@ impl Downloads {
         self.jobs.insert(id.to_string(), Arc::new(j));
     }
 
+    #[cfg(test)]
+    pub(crate) fn arrived_approved_for_test(&mut self, approved: ApprovedInstallOnly, path: PathBuf, sha256: &str) {
+        let id = approved.spec().id.clone();
+        let mut j = Shared::new(0);
+        j.intent = InstallIntent::ApprovedInstallOnly(Box::new(approved));
+        j.set(State::Done { path, sha256: sha256.to_string() });
+        self.jobs.insert(id, Arc::new(j));
+    }
+
     /// Every download this session has started and not discarded, by model id.
+    /// Read a particular job, including a Cancelled terminal state.
+    pub(crate) fn status(&self, id: &str) -> Option<State> {
+        self.jobs.get(id).map(|job| job.get())
+    }
+
     pub fn snapshot(&self) -> Vec<(String, State)> {
         let mut all: Vec<_> = self.jobs.iter().map(|(id, j)| (id.clone(), j.get())).filter(|(_, s)| *s != State::Cancelled).collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -198,6 +351,19 @@ impl Downloads {
             .iter()
             .filter_map(|(id, j)| match j.get() {
                 State::Done { path, sha256 } => Some((id.clone(), path, sha256)),
+                _ => None,
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub(crate) fn finished_with_intent(&self) -> Vec<(String, PathBuf, String, InstallIntent)> {
+        let mut out: Vec<_> = self
+            .jobs
+            .iter()
+            .filter_map(|(id, j)| match j.get() {
+                State::Done { path, sha256 } => Some((id.clone(), path, sha256, j.intent.clone())),
                 _ => None,
             })
             .collect();
@@ -255,9 +421,13 @@ fn explain(e: &lightcraft_fetch::DownloadError) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch(spec: &Download, mirror: &str, staging: &Path, shared: &Shared) -> Result<(), lightcraft_fetch::DownloadError> {
     let file = lightcraft_fetch::FileSpec { name: &spec.file_name, size: Some(spec.size_bytes), sha256: Some(&spec.sha256), max: spec.size_bytes };
-    lightcraft_fetch::download(&[file], &[mirror.to_string()], staging, &lightcraft_fetch::Options::default(), &shared.cancel, &mut |p| {
-        shared.set(State::Running { bytes: p.done.min(spec.size_bytes), total: spec.size_bytes });
-    })
+    let mut progress = |p: &lightcraft_fetch::Progress| shared.set(State::Running { bytes: p.done.min(spec.size_bytes), total: spec.size_bytes });
+    if matches!(&shared.intent, InstallIntent::LegacyCatalogActivate) || matches!(&shared.intent,InstallIntent::ApprovedInstallOnly(a) if a.catalog) {
+        let opts = lightcraft_fetch::Options { private_source: true, ..Default::default() };
+        lightcraft_fetch::download_url(&file, &spec.url, staging, &opts, &shared.cancel, &mut progress)
+    } else {
+        lightcraft_fetch::download(&[file], &[mirror.to_string()], staging, &lightcraft_fetch::Options::default(), &shared.cancel, &mut progress)
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -269,6 +439,16 @@ fn fetch(_: &Download, _: &str, _: &Path, _: &Shared) -> Result<(), String> {
 fn run(spec: &Download, mirror: &str, staging: &Path, shared: &Shared) {
     let target = staging.join(&spec.file_name);
     let part = staging.join(format!("{}.part", spec.file_name));
+    if matches!(&shared.intent, InstallIntent::LegacyCatalogActivate) || matches!(&shared.intent,InstallIntent::ApprovedInstallOnly(a) if a.catalog) {
+        if shared.cancel.load(Ordering::Relaxed) {
+            shared.set(State::Cancelled);
+            return;
+        }
+        if !crate::disk_space::read(staging).is_some_and(|space| space.available >= spec.size_bytes.saturating_add(256 << 20)) {
+            shared.set(State::Failed("Could not confirm sufficient free space for the configured model.".into()));
+            return;
+        }
+    }
     match fetch(spec, mirror, staging, shared) {
         Ok(()) => shared.finish(&target, State::Done { path: target.clone(), sha256: spec.sha256.to_string() }),
         #[cfg(not(target_arch = "wasm32"))]
@@ -279,7 +459,14 @@ fn run(spec: &Download, mirror: &str, staging: &Path, shared: &Shared) {
         #[cfg(not(target_arch = "wasm32"))]
         Err(e) => {
             let _ = std::fs::remove_file(&part);
-            shared.set(State::Failed(explain(&e)));
+            let error = if matches!(&shared.intent, InstallIntent::LegacyCatalogActivate)
+                || matches!(&shared.intent,InstallIntent::ApprovedInstallOnly(a) if a.catalog)
+            {
+                "Configured model download did not complete. Review the source and local model storage.".into()
+            } else {
+                explain(&e)
+            };
+            shared.set(State::Failed(error));
         }
         #[cfg(target_arch = "wasm32")]
         Err(e) => {

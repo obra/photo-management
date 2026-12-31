@@ -1240,10 +1240,25 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
     let r: Result<Value, String> = match id {
         "app.settings" => {
             let tab = p.get("tab").and_then(Value::as_str).unwrap_or("general");
-            if !crate::panels::settings::TABS.iter().any(|(id, _)| *id == tab) {
+            if !crate::panels::settings::known_tab(tab) {
                 let tabs: Vec<&str> = crate::panels::settings::TABS.iter().map(|(id, _)| *id).collect();
                 return Some(Err(format!("unknown settings tab `{tab}` ({})", tabs.join("|"))));
             }
+            let focus = if let Some(model) = p.get("model") {
+                if tab != "models" {
+                    return Some(Err("model focus requires AI Models".into()));
+                }
+                let Some(group) = model.as_str().and_then(crate::panels::settings::models::model_group) else {
+                    return Some(Err("unknown model focus".into()));
+                };
+                Some(group)
+            } else {
+                None
+            };
+            crate::panels::settings::models::retire_local(app);
+            app.ai_models_ui.focus = focus;
+            app.ai_models_settings_epoch = app.ai_models_settings_epoch.wrapping_add(1);
+            app.ai_models_ui.dirty = true;
             app.ui.dialog = Some(Dialog::Settings { tab: tab.into() });
             Ok(Value::Null)
         }

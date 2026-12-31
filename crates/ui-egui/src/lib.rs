@@ -172,6 +172,8 @@ pub struct LightcraftApp {
     pub(crate) exposure_disclosure_serial: u64,
     pub(crate) exposure_disclosure_closing: bool,
     pub(crate) exposure_disclosure_press: Option<egui::Id>,
+    pub(crate) ai_models_ui: crate::dialogs::settings::models::ModelUiCache,
+    pub(crate) ai_models_settings_epoch: u64,
     pub services: Services,
     pub renderer: render::Renderer,
     /// One separate display-only historical keeper texture; never a renderer slot.

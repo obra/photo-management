@@ -90,11 +90,19 @@ pub struct Options {
     /// The environment variable holding a bearer token, sent to each configured mirror's own host (only over https,
     /// never to a host a redirect leads to), so list only mirrors that may see it. `None`: nothing is ever sent, so one model's token cannot leak to another's server.
     pub token_env: Option<&'static str>,
+    /// A configured source can be a credential-bearing URL or local path. Omit it and raw transport errors from diagnostics.
+    pub private_source: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { connect_timeout: Duration::from_secs(15), stall_timeout: Duration::from_secs(30), attempts: 3, token_env: None }
+        Options {
+            connect_timeout: Duration::from_secs(15),
+            stall_timeout: Duration::from_secs(30),
+            attempts: 3,
+            token_env: None,
+            private_source: false,
+        }
     }
 }
 
@@ -210,7 +218,7 @@ fn download_source(
                     return Err(DownloadError::Cancelled);
                 }
                 let mut report = |n: u64, announced: u64| {
-                    let mirror = short(m);
+                    let mirror = if opts.private_source { "configured source".to_owned() } else { short(m) };
                     progress(&Progress {
                         file: f.name.to_string(),
                         done: before.saturating_add(n),
@@ -226,12 +234,22 @@ fn download_source(
                     Err(Fail::Cancelled) => return Err(DownloadError::Cancelled),
                     Err(Fail::Disk(e)) => return Err(DownloadError::Disk(e)),
                     Err(Fail::Retry(e)) => {
-                        log::warn!("download of {}: {e} (retrying)", short(&url));
-                        errors.push(format!("{}: {e}", short(m)));
+                        if opts.private_source {
+                            log::warn!("configured model download attempt did not complete (retrying)");
+                            errors.push("configured source failed".into());
+                        } else {
+                            log::warn!("download of {}: {e} (retrying)", short(&url));
+                            errors.push(format!("{}: {e}", short(m)));
+                        }
                     }
                     Err(Fail::NextMirror(e)) => {
-                        log::warn!("download of {}: {e}", short(&url));
-                        errors.push(format!("{}: {e}", short(m)));
+                        if opts.private_source {
+                            log::warn!("configured model source failed");
+                            errors.push("configured source failed".into());
+                        } else {
+                            log::warn!("download of {}: {e}", short(&url));
+                            errors.push(format!("{}: {e}", short(m)));
+                        }
                         continue 'mirrors;
                     }
                 }

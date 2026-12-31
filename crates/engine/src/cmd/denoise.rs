@@ -395,6 +395,9 @@ fn start_install(s: &mut Session, src: PathBuf, id: String, activation: InstallA
 
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.install";
+    if s.ai_models.active_rawnind() {
+        return Err(bad(C, "Wait for AI Models to finish installing RawNIND before installing another denoiser."));
+    }
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let acknowledged = bool_or(p, "acknowledged", false);
     let activate = bool_or(p, "activate", true);
@@ -490,7 +493,8 @@ pub(crate) fn finish_downloads(s: &mut Session) {
         && let Some((id, path, approved)) = s.denoise.downloads.finished().into_iter().next()
     {
         let result = if id == approved.spec.id && id == approved.manifest.id {
-            start_install(s, path, id.clone(), InstallActivation::IfUnset, InstallSource::Download(approved))
+            let activation = if approved.install_only { InstallActivation::Explicit(false) } else { InstallActivation::IfUnset };
+            start_install(s, path, id.clone(), activation, InstallSource::Download(approved))
         } else {
             Err(bad("denoise.models.download", "the downloaded model does not match the approved model ID"))
         };
@@ -501,8 +505,18 @@ pub(crate) fn finish_downloads(s: &mut Session) {
 }
 
 fn download(s: &mut Session, p: &Value) -> Result<Value> {
+    download_with_intent(s, p, false)
+}
+
+pub(super) fn start_recommended_rawnind(s: &mut Session) -> Result<Value> {
+    download_with_intent(s, &json!({"id":"rawnind-bayer-rawmakase","acknowledged":true}), true)
+}
+fn download_with_intent(s: &mut Session, p: &Value, install_only: bool) -> Result<Value> {
     const C: &str = "denoise.models.download";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models.holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     let dir = models_dir(s, C)?;
     let k = known::find(id)
         .ok_or_else(|| bad(C, concat!(crate::product::name!(), " has no download for that model: get the file from its page, then add it")))?;
@@ -523,7 +537,7 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that model is already installed"));
     }
     let host = known::host(&spec.url).to_string();
-    let approved = ApprovedDownload { spec, manifest: k.manifest, entry: k.entry };
+    let approved = ApprovedDownload { spec, manifest: k.manifest, entry: k.entry, install_only };
     s.denoise.downloads.start(approved, &dir, &s.activity).map_err(|e| bad(C, e))?;
     Ok(json!({"started": id, "from": host}))
 }
@@ -543,13 +557,23 @@ fn download_row(id: &str, state: &State) -> Value {
 
 fn downloads(s: &mut Session, _: &Value) -> Result<Value> {
     finish_downloads(s);
-    let all: Vec<Value> = s.denoise.downloads.snapshot().iter().map(|(id, st)| download_row(id, st)).collect();
-    Ok(json!({"running": s.denoise.downloads.running(), "downloads": all}))
+    Ok(s.denoise_download_snapshot())
+}
+
+impl Session {
+    /// Read current model job status without advancing a download/installation.
+    pub fn denoise_download_snapshot(&self) -> Value {
+        let all: Vec<Value> = self.denoise.downloads.snapshot().iter().map(|(id, st)| download_row(id, st)).collect();
+        json!({"running":self.denoise.downloads.running(),"downloads":all})
+    }
 }
 
 fn download_cancel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.downloadCancel";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models.holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     Ok(json!({"discarded": s.denoise.downloads.discard(id)}))
 }
 
@@ -577,6 +601,9 @@ fn test(s: &mut Session, p: &Value) -> Result<Value> {
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.remove";
     let id = str_param(p, "id").ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.ai_models.holds(id) {
+        return Err(bad(C, "This model is reserved by AI Models setup."));
+    }
     let dir = model_change_dir(s, C)?;
     if !lightcraft_denoise::licence::valid_id(id) {
         return Err(bad(C, "not a model id"));
@@ -599,6 +626,9 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.select";
+    if p.get("id").and_then(Value::as_str).is_some_and(|id| s.ai_models.holds(id)) {
+        return Err(bad(C, "Wait until AI Models setup finishes this model."));
+    }
     let dir = model_change_dir(s, C)?;
     let id = match p.get("id") {
         None | Some(Value::Null) => None,

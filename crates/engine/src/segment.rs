@@ -261,6 +261,29 @@ impl Default for Segmenter {
     }
 }
 
+/// A deliberate, host-owned review of an already configured SAM source. Credentials and full source paths are never serialized or exposed to paint.
+pub struct ConfiguredSamOffer {
+    mirrors: Vec<String>,
+    dir: PathBuf,
+}
+impl ConfiguredSamOffer {
+    pub fn safe_summary(&self) -> serde_json::Value {
+        #[cfg(feature = "sam")]
+        let origins: Vec<_> = self
+            .mirrors
+            .iter()
+            .map(|m| {
+                lightcraft_segment::fetch::http::Url::parse(m)
+                    .ok()
+                    .map(|u| format!("{}://{}:{}", if u.tls { "https" } else { "http" }, u.host, u.port))
+                    .unwrap_or_else(|| "Local folder".into())
+            })
+            .collect();
+        #[cfg(not(feature = "sam"))]
+        let origins: Vec<String> = vec![];
+        serde_json::json!({"id":"sam3","name":"SAM 3","sizeBytes":3_441_325_459u64,"licence":LICENSE_NAME,"licenceUrl":LICENSE_URL,"sourceCount":self.mirrors.len(),"origins":origins})
+    }
+}
 impl Segmenter {
     /// Whether this build can compute AI masks at all.
     pub const AVAILABLE: bool = cfg!(feature = "sam");
@@ -438,6 +461,38 @@ impl Segmenter {
 
     /// Start downloading the model (on a background thread; see `segment.model.download`).
     /// `Ok(false)` when it is installed or downloading already.
+    pub(crate) fn prepare_configured_offer(&self) -> Result<ConfiguredSamOffer, String> {
+        if !Self::AVAILABLE || self.installed() || self.download_status().running {
+            return Err("SAM 3 local setup is unavailable or already running.".into());
+        }
+        let dir = self.dir.clone().ok_or("No SAM 3 model folder is configured.")?;
+        let mirrors = self.mirrors();
+        if mirrors.is_empty() {
+            return Err("No download source is configured; use the publisher's manual setup.".into());
+        }
+        Ok(ConfiguredSamOffer { mirrors, dir })
+    }
+    pub(crate) fn start_approved_configured(&self, offer: ConfiguredSamOffer, activity: &crate::activity::Activity) -> Result<bool, String> {
+        if !Self::AVAILABLE || self.installed() || self.download_status().running {
+            return Err("SAM 3 local setup is unavailable or already running.".into());
+        }
+        if self.dir.as_ref() != Some(&offer.dir) || self.mirrors() != offer.mirrors {
+            return Err("Configured source changed; review it again.".into());
+        }
+        #[cfg(feature = "sam")]
+        {
+            let mut opts = lightcraft_segment::fetch::options();
+            opts.private_source = true;
+            self.download
+                .start(lightcraft_segment::fetch::SAM3_FILES, offer.mirrors, offer.dir, opts, activity, "SAM 3")
+                .map_err(|_| "Could not start configured SAM model setup.".into())
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = (offer, activity);
+            Err("AI masks are not available in this build.".into())
+        }
+    }
     pub fn start_download(&self, activity: &crate::activity::Activity) -> Result<bool, String> {
         if !Self::AVAILABLE {
             return Err("AI masks are not available in this build".into());
@@ -452,7 +507,11 @@ impl Segmenter {
             if mirrors.is_empty() {
                 return Err(lightcraft_segment::fetch::no_mirrors_message());
             }
-            self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, lightcraft_segment::fetch::options(), activity, "SAM 3")
+            {
+                let mut opts = lightcraft_segment::fetch::options();
+                opts.private_source = true;
+                self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, opts, activity, "SAM 3")
+            }
         }
         #[cfg(not(feature = "sam"))]
         {

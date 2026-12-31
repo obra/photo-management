@@ -83,7 +83,7 @@ fn the_window_keeps_its_size_and_place_from_tab_to_tab() {
         // Given the first tab, when every other tab is opened in turn
         show(&mut h, "general");
         let first = rect(&h, "dialog:window");
-        for (tab, _) in TABS {
+        for (tab, _) in TABS.iter().chain(crate::panels::settings::MODEL_DETAILS) {
             show(&mut h, tab);
             // Then the window has not moved or changed size
             let now = rect(&h, "dialog:window");
@@ -100,7 +100,7 @@ fn every_tab_keeps_its_controls_inside_the_window() {
     for size in SIZES {
         let mut h = demo(size);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
-        for (tab, _) in TABS {
+        for (tab, _) in TABS.iter().chain(crate::panels::settings::MODEL_DETAILS) {
             // When a tab is opened
             show(&mut h, tab);
             // Then the Settings window lies inside the app window
@@ -467,4 +467,530 @@ fn unqualified_aesthetics_settings_never_offers_a_fake_model_or_enables_it() {
     assert_eq!(h.app.session.aesthetic_status(), lightcraft_engine::AestheticStatus::Off);
     assert!(h.painted_text().iter().any(|s| s.contains("No qualified local model")));
     assert!(!h.app.widgets.iter().any(|(id, _)| id == "settings:aestheticEnable" || id == "settings:aestheticInstall"));
+}
+
+#[test]
+fn ai_models_is_one_tab_with_reachable_legacy_details() {
+    let mut h = demo([1280.0, 800.0]);
+    show(&mut h, "models");
+    let has = |h: &Headless, name: &str| h.app.widgets.iter().any(|(id, _)| id == name);
+    for name in ["heading:Face readings", "heading:Aesthetics", "heading:RAW denoise", "heading:AI masks", "heading:AI defringe"] {
+        assert!(has(&h, name), "missing {name}");
+    }
+    for (tab, heading) in [
+        ("faces", "heading:Face recognition"),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ("aesthetics", "heading:Aesthetics"),
+        ("denoise", "heading:AI Denoise"),
+        ("aidefringe", "heading:AI Defringe"),
+    ] {
+        show(&mut h, tab);
+        assert!(has(&h, "button:settingsTab-models"));
+        for old in ["faces", "aesthetics", "denoise", "aidefringe"] {
+            assert!(!has(&h, &format!("button:settingsTab-{old}")));
+        }
+        assert!(has(&h, heading));
+        // Use the already visible AI Models tab to return instead of adding a redundant button that consumes page height.
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"button:settingsTab-models"}), T)["ok"], true);
+        h.settle(T);
+        assert_eq!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "models".into() }));
+    }
+}
+#[test]
+fn ai_models_licence_review_is_local_and_retires_on_route_aba() {
+    let tmp = TempFolder::new("ai-models-review");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    let face = tmp.0.join("faces");
+    let denoise = tmp.0.join("denoise");
+    std::fs::create_dir_all(&face).unwrap();
+    std::fs::create_dir_all(&denoise).unwrap();
+    s.face_models_dir = Some(face);
+    s.set_denoise_models_dir(Some(denoise));
+    let mut h = headless(s, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let select = "check:modelsSelect-yunet-2023mar";
+    let accept = "button:modelsAcceptSelected";
+    // after same fresh face/denoise dirs + show models:
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    let review = |h: &mut Headless| {
+        assert_eq!(h.request("ui.clickWidget", json!({"id":select}), T)["ok"], true);
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
+    };
+    review(&mut h);
+    assert!(h.painted_text().iter().any(|s| s.contains("MIT")));
+    assert!(h.painted_text().iter().any(|s| s.contains("github.com")));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    h.app.run("app.settings", json!({"tab":"models"})).unwrap();
+    h.step();
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    review(&mut h);
+    let current = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    assert_ne!(old, current);
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: old.accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":select}), T)["ok"], true);
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    // Optional manual/unqualified checkboxes absent in this phase. embedded NIMA only when embedded_aesthetic_available; selected row displays real licence and zero transfer.
+}
+
+#[test]
+fn ai_models_local_receipt_repick_retires_stale_native_accept() {
+    let tmp = TempFolder::new("ai-models-local-aba");
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let mut sess = lightcraft_engine::Session::new().with_fs();
+    sess.face_models_dir = Some(tmp.0.join("faces"));
+    let a = tmp.0.join("A.onnx");
+    let b = tmp.0.join("B.onnx");
+    std::fs::write(&a, lightcraft_faces::synthetic::tiny_embedder_model(64)).unwrap();
+    std::fs::write(&b, lightcraft_faces::synthetic::tiny_embedder_model(96)).unwrap();
+    let mut h = headless(sess, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    h.app.run("dialog.faceModel", json!({"path":a.to_string_lossy()})).unwrap();
+    h.settle(T);
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelectLocal"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled)));
+    let old = crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").unwrap().id;
+    h.app.run("dialog.faceModel", json!({"path":b.to_string_lossy()})).unwrap();
+    h.settle(T);
+    assert!(!crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled));
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["fileName"], "B.onnx");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelectLocal"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_some_and(|hit| hit.enabled && hit.id != old)));
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: old.accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    assert!(!tmp.0.join("faces").exists());
+    assert_eq!(crate::panels::settings::models::local_info(&h.app).unwrap()["fileName"], "B.onnx");
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    h.app.run("app.settings", json!({"tab":"models"})).unwrap();
+    h.settle(T);
+    assert!(crate::panels::settings::models::local_info(&h.app).is_none());
+    assert!(!tmp.0.join("faces").exists());
+}
+
+/// Settings registers two sizing-local page rooms before its real global
+/// page room. Input must use the last registration, exactly as the native
+/// control channel does; a first-match room can put the pointer outside the
+/// dialog at 1280px and make every wheel event miss.
+fn model_room(h: &Headless) -> egui::Rect {
+    let room = crate::control::widget_rect(&h.app, "settings:pageRoom").expect("real Models page room");
+    let dialog = crate::control::widget_rect(&h.app, "dialog:window").expect("real Settings window");
+    assert!(dialog.contains(room.center()), "model wheel origin {room:?} is outside Settings {dialog:?}");
+    room
+}
+
+fn assert_model_room_owner(h: &Headless, size: [f32; 2]) {
+    let room = model_room(h);
+    let rooms: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id == "settings:pageRoom").map(|(_, r)| *r).collect();
+    assert_eq!(rooms.last().copied(), Some(room));
+    if let Some(first) = rooms.first().filter(|first| **first != room && size[0] >= 1280.0) {
+        assert!(!room.contains(first.center()), "the sizing-local pointer origin is not the real page's wheel target: {rooms:?}");
+    }
+}
+
+fn model_wheel(h: &mut Headless, dy: f32) {
+    let room = model_room(h);
+    h.events.push(egui::Event::PointerMoved(room.center()));
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+}
+
+fn reveal_model_widget(h: &mut Headless, id: &str, dy: f32, steps: usize) -> bool {
+    let visible = |h: &Headless| {
+        crate::control::widget_hit(&h.app, id).is_some_and(|hit| {
+            let ctx = &h.view.ctx;
+            let interact = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+            hit.enabled && interact.intersect(model_room(h)).is_positive()
+        })
+    };
+    for _ in 0..steps {
+        if visible(h) {
+            return true;
+        }
+        model_wheel(h, dy);
+        h.step();
+        h.step();
+    }
+    visible(h)
+}
+
+/// Reachability of a partial clipped row is not enough for a deferred control
+/// click: its move, press and release are delivered on different frames.
+fn model_click_rect(h: &Headless, id: &str) -> Option<egui::Rect> {
+    let r = crate::control::widget_rect(&h.app, id)?;
+    let room = crate::control::widget_rect(&h.app, "settings:pageRoom")?;
+    let hit = crate::control::widget_hit(&h.app, id)?;
+    let ctx = &h.view.ctx;
+    let interact = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+    (hit.enabled
+        && r.is_positive()
+        && room.expand(0.5).contains_rect(r)
+        && interact.contains(r.center())
+        && crate::panels::notices::allows_target(&h.app, Some(hit))
+        && crate::control::widget_target_visible(ctx, Some(hit), r.center()))
+    .then_some(r)
+}
+
+/// Keep the same wheel budget, but wait for the scrolling geometry to settle
+/// before issuing a click. Never retry a failed click or bypass its stale hit fence.
+fn reveal_model_click(h: &mut Headless, id: &str, dy: f32, steps: usize) -> bool {
+    for i in 0..=steps {
+        if let Some(mut last) = model_click_rect(h, id) {
+            let mut stable = 0;
+            for _ in 0..36 {
+                h.step();
+                let Some(now) = model_click_rect(h, id) else { break };
+                if same(last, now) && h.view.ctx.input(|input| input.smooth_scroll_delta.length_sq() < 0.01) {
+                    stable += 1;
+                    if stable == 4 {
+                        return true;
+                    }
+                } else {
+                    stable = 0;
+                }
+                last = now;
+            }
+        }
+        if i == steps {
+            break;
+        }
+        model_wheel(h, dy);
+        h.step();
+        h.step();
+    }
+    false
+}
+
+fn click_revealed_model(h: &mut Headless, id: &str, size: [f32; 2]) {
+    let before = crate::control::widget_rect(&h.app, id);
+    let hit = crate::control::widget_hit(&h.app, id);
+    let reply = h.request("ui.clickWidget", json!({"id":id}), T);
+    assert_eq!(
+        reply["ok"],
+        true,
+        "{size:?}: actual click {id} failed: {reply}; before {before:?}, hit {hit:?}; after {:?}, hit {:?}, room {:?}",
+        crate::control::widget_rect(&h.app, id),
+        crate::control::widget_hit(&h.app, id),
+        crate::control::widget_rect(&h.app, "settings:pageRoom"),
+    );
+}
+
+#[test]
+fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
+    let tmp = TempFolder::new("pinned-model-bar");
+    for size in [[1280.0, 800.0], [900.0, 560.0]] {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.face_models_dir = Some(tmp.0.join("faces"));
+        s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+        let mut h = headless(s, size);
+        h.view.ctx.enable_accesskit();
+        show(&mut h, "models");
+        let bar = "settings:modelsApprovalBar";
+        let accept = "button:modelsAcceptSelected";
+        let first = "check:modelsSelect-yunet-2023mar";
+        let people = "button:modelsDetails-sface-2021dec";
+        let pinned = h.app.widgets.iter().any(|(id, _)| id == bar);
+        if size[0] == 1280.0 {
+            assert!(pinned, "normal Settings should pin model approval");
+        }
+        let room = model_room(&h);
+        assert!(reveal_model_click(&mut h, first, -120.0, 12));
+        click_revealed_model(&mut h, first, size);
+        h.step();
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
+        let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+        let old_rect = rect(&h, accept);
+        if pinned {
+            assert!(rect(&h, bar).contains_rect(old_rect));
+            assert!(rect(&h, bar).max.y <= room.min.y + 1.0);
+        }
+        let reached = reveal_model_widget(&mut h, people, -120.0, 20);
+        assert!(
+            reached,
+            "recognition detail must be reachable at {size:?}; original room {room:?}, current room {:?}, target {:?}, hit {:?}, heading {:?}, SFace row {:?}",
+            crate::control::widget_rect(&h.app, "settings:pageRoom"),
+            crate::control::widget_rect(&h.app, people),
+            crate::control::widget_hit(&h.app, people),
+            crate::control::widget_rect(&h.app, "heading:People recognition"),
+            crate::control::widget_rect(&h.app, "models:row:sface-2021dec"),
+        );
+        // The heading owns Settings now; independently reveal a recognition
+        // model row before asserting the actual unavailable reason.
+        assert!(reveal_model_widget(&mut h, "models:row:sface-2021dec", -120.0, 20), "recognition row must be reachable");
+        for id in ["check:modelsSelect-sface-2021dec", "check:modelsSelect-auraface-v1"] {
+            assert!(!crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled));
+        }
+        assert!(h.painted_text().iter().any(|s| s.contains("Built-in download is not qualified")));
+
+        if pinned {
+            assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
+        }
+        assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
+        assert_model_room_owner(&h, size);
+        assert!(
+            reveal_model_click(&mut h, first, 120.0, 20),
+            "{size:?}: YuNet checkbox must be fully visible and settled; target {:?}, hit {:?}, room {:?}",
+            crate::control::widget_rect(&h.app, first),
+            crate::control::widget_hit(&h.app, first),
+            crate::control::widget_rect(&h.app, "settings:pageRoom"),
+        );
+        click_revealed_model(&mut h, first, size);
+        h.settle(T);
+        assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled), "deselecting YuNet must disable acceptance");
+        assert!(reveal_model_click(&mut h, first, 120.0, 0), "{size:?}: YuNet checkbox must remain settled after deselection");
+        click_revealed_model(&mut h, first, size);
+        h.step();
+        if !pinned {
+            assert!(reveal_model_widget(&mut h, accept, 120.0, 20));
+        }
+        assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled && hit.id != old)));
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: old.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+        assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+    }
+}
+
+#[test]
+fn ai_models_compact_catalog_visible_at_desktop_minimum() {
+    let tmp = TempFolder::new("model-catalog-density");
+    for size in [[1280.0, 800.0], [900.0, 560.0]] {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.face_models_dir = Some(tmp.0.join("faces"));
+        s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+        let mut h = headless(s, size);
+        show(&mut h, "models");
+        let room = model_room(&h);
+        for id in ["check:modelsSelect-yunet-2023mar", "check:modelsSelect-rawnind-bayer-rawmakase"] {
+            assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
+        }
+        for id in
+            ["models:row:yunet-2023mar", "models:row:rawnind-bayer-rawmakase", "button:modelsDetails-yunet-2023mar", "button:modelsDetails-builtin"]
+        {
+            let trailing = room.right() - rect(&h, id).right();
+            assert!(trailing >= 6.0, "initial {size:?}: {id} needs scrollbar breathing room, got {trailing}");
+        }
+        if size[0] == 1280.0 {
+            for id in ["heading:Face readings", "heading:RAW denoise", "heading:Aesthetics", "heading:AI masks"] {
+                assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
+            }
+        }
+        assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "button:modelsAcceptSelected").count(), 1);
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    }
+}
+
+#[test]
+fn ai_models_inline_terms_preserve_one_approval_without_downloading() {
+    let tmp = TempFolder::new("model-inline-terms");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.face_models_dir = Some(tmp.0.join("faces"));
+    s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+    let mut h = headless(s, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let accept = "button:modelsAcceptSelected";
+    let terms = "button:modelsTerms-yunet-2023mar";
+    let body = "models:termsBody:yunet-2023mar";
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(h.painted_text().iter().any(|s| s.contains("WIDER FACE")));
+    assert!(!has(&h, body));
+    assert!(reveal_model_click(&mut h, terms, -120.0, 8));
+    click_revealed_model(&mut h, terms, [1280.0, 800.0]);
+    h.settle(T);
+    assert!(has(&h, body));
+    assert!(has(&h, "link:modelsLicence-yunet-2023mar"));
+    assert!(has(&h, "link:modelsSource-yunet-2023mar"));
+    assert!(h.painted_text().iter().any(|s| s.contains("copyright Shiqi Yu")));
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelect-yunet-2023mar"}), T)["ok"], true);
+    h.settle(T);
+    assert!(crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert!(has(&h, body), "selection must not retire the currently opened offer terms");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":terms}), T)["ok"], true);
+    h.settle(T);
+    assert!(!has(&h, body));
+    assert!(crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+}
+
+/// Use the exact live response id, not a raw rectangle or automation hover probe.
+fn focused_ai_model_widget(h: &Headless) -> Option<String> {
+    let focus = h.view.ctx.memory(|m| m.focused())?;
+    h.app.widget_hits.iter().rev().find(|(_, hit)| hit.id == focus).map(|(name, _)| name.clone())
+}
+
+fn assert_model_focus_walk(h: &mut Headless, first: &str, accept: &str, old: egui::Id, pinned: egui::Rect, reverse: bool) {
+    let required = [
+        first,
+        "button:modelsTerms-yunet-2023mar",
+        "link:modelsLicence-yunet-2023mar",
+        "link:modelsSource-yunet-2023mar",
+        "check:modelsSelect-rawnind-bayer-rawmakase",
+        "button:modelsTerms-rawnind-bayer-rawmakase",
+        "link:modelsLicence-rawnind-bayer-rawmakase",
+        "link:modelsSource-rawnind-bayer-rawmakase",
+        // Both controls lie below the collapsed sizing pass's old scroll
+        // maximum when the inline terms have expanded the measured body.
+        "button:modelsDetails-idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1",
+        "button:modelsDetails-ai-defringe",
+        "button:modelsDetails-sface-2021dec",
+    ];
+    let mut seen = std::collections::HashSet::new();
+    let mut order = Vec::new();
+    let end = if reverse { "field:settingsFilter" } else { "button:dialogOk" };
+    for _ in 0..64 {
+        let previous = rect(h, first);
+        let reply = h.request("ui.key", json!({"key":"Tab","shift":reverse}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(T);
+        let name = focused_ai_model_widget(h).unwrap_or_else(|| format!("<unregistered:{:?}>", h.view.ctx.memory(|m| m.focused())));
+        order.push(name.clone());
+        // Every required model control, including the native egui link,
+        // must own its fully revealed interaction rectangle.
+        if required.contains(&name.as_str())
+            || name.starts_with("button:modelsDetails-")
+            || name.starts_with("button:modelsTerms-")
+            || name.starts_with("link:models")
+        {
+            assert!(
+                model_click_rect(h, &name).is_some(),
+                "focus on {name} is clipped; reverse={reverse}, target {:?}, hit {:?}, room {:?}; order {order:?}",
+                crate::control::widget_rect(&h.app, &name),
+                crate::control::widget_hit(&h.app, &name),
+                crate::control::widget_rect(&h.app, "settings:pageRoom"),
+            );
+            seen.insert(name.clone());
+        }
+        // Never move the model viewport to the fixed approval/header/footer.
+        if name == end || name == accept || name.starts_with("button:settingsTab-") {
+            assert!(same(rect(h, first), previous), "focus on fixed control {name} unexpectedly scrolled the model body");
+        }
+        assert!(same(rect(h, accept), pinned));
+        let hit = crate::control::widget_hit(&h.app, accept).unwrap();
+        assert!(hit.enabled && hit.id == old, "navigating focus must not change approval intent");
+        if name == end {
+            break;
+        }
+    }
+    assert_eq!(order.last().map(String::as_str), Some(end), "keyboard traversal must reach {end}; order {order:?}");
+    for name in required {
+        assert!(seen.contains(name), "missing {name}; reverse={reverse}; order {order:?}");
+    }
+}
+
+fn assert_model_wheel_away(h: &mut Headless, first: &str, accept: &str, old: egui::Id, pinned: egui::Rect) {
+    // Focus YuNet by keyboard, then manually wheel away without moving focus.
+    // The reveal follows focus changes, not the old focus after pointer scrolling.
+    for _ in 0..24 {
+        if focused_ai_model_widget(h).as_deref() == Some(first) {
+            break;
+        }
+        let reply = h.request("ui.key", json!({"key":"Tab"}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(T);
+    }
+    assert_eq!(focused_ai_model_widget(h).as_deref(), Some(first));
+    assert!(model_click_rect(h, first).is_some());
+    let previous = rect(h, first);
+    model_wheel(h, -240.0);
+    h.step();
+    h.settle(T);
+    assert!(rect(h, first).min.y < previous.min.y - 80.0, "pointer wheel must not snap back to previously focused YuNet");
+    assert!(same(rect(h, accept), pinned));
+    assert_eq!(crate::control::widget_hit(&h.app, accept).unwrap().id, old);
+}
+
+fn model_body_heights(h: &Headless) -> Vec<f32> {
+    let heights: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id == "settings:page").map(|(_, r)| r.height()).collect();
+    assert!(heights.len() > 1, "expected dialog measurement and real model body, got {heights:?}");
+    heights
+}
+
+/// Each sizing pass has a fixed layout difference from the real panel.
+/// Expansion must extend every measured body by the same amount as the
+/// real body, or its old maximum clamps the focused row out of view.
+fn assert_model_body_measure_grows(h: &Headless, collapsed: &[f32], previous: f32) -> f32 {
+    let heights = model_body_heights(h);
+    let (&real, measured) = heights.split_last().unwrap();
+    let (&collapsed_real, collapsed_measured) = collapsed.split_last().unwrap();
+    let growth = real - collapsed_real;
+    assert!(growth > previous, "opening another notice must grow the real body; collapsed {collapsed:?}, expanded {heights:?}");
+    for before in collapsed_measured {
+        for after in measured {
+            assert!(
+                ((*after - *before) - growth).abs() <= 1.0,
+                "disclosure must grow sizing and real body equally; collapsed {collapsed:?}, expanded {heights:?}, real growth {growth}",
+            );
+        }
+    }
+    growth
+}
+
+#[test]
+fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
+    let tmp = TempFolder::new("model-keyboard-reveal");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.face_models_dir = Some(tmp.0.join("faces"));
+    s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+    let mut h = headless(s, [900.0, 560.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let first = "check:modelsSelect-yunet-2023mar";
+    let accept = "button:modelsAcceptSelected";
+    let select = h.request("ui.clickWidget", json!({"id":"button:modelsSelectRecommended"}), T);
+    assert_eq!(select["ok"], true, "{select}");
+    h.settle(T);
+    let collapsed = model_body_heights(&h);
+    let mut growth = 0.0;
+
+    // Open both real inline notices. No link or Accept is activated.
+    for id in ["button:modelsTerms-yunet-2023mar", "button:modelsTerms-rawnind-bayer-rawmakase"] {
+        assert!(reveal_model_click(&mut h, id, -120.0, 20), "{id} must be reachable");
+        click_revealed_model(&mut h, id, [900.0, 560.0]);
+        h.settle(T);
+        growth = assert_model_body_measure_grows(&h, &collapsed, growth);
+    }
+    assert!(reveal_model_click(&mut h, first, 120.0, 20));
+    if let Some(id) = h.view.ctx.memory(|m| m.focused()) {
+        h.view.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    h.settle(T);
+    let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    let pinned = rect(&h, accept);
+    for reverse in [false, true] {
+        assert_model_focus_walk(&mut h, first, accept, old, pinned, reverse);
+    }
+    assert_model_wheel_away(&mut h, first, accept, old, pinned);
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+    assert_eq!(h.app.session.execute("denoise.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
 }

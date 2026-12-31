@@ -1,12 +1,6 @@
-//! Faces: the Settings ▸ Faces tab (the on/off toggle and the list of face models) and the dialog that
-//! shows a model file's licence terms before it is installed.
-//!
-//! Adding a model is: pick or drop a `.onnx` file → the engine inspects it (`faces.models.inspect`) →
-//! this dialog shows what it is and its terms → the user ticks "I accept" → `faces.models.install`.
-//! LightCraft fetches a model only when the user presses Download on a model it has a pinned address for: the
-//! same dialog shows its terms first, and accepting them downloads it (`faces.models.download`: checked against its
-//! size and SHA-256), installs it, starts using it and switches recognition on, with no further question. "Open
-//! page" opens the model's own page in the browser for anything else.
+//! Face recognition settings and model inspection. GUI download and local-file approval both route
+//! to AI Models; accepting and installing a model never implicitly selects or enables recognition.
+//! The older explicit model dialog helpers remain for legacy command compatibility.
 
 use craft::ui::buttons::{Button, Link};
 use craft::ui::choice::Checkbox;
@@ -178,7 +172,7 @@ impl Setup {
                 Some(("Face recognition is off. Turn it on to get name suggestions and see look-alike faces together.", "Turn on name suggestions"))
             }
             Setup::GetModel => {
-                Some(("Face recognition needs a model to suggest names: a one-time download, in Settings.", "Set up face recognition"))
+                Some(("Face recognition needs a compatible model to suggest names. Set it up in Settings.", "Set up face recognition"))
             }
             Setup::Running | Setup::Unavailable => None,
         }
@@ -205,7 +199,7 @@ pub fn take_step(app: &mut LightcraftApp, ctx: &egui::Context, step: Setup) {
             }
         }
         Setup::GetModel => {
-            let _ = app.run("app.settings", json!({"tab": "faces"}));
+            let _ = app.run("app.settings", json!({"tab": "models", "model":"people"}));
         }
         Setup::Running | Setup::Unavailable => {}
     }
@@ -345,8 +339,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         scan_progress(app, ui, t);
     }
     let all: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
-    let downloads =
-        app.session.execute("faces.models.downloads", &json!({})).map(|v| v["downloads"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+    let downloads = app.session.face_models_download_snapshot()["downloads"].as_array().cloned().unwrap_or_default();
     gpu_section(app, ui, t, &list["gpu"]);
     heading(ui, t, "Face detector");
     for m in all.iter().filter(|m| m["role"] == "detector") {
@@ -490,12 +483,12 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                                     open_page(app, url);
                                 }
                             }
-                            if !host.is_empty() {
+                            if !host.is_empty() && (m["fromCatalog"] == true || id == "yunet-2023mar") {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = format!(
                                     "Shows the model's terms, then downloads {} from {host} and installs it{}. Nothing else is sent.",
                                     mb(m["sizeBytes"].as_u64()),
-                                    if detector { "" } else { ", starts using it" }
+                                    if detector { "" } else { "; enabling recognition is separate" }
                                 );
                                 let r = face_button(ui, &format!("faces:download:{id}"), label, true).on_hover_text(tip);
                                 if r.clicked() {
@@ -596,32 +589,41 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
 /// Pressing Download: the model's terms first, in the same dialog as a model file. Accepting them starts the download;
 /// nothing is fetched before.
 pub fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
-    let info = json!({
-        "kind": "known",
-        "fileName": m["id"],
-        "sizeBytes": m["sizeBytes"],
-        "model": m,
-        "alreadyInstalled": false,
-        "download": m["id"],
-        "host": m["downloadHost"],
-        "assumptions": [],
-        "reason": null,
-    });
-    app.ui.dialog = Some(crate::state::Dialog::FaceModel { path: String::new(), info, accepted: false });
+    if let Some(id) = m["id"].as_str()
+        && id == "yunet-2023mar"
+    {
+        let _ = app.run("app.settings", json!({"tab":"models","model":id}));
+        return;
+    }
+    // A user-configured catalogue download is admitted from the freshly parsed catalogue by ID, not from UI-supplied URLs.
+    if m["fromCatalog"] == true
+        && let Some(id) = m["id"].as_str()
+    {
+        if let Err(e) = crate::panels::settings::models::prepare_catalog(app, id) {
+            app.toast_error_now(e);
+        }
+        return;
+    }
+    app.toast_error_now("No admitted model download is available. Review AI Models.");
 }
 
 /// Photo ▸ Metadata ▸ Detect Faces without the detector: offer to download it (its terms first), the same as in Settings.
 pub fn offer_detector(app: &mut LightcraftApp) {
-    let list = app.session.execute("faces.models.list", &json!({})).unwrap_or(Value::Null);
-    if let Some(m) = list["models"].as_array().and_then(|a| a.iter().find(|m| m["role"] == "detector" && m["installed"] != true)) {
-        open_download_dialog(app, m);
+    // Only this explicit Detect Faces command asks to ensure the already-consented detector; background Reads never calls it.
+    if let Ok(v) = app.run("ai.models.ensure", json!({"id":"yunet-2023mar"}))
+        && let Some(detail) = v["detail"].as_str()
+    {
+        app.ui.status = detail.to_owned();
     }
+    let _ = app.run("app.settings", json!({"tab":"models","model":"yunet-2023mar"}));
 }
 
 /// Inspect `path` and open the dialog for it (also what dropping a `.onnx` file on the window does).
 pub fn open_dialog(app: &mut LightcraftApp, path: &str) -> Result<Value, String> {
+    use crate::panels::settings::models::{self, LocalKind};
+    models::retire_local(app);
     let info = app.run("faces.models.inspect", json!({"path": path}))?;
-    app.ui.dialog = Some(crate::state::Dialog::FaceModel { path: path.to_string(), info, accepted: false });
+    models::open_local(app, LocalKind::Face, path.to_owned(), info)?;
     Ok(Value::Null)
 }
 

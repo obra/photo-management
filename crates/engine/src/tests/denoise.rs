@@ -1514,8 +1514,43 @@ fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
     assert!(matches!(x.s.denoise_photo_state(first), PhotoState::Failed { unsupported: false, .. }));
     assert!(x.s.denoise_for_export(first, &snapshot).is_err());
     assert_eq!(x.s.denoise_photo_state(second), PhotoState::Ready);
+    let plan = x.s.execute("ai.models.list", &json!({})).unwrap()["recommendedPlan"].clone();
+    let chosen = x.s.execute("denoise.models.list", &json!({})).unwrap()["model"].clone();
+    x.s.execute("ai.models.setup", &json!({"plan":plan,"acknowledged":true})).unwrap();
+    x.s.execute("ai.models.cancel", &json!({})).unwrap();
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], chosen);
+    assert_eq!(x.s.develop_of(first).unwrap().enhance.denoise_model, snapshot.enhance.denoise_model);
+    assert!(x.s.denoise_for_export(first, &snapshot).is_err());
+    assert_eq!(x.s.denoise_photo_state(second), PhotoState::Ready);
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn setup_download_installs_without_selecting_a_default_or_rebinding_a_photo() {
+    use crate::model_download::State;
+    for (tag, initial) in [("setup-download-unset", None), ("setup-download-chosen", Some("stand-in"))] {
+        let mut x = setup(tag, initial.is_some());
+        let id = photo(&x.s);
+        x.s.execute("denoise.toggle", &json!({"id":id.0,"enabled":true})).unwrap();
+        let pin = x.s.develop_of(id).unwrap().enhance.denoise_model.clone();
+        assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], json!(initial));
+        let path = model_files(&x.dir, "setup-downloaded");
+        let mut approved = approved_download(&path, "setup-downloaded");
+        Arc::get_mut(&mut approved).unwrap().install_only = true;
+        x.s.denoise.downloads.set_outcome("setup-downloaded", State::Done { path, approved });
+        let done = wait_for_download_install(&mut x.s);
+        assert_eq!(done["state"], "installed", "{done}");
+        let list = x.s.execute("denoise.models.list", &json!({})).unwrap();
+        assert_eq!(list["model"], json!(initial));
+        let installed = list["models"].as_array().unwrap().iter().find(|m| m["id"] == "setup-downloaded").unwrap();
+        assert_eq!(installed["installed"], true);
+        assert_eq!(installed["selected"], false);
+        assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model, pin);
+        x.s.close_library().unwrap();
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+    }
 }
 
 fn watch_next_denoise_outcome(s: &mut Session) -> std::sync::mpsc::Receiver<()> {
@@ -1668,4 +1703,33 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     s.close_library().unwrap();
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "rawnind-model"))]
+fn exact_saved_rawnind_restore_refuses_unknown_version_and_unselected_photo() {
+    let mut x = setup("exact-rawnind-restore", false);
+    let id = photo(&x.s);
+    let known = lightcraft_denoise::known::find("rawnind-bayer-rawmakase").unwrap().manifest;
+    let pin = lightcraft_develop::DenoiseModelPin { id: known.id.clone(), version: known.version.clone(), sha256: known.sha256.clone() };
+    let set = |s: &mut Session, p: Option<lightcraft_develop::DenoiseModelPin>| {
+        let mut edit = (*s.develop_of(id).unwrap()).clone();
+        edit.enhance.denoise_model = p;
+        let op = s.develop_op(id, edit, "Fixture saved model").unwrap();
+        s.commit("Fixture saved model", op).unwrap();
+    };
+    let request = json!({"id":"rawnind-bayer-rawmakase","photo":id.0});
+    assert_eq!(x.s.execute("ai.models.ensure", &request).unwrap()["state"], "unavailable");
+    let mut wrong = pin.clone();
+    wrong.version = "old".into();
+    set(&mut x.s, Some(wrong));
+    assert_eq!(x.s.execute("ai.models.ensure", &request).unwrap()["state"], "unavailable");
+    set(&mut x.s, Some(pin.clone()));
+    assert!(x.s.ai_models_can_restore_rawnind(id));
+    assert_eq!(x.s.execute("ai.models.ensure", &request).unwrap()["state"], "needsApproval");
+    assert_eq!(x.s.execute("ai.models.ensure", &json!({"id":"rawnind-bayer-rawmakase","photo":id.0+1000})).unwrap()["state"], "unavailable");
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref(), Some(&pin));
+    assert!(x.s.denoise.downloads.snapshot().is_empty());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }

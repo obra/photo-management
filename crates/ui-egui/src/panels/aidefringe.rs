@@ -20,8 +20,6 @@ pub struct Ui {
     generation: u64,
     /// The status the panel shows, re-read with each pump.
     status: Value,
-    /// A picked model's manifest and file, shown for the user to accept before it is installed.
-    picked: Option<(Value, String)>,
     /// Why the last pick or install was refused.
     rejected: Option<String>,
 }
@@ -189,40 +187,22 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         .show(ui);
     // (the desktop app's ONNX picker, shared with AI Denoise)
     if r.clicked()
+        && crate::panels::settings::controls::live(ui)
+        && !crate::panels::settings::reading_for_filter(ui.ctx())
+        && !ui.ctx().will_discard()
         && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(false).into_iter().next())
     {
+        use crate::panels::settings::models::{self, LocalKind};
+        models::retire_local(app);
         match app.session.execute("aiDefringe.models.inspect", &json!({"path": path})) {
             Ok(info) => {
                 app.caches.aidefringe.rejected = None;
-                app.caches.aidefringe.picked = Some((info, path));
+                if let Err(e) = models::open_local(app, LocalKind::Defringe, path, info) {
+                    app.caches.aidefringe.rejected = Some(e);
+                }
             }
             Err(e) => app.caches.aidefringe.rejected = Some(plain(&e)),
         }
-    }
-    if let Some((info, path)) = app.caches.aidefringe.picked.clone() {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new(info["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
-            ui.label(RichText::new(tr_format!("Licence: {licence}", licence = info["licence"].as_str().unwrap_or(""))).color(t.text_label));
-            if let Some(n) = info["notice"].as_str() {
-                ui.add(egui::Label::new(RichText::new(n).color(t.text_dim)).wrap());
-            }
-            hint(ui, t, "Installing it means you accept its licence and its notice above.");
-            ui.horizontal(|ui| {
-                let install = crate::button::Button::new("Accept and Install").widget("aidefringe:accept").show(ui);
-                let cancel = crate::button::Button::new("Cancel").widget("aidefringe:cancel").show(ui);
-                if install.clicked() {
-                    match app.session.execute("aiDefringe.models.install", &json!({"path": path, "model": info, "acknowledged": true})) {
-                        Ok(_) => app.caches.aidefringe.rejected = None,
-                        Err(e) => app.caches.aidefringe.rejected = Some(plain(&e)),
-                    }
-                    app.caches.aidefringe.picked = None;
-                    app.caches.aidefringe.next_pump = 0.0;
-                }
-                if cancel.clicked() {
-                    app.caches.aidefringe.picked = None;
-                }
-            });
-        });
     }
     if let Some(why) = app.caches.aidefringe.rejected.clone() {
         hint(ui, t, &why);
@@ -259,4 +239,9 @@ fn plain(e: &lightcraft_engine::EngineError) -> String {
         lightcraft_engine::EngineError::BadParams { msg, .. } => msg.clone(),
         other => other.to_string(),
     }
+}
+
+pub(crate) fn local_install_finished(app: &mut LightcraftApp) {
+    app.caches.aidefringe.next_pump = 0.0;
+    app.caches.aidefringe.rejected = None;
 }

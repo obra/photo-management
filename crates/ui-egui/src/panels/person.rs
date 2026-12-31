@@ -325,7 +325,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     if step == super::faces::Setup::TurnOn {
                         super::faces::take_step(app, ui.ctx(), step);
                     } else {
-                        let _ = app.run("app.settings", json!({"tab": "faces"}));
+                        let _ = app.run("app.settings", json!({"tab":"models","model":"people"}));
                     }
                 }
             }

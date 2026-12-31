@@ -9,6 +9,27 @@ use std::sync::{Arc, Mutex};
 use lightcraft_segment::fetch::{self, Options, Progress};
 
 use crate::activity::{Activity, Cancel, Unit};
+fn safe_error(e: &fetch::DownloadError) -> String {
+    match e {
+        fetch::DownloadError::NoMirrors => "No source configured".into(),
+        fetch::DownloadError::Invalid(_) => "Invalid model download configuration".into(),
+        fetch::DownloadError::Cancelled => "The download was cancelled".into(),
+        fetch::DownloadError::Disk(_) => "Could not save model files. Check the model folder and free space.".into(),
+        fetch::DownloadError::AllMirrorsFailed { .. } => {
+            "Could not download the SAM 3 model. Check connection and publisher access, then retry.".into()
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn configured_sam_errors_do_not_reveal_source() {
+    let e = fetch::DownloadError::AllMirrorsFailed {
+        file: "model.safetensors".into(),
+        errors: vec!["https://example.invalid/private/token?secret".into()],
+    };
+    assert!(!safe_error(&e).contains("secret"));
+    assert!(!safe_error(&e).contains("private"));
+}
 
 /// What the session sees of a download.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -138,16 +159,35 @@ impl Downloader {
                     lock(&s.text).file.clone_from(&p.file);
                 }
             };
-            let r =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch::download(files, &mirrors, &dir, &opts, &s.cancel, &mut on_progress)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if s.cancel.load(Ordering::Relaxed) {
+                    return Err(fetch::DownloadError::Cancelled);
+                }
+                // Capacity only, on the existing worker: no content inspection or inference.
+                let remaining = files
+                    .iter()
+                    .map(|f| {
+                        let expected = f.size.unwrap_or(f.max);
+                        let staged =
+                            std::fs::symlink_metadata(dir.join(format!("{}.part", f.name))).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+                        let present = std::fs::symlink_metadata(dir.join(f.name)).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+                        expected.saturating_sub(staged.max(present))
+                    })
+                    .fold(256u64 << 20, u64::saturating_add);
+                let existing = dir.ancestors().find(|p| p.exists()).unwrap_or(std::path::Path::new("."));
+                if !crate::disk_space::read(existing).is_some_and(|space| space.available >= remaining) {
+                    return Err(fetch::DownloadError::Disk("Insufficient confirmed free space.".into()));
+                }
+                fetch::download(files, &mirrors, &dir, &opts, &s.cancel, &mut on_progress)
+            }));
             let cancelled = matches!(r, Ok(Err(fetch::DownloadError::Cancelled)));
             let error = match r {
                 Ok(Ok(())) => {
                     s.finished.store(true, Ordering::SeqCst);
-                    log::info!("SAM 3 model downloaded to {}", dir.display());
+                    log::info!("SAM 3 model downloaded");
                     None
                 }
-                Ok(Err(e)) => Some(e.to_string()),
+                Ok(Err(e)) => Some(safe_error(&e)),
                 Err(_) => Some("the download failed unexpectedly".to_string()),
             };
             if let Some(e) = &error {

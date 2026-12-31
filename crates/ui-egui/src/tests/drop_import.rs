@@ -751,7 +751,11 @@ fn a_model_drop_waits_behind_the_launch_list_and_opens_after_keep() {
     let r = h.request("ui.key", json!({"key": "Escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(SETTLE, |h| h.app.library_problem.is_none()), "Keep closes the launch list");
-    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::FaceModel { .. }))), "the queued model opens its licence dialog");
+    assert!(
+        h.step_until(SETTLE, |h| matches!(&h.app.ui.dialog,Some(Dialog::Settings{tab}) if tab=="models")),
+        "queued model opens the approval center"
+    );
+    assert!(crate::panels::settings::models::local_info(&h.app).is_some_and(|i| i["kind"] == "draft"));
     assert!(h.app.dropped_files.is_empty());
 }
 
