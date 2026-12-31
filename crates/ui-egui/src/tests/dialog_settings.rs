@@ -994,3 +994,159 @@ fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
     assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
     assert_eq!(h.app.session.execute("denoise.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
 }
+
+/// A registered heading can be above the actual Settings body scissor.
+fn model_caption_shape(shape: &egui::Shape, inherited: egui::Rect, caption: &str) -> bool {
+    if !inherited.is_positive() {
+        return false;
+    }
+    match shape {
+        egui::Shape::Text(t) => {
+            let galley = t.galley.rect.translate(t.pos.to_vec2());
+            let ink = t.visual_bounding_rect();
+            t.galley.job.text == caption
+                && galley.is_positive()
+                && ink.is_positive()
+                && inherited.contains_rect(galley)
+                && inherited.contains_rect(ink)
+        }
+        egui::Shape::Vec(parts) => parts.iter().any(|part| model_caption_shape(part, inherited, caption)),
+        egui::Shape::PaintChunk(parts) => parts.iter().any(|part| model_caption_shape(&part.shape, inherited.intersect(part.clip_rect), caption)),
+        _ => false,
+    }
+}
+
+fn model_caption_painted(h: &Headless, room: egui::Rect, caption: &str) -> bool {
+    let room = room.intersect(h.view.ctx.content_rect());
+    h.view.shapes.iter().any(|part| model_caption_shape(&part.shape, room.intersect(part.clip_rect), caption))
+}
+
+fn assert_face_model_landing(h: &Headless) {
+    let room = model_room(h);
+    let bar = crate::control::widget_rect(&h.app, "settings:modelsApprovalBar").unwrap();
+    let heading = crate::control::widget_rect(&h.app, "heading:Face readings").unwrap();
+    assert!(room.contains_rect(heading), "face section clipped at first arrival: {heading:?}, body {room:?}");
+    assert!(model_caption_painted(h, room, "Face readings"), "face heading ink clipped");
+    let detail = model_click_rect(h, "button:modelsDetails-yunet-2023mar").expect("fully reachable detector Settings");
+    assert!(model_caption_painted(h, room.intersect(detail), "Settings…"), "detector Settings ink clipped");
+    let hit = crate::control::widget_hit(&h.app, "button:modelsDetails-yunet-2023mar").unwrap();
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let node = &tree.update().nodes.iter().find(|(key, _)| *key == hit.id.accesskit_id()).expect("real accessible detector action").1;
+    assert_eq!(node.label(), Some("Settings…"));
+    let row = crate::control::widget_rect(&h.app, "models:row:yunet-2023mar").unwrap();
+    let summary = crate::control::widget_rect(&h.app, "models:summary:yunet-2023mar").unwrap();
+    assert!(room.contains_rect(row) && room.contains_rect(summary), "full detector card/summary clipped");
+    for caption in ["MIT · github.com", "WIDER FACE training terms unsettled; detects faces, does not identify people."] {
+        assert!(model_caption_painted(h, room.intersect(summary), caption), "missing fully painted detector disclosure: {caption}");
+    }
+    for id in ["check:modelsSelect-yunet-2023mar", "button:modelsTerms-yunet-2023mar"] {
+        assert!(model_click_rect(h, id).is_some(), "missing first detector action: {id}");
+    }
+    assert!(bar.bottom() <= room.top() + 0.5);
+    let accept = crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").unwrap();
+    assert!(!accept.enabled, "deep-link is not an implicit selection");
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+}
+
+#[test]
+fn ai_models_face_deep_link_lands_complete_and_is_one_shot() {
+    let tmp = TempFolder::new("face-model-deep-link");
+    for size in [[1025.0, 700.0], [1280.0, 800.0], [900.0, 560.0]] {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.face_models_dir = Some(tmp.0.join("faces"));
+        s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+        let mut h = headless(s, size);
+        h.view.ctx.enable_accesskit();
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let early = Arc::new(AtomicBool::new(true));
+        let force_early = early.clone();
+        h.view.ctx.on_begin_pass(
+            "face landing: discard before matching paint",
+            Arc::new(move |ui| {
+                if ui.ctx().current_pass_index() == 0 && force_early.swap(false, Ordering::SeqCst) {
+                    ui.ctx().request_discard("face landing early layout discard");
+                }
+            }),
+        );
+        let late = Arc::new(AtomicBool::new(false));
+        let force_late = late.clone();
+        h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+        h.view.ctx.on_end_pass(
+            "face landing: discard after actual row registration",
+            Arc::new(move |ui| {
+                let ctx = ui.ctx();
+                let room_and_model = ctx.data(|d| d.get_temp::<crate::widgets::Registry>(egui::Id::unique("lc-registry"))).is_some_and(|r| {
+                    r.rects.iter().any(|(id, _)| id == "models:row:yunet-2023mar") && r.rects.iter().any(|(id, _)| id == "settings:pageRoom")
+                });
+                if room_and_model
+                    && !ctx.will_discard()
+                    && ctx.current_pass_index() + 1 < ctx.options(|o| o.max_passes.get())
+                    && force_late.swap(false, Ordering::SeqCst)
+                {
+                    ctx.request_discard("face landing late layout discard");
+                }
+            }),
+        );
+        let open = |h: &mut Headless| {
+            // Same exact app command used by the real Review face setup CTA.
+            h.app.run("app.settings", json!({"tab":"models","model":"yunet-2023mar"})).unwrap();
+            assert!(h.settle(T));
+            for _ in 0..4 {
+                h.step();
+            }
+        };
+        open(&mut h);
+        assert!(!early.load(Ordering::SeqCst), "early discarded pass must be exercised");
+        assert_face_model_landing(&h);
+        let bar = crate::control::widget_rect(&h.app, "settings:modelsApprovalBar").unwrap();
+        click_revealed_model(&mut h, "button:modelsTerms-yunet-2023mar", size);
+        assert!(h.settle(T));
+        click_revealed_model(&mut h, "check:modelsSelect-yunet-2023mar", size);
+        assert!(h.settle(T));
+        assert!(crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").unwrap().enabled);
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+        // Wheel away, then let animation fully settle. A latched reveal would
+        // keep snapping the user back to the face section.
+        for _ in 0..12 {
+            model_wheel(&mut h, -120.0);
+            h.step();
+            h.step();
+        }
+        assert!(h.settle(T));
+        assert!(!model_caption_painted(&h, model_room(&h), "Face readings"));
+        assert!(same(bar, crate::control::widget_rect(&h.app, "settings:modelsApprovalBar").unwrap()));
+        h.size = egui::vec2(1025.0, 700.0);
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(h.settle(T));
+        assert!(!model_caption_painted(&h, model_room(&h), "Face readings"), "resize must not revive old deep link");
+        // Close then issue an explicit new deep link; selection must retire
+        // and the whole first section must return even from far down the page.
+        // A new request while this already warm model page is open exercises
+        // an actual late discarded face section before its replacement pass.
+        late.store(true, Ordering::SeqCst);
+        open(&mut h);
+        assert!(!late.load(Ordering::SeqCst), "late discarded real model pass must be exercised");
+        assert_face_model_landing(&h);
+        assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+        open(&mut h);
+        assert_face_model_landing(&h);
+        assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+        h.app.run("app.settings", json!({"tab":"models","model":"yunet-2023mar"})).unwrap();
+        h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+        assert!(h.settle(T));
+        assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings {ref tab}) if tab=="general"));
+        assert!(h.app.ai_models_ui.focus.is_none());
+        assert!(crate::control::widget_hit(&h.app, "button:modelsAcceptSelected").is_none());
+        let models = h.app.session.ai_models_snapshot();
+        assert_eq!(models["batch"]["state"], "idle");
+        assert_eq!(models["batch"]["total"], 0);
+        assert!(models["rememberedApprovals"].as_array().unwrap().iter().all(|row| row["acceptedExact"] == false && row["recorded"] == false));
+        assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+        assert_eq!(h.app.session.execute("denoise.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+    }
+}

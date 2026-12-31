@@ -2107,8 +2107,21 @@ mod tests {
         assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
         s.semantic_test_answer_inactive();
 
-        // Both rows may be admitted anew in the fresh settled epoch. Revoke
-        // one after ranking, before the next answer access.
+        // Both rows may be admitted anew in the fresh settled epoch.
+        s.semantic_test_two_rows(members);
+        // The same-value command used by a new UI host must still retire
+        // an already published owner. Its no-op value cannot grant a lease.
+        let old_limit = crate::files::hot_pixel_limit();
+        let before = (s.selection.clone(), s.filter.clone());
+        let limit = s.execute("app.hotPixelLimit", &json!({"percent":old_limit * 100.0})).map_err(|e| e.to_string())?;
+        assert_eq!(limit["percent"].as_f64(), Some(old_limit * 100.0));
+        assert_eq!(crate::files::hot_pixel_limit(), old_limit);
+        s.semantic_test_answer_inactive();
+        assert!(members.iter().all(|id| s.semantic_witness(*id).is_some()));
+        assert_eq!(s.survey.decoded, 2);
+        assert_eq!((s.selection.clone(), s.filter.clone()), before);
+        // An explicitly new owner over unchanged actual receipts works;
+        // invalidating one after ranking must still retire the new answer.
         s.semantic_test_two_rows(members);
         s.media.availability.invalidate(a_path);
         assert!(s.semantic_witness(a_id).is_none());
