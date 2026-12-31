@@ -331,6 +331,15 @@ impl Service {
         self.reading(catalog, library, member)
     }
 
+    // Use the same accepted visible key and source gate as the score. These
+    // are its canonical survey dimensions, not the currently displayed image
+    // or evidence that a historical rendered pack came from the original.
+    fn display_reading_from_source(&self, catalog: &Catalog, library: &Arc<()>, member: PhotoId, source: Source) -> Option<(f32, Source, [u16; 2])> {
+        let render = self.visible(catalog)?.render();
+        let reading = self.reading_from_source(catalog, library, member, source)?;
+        Some((reading.mean, render.source(), render.dimensions()))
+    }
+
     pub(super) fn reading(&self, catalog: &Catalog, library: &Arc<()>, member: PhotoId) -> Option<Reading> {
         self.scope.as_ref().filter(|scope| scope.same_library(library))?;
         let visible = self.visible(catalog)?;
@@ -575,6 +584,14 @@ impl crate::Session {
     pub fn aesthetic_reading(&self, member: PhotoId) -> Option<Reading> {
         let source = self.aesthetic_canonical_source(member)?;
         self.aesthetics.reading_from_source(&self.catalog, &self.library_identity, member, source)
+    }
+
+    /// Advisory score with its accepted canonical survey source and dimensions.
+    /// This does not certify the current viewport or recover unrecorded
+    /// original-vs-proxy provenance from an older stored Render entry.
+    pub fn aesthetic_display_reading(&self, member: PhotoId) -> Option<(f32, Source, [u16; 2])> {
+        let source = self.aesthetic_canonical_source(member)?;
+        self.aesthetics.display_reading_from_source(&self.catalog, &self.library_identity, member, source)
     }
 
     /// Non-blocking host tick; normal survey pump also calls it. No IO here.

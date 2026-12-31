@@ -1,7 +1,7 @@
 use super::{CULL_EDGE, CullPicture, Quality, THUMB_EDGE, cache_key};
 use crate::aesthetic_service::{Attempt, Interest};
 use crate::aesthetic_work::CanonicalEvidence;
-use crate::media::{PreviewLoader, RenderJob, fit_for_display};
+use crate::media::{PreviewLoader, RenderJob, SourceRef, fit_for_display};
 use crate::reads::{Entry, FaceBox, Faces, Store};
 use lightcraft_catalog::{PhotoId, Source as Origin};
 use lightcraft_faces::yunet::{Detector, Face, Options};
@@ -172,6 +172,24 @@ pub(super) fn prepare_pack_only(
     interest.prepare(&image, source, quality, Some(CanonicalEvidence::KeptPack))
 }
 
+// A successful generic media render can be a Smart Preview fallback. A
+// live file stat is not evidence that its decoder supplied these pixels.
+// Loaded sources do not appear in RenderResult.loaded, so retain that exact
+// source's proxy flag before the job consumes it. Otherwise use the decoder
+// witness returned by this render, never the proposed file path.
+fn render_for_survey(job: RenderJob) -> Result<(Rgba8, Source), String> {
+    let (loaded_original, known_proxy) = match &job.source {
+        SourceRef::Loaded(source) => (!source.from_proxy, source.from_proxy),
+        SourceRef::Fit { from, .. } => (false, from.from_proxy),
+        SourceRef::Smart { .. } => (false, true),
+        _ => (false, false),
+    };
+    let result = job.run();
+    let canonical = !known_proxy && result.quick.is_none() && result.loaded.as_ref().map_or(loaded_original, |loaded| !loaded.from_proxy);
+    let source = if canonical { Source::Render } else { Source::Unknown };
+    result.rendered.map(|rendered| (rendered.image, source))
+}
+
 fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
     let target = job.target.max(CULL_EDGE);
     // The store's cull preview is keyed by the exact source/settings. No original read.
@@ -219,8 +237,8 @@ fn choose_image(job: &mut Job) -> Result<(Rgba8, Source, bool), String> {
     } else if job.retired.load(Ordering::Acquire) {
         return Err("survey request retired".into());
     } else if let Some(job) = job.render.take() {
-        match job.run().rendered {
-            Ok(result) => (result.image, Source::Render),
+        match render_for_survey(job) {
+            Ok(result) => result,
             Err(err) => match embedded_fallback {
                 Some(img) => (img, Source::Preview),
                 None => return Err(err),
@@ -330,6 +348,13 @@ pub(super) fn run(mut job: Job) -> Result<Product, String> {
         }
         let mut unavailable = None;
         let (image, source, decoded) = match choose_image(&mut job) {
+            Ok((image, Source::Unknown, decoded)) => {
+                // Still provide the rendered stand-in. No canonical Reads,
+                // Cull receipt or score; ordinary retry cooldown prevents a
+                // repeatedly failing original decoder from spinning in Review.
+                unavailable = Some("canonical render unavailable; displaying stand-in".to_owned());
+                (image, Source::Unknown, decoded)
+            }
             Ok(p) => p,
             Err(e) => {
                 let kept = job.pack.as_ref().and_then(|pack| {
@@ -512,6 +537,138 @@ mod tests {
             aesthetic: None,
         }
     }
+    // A real successful file stat is deliberately distinct from a successful
+    // original decode. These cases all have a live fixture file and a valid
+    // Smart Preview. Exercise the actual media renderer and survey worker.
+    #[derive(Clone, Copy, Debug)]
+    enum RenderRoute {
+        File,
+        FileFallback,
+        Smart,
+        LoadedProxy,
+        FitProxy,
+        LoadedOriginal,
+        FitOriginal,
+    }
+
+    fn render_for_route(dir: &Path, path: &Path, route: RenderRoute) -> Result<RenderJob, String> {
+        use crate::media::{DecodedSource, SourceRef};
+        use lightcraft_raster::Rgb32f;
+
+        let mut session = crate::Session::with_demo();
+        let id = session.active().ok_or("fixture active")?;
+        let smart = crate::smart::PreviewPath::new(dir, session.catalog.photo(id).ok_or("fixture demo")?);
+        std::fs::create_dir_all(smart.write_path().parent().ok_or("proxy directory")?).map_err(|e| e.to_string())?;
+        let pixels = Rgb32f::filled(64, 64, [0.1, 0.2, 0.3]);
+        std::fs::write(smart.write_path(), crate::smart::encode(&pixels, None)?).map_err(|e| e.to_string())?;
+        let path = path.to_string_lossy().into_owned();
+        let mut render = session.render_job(id, 64, 64, false, true).ok_or("fixture render")?;
+        render.cache = None;
+        render.view_cache = None;
+        render.stages = None;
+        render.origin = Origin::File { path: path.clone() };
+        render.source = match route {
+            RenderRoute::File | RenderRoute::FileFallback => SourceRef::File {
+                path,
+                max_edge: 64,
+                loader: matches!(route, RenderRoute::File).then(|| crate::files::fs_hooks().0),
+                fallback: Some(smart),
+                denoise: None,
+                camera_profile: None,
+                outliers: false,
+                infrared: false,
+                lens: None,
+                reduced: None,
+            },
+            RenderRoute::Smart => SourceRef::Smart { path: smart, decoded: None },
+            RenderRoute::LoadedProxy => SourceRef::Loaded(Box::new(smart.load()?)),
+            RenderRoute::FitProxy => SourceRef::Fit { from: Box::new(smart.load()?), max_edge: 32 },
+            RenderRoute::LoadedOriginal => SourceRef::Loaded(Box::new(DecodedSource::new(Arc::new(pixels), None))),
+            // Exercise the actual nonproxy Fit loader with a larger source,
+            // whose returned pixels are resized to the canonical 64 edge.
+            RenderRoute::FitOriginal => {
+                SourceRef::Fit { from: Box::new(DecodedSource::new(Arc::new(Rgb32f::filled(128, 128, [0.1, 0.2, 0.3])), None)), max_edge: 64 }
+            }
+        };
+        Ok(render)
+    }
+
+    #[test]
+    fn smart_renders_remain_standins_and_never_admit_canonical_aesthetics() -> Result<(), String> {
+        use crate::{aesthetic_service::Service, aesthetic_work::ModelIdentity};
+        use lightcraft_catalog::{Catalog, Op, Photo};
+
+        let dir = crate::tests_xmp::temp_dir("survey-smart-standin-aesthetics");
+        let path = dir.join("authored.jpg");
+        let pixels = Rgba8 { width: 64, height: 64, data: vec![[120, 70, 180, 255]; 64 * 64] };
+        std::fs::write(&path, encode_jpeg(&pixels).ok_or("authored JPEG")?).map_err(|e| e.to_string())?;
+        let id = PhotoId(1);
+        let photo = Photo::new(id, Origin::File { path: path.to_string_lossy().into_owned() }, "authored.jpg", "JPEG", 64, 64, "");
+        let key = crate::survey::key(&photo);
+        let mut catalog = Catalog::new();
+        catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).map_err(|e| e.to_string())?;
+        let mut service = Service::default();
+        let library = Arc::new(());
+        service.set_test_model(
+            ModelIdentity::new("fixture-model", 1).ok_or("fixture model")?,
+            Arc::new(|_| lightcraft_faces::aesthetic::read_logits([0.0; 10]).map_err(|e| e.to_string())),
+        );
+        service.request(&catalog, &library, Some(id));
+        for route in [RenderRoute::FileFallback, RenderRoute::Smart, RenderRoute::LoadedProxy, RenderRoute::FitProxy] {
+            let pack = Arc::new(PackStore::open(&dir.join(format!("{route:?}-pack")), &PackOptions::default()).map_err(|e| e.to_string())?);
+            let store = Arc::new(Store::open(&dir.join(format!("{route:?}-reads")), true).map_err(|e| e.to_string())?);
+            let mut work = job(&path, pack.clone(), store.clone(), false);
+            work.key = key;
+            work.original_edge = 64;
+            work.embedded = None;
+            work.render = Some(render_for_route(&dir, &path, route)?);
+            work.aesthetic = service.interest(id, key);
+            let product = run(work)?;
+            assert_eq!(product.picture.source, Source::Unknown, "{route:?}");
+            assert_eq!(product.picture.quality, Quality::StandIn, "{route:?}");
+            assert!(!product.picture.image.data.is_empty(), "a real stand-in is still displayable");
+            assert_eq!(
+                product.error.as_deref(),
+                Some("canonical render unavailable; displaying stand-in"),
+                "stand-in needs the normal retry cooldown"
+            );
+            assert!(product.frame.is_none() && product.semantic_pair.is_none());
+            assert!(product.aesthetic.is_some_and(|a| a.prepared_for_test().is_none()));
+            assert!(store.get(id, key).is_none());
+            assert!(!pack.contains(Kind::Cull, cache_key(key, Kind::Cull)));
+
+            let mut fresh = job(&path, pack.clone(), store.clone(), false);
+            fresh.key = key;
+            fresh.original_edge = 64;
+            fresh.embedded = None;
+            fresh.fresh_aesthetic = true;
+            fresh.render = Some(render_for_route(&dir, &path, route)?);
+            assert!(run(fresh).is_err(), "explicit Analyze cannot canonize {route:?}");
+            assert!(store.get(id, key).is_none() && !pack.contains(Kind::Cull, cache_key(key, Kind::Cull)));
+        }
+        for route in [RenderRoute::File, RenderRoute::LoadedOriginal, RenderRoute::FitOriginal] {
+            let pack = Arc::new(PackStore::open(&dir.join(format!("{route:?}-pack")), &PackOptions::default()).map_err(|e| e.to_string())?);
+            let store = Arc::new(Store::open(&dir.join(format!("{route:?}-reads")), true).map_err(|e| e.to_string())?);
+            let mut work = job(&path, pack.clone(), store.clone(), false);
+            work.key = key;
+            work.original_edge = 64;
+            work.embedded = None;
+            work.render = Some(render_for_route(&dir, &path, route)?);
+            work.aesthetic = service.interest(id, key);
+            let product = run(work)?;
+            assert_eq!(product.picture.source, Source::Render, "{route:?}");
+            assert_ne!(product.picture.quality, Quality::StandIn);
+            assert!(product.frame.is_some() && product.semantic_pair.is_some());
+            assert!(product.aesthetic.is_some_and(|a| a.prepared_for_test().is_some()));
+            assert_eq!(store.get(id, key).ok_or("true render Reads")?.source, Source::Render);
+            assert!(pack.contains(Kind::Cull, cache_key(key, Kind::Cull)));
+        }
+        assert_eq!(catalog.photo(id).ok_or("fixture photo")?.flag, lightcraft_catalog::Flag::None);
+        assert_eq!(catalog.photo(id).ok_or("fixture photo")?.rating, 0);
+        // Retained test fixtures are local and deliberately not deleted here.
+        Ok(())
+    }
+
     #[test]
     fn semantic_pair_is_only_issued_for_joint_new_canonical_writes() -> Result<(), String> {
         let dir = crate::tests_xmp::temp_dir("survey-semantic-joint");
