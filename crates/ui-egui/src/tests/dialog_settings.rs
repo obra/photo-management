@@ -635,7 +635,19 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(rect(&h, bar).contains_rect(old_rect));
             assert!(rect(&h, bar).max.y <= room.min.y + 1.0);
         }
-        assert!(reveal_model_widget(&mut h, room, people, -120.0, 20), "recognition detail must be reachable");
+        let reached = reveal_model_widget(&mut h, room, people, -120.0, 20);
+        assert!(
+            reached,
+            "recognition detail must be reachable at {size:?}; original room {room:?}, current room {:?}, target {:?}, hit {:?}, heading {:?}, SFace row {:?}",
+            crate::control::widget_rect(&h.app, "settings:pageRoom"),
+            crate::control::widget_rect(&h.app, people),
+            crate::control::widget_hit(&h.app, people),
+            crate::control::widget_rect(&h.app, "heading:People recognition"),
+            crate::control::widget_rect(&h.app, "models:row:sface-2021dec"),
+        );
+        // The heading owns Settings now; independently reveal a recognition
+        // model row before asserting the actual unavailable reason.
+        assert!(reveal_model_widget(&mut h, room, "models:row:sface-2021dec", -120.0, 20), "recognition row must be reachable");
         for id in ["check:modelsSelect-sface-2021dec", "check:modelsSelect-auraface-v1"] {
             assert!(!crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled));
         }

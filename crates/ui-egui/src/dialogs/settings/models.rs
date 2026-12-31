@@ -1040,13 +1040,12 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
             heading(ui, t, name);
             if let Some(detail) = detail
                 && *detail != "sam"
-                && *name != "People recognition"
                 && super::known_tab(detail)
             {
                 let detail_id = if *detail == "denoise" { "builtin" } else { ids[0] };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if button(ui, &format!("modelsDetails-{detail_id}"), "Settings…", true) {
-                        action = Some(Action::Detail(*detail));
+                        action = Some(Action::Detail(detail));
                     }
                 });
             }
@@ -1057,9 +1056,6 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
             {
                 action = Some(next);
             }
-        }
-        if *name == "People recognition" && button(ui, "modelsDetails-sface-2021dec", "Settings…", true) {
-            action = Some(Action::Detail("faces"));
         }
         if *detail == Some("sam")
             && let Some(next) = draw_sam_prereq(ui, snap, selectable, sam_folder)
