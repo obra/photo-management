@@ -836,6 +836,10 @@ fn assert_model_focus_walk(h: &mut Headless, first: &str, accept: &str, old: egu
         "button:modelsTerms-rawnind-bayer-rawmakase",
         "link:modelsLicence-rawnind-bayer-rawmakase",
         "link:modelsSource-rawnind-bayer-rawmakase",
+        // Both controls lie below the collapsed sizing pass's old scroll
+        // maximum when the inline terms have expanded the measured body.
+        "button:modelsDetails-idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1",
+        "button:modelsDetails-ai-defringe",
         "button:modelsDetails-sface-2021dec",
     ];
     let mut seen = std::collections::HashSet::new();
@@ -911,6 +915,16 @@ fn assert_model_wheel_away(h: &mut Headless, first: &str, accept: &str, old: egu
     assert_eq!(crate::control::widget_hit(&h.app, accept).unwrap().id, old);
 }
 
+fn assert_model_body_measure_matches_real(h: &Headless) {
+    let heights: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id == "settings:page").map(|(_, r)| r.height()).collect();
+    let (&real, measured) = heights.split_last().expect("real Models body geometry");
+    assert!(!measured.is_empty(), "expected dialog measurement and real model body");
+    assert!(
+        measured.iter().all(|height| (*height - real).abs() <= 1.0),
+        "expanded model body measurements {measured:?} must match real height {real}",
+    );
+}
+
 #[test]
 fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
     let tmp = TempFolder::new("model-keyboard-reveal");
@@ -931,6 +945,7 @@ fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
         assert!(reveal_model_click(&mut h, id, -120.0, 20), "{id} must be reachable");
         click_revealed_model(&mut h, id, [900.0, 560.0]);
         h.settle(T);
+        assert_model_body_measure_matches_real(&h);
     }
     assert!(reveal_model_click(&mut h, first, 120.0, 20));
     if let Some(id) = h.view.ctx.memory(|m| m.focused()) {

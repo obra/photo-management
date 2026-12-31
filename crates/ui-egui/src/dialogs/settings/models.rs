@@ -408,12 +408,23 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
     let pass = ui.ctx().cumulative_pass_nr();
     let epoch = app.ai_models_settings_epoch;
     let real = live(ui);
-    let mut s = (if real {
-        ui.data(|d| d.get_temp::<Consent>(consent_id())).filter(|r| r.epoch == epoch && (r.pass == pass || r.pass.checked_add(1) == Some(pass)))
-    } else {
-        None
-    })
-    .unwrap_or(Consent { pass, opening: pass, epoch, revision: 0, items: Vec::new(), local_serial: None, local_checked: false, remember: true });
+    // The dialog's sizing pass shares the real scroll offset. Measure the
+    // same expanded disclosure geometry, or it clamps scrolling at the
+    // collapsed body's maximum. Project only the visual opening identity,
+    // never selections, revision, local consent or action authority.
+    let current =
+        || ui.data(|d| d.get_temp::<Consent>(consent_id())).filter(|r| r.epoch == epoch && (r.pass == pass || r.pass.checked_add(1) == Some(pass)));
+    let opening = current().map_or(pass, |r| r.opening);
+    let mut s = (if real { current() } else { None }).unwrap_or(Consent {
+        pass,
+        opening,
+        epoch,
+        revision: 0,
+        items: Vec::new(),
+        local_serial: None,
+        local_checked: false,
+        remember: true,
+    });
     let local = local_current(app);
     let remote = remote_current(app);
     let pending = local.is_some() || remote.is_some();
