@@ -500,6 +500,8 @@ struct KeepScope {
     was_rejected: bool,
     also_kept: usize,
     left_out: usize,
+    exposure_variation: bool,
+    exposure_protection_uncertain: bool,
 }
 #[derive(Clone)]
 struct Frame {
@@ -518,7 +520,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
     let pos = run.position();
     let stop = run.place().stop;
     let all = run.stops().frames(stop as usize);
-    let best = run.best(stop);
+    let best = run.best(stop).filter(|_| !cull.exposure_variation(&app.session.catalog, stop as usize));
     // The Board header doesn't need the old staged stack's frame list or
     // rejection plan. A giant stage anchor must not defeat the Board's
     // bounded materialization just by remaining the current run place.
@@ -556,6 +558,8 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
             was_rejected: plan.was_rejected,
             also_kept: plan.also_kept.len(),
             left_out: plan.left_out.len(),
+            exposure_variation: plan.exposure_variation,
+            exposure_protection_uncertain: plan.exposure_protection_uncertain,
         })
     };
     Some(Snapshot {
@@ -2130,7 +2134,15 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
         ));
     }
     name.push_str(". ");
-    name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
+    if scope.exposure_variation {
+        name.push_str(tr(if scope.exposure_protection_uncertain {
+            "Exposure evidence uncertain; other decisions stay unchanged."
+        } else {
+            "Exposure variation; other decisions stay unchanged."
+        }));
+    } else {
+        name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
+    }
     name.push(' ');
     name.push_str(tr("Advance to the next stop."));
     if app.cull_view.armed == Some(s.target) {

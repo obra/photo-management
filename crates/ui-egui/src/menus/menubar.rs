@@ -1280,6 +1280,9 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Run a menu item. Rating, flag and label items behave like their keys (the active photo only in
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if crate::panels::grid::disclosure_owns_commands(app) && crate::panels::grid::disclosure_blocks_mark(id) {
+        return Err(crate::i18n::tr("Close Exposure files before marking.").to_owned());
+    }
     if crate::shell_nav::navigation_blocked(app, id) {
         return Err(crate::i18n::tr("Close the open window before using this command.").to_owned());
     }
@@ -1365,7 +1368,8 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::menus::parked_diagnostic(app, id)
+    if (crate::panels::grid::disclosure_owns_commands(app) && crate::panels::grid::disclosure_blocks_mark(id))
+        || crate::menus::parked_diagnostic(app, id)
         || crate::shell_nav::navigation_blocked(app, id)
         || crate::panels::notices::blocks_input(app)
         || crate::panels::library_problem::blocks_dialog_input(app)

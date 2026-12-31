@@ -421,6 +421,9 @@ struct PlanSalt<'a> {
     reject: &'a [u64],
     left_out: &'a [u64],
     single: bool,
+    exposure_variation: bool,
+    exposure_protection_uncertain: bool,
+    protection_ticket: Option<&'a str>,
 }
 
 fn plan_identity(plan: Option<&Commit>) -> Option<PlanSalt<'_>> {
@@ -433,6 +436,9 @@ fn plan_identity(plan: Option<&Commit>) -> Option<PlanSalt<'_>> {
         reject: &p.reject,
         left_out: &p.left_out,
         single: p.single,
+        exposure_variation: p.exposure_variation,
+        exposure_protection_uncertain: p.exposure_protection_uncertain,
+        protection_ticket: p.protection_ticket.as_deref(),
     })
 }
 

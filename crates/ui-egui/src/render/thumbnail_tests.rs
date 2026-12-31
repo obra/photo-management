@@ -3791,3 +3791,31 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+#[test]
+fn disclosure_accepts_only_current_cached_final_thumbnail() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let p = app.session.catalog.photo(id).unwrap().clone();
+    let job = app.session.thumb_job(id, 256).unwrap();
+    let key = job.key;
+    let quick = Slot::ThumbQuick(id);
+    app.renderer.remember_thumb(&p, 256, key, true, 10);
+    app.renderer.request(quick, job, 10);
+    let (slot, job) = take_job(&work);
+    assert_eq!(slot, quick);
+    let mut result = job.run();
+    result.quick = Some(QuickSource::Cached);
+    finish(&mut app, &work, &ctx, slot, result);
+    let main = Slot::Thumb(id);
+    assert!(!app.renderer.textures.contains_key(&quick));
+    assert_eq!(app.renderer.textures[&main].quick, Some(QuickSource::Cached));
+    assert!(app.renderer.thumb_of_current(&p).is_some(), "cached result was promoted to the exact final slot");
+    app.renderer.textures.get_mut(&main).unwrap().key = key.wrapping_add(1);
+    assert!(app.renderer.thumb_of_current(&p).is_none());
+    app.renderer.textures.get_mut(&main).unwrap().key = key;
+    app.renderer.textures.get_mut(&main).unwrap().quick = Some(QuickSource::Embedded);
+    assert!(app.renderer.thumb_of_current(&p).is_none());
+    app.renderer.textures.get_mut(&main).unwrap().quick = Some(QuickSource::Cached);
+    assert!(app.renderer.thumb_of_current(&Arc::new((*p).clone())).is_none(), "new allocation cannot reuse old authority");
+}

@@ -240,6 +240,9 @@ impl Model {
             reject,
             left_out: hidden.chain(self.left_out[stop].iter().copied()).collect(),
             single: self.stops[stop].len() == 1,
+            exposure_variation: false,
+            exposure_protection_uncertain: false,
+            protection_ticket: None,
         })
     }
 
