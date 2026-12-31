@@ -337,3 +337,73 @@ fn ordinary_cached_thumbnail_survives_missing_selected_pick_without_historical_r
         assert!(!h.app.offline_keeper_drawn(id), "no historical display authority manufactured");
     }
 }
+
+/// Start from an actual retained Cull keeper; only the explicit Locate
+/// answer can change the original path, even after selecting another photo.
+#[test]
+fn historical_loupe_locates_only_the_explicit_missing_original() {
+    let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("offline-keeper-locate", 2, [1728, 1152]);
+    let original = &library.paths()[0];
+    let other = &library.paths()[1];
+    let moved = original.with_file_name("moved.png");
+    let lib_path = original.parent().unwrap().join("lib");
+    let mut warm = library.on_disk_app();
+    warm.session.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let id = warm.session.catalog.photos().find(|p| p.library_file() == original.to_str()).unwrap().id;
+    let other_id = warm.session.catalog.photos().find(|p| p.library_file() == other.to_str()).unwrap().id;
+    warm.session.execute("photo.flag", &json!({"ids":[id.0],"flag":"pick"})).unwrap();
+    warm.session.execute("photo.rate", &json!({"ids":[id.0],"rating":4})).unwrap();
+    warm.session.execute("photo.flag", &json!({"ids":[other_id.0],"flag":"reject"})).unwrap();
+    warm.session.execute("photo.rate", &json!({"ids":[other_id.0],"rating":2})).unwrap();
+    warm.session.execute("reads.scan", &json!({"ids":[id.0],"wait":true})).unwrap();
+    assert_eq!(warm.session.execute("reads.of", &json!({"id":id.0})).unwrap()["status"], "measured");
+    warm.session.close_library().unwrap();
+    drop(warm);
+    std::fs::rename(original, &moved).unwrap();
+
+    let mut session = Session::new().with_fs();
+    session.open_library(lib_path, false).unwrap();
+    session.execute("library.select", &json!({"ids":[id.0],"active":id.0})).unwrap();
+    session.execute("reads.pause", &json!({"on":true})).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let recorded = asked.clone();
+    let mut app = LightcraftApp::new(session, Services::default());
+    app.services.picker = Some(Box::new(move |req| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        recorded.lock().unwrap().push((req, tx));
+        Ok(rx)
+    }));
+    app.run("lens.loupe", json!({})).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = Duration::from_secs(30);
+    assert!(h.step_until(t, |h| h.app.offline_keeper_route(id) && h.app.offline_keeper_drawn(id)));
+    let has_action = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "loupe:locateOfflineOriginal");
+    assert!(h.step_until(t, has_action), "historical status offers Locate without leaving the photograph");
+    assert!(h.app.image_rect.is_none(), "historical pixels grant no editing geometry");
+    assert!(asked.lock().unwrap().is_empty(), "no chooser opens automatically");
+    let path = |h: &Headless, p: PhotoId| h.app.session.catalog.photo(p).unwrap().library_file().unwrap().to_owned();
+    assert_eq!(path(&h, id), original.to_string_lossy());
+
+    for expected in 1..=2 {
+        assert_eq!(h.request("ui.clickWidget", json!({"id":"loupe:locateOfflineOriginal"}), t)["ok"], true);
+        assert!(h.step_until(t, |_| asked.lock().unwrap().len() == expected));
+        assert_eq!(asked.lock().unwrap()[expected - 1].0.kind, crate::pick::PickKind::File);
+        assert_eq!(path(&h, id), original.to_string_lossy(), "until the explicit answer the source is untouched");
+        if expected == 1 {
+            asked.lock().unwrap()[0].1.send(Vec::new()).unwrap();
+            assert!(h.step_until(t, |h| h.app.pending_picks.is_empty()));
+            assert_eq!(path(&h, id), original.to_string_lossy(), "Cancel preserves the source");
+        }
+    }
+    h.app.run("library.select", json!({"ids":[other_id.0],"active":other_id.0})).unwrap();
+    assert!(h.step_until(t, |h| !has_action(h)));
+    asked.lock().unwrap()[1].1.send(vec![moved.to_string_lossy().into_owned()]).unwrap();
+    assert!(h.step_until(t, |h| h.app.pending_picks.is_empty() && path(h, id) == moved.to_string_lossy()));
+    assert_eq!(path(&h, other_id), other.to_string_lossy());
+    assert_eq!(h.app.session.active(), Some(other_id));
+    let keeper = h.app.session.catalog.photo(id).unwrap();
+    let neighbour = h.app.session.catalog.photo(other_id).unwrap();
+    assert_eq!((keeper.flag, keeper.rating), (lightcraft_catalog::Flag::Pick, 4));
+    assert_eq!((neighbour.flag, neighbour.rating), (lightcraft_catalog::Flag::Reject, 2));
+    assert!(moved.is_file() && other.is_file() && !original.exists());
+}

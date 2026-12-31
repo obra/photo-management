@@ -31,6 +31,9 @@ pub(crate) struct State {
     pub(crate) review_search_open: bool,
     /// Explicitly revealed legacy photo controls; this is presentation only.
     pub(crate) library_controls_open: bool,
+    /// Only the first-run, no-saved-profile host may opt into the compact
+    /// Develop source-pane default. Explicit layout/sidebar choices retire it.
+    pub(crate) fresh_develop_sidebar: bool,
 }
 /// Visible and native navigation must never replace a modal or route behind
 /// a blocking library operation. The legacy direct control commands retain
@@ -243,6 +246,7 @@ fn enter_develop(app: &mut LightcraftApp) -> Result<Value, String> {
 /// follows a successful explicit route; unrelated/nested commands never
 /// reclassify a browsing Detail by inspecting which editing dock is saved.
 pub(crate) fn after_view_command(app: &mut LightcraftApp, id: &str, before: Workstation, before_view: ViewMode, succeeded: bool) {
+    app.shell_nav.fresh_develop_sidebar &= !(succeeded && matches!(id, "view.leftPanel" | "view.allPanels" | "app.showInFolders"));
     if succeeded && Workstation::ambiguous(app.ui.view) {
         let local = if before == Workstation::Develop { Workstation::Develop } else { Workstation::Library };
         match id {

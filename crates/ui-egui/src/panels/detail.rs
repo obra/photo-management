@@ -191,6 +191,57 @@ pub enum Gesture {
     },
 }
 
+/// Fit the actual status/action and its hit target inside the visible
+/// canvas. At narrow widths, wrap a short label instead of leaving the
+/// Locate affordance clipped off the end of the old fixed-height pill.
+fn offline_locate_pill(ui: &egui::Ui, canvas: Rect, shown: Rect, text: &str) -> Option<Rect> {
+    let canvas = canvas.intersect(ui.clip_rect());
+    if !canvas.is_positive() {
+        return None;
+    }
+    let room = canvas.shrink(4.0);
+    if !room.is_positive() {
+        return None;
+    }
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter_at(canvas);
+    let font = Tokens::role(ui, TypeRole::Label);
+    let full = p.layout_no_wrap(text.to_owned(), font.clone(), t.photo_text);
+    // Match the established pill geometry at ordinary display sizes.
+    let inset = 29.0;
+    let full_size = vec2(full.size().x + inset + 10.0, 20.0);
+    let full_rect = Rect::from_center_size(pos2(shown.center().x, shown.bottom() - 12.0 - full_size.y / 2.0), full_size);
+    if room.contains_rect(full_rect) {
+        return Some(loupe_pill(ui, canvas, shown, None, "loupe:offlineCached", text, true));
+    }
+
+    let max_text_width = room.width() - inset - 10.0;
+    if max_text_width < 24.0 {
+        return None;
+    }
+    let short = crate::i18n::tr("Offline · cached preview · Locate…");
+    let galley = p.layout(short.to_owned(), font, t.photo_text, max_text_width);
+    let size = vec2(galley.size().x + inset + 10.0, (galley.size().y + 8.0).max(20.0));
+    if size.x > room.width() || size.y > room.height() {
+        return None;
+    }
+    let center = pos2(
+        shown.center().x.clamp(room.left() + size.x / 2.0, room.right() - size.x / 2.0),
+        (shown.bottom() - 12.0 - size.y / 2.0).clamp(room.top() + size.y / 2.0, room.bottom() - size.y / 2.0),
+    );
+    let pill = Rect::from_center_size(center, size);
+    p.rect_filled(pill, 10.0, t.shade(185));
+    crate::icons::paint(
+        &p,
+        Rect::from_center_size(pos2(pill.left() + 16.0, pill.center().y), vec2(13.0, 13.0)),
+        crate::icons::Icon::Info,
+        t.photo_caution,
+    );
+    p.galley(pos2(pill.left() + inset, pill.center().y - galley.size().y / 2.0), galley, t.photo_text);
+    register(ui, "loupe:offlineCached", pill);
+    Some(pill)
+}
+
 /// A photo-first, fit-only historical display. No normal renderer slot,
 /// image geometry for edit tools, navigator, zoom promise or inference.
 fn show_offline_keeper(
@@ -214,10 +265,80 @@ fn show_offline_keeper(
     if !app.ui.fullscreen && app.inspected_exposure_member() == Some(id) {
         info::inspected_exposure_badge(ui, canvas, &photo.format, app.session.catalog.settings().pairs);
     }
-    let text = crate::i18n::tr("Original offline · cached preview");
-    let pill = loupe_pill(ui, canvas, shown, None, "loupe:offlineCached", text, true);
-    ui.interact(pill, egui::Id::unique("offline-keeper-label"), Sense::hover())
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    if app.ui.fullscreen {
+        let text = crate::i18n::tr("Original offline · cached preview");
+        let pill = loupe_pill(ui, canvas, shown, None, "loupe:offlineCached", text, true);
+        ui.interact(pill, egui::Id::unique("offline-keeper-label"), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        return;
+    }
+    // One compact status/action. Do not expose the ordinary context menu's
+    // unrelated editing actions against these historical pixels.
+    let text = crate::i18n::tr("Original offline · cached preview · Locate…");
+    let Some(pill) = offline_locate_pill(ui, canvas, shown, text) else {
+        // No invisible or clipped interactive target on an unusably
+        // small canvas. The existing status remains noninteractive.
+        let text = crate::i18n::tr("Original offline · cached preview");
+        let pill = loupe_pill(ui, canvas, shown, None, "loupe:offlineCached", text, true);
+        ui.interact(pill, egui::Id::unique("offline-keeper-label"), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        return;
+    };
+    // Bind press/release to the current Library selection, generation and
+    // physical path. The existing Locate picker owns the eventual answer.
+    let owner = (app.session.library_generation(), app.selection_changes(), app.ui.workstation_revision, id.0, photo.library_file());
+    let response = ui
+        .interact(pill, egui::Id::unique(("offline-keeper-locate", owner)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(text);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, text);
+    crate::widgets::register_response("loupe:locateOfflineOriginal", pill, &response);
+    if response.clicked()
+        && app.offline_keeper_route(id)
+        && app.offline_keeper_drawn(id)
+        && let Err(e) = app.run("photo.locate", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
+#[cfg(test)]
+mod historical_locate_pill_tests {
+    use super::*;
+    use crate::headless::HeadlessView;
+
+    #[test]
+    fn historical_locate_pill_stays_visible_on_the_narrow_canvas() {
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let text = "Original offline · cached preview · Locate…";
+        for (size, width) in [120.0, 180.0, 540.0].into_iter().enumerate() {
+            let canvas = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 140.0));
+            let mut pill = Rect::NOTHING;
+            for i in 0..3 {
+                view.run(HeadlessView::raw_input(vec2(600.0, 240.0), 1.0, (size * 3 + i) as f64 / 60.0, vec![]), |ui| {
+                    pill = offline_locate_pill(ui, canvas, canvas, text).expect("sufficient real canvas room");
+                });
+            }
+            assert!(pill.is_positive() && canvas.contains_rect(pill), "real target clipped in {canvas:?}: {pill:?}");
+            let labels: Vec<_> = view
+                .painted_shapes()
+                .into_iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Text(g) if g.galley.job.text.contains("Locate") => {
+                        Some((g.galley.job.text.clone(), g.galley.rect.translate(g.pos.to_vec2())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.len(), 1, "the Locate action must actually be painted");
+            assert!(pill.expand(0.5).contains_rect(labels[0].1), "action ink outside hit target");
+            assert!(canvas.contains_rect(labels[0].1), "action ink is clipped by narrow canvas");
+            assert!(labels[0].0.contains("offline") || labels[0].0.contains("Offline"));
+        }
+    }
 }
 
 fn detail_canvas(app: &mut LightcraftApp, ui: &mut egui::Ui) -> (Rect, bool) {

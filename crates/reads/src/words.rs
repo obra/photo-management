@@ -182,7 +182,7 @@ pub fn cue(about: About, cue: Cue) -> &'static str {
         (About::Motion, Level::Good) => "As steady as the best",
         (About::Motion, Level::Fair) => "A little motion blur",
         (About::Motion, Level::Poor) => "Motion blur",
-        (About::Light, Level::Good) => "Exposure is fine",
+        (About::Light, Level::Good) => "No major preview light problem detected; single-channel clipping not assessed",
         (About::Light, Level::Fair) => "Exposure is a little off",
         (About::Light, Level::Poor) => "Exposure is off",
         (About::Eyes, Level::Good) => "Eyes look open",

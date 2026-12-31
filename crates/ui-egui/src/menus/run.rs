@@ -1291,6 +1291,19 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(json!({"open": app.shell_nav.library_controls_open}))
         }
         "view.leftPanel" => {
+            // The fresh compact Develop rail is a drawn-only collapse. The
+            // first explicit Show request exposes the original canonical pane;
+            // a subsequent ordinary toggle keeps its legacy meaning.
+            if crate::docking::compact_develop_sidebar_active(app) {
+                app.shell_nav.fresh_develop_sidebar = false;
+                if app.dock_flyout == Some(crate::docking::Panel::Library) {
+                    app.dock_flyout = None;
+                }
+                if let Some(ctx) = &app.egui_ctx {
+                    ctx.request_repaint();
+                }
+                return Some(Ok(Value::Null));
+            }
             if app.ui.left_panel && workspace_locked(app) {
                 return Some(Err(locked_close_error()));
             }

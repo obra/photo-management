@@ -768,6 +768,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.workstation_revision = app.ui.workstation_revision;
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
+                    if ["leftPanel", "leftWidth", "rightWidth", "docking", "presets", "scopes"].iter().any(|field| p.get(*field).is_some()) {
+                        app.shell_nav.fresh_develop_sidebar = false;
+                    }
                     app.ui = u;
                     // UiState replacement discards the old unnamed selection;
                     // the displayed cohort and captured press must not survive it.

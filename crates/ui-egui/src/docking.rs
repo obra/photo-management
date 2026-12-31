@@ -1185,6 +1185,71 @@ fn projected_workspace(app: &crate::LightcraftApp, canonical: &Workspace) -> Res
     Ok(Some(projection))
 }
 
+/// This is a layout fit, not a second Develop workspace. Iconic collapse
+/// changes no panel membership, group or split path: normal dock commands
+/// still target the same saved topology. Only a first-run ordinary default
+/// arrangement qualifies; no restored/customized/locked/floating pane.
+fn compact_develop_sidebar(app: &crate::LightcraftApp, canonical: &Workspace, room: f32) -> bool {
+    if !app.shell_nav.fresh_develop_sidebar
+        || app.ui.workstation() != crate::state::Workstation::Develop
+        || app.ui.view != crate::state::ViewMode::Detail
+        || !app.ui.left_panel
+        || app.ui.fullscreen
+        || !(900.0..=1100.0).contains(&room)
+        || canonical.locked
+        || canonical.saved.is_some()
+        || !canonical.layout().floating.is_empty()
+        || !canonical.floated().is_empty()
+        || canonical.hidden().iter().any(|(panel, _)| *panel != Panel::Presets)
+    {
+        return false;
+    }
+    let ordinary = |node: &Node<Panel>, edge, panel, width: f32| {
+        let Node::Dock { side, columns, .. } = node else { return false };
+        let [column] = columns.as_slice() else { return false };
+        let [group] = column.groups.as_slice() else { return false };
+        *side == edge
+            && !column.iconic
+            && column.steps.is_none()
+            && column.width.is_some_and(|w| (w - width).abs() <= 0.1)
+            && !group.minimized
+            && group.panels.as_slice() == [panel]
+    };
+    let Some(Node::Split { axis: Axis::X, first, second, .. }) = canonical.layout().root.as_ref() else { return false };
+    let Node::Split { axis: Axis::X, first: canvas, second: tools, .. } = second.as_ref() else { return false };
+    matches!(canvas.as_ref(), Node::Tabs { panels, .. } if panels.as_slice() == [Panel::Canvas])
+        && ordinary(first, DockEdge::Start, Panel::Library, crate::state::LEFT_WIDTH.default)
+        && ordinary(tools, DockEdge::End, Panel::Tools, crate::state::RIGHT_WIDTH.default)
+}
+
+fn compact_develop_iconic(app: &crate::LightcraftApp, canonical: &Workspace, room: f32) -> Option<Workspace> {
+    if !compact_develop_sidebar(app, canonical, room) {
+        return None;
+    }
+    let mut fit = canonical.clone();
+    apply(&mut fit, Action::set_iconic(Panel::Library, true)).ok()?;
+    Some(fit)
+}
+
+/// Native and toolbar toggles disclose effective visibility. Only the
+/// transient default differs from the canonical visibility bit.
+fn develop_sidebar_viewport_width(app: &crate::LightcraftApp) -> f32 {
+    // Effective viewport, not dock room (the editing tool rail has already
+    // consumed part of the latter). Use the same breakpoint for titlebar,
+    // native menu, drawn layout and stale-gesture authority.
+    app.egui_ctx.as_ref().map(|ctx| ctx.content_rect().width()).unwrap_or(f32::INFINITY)
+}
+
+pub(crate) fn compact_develop_sidebar_active(app: &crate::LightcraftApp) -> bool {
+    app.shell_nav.fresh_develop_sidebar
+        && app.ui.workstation() == crate::state::Workstation::Develop
+        && compact_develop_sidebar(app, &current(app), develop_sidebar_viewport_width(app))
+}
+
+pub(crate) fn sidebar_visible_for_toggle(app: &crate::LightcraftApp) -> bool {
+    app.ui.left_panel && !compact_develop_sidebar_active(app)
+}
+
 fn safe_projection(app: &crate::LightcraftApp, canonical: &Workspace) -> Option<Workspace> {
     match projected_workspace(app, canonical) {
         Ok(projection) => projection,
@@ -1416,6 +1481,16 @@ fn command_impl(app: &mut crate::LightcraftApp, reset: bool, params: &Value, ren
         sync(&mut workspace, app)?;
         run(&mut workspace, params)?
     };
+    if app.shell_nav.fresh_develop_sidebar {
+        let transient = renderer_action
+            && matches!(
+                serde_json::from_value::<UiDock>(params.clone()),
+                Ok(UiDock::Action { action: Action::Activate { .. } | Action::Reveal { .. } })
+            );
+        if !transient {
+            app.shell_nav.fresh_develop_sidebar = false;
+        }
+    }
     if !renderer_action {
         cancel_replaced_gesture(app, Some(&workspace));
         if let Some(panel) = selected {
@@ -1610,6 +1685,11 @@ pub(crate) fn drawn_workspace(app: &crate::LightcraftApp) -> Option<std::borrow:
             Some(room) => laid_out(&projection, room, app.dock_front, app.dock_revealed).0,
             None => projection,
         }));
+    }
+    if let Some(room) = app.dock_room
+        && let Some(iconic) = compact_develop_iconic(app, canonical, develop_sidebar_viewport_width(app))
+    {
+        return Some(std::borrow::Cow::Owned(laid_out(&iconic, room, app.dock_front, app.dock_revealed).0));
     }
     Some(match app.dock_room {
         Some(room) if !fits_at_minimum(canonical, room) => std::borrow::Cow::Owned(laid_out(canonical, room, app.dock_front, app.dock_revealed).0),
@@ -1826,7 +1906,7 @@ fn draw_quiet_library(
     crate::panels::map::tiles::end_frame(&app.session, ui.ctx());
     let mut latest = current(app);
     let synced = sync(&mut latest, app);
-    let stale = route != (app.ui.workstation(), workspace_panel_visible(app, Panel::Tools), app.ui.workstation_revision) || latest != *workspace;
+    let stale = route != drawn_route(app, &latest, ui.ctx().content_rect().width()) || latest != *workspace;
     publish_visibility(app, &latest);
     if let Err(error) = synced {
         app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
@@ -1837,7 +1917,7 @@ fn draw_quiet_library(
         && !app.drawing_offscreen
         && let Some(width) = resize
     {
-        apply_rendered_actions(app, ui.ctx(), workspace, fit, true, [Action::resize_column(Panel::Library, width)]);
+        apply_rendered_actions(app, ui.ctx(), workspace, fit, true, false, [Action::resize_column(Panel::Library, width)]);
     }
     if stale {
         cancel_gestures(ui.ctx());
@@ -1870,9 +1950,14 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // layout (the area may go on reporting a divider drag the cancel has not reached yet).
     let held = ui.input(|i| i.pointer.any_down());
     let mut stale_press = held && ui.data(|d| d.get_temp::<bool>(stale_press_key())).unwrap_or(false);
-    let route = (app.ui.workstation(), workspace_panel_visible(app, Panel::Tools), app.ui.workstation_revision);
+    let room = ui.available_width();
+    let viewport_width = ui.ctx().content_rect().width();
+    let route = drawn_route(app, &workspace, viewport_width);
     if rendered_differs(ui.ctx(), &workspace, route) {
         cancel_gestures(ui.ctx());
+        if route.3 && !app.drawing_offscreen && !last_draw_was_compact_iconic(ui.ctx()) {
+            retire_collapsed_sidebar_focus(app, ui.ctx());
+        }
         stale_press |= held;
     }
     ui.data_mut(|d| d.insert_temp(stale_press_key(), stale_press));
@@ -1880,10 +1965,13 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     app.ui.docking = Some(workspace.clone());
     // A window too narrow for the docks' widths and the photo's minimum shows the docks narrower, each giving way in
     // proportion to what it has above its minimum, as the side panels did; the saved widths stay.
-    let room = ui.available_width();
     let projected = safe_projection(app, &workspace);
     let drawing_projection = projected.is_some();
-    let drawn = projected.as_ref().unwrap_or(&workspace);
+    let iconic = compact_develop_iconic(app, &workspace, viewport_width);
+    // The iconic fit keeps the same canonical topology and therefore
+    // does not use the restricted Library projection's Specs/actions.
+    let drawing_iconic = iconic.is_some();
+    let drawn = projected.as_ref().or(iconic.as_ref()).unwrap_or(&workspace);
     // Drop any stale front/flyout/focus request for a parked pane before the new renderer
     // can consume it. These are transient hints, not saved layout or panel settings.
     app.dock_front = app.dock_front.filter(|panel| drawn.layout().contains(panel));
@@ -1975,7 +2063,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let rendered = workspace;
     let mut workspace = current(app);
     let synced = sync(&mut workspace, app);
-    let stale = route != (app.ui.workstation(), workspace_panel_visible(app, Panel::Tools), app.ui.workstation_revision)
+    let stale = route != drawn_route(app, &workspace, viewport_width)
         || workspace.locked != rendered.locked
         || workspace.layout() != rendered.layout()
         || workspace.hidden() != rendered.hidden();
@@ -1996,7 +2084,7 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     // `ui.dock` as a command's are, then the panel bodies' requests.
     let actions = if stale_press { Vec::new() } else { output.actions };
     let requested = if stale_press { Vec::new() } else { output.requested };
-    apply_rendered_actions(app, ui.ctx(), &rendered, &fit, drawing_projection, actions.into_iter().chain(requested));
+    apply_rendered_actions(app, ui.ctx(), &rendered, &fit, drawing_projection, drawing_iconic, actions.into_iter().chain(requested));
     remember_rendered(ui.ctx(), app, &fit, route);
 }
 
@@ -2027,6 +2115,26 @@ fn draw_workspace_canvas(app: &mut crate::LightcraftApp, ui: &mut egui::Ui, t: &
     });
 }
 
+/// The temporary iconic Library rail has no canonical geometry owner.
+/// An ordinary Layout resize is valid after showing/pinning the source pane,
+/// but a drag on the temporary rail or its flyout is not that choice.
+fn compact_sidebar_geometry(action: &Action<Panel>) -> bool {
+    match action {
+        Action::ResizeIconic { panel: Panel::Library, .. }
+        | Action::ResizeFlyoutWidth { panel: Panel::Library, .. }
+        | Action::ResizeFlyoutHeight { panel: Panel::Library, .. }
+        | Action::MoveFlyoutTop { panel: Panel::Library, .. }
+        | Action::ResizeColumn { panel: Panel::Library, .. }
+        | Action::ResizeGroup { panel: Panel::Library, .. }
+        | Action::ResizeStack { panel: Panel::Library, .. }
+        | Action::SetColumnSteps { panel: Panel::Library, .. } => true,
+        // The ordinary eligible topology has start Library and [Canvas, Tools]
+        // as its root's two children. A root divider is the Library edge.
+        Action::ResizeSplit { path, .. } => path.is_empty(),
+        _ => false,
+    }
+}
+
 /// The renderer's actions all refer to the same draw. A successful projected action
 /// may collapse the canonical root, switch tabs or change widths. Stop on its first
 /// canonical change; a later anonymous split path must be interpreted by a fresh draw.
@@ -2036,9 +2144,24 @@ fn apply_rendered_actions(
     rendered: &Workspace,
     fit: &Workspace,
     drawing_projection: bool,
+    drawing_iconic: bool,
     actions: impl IntoIterator<Item = Action<Panel>>,
 ) {
     for action in actions {
+        if drawing_iconic && compact_sidebar_geometry(&action) {
+            // This rail is a temporary fit, not a second saved workspace.
+            // Do not forward its geometry action to command_impl (which
+            // mutates even a non-iconic saved column's flyout settings).
+            // Cancel the whole captured gesture, not just this delta:
+            // the rest of its action batch still belongs to the old draw.
+            cancel_gestures(ctx);
+            if ctx.input(|i| i.pointer.any_down()) {
+                ctx.data_mut(|data| data.insert_temp(stale_press_key(), true));
+            }
+            app.ui.toast = Some((crate::i18n::tr("Show the Library panel to resize it").to_owned(), app.tick_now() + 4.0, None));
+            ctx.request_repaint();
+            break;
+        }
         let structural = matches!(
             action,
             Action::Close { .. }
@@ -2056,8 +2179,9 @@ fn apply_rendered_actions(
         {
             app.ui.toast = Some((crate::i18n::tr_format!("Panel move was not applied: {error}", error = error), app.tick_now() + 8.0, None));
         }
-        if drawing_projection && app.ui.docking.as_ref() != Some(rendered) {
-            if structural {
+        let stopped_iconic = drawing_iconic && !app.shell_nav.fresh_develop_sidebar;
+        if (drawing_projection || drawing_iconic) && (app.ui.docking.as_ref() != Some(rendered) || stopped_iconic) {
+            if structural || stopped_iconic {
                 cancel_gestures(ctx);
                 if ctx.input(|i| i.pointer.any_down()) {
                     ctx.data_mut(|data| data.insert_temp(stale_press_key(), true));
@@ -2079,7 +2203,16 @@ fn stale_press_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-stale-press")
 }
 
-type DrawnRoute = (crate::state::Workstation, bool, u64);
+type DrawnRoute = (crate::state::Workstation, bool, u64, bool);
+
+fn drawn_route(app: &crate::LightcraftApp, workspace: &Workspace, viewport_width: f32) -> DrawnRoute {
+    (
+        app.ui.workstation(),
+        workspace_panel_visible(app, Panel::Tools),
+        app.ui.workstation_revision,
+        compact_develop_sidebar(app, workspace, viewport_width),
+    )
+}
 
 fn rendered_canonical_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-rendered-canonical")
@@ -2093,6 +2226,34 @@ fn remember_rendered(ctx: &egui::Context, app: &crate::LightcraftApp, fit: &Work
         data.insert_temp(rendered_key(), Some(Arc::new(fit.clone())));
         data.insert_temp(rendered_canonical_key(), (canonical, route));
     });
+}
+
+fn last_draw_was_compact_iconic(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<(Option<Arc<Workspace>>, DrawnRoute)>(rendered_canonical_key())).is_some_and(|(_, route)| route.3)
+}
+
+/// The source pane's prior focus cannot own keyboard input after its
+/// transient collapse. Retire only that actual previous pane's focus,
+/// not the unrelated toolbar or current photograph.
+fn retire_collapsed_sidebar_focus(app: &crate::LightcraftApp, ctx: &egui::Context) {
+    let Some(pane) = crate::control::widget_rect(app, "panel:left_panel") else { return };
+    let focused = ctx.memory(|m| m.focused());
+    let rec = craft::ui::runtime::focus::focused_rec(ctx);
+    let point = rec
+        .as_ref()
+        .and_then(|r| ctx.read_response(r.stop.root))
+        .or_else(|| focused.and_then(|id| ctx.read_response(id)))
+        .map(|r| ctx.layer_transform_to_global(r.layer_id).map_or(r.rect, |transform| transform * r.rect).center());
+    if point.is_some_and(|at| pane.contains(at)) {
+        ctx.memory_mut(|m| {
+            if let Some(rec) = rec {
+                m.surrender_focus(rec.stop.root);
+            }
+            if let Some(id) = focused {
+                m.surrender_focus(id);
+            }
+        });
+    }
 }
 
 fn rendered_differs(ctx: &egui::Context, workspace: &Workspace, route: DrawnRoute) -> bool {
@@ -2230,6 +2391,134 @@ mod tests {
         );
         let root = if first { split(axis, size, tabs(Panel::Tools), rest) } else { split(axis, size, rest, tabs(Panel::Tools)) };
         Workspace::new(Layout::new(Some(root), Vec::new()))
+    }
+
+    #[test]
+    fn transient_compact_develop_renderer_geometry_never_writes_saved_layout() {
+        use crate::{headless::Headless, state::RightPanel};
+        let lib = crate::tests::fixtures::SyntheticLibrary::new("compact-rail-geometry-authority");
+        let mut app = lib.app();
+        app.ui.settings.gpu = false;
+        app.ui.right = RightPanel::Edit;
+        app.ui.language = crate::i18n::Locale::En;
+        app.ui.follow_system_language = false;
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        h.view.ctx.enable_accesskit();
+        let wait = std::time::Duration::from_secs(20);
+        assert!(h.settle(wait));
+        h.app.run("workspace.develop", json!({})).unwrap();
+        assert!(h.settle(wait));
+        let canonical = h.app.ui.docking.clone().unwrap();
+        let drawn = compact_develop_iconic(&h.app, &canonical, 1025.0).expect("actual fresh default arrangement");
+        let ctx = h.view.ctx.clone();
+        let widths = (h.app.ui.left_width, h.app.ui.right_width);
+
+        // These are the actual actions emitted by the Craft renderer for
+        // an iconic rail, resized/moved flyout and divider.  A temporary
+        // body may not mutate even the canonical invisible geometry.
+        for resize in [
+            Action::resize_iconic(Panel::Library, Some(72.0)),
+            Action::resize_flyout_width(Panel::Library, Some(350.0)),
+            Action::resize_flyout_height(Panel::Library, Some(250.0)),
+            Action::move_flyout_top(Panel::Library, Some(12.0)),
+            Action::resize_column(Panel::Library, 300.0),
+            Action::resize_group(Panel::Library, Some(250.0)),
+            Action::resize_split(vec![], SplitSize::FixedFirst(300.0)),
+        ] {
+            // The anonymous later action in the same draw must be retired
+            // when this gesture is refused, not interpreted after a resize.
+            apply_rendered_actions(&mut h.app, &ctx, &canonical, &drawn, false, true, [resize, Action::resize_column(Panel::Tools, 400.0)]);
+            assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+            assert_eq!((h.app.ui.left_width, h.app.ui.right_width), widths);
+            assert!(h.app.shell_nav.fresh_develop_sidebar);
+        }
+
+        // The rail is not dead: click its real visible icon (the toolbar
+        // also names Library, so intersect the drawn column), obtain the
+        // actual flyout, then dismiss it without a canonical change.
+        h.step();
+        let rail = column_rect(&ctx, Panel::Library).expect("the actual iconic rail");
+        let tree = craft::ui::runtime::windows::WindowHost::of(&ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        let icon = tree
+            .update()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Library"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|bounds| egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32))
+            .find(|p| rail.contains(*p))
+            .expect("real Library icon");
+        for pressed in [true, false] {
+            h.events.push(egui::Event::PointerButton { pos: icon, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        assert!(
+            h.step_until(wait, |h| h.app.dock_flyout == Some(Panel::Library) && crate::control::widget_rect(&h.app, "panel:left_panel").is_some())
+        );
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+        for pressed in [true, false] {
+            h.events.push(egui::Event::PointerButton { pos: icon, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        assert!(h.step_until(wait, |h| h.app.dock_flyout.is_none()));
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+
+        // A retired source-pane focus cannot keep keyboard ownership
+        // after narrowing from an actual expanded layout. Target a
+        // real registered row, not a synthetic invented widget id.
+        h.size.x = 1440.0;
+        assert!(h.settle(wait));
+        let source = crate::control::widget_hit(&h.app, "source:all").expect("actual source row").id;
+        ctx.memory_mut(|m| m.request_focus(source));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(source));
+        h.size.x = 1025.0;
+        h.step();
+        h.step();
+        assert_ne!(ctx.memory(|m| m.focused()), Some(source));
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+
+        // A held real pointer across compact -> wide -> compact cannot
+        // resume an old rail resize.  Release, then a fresh explicit
+        // Show request permits an ordinary canonical resize again.
+        h.step();
+        let rail = column_rect(&ctx, Panel::Library).expect("the actual iconic rail");
+        let at = egui::pos2(rail.right() + 1.0, rail.center().y);
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        h.events.push(egui::Event::PointerMoved(at + egui::vec2(30.0, 0.0)));
+        h.step();
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical), "pointer drag from the actual rail cannot change the saved dock");
+        // Also pass the precise emitted action to the production dispatcher,
+        // so the proof cannot pass vacuously if a platform misses that grip.
+        apply_rendered_actions(&mut h.app, &ctx, &canonical, &drawn, false, true, [Action::resize_iconic(Panel::Library, Some(80.0))]);
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(stale_press_key())), Some(true));
+        for width in [1440.0, 1025.0] {
+            h.size.x = width;
+            h.events.push(egui::Event::PointerMoved(at + egui::vec2(30.0, 0.0)));
+            h.step();
+            assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(stale_press_key())), Some(true));
+        }
+        h.events.push(egui::Event::PointerButton {
+            pos: at + egui::vec2(30.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert_eq!(h.app.ui.docking.as_ref(), Some(&canonical));
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(stale_press_key())), Some(false));
+        assert!(h.settle(wait));
+        h.app.run("view.leftPanel", json!({})).unwrap();
+        assert!(h.settle(wait));
+        assert!(!h.app.shell_nav.fresh_develop_sidebar && h.app.ui.left_panel);
+        h.app.run("ui.dock", json!({"action":Action::resize_column(Panel::Library, 300.0)})).unwrap();
+        assert!(h.settle(wait));
+        assert!((h.app.ui.left_width - 300.0).abs() < 0.1);
     }
 
     #[test]
@@ -2378,7 +2667,7 @@ mod tests {
         assert!(projected_action(&canonical, &drawn, resize.clone()).is_ok(), "resize was valid at the original draw");
         let mut expected = canonical.clone();
         apply(&mut expected, close.clone()).unwrap();
-        apply_rendered_actions(&mut app, &egui::Context::default(), &canonical, &drawn, true, [close, resize]);
+        apply_rendered_actions(&mut app, &egui::Context::default(), &canonical, &drawn, true, false, [close, resize]);
         assert_eq!(app.ui.docking.as_ref(), Some(&expected), "only the close was authorized; the old split path cannot now resize hidden Presets");
         assert_eq!(fixed_panel_split(expected.layout(), Panel::Presets), Some((vec![true], true)));
     }

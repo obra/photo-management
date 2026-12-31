@@ -616,7 +616,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "map.showPins" => Some(u.map.show_pins),
         "map.showLocations" => Some(u.map.navigator_open),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(u.left_panel),
+        "view.leftPanel" => Some(crate::docking::sidebar_visible_for_toggle(app)),
         "view.libraryControls" => Some(app.shell_nav.library_controls_open),
         "view.rightPanel" => Some(u.right != RightPanel::None && crate::docking::workspace_panel_visible(app, crate::docking::Panel::Tools)),
         "view.allPanels" => Some(u.all_panels_hidden()),

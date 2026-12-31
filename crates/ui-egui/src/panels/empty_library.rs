@@ -27,6 +27,7 @@ pub fn shown(session: &lightcraft_engine::Session) -> bool {
 pub fn open_fresh_library_workspace(app: &mut LightcraftApp) {
     app.ui.view = app.ui.grid();
     app.ui.left_panel = true;
+    app.shell_nav.fresh_develop_sidebar = true;
     if app.ui.sidebar == crate::sidebar::SidebarLayout::default() {
         use crate::sidebar::SidebarSection as S;
         for s in [S::Folders, S::Local, S::ByDate, S::Keywords] {

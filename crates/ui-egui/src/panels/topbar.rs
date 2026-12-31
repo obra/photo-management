@@ -574,7 +574,7 @@ fn draw_library_title(app: &mut LightcraftApp, ui: &mut egui::Ui, room: Rect) ->
         Rect::from_min_size(pos2(if rtl { room.right() - offset - w } else { room.left() + offset }, room.center().y - h / 2.0), vec2(w, h))
     };
     review_brand(ui, at(0.0, brand, 38.0), wordmark);
-    let sidebar = app.ui.left_panel;
+    let sidebar = crate::docking::sidebar_visible_for_toggle(app);
     draw_icon_command(
         app,
         ui,
@@ -709,7 +709,7 @@ pub(crate) fn show_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let mut row = Row::new(ui, full);
                 // These are the existing actual sidebar and Back commands,
                 // not second task selectors. Forward was a disabled placeholder.
-                let sidebar = app.ui.left_panel;
+                let sidebar = crate::docking::sidebar_visible_for_toggle(app);
                 draw_icon_command(
                     app,
                     ui,

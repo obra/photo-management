@@ -421,19 +421,76 @@ fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect
     }
 }
 
-/// A pinned header is painted over the scrolling photos, clipped by the next
-/// group's header. Its exact occupied screen pixels cannot witness an anchor.
-fn sticky_contact_header<'a>(headers: &[Rect], runs: &'a [DateRun], viewport: Rect, area: Rect) -> Option<(&'a DateRun, Rect)> {
-    let g = headers.partition_point(|h| h.top() <= viewport.top()).checked_sub(1)?;
+/// The local y-position shared by painted sticky headers and automatic
+/// reveal. The next group's header pushes the old one up; at an exact date
+/// boundary the natural header is already in the flow, not pinned.
+fn sticky_header_position(headers: &[Rect], top: f32) -> Option<(usize, f32)> {
+    let g = headers.partition_point(|h| h.top() <= top).checked_sub(1)?;
     let head = headers.get(g)?;
-    let run = runs.get(g)?;
-    if head.top() >= viewport.top() {
+    if head.top() >= top {
         return None;
     }
     let next_top = headers.get(g + 1).map(|h| h.top()).unwrap_or(f32::INFINITY);
-    let y = viewport.top().min(next_top - HEADER_H);
+    Some((g, top.min(next_top - HEADER_H)))
+}
+
+/// A pinned header is painted over the scrolling photos, clipped by the next
+/// group's header. Its exact occupied screen pixels cannot witness an anchor.
+fn sticky_contact_header<'a>(headers: &[Rect], runs: &'a [DateRun], viewport: Rect, area: Rect) -> Option<(&'a DateRun, Rect)> {
+    let (g, y) = sticky_header_position(headers, viewport.top())?;
+    let run = runs.get(g)?;
     let hr = Rect::from_min_size(pos2(0.0, y), vec2(area.width(), HEADER_H)).translate(area.min.to_vec2());
     Some((run, hr))
+}
+
+/// If the ordinary auto-follow destination would paint a header over the
+/// requested photograph, choose a nearby *real* scroll offset instead.
+/// All rectangles are in unscrolled grid coordinates and clip is the actual
+/// usable scroll viewport before the sticky header is painted. Retain the
+/// regular ScrollArea alignment/spacing when no pinned pixels occlude it.
+fn sticky_active_reveal_offset(headers: &[Rect], cell: Rect, viewport: Rect, clip: Rect, limit: f32, spacing: f32) -> Option<f32> {
+    if headers.is_empty()
+        || !cell.is_finite()
+        || !viewport.is_finite()
+        || !clip.is_finite()
+        || !viewport.is_positive()
+        || clip.height() <= HEADER_H
+        || !limit.is_finite()
+        || limit < 0.0
+    {
+        return None;
+    }
+
+    // Match ScrollArea's existing Align=None vertical range policy (a
+    // cell bigger than the viewport may straddle both edges). Predict
+    // where the ordinary request would land before considering the
+    // header at that destination, not a stale header at today's scroll.
+    let delta = if cell.top() < clip.top() && cell.bottom() < clip.bottom() {
+        -(clip.top() - cell.top() + spacing).min(clip.bottom() - cell.bottom() - spacing)
+    } else if cell.bottom() > clip.bottom() && cell.top() > clip.top() {
+        (cell.bottom() - clip.bottom() + spacing).min(cell.top() - clip.top() - spacing)
+    } else {
+        0.0
+    };
+    let ordinary = (viewport.top() + delta).clamp(0.0, limit);
+    let shift = ordinary - viewport.top();
+    let predicted_clip = clip.translate(vec2(0.0, shift));
+    let (_, pinned_y) = sticky_header_position(headers, ordinary)?;
+    let pinned_bottom = pinned_y + HEADER_H;
+    if pinned_bottom <= predicted_clip.top() || cell.bottom() <= predicted_clip.top() || cell.top() >= pinned_bottom {
+        return None;
+    }
+
+    // A cell lies below its own natural header. At cell.top−HEADER_H,
+    // either that natural heading is in flow or the pinned heading ends
+    // no lower than the cell. A partially pushed-off previous heading
+    // cannot uncover a previous-group cell by scrolling further downward.
+    // A too-tall cell deliberately shows its top and only the part that
+    // physically fits; a zero corrected delta may suppress a bad ordinary
+    // bottomward realignment, so keep Some even when we're already there.
+    let top_inset = (clip.top() - viewport.top()).max(0.0);
+    let corrected = (cell.top() - HEADER_H.max(top_inset)).clamp(0.0, limit);
+    (corrected <= ordinary).then_some(corrected)
 }
 
 fn draw_source_header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, generation: u64, ids: &Arc<[PhotoId]>, ribbon_jump: bool) {
@@ -656,6 +713,24 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let snap = (keyboard_reveal || reflow_reveal) && follow == Follow::Active && scroll_to.is_some();
+    // The existing one-shot contacts return and explicit user scroll
+    // continue to own the viewport. Only a real automatic active reveal
+    // may correct a sticky-header occlusion.
+    let sticky_reveal = scroll_to.is_some()
+        && !returned
+        && !manual
+        && !reflow_input
+        && pages.is_empty()
+        && wheel == egui::Vec2::ZERO
+        && !ui.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| scroll_rect.contains(p)));
+    // Retire an old glide at the last actually painted offset before a
+    // new grouped follow. egui builds its viewport before advancing old
+    // motion, but applies this pass's scroll delta to that *advanced*
+    // position. Preflighting only a predicted sticky correction can miss
+    // that mismatch or leave an obsolete target alive when the new card
+    // was clear at the previous offset. This does not snap the new follow:
+    // its ordinary animation still applies unless the input already snaps.
+    let sticky_replaces_glide = sticky_reveal && !lay.headers.is_empty() && app.grid_scroll.is_some();
     let mut active_seen = false;
     let mut visible_ids = HashSet::new();
     let mut visited = 0u64;
@@ -664,7 +739,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         // Set an explicit offset before layout. A delta/scroll_to_rect could
         // preserve an old animated target or choose a different alignment.
         scroll_area = scroll_area.vertical_scroll_offset(offset);
-    } else if user_won || manual || reflow_input || snap || follow == Follow::NewOrder {
+    } else if user_won || manual || reflow_input || snap || sticky_replaces_glide || follow == Follow::NewOrder {
         // A previous glide targets rectangles in the old order or an older
         // active card. A discrete keyboard reveal must not inherit it. If the new active
         // cell is already visible, egui's scroll_to_rect produces zero delta and
@@ -685,7 +760,13 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
             let target = r.translate(origin.to_vec2());
-            if snap {
+            let clip = ui.clip_rect().intersect(viewport.translate(origin.to_vec2())).translate(-origin.to_vec2());
+            let correction =
+                sticky_reveal.then(|| sticky_active_reveal_offset(&lay.headers, r, viewport, clip, limit, ui.spacing().item_spacing.y)).flatten();
+            if let Some(offset) = correction {
+                let animation = if snap { egui::style::ScrollAnimation::none() } else { ui.style().scroll_animation };
+                ui.scroll_with_delta_animation(vec2(0.0, viewport.top() - offset), animation);
+            } else if snap {
                 // Same alignment/visibility policy as the usual follow;
                 // bypass only this keyboard or size-reflow request's animation.
                 ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
@@ -3332,6 +3413,217 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_active_reveal_corrects_only_a_real_painted_occlusion() {
+        let viewport = |top, height| Rect::from_min_size(pos2(0.0, top), vec2(798.0, height));
+        let header = |top| viewport(top, HEADER_H);
+        let cell = |top, height| Rect::from_min_size(pos2(16.0, top), vec2(292.0, height));
+        let headers = [header(4.0), header(530.0)];
+        let fix = |target: Rect, top: f32, height: f32| {
+            let view = viewport(top, height);
+            sticky_active_reveal_offset(&headers, target, view, view, 2000.0, 8.0)
+        };
+        let first = cell(44.0, 205.5);
+
+        // Actual c0c H681 witness: raw viewport includes all of the first
+        // cell, but the pinned heading covers the top 36 of its points.
+        assert_eq!(fix(first, 40.0, 459.0), Some(4.0));
+        // At the resolved header boundary the ordinary request is already
+        // satisfactory, including on repeated passes (no scroll oscillation).
+        assert_eq!(fix(first, 4.0, 459.0), None);
+        assert_eq!(fix(first, 0.0, 459.0), None);
+        assert_eq!(fix(first, 40.0, 459.0 + 19.0), Some(4.0));
+
+        // The ordinary reveal of a card above the raw viewport also places
+        // its top behind the sticky date. Keep the nearest safe offset.
+        assert_eq!(fix(cell(260.0, 220.0), 395.0, 459.0), Some(220.0));
+        // A card sufficiently below the viewport needs the ordinary
+        // downward reveal, not an unnecessarily large upward jump.
+        assert_eq!(fix(cell(575.0, 200.0), 0.0, 459.0), None);
+        // Push-off: the next date's natural heading is ahead, so the
+        // prior group's partially pinned heading cannot cover its card.
+        assert_eq!(fix(cell(570.0, 200.0), 512.0, 459.0), None);
+        // Over-height cell: expose its top, not a fake full-photo claim.
+        assert_eq!(fix(cell(44.0, 600.0), 80.0, 240.0), Some(4.0));
+        // An ordinary bottomward reveal would hide the top again; a zero
+        // corrective delta deliberately keeps the same offset.
+        assert_eq!(fix(cell(44.0, 600.0), 4.0, 240.0), Some(4.0));
+        // Physically unusable crop/body cannot be fixed by consuming its
+        // whole remaining viewport with a header.
+        assert_eq!(fix(first, 40.0, 32.0), None);
+        let view = viewport(40.0, 459.0);
+        assert_eq!(sticky_active_reveal_offset(&[], first, view, view, 2000.0, 8.0), None);
+        assert_eq!(sticky_active_reveal_offset(&headers, first, view, view, 0.0, 8.0), None);
+        // Partial outer clip can already cover the sticky heading: don't
+        // change ordinary scrolling in that unrelated case.
+        let clipped = viewport(84.0, 415.0);
+        assert_eq!(sticky_active_reveal_offset(&headers, first, view, clipped, 2000.0, 8.0), None);
+    }
+
+    #[test]
+    fn rapid_command_follow_retires_an_older_grouped_grid_glide_before_layout() {
+        use crate::{control::widget_rect, headless::Headless, tests::fixtures::SyntheticLibrary};
+        let photos = SyntheticLibrary::with_dimensions("sticky-command-glide", 26, [640, 480]);
+        let mut app = photos.app();
+        app.ui.settings.gpu = false;
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        app.run("view.reduceMotion", json!({"on":false})).unwrap();
+        app.ui.thumb_size = 330.0;
+        app.run("library.sort", json!({"key":"captureDate","ascending":false,"group":"day"})).unwrap();
+        let order = app.session.visible_cloned();
+        let top = order[0];
+        let far = *order.last().unwrap();
+        app.run("library.select", json!({"ids":[top],"active":top})).unwrap();
+        let mut h = Headless::new(app, [1024.0, 681.0], 1.0);
+        let wait = std::time::Duration::from_secs(20);
+        assert!(h.settle(wait));
+        let (g, top_card) = (widget_rect(&h.app, "grid:scroll").unwrap(), widget_rect(&h.app, &format!("thumb:{}", top.0)).unwrap());
+        let top_offset = h.app.grid_scroll.unwrap();
+        assert!(top_offset <= 4.0 + 1.5);
+        assert!(g.with_min_y(g.top() + HEADER_H).expand(1.5).contains_rect(top_card));
+        assert_eq!(order.len(), 26);
+        assert!(h.app.caches.grid.layout.as_ref().is_some_and(|(_, l)| !l.headers.is_empty()), "the grouped fixture must have real headers");
+        assert!(h.view.ctx.global_style().scroll_animation.duration.max > 0.0, "normal command motion must be enabled");
+        let marks = |h: &Headless| {
+            order
+                .iter()
+                .map(|id| {
+                    let p = h.app.session.catalog.photo(*id).unwrap();
+                    (p.flag, p.rating, p.label)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = marks(&h);
+        let context = (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort);
+
+        // No key ticket and no settle between these commands. The first
+        // frame schedules an ordinary, long-distance scroll target. The
+        // second paints the old offset while egui advances its saved motion.
+        h.app.run("library.select", json!({"ids":[far],"active":far})).unwrap();
+        h.step();
+        assert_eq!(h.app.session.active(), Some(far));
+        assert!((h.app.grid_scroll.unwrap() - top_offset).abs() < 1.5, "a command must not borrow keyboard snap");
+        assert!(widget_rect(&h.app, &format!("thumb:{}", far.0)).is_none_or(|r| !g.contains_rect(r)), "far destination must not already be painted");
+        h.step();
+        assert!((h.app.grid_scroll.unwrap() - top_offset).abs() < 1.5, "published viewport is still the pre-animation offset");
+
+        // The active first-row photo is already clear at the last painted
+        // offset, so a correction-only preflight would leave the old target
+        // alive. The live command must supersede that target too.
+        h.app.run("library.select", json!({"ids":[top],"active":top})).unwrap();
+        h.step();
+        let horizon = h.time() + f64::from(h.view.ctx.global_style().scroll_animation.duration.max) + 0.05;
+        while h.time() < horizon {
+            h.step();
+        }
+        assert!(h.settle(wait));
+        let card = widget_rect(&h.app, &format!("thumb:{}", top.0)).expect("actual active card");
+        let g = widget_rect(&h.app, "grid:scroll").unwrap();
+        assert!(
+            g.with_min_y(g.top() + HEADER_H).expand(1.5).contains_rect(card),
+            "old glide displaced the replacement photograph behind the sticky header: {card:?}"
+        );
+        let stable = h.app.grid_scroll.unwrap();
+        assert!(stable <= 4.0 + 1.5, "old glide must not survive the replacement selection: {stable}");
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!((h.app.grid_scroll.unwrap() - stable).abs() < 1.5);
+        assert_eq!(h.app.session.active(), Some(top));
+        assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.sort), context);
+        assert_eq!(marks(&h), before);
+    }
+
+    #[test]
+    fn actual_sticky_header_does_not_cover_automatically_followed_h681_photo() {
+        use crate::{control::widget_rect, headless::Headless, tests::fixtures::SyntheticLibrary};
+        let photos = SyntheticLibrary::with_dimensions("sticky-selected-photo", 12, [640, 480]);
+        let mut app = photos.app();
+        app.ui.settings.gpu = false;
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        let mut ids = app.session.visible_cloned();
+        let order = ids.clone();
+        assert!(order.len() >= 3);
+        let selected = order[0];
+        ids.sort_unstable();
+        app.session.execute("photo.flag", &json!({"ids":[ids[0]],"flag":"pick"})).unwrap();
+        app.session.execute("photo.rate", &json!({"ids":[ids[0]],"rating":4})).unwrap();
+        app.run("library.select", json!({"ids":[selected],"active":selected})).unwrap();
+        let mut h = Headless::new(app, [1024.0, 681.0], 1.0);
+        let wait = std::time::Duration::from_secs(20);
+        assert!(h.settle(wait));
+        let context = (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort);
+        let marked = |h: &Headless| {
+            let p = h.app.session.catalog.photo(ids[0]).unwrap();
+            (p.flag, p.rating)
+        };
+        let initial_marks = marked(&h);
+        let card = |h: &Headless| {
+            let id = h.app.session.active().unwrap();
+            widget_rect(&h.app, &format!("thumb:{}", id.0)).expect("active actual photo card")
+        };
+        let gallery = |h: &Headless| widget_rect(&h.app, "grid:scroll").expect("actual grid viewport");
+        let assert_revealed = |h: &Headless| {
+            let g = gallery(h);
+            let r = card(h);
+            let usable = g.with_min_y(g.top() + HEADER_H);
+            assert!(usable.expand(1.5).contains_rect(r), "active card still clipped behind real date heading: {r:?} vs {usable:?}");
+        };
+
+        for height in [681.0, 700.0] {
+            h.size.y = height;
+            assert!(h.settle(wait));
+            // Manual browsing may intentionally cover part of the selected
+            // photo with the pinned heading. This must not cause an extra snap.
+            let g = gallery(&h);
+            let at = g.center();
+            assert_eq!(h.request("ui.move", json!({"x":at.x,"y":at.y}), wait)["ok"], true);
+            assert_eq!(h.request("ui.scroll", json!({"source":"trackpad","unit":"point","dx":0,"dy":5000}), wait)["ok"], true);
+            assert!(h.settle(wait));
+            assert_eq!(h.request("ui.scroll", json!({"source":"trackpad","unit":"point","dx":0,"dy":-40}), wait)["ok"], true);
+            assert!(h.settle(wait));
+            let manual_offset = h.app.grid_scroll.unwrap();
+            assert!(manual_offset > 20.0);
+            assert!(card(&h).top() < gallery(&h).top() + HEADER_H - 2.0);
+            for _ in 0..4 {
+                h.step();
+            }
+            assert!((h.app.grid_scroll.unwrap() - manual_offset).abs() < 1.5, "manual scroll owns the viewport");
+
+            // The actual discrete keyboard reveal now owns the new active
+            // card in the same row. The previous raw-rect test falsely
+            // accepted it even when 36pt of its pixels were covered.
+            let active = h.app.session.active().unwrap();
+            let key = if active == order[0] { "Right" } else { "Left" };
+            assert_eq!(h.request("ui.key", json!({"key":key}), wait)["ok"], true);
+            assert!(h.settle(wait));
+            assert_ne!(h.app.session.active(), Some(active));
+            assert_revealed(&h);
+            let corrected = h.app.grid_scroll.unwrap();
+            for _ in 0..5 {
+                h.step();
+            }
+            assert!((h.app.grid_scroll.unwrap() - corrected).abs() < 1.5, "no correction oscillation");
+            assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.sort), context);
+            assert_eq!(marked(&h), initial_marks);
+            if height == 681.0 {
+                // A deliberate density change also owns a real reflow of
+                // an active, partially painted (not hidden) card; the
+                // old offset may expose only its rect, not its pixels.
+                assert_eq!(h.request("ui.scroll", json!({"source":"trackpad","unit":"point","dx":0,"dy":-40}), wait)["ok"], true);
+                assert!(h.settle(wait));
+                assert!(card(&h).top() < gallery(&h).top() + HEADER_H - 2.0);
+                assert_eq!(h.request("ui.set", json!({"thumbSize":180}), wait)["ok"], true);
+                assert!(h.settle(wait));
+                assert_revealed(&h);
+                assert_eq!(marked(&h), initial_marks);
+                assert_eq!(h.request("ui.set", json!({"thumbSize":220}), wait)["ok"], true);
+                assert!(h.settle(wait));
+                assert_revealed(&h);
+            }
+        }
+    }
 
     #[test]
     fn the_same_photo_in_another_source_scrolls_into_view() {

@@ -1740,3 +1740,121 @@ fn compact_cold_generic_review_choice_survives_two_completed_bodies() {
     review_source_action(&mut cold, "ui.clickWidget", json!({"id":"cull:resume-saved"}));
     assert_review_resume_preserved(&mut cold, &original, &partition);
 }
+
+fn assert_develop_sidebar_toggle(h: &Headless, visible: bool) {
+    use egui::accesskit::{Role, Toggled};
+    let hit = crate::control::widget_hit(&h.app, "icon:sidebar").expect("actual sidebar toggle");
+    assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap().update();
+    let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native sidebar toggle").1;
+    assert_eq!(node.role(), Role::Button);
+    assert_eq!(node.label(), Some("Show/hide My Photos panel"));
+    assert_eq!(node.toggled(), Some(if visible { Toggled::True } else { Toggled::False }));
+    assert_eq!(crate::menubar::checked(&h.app, "view.leftPanel"), Some(visible));
+}
+
+/// The first-run Library intentionally opens its default source sidebar,
+/// but the compact Develop projection must leave the photograph room
+/// without changing the saved canonical arrangement. Explicit source
+/// panel commands and wider windows still restore the real sidebar.
+#[test]
+fn fresh_compact_develop_projects_default_sidebar_without_overwriting_library() {
+    use crate::state::{RightPanel, Workstation};
+    let fixture = crate::tests::fixtures::SyntheticLibrary::with_dimensions("fresh-compact-develop-fit", 6, [800, 600]);
+    let mut app = fixture.on_disk_app();
+    app.ui.settings.gpu = false;
+    app.ui.right = RightPanel::Edit;
+    crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let mut ids = h.app.session.visible_cloned();
+    ids.sort_unstable();
+    h.app.run("library.select", json!({"ids":[ids[0]],"active":ids[0]})).unwrap();
+    let wait = std::time::Duration::from_secs(20);
+    assert!(h.settle(wait));
+    let widget = |h: &Headless, id: &str| crate::control::widget_rect(&h.app, id);
+    let canonical = h.app.ui.docking.clone();
+    let context = (h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone());
+    let marks = review_physical_marks(&h.app);
+    assert!(widget(&h, "panel:left_panel").is_some() && h.app.ui.left_panel);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"workspace:develop"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Develop);
+    assert!(h.step_until(wait, |h| h.app.loupe_shown.is_some_and(|(id, _)| id == ids[0])));
+    assert!(widget(&h, "panel:left_panel").is_none(), "fresh compact Develop should park the default source sidebar, not the editing tools");
+    assert!(widget(&h, "panel:right_panel").is_some());
+    let photo = h.app.image_rect.expect("actual fitted 4:3 photo");
+    assert!((photo.width() / photo.height() - 4.0 / 3.0).abs() < 0.02);
+    assert!(photo.area() >= 0.23 * h.size.x * h.size.y, "compact Develop fitted photograph below the 23% visual contract: {photo:?}");
+    assert!(h.app.ui.left_panel, "projection cannot overwrite the canonical Library preference");
+    assert_eq!(h.app.ui.docking, canonical, "projection cannot rewrite saved docking");
+    assert_develop_sidebar_toggle(&h, false);
+    // Wider effective room restores the same canonical dock; narrowing
+    // again parks only the fresh default, without changing the target.
+    h.size = egui::vec2(1440.0, 900.0);
+    assert!(h.settle(wait));
+    assert!(widget(&h, "panel:left_panel").is_some());
+    assert_eq!(h.app.ui.docking, canonical);
+    // The breakpoint must be the actual viewport, not the narrower dock
+    // room after the editing tool rail. Both menu and drawn pane agree.
+    for (width, collapsed) in [(1101.0, false), (1100.0, true), (900.0, true), (1025.0, true)] {
+        h.size = egui::vec2(width, 700.0);
+        assert!(h.settle(wait));
+        assert_eq!(widget(&h, "panel:left_panel").is_none(), collapsed, "viewport {width}");
+        assert_develop_sidebar_toggle(&h, !collapsed);
+        assert_eq!(h.app.ui.docking, canonical);
+    }
+    let toggle = crate::control::widget_hit(&h.app, "icon:sidebar").expect("real source sidebar control");
+    assert!(toggle.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(toggle), toggle.interact_rect.center()));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:sidebar"}));
+    assert!(widget(&h, "panel:left_panel").is_some(), "an explicit compact Develop sidebar request overrides the transient projection");
+    assert_develop_sidebar_toggle(&h, true);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    assert_eq!(h.app.ui.workstation(), Workstation::Library);
+    assert!(widget(&h, "panel:left_panel").is_some());
+    assert_eq!(h.app.ui.docking, canonical);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"workspace:develop"}));
+    assert!(widget(&h, "panel:left_panel").is_some(), "an explicit sidebar choice survives task reentry");
+    assert_eq!(h.app.ui.docking, canonical);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"lens:grid"}));
+    assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.sort, h.app.session.selection.clone()), context);
+    assert_eq!(review_physical_marks(&h.app), marks);
+}
+
+/// A saved visible/canonical sidebar is not proof of first launch. Even
+/// the exact default width in a restored profile is an explicit choice.
+#[test]
+fn restored_compact_develop_never_projects_a_saved_sidebar() {
+    use crate::state::RightPanel;
+    let fixture = crate::tests::fixtures::SyntheticLibrary::with_dimensions("saved-compact-develop-fit", 3, [800, 600]);
+    let mut app = fixture.on_disk_app();
+    app.ui.settings.gpu = false;
+    app.ui.left_panel = true;
+    app.ui.right = RightPanel::Edit;
+    app.run("lens.grid", json!({})).unwrap();
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    let wait = std::time::Duration::from_secs(20);
+    assert!(h.settle(wait));
+    let canonical = h.app.ui.docking.clone();
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"workspace:develop"}));
+    assert!(crate::control::widget_rect(&h.app, "panel:left_panel").is_some());
+    assert_eq!(crate::menubar::checked(&h.app, "view.leftPanel"), Some(true));
+    assert_eq!(h.app.ui.docking, canonical);
+}
+
+#[test]
+fn explicit_fresh_library_sidebar_choice_survives_compact_develop() {
+    let fixture = crate::tests::fixtures::SyntheticLibrary::with_dimensions("chosen-compact-develop-sidebar", 3, [800, 600]);
+    let mut app = fixture.on_disk_app();
+    app.ui.settings.gpu = false;
+    crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    assert!(h.settle(std::time::Duration::from_secs(20)));
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:sidebar"}));
+    assert!(!h.app.ui.left_panel);
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"icon:sidebar"}));
+    assert!(h.app.ui.left_panel);
+    let canonical = h.app.ui.docking.clone();
+    review_source_action(&mut h, "ui.clickWidget", json!({"id":"workspace:develop"}));
+    assert!(crate::control::widget_rect(&h.app, "panel:left_panel").is_some());
+    assert_eq!(h.app.ui.docking, canonical);
+}
