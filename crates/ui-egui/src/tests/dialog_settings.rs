@@ -585,21 +585,51 @@ fn ai_models_local_receipt_repick_retires_stale_native_accept() {
     assert!(!tmp.0.join("faces").exists());
 }
 
-fn reveal_model_widget(h: &mut Headless, room: egui::Rect, id: &str, dy: f32, steps: usize) -> bool {
-    let visible =
-        |h: &Headless| crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled && hit.interact_rect.intersect(room).is_positive());
+/// Settings registers two sizing-local page rooms before its real global
+/// page room. Input must use the last registration, exactly as the native
+/// control channel does; a first-match room can put the pointer outside the
+/// dialog at 1280px and make every wheel event miss.
+fn model_room(h: &Headless) -> egui::Rect {
+    let room = crate::control::widget_rect(&h.app, "settings:pageRoom").expect("real Models page room");
+    let dialog = crate::control::widget_rect(&h.app, "dialog:window").expect("real Settings window");
+    assert!(dialog.contains(room.center()), "model wheel origin {room:?} is outside Settings {dialog:?}");
+    room
+}
+
+fn assert_model_room_owner(h: &Headless, size: [f32; 2]) {
+    let room = model_room(h);
+    let rooms: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id == "settings:pageRoom").map(|(_, r)| *r).collect();
+    assert_eq!(rooms.last().copied(), Some(room));
+    if let Some(first) = rooms.first().filter(|first| **first != room && size[0] >= 1280.0) {
+        assert!(!room.contains(first.center()), "the sizing-local pointer origin is not the real page's wheel target: {rooms:?}");
+    }
+}
+
+fn model_wheel(h: &mut Headless, dy: f32) {
+    let room = model_room(h);
+    h.events.push(egui::Event::PointerMoved(room.center()));
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+}
+
+fn reveal_model_widget(h: &mut Headless, id: &str, dy: f32, steps: usize) -> bool {
+    let visible = |h: &Headless| {
+        crate::control::widget_hit(&h.app, id).is_some_and(|hit| {
+            let ctx = &h.view.ctx;
+            let interact = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+            hit.enabled && interact.intersect(model_room(h)).is_positive()
+        })
+    };
     for _ in 0..steps {
         if visible(h) {
             return true;
         }
-        h.events.push(egui::Event::PointerMoved(room.center()));
-        h.events.push(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, dy),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: egui::Modifiers::NONE,
-        });
+        model_wheel(h, dy);
         h.step();
         h.step();
     }
@@ -646,15 +676,7 @@ fn reveal_model_click(h: &mut Headless, id: &str, dy: f32, steps: usize) -> bool
         if i == steps {
             break;
         }
-        let room = rect(h, "settings:pageRoom");
-        h.events.push(egui::Event::PointerMoved(room.center()));
-        h.events.push(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, dy),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Unknown,
-            modifiers: egui::Modifiers::NONE,
-        });
+        model_wheel(h, dy);
         h.step();
         h.step();
     }
@@ -693,9 +715,9 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
         if size[0] == 1280.0 {
             assert!(pinned, "normal Settings should pin model approval");
         }
-        let room = rect(&h, "settings:pageRoom");
-        assert!(reveal_model_widget(&mut h, room, first, -120.0, 12));
-        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
+        let room = model_room(&h);
+        assert!(reveal_model_click(&mut h, first, -120.0, 12));
+        click_revealed_model(&mut h, first, size);
         h.step();
         assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
         let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
@@ -704,7 +726,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(rect(&h, bar).contains_rect(old_rect));
             assert!(rect(&h, bar).max.y <= room.min.y + 1.0);
         }
-        let reached = reveal_model_widget(&mut h, room, people, -120.0, 20);
+        let reached = reveal_model_widget(&mut h, people, -120.0, 20);
         assert!(
             reached,
             "recognition detail must be reachable at {size:?}; original room {room:?}, current room {:?}, target {:?}, hit {:?}, heading {:?}, SFace row {:?}",
@@ -716,7 +738,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
         );
         // The heading owns Settings now; independently reveal a recognition
         // model row before asserting the actual unavailable reason.
-        assert!(reveal_model_widget(&mut h, room, "models:row:sface-2021dec", -120.0, 20), "recognition row must be reachable");
+        assert!(reveal_model_widget(&mut h, "models:row:sface-2021dec", -120.0, 20), "recognition row must be reachable");
         for id in ["check:modelsSelect-sface-2021dec", "check:modelsSelect-auraface-v1"] {
             assert!(!crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled));
         }
@@ -726,6 +748,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
         }
         assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
+        assert_model_room_owner(&h, size);
         assert!(
             reveal_model_click(&mut h, first, 120.0, 20),
             "{size:?}: YuNet checkbox must be fully visible and settled; target {:?}, hit {:?}, room {:?}",
@@ -740,7 +763,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
         click_revealed_model(&mut h, first, size);
         h.step();
         if !pinned {
-            assert!(reveal_model_widget(&mut h, room, accept, 120.0, 20));
+            assert!(reveal_model_widget(&mut h, accept, 120.0, 20));
         }
         assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled && hit.id != old)));
         h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
@@ -764,7 +787,7 @@ fn ai_models_compact_catalog_visible_at_desktop_minimum() {
         s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
         let mut h = headless(s, size);
         show(&mut h, "models");
-        let room = rect(&h, "settings:pageRoom");
+        let room = model_room(&h);
         for id in ["check:modelsSelect-yunet-2023mar", "check:modelsSelect-rawnind-bayer-rawmakase"] {
             assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
         }
@@ -793,15 +816,14 @@ fn ai_models_inline_terms_preserve_one_approval_without_downloading() {
     let mut h = headless(s, [1280.0, 800.0]);
     h.view.ctx.enable_accesskit();
     show(&mut h, "models");
-    let room = rect(&h, "settings:pageRoom");
     let accept = "button:modelsAcceptSelected";
     let terms = "button:modelsTerms-yunet-2023mar";
     let body = "models:termsBody:yunet-2023mar";
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     assert!(h.painted_text().iter().any(|s| s.contains("WIDER FACE")));
     assert!(!has(&h, body));
-    assert!(reveal_model_widget(&mut h, room, terms, -120.0, 8));
-    assert_eq!(h.request("ui.clickWidget", json!({"id":terms}), T)["ok"], true);
+    assert!(reveal_model_click(&mut h, terms, -120.0, 8));
+    click_revealed_model(&mut h, terms, [1280.0, 800.0]);
     h.settle(T);
     assert!(has(&h, body));
     assert!(has(&h, "link:modelsLicence-yunet-2023mar"));
@@ -899,15 +921,7 @@ fn assert_model_wheel_away(h: &mut Headless, first: &str, accept: &str, old: egu
     assert_eq!(focused_ai_model_widget(h).as_deref(), Some(first));
     assert!(model_click_rect(h, first).is_some());
     let previous = rect(h, first);
-    let room = rect(h, "settings:pageRoom");
-    h.events.push(egui::Event::PointerMoved(room.center()));
-    h.events.push(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -240.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: egui::Modifiers::NONE,
-    });
+    model_wheel(h, -240.0);
     h.step();
     h.settle(T);
     assert!(rect(h, first).min.y < previous.min.y - 80.0, "pointer wheel must not snap back to previously focused YuNet");
@@ -915,14 +929,30 @@ fn assert_model_wheel_away(h: &mut Headless, first: &str, accept: &str, old: egu
     assert_eq!(crate::control::widget_hit(&h.app, accept).unwrap().id, old);
 }
 
-fn assert_model_body_measure_matches_real(h: &Headless) {
+fn model_body_heights(h: &Headless) -> Vec<f32> {
     let heights: Vec<_> = h.app.widgets.iter().filter(|(id, _)| id == "settings:page").map(|(_, r)| r.height()).collect();
-    let (&real, measured) = heights.split_last().expect("real Models body geometry");
-    assert!(!measured.is_empty(), "expected dialog measurement and real model body");
-    assert!(
-        measured.iter().all(|height| (*height - real).abs() <= 1.0),
-        "expanded model body measurements {measured:?} must match real height {real}",
-    );
+    assert!(heights.len() > 1, "expected dialog measurement and real model body, got {heights:?}");
+    heights
+}
+
+/// Each sizing pass has a fixed layout difference from the real panel.
+/// Expansion must extend every measured body by the same amount as the
+/// real body, or its old maximum clamps the focused row out of view.
+fn assert_model_body_measure_grows(h: &Headless, collapsed: &[f32], previous: f32) -> f32 {
+    let heights = model_body_heights(h);
+    let (&real, measured) = heights.split_last().unwrap();
+    let (&collapsed_real, collapsed_measured) = collapsed.split_last().unwrap();
+    let growth = real - collapsed_real;
+    assert!(growth > previous, "opening another notice must grow the real body; collapsed {collapsed:?}, expanded {heights:?}");
+    for before in collapsed_measured {
+        for after in measured {
+            assert!(
+                ((*after - *before) - growth).abs() <= 1.0,
+                "disclosure must grow sizing and real body equally; collapsed {collapsed:?}, expanded {heights:?}, real growth {growth}",
+            );
+        }
+    }
+    growth
 }
 
 #[test]
@@ -939,13 +969,15 @@ fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
     let select = h.request("ui.clickWidget", json!({"id":"button:modelsSelectRecommended"}), T);
     assert_eq!(select["ok"], true, "{select}");
     h.settle(T);
+    let collapsed = model_body_heights(&h);
+    let mut growth = 0.0;
 
     // Open both real inline notices. No link or Accept is activated.
     for id in ["button:modelsTerms-yunet-2023mar", "button:modelsTerms-rawnind-bayer-rawmakase"] {
         assert!(reveal_model_click(&mut h, id, -120.0, 20), "{id} must be reachable");
         click_revealed_model(&mut h, id, [900.0, 560.0]);
         h.settle(T);
-        assert_model_body_measure_matches_real(&h);
+        growth = assert_model_body_measure_grows(&h, &collapsed, growth);
     }
     assert!(reveal_model_click(&mut h, first, 120.0, 20));
     if let Some(id) = h.view.ctx.memory(|m| m.focused()) {
