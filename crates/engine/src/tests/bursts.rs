@@ -463,10 +463,13 @@ fn legacy_assisted_scoring_abstains_from_mixed_original_flags_but_scores_them() 
     let jpeg_path = dir.join("same.JPG");
     let other_path = dir.join("other.JPG");
     let (w, h) = (192usize, 128usize);
-    let pixels = (0..w * h).map(|i| if (i % w / 3 + i / w / 3) % 2 == 0 { 512 } else { 14000 }).collect::<Vec<u16>>();
+    // A shared coarse luminance gradient, with fine checker detail only in the RAW.
+    // A constant JPEG has a degenerate mean-centered signature: even threshold 0
+    // is not an unconditional match (rounding can give a slightly negative cosine).
+    let pixels = (0..w * h).map(|i| (512 + (i % w) * 40 + ((i % w / 3 + i / w / 3) % 2) * 3500) as u16).collect::<Vec<_>>();
     std::fs::write(&raw_path, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", pixels, None, Default::default())).unwrap();
-    let flat = lightcraft_raster::Rgb32f::filled(w, h, [0.3, 0.3, 0.3]);
-    let encoded = lightcraft_preview::encode_jpeg(&flat.to_srgb8()).unwrap();
+    let smooth = lightcraft_raster::Rgb32f::from_fn(w, h, |x, _| [0.12 + 0.48 * x as f32 / (w - 1) as f32; 3]);
+    let encoded = lightcraft_preview::encode_jpeg(&smooth.to_srgb8()).unwrap();
     std::fs::write(&jpeg_path, &encoded).unwrap();
     std::fs::write(&other_path, &encoded).unwrap();
     let mut s = Session::new().with_fs();
@@ -484,6 +487,14 @@ fn legacy_assisted_scoring_abstains_from_mixed_original_flags_but_scores_them() 
     }
     let [raw, jpeg, other] = ids;
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    // Verify the decoded thumbnail fixture actually has positive look-alike evidence
+    // and the intended focus ordering, rather than relying on a zero threshold.
+    let raw_src = s.source_now(raw, crate::media::SourceLevel::Thumb).unwrap();
+    let other_src = s.source_now(other, crate::media::SourceLevel::Thumb).unwrap();
+    use lightcraft_pipeline::cull;
+    let similarity = cull::similarity(&cull::signature(&raw_src), &cull::signature(&other_src));
+    assert!(similarity > 0.1, "same gradient should match, similarity {similarity}");
+    assert!(cull::sharpness(&raw_src) > cull::sharpness(&other_src));
     s.catalog
         .apply(Op::Batch {
             ops: vec![
@@ -500,7 +511,11 @@ fn legacy_assisted_scoring_abstains_from_mixed_original_flags_but_scores_them() 
     ] {
         let r = s.execute("photo.analyze", &params).unwrap();
         assert_eq!(r["groups"], 1, "{r}");
-        assert!(an(&s, raw).best, "checker RAW should be sharper than flat control");
+        assert!(an(&s, raw).best, "checker RAW should be sharper than smooth control");
+        assert_eq!(an(&s, raw).group, an(&s, other).group, "{r}");
+        assert!(!an(&s, other).best, "{r}");
+        assert_eq!(r["picked"], 0, "{r}");
+        assert_eq!(r["rejected"], if ordinary == Flag::Reject { 1 } else { 0 }, "{r}");
         assert_eq!(r["preservedMixedFlags"], 1, "{r}");
         assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, other)], [Flag::None, Flag::Pick, ordinary]);
         assert_eq!(s.catalog.photo(jpeg).unwrap().rating, 3);
