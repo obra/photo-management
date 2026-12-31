@@ -3988,3 +3988,54 @@ fn resets_and_switches_that_change_nothing_add_no_undo_step() {
     s.execute("develop.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
     assert_eq!(s.undo.len(), undo + 2);
 }
+
+#[test]
+fn varying_grain_is_explicit_undoable_and_ignores_auto_sync() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.set", &json!({"ids": [ids[0].0, ids[1].0], "control": "grain.amount", "value": 60})).unwrap();
+    s.selection.active = Some(ids[0]);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let first = s.develop_of(ids[0]).unwrap();
+    let second = s.develop_of(ids[1]).unwrap();
+    assert_eq!(first.grain.seed, 0);
+    assert_eq!(second.grain.seed, 0);
+    assert!(s.execute("develop.varyGrain", &json!({"id": ids[1].0})).is_err());
+    assert!(s.execute("develop.varyGrain", &json!({"id": ids[0].0, "ids": [ids[0].0, ids[1].0]})).is_err());
+    s.begin_interaction("Grain").unwrap();
+    assert!(s.execute("develop.varyGrain", &json!({"id": ids[0].0})).is_err());
+    s.end_interaction().unwrap();
+
+    s.execute("develop.varyGrain", &json!({"id": ids[0].0})).unwrap();
+    let varied = s.develop_of(ids[0]).unwrap();
+    assert_ne!(first.grain.seed, varied.grain.seed);
+    let mut expected = (*first).clone();
+    expected.grain.seed = varied.grain.seed;
+    assert_eq!(*varied, expected);
+    assert_eq!(s.develop_of(ids[1]).unwrap(), second);
+    assert_eq!(s.active(), Some(ids[0]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[0]).unwrap(), first);
+    assert_eq!(s.develop_of(ids[1]).unwrap(), second);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(ids[0]).unwrap(), varied);
+    s.execute("develop.varyGrain", &json!({"id": ids[0].0})).unwrap();
+    assert_ne!(s.develop_of(ids[0]).unwrap().grain.seed, varied.grain.seed);
+    assert_eq!(s.develop_of(ids[1]).unwrap(), second);
+}
+
+#[test]
+fn varying_grain_requires_visible_grain() {
+    let mut s = demo();
+    let id = s.active().unwrap();
+    let original = s.develop_of(id).unwrap();
+    assert_eq!(original.grain.amount, 0.0);
+    assert!(s.execute("develop.varyGrain", &json!({"id": id.0})).is_err());
+    assert_eq!(s.develop_of(id).unwrap(), original);
+    s.execute("develop.set", &json!({"control": "grain.amount", "value": 60})).unwrap();
+    s.execute("develop.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
+    let disabled = s.develop_of(id).unwrap();
+    assert!(s.execute("develop.varyGrain", &json!({"id": id.0})).is_err());
+    assert_eq!(s.develop_of(id).unwrap(), disabled);
+}

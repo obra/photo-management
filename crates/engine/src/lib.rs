@@ -177,6 +177,9 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// A linked mark would overwrite another physical original’s independent decision.
+    #[error("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.")]
+    MixedOriginalDecisions,
     #[error("{0}")]
     Other(String),
 }

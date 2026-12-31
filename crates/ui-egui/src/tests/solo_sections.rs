@@ -100,3 +100,21 @@ fn bad_flags_and_unknown_sections_are_refused() {
     assert!(!h.app.ui.single_panel);
     assert_eq!(h.app.ui.open_sections, ["light"]);
 }
+
+#[test]
+fn effects_menu_varies_grain_only_when_used() {
+    let mut h = edit_open();
+    let id = h.app.session.active().unwrap();
+    exec(&mut h, "develop.set", json!({"control": "grain.amount", "value": 60}));
+    let original = h.app.session.develop_of(id).unwrap();
+    click(&mut h, json!({"id": "section:effects", "button": "right"}));
+    assert_eq!(h.app.session.develop_of(id).unwrap(), original, "opening and measuring the menu is not an edit");
+    click(&mut h, json!({"id": "sectionMenu:varyGrain"}));
+    let varied = h.app.session.develop_of(id).unwrap();
+    assert_ne!(varied.grain.seed, original.grain.seed);
+    let mut expected = (*original).clone();
+    expected.grain.seed = varied.grain.seed;
+    assert_eq!(*varied, expected);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.develop_of(id).unwrap(), original);
+}

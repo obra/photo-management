@@ -164,8 +164,11 @@ pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
     let known = s.catalog.photo(search.id).and_then(|photo| s.signatures.get(&content_key(photo)));
     let me = *known.ok_or_else(|| bad(C, "can't read the photo"))?;
     let mut hits: Vec<(PhotoId, f32)> = Vec::new();
+    let (mut eligible, mut compared) = (0usize, 0usize);
     for q in s.catalog.photos().filter(|q| q.in_library()) {
+        eligible += 1;
         if let Some(v) = s.signatures.get(&content_key(q)) {
+            compared += 1;
             let sim = lightcraft_pipeline::cull::similarity(&me, v);
             if sim >= search.min {
                 hits.push((q.id, sim.clamp(0.0, 1.0)));
@@ -179,7 +182,12 @@ pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
         // an empty `only` means "no constraint": no hits is its own state that shows no photos
         s.filter.only_none = s.filter.only.is_empty();
     }
-    Ok(json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>()}))
+    Ok(json!({
+        "photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>(),
+        // Counts refer to the current catalog-item loop, not distinct source
+        // reads, logical RAW+JPEG exposure cards, model confidence, or hits.
+        "coverage": {"scope": "library", "unit": "catalogItem", "eligible": eligible, "compared": compared, "unavailable": eligible - compared}
+    }))
 }
 
 /// Find Similar: photos that look like `id` (signatures from thumbnail-level sources, cached by
@@ -292,6 +300,7 @@ mod tests {
         let r = s.execute("library.findSimilar", &json!({"id": 1})).unwrap();
         assert_eq!(files.reads(), 40, "each once");
         assert!(ids(&r).contains(&1) && ids(&r).len() < 40, "{r}");
+        assert_eq!(r["coverage"], json!({"scope": "library", "unit": "catalogItem", "eligible": 40, "compared": 40, "unavailable": 0}));
         // known now: no file is read again
         let again = s.execute("library.findSimilar", &json!({"id": 1})).unwrap();
         assert_eq!(files.reads(), 40);
@@ -360,6 +369,27 @@ mod tests {
     }
 
     #[test]
+    fn coverage_counts_actual_comparisons_not_hits_or_reads() {
+        let fs = Files::default();
+        fs.unreadable.lock().unwrap().push("/p/missing3.jpg".into());
+        let photos = [("me1", None), ("different2", None), ("alike1", Some("h")), ("copy4", Some("h")), ("missing3", None)];
+        let (mut s, files) = session(&photos, fs);
+        let first = s.execute(C, &json!({"id": 1, "similarity": 0.8, "filter": false})).unwrap();
+        assert_eq!(first["coverage"], json!({"scope": "library", "unit": "catalogItem", "eligible": 5, "compared": 4, "unavailable": 1}));
+        let hits = ids(&first);
+        assert_eq!(hits.len(), 3, "below-threshold item is compared, the missing item isn't: {first}");
+        assert!(hits.contains(&1) && hits.contains(&3) && hits.contains(&4));
+        assert_eq!(files.reads(), 4, "one attempt per content, not per catalog item");
+        assert_eq!(s.filter, Default::default());
+        // A repeated query must freshly report comparison coverage from the current
+        // catalog, without reading the already-known contents again.
+        let again = s.execute(C, &json!({"id": 1, "similarity": 0.8, "filter": false})).unwrap();
+        assert_eq!(again["coverage"], first["coverage"]);
+        assert_eq!(ids(&again), hits);
+        assert_eq!(files.reads(), 5, "only retry the unknown content");
+    }
+
+    #[test]
     fn a_stopped_search_reads_nothing_more() {
         let (mut s, files) = session(&[("a1", None), ("b2", None), ("c1", None)], Files::default());
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
@@ -378,9 +408,11 @@ mod tests {
         let added = Photo::new(PhotoId(9), Source::File { path: "/p/new1.jpg".into() }, "new1.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(added) }).unwrap();
         keep(&mut s, found);
-        let mut answer = ids(&apply(&mut s, &search).unwrap());
+        let result = apply(&mut s, &search).unwrap();
+        let mut answer = ids(&result);
         answer.sort_unstable();
         assert_eq!(answer, [1, 3]);
+        assert_eq!(result["coverage"], json!({"scope": "library", "unit": "catalogItem", "eligible": 3, "compared": 2, "unavailable": 1}));
     }
 
     #[test]

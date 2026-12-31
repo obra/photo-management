@@ -1130,8 +1130,8 @@ fn stack_refresh_refuses_to_drop_a_jpeg_when_its_raw_companion_arrives_late() {
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
 }
 
-/// Both grid and run use the same exposure lead, preserving discrepant
-/// companion ratings on undo and mirroring an explicit cull decision once.
+/// Grid and run share one exposure lead, requiring explicit full physical scope
+/// before reconciling mixed ratings while preserving independent undo.
 #[test]
 fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     use lightcraft_catalog::{LibrarySettings, MediaKind};
@@ -1157,20 +1157,39 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
     assert_eq!(s.visible(), &[raw]);
     s.selection = crate::Selection::new(vec![raw, jpeg], Some(raw));
-    call(&mut s, "photo.rate", json!({"rating":3}));
+    let before = s.commits();
+    let undo = s.undo.len();
+    let problem = s.execute("photo.rate", &json!({"rating":3})).unwrap_err().to_string();
+    assert!(problem.contains("Different original decisions"), "{problem}");
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    assert_eq!((s.commits(), s.undo.len()), (before, undo));
+    call(&mut s, "photo.rate", json!({"ids":[raw.0,jpeg.0],"rating":3}));
     assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
     let before = s.commits();
     let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false}));
     assert_eq!(state["counts"]["photos"], 1);
-    assert_eq!(s.commits(), before);
+    assert_eq!(state["requiresOriginalChoice"], true);
+    assert!(state["plan"].is_null());
+    let undo = s.undo.len();
+    let problem = s.execute("cull.commit", &json!({"photo":raw.0})).unwrap_err().to_string();
+    assert!(problem.contains("Different original decisions"), "{problem}");
+    assert_eq!((s.commits(), s.undo.len()), (before, undo));
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), Some(raw.0));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    call(&mut s, "photo.rate", json!({"ids":[raw.0,jpeg.0],"rating":3}));
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false,"restart":true}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(s.commits(), before);
     call(&mut s, "cull.commit", json!({"photo":raw.0}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::Pick, Flag::Pick));
     assert_eq!(s.commits(), before + 1);
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
 }
 
 #[test]
@@ -1737,8 +1756,14 @@ fn durable_cull_physical_mixed_pair_and_excluded_sibling_restore_exact() {
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
     call(&mut s, "cull.start", json!({"ids":[raw.0,b.0]}));
     call(&mut s, "cull.go", json!({"photo":raw.0}));
+    forbid(&mut s, "cull.commit", &json!({"photo":raw.0}));
+    assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Reject, Flag::None, Flag::None, Flag::None]);
+    assert!(s.catalog.last_cull_receipt().is_none());
+    call(&mut s, "library.pairs", json!({"on":false}));
+    call(&mut s, "cull.start", json!({"ids":[raw.0,b.0],"restart":true}));
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
     call(&mut s, "cull.commit", json!({"photo":raw.0}));
-    assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Pick, Flag::Pick, Flag::Reject, Flag::None]);
+    assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Pick, Flag::None, Flag::Reject, Flag::None]);
     let receipt = s.catalog.last_cull_receipt().unwrap();
     assert_eq!(receipt.outside_run, vec![outside]);
     assert_eq!(receipt.marks.len(), 4);
@@ -1748,7 +1773,7 @@ fn durable_cull_physical_mixed_pair_and_excluded_sibling_restore_exact() {
     s.open_library(&*dir, false).unwrap();
     let info = call(&mut s, "cull.undoLastInfo", json!({}));
     assert_eq!(info["available"], true);
-    assert_eq!(info["marks"], 3);
+    assert_eq!(info["marks"], 2);
     call(&mut s, "cull.undoLast", info["ticket"].clone());
     assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, b), flag(&s, outside)], [Flag::Reject, Flag::None, Flag::None, Flag::None]);
     s.close_library().unwrap();
@@ -2753,11 +2778,19 @@ fn exposure_guard_durable_undo_restores_independent_mixed_physical_companions() 
     s.flush_log().unwrap();
     call(&mut s, "cull.start", json!({"ids":raw.map(|id|id.0)}));
     call(&mut s, "cull.go", json!({"photo":raw[0].0}));
+    forbid(&mut s, "cull.keep", &json!({"left":raw[0].0}));
+    assert_eq!(raw.map(|id| flag(&s, id)), [Flag::Reject, Flag::Pick, Flag::None]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::None, Flag::Reject, Flag::None]);
+    assert!(s.catalog.last_cull_receipt().is_none());
+    call(&mut s, "library.pairs", json!({"on":false}));
+    call(&mut s, "cull.start", json!({"ids":raw.map(|id|id.0),"restart":true}));
+    call(&mut s, "cull.go", json!({"photo":raw[0].0}));
     let expected = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, raw[0].0).unwrap());
+    assert_eq!(expected["exposureVariation"], true);
     let result = call(&mut s, "cull.keep", json!({"left":raw[0].0,"expectedPlan":expected}));
     assert_eq!(result["rejected"], json!([]));
     assert_eq!(raw.map(|id| flag(&s, id)), [Flag::Pick, Flag::Pick, Flag::None]);
-    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::Pick, Flag::Reject, Flag::None]);
+    assert_eq!(jpeg.map(|id| flag(&s, id)), [Flag::None, Flag::Reject, Flag::None]);
     s.close_library().unwrap();
     drop(s);
     let mut s = Session::new().with_fs();
@@ -3109,4 +3142,73 @@ fn hdr_mixed_finish_history(mut s: Session, dir: &std::path::Path, ids: [PhotoId
     assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
     check_pair(&s);
     s.close_library().unwrap();
+}
+
+#[test]
+fn staged_mixed_originals_refuse_keep_and_all_marks_without_cursor_or_history_change() {
+    use lightcraft_catalog::ColorLabel;
+    let (mut s, [a, jpeg, c, d], raw) = comparison_plan_fixture(false);
+    call(&mut s, "library.pairs", json!({"on":true}));
+    let state = call(&mut s, "cull.start", json!({"ids":[a.0,jpeg.0,c.0,d.0],"observedOnly":false}));
+    let old_plan = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, raw.0).unwrap());
+    assert_eq!(state["photo"], a.0);
+    s.commit(
+        "Independent file marks",
+        Op::Batch {
+            ops: vec![
+                Op::SetFlag { id: raw, flag: Flag::Reject },
+                Op::SetRating { id: raw, rating: 4 },
+                Op::SetFlag { id: jpeg, flag: Flag::Pick },
+                Op::SetRating { id: jpeg, rating: 3 },
+                Op::SetLabel { id: jpeg, label: Some(ColorLabel::Blue) },
+            ],
+        },
+    )
+    .unwrap();
+    let physical = |s: &Session| {
+        [a, raw, jpeg, c, d].map(|id| {
+            let p = s.catalog.photo(id).unwrap();
+            (p.flag, p.rating, p.label)
+        })
+    };
+    let original = physical(&s);
+    let n = s.commits();
+    let u = s.undo.len();
+    forbid(&mut s, "cull.keep", &json!({"left":raw.0,"expectedPlan":old_plan}));
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), Some(a.0));
+    forbid(&mut s, "cull.keep", &json!({"right":raw.0}));
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), Some(a.0));
+    assert_eq!(physical(&s), original);
+    assert!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, raw.0).is_none());
+    call(&mut s, "cull.scope", json!({"scope":"all"}));
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    let blocked = call(&mut s, "cull.state", json!({}));
+    assert_eq!(blocked["requiresOriginalChoice"], true);
+    assert!(blocked["plan"].is_null());
+    for (command, params) in [
+        ("cull.commit", json!({"photo":raw.0,"expectedPlan":old_plan})),
+        ("cull.commit", json!({"photo":raw.0})),
+        ("cull.pick", json!({"photo":raw.0})),
+        ("cull.reject", json!({"photo":raw.0})),
+        ("cull.clear", json!({"photo":raw.0})),
+        ("cull.rate", json!({"photo":raw.0,"rating":5})),
+        ("cull.label", json!({"photo":raw.0,"label":"red"})),
+    ] {
+        let e = s.execute(command, &params).expect_err(command).to_string();
+        assert!(e.contains("Different original decisions"), "{command}: {e}");
+        assert_eq!(physical(&s), original);
+        assert_eq!(s.cull_run.as_ref().unwrap().staged(), Some(raw.0));
+        assert_eq!(s.commits(), n);
+        assert_eq!(s.undo.len(), u);
+    }
+    // Deliberate link-off decision preserves one logical exposure but is exact-file.
+    call(&mut s, "library.pairs", json!({"on":false}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,jpeg.0,c.0,d.0],"restart":true}));
+    call(&mut s, "cull.scope", json!({"scope":"all"}));
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    call(&mut s, "cull.pick", json!({"photo":raw.0}));
+    assert_eq!(physical(&s)[1].0, Flag::Pick);
+    assert_eq!(physical(&s)[2], original[2]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_eq!(physical(&s), original);
 }

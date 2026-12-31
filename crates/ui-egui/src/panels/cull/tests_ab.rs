@@ -733,3 +733,130 @@ fn wide_title_return_retires_stale_pointer_and_ax_on_modal_and_compact_aba() {
     assert_eq!(h.app.session.selection, selection);
     assert!(all_open(&h, &ids));
 }
+
+fn mixed_ab_raw() -> Vec<u8> {
+    use lightcraft_raw::*;
+    let (w, h) = (32usize, 24usize);
+    let data: Vec<u16> = (0..w * h).map(|i| 256 + ((i % w) * 300 + (i / w) * 200) as u16).collect();
+    let raw = RawImage {
+        format: RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: RawData::U16(data),
+        cfa: Some(Cfa::bayer("RGGB").unwrap()),
+        bits: 14,
+        black: BlackLevel::uniform(256.0),
+        white: vec![16000.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, w, h),
+        orientation: Orientation::Normal,
+        color: ColorData {
+            illuminant: [17, 21],
+            color_matrix: [
+                Some(lightcraft_color::Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]])),
+                Some(lightcraft_color::Mat3([[0.7, 0.3, -0.1], [-0.35, 1.3, 0.1], [0.05, -0.2, 1.0]])),
+            ],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        },
+        wb_multipliers: None,
+        linearized: false,
+        pixel_aspect: 1.0,
+        opcodes: OpcodeLists::default(),
+        metadata: Default::default(),
+        lens_metadata: Default::default(),
+    };
+    write_dng(&raw, &DngWriteOptions::default()).unwrap()
+}
+
+#[test]
+fn mixed_ab_keep_refusal_is_actionable_without_decision_authority() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::with_photos("ab-mixed-original-refusal", 2);
+    let mut app = lib.on_disk_app();
+    let mut ordinary = app.session.visible_cloned();
+    ordinary.sort_unstable();
+    let path = lib.paths()[0].parent().unwrap().join("mix.DNG");
+    std::fs::write(&path, mixed_ab_raw()).unwrap();
+    let result = app.session.execute("library.import", &json!({"paths":[path]})).unwrap();
+    let raw = PhotoId(result["imported"][0].as_u64().unwrap());
+    let p = app.session.catalog.photo(raw).unwrap().clone();
+    let jpeg_path = path.with_extension("JPG");
+    let jpeg = app.session.catalog.alloc_photo_id();
+    // The hidden variant only supplies physical decision state in this native
+    // test. Both *presented* comparison images come from real fixture files.
+    let mut companion = Photo::new(
+        jpeg,
+        Source::File { path: jpeg_path.to_string_lossy().into_owned() },
+        "mix.JPG",
+        "JPEG",
+        p.width,
+        p.height,
+        "2026-01-01T10:00:00",
+    );
+    companion.captured = p.captured.clone();
+    companion.capture_provenance = p.capture_provenance;
+    companion.meta = p.meta.clone();
+    companion.kind = MediaKind::Image;
+    companion.flag = Flag::Pick;
+    companion.rating = 3;
+    app.session
+        .commit(
+            "Mixed file choice",
+            Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(companion) },
+                    Op::SetFlag { id: raw, flag: Flag::Reject },
+                    Op::SetRating { id: raw, rating: 4 },
+                ],
+            },
+        )
+        .unwrap();
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    app.run("stack.group", json!({"ids":[raw.0,ordinary[0].0],"top":raw.0,"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    h.app.run("view.cull", json!({"ids":[raw.0,ordinary[0].0]})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
+    key(&mut h, "B");
+    assert!(h.step_until(WAIT, |h| super::ab::ready(&h.app)));
+    let physical = |h: &Headless| {
+        [raw, jpeg, ordinary[0]].map(|id| {
+            let p = h.app.session.catalog.photo(id).unwrap();
+            (p.flag, p.rating)
+        })
+    };
+    let before = physical(&h);
+    for route in ["pointer", "right-key", "pick-key"] {
+        h.app.ui.toast = None;
+        if route == "pointer" {
+            ask(&mut h, "ui.clickWidget", json!({"id":"cull:ab-keep"}));
+        } else {
+            key(&mut h, if route == "right-key" { "." } else { "P" });
+        }
+        h.step();
+        assert!(
+            h.app.ui.toast.as_ref().is_some_and(|(text, _, _)| text.contains("Different original decisions") && text.contains("linked actions off")),
+            "{route}"
+        );
+        assert!(h.painted_text().iter().any(|text| text.contains("Different original decisions")), "{route}");
+        assert_eq!(physical(&h), before);
+        assert_eq!(staged(&h), raw);
+        assert!(h.app.cull_view.armed.is_none());
+    }
+    // Pick the safe frame's side of this pair, then ask to Keep the now-left
+    // mixed candidate. That candidate's absent plan is a refusal, not waiting.
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:ab-stage-candidate"}));
+    assert_eq!(staged(&h), ordinary[0]);
+    assert!(h.step_until(WAIT, |h| super::ab::ready(&h.app)));
+    h.app.ui.toast = None;
+    key(&mut h, ",");
+    h.step();
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(text, _, _)| text.contains("Different original decisions")));
+    assert_eq!(staged(&h), ordinary[0]);
+    assert_eq!(physical(&h), before);
+    assert!(h.app.cull_view.armed.is_none());
+}

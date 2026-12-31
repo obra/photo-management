@@ -127,13 +127,15 @@ fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -
         }
         value
     });
-    Ok(
-        json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
+    let mut value = json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none() || cull.exposure_variation(&s.catalog,pos.stop as usize){None}else{run.best(pos.stop)} }),
-    )
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none() || cull.exposure_variation(&s.catalog,pos.stop as usize){None}else{run.best(pos.stop)} });
+    if cull.staged().is_some_and(|key| cull.requires_original_choice(&s.catalog, key)) {
+        value["requiresOriginalChoice"] = json!(true);
+    }
+    Ok(value)
 }
 
 fn start(s: &mut Session, p: &Value) -> Result<Value> {
@@ -191,6 +193,12 @@ fn staged(s: &mut Session, p: &Value, cmd: &str) -> Result<u64> {
     }
     Ok(key)
 }
+fn require_original_choice_resolved(s: &Session, key: u64, cmd: &str) -> Result<()> {
+    if s.cull_run.as_ref().is_some_and(|run| run.requires_original_choice(&s.catalog, key)) {
+        return Err(bad(cmd, "Different original decisions. Open Exposure files or turn linked actions off to mark a file separately."));
+    }
+    Ok(())
+}
 fn require_exact_plan(p: &Value, plan: &lightcraft_cull::run::Commit, cmd: &str) -> Result<()> {
     if p.get("expectedPlan").is_some() && plan.exposure_variation && plan.protection_ticket.is_none() {
         return Err(bad(cmd, "protected comparison needs a current opening ticket"));
@@ -206,10 +214,12 @@ fn require_exact_plan(p: &Value, plan: &lightcraft_cull::run::Commit, cmd: &str)
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.commit";
     let chosen = staged(s, p, C)?;
+    require_original_choice_resolved(s, chosen, C)?;
     let observed = require_picture(s, p, chosen, C)?;
     s.end_interaction()?;
     require_picture(s, p, chosen, C)?;
     s.cull_refresh_recommendations(3);
+    require_original_choice_resolved(s, chosen, C)?;
     let plan = s.cull_run.as_ref().and_then(|r| r.plan(&s.catalog)).ok_or_else(|| bad(C, "nothing to commit"))?;
     // An explicit comparison receipt is rechecked after ending interaction
     // and pumping the recommendation state, immediately before any flags.
@@ -259,6 +269,7 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid {
         return Err(bad(C, "chosen frame is not in the shown stack"));
     }
+    require_original_choice_resolved(s, key, C)?;
     require_picture(s, p, key, C)?;
     if p.get("expectedPlan").is_some() {
         let plan =
@@ -284,6 +295,7 @@ fn skip(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn decide(s: &mut Session, p: &Value, mark: Mark, label: &str) -> Result<Value> {
     let key = staged(s, p, "cull decision")?;
+    require_original_choice_resolved(s, key, "cull decision")?;
     require_picture(s, p, key, "cull decision")?;
     s.end_interaction()?;
     require_picture(s, p, key, "cull decision")?;
@@ -369,6 +381,7 @@ fn option(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn rate(s: &mut Session, p: &Value) -> Result<Value> {
     let id = staged(s, p, "cull.rate")?;
+    require_original_choice_resolved(s, id, "cull.rate")?;
     require_picture(s, p, id, "cull.rate")?;
     let rating = p.get("rating").and_then(Value::as_u64).filter(|v| *v <= 5).ok_or_else(|| bad("cull.rate", "rating must be 0..5"))? as u8;
     let ops = cull_run::targets(&s.catalog, id)
@@ -385,6 +398,7 @@ fn rate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn label(s: &mut Session, p: &Value) -> Result<Value> {
     let id = staged(s, p, "cull.label")?;
+    require_original_choice_resolved(s, id, "cull.label")?;
     require_picture(s, p, id, "cull.label")?;
     let label = match p.get("label") {
         Some(Value::Null) => None,

@@ -108,7 +108,7 @@ fn meter(ui: &mut Ui, widget: &str, mean: Option<f32>) {
     let name = tr("Aesthetics");
     let value = mean.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
     let about = mean.map_or_else(|| tr("Reading unavailable").to_owned(), |v| format!("{}: {v:.1} of 10", tr("Estimated aesthetic appeal")));
-    let full = format!("{name}: {about}. {}", tr("Independent of focus and your ratings."));
+    let full = format!("{name}: {about}. {} {}", tr("Independent of focus and your ratings."), tr("Does not know your intended subject."));
     let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x).max(1.0)).max(1.0);
     let font = FontId::proportional(12.0);
     let (row, response) = ui.allocate_exact_size(vec2(width, 20.0), egui::Sense::hover());
@@ -214,10 +214,12 @@ mod tests {
                 row = r;
             }
             if let Some(update) = &view.accesskit {
-                spoken |= update.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(&expected)));
+                spoken |= update.nodes.iter().any(|(_, n)| {
+                    n.label().or(n.value()).is_some_and(|s| s.contains(&expected) && s.contains("Does not know your intended subject."))
+                });
             }
         }
-        assert!(spoken, "actual meter AX must convey {expected}");
+        assert!(spoken, "actual meter AX must convey {expected} and the intended-subject caveat");
         assert!(row.is_positive() && row.width() <= width);
         let image = view.paint(&std::collections::HashMap::new());
         let at = egui::pos2(row.right() - 82.0, row.center().y);

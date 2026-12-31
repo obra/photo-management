@@ -1697,6 +1697,7 @@ fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
             file: String::new(),
             look: None,
             imported_as: None,
+            cube_input_range: None,
         });
     }
     h.request("ui.set", json!({"view": "detail"}), t);
@@ -1740,6 +1741,7 @@ fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
             file: String::new(),
             look: None,
             imported_as: None,
+            cube_input_range: None,
         });
     }
     h.request("ui.set", json!({"view": "detail"}), t);

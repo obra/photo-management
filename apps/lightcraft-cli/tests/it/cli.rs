@@ -673,6 +673,130 @@ fn fresh_loaded_snapshot_starts_in_quiet_library() {
     assert!(!widgets.iter().any(|w| matches!(w["id"].as_str(), Some("panel:right_panel" | "icon:edit" | "slider:light.exposure"))));
 }
 
+/// A completed snapshot is a real writable library session, just like run or a clean desktop
+/// quit. Persist its Library place too, without silently restoring the previous filter.
+#[test]
+fn snapshot_graceful_close_preserves_library_view_without_restoring_filters() {
+    let lib = tmp("snapshot-view-persist-library");
+    let _ = std::fs::remove_dir_all(&lib);
+    let photos = [tmp("snapshot-view-first.png"), tmp("snapshot-view-second.png")];
+    for (n, path) in photos.iter().enumerate() {
+        let img = lightcraft_raster::Rgba8::from_fn(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, (n * 100) as u8, 255]);
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+    let lib_s = lib.to_str().unwrap();
+    let seed = [
+        json!({"command":"library.xmpPreferences","params":{"autoWrite":false}}),
+        json!({"command":"library.import","params":{"paths":photos,"mode":"add"}}),
+        json!({"command":"album.create","params":{"name":"Two photos","ids":[1,2]}}),
+        json!({"command":"photo.rate","params":{"ids":[2],"rating":4}}),
+        json!({"command":"photo.flag","params":{"ids":[2],"flag":"pick"}}),
+        json!({"command":"library.select","params":{"ids":[1],"active":1}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (ok, rows, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&seed));
+    assert!(ok, "{err}: {rows:?}");
+    assert_eq!(rows[1]["result"]["imported"], json!([1, 2]));
+    let album = rows[2]["result"]["id"].as_u64().unwrap();
+
+    let script = tmp("snapshot-view-persist.jsonl");
+    let change = [
+        ("library.source", json!({"kind":"album","id":album,"wait":true})),
+        ("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})),
+        ("library.filter", json!({"rating":3,"wait":true})),
+        ("library.select", json!({"ids":[2],"active":2})),
+        ("library.state", json!({})),
+    ]
+    .into_iter()
+    .map(|(command, params)| json!({"method":"engine.execute","params":{"command":command,"params":params}}).to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&script, change).unwrap();
+    let out =
+        Command::new(binary()).args(["snapshot", "--library", lib_s, "--script", script.to_str().unwrap(), "--size", "960x640"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let live: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(live.len(), 5);
+    assert!(live.iter().all(|line| line["ok"] == true), "{live:?}");
+    let before = &live[4]["result"];
+    assert_eq!(before["source"], json!({"kind":"album","id":album}));
+    assert_eq!(before["selection"], json!({"ids":[2],"active":2}));
+    assert_eq!(before["filter"]["rating"], 3);
+    assert_eq!(before["visibleCount"], 1);
+
+    // New process, no view-mutating commands: a real cold open.
+    let (ok, rows, err) = run_cli(&["--library", lib_s, "library.state", "photo.inspect", "id=1", "photo.inspect", "id=2"], None);
+    assert!(ok, "{err}: {rows:?}");
+    let after = &rows[0]["result"];
+    assert_eq!(after["source"], before["source"], "snapshot did not close and save the Library source");
+    assert_eq!(after["sort"], before["sort"]);
+    assert_eq!(after["selection"], before["selection"]);
+    assert_eq!(after["filter"]["rating"], 0, "a cold Library must not hide photos behind old filters");
+    assert_eq!(after["visibleCount"], 2);
+    assert_eq!(
+        (rows[1]["result"]["flag"].as_str(), rows[1]["result"]["rating"].as_u64(), rows[1]["result"]["deleted"].as_bool()),
+        (Some("none"), Some(0), Some(false))
+    );
+    assert_eq!(
+        (rows[2]["result"]["flag"].as_str(), rows[2]["result"]["rating"].as_u64(), rows[2]["result"]["deleted"].as_bool()),
+        (Some("pick"), Some(4), Some(false))
+    );
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// An optional Review checkpoint may fail independently from the catalog. The snapshot
+/// host must report its close failure, without abandoning the photo marks already made.
+#[test]
+fn snapshot_reports_optional_review_save_failure_and_preserves_marks() {
+    let lib = tmp("snapshot-view-failed-close-library");
+    let _ = std::fs::remove_dir_all(&lib);
+    let photo = tmp("snapshot-view-failed-close-photo.png");
+    gradient_png(&photo);
+    let lib_s = lib.to_str().unwrap();
+    let seed = [
+        json!({"command":"library.xmpPreferences","params":{"autoWrite":false}}),
+        json!({"command":"library.import","params":{"paths":[photo],"mode":"add"}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let (ok, rows, err) = run_cli(&["--library", lib_s, "--script", "-"], Some(&seed));
+    assert!(ok, "{err}: {rows:?}");
+    assert_eq!(rows[1]["result"]["imported"], json!([1]));
+
+    // Reproduce the engine's real optional writer failure, not an artificial
+    // report from a mock. The catalog and underlying photo still work.
+    std::fs::write(lib.join("cull-runs"), "not a directory").unwrap();
+    let script = tmp("snapshot-failed-close.jsonl");
+    let steps = [("cull.start", json!({"ids":[1]})), ("photo.flag", json!({"ids":[1],"flag":"pick"})), ("cull.state", json!({}))]
+        .into_iter()
+        .map(|(command, params)| json!({"method":"engine.execute","params":{"command":command,"params":params}}).to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&script, steps).unwrap();
+    let out =
+        Command::new(binary()).args(["snapshot", "--library", lib_s, "--script", script.to_str().unwrap(), "--size", "960x640"]).output().unwrap();
+    let live: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(live.len(), 3);
+    assert!(live.iter().all(|line| line["ok"] == true), "{live:?}");
+    assert!(live[2]["result"]["saveProblem"].is_string(), "{live:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "successful requests cannot imply a successful close");
+    assert!(stderr.contains("snapshot: could not save library"), "{stderr}");
+
+    // The optional run's writer failed, not the durable catalog decision.
+    let (ok, rows, err) = run_cli(&["--library", lib_s, "photo.inspect", "id=1"], None);
+    assert!(ok, "{err}: {rows:?}");
+    assert_eq!(rows[0]["result"]["flag"], "pick");
+    assert_eq!(rows[0]["result"]["deleted"], false);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #166: a scripted request that fails makes `snapshot` exit non-zero. The failed reply is
 /// still printed, the later lines still run, and the final `-o` screenshot is still written.
 #[test]

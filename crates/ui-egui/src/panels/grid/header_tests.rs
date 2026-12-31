@@ -511,8 +511,8 @@ fn compact_editorial_resize_keeps_mixed_physical_raw_jpeg_records_and_exposures(
     header_command(&mut h, "photo.rate", serde_json::json!({"ids":[ids[1]],"rating":2}));
     header_command(&mut h, "library.select", serde_json::json!({"ids":[ids[1]],"active":ids[1]}));
     let selection = h.app.session.selection.clone();
-    for width in [1025.0, 1239.0, 1240.0, 1600.0] {
-        h.size = vec2(width, 800.0);
+    for (width, height) in [(1024.0, 680.0), (1024.0, 681.0), (1024.0, 699.0), (1025.0, 800.0), (1239.0, 800.0), (1240.0, 800.0), (1600.0, 800.0)] {
+        h.size = vec2(width, height);
         assert!(h.settle(HEADER_TIMEOUT));
         assert!(crate::control::widget_hit(&h.app, "grid:filters").is_some_and(|hit| hit.enabled));
         assert_eq!(h.app.session.catalog.shown_for(ids[1]), ids[0]);
@@ -756,4 +756,59 @@ fn disclosure_submits_partially_visible_thumb_but_not_hidden_one() {
     let name = format!("variant:thumbnail:{}", ids[0].0);
     let shown = widgets.iter().find(|(id, _)| id == &name).unwrap().1;
     assert!(shown.is_positive() && clip.contains_rect(shown) && shown.height() <= 45.0);
+}
+
+#[test]
+fn mixed_original_mark_refusal_is_visible_for_keyboard_pointer_and_native_menu() {
+    use lightcraft_catalog::Flag;
+    use serde_json::json;
+    let (mut h, [raw, jpeg, other]) = paired_header_app(false);
+    header_command(&mut h, "library.pairs", json!({"on":true}));
+    header_command(&mut h, "library.select", json!({"ids":[raw.0],"active":raw.0}));
+    h.app.ui.auto_advance = true;
+    let undo = h.app.session.undo.len();
+    let commits = h.app.session.commits();
+    let marks = |h: &crate::headless::Headless| {
+        [raw, jpeg, other].map(|id| {
+            let p = h.app.session.catalog.photo(id).unwrap();
+            (p.flag, p.rating, p.label)
+        })
+    };
+    let before = marks(&h);
+    for route in ["keyboard", "pointer", "native-menu"] {
+        if route == "pointer" {
+            header_command(&mut h, "view.detail", json!({}));
+        }
+        h.app.ui.toast = None;
+        match route {
+            "keyboard" => assert_eq!(h.request("ui.key", json!({"key":"P"}), HEADER_TIMEOUT)["ok"], true),
+            "pointer" => assert_eq!(h.request("ui.clickWidget", json!({"id":"flag:pick"}), HEADER_TIMEOUT)["ok"], true),
+            _ => assert_eq!(crate::menubar::run_native_command(&mut h.app, "photo.rate", json!({"rating":5})), crate::menubar::NativeCommand::Run),
+        }
+        h.step();
+        assert!(
+            h.app.ui.toast.as_ref().is_some_and(|(text, _, _)| text.contains("Different original decisions") && text.contains("Exposure files")),
+            "{route}: {:?}",
+            h.app.ui.toast
+        );
+        assert!(h.painted_text().iter().any(|text| text.contains("Different original decisions")), "{route} must visibly paint the refusal");
+        assert_eq!(marks(&h), before, "{route}");
+        assert_eq!(h.app.session.active(), Some(raw));
+        assert_eq!(h.app.session.undo.len(), undo);
+        assert_eq!(h.app.session.commits(), commits);
+    }
+    let error = h.app.run_typed("photo.flag", json!({"flag":"none"})).unwrap_err();
+    assert_eq!(error.kind, lightcraft_engine::ErrorKind::MixedOriginalDecisions);
+    // Ordinary unrelated errors remain quiet and cannot be confused with this refusal.
+    h.app.ui.toast = None;
+    assert!(h.app.run("photo.rate", json!({"rating":99})).is_err());
+    assert!(h.app.ui.toast.is_none());
+    assert_eq!(marks(&h), before);
+    header_command(&mut h, "library.pairs", json!({"on":false}));
+    h.app.ui.auto_advance = false;
+    header_command(&mut h, "photo.pick", json!({}));
+    assert_eq!(marks(&h)[0].0, Flag::Pick);
+    assert_eq!(marks(&h)[1], before[1]);
+    assert_eq!(marks(&h)[2], before[2]);
+    assert!(h.app.ui.toast.as_ref().is_some_and(|(text, _, _)| !text.contains("Different original decisions")));
 }

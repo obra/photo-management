@@ -73,6 +73,8 @@ pub(crate) struct Presentation {
     view: ViewMode,
     revision: u64,
     generation: u64,
+    /// Size of the actual completed gallery, not a pending or measuring pass.
+    thumb_size: f32,
     anchor: Option<Anchor>,
     visible_active: bool,
     attempted: bool,
@@ -139,6 +141,7 @@ pub(crate) fn begin_grid(app: &mut LightcraftApp, ui: &egui::Ui, generation: u64
         view: app.ui.view,
         revision: app.ui.workstation_revision,
         generation,
+        thumb_size: app.ui.thumb_size,
         anchor: None,
         visible_active: false,
         attempted: false,
@@ -234,6 +237,22 @@ pub(crate) fn presented_anchor(app: &LightcraftApp, generation: u64) -> Option<A
     }
 }
 
+/// A size change is not a new sort order. Retain the selected exposure only
+/// if it was visibly presented in the last completed pass of this exact
+/// source and selection. A previously offscreen selection owns no reveal.
+pub(crate) fn active_before_thumbnail_reflow(app: &LightcraftApp, generation: u64) -> bool {
+    app.contact_sheet.accepted.as_ref().is_some_and(|p| {
+        p.view == app.ui.view
+            && p.revision == app.ui.workstation_revision
+            && p.generation == generation
+            && p.scope.matches(&app.session)
+            && p.visible_active
+            && p.thumb_size != app.ui.thumb_size
+            && !app.session.view_updating()
+            && unobstructed(app)
+    })
+}
+
 /// Save a place before entering Review; after any command, the same live
 /// scope/selection must still own it. No route ever changes that selection.
 pub(crate) fn entry(app: &mut LightcraftApp) -> Option<Presentation> {
@@ -283,6 +302,7 @@ pub(crate) fn queue_destination(app: &mut LightcraftApp, generation: u64, anchor
         view: app.ui.view,
         revision: app.ui.workstation_revision,
         generation,
+        thumb_size: app.ui.thumb_size,
         anchor: Some(anchor),
         visible_active: false,
         attempted: false,
@@ -379,6 +399,7 @@ mod tests {
             view: app.ui.view,
             revision: app.ui.workstation_revision,
             generation: 1,
+            thumb_size: app.ui.thumb_size,
             anchor: Some(Anchor { id: PhotoId(1), rank: 0, y: 20.0 }),
             visible_active: false,
             attempted: false,

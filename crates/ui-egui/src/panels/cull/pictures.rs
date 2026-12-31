@@ -595,6 +595,10 @@ fn multi(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, mode: M
     ready
 }
 pub(super) fn ab_keep(app: &mut LightcraftApp, left: bool) {
+    if super::ab::original_choice_blocked(app, left) {
+        super::original_choice_refusal(app);
+        return;
+    }
     let Some((id, plan)) = super::ab::keep_choice(app, left) else {
         app.cull_view.message = Some(tr("Wait for the exact comparison picture and group scope").into());
         return;

@@ -78,6 +78,29 @@ fn group_bursts(rows: &[Row], auto: &[usize], shot: impl Fn(usize) -> PhotoId, m
     group_of
 }
 
+/// Legacy assisted ranking and structural reordering do not authorize a
+/// mark on one of the originals when the exposure has mixed decisions.
+/// This is an abstention, never companion mirroring, even in link-off mode.
+fn mixed_original_marks(s: &Session, id: PhotoId) -> bool {
+    !s.catalog.companions(s.catalog.shown_for(id)).is_empty() && crate::cull_run::mixed_file_marks(&s.catalog, id.0)
+}
+
+/// Score first, then abstain rather than treating an unflagged file in a
+/// mixed exposure as permission to change the exposure's human decisions.
+fn assisted_flag(s: &Session, id: PhotoId, sharpness: f32, best: bool, reject_below: Option<f32>, pick_best: bool) -> (Option<Flag>, bool) {
+    if !s.catalog.photo(id).is_some_and(|p| p.flag == Flag::None) {
+        return (None, false);
+    }
+    let proposed = if reject_below.is_some_and(|t| sharpness < t) {
+        Some(Flag::Reject)
+    } else if pick_best && best {
+        Some(Flag::Pick)
+    } else {
+        None
+    };
+    if proposed.is_some() && mixed_original_marks(s, id) { (None, true) } else { (proposed, false) }
+}
+
 fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<PhotoId> = if p.get("ids").is_some() || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
     // a photo listed twice is one photo, not a burst of two look-alikes (first occurrence kept)
@@ -129,7 +152,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut ops = Vec::new();
-    let (mut rejected, mut picked) = (0, 0);
+    let (mut rejected, mut picked, mut preserved_mixed_flags) = (0, 0, 0);
     let mut out = Vec::new();
     for (i, (id, _, sharp, clip, _)) in rows.iter().enumerate() {
         let analysis = match kept[i] {
@@ -142,15 +165,12 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let (g, is_best) = (analysis.group, analysis.best);
         ops.push(Op::SetAnalysis { id: *id, analysis: Some(analysis) });
-        // a flag that is there is a person's decision, and a score is no reason to undo it
-        if s.catalog.photo(*id).is_some_and(|p| p.flag == Flag::None) {
-            if reject_below.is_some_and(|t| *sharp < t) {
-                ops.push(Op::SetFlag { id: *id, flag: Flag::Reject });
-                rejected += 1;
-            } else if pick_best && is_best {
-                ops.push(Op::SetFlag { id: *id, flag: Flag::Pick });
-                picked += 1;
-            }
+        let (flag, preserved) = assisted_flag(s, *id, *sharp, is_best, reject_below, pick_best);
+        preserved_mixed_flags += usize::from(preserved);
+        if let Some(flag) = flag {
+            rejected += usize::from(flag == Flag::Reject);
+            picked += usize::from(flag == Flag::Pick);
+            ops.push(Op::SetFlag { id: *id, flag });
         }
         out.push(json!({"id": id.0, "sharpness": (sharp * 10.0).round() / 10.0, "clipped": clip, "group": g, "best": is_best, "byHand": kept[i].is_some()}));
     }
@@ -208,7 +228,12 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         keep_active_shown(s);
     }
     let kept = kept.iter().filter(|k| k.is_some()).count();
-    Ok(json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed}))
+    let mut result =
+        json!({"photos": out, "groups": best.len(), "kept": kept, "stacks": stacks, "rejected": rejected, "picked": picked, "failed": failed});
+    if preserved_mixed_flags > 0 {
+        result["preservedMixedFlags"] = json!(preserved_mixed_flags);
+    }
+    Ok(result)
 }
 
 /// A photo now hidden inside a collapsed stack must not stay the active one: its stack's top
@@ -226,6 +251,48 @@ fn keep_active_shown(s: &mut Session) {
             s.selection.ids.push(top);
         }
         s.selection.active = Some(top);
+    }
+}
+
+/// Preserve the legacy ordinary transfer, but treat a mixed endpoint as
+/// an abstention across this entire structural transaction.
+fn append_burst_flag_transfers(
+    s: &Session,
+    old: &std::collections::BTreeMap<u32, Vec<PhotoId>>,
+    new: &std::collections::BTreeMap<u32, Vec<PhotoId>>,
+    placed: &std::collections::HashMap<PhotoId, (Option<u32>, u32, bool)>,
+    remains: impl Fn(u32, &Vec<PhotoId>) -> bool,
+    ops: &mut Vec<Op>,
+) -> usize {
+    use std::collections::BTreeMap;
+    // the Pick culling gave a burst's pick goes to its new pick
+    let is_pick = |id: PhotoId| placed.get(&id).is_some_and(|p| p.2);
+    let flag = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| p.flag).unwrap_or_default();
+    let mut flags: BTreeMap<PhotoId, Flag> = BTreeMap::new();
+    let mut mixed_transfer = false;
+    for (g, before) in old {
+        let Some(old_pick) = before.iter().copied().find(|m| s.catalog.photo(*m).and_then(|p| p.analysis).is_some_and(|a| a.best)) else { continue };
+        let new_pick = new.get(g).filter(|m| remains(*g, m)).and_then(|m| m.first()).copied();
+        if flag(s, old_pick) != Flag::Pick || new_pick == Some(old_pick) {
+            continue;
+        }
+        mixed_transfer |= mixed_original_marks(s, old_pick) || new_pick.is_some_and(|id| mixed_original_marks(s, id));
+        if !is_pick(old_pick) {
+            flags.insert(old_pick, Flag::None);
+        }
+        // the new pick was chosen by hand: it takes the Pick even over a Reject
+        if let Some(n) = new_pick {
+            flags.insert(n, Flag::Pick);
+        }
+    }
+    // Transfers can share old/new picks across touched bursts. When any
+    // endpoint is mixed, abstain from all flag transfers in this structural
+    // transaction, not just one leg. Ranking and stack order still change.
+    if mixed_transfer {
+        flags.iter().filter(|(id, proposed)| flag(s, **id) != **proposed).count()
+    } else {
+        ops.extend(flags.into_iter().map(|(id, flag)| Op::SetFlag { id, flag }));
+        0
     }
 }
 
@@ -323,25 +390,7 @@ fn move_to_burst(s: &mut Session, p: &Value) -> Result<Value> {
     if ops.is_empty() {
         return Ok(report(false));
     }
-    // the Pick culling gave a burst's pick goes to its new pick
-    let is_pick = |id: PhotoId| placed.get(&id).is_some_and(|p| p.2);
-    let flag = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| p.flag).unwrap_or_default();
-    let mut flags: BTreeMap<PhotoId, Flag> = BTreeMap::new();
-    for (g, before) in &old {
-        let Some(old_pick) = before.iter().copied().find(|m| s.catalog.photo(*m).and_then(|p| p.analysis).is_some_and(|a| a.best)) else { continue };
-        let new_pick = new.get(g).filter(|m| remains(*g, m)).and_then(|m| m.first()).copied();
-        if flag(s, old_pick) != Flag::Pick || new_pick == Some(old_pick) {
-            continue;
-        }
-        if !is_pick(old_pick) {
-            flags.insert(old_pick, Flag::None);
-        }
-        // the new pick was chosen by hand: it takes the Pick even over a Reject
-        if let Some(n) = new_pick {
-            flags.insert(n, Flag::Pick);
-        }
-    }
-    ops.extend(flags.into_iter().map(|(id, flag)| Op::SetFlag { id, flag }));
+    let preserved_mixed_flags = append_burst_flag_transfers(s, &old, &new, &placed, remains, &mut ops);
     // a stacked burst (a stack of exactly its photos, as culling stacks them) follows it: its stack
     // shrinks, grows or goes, in the burst's order. Shrinking first: a photo is in one stack at a time.
     let (mut shrink, mut grow) = (Vec::new(), Vec::new());
@@ -388,7 +437,11 @@ fn move_to_burst(s: &mut Session, p: &Value) -> Result<Value> {
     if restacked {
         keep_active_shown(s);
     }
-    Ok(report(true))
+    let mut result = report(true);
+    if preserved_mixed_flags > 0 {
+        result["preservedMixedFlags"] = json!(preserved_mixed_flags);
+    }
+    Ok(result)
 }
 
 /// `burstGap` (seconds, 0..=a day) and `similarity` (0..=1) of `photo.analyze`, refused before
@@ -414,7 +467,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Similar Photos",
             ["Photo"],
             None,
-            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)} — photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}]}. In the app the photos are read on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
+            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)} — photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}], coverage: {scope: library, unit: catalogItem, eligible, compared, unavailable}} (counts are catalog items, not unique content reads or matches; unreadable/unmeasured items are unavailable, not nonmatches). In the app the photos are read on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
             super::similar::no_search_running,
             super::similar::run
         ),
@@ -423,7 +476,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100 (off), pickBest?: bool (false), stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each. No flag is written unless `rejectBelow` (flags blurry photos as rejects) or `pickBest` (picks each group's best) asks for it, and never over a flag that is there; with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
+            "{ids?, rejectBelow?: sharpness 0..100 (off), pickBest?: bool (false), stackGroups?: bool (false), burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), resetBursts?: bool (false)} — score the selected photos (else all in view) for focus (0..100) and clipping, group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each. No flag is written unless `rejectBelow` (flags blurry photos as rejects) or `pickBest` (picks each group's best) asks for it, and never over a flag that is there or on a mixed-original exposure; with `stackGroups`, stack each burst collapsed with its sharpest photo on top (photos already in a stack stay put: the rest of a burst is stacked when two or more remain). Photos whose burst was arranged by hand (`photo.moveToBurst`) keep their burst, place and pick and are only scored again, unless `resetBursts`; one undo step → {photos: [{id, sharpness, clipped, group, best, byHand}], groups, kept, stacks, rejected, picked, failed}",
             always,
             analyze
         ),
@@ -432,7 +485,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Burst",
             [],
             None,
-            "{ids?, burst?: number | \"new\" | null (default: the first photo's burst), index?: place (0 = the pick; default last)} — arrange Assisted Culling's bursts by hand (Window → Bursts): the photos go into that burst at `index`, into a new burst, or (null) out of every burst; reordering within a burst is the same call. A burst left with one photo is no burst. The pick follows the first place: Best of Similar Shots, the Pick flag culling gave the old pick, and the top of the burst's stack. Every burst touched is kept as arranged when culling runs again (`photo.analyze` `resetBursts` forgets it). Photos must have been culled; one undo step → {burst, photos, pick, changed}",
+            "{ids?, burst?: number | \"new\" | null (default: the first photo's burst), index?: place (0 = the pick; default last)} — arrange Assisted Culling's bursts by hand (Window → Bursts): the photos go into that burst at `index`, into a new burst, or (null) out of every burst; reordering within a burst is the same call. A burst left with one photo is no burst. The pick follows the first place: Best of Similar Shots, the Pick flag culling gave the old pick (unless a transfer touches mixed original decisions), and the top of the burst's stack. Every burst touched is kept as arranged when culling runs again (`photo.analyze` `resetBursts` forgets it). Photos must have been culled; one undo step → {burst, photos, pick, changed}",
             always,
             move_to_burst
         ),

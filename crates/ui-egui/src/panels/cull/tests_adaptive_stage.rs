@@ -683,21 +683,58 @@ fn grouped_worktable_mixed_pair_is_one_sibling_and_retains_exact_file_inspection
     assert_eq!(marks(&h), physical);
 }
 
-/// A wide row of nine siblings fits without scrolling. Narrowing the
+#[test]
+fn complete_manual_stack_fits_nine_actual_compact_siblings_without_duplicate_scope() {
+    let lib = SyntheticLibrary::with_dimensions("worktable-nine-compact", 9, [960, 640]);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    go(&mut h, ids[0]);
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let selection = h.app.session.selection.clone();
+    assert_eq!(snapshot(&h).why, super::Why::ByHand);
+    assert_eq!(snapshot(&h).pos.stops, 1);
+    assert_whole_horizontal_siblings(&h, &ids, 0);
+    let text = h.painted_text();
+    assert_eq!(text.iter().filter(|v| v.as_str() == "9 shown · 0 hidden").count(), 1, "the visible header owns the sole scope count");
+    assert!(!text.iter().any(|v| v.contains("Scroll for all")), "an entirely visible row does not need a scroll instruction");
+    let first = real_worktable_hit(&h, &format!("cull:frame:{}", ids[0].0));
+    let last = real_worktable_hit(&h, &format!("cull:frame:{}", ids[8].0));
+    assert!((last.right() - first.left() - 850.0).abs() <= 2.0, "nine full native hit targets");
+    assert!((first.height() - 56.0).abs() <= 2.0, "no scrollbar height consumed");
+    ask(&mut h, "ui.clickWidget", json!({"id":format!("cull:frame:{}",ids[8].0)}));
+    assert_eq!(snapshot(&h).target.photo, ids[8].0);
+    assert_whole_horizontal_siblings(&h, &ids, 0);
+    key(&mut h, "Up");
+    assert_eq!(snapshot(&h).target.photo, ids[7].0);
+    assert_eq!(marks(&h), physical);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+/// A wide row of ten siblings fits without scrolling. Narrowing the
 /// viewport must find the already selected last photo, not leave it outside
 /// the filmstrip merely because the actual decision target did not change.
 /// A deliberate wheel move remains owned by the user until a real scope or
 /// selection change invalidates the old viewport.
 #[test]
 fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
-    let lib = SyntheticLibrary::with_dimensions("worktable-long-anchor", 9, [960, 640]);
+    let lib = SyntheticLibrary::with_dimensions("worktable-long-anchor", 10, [960, 640]);
     let mut app = lib.app();
     app.ui.settings.gpu = false;
     let mut ids = app.session.visible_cloned();
     ids.sort_unstable();
     app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
     app.run("photo.flag", json!({"id":ids[0],"flag":"pick"})).unwrap();
-    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     h.view.ctx.enable_accesskit();
     h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
@@ -713,7 +750,7 @@ fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
     real_worktable_hit(&h, &first_hit);
     real_worktable_hit(&h, &last_hit);
 
-    h.size = egui::vec2(1025.0, 700.0);
+    h.size = egui::vec2(900.0, 700.0);
     assert!(h.settle(WAIT));
     real_worktable_hit(&h, &last_hit);
     assert_eq!(snapshot(&h).target, target, "resize must not change the selected photograph");
@@ -1139,4 +1176,66 @@ fn compare_five_and_six_landscape_frames_use_three_columns_without_changing_revi
         assert_eq!(h.app.session.selection, selection);
         assert_eq!(marks(&h), physical);
     }
+}
+
+/// The contact-sheet comparison should be a photographic surface, not a
+/// permanent technical inspector. The actual model evidence remains a
+/// reversible direct action, and an explicit disclosure survives mode changes.
+#[test]
+fn multi_compare_starts_photo_first_and_reads_are_a_real_optional_toggle() {
+    let lib = SyntheticLibrary::with_dimensions("compare-photo-first", 6, [960, 640]);
+    let mut app = lib.on_disk_app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids,"name":"Authored six-frame contact comparison"})).unwrap();
+    key(&mut h, "Enter");
+    let target = snapshot(&h).target;
+    let partition = frozen_partition(&h);
+    let physical = marks(&h);
+    let selection = h.app.session.selection.clone();
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    assert!(!h.app.cull_view.reads, "default comparison should not reserve space for a technical inspector");
+    let order = snapshot(&h).frames.iter().map(|f| PhotoId(f.id)).collect::<Vec<_>>();
+    assert_eq!(order.len(), 6);
+    let image_area = |h: &mut Headless| {
+        assert!(h.step_until(WAIT, |h| order.iter().all(|id| crate::control::widget_rect(&h.app, &format!("cull:multi-image:{}", id.0)).is_some())));
+        order.iter().map(|id| rect(h, &format!("cull:multi-image:{}", id.0)).area()).sum::<f32>()
+    };
+    for size in [[1025.0, 800.0], [1280.0, 800.0]] {
+        h.size = egui::vec2(size[0], size[1]);
+        h.step();
+        let large = image_area(&mut h);
+        let toggle = rect(&h, "cull:reads-toggle");
+        let hit = crate::control::widget_hit(&h.app, "cull:reads-toggle").expect("direct technical evidence disclosure");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), toggle.center()));
+        assert!(toggle.right() < rect(&h, "cull:undo").left() && toggle.top() >= rect(&h, "cull:keep").top() - 2.0, "{size:?}: no action overlap");
+        assert!(access_contains(&h, "Technical reads"));
+        ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+        assert!(h.app.cull_view.reads);
+        let small = image_area(&mut h);
+        assert!(large > small * 1.5, "{size:?}: actual six-photo area {large:.0} versus inspector-open {small:.0}");
+        key(&mut h, "/");
+        assert!(!h.app.cull_view.reads);
+        assert!(image_area(&mut h) > small * 1.5);
+        assert_eq!(snapshot(&h).target, target);
+        assert_eq!(frozen_partition(&h), partition);
+        assert_eq!(marks(&h), physical);
+        assert_eq!(h.app.session.selection, selection);
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    assert!(h.app.cull_view.reads);
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert!(h.app.cull_view.reads, "explicit reads choice persists on the stage");
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    assert!(h.app.cull_view.reads, "explicit reads choice persists when returning to Compare");
+    assert_eq!(snapshot(&h).target, target);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(marks(&h), physical);
+    assert_eq!(h.app.session.selection, selection);
 }

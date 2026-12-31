@@ -364,8 +364,12 @@ fn drop_on(app: &mut LightcraftApp, ui: &mut egui::Ui, shown: &Shown, ids: &[Pho
     }
     super::grid::drag_hint(ui.ctx(), crate::i18n::tr(hint).into());
     if released {
-        if let Err(e) = app.run("photo.moveToBurst", params) {
-            app.toast(ui.ctx(), e);
+        match app.run("photo.moveToBurst", params) {
+            Ok(result) if result["preservedMixedFlags"].as_u64().is_some_and(|n| n > 0) => {
+                app.toast(ui.ctx(), crate::i18n::tr("Burst order changed. Original flags kept."));
+            }
+            Err(e) => app.toast(ui.ctx(), e),
+            _ => {}
         }
         app.ui.dragging_photos = None;
     }
