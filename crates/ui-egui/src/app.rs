@@ -231,6 +231,7 @@ impl LightcraftApp {
             lightroom: None,
             import_shell: crate::import_shell::State::default(),
             shell_nav: crate::shell_nav::State::default(),
+            host_route_mutation_revision: Some(0),
             archive_ui: crate::archive_ui::State::default(),
             search_assist: crate::search_assist::State::default(),
             lightroom_last: None,
@@ -399,6 +400,31 @@ impl LightcraftApp {
             params["id"] = serde_json::json!(member.0);
         }
         params
+    }
+
+    /// Checked diagnostic for migrated local presentation paths only.
+    /// Not a complete route epoch while legacy raw writes remain public.
+    #[cfg(test)]
+    pub(crate) fn host_route_mutation_revision(&self) -> Option<u64> {
+        self.host_route_mutation_revision
+    }
+
+    /// A direct local presentation (Map photo, Compare or Survey) keeps
+    /// its task. Leaving Review for a standalone view becomes Library.
+    /// Retire the transient host revision BEFORE changing view/intent,
+    /// including a different view inside the same workstation.
+    pub(crate) fn present_route(&mut self, view: state::ViewMode) {
+        let before = self.ui.workstation();
+        let intent = state::Workstation::ambiguous(view).then_some(match before {
+            state::Workstation::Develop => state::Workstation::Develop,
+            _ => state::Workstation::Library,
+        });
+        if self.ui.view != view || self.ui.workstation_intent != intent {
+            self.host_route_mutation_revision = self.host_route_mutation_revision.and_then(|previous| previous.checked_add(1));
+        }
+        self.ui.view = view;
+        self.ui.workstation_intent = intent;
+        self.ui.note_workstation_change(before);
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
@@ -1847,5 +1873,97 @@ mod runtime_menu_tests {
             assert_eq!(installed.window.chrome, mac.window.chrome);
             assert_eq!(installed.caps, if native_menu { mac.caps } else { mac.caps.difference(Caps::NATIVE_MENU_BAR) });
         }
+    }
+}
+
+#[cfg(test)]
+mod host_route_mutation_tests {
+    use super::*;
+    use crate::state::{RightPanel, ViewMode, Workstation};
+
+    #[test]
+    fn same_workstation_presentation_aba_retires_route_not_parked_layout() {
+        let mut app = LightcraftApp::new(Session::new(), Services::default());
+        app.present_route(ViewMode::PhotoGrid);
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        let initial = app.host_route_mutation_revision().unwrap();
+        let legacy = app.ui.workstation_revision;
+        let dock = app.ui.docking.clone();
+        let right = app.ui.right;
+        app.present_route(ViewMode::Detail);
+        let detail = app.host_route_mutation_revision().unwrap();
+        assert!(detail > initial);
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        assert_eq!(app.ui.workstation_revision, legacy, "legacy counter is intentionally workstation-class only");
+        app.present_route(ViewMode::Detail);
+        assert_eq!(app.host_route_mutation_revision(), Some(detail), "identical effective presentation is not a route mutation");
+        app.present_route(ViewMode::PhotoGrid);
+        assert!(app.host_route_mutation_revision().unwrap() > detail);
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        assert_eq!(app.ui.workstation_revision, legacy);
+        assert_eq!(app.ui.docking, dock);
+        assert_eq!(app.ui.right, right);
+    }
+
+    #[test]
+    fn local_presentation_preserves_develop_intent_and_review_exit_semantics() {
+        let mut app = LightcraftApp::new(Session::new(), Services::default());
+        // Fixture setup only: this first slice has not privatized legacy route fields.
+        app.ui.view = ViewMode::Detail;
+        app.ui.workstation_intent = Some(Workstation::Develop);
+        app.ui.right = RightPanel::Edit;
+        let dock = app.ui.docking.clone();
+        let legacy = app.ui.workstation_revision;
+        app.present_route(ViewMode::Compare);
+        let comparing = app.host_route_mutation_revision().unwrap();
+        assert_eq!(app.ui.workstation(), Workstation::Develop);
+        app.present_route(ViewMode::Detail);
+        assert!(app.host_route_mutation_revision().unwrap() > comparing);
+        assert_eq!(app.ui.workstation(), Workstation::Develop);
+        assert_eq!(app.ui.workstation_revision, legacy);
+        assert_eq!(app.ui.right, RightPanel::Edit);
+        assert_eq!(app.ui.docking, dock);
+        app.present_route(ViewMode::Cull);
+        assert_eq!(app.ui.workstation(), Workstation::Review);
+        app.present_route(ViewMode::Detail);
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        let saved = app.ui.clone();
+        app.present_route(ViewMode::Map);
+        let moved = app.host_route_mutation_revision();
+        app.ui = saved;
+        // The diagnostic belongs to the host, not a saved/restored UiState.
+        // Direct restoration is still an unclosed mutation path; do not
+        // mistake preservation of the counter for observing that write.
+        assert_eq!(app.host_route_mutation_revision(), moved);
+        app.host_route_mutation_revision = Some(u64::MAX);
+        app.present_route(ViewMode::PhotoGrid);
+        assert_eq!(app.host_route_mutation_revision(), None);
+        app.present_route(ViewMode::Detail);
+        assert_eq!(app.host_route_mutation_revision(), None);
+        assert_eq!(app.ui.view, ViewMode::Detail);
+    }
+
+    #[test]
+    fn genuine_compare_entry_uses_local_presentation_transition() {
+        let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+        app.present_route(ViewMode::PhotoGrid);
+        let visible = app.session.visible_cloned();
+        assert!(visible.len() >= 2);
+        let (first, second) = (visible[0], visible[1]);
+        app.session.execute("library.select", &serde_json::json!({"ids":[first,second],"active":first})).unwrap();
+        let before = app.host_route_mutation_revision().unwrap();
+        let source = app.session.source;
+        let filter = app.session.filter.clone();
+        let dock = app.ui.docking.clone();
+        let selected = crate::panels::compare::enter_compare(&mut app).unwrap();
+        assert_eq!((selected["select"].as_u64(), selected["candidate"].as_u64()), (Some(first.0), Some(second.0)));
+        assert!(app.host_route_mutation_revision().unwrap() > before);
+        assert_eq!(app.ui.view, ViewMode::Compare);
+        assert_eq!(app.ui.workstation(), Workstation::Library);
+        assert_eq!(app.session.selection.ids.as_slice(), &[first, second]);
+        assert_eq!(app.session.selection.active, Some(second));
+        assert_eq!(app.session.source, source);
+        assert_eq!(app.session.filter, filter);
+        assert_eq!(app.ui.docking, dock);
     }
 }

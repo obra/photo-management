@@ -619,6 +619,10 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    // Checked diagnostic for migrated host write paths only. Not a complete
+    // scope owner while legacy Session fields and ordinary commands can
+    // still mutate the same view directly; never use this as authority.
+    host_scope_mutation_revision: Option<u64>,
     grouped_relink_plan: Option<cmd::missing::GroupedRelinkPlan>,
     grouped_relink_serial: u64,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
@@ -693,7 +697,7 @@ pub struct Session {
     /// Untagged, Visible on Map): [`Session::visible`] keeps only the photos these rules match.
     /// It is not part of `filter` (never saved, not shown as filter chips, not in smart albums made
     /// from the view); the view that sets it clears it when it is left. Ported from PR #819.
-    pub narrow: Option<lightcraft_catalog::RuleSet>,
+    narrow: Option<lightcraft_catalog::RuleSet>,
     /// The narrowed list, its generation, and what it was narrowed from (base generation, rules).
     narrowed: Arc<[PhotoId]>,
     narrowed_gen: u64,
@@ -1039,6 +1043,79 @@ impl Session {
         self.library_generation
     }
 
+    /// Diagnostic for migrated external host writes and library lifecycle
+    /// only; deliberately NOT a complete view-scope lease or authorization.
+    pub fn host_scope_mutation_revision(&self) -> Option<u64> {
+        self.host_scope_mutation_revision
+    }
+
+    fn note_host_scope_mutation(&mut self) {
+        self.host_scope_mutation_revision = self.host_scope_mutation_revision.and_then(|previous| previous.checked_add(1));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.semantic_withdraw();
+    }
+
+    /// A host restores or prunes an already-owned selection exactly. Do not
+    /// canonicalize, query, relink, or reinterpret its physical IDs.
+    pub fn host_replace_selection(&mut self, selection: Selection) {
+        self.note_host_scope_mutation();
+        self.selection = selection;
+    }
+
+    /// Survey navigation changes only the active photo, not the cohort.
+    pub fn host_set_active(&mut self, active: Option<PhotoId>) {
+        if self.selection.active != active {
+            self.note_host_scope_mutation();
+            self.selection.active = active;
+        }
+    }
+
+    /// A host re-presents an already-running normalized folder. Equal
+    /// browse/source values do not restart the task or retire the revision.
+    pub fn host_browse_folder(&mut self, browse: Browse) {
+        if self.source != LibrarySource::Folder || self.browse.as_ref() != Some(&browse) {
+            self.host_begin_browse_folder(browse);
+        }
+    }
+
+    /// A fresh explicit browse task owns a new presentation even if its
+    /// normalized spelling is unchanged (the worker may resolve it anew).
+    /// Retire before the host stops/replaces or launches any scan; the caller
+    /// keeps its existing active-selection and worker lifecycle.
+    pub fn host_begin_browse_folder(&mut self, browse: Browse) {
+        self.note_host_scope_mutation();
+        self.browse = Some(browse);
+        self.source = LibrarySource::Folder;
+    }
+
+    /// Resolution from the host's existing current scan task. No new scan,
+    /// path lookup, source switch, or active-selection change here.
+    pub fn host_resolve_browse_path(&mut self, path: String) -> bool {
+        if self.browse.as_ref().is_some_and(|b| b.path != path) {
+            self.note_host_scope_mutation();
+            if let Some(browse) = &mut self.browse {
+                browse.path = path;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Borrow the Map's current transient narrowing; the rule cannot be
+    /// replaced or mutated through this reference.
+    pub fn narrow(&self) -> Option<&lightcraft_catalog::RuleSet> {
+        self.narrow.as_ref()
+    }
+
+    /// Map-only narrowing is separate from the user's own Library filter.
+    /// An ordinary repaint with unchanged rules does not retire a revision.
+    pub fn host_set_narrow(&mut self, narrow: Option<lightcraft_catalog::RuleSet>) {
+        if self.narrow != narrow {
+            self.note_host_scope_mutation();
+            self.narrow = narrow;
+        }
+    }
+
     pub fn face_mutation_lease(&self) -> FaceMutationLease {
         FaceMutationLease { identity: self.library_identity.clone(), generation: self.library_generation }
     }
@@ -1051,6 +1128,7 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            host_scope_mutation_revision: Some(0),
             grouped_relink_plan: None,
             grouped_relink_serial: 0,
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
@@ -4573,4 +4651,116 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
             close(t.map(tx, ty, 1.0, 1.0), to.map(rx, ry, 1.0, 1.0))
         })
     })
+}
+
+#[cfg(test)]
+mod host_scope_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn host_active_only_aba_and_saved_selection_restore_retire_previous_revision() {
+        let mut s = Session::new();
+        let a = Selection::new(vec![PhotoId(1), PhotoId(2)], Some(PhotoId(1)));
+        s.host_replace_selection(a.clone());
+        let first = s.host_scope_mutation_revision().unwrap();
+        s.host_set_active(Some(PhotoId(2)));
+        let middle = s.host_scope_mutation_revision().unwrap();
+        assert!(middle > first);
+        assert_eq!(s.selection.ids, a.ids);
+        assert_eq!(s.selection.active, Some(PhotoId(2)));
+        s.host_set_active(Some(PhotoId(1)));
+        let last = s.host_scope_mutation_revision().unwrap();
+        assert!(last > middle);
+        assert_eq!(s.selection, a);
+        s.host_set_active(Some(PhotoId(1)));
+        assert_eq!(s.host_scope_mutation_revision(), Some(last), "no active change");
+        // A saved selection clone can restore a prior selection generation.
+        // The host write itself must retire its former revision nonetheless.
+        s.host_replace_selection(Selection::single(PhotoId(3)));
+        let before_restore = s.host_scope_mutation_revision().unwrap();
+        s.host_replace_selection(a.clone());
+        assert_eq!(s.selection, a);
+        assert_eq!(s.selection.ids.generation(), a.ids.generation());
+        assert!(s.host_scope_mutation_revision().unwrap() > before_restore);
+    }
+
+    #[test]
+    fn host_browse_and_narrow_aba_preserve_noop_frame_semantics() {
+        let mut s = Session::new();
+        let a = Browse { path: "/first".into(), subfolders: true };
+        let b = Browse { path: "/second".into(), subfolders: false };
+        s.host_browse_folder(a.clone());
+        let first = s.host_scope_mutation_revision().unwrap();
+        s.host_browse_folder(a.clone());
+        assert_eq!(s.host_scope_mutation_revision(), Some(first), "already reading this folder");
+        s.host_browse_folder(b);
+        let middle = s.host_scope_mutation_revision().unwrap();
+        s.host_browse_folder(a.clone());
+        assert!(s.host_scope_mutation_revision().unwrap() > middle);
+        assert_eq!(s.source, LibrarySource::Folder);
+        assert_eq!(s.browse, Some(a));
+        let before_resolve = s.host_scope_mutation_revision().unwrap();
+        assert!(s.host_resolve_browse_path("/canonical".into()));
+        assert_eq!(s.browse.as_ref().unwrap().path, "/canonical");
+        assert!(s.host_scope_mutation_revision().unwrap() > before_resolve);
+        let after_resolve = s.host_scope_mutation_revision().unwrap();
+        assert!(!s.host_resolve_browse_path("/canonical".into()));
+        assert_eq!(s.host_scope_mutation_revision(), Some(after_resolve));
+        let rules = lightcraft_catalog::RuleSet { mode: lightcraft_catalog::Match::All, rules: vec![] };
+        s.host_set_narrow(Some(rules.clone()));
+        let narrowed = s.host_scope_mutation_revision().unwrap();
+        s.host_set_narrow(Some(rules));
+        assert_eq!(s.host_scope_mutation_revision(), Some(narrowed), "quiet map repaint");
+        s.host_set_narrow(None);
+        assert!(s.host_scope_mutation_revision().unwrap() > narrowed);
+        assert!(s.narrow.is_none());
+        assert_eq!(s.filter, Filter::default());
+    }
+
+    #[test]
+    fn explicit_fresh_browse_same_spelling_retires_once_but_duplicate_follow_is_quiet() {
+        let mut s = Session::new();
+        let a = Browse { path: "/same-normalized-folder".into(), subfolders: true };
+        s.host_replace_selection(Selection::single(PhotoId(7)));
+        let selection = s.selection.clone();
+        let before = s.host_scope_mutation_revision().unwrap();
+        s.host_begin_browse_folder(a.clone());
+        assert_eq!(s.host_scope_mutation_revision(), Some(before + 1));
+        s.host_browse_folder(a.clone());
+        assert_eq!(s.host_scope_mutation_revision(), Some(before + 1), "equivalent already-running browse is quiet");
+        s.host_begin_browse_folder(a.clone());
+        assert_eq!(s.host_scope_mutation_revision(), Some(before + 2), "fresh explicit task has the same spelling, not the same presentation");
+        assert_eq!(s.source, LibrarySource::Folder);
+        assert_eq!(s.browse, Some(a));
+        assert_eq!(s.filter, Filter::default());
+        assert_eq!(s.selection, selection);
+        assert_eq!(s.selection.ids.generation(), selection.ids.generation());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_scope_revision_exhaustion_and_library_lifecycle_never_reuse_revision() {
+        let dir = crate::tests::TestDir::new("host-scope-library");
+        let library = dir.join("library");
+        let mut s = Session::new().with_fs();
+        let before = s.host_scope_mutation_revision().unwrap();
+        s.open_library(&library, false).unwrap();
+        let opened = s.host_scope_mutation_revision().unwrap();
+        assert!(opened > before);
+        let identity = s.library_identity.clone();
+        s.close_library().unwrap();
+        let closed = s.host_scope_mutation_revision().unwrap();
+        assert!(closed > opened);
+        s.open_library(&library, false).unwrap();
+        assert!(s.host_scope_mutation_revision().unwrap() > closed);
+        assert!(!Arc::ptr_eq(&identity, &s.library_identity));
+        s.host_scope_mutation_revision = Some(u64::MAX);
+        s.host_set_active(Some(PhotoId(1)));
+        assert_eq!(s.host_scope_mutation_revision(), None);
+        s.host_set_active(Some(PhotoId(2)));
+        assert_eq!(s.host_scope_mutation_revision(), None);
+        assert_eq!(s.selection.active, Some(PhotoId(2)), "diagnostic exhaustion does not suppress ordinary UI");
+        s.close_library().unwrap();
+        assert_eq!(s.host_scope_mutation_revision(), None);
+    }
 }

@@ -1580,8 +1580,10 @@ impl Session {
         };
         let sidecar_notice = self.finish_sidecar_retries()?;
         let ReadLibrary { dir, mut files, on_disk, mut journal, mut catalog, report } = prepare(self)?;
-        // Only now is the switch certain. Stop old view writes before saving
-        // the size hint, while it still belongs to the old library.
+        // Only now is the switch certain. Retire scope before touching the old
+        // library's view writes/cache or worker state, not only before replacing
+        // the catalog. Stop old view writes before saving their size hint.
+        self.note_host_scope_mutation();
         self.trash_library = Arc::default();
         self.release_preview_budget(true);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2145,8 +2147,7 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.semantic_withdraw();
+        self.note_host_scope_mutation();
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         self.closing_snapshot()?;
@@ -2785,6 +2786,30 @@ mod resolve_tests {
         assert!(s.library.as_ref().is_some_and(|l| l.dir == a));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_prepared_adoption_keeps_old_library_and_diagnostic_revision() {
+        let dir = crate::tests::TestDir::new("failed-host-adopt");
+        let old = dir.join("old");
+        let mut s = Session::new().with_fs();
+        s.open_library(&old, false).unwrap();
+        let identity = s.library_identity.clone();
+        let generation = s.library_generation();
+        let revision = s.host_scope_mutation_revision();
+        let selection = s.selection.clone();
+        let result = s.adopt_prepared_with_maintenance(false, &mut None, None, false, |s| {
+            assert_eq!(s.host_scope_mutation_revision(), revision, "no adoption before preparation accepts");
+            assert!(std::sync::Arc::ptr_eq(&identity, &s.library_identity));
+            Err(EngineError::Other("authored prepare refusal".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(s.host_scope_mutation_revision(), revision);
+        assert!(std::sync::Arc::ptr_eq(&identity, &s.library_identity));
+        assert_eq!(s.library_generation(), generation);
+        assert_eq!(s.selection, selection);
+        assert!(s.library.as_ref().is_some_and(|lib| same_dir(&lib.dir, &old)));
     }
 
     #[test]

@@ -1005,7 +1005,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     // locations hold or the location filter's narrowing change (not when a folder is opened or closed)
     let revision = app.session.map.locations.membership_revision();
     // while the location filter narrows the photos in view, only the ones it leaves (the selection follows it)
-    let narrowed = app.session.narrow.is_some().then(|| app.session.visible_shared());
+    let narrowed = app.session.narrow().is_some().then(|| app.session.visible_shared());
     let key = (revision, narrowed.as_ref().map_or(0, |(g, _)| *g));
     let locations = app.session.map.locations.list().to_vec();
     let folders = app.session.map.locations.folders().to_vec();
@@ -1246,7 +1246,7 @@ fn select_inside(app: &mut LightcraftApp, command: &str, id: u64, add: bool) -> 
     let found = app.session.execute(command, &json!({"id": id, "inView": true})).map_err(|e| e.to_string())?;
     let mut inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     // while the location filter narrows the photos in view, only the ones it leaves: the selection follows it
-    if app.session.narrow.is_some() {
+    if app.session.narrow().is_some() {
         let (_, shown) = app.session.visible_shared();
         let shown: HashSet<u64> = shown.iter().map(|p| p.0).collect();
         inside.retain(|id| shown.contains(id));

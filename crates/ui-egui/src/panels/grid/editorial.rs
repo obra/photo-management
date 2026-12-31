@@ -119,7 +119,7 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     }
     craft::ui::contract::tooltip::attach(&count, &count_tip.into());
     if controls && host::live(ui) && !ui.ctx().will_discard() && contact_sheet::unobstructed(app) {
-        let filtered = app.session.filter != Default::default() || app.session.narrow.is_some();
+        let filtered = app.session.filter != Default::default() || app.session.narrow().is_some();
         let scope_label = if filtered { "Filtered photos" } else { "All photographs" };
         let mut scope_ui = ui.new_child(egui::UiBuilder::new().id_salt("library-scope").max_rect(scope));
         // Keep the real native button response and its existing popup; the
@@ -163,7 +163,7 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
 fn header_button(app: &LightcraftApp, ui: &mut egui::Ui, rect: Rect, id: &str, label: &str, icon: Icon) -> host::HostOutput {
     let translated = crate::i18n::tr(label);
     let compact_filter = id == "grid:filters" && rect.width() <= 36.0;
-    let filtering = compact_filter && (app.ui.filter_bar || app.session.filter != Default::default() || app.session.narrow.is_some());
+    let filtering = compact_filter && (app.ui.filter_bar || app.session.filter != Default::default() || app.session.narrow().is_some());
     let response = host::target(
         ui,
         ("library-header", app.session.library_generation(), app.ui.workstation_revision, id),

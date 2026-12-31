@@ -1034,6 +1034,48 @@ fn return_on_a_focused_single_pin_opens_its_loupe() {
     frames(&mut h, 6);
     assert!(h.painted_text().iter().any(|text| text == "Open in Detail"), "the loupe is drawn");
     assert!(widget(&h, "map:hoverThumb").is_none(), "its card gave way");
+
+    // Park an actual Edit panel in the Library task and click the real Map
+    // loupe button, locating its painted label rather than faking a route.
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    frames(&mut h, 2);
+    let selection = h.app.session.selection.clone();
+    assert_eq!(selection.active, Some(PhotoId(ids[5])));
+    assert_eq!(selection.ids.as_slice(), &[PhotoId(ids[5])]);
+    let source = h.app.session.source;
+    let filter = h.app.session.filter.clone();
+    let sort = h.app.session.sort;
+    let dock = h.app.ui.docking.clone();
+    let right = h.app.ui.right;
+    assert_eq!(right, crate::state::RightPanel::Edit);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    let legacy = h.app.ui.workstation_revision;
+    let route_before = h.app.host_route_mutation_revision().unwrap();
+    let buttons: Vec<_> = h
+        .view
+        .painted_shapes()
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Open in Detail" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), 1, "one real named loupe action");
+    press(&mut h, buttons[0], true);
+    press(&mut h, buttons[0], false);
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert_eq!(h.app.ui.workstation(), crate::state::Workstation::Library);
+    assert_eq!(h.app.ui.workstation_intent, Some(crate::state::Workstation::Library));
+    assert_eq!(h.app.ui.workstation_revision, legacy);
+    assert!(h.app.host_route_mutation_revision().unwrap() > route_before, "actual pointer route retired before transition");
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.session.sort, sort);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.selection.ids.generation(), selection.ids.generation());
+    assert_eq!(h.app.ui.docking, dock);
+    assert_eq!(h.app.ui.right, right);
 }
 
 /// `map.hoverCard` checks every parameter before it changes anything.

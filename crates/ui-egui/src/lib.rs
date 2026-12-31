@@ -470,6 +470,10 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     pub(crate) import_shell: import_shell::State,
     pub(crate) shell_nav: shell_nav::State,
+    // Separate non-persisted diagnostic for the migrated direct local
+    // presentation paths. Legacy command/raw state writes remain unclosed;
+    // this must not grant a route lease or marking/search authority.
+    host_route_mutation_revision: Option<u64>,
     pub(crate) archive_ui: archive_ui::State,
     pub(crate) search_assist: search_assist::State,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.

@@ -296,10 +296,13 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
 /// with them.
 pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
-    let sel = &mut app.session.selection;
+    let mut sel = app.session.selection.clone();
     sel.ids.retain(|id| visible.contains(id));
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
+    }
+    if sel != app.session.selection {
+        app.session.host_replace_selection(sel);
     }
 }
 

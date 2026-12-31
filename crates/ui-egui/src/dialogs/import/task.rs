@@ -422,6 +422,13 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
     Ok(json!({"importing": total}))
 }
 
+/// Preserve the exact saved selection across background import batches.
+fn restore_import_selection(app: &mut LightcraftApp, task: &ImportTask) {
+    if let Some(sel) = &task.keep_selection {
+        app.session.host_replace_selection(sel.clone());
+    }
+}
+
 /// Advance the import in progress (called every frame): start its worker, then add the batches it
 /// has readied to the catalog.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
@@ -478,9 +485,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     for prepared in batches.into_iter().flatten() {
         commit_batch(app, &mut task, prepared);
         // arriving photos don't take over the selection
-        if let Some(sel) = &task.keep_selection {
-            app.session.selection = sel.clone();
-        }
+        restore_import_selection(app, &task);
         // a Local folder still on screen: its first photo becomes active once there is one (#1447)
         if task.browse && app.session.source == lightcraft_engine::LibrarySource::Folder {
             app.session.keep_active_in_view();
@@ -953,6 +958,27 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
 #[cfg(test)]
 mod kept_profile_tests {
     use super::*;
+
+    #[test]
+    fn saved_import_selection_restore_keeps_exact_ids_active_and_retires_host_revision() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut task = ImportTask::new(Vec::new(), json!({"mode":"add"}), 0, false);
+        let saved = lightcraft_engine::Selection::new(
+            vec![lightcraft_catalog::PhotoId(7), lightcraft_catalog::PhotoId(9)],
+            Some(lightcraft_catalog::PhotoId(9)),
+        );
+        app.session.host_replace_selection(saved.clone());
+        let before = app.session.host_scope_mutation_revision().unwrap();
+        restore_import_selection(&mut app, &task);
+        assert_eq!(app.session.host_scope_mutation_revision(), Some(before));
+        task.keep_selection = Some(saved.clone());
+        app.session.host_replace_selection(lightcraft_engine::Selection::single(lightcraft_catalog::PhotoId(10)));
+        let changed = app.session.host_scope_mutation_revision().unwrap();
+        restore_import_selection(&mut app, &task);
+        assert_eq!(app.session.selection, saved);
+        assert_eq!(app.session.selection.ids.generation(), saved.ids.generation());
+        assert!(app.session.host_scope_mutation_revision().unwrap() > changed);
+    }
 
     /// An Auto Import whose photos kept their own profile says so also when it has XMP warnings to show. Before, the
     /// warnings-only toast left the count out, so those photos were passed over.

@@ -495,7 +495,7 @@ fn source_account_key(s: &lightcraft_engine::Session, now: &str) -> String {
         s.catalog.look_hash_revision(),
         s.source,
         s.filter,
-        s.narrow,
+        s.narrow(),
         s.browse,
         s.library_folder,
         minute
@@ -549,7 +549,7 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     let cat = s.catalog.clone(); // COW photo map in the integrated query branch
-    let (source, filter, narrow, browse, folder) = (s.source, s.filter.clone(), s.narrow.clone(), s.browse.clone(), s.library_folder.clone());
+    let (source, filter, narrow, browse, folder) = (s.source, s.filter.clone(), s.narrow().cloned(), s.browse.clone(), s.library_folder.clone());
     let now = captured_now;
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
@@ -558,7 +558,7 @@ fn account(app: &mut LightcraftApp, ctx: &egui::Context) {
         detached.catalog = cat;
         detached.source = source;
         detached.filter = filter;
-        detached.narrow = narrow;
+        detached.host_set_narrow(narrow);
         detached.browse = browse;
         detached.library_folder = folder;
         detached.clock = Box::new(move || now.clone());

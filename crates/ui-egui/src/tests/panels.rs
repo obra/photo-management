@@ -2404,7 +2404,7 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     h.app.run("view.map", json!({})).unwrap();
     h.app.run("map.locationFilter", json!({"mode": "tagged"})).unwrap();
     h.step();
-    assert!(h.app.session.narrow.is_some() && !h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
+    assert!(h.app.session.narrow().is_some() && !h.app.session.visible().contains(&a), "the narrowing leaves the stack out");
     let steps = h.app.session.undo.len();
     let e = h.app.run("app.showInFolders", json!({"id": b.0})).unwrap_err();
     assert!(e.contains("Location Filter"), "{e}");
@@ -2416,7 +2416,7 @@ fn show_in_folders_leaves_the_stack_shut_when_the_views_narrowing_hides_its_memb
     assert!(stack.collapsed, "saved stack default remains closed");
     assert_eq!(h.app.session.undo.len(), steps, "no stack step in the history");
     h.step();
-    assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow.is_some(), "the Map view and its filter stay, as the toast says");
+    assert!(h.app.ui.view == crate::state::ViewMode::Map && h.app.session.narrow().is_some(), "the Map view and its filter stay, as the toast says");
     assert!(!h.app.session.visible().contains(&b), "and the photo is still left out");
 }
 
