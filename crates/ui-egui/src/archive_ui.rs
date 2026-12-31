@@ -1411,12 +1411,20 @@ mod native {
     }
 
     fn overview_card<T>(ui: &mut egui::Ui, show: impl FnOnce(&mut egui::Ui) -> T) -> egui::InnerResponse<T> {
+        overview_card_with_vertical_margin(ui, 16, show)
+    }
+
+    fn overview_card_with_vertical_margin<T>(
+        ui: &mut egui::Ui,
+        vertical_margin: i8,
+        show: impl FnOnce(&mut egui::Ui) -> T,
+    ) -> egui::InnerResponse<T> {
         let palette = crate::theme::ShellPalette::current(ui.ctx());
         egui::Frame::NONE
             .fill(archive_card_surface(ui.ctx()))
             .stroke(egui::Stroke::new(1.0, palette.divider))
             .corner_radius(8.0)
-            .inner_margin(egui::Margin::same(16))
+            .inner_margin(egui::Margin::symmetric(16, vertical_margin))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 show(ui)
@@ -1524,16 +1532,29 @@ mod native {
     /// A real status card and its existing navigation-only action. The text
     /// remains full and can wrap, while the 44pt action column hugs the right
     /// edge on a wide page; narrow pages retain both in ordinary flow.
-    fn overview_card_action(ui: &mut egui::Ui, id: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
+    fn overview_card_action(ui: &mut egui::Ui, id: &str, label: &str, compact_unassessed: bool, content: impl FnOnce(&mut egui::Ui)) -> bool {
         let t = crate::theme::Tokens::get(ui.ctx());
         let p = crate::theme::ShellPalette::current(ui.ctx());
         let action_width = (ui.painter().layout_no_wrap(tr(label).to_owned(), t.font(14.0), p.text).size().x + 28.0).max(170.0);
-        let row_height = if archive_reference_spacing(ui) { 78.0 } else { 68.0 };
-        overview_card(ui, |ui| {
+        let horizontal_room = (action_width + 270.0).max(520.0);
+        // Only a genuinely short, unassessed status on a short viewport
+        // can give back its spare vertical room. A measured action column
+        // must still fit inside the actual card margins and border. Do not
+        // compress assessed/partial/stale evidence or the desktop reference.
+        let reference = archive_reference_spacing(ui);
+        let compact = compact_unassessed && !reference && ui.ctx().content_rect().height() <= 760.0 && ui.available_width() - 34.0 >= horizontal_room;
+        let row_height = if compact {
+            44.0
+        } else if reference {
+            78.0
+        } else {
+            68.0
+        };
+        overview_card_with_vertical_margin(ui, if compact { 10 } else { 16 }, |ui| {
             if row_height > 68.0 {
                 ui.set_min_height(66.0);
             }
-            if ui.available_width() >= (action_width + 270.0).max(520.0) {
+            if ui.available_width() >= horizontal_room {
                 ui.horizontal_top(|ui| {
                     let left = (ui.available_width() - action_width - 18.0).max(1.0);
                     ui.allocate_ui_with_layout(egui::vec2(left, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1559,7 +1580,8 @@ mod native {
     }
 
     fn overview_attention(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
-        if overview_card_action(ui, "archive:overviewLocations", "Show locations…", |ui| {
+        let compact_unassessed = facts.roots.is_none() && facts.paths.is_none() && !facts.stale;
+        if overview_card_action(ui, "archive:overviewLocations", "Show locations…", compact_unassessed, |ui| {
             match facts.roots {
                 None => {
                     overview_card_label(ui, tr("Location identity not assessed"));
@@ -1639,7 +1661,8 @@ mod native {
     }
 
     fn overview_files(state: &mut State, ui: &mut egui::Ui, facts: OverviewFacts) {
-        if overview_card_action(ui, "archive:overviewPaths", "Inspect paths…", |ui| {
+        let compact_unassessed = facts.roots.is_none() && facts.paths.is_none() && !facts.stale;
+        if overview_card_action(ui, "archive:overviewPaths", "Inspect paths…", compact_unassessed, |ui| {
             overview_card_label(ui, tr("File path inspection"));
             if let Some(paths) = facts.paths {
                 overview_coverage(ui, paths);
@@ -2486,6 +2509,8 @@ mod native {
             assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
             assert_eq!(h.app.ui.dialog, Some(Dialog::Archive));
             let return_before = compact_archive_return(&h);
+            assert!(return_before.height() >= 32.0 && return_before.width() >= 32.0, "English Return fits the tiny logical viewport");
+            assert_archive_return_caption(&h);
 
             compact_archive_reveal(&mut h, "archive:drives", true);
             workspace_click(&mut h, "archive:drives");
@@ -2520,6 +2545,7 @@ mod native {
             // Deliberately do not press it: tab navigation must not run cleanup.
             compact_archive_reveal(&mut h, "archive:previewRejected", false);
             assert_eq!(compact_archive_return(&h), return_before, "detail scroll must not move Return");
+            assert_archive_return_caption(&h);
             assert_archive_no_implicit_work(&h);
             workspace_key(&mut h, "P", false);
             workspace_key(&mut h, "X", false);
@@ -2540,6 +2566,236 @@ mod native {
             // permits when a zoomed interface must fit a smaller screen.
             compact_archive_case([400.0, 300.0], 2.0);
             compact_archive_case([600.0, 400.0], 1.5);
+        }
+
+        /// Use the actual inherited scissor at every depth, not just the
+        /// flattened shapes or the layout rectangle of the ScrollArea.
+        fn archive_caption_shape(shape: &egui::Shape, inherited: egui::Rect, caption: &str) -> bool {
+            if !inherited.is_positive() {
+                return false;
+            }
+            match shape {
+                egui::Shape::Text(t) => {
+                    let galley = t.galley.rect.translate(t.pos.to_vec2());
+                    let ink = t.visual_bounding_rect();
+                    t.galley.job.text == caption
+                        && galley.is_positive()
+                        && ink.is_positive()
+                        && inherited.contains_rect(galley)
+                        && inherited.contains_rect(ink)
+                }
+                egui::Shape::Vec(parts) => parts.iter().any(|part| archive_caption_shape(part, inherited, caption)),
+                egui::Shape::PaintChunk(parts) => {
+                    parts.iter().any(|part| archive_caption_shape(&part.shape, inherited.intersect(part.clip_rect), caption))
+                }
+                _ => false,
+            }
+        }
+
+        fn archive_caption_painted(h: &Headless, room: egui::Rect, caption: &str) -> bool {
+            h.view.shapes.iter().any(|part| archive_caption_shape(&part.shape, room.intersect(part.clip_rect), caption))
+        }
+
+        fn assert_archive_return_caption(h: &Headless) {
+            assert_archive_control_caption(h, "button:dialogOk", archive_workspace_rect(h, "dialog:window"));
+        }
+
+        fn assert_archive_control_caption(h: &Headless, id: &str, room: egui::Rect) {
+            let hit = crate::control::widget_hit(&h.app, id).expect("real registered action response");
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+            let node = &tree.update().nodes.iter().find(|(key, _)| *key == hit.id.accesskit_id()).expect("real accessible action").1;
+            let label = node.label().expect("named action");
+            let room = room.intersect(h.view.ctx.content_rect()).intersect(hit.interact_rect).intersect(archive_workspace_rect(h, id));
+            assert!(archive_caption_painted(h, room, label), "full visible action caption {label}: {room:?}");
+        }
+
+        /// The two backup warnings must really be painted inside the first
+        /// compact Overview viewport, not merely queued as clipped shapes.
+        fn assert_archive_caveats_in_view(h: &Headless) {
+            let room = archive_workspace_rect(h, "archive:scrollRoom").intersect(archive_workspace_rect(h, "dialog:body"));
+            let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+            for caption in ["Does not include originals or sidecars.", "A catalog restore point is not an originals backup."] {
+                assert!(archive_caption_painted(h, room, caption), "full visible backup caveat {caption}: {room:?}");
+                assert!(
+                    tree.update().nodes.iter().any(|(_, node)| node.label().or(node.value()) == Some(caption)
+                        && node.bounds().is_some_and(|b| room
+                            .contains_rect(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))),
+                    "visible accessible backup caveat {caption}"
+                );
+            }
+        }
+
+        #[test]
+        fn archive_compact_overview_keeps_backup_caveats_and_real_return_in_view() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-compact-caveats", 3, [640, 480]);
+            let mut h = Headless::new(lib.on_disk_app(), [1025.0, 700.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let before = (h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone());
+            let physical = workspace_physical(&h);
+            let journal = h.app.session.journal.clone();
+            let undo = h.app.session.undo.len();
+            for (theme, width) in [("paper", 1025.0), ("charcoal", 1100.0), ("paper", 1440.0)] {
+                h.size = egui::vec2(width, if width >= 1440.0 { 900.0 } else { 700.0 });
+                h.app.run("view.theme", json!({"theme":theme})).unwrap();
+                assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+                workspace_click(&mut h, "archive:open");
+                assert_archive_foreground(&h, "Library");
+                assert_archive_pinned_sections(&h, Tab::Overview);
+                assert_archive_caveats_in_view(&h);
+                assert_archive_no_implicit_work(&h);
+                let back = compact_archive_return(&h);
+                assert!(back.height() >= 32.0 && back.width() >= 32.0, "real Return target: {back:?}");
+                assert_archive_return_caption(&h);
+                let locations = archive_workspace_rect(&h, "archive:overviewLocations");
+                let paths = archive_workspace_rect(&h, "archive:overviewPaths");
+                assert!(locations.height() >= 44.0 && paths.height() >= 44.0 && locations.bottom() < paths.top());
+                if width >= 1440.0 {
+                    assert_wide_archive_reference(&h);
+                }
+                // Backups is only navigation; the return stays pinned.
+                workspace_click(&mut h, "archive:overviewBackups");
+                assert_eq!(h.app.archive_ui.tab, Tab::Backups);
+                assert_eq!(compact_archive_return(&h), back);
+                assert_archive_return_caption(&h);
+                assert_archive_no_implicit_work(&h);
+                workspace_click(&mut h, "archive:overview");
+                assert_archive_caveats_in_view(&h);
+                let hit = crate::control::widget_hit(&h.app, "button:dialogOk").unwrap();
+                let at = egui::pos2(back.center().x, back.top() + 3.0);
+                assert!(hit.interact_rect.contains(at) && crate::control::widget_target_visible(&h.view.ctx, Some(hit), at));
+                if width == 1025.0 {
+                    // Real click near the newly enlarged edge, not just a widget registry rectangle.
+                    h.events.push(egui::Event::PointerMoved(at));
+                    h.step();
+                    backup_pointer(&mut h, at, true);
+                    backup_pointer(&mut h, at, false);
+                    assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+                } else if width == 1100.0 {
+                    click_backup_ax(&mut h, hit.id.accesskit_id());
+                } else {
+                    workspace_key(&mut h, "Escape", false);
+                }
+                assert!(h.app.ui.dialog.is_none());
+                assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.selection.clone()), before);
+                assert_eq!(workspace_physical(&h), physical);
+                assert_eq!(h.app.session.journal, journal);
+                assert_eq!(h.app.session.undo.len(), undo);
+                assert_archive_no_implicit_work(&h);
+            }
+        }
+
+        #[test]
+        fn archive_compact_overview_preserves_partial_evidence_and_narrow_navigation() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-compact-caveat-fallback", 2, [320, 240]);
+            let mut h = Headless::new(lib.on_disk_app(), [1025.0, 700.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("archive.open", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_archive_no_implicit_work(&h);
+            let unknown = archive_workspace_rect(&h, "archive:overviewPaths");
+            let revision = h.app.session.catalog.revision;
+            // Synthetic bounded report, never a new live inventory.
+            h.app.archive_ui.storage = Some(overview_report(
+                json!({"total":{"photos":17,"distinctPaths":10},
+                    "metadataInspection":{"supported":true,"totalPaths":10,"truncated":true,
+                        "observed":{"paths":3,"foundPaths":1,"missingAtRecordedPath":1,"unverifiedRoot":0,"unreadable":1}}}),
+                revision,
+            ));
+            h.step();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let known = archive_workspace_rect(&h, "archive:overviewPaths");
+            assert!(known.top() > unknown.top() + 16.0, "partial report restores the roomy status layout");
+            let text = h.painted_text();
+            assert!(text.iter().any(|s| s.contains("3 / 10 paths inspected")));
+            assert!(text.iter().any(|s| s.contains("Partial inventory")));
+            assert!(text.iter().any(|s| s.contains("Missing at path 1")));
+            assert!(archive_workspace_rect(&h, "archive:overviewCoverage").is_positive());
+            assert!(h.app.archive_ui.job.is_none() && h.app.archive_ui.health.is_none());
+            h.app.archive_ui.storage = None;
+            h.size = egui::vec2(740.0, 700.0);
+            let r = h.request("ui.set", json!({"language":"de"}), ARCHIVE_WORKSPACE_WAIT);
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let back = compact_archive_return(&h);
+            assert_archive_return_caption(&h);
+            for id in ["archive:overviewLocations", "archive:overviewPaths"] {
+                compact_archive_reveal(&mut h, id, false);
+                let room = compact_archive_room(&h, false);
+                let action = archive_workspace_rect(&h, id);
+                assert!(action.height() >= 34.0 && action.height() < 44.0, "stacked narrow action {id}: {action:?}");
+                // Each action is genuinely below its content. Actual scrolling
+                // may move its screen coordinates, so compare separate clips.
+                assert!(room.contains_rect(action));
+                assert_archive_control_caption(&h, id, room);
+                assert_eq!(compact_archive_return(&h), back);
+            }
+            assert_archive_return_caption(&h);
+            workspace_click(&mut h, "archive:overviewPaths");
+            assert_eq!(h.app.archive_ui.tab, Tab::Storage);
+            assert_archive_no_implicit_work(&h);
+            workspace_click(&mut h, "button:dialogOk");
+            assert!(h.app.ui.dialog.is_none());
+        }
+
+        #[test]
+        fn archive_compact_return_retires_held_pointer_and_stale_other_route_ax() {
+            let lib = crate::tests::fixtures::SyntheticLibrary::with_dimensions("archive-compact-return-owner", 2, [320, 240]);
+            let mut h = Headless::new(lib.on_disk_app(), [1025.0, 700.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.run("lens.grid", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            let selection = h.app.session.selection.clone();
+            let physical = workspace_physical(&h);
+            let journal = h.app.session.journal.clone();
+            workspace_click(&mut h, "archive:open");
+            let first = crate::control::widget_hit(&h.app, "button:dialogOk").unwrap();
+            let at = first.interact_rect.center();
+            h.events.push(egui::Event::PointerMoved(at));
+            h.step();
+            backup_pointer(&mut h, at, true);
+            assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+            h.app.run("view.back", json!({})).unwrap();
+            h.step();
+            assert!(h.app.ui.dialog.is_none());
+            // Reopen through the actual command while the old Return press
+            // remains held; release at the same screen point.
+            h.app.run("archive.open", json!({})).unwrap();
+            h.step();
+            backup_pointer(&mut h, at, false);
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.ui.dialog, Some(Dialog::Archive));
+            assert_archive_no_implicit_work(&h);
+            // An obsolete Archive Return AX action cannot dismiss a different
+            // real modal. Same-kind close/reopen AX id ABA remains a separate
+            // explicit baseline witness, not changed by this size-only patch.
+            h.app.run("view.back", json!({})).unwrap();
+            h.step();
+            h.app.run("app.about", json!({})).unwrap();
+            assert!(h.settle(ARCHIVE_WORKSPACE_WAIT));
+            assert_eq!(h.app.ui.dialog, Some(Dialog::About));
+            click_backup_ax(&mut h, first.id.accesskit_id());
+            assert_eq!(h.app.ui.dialog, Some(Dialog::About));
+            workspace_key(&mut h, "Escape", false);
+            assert!(h.app.ui.dialog.is_none());
+            workspace_click(&mut h, "archive:open");
+            let back_id = crate::control::widget_hit(&h.app, "button:dialogOk").unwrap().id;
+            // Native Tab traversal and the existing focused Enter behavior,
+            // not a scripted direct focus injection.
+            for _ in 0..32 {
+                if h.view.ctx.memory(|m| m.focused()) == Some(back_id) {
+                    break;
+                }
+                workspace_key(&mut h, "Tab", false);
+            }
+            assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(back_id));
+            workspace_key(&mut h, "Enter", false);
+            assert!(h.app.ui.dialog.is_none());
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(workspace_physical(&h), physical);
+            assert_eq!(h.app.session.journal, journal);
+            assert_archive_no_implicit_work(&h);
         }
 
         fn overview_root(root: &str, status: &str, paths: u64) -> Value {

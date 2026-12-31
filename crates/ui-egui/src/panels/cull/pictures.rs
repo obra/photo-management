@@ -602,7 +602,7 @@ pub(super) fn ab_keep(app: &mut LightcraftApp, left: bool) {
         return;
     }
     let Some((id, plan)) = super::ab::keep_choice(app, left) else {
-        app.cull_view.message = Some(tr("Wait for the exact comparison picture and group scope").into());
+        app.cull_view.set_unowned_message(Some(tr("Wait for the exact comparison picture and group scope").into()));
         return;
     };
     let p = contextual(

@@ -369,7 +369,17 @@ fn resume_saved_selection(app: &mut LightcraftApp) {
     clear_route_input(app);
     app.cull_view.saved_selection_choice = None;
     app.cull_view.mode = Mode::Stage;
-    app.cull_view.message = None;
+    app.cull_view.set_unowned_message(None);
+}
+
+/// Only this action-local refusal is bound to a presented Review place.
+/// Other messages retain their existing lifetime and replacement policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OriginalChoiceNoticeOwner {
+    target: Target,
+    mode: Mode,
+    workstation: u64,
+    navigation: lightcraft_cull::run::NavigationWitness,
 }
 
 /// View-only state, not part of a library or undo history.
@@ -399,6 +409,7 @@ pub(crate) struct State {
     verdict: Option<Verdict>,
     textures: pictures::Cache,
     message: Option<String>,
+    original_choice_notice_owner: Option<OriginalChoiceNoticeOwner>,
     board: Value,
     board_cursor: (usize, usize),
     board_viewport: board::Viewport,
@@ -407,6 +418,9 @@ pub(crate) struct State {
     busy: bool,
     rail_photo: Option<u64>,
     sibling_anchor: Option<SiblingAnchor>,
+    // One bounded, view-only rejection of a fold that could not actually
+    // paint. Owned by this sitting and its pre-dock viewport geometry.
+    compact_companion_rejected: Option<CompactCompanionContext>,
     recovery: recovery::State,
 }
 impl Default for State {
@@ -437,6 +451,7 @@ impl Default for State {
             verdict: None,
             textures: Default::default(),
             message: None,
+            original_choice_notice_owner: None,
             board: Value::Null,
             board_cursor: (0, 0),
             board_viewport: board::Viewport::default(),
@@ -445,11 +460,23 @@ impl Default for State {
             busy: false,
             rail_photo: None,
             sibling_anchor: None,
+            compact_companion_rejected: None,
             recovery: Default::default(),
         }
     }
 }
 impl State {
+    fn set_unowned_message(&mut self, message: Option<String>) {
+        self.original_choice_notice_owner = None;
+        self.message = message;
+    }
+
+    fn retire_original_choice_notice(&mut self) {
+        if self.original_choice_notice_owner.take().is_some() {
+            self.message = None;
+        }
+    }
+
     fn take_armed_keep(&mut self, target: Target, ready: bool) -> Option<KeepAuthority> {
         if self.armed_keep.is_none() || self.armed_keep != self.displayed_keep {
             self.armed = None;
@@ -649,7 +676,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
     let before = target(app);
     match app.run(id, p) {
         Ok(r) => {
-            app.cull_view.message = None;
+            app.cull_view.set_unowned_message(None);
             if target(app) != before || id == "cull.refreshStacks" {
                 app.cull_view.displayed_ready = false;
                 app.cull_view.displayed = None;
@@ -658,14 +685,14 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
                 app.cull_view.mode = Mode::End;
             }
             if r["moved"] == "edge" {
-                app.cull_view.message = Some(tr("No more photos this way").into());
+                app.cull_view.set_unowned_message(Some(tr("No more photos this way").into()));
             }
             if id == "cull.commit" || id == "cull.keep" {
                 let rejected = r["rejected"].as_array().map_or(0, Vec::len);
                 let also = r["alsoKept"].as_array().map_or(0, Vec::len);
                 let exposures = r["exposures"].as_array().map_or(0, Vec::len);
                 let out = r["leftOut"].as_array().map_or(0, Vec::len);
-                app.cull_view.message = Some(format!(
+                app.cull_view.set_unowned_message(Some(format!(
                     "{} {} · {} {} · {} {} · {} {}",
                     tr("Kept"),
                     1 + exposures,
@@ -675,12 +702,12 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
                     also,
                     tr("Left alone"),
                     out
-                ));
+                )));
             }
             Some(r)
         }
         Err(e) => {
-            app.cull_view.message = Some(e);
+            app.cull_view.set_unowned_message(Some(e));
             None
         }
     }
@@ -714,6 +741,26 @@ pub(crate) fn source_mismatch(app: &LightcraftApp) -> bool {
 fn requires_original_choice(app: &LightcraftApp, key: u64) -> bool {
     app.session.cull_run.as_ref().is_some_and(|run| run.requires_original_choice(&app.session.catalog, key))
 }
+fn original_choice_notice_context(app: &LightcraftApp) -> Option<OriginalChoiceNoticeOwner> {
+    if app.ui.view != ViewMode::Cull || source_mismatch(app) {
+        return None;
+    }
+    Some(OriginalChoiceNoticeOwner {
+        target: target(app)?,
+        mode: app.cull_view.mode,
+        workstation: app.ui.workstation_revision,
+        navigation: app.session.cull_run.as_ref()?.run().navigation_witness()?,
+    })
+}
+
+fn reconcile_original_choice_notice(app: &mut LightcraftApp) {
+    if let Some(owner) = app.cull_view.original_choice_notice_owner.as_ref()
+        && (original_choice_notice_context(app).as_ref() != Some(owner) || !requires_original_choice(app, owner.target.photo))
+    {
+        app.cull_view.retire_original_choice_notice();
+    }
+}
+
 /// In the AB body there is no Stage dock message. One existing toast
 /// explains a blocked gesture there; Stage retains its inline message.
 fn original_choice_refusal(app: &mut LightcraftApp) {
@@ -722,15 +769,22 @@ fn original_choice_refusal(app: &mut LightcraftApp) {
     let message = tr("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.");
     if app.cull_view.mode == Mode::AB {
         app.toast_error_now(message);
+    } else if let Some(owner) = original_choice_notice_context(app) {
+        app.cull_view.set_unowned_message(Some(message.into()));
+        app.cull_view.original_choice_notice_owner = Some(owner);
     } else {
-        app.cull_view.message = Some(message.into());
+        // An exhausted or unavailable live witness cannot own an inline
+        // refusal. Preserve its immediate explanation without leaving
+        // unowned stage-local text behind.
+        app.cull_view.retire_original_choice_notice();
+        app.toast_error_now(message);
     }
 }
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     if source_mismatch(app) {
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
-        app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
+        app.cull_view.set_unowned_message(Some(tr("Source or filters changed. Start culling this source first.").into()));
         return;
     }
     if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label")
@@ -741,18 +795,18 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     }
     if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") && !ab::ready_or_single(app) {
         app.cull_view.armed = None;
-        app.cull_view.message = Some(tr("Wait for both comparison pictures").into());
+        app.cull_view.set_unowned_message(Some(tr("Wait for both comparison pictures").into()));
         return;
     }
     let keep = if id == "cull.commit" {
         let Some(a) = keep_authority(app).filter(|a| Some(a) == app.cull_view.displayed_keep.as_ref()) else {
             app.cull_view.armed = None;
-            app.cull_view.message = Some(tr("Review decision scope changed; press Keep again").into());
+            app.cull_view.set_unowned_message(Some(tr("Review decision scope changed; press Keep again").into()));
             return;
         };
         if app.cull_view.mode == Mode::AB && ab::active_expected_plan(app).as_ref() != Some(&a.plan) {
             app.cull_view.armed = None;
-            app.cull_view.message = Some(tr("The exact comparison group scope is unavailable").into());
+            app.cull_view.set_unowned_message(Some(tr("The exact comparison group scope is unavailable").into()));
             return;
         }
         p["expectedPlan"] = a.plan.clone();
@@ -769,10 +823,10 @@ pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
             if id == "cull.commit" {
                 app.cull_view.armed = Some(t);
                 app.cull_view.armed_keep = keep;
-                app.cull_view.message = Some(tr("Waiting for the picture before keeping it").into());
+                app.cull_view.set_unowned_message(Some(tr("Waiting for the picture before keeping it").into()));
             } else {
                 app.cull_view.armed = None;
-                app.cull_view.message = Some(tr("Wait for the picture before deciding").into());
+                app.cull_view.set_unowned_message(Some(tr("Wait for the picture before deciding").into()));
             }
             return;
         }
@@ -869,7 +923,7 @@ pub(crate) fn commit_return(app: &mut LightcraftApp) {
         Mode::Start => {
             app.cull_view.recovery.retire();
             app.cull_view.mode = Mode::Stage;
-            app.cull_view.message = None;
+            app.cull_view.set_unowned_message(None);
         }
         Mode::Board => board::commit(app),
         Mode::Backlog => {
@@ -909,6 +963,10 @@ pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
     covered
 }
 pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
+    // Also runs for the direct Control/engine.execute navigation path.
+    // Check after each command so a leave-and-return before paint cannot
+    // revive the old refusal. Reads and same-target go remain harmless.
+    reconcile_original_choice_notice(app);
     reconcile_saved_choice(app);
     if app.cull_view.mode == Mode::AB && (covered_before || ab::covered(app) || source_mismatch(app)) {
         // Even if a direct Control cancel closes the modal before another
@@ -938,6 +996,7 @@ pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
 /// Only transient UI input/ready proof is invalidated. The frozen run,
 /// scope, observed decisions and current cursor stay in the engine.
 pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    app.cull_view.retire_original_choice_notice();
     revoke_saved_choice(app);
     app.cull_view.recovery.retire();
     app.cull_view.ab.invalidate();
@@ -965,6 +1024,7 @@ pub(crate) fn back(app: &mut LightcraftApp) {
     } else {
         app.cull_view.board_viewport.invalidate();
         app.cull_view.mode = Mode::Stage;
+        reconcile_original_choice_notice(app);
     }
 }
 pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
@@ -978,6 +1038,7 @@ pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
     app.cull_view.board_viewport.invalidate();
     app.cull_view.armed = None;
     app.cull_view.mode = if app.cull_view.mode == mode { Mode::Stage } else { mode };
+    reconcile_original_choice_notice(app);
     app.cull_view.displayed_ready = false;
     app.cull_view.displayed = None;
     if app.cull_view.mode == Mode::Board {
@@ -1003,6 +1064,7 @@ fn strip_window(current: usize, len: usize, width: f32) -> std::ops::Range<usize
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
+    reconcile_original_choice_notice(app);
     if pending_saved_choice(app) {
         saved_selection_card(app, ui);
         return;
@@ -1013,7 +1075,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
             if button(ui, "Start culling", "Make a run from the selected source")
                 && let Err(e) = enter(app, &json!({"sourceOnly":true}))
             {
-                app.cull_view.message = Some(e);
+                app.cull_view.set_unowned_message(Some(e));
             }
             if let Some(e) = &app.cull_view.message {
                 ui.label(e);
@@ -1237,6 +1299,66 @@ fn paint_compact_notice(ui: &mut Ui, notice: &CompactNoticeRow) {
 struct StageDockLayout {
     height: f32,
     notice: CompactDockNotice,
+    companion_fold: Option<CompactCompanionFold>,
+}
+
+// Freeze the actual sibling geometry and one full status galley before
+// budgeting the dock. Never make a second, optimistic width estimate
+// after the stage has been allocated.
+struct CompactCompanionFold {
+    strip: SiblingStripLayout,
+    mixed: bool,
+    galley: std::sync::Arc<egui::Galley>,
+    context: CompactCompanionContext,
+}
+
+// All geometry is sampled before reserving the dock. In particular neither
+// its height nor the failed label slot belongs in this key: restoring the
+// separate row would then invalidate the rejection on every second paint.
+#[derive(Clone, Copy, PartialEq)]
+struct CompactCompanionContext {
+    viewport: egui::Rect,
+    available: egui::Rect,
+    clip: egui::Rect,
+    pixels_per_point: f32,
+    line_height: f32,
+}
+
+impl CompactCompanionContext {
+    fn current(ui: &Ui) -> Self {
+        Self {
+            viewport: ui.ctx().content_rect(),
+            available: ui.available_rect_before_wrap(),
+            clip: ui.clip_rect(),
+            pixels_per_point: ui.ctx().pixels_per_point(),
+            line_height: ui.text_style_height(&egui::TextStyle::Small),
+        }
+    }
+
+    fn same_root(self, ctx: &egui::Context) -> bool {
+        self.viewport == ctx.content_rect() && self.pixels_per_point == ctx.pixels_per_point()
+    }
+}
+
+fn compact_companion_fold(app: &LightcraftApp, ui: &Ui, s: &Snapshot, frame: egui::Frame, mixed: bool) -> Option<CompactCompanionFold> {
+    // Panel::bottom owns the same available rect, with this frame's
+    // margins subtracted from the actual inner UI. The two-point text
+    // allowance in companion_slot covers rounding at fractional scale.
+    let context = CompactCompanionContext::current(ui);
+    if ui.ctx().viewport_id() != egui::ViewportId::ROOT
+        || app.cull_view.compact_companion_rejected == Some(context)
+        || context.available.intersect(context.clip).width() + 1.0 < ui.available_width()
+    {
+        return None;
+    }
+    let width = (ui.available_width() - frame.total_margin().sum().x).max(1.0);
+    let strip = sibling_strip_layout(s, width, false);
+    let galley = egui::WidgetText::from(companion_words(ui, mixed)).into_galley(ui, Some(egui::TextWrapMode::Extend), width, egui::TextStyle::Body);
+    let row = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, strip.height));
+    if galley.elided || galley.rows.len() != 1 || strip.companion_slot(row, galley.size()).is_none() {
+        return None;
+    }
+    Some(CompactCompanionFold { strip, mixed, galley, context })
 }
 
 fn stage_dock_layout(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, wide: bool, frame: egui::Frame) -> StageDockLayout {
@@ -1253,14 +1375,18 @@ fn stage_dock_layout(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, 
     // Only a paired exposure adds a dock row. Budget its actual small-text
     // height and the inter-row gap rather than clipping the progress/actions.
     let companion = companion_decisions(app, PhotoId(s.target.photo));
+    let companion_fold = if grouped && !wide { companion.and_then(|mixed| compact_companion_fold(app, ui, s, frame, mixed)) } else { None };
     // Matching files are disclosed in wide photo/source context rather than
     // wasting a dock row. Divergent marks remain a visible dock warning.
-    let companion_row =
-        if companion == Some(true) || (!wide && companion.is_some()) { ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0 } else { 0.0 };
+    let companion_row = if companion_fold.is_none() && (companion == Some(true) || (!wide && companion.is_some())) {
+        ui.text_style_height(&egui::TextStyle::Small).ceil() + 10.0
+    } else {
+        0.0
+    };
     // With one total stop, the compact navigator lives in the progress
     // row. No second thumbnail of the already staged exposure is needed.
     let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
-    StageDockLayout { height: base_dock + companion_row - stop_row, notice }
+    StageDockLayout { height: base_dock + companion_row - stop_row, notice, companion_fold }
 }
 
 fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, dock: &StageDockLayout, frame: egui::Frame) {
@@ -1269,7 +1395,7 @@ fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, 
         if wide {
             wide_grouped_bottom(app, ui, s, side);
         } else {
-            bottom(app, ui, s, &dock.notice);
+            bottom(app, ui, s, dock);
         }
     });
 }
@@ -1949,13 +2075,45 @@ fn compact_strip_has_redundant_scope(s: &Snapshot, width: f32, content_width: f3
         && content_width + 2.0 * gap <= width
 }
 
-/// Scope is independent from frame count. Paint only actual shown exposure
-/// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
-/// a continuous contact strip, not a second collection of run stops.
-fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool) {
-    let width = ui.available_width();
+#[derive(Clone, Copy)]
+struct SiblingStripLayout {
+    height: f32,
+    cell_width: f32,
+    gap: f32,
+    hidden_card: bool,
+    content_width: f32,
+    compact_full_row: bool,
+    scope_width: f32,
+    fit_width: f32,
+    overflow: bool,
+    offset: f32,
+}
+
+impl SiblingStripLayout {
+    fn strip_rect(self, row: egui::Rect) -> egui::Rect {
+        egui::Rect::from_center_size(row.center() + vec2(self.offset, 0.0), vec2(self.fit_width, self.height))
+    }
+
+    // The right of the *actual complete strip*, not an optimistic fixed
+    // gutter. Never invade a continuously scrolling sibling row or reserve
+    // space that would narrow its hit targets.
+    fn companion_slot(self, row: egui::Rect, text: egui::Vec2) -> Option<egui::Rect> {
+        if self.overflow || self.hidden_card || !text.x.is_finite() || !text.y.is_finite() || text.x <= 0.0 || text.y <= 0.0 {
+            return None;
+        }
+        let left = self.strip_rect(row).right() + 8.0;
+        let right = row.right() - 8.0;
+        let height = text.y.ceil() + 2.0;
+        let width = text.x.ceil() + 2.0;
+        if width > right - left || height > row.height() - 4.0 {
+            return None;
+        }
+        Some(egui::Rect::from_min_size(egui::pos2(left, row.center().y - height * 0.5), vec2(width, height)))
+    }
+}
+
+fn sibling_strip_layout(s: &Snapshot, width: f32, wide: bool) -> SiblingStripLayout {
     let height = if wide { 108.0 } else { grouped_strip_height(width) };
-    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     let cell_width = if wide {
         114.0
     } else if width >= 1200.0 {
@@ -1965,7 +2123,6 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     };
     let gap = if wide { 10.0 } else { 5.0 };
     let hidden_card = wide && s.hidden > 0;
-    let cells = s.frames.len() + usize::from(hidden_card);
     let content_width = sibling_content_width(s.frames.len(), cell_width, gap, hidden_card);
     // Use the matte for progress and exact scope; preserve nine actual
     // normal siblings at 1440 and a continuous scrollbar for longer groups.
@@ -1977,7 +2134,6 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     } else {
         (width * 0.20).min(152.0)
     };
-    let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
     let available = (width - 2.0 * (scope_width + gap)).max(1.0);
     let fit_width = content_width.max(1.0).min(available);
     let overflow = content_width > available;
@@ -1985,7 +2141,20 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     // card; balance the visible photographic row a little to the right
     // within spare matte. Never alter scroll or six-photo-only geometry.
     let offset = hidden_card_balance_offset(hidden_card, overflow, available, fit_width);
-    let strip_rect = egui::Rect::from_center_size(row.center() + vec2(offset, 0.0), vec2(fit_width, height));
+    SiblingStripLayout { height, cell_width, gap, hidden_card, content_width, compact_full_row, scope_width, fit_width, overflow, offset }
+}
+
+/// Scope is independent from frame count. Paint only actual shown exposure
+/// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
+/// a continuous contact strip, not a second collection of run stops.
+fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, companion: Option<&CompactCompanionFold>) {
+    let width = ui.available_width();
+    let layout = companion.map_or_else(|| sibling_strip_layout(s, width, wide), |fold| fold.strip);
+    let SiblingStripLayout { height, cell_width, gap, hidden_card, content_width, compact_full_row, scope_width, fit_width, overflow, .. } = layout;
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let cells = s.frames.len() + usize::from(hidden_card);
+    let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
+    let strip_rect = layout.strip_rect(row);
     if wide {
         wide_progress(app, ui, s, scope_rect, overflow, side);
         wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
@@ -2036,6 +2205,9 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
             hidden_scope_card(ui, s, rect);
         }
     });
+    if let Some(fold) = companion {
+        paint_folded_companion(app, ui, s, fold, row);
+    }
 }
 fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overflow: bool) {
     let t = Tokens::get(ui.ctx());
@@ -2297,18 +2469,22 @@ fn solitary_status(ui: &mut Ui, frame: &Frame) {
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
 }
 
-fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, notice: &CompactDockNotice) {
+fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLayout) {
+    let notice = &dock.notice;
+    let companion = dock.companion_fold.as_ref();
     let t = Tokens::get(ui.ctx());
     let grouped = grouped_stage(app, s);
     ui.spacing_mut().item_spacing.y = if grouped { 3.0 } else { 5.0 };
     let one_stop = s.pos.stops == 1;
     let solitary = solitary_stage(app, s);
     if grouped {
-        sibling_strip(app, ui, s, false, false);
+        sibling_strip(app, ui, s, false, false, companion);
     } else if !one_stop {
         stop_strip(app, ui, s);
     }
-    companion_line(app, ui, s);
+    if companion.is_none() {
+        companion_line(app, ui, s);
+    }
     ui.horizontal(|ui| {
         let (label, name) = keep_words(app, s);
         // A blocked gesture remains an enabled refusal, but it is not a
@@ -2397,15 +2573,63 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, notice: &CompactDo
         ui.ctx().request_repaint();
     }
 }
-fn companion_line(app: &LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+fn companion_words(ui: &Ui, mixed: bool) -> RichText {
     let t = Tokens::get(ui.ctx());
+    let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
+    RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label })
+}
+
+fn register_companion_line(response: egui::Response) {
+    let response = response
+        .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
+    crate::widgets::register_response("cull:companions", response.rect, &response);
+}
+
+fn companion_line(app: &LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     if let Some(mixed) = companion_decisions(app, PhotoId(s.target.photo)) {
-        let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
-        let response = ui
-            .label(RichText::new(tr(message)).small().color(if mixed { t.caution } else { t.text_label }))
-            .on_hover_text(tr("Both originals are retained. Mixed file decisions are not changed automatically; inspect individual files in Reads."));
-        crate::widgets::register_response("cull:companions", response.rect, &response);
+        let words = companion_words(ui, mixed);
+        register_companion_line(ui.label(words));
     }
+}
+
+fn reject_clipped_companion_fold(app: &mut LightcraftApp, ui: &Ui, fold: &CompactCompanionFold) {
+    // Only the current root's actual clipped paint retires this layout
+    // optimization. No stale/foreign/discarded paint can pin the fallback.
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT && !ui.ctx().will_discard() {
+        app.cull_view.compact_companion_rejected = Some(fold.context);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn paint_folded_companion(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, fold: &CompactCompanionFold, row: egui::Rect) {
+    // A sibling click can retire the painted owner before we reach its
+    // passive status. Never label a newly staged exposure with old marks.
+    if app.ui.view != ViewMode::Cull
+        || app.cull_view.mode != Mode::Stage
+        || target(app) != Some(s.target)
+        || companion_decisions(app, PhotoId(s.target.photo)) != Some(fold.mixed)
+        || !fold.context.same_root(ui.ctx())
+    {
+        ui.ctx().request_repaint();
+        return;
+    }
+    let Some(slot) = fold.strip.companion_slot(row, fold.galley.size()).filter(|slot| ui.clip_rect().contains_rect(*slot)) else {
+        // Preflight cannot know every late host clip. Keep the next
+        // identical upstream layout on the ordinary complete row rather
+        // than repeatedly suppressing its status and spinning repaints.
+        reject_clipped_companion_fold(app, ui, fold);
+        return;
+    };
+    let mut status =
+        ui.new_child(egui::UiBuilder::new().id_salt("compact-companion-matte").max_rect(slot).layout(egui::Layout::top_down(egui::Align::Min)));
+    status.shrink_clip_rect(slot);
+    let response = status.add(egui::Label::new(fold.galley.clone()));
+    if !status.clip_rect().expand(1.0).contains_rect(response.rect) || !response.interact_rect.expand(1.0).contains_rect(response.rect) {
+        reject_clipped_companion_fold(app, &status, fold);
+        return;
+    }
+    crate::widgets::screen_reader_name(status.ctx(), response.id, fold.galley.text());
+    register_companion_line(response);
 }
 fn key_hints_line(app: &mut LightcraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -2535,7 +2759,7 @@ fn wide_grouped_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, side:
         }
     }
     let mut strip = wide_child(ui, "wide-contact", contact, egui::Layout::top_down(egui::Align::Min));
-    sibling_strip(app, &mut strip, s, true, side);
+    sibling_strip(app, &mut strip, s, true, side, None);
     let p = crate::theme::ShellPalette::current(ui.ctx());
     let divider = area.bottom() - 75.0;
     ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), divider), area.right_bottom()), 0.0, p.chrome);

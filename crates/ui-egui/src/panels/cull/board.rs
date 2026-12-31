@@ -480,7 +480,7 @@ fn fully_painted(app: &LightcraftApp, row: &Value) -> bool {
 
 fn apply_row(app: &mut LightcraftApp, row: &Value) {
     if !ready(app, row) {
-        app.cull_view.message = Some(tr("Review the whole row first").into());
+        app.cull_view.set_unowned_message(Some(tr("Review the whole row first").into()));
         return;
     }
     let p = contextual(
@@ -495,7 +495,7 @@ fn apply_row(app: &mut LightcraftApp, row: &Value) {
     );
     if let Some(reply) = command(app, "cull.boardCommitRow", p) {
         if !reply["leftAlone"].as_array().is_none_or(Vec::is_empty) {
-            app.cull_view.message = Some(tr("Protected file decisions left unchanged").into());
+            app.cull_view.set_unowned_message(Some(tr("Protected file decisions left unchanged").into()));
         }
         replace_board(app, reply);
         app.cull_view.board_viewport.invalidate();
@@ -558,7 +558,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         Err(error) => {
             app.cull_view.board_viewport.invalidate();
             app.cull_view.board = Value::Null;
-            app.cull_view.message = Some(error);
+            app.cull_view.set_unowned_message(Some(error));
         }
     }
     let total = num(&app.cull_view.board, "totalRows") as usize;
@@ -898,7 +898,7 @@ pub(super) fn backlog(app: &mut LightcraftApp) {
 }
 pub(super) fn start_sitting(app: &mut LightcraftApp) {
     if app.cull_view.backlog["summary"]["undecided"].as_u64() == Some(0) {
-        app.cull_view.message = Some(tr("No undecided photos remain in this backlog").into());
+        app.cull_view.set_unowned_message(Some(tr("No undecided photos remain in this backlog").into()));
         return;
     }
     if let Some(r) = command(app, "backlog.sitting", json!({"minutes":10,"observedOnly":true})) {
