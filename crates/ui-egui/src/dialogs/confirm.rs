@@ -50,6 +50,12 @@ fn edited_album_rules(
     criteria
 }
 
+fn report_assisted_cull_result(app: &mut LightcraftApp, result: &serde_json::Value) {
+    if result["preservedMixedFlags"].as_u64().is_some_and(|n| n > 0) {
+        app.toast_error_now(crate::i18n::tr("Scores saved. Mixed original decisions were kept."));
+    }
+}
+
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
         Dialog::RelinkGroup { .. } => super::relink_group::apply(app, dlg),
@@ -256,9 +262,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             p["stackGroups"] = json!(stack_groups);
             p["resetBursts"] = json!(reset_bursts);
             let result = app.run("photo.analyze", p)?;
-            if result["preservedMixedFlags"].as_u64().is_some_and(|n| n > 0) {
-                app.toast_error_now(crate::i18n::tr("Scores saved. Mixed original decisions were kept."));
-            }
+            report_assisted_cull_result(app, &result);
             Ok(result)
         }
         Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, pending_edit, .. } => {
