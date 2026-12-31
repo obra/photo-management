@@ -397,6 +397,15 @@ pub(crate) fn footer_buttons(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, butto
 
 /// [`footer_buttons`], with each button's response in a real run (none in a measuring run).
 pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, buttons: &[FooterSpec]) -> (Option<usize>, Vec<egui::Response>) {
+    footer_button_responses_with_minimum_height(ui, salt, buttons, None)
+}
+
+fn footer_button_responses_with_minimum_height(
+    ui: &mut egui::Ui,
+    salt: impl egui::AsIdSalt,
+    buttons: &[FooterSpec],
+    minimum_height: Option<f32>,
+) -> (Option<usize>, Vec<egui::Response>) {
     use craft::theme::Variant;
     use craft::ui::buttons::Button;
     use craft::ui::contract::{Props as _, Show as _};
@@ -405,11 +414,28 @@ pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSa
     let mut clicked = None;
     let mut responses = Vec::new();
     for (at, button) in buttons.iter().enumerate() {
-        let shown = Button::new(button.label.clone())
+        let mut control = Button::new(button.label.clone())
             .id_salt((salt, button.name.as_str()))
             .enabled(button.enabled)
-            .variant(if button.primary { Variant::PRIMARY } else { Variant::SECONDARY })
-            .show(ui);
+            .variant(if button.primary { Variant::PRIMARY } else { Variant::SECONDARY });
+        // The real SDK response, not a larger hit rectangle atop a small
+        // button. Reserve its full measured height in the modal footer.
+        // If the translated label cannot fit, retain the SDK's natural
+        // wrapping/layout path instead of truncating essential text.
+        let enlarged = minimum_height.and_then(|height| {
+            // Match the SDK's natural text/style/size calculation, including
+            // host theme and scale, rather than estimating from a font.
+            let ctx = ui.ctx().clone();
+            let natural = craft::ui::runtime::measure::run(&ctx, || control.measure_in(ui, craft::behavior::Proposal::Ideal));
+            let size = egui::vec2(natural.x.max(32.0).ceil(), natural.y.max(height).ceil());
+            (natural.x.is_finite() && natural.y.is_finite() && natural.x > 0.0 && natural.y > 0.0 && size.x <= ui.available_width()).then_some(size)
+        });
+        let shown = if let Some(size) = enlarged {
+            let (_, rect) = ui.allocate_space(size);
+            control.show_at(ui, rect)
+        } else {
+            control.show(ui)
+        };
         if real {
             crate::widgets::register_response(button.name.clone(), shown.response.rect, &shown.response);
             if button.enabled && ui.is_enabled() && (shown.clicked() || crate::widgets::same_pass_click(&shown.response)) {
@@ -638,6 +664,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         let (buttons, can_now, picked) = (&mut footer.buttons, &can_now, &picked);
         let (ok, primary, copy) = (footer.ok, footer.primary, footer.copy);
         let salt = id;
+        let archive_return = matches!(dlg, Dialog::Archive);
         dialog = dialog.footer(move |ui, _| {
             // the confirm follows the draft the body just wrote
             if let (Some(at), Some(can)) = (ok, can_now.get())
@@ -646,8 +673,13 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 button.enabled = can;
                 button.primary = primary && can;
             }
-            let (at, responses) =
-                if repair_reference { relink_group::reference_footer(ui, salt, buttons) } else { footer_button_responses(ui, salt, buttons) };
+            let (at, responses) = if repair_reference {
+                relink_group::reference_footer(ui, salt, buttons)
+            } else if archive_return {
+                footer_button_responses_with_minimum_height(ui, salt, buttons, Some(32.0))
+            } else {
+                footer_button_responses(ui, salt, buttons)
+            };
             if let Some(button) = copy.and_then(|i| responses.get(i)) {
                 let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
                 let why = if copying { "A photo is already being copied." } else { "Select a photo to copy." };

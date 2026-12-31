@@ -2567,7 +2567,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     for width in [1025.0, 1165.0, 1166.0, 1280.0] {
         h.size.x = width;
         h.app.cull_view.hints = false;
-        h.app.cull_view.message = None;
+        h.app.cull_view.set_unowned_message(None);
         h.events.push(egui::Event::PointerGone);
         for _ in 0..4 {
             h.step();
@@ -2576,7 +2576,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
         let keep_before = dock_control_rect(&h, "cull:keep");
         let undo_before = dock_control_rect(&h, "cull:undo");
         let scope_before = dock_control_rect(&h, "cull:scope");
-        h.app.cull_view.message = Some(message.into());
+        h.app.cull_view.set_unowned_message(Some(message.into()));
         for _ in 0..4 {
             h.step();
         }
@@ -2601,7 +2601,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     // Explicit hints are not silently hidden by a refusal or the old room
     // threshold. Long localized-length stress must wrap, not truncate.
     h.size.x = 1025.0;
-    h.app.cull_view.message = Some(message.into());
+    h.app.cull_view.set_unowned_message(Some(message.into()));
     for _ in 0..4 {
         h.step();
     }
@@ -2617,7 +2617,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     assert!((24.0..=28.0).contains(&hint_used), "{hint_used}");
     h.app.cull_view.hints = false;
     let long = "Die Entscheidungen der Originaldateien unterscheiden sich. Öffnen Sie Belichtungsdateien oder deaktivieren Sie die verknüpften Aktionen, um eine Datei separat zu markieren. ".repeat(3);
-    h.app.cull_view.message = Some(long.clone());
+    h.app.cull_view.set_unowned_message(Some(long.clone()));
     for _ in 0..4 {
         h.step();
     }
@@ -2631,7 +2631,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     // Pathological external error text remains complete in a bounded notice
     // scroll/accessible label, rather than clipping the photograph/dock away.
     let overflow = long.repeat(12);
-    h.app.cull_view.message = Some(overflow.clone());
+    h.app.cull_view.set_unowned_message(Some(overflow.clone()));
     for _ in 0..4 {
         h.step();
     }
@@ -2643,4 +2643,242 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     assert_eq!(super::target(&h.app), target);
     assert_eq!(h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap(), receipt);
     assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
+// A real linked RAW/JPEG conflict and two ordinary siblings in one shown
+// Review group. The actual refusal, navigation and positive dock controls
+// use the same native UI helpers as a human; no synthetic decision picture.
+fn original_choice_notice_fixture(tag: &str) -> (SyntheticLibrary, Headless, [lightcraft_catalog::PhotoId; 4]) {
+    use lightcraft_catalog::{ColorLabel, MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::with_photos(tag, 2);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ordinary = app.session.visible_cloned();
+    ordinary.sort_unstable();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    for (id, name, format, kind, flag, rating) in
+        [(raw, "OWNER.DNG", "DNG", MediaKind::Raw, Flag::Reject, 4), (jpeg, "OWNER.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3)]
+    {
+        let mut photo =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 320, 240, "2026-01-01T11:00:00");
+        photo.kind = kind;
+        photo.captured = Some("2026-01-01T11:00:00".into());
+        photo.flag = flag;
+        photo.rating = rating;
+        if id == jpeg {
+            photo.label = Some(ColorLabel::Blue);
+        }
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    app.run("stack.group", json!({"ids":[raw,ordinary[0],ordinary[1]],"top":raw,"collapsed":false})).unwrap();
+    let ids = [raw, jpeg, ordinary[0], ordinary[1]];
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    let s = super::snapshot(&h.app).unwrap();
+    assert_eq!(s.target.photo, raw.0);
+    assert_eq!(s.frames.len(), 3);
+    (lib, h, ids)
+}
+
+fn original_notice_marks(h: &Headless, ids: [lightcraft_catalog::PhotoId; 4]) -> [(Flag, u8, Option<lightcraft_catalog::ColorLabel>); 4] {
+    ids.map(|id| {
+        let p = h.app.session.catalog.photo(id).unwrap();
+        (p.flag, p.rating, p.label)
+    })
+}
+
+fn original_notice_receipt(h: &mut Headless) -> serde_json::Value {
+    h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap()
+}
+
+fn standalone_notice_visible(h: &Headless, message: &str, visible: bool) {
+    assert_eq!(h.painted_text().iter().any(|t| t.as_str() == message), visible, "standalone visual notice");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    // Keep's accessible name also contains the reason on a conflicted photo.
+    // Do not mistake that persistent *control* explanation for the notice.
+    assert_eq!(tree.update().nodes.iter().any(|(_, n)| n.label().or(n.value()) == Some(message)), visible, "standalone accessible notice");
+}
+
+fn trigger_original_choice_notice(h: &mut Headless) -> String {
+    let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    let message = h.app.cull_view.message.clone().unwrap();
+    assert!(message.contains("Different original decisions"));
+    assert!(h.app.cull_view.armed.is_none() && h.app.cull_view.armed_keep.is_none());
+    standalone_notice_visible(h, &message, true);
+    message
+}
+
+#[test]
+fn mixed_original_notice_expires_on_direct_target_change_not_same_target() {
+    let (_lib, mut h, ids) = original_choice_notice_fixture("mixed-notice-direct");
+    let [raw, _, ordinary, _] = ids;
+    let before = original_notice_marks(&h, ids);
+    let receipt = original_notice_receipt(&mut h);
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    let message = trigger_original_choice_notice(&mut h);
+    h.app.run("cull.go", json!({"photo":raw.0})).unwrap(); // actual no-op target
+    key(&mut h, "/"); // inspection disclosure is not navigation
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    assert_eq!(h.app.cull_view.message.as_deref(), Some(message.as_str()));
+    standalone_notice_visible(&h, &message, true);
+
+    // Exact Control/engine.execute route, not super::action's generic
+    // command helper. A -> B -> A in a single logic turn may not revive it.
+    h.app.run("cull.go", json!({"photo":ordinary.0})).unwrap();
+    assert_eq!(super::target(&h.app).unwrap().photo, ordinary.0);
+    assert!(h.app.cull_view.message.is_none(), "old mixed refusal must retire before paint");
+    h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
+    assert!(h.app.cull_view.message.is_none(), "A-B-A cannot revive the old refused gesture");
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    standalone_notice_visible(&h, &message, false);
+
+    trigger_original_choice_notice(&mut h); // new genuine refusal
+    h.app.run("cull.go", json!({"photo":ordinary.0})).unwrap();
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    let staged = super::snapshot(&h.app).unwrap();
+    assert_eq!(staged.target.photo, ordinary.0);
+    assert!(staged.keep_scope.is_some() && !super::requires_original_choice(&h.app, ordinary.0));
+    let (_, keep) = access_node(&h, "cull:keep");
+    assert!(keep.label().is_some_and(|name| name.starts_with("Keep") && !name.starts_with("Keep blocked")));
+    standalone_notice_visible(&h, &message, false);
+    assert_eq!(original_notice_marks(&h, ids), before);
+    assert_eq!(original_notice_receipt(&mut h), receipt);
+}
+
+#[test]
+fn mixed_original_notice_expires_on_native_keyboard_and_review_route_change() {
+    let (_lib, mut h, ids) = original_choice_notice_fixture("mixed-notice-route");
+    let [raw, _, ordinary, _] = ids;
+    let before = original_notice_marks(&h, ids);
+    let receipt = original_notice_receipt(&mut h);
+    let message = trigger_original_choice_notice(&mut h);
+    // Choose a real neighboring frame from the frozen shown partition.
+    let s = super::snapshot(&h.app).unwrap();
+    let index = s.frames.iter().position(|f| f.id == raw.0).unwrap();
+    let (key_name, other) = if index > 0 { ("Up", s.frames[index - 1].id) } else { ("Down", s.frames[index + 1].id) };
+    key(&mut h, key_name);
+    assert_eq!(super::target(&h.app).unwrap().photo, other);
+    assert!(h.app.cull_view.message.is_none());
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    standalone_notice_visible(&h, &message, false);
+
+    h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    trigger_original_choice_notice(&mut h);
+    key(&mut h, "C");
+    assert_eq!(super::target(&h.app).unwrap().photo, raw.0);
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    assert!(h.app.cull_view.message.is_none(), "new route, same physical target");
+    key(&mut h, "C");
+    trigger_original_choice_notice(&mut h);
+    key(&mut h, "Escape");
+    assert_ne!(h.app.ui.view, crate::state::ViewMode::Cull);
+    assert!(h.app.cull_view.message.is_none());
+    h.app.run("view.cull", json!({"ids":[ordinary.0],"restart":true})).unwrap();
+    key(&mut h, "Enter");
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    assert!(h.app.cull_view.message.is_none());
+    standalone_notice_visible(&h, &message, false);
+    assert_eq!(original_notice_marks(&h, ids), before);
+    assert_eq!(original_notice_receipt(&mut h), receipt);
+}
+
+#[test]
+fn mixed_original_notice_does_not_retire_replacement_unowned_safety_error() {
+    let (_lib, mut h, ids) = original_choice_notice_fixture("mixed-notice-unowned");
+    let [raw, _, ordinary, _] = ids;
+    let before = original_notice_marks(&h, ids);
+    let receipt = original_notice_receipt(&mut h);
+    trigger_original_choice_notice(&mut h);
+    // A real stale-library-guard error from the existing common command
+    // path replaces the owned refusal. No marking command executes.
+    let t = super::target(&h.app).unwrap();
+    assert!(super::command(&mut h.app, "cull.go", json!({"photo":raw.0,"libraryGeneration":t.generation.wrapping_add(1)})).is_none());
+    let error = h.app.cull_view.message.clone().unwrap();
+    assert!(error.contains("library changed"));
+    // Don't change existing generic-message lifetime: these direct route
+    // and exposure changes never cleared unowned errors.
+    h.app.run("cull.go", json!({"photo":ordinary.0})).unwrap();
+    assert_eq!(h.app.cull_view.message.as_deref(), Some(error.as_str()));
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.message.as_deref(), Some(error.as_str()));
+    assert_eq!(original_notice_marks(&h, ids), before);
+    assert_eq!(original_notice_receipt(&mut h), receipt);
+}
+
+fn original_notice_navigation(h: &Headless) -> lightcraft_cull::run::NavigationWitness {
+    h.app.session.cull_run.as_ref().unwrap().run().navigation_witness().unwrap()
+}
+
+#[test]
+fn mixed_original_notice_expires_on_direct_same_place_scope_and_terminal_move() {
+    let (_lib, mut h, ids) = original_choice_notice_fixture("mixed-notice-scope-terminal");
+    let [raw, _, _, _] = ids;
+    let before = original_notice_marks(&h, ids);
+    let receipt = original_notice_receipt(&mut h);
+    let message = trigger_original_choice_notice(&mut h);
+    let owner = original_notice_navigation(&h);
+    h.app.run("cull.scope", json!({"scope":"all"})).unwrap();
+    assert_eq!(super::target(&h.app).unwrap().photo, raw.0);
+    assert_ne!(original_notice_navigation(&h), owner);
+    assert!(h.app.cull_view.message.is_none(), "explicit same-place scope retires the old presentation");
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    standalone_notice_visible(&h, &message, false);
+
+    trigger_original_choice_notice(&mut h);
+    let target = super::target(&h.app);
+    let owner = original_notice_navigation(&h);
+    let moved = h.app.run("cull.nextStop", json!({})).unwrap();
+    assert_eq!(moved["moved"], "finished");
+    assert_eq!(super::target(&h.app), target, "the last stop's Place was not changed");
+    assert_ne!(original_notice_navigation(&h), owner);
+    assert!(h.app.cull_view.message.is_none(), "terminal same-place move retires the old presentation");
+    assert_eq!(original_notice_marks(&h, ids), before);
+    assert_eq!(original_notice_receipt(&mut h), receipt);
+}
+
+#[test]
+fn mixed_original_notice_expires_on_same_target_partition_refresh() {
+    use lightcraft_catalog::Op;
+    let (_lib, mut h, ids) = original_choice_notice_fixture("mixed-notice-refresh");
+    let [raw, _, ordinary, _] = ids;
+    let before = original_notice_marks(&h, ids);
+    let receipt = original_notice_receipt(&mut h);
+    let message = trigger_original_choice_notice(&mut h);
+    let owner = original_notice_navigation(&h);
+    // Author a changed manual partition in the fixture catalog, not a
+    // fabricated navigation revision; the actual refresh adopts it.
+    let ops = h.app.session.catalog.remove_from_stacks_ops(&[ordinary]);
+    assert!(!ops.is_empty());
+    h.app.session.catalog.apply(Op::Batch { ops }).unwrap();
+    h.app.run("cull.refreshStacks", json!({})).unwrap();
+    assert_eq!(super::target(&h.app).unwrap().photo, raw.0);
+    assert_ne!(original_notice_navigation(&h), owner);
+    assert!(h.app.cull_view.message.is_none());
+    h.step();
+    assert!(h.settle(TIMEOUT));
+    standalone_notice_visible(&h, &message, false);
+    assert_eq!(original_notice_marks(&h, ids), before);
+    assert_eq!(original_notice_receipt(&mut h), receipt);
 }

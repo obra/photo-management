@@ -719,6 +719,339 @@ fn complete_manual_stack_fits_nine_actual_compact_siblings_without_duplicate_sco
     assert_eq!(frozen_partition(&h), partition);
     assert_eq!(h.app.session.selection, selection);
 }
+// Compact companion status occupies otherwise unused sibling matte only
+// when the complete line fits; it is not a second horizontal scroll item.
+// Missing originals here deliberately exercise layout/identity without
+// inventing decision-quality pixels. Packaged authored runtime checks
+// complement this native hit, paint and safety witness.
+fn compact_companion_fixture(tag: &str, n: usize, mixed: bool) -> (SyntheticLibrary, Headless, Vec<PhotoId>, PhotoId, PhotoId) {
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::with_dimensions(tag, n - 1, [960, 640]);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpg = app.session.catalog.alloc_photo_id();
+    for (id, name, format, kind, flag) in [
+        (raw, "MATTE.DNG", "DNG", MediaKind::Raw, if mixed { Flag::Reject } else { Flag::None }),
+        (jpg, "MATTE.JPG", "JPEG", MediaKind::Image, if mixed { Flag::Pick } else { Flag::None }),
+    ] {
+        let capture = "2026-01-01T11:00:00";
+        let mut p = Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 960, 640, capture);
+        p.kind = kind;
+        p.captured = Some(capture.into());
+        p.flag = flag;
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpg), Some(raw));
+    ids.push(raw);
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut physical_ids = ids.clone();
+    physical_ids.push(jpg);
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":physical_ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    go(&mut h, ids[0]);
+    if h.app.cull_view.reads {
+        key(&mut h, "/");
+    }
+    assert_eq!(snapshot(&h).frames.len(), n);
+    (lib, h, ids, raw, jpg)
+}
+
+fn companion_badge(h: &Headless, words: &str) -> egui::Rect {
+    let badge = rect(h, "cull:companions");
+    let hit = crate::control::widget_hit(&h.app, "cull:companions").expect("same real hover/AX response");
+    assert!(hit.interact_rect.expand(1.0).contains_rect(badge), "clipped companion response {badge:?}");
+    assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == words).count(), 1, "exactly one complete physical status");
+    assert!(access_contains(h, words));
+    let (text, clip) = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == words => Some((t, shape.clip_rect)),
+            _ => None,
+        })
+        .expect("actual companion text mesh");
+    assert!(!text.galley.elided && clip.expand(1.0).contains_rect(text.visual_bounding_rect()));
+    assert!(badge.top() >= rect(h, "cull:stage").bottom() - 1.0 && badge.right() <= h.size.x && badge.bottom() <= h.size.y);
+    badge
+}
+
+fn assert_companion_in_sibling_matte(h: &Headless, ids: &[PhotoId], words: &str) {
+    let badge = companion_badge(h, words);
+    let cards: Vec<_> = ids.iter().map(|id| real_worktable_hit(h, &format!("cull:frame:{}", id.0))).collect();
+    let last = cards.last().unwrap();
+    assert!(
+        badge.left() >= last.right() + 7.0 && badge.top() >= last.top() && badge.bottom() <= last.bottom() + 1.0,
+        "physical status must occupy genuinely spare right sibling matte, {badge:?} vs {last:?}"
+    );
+    assert_whole_horizontal_siblings(h, ids, 0);
+}
+
+#[test]
+fn compact_short_group_folds_companion_status_without_a_second_row() {
+    for (n, mixed) in [(2, false), (3, true)] {
+        let (_lib, mut h, ids, raw, jpg) = compact_companion_fixture("compact-companion-short", n, mixed);
+        let ordinary_height = rect(&h, "cull:stage").height();
+        let before = marks(&h);
+        let selection = h.app.session.selection.clone();
+        let serial = snapshot(&h).target.run;
+        go(&mut h, raw);
+        let words = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
+        assert_companion_in_sibling_matte(&h, &ids, words);
+        assert!((rect(&h, "cull:stage").height() - ordinary_height).abs() <= 1.0, "a fitting companion label must cost no additional stage height");
+        assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", jpg.0)).is_none());
+        // Pointer navigation and explicit keyboard landing retain physical
+        // scope; none of these passive paint operations is a decision.
+        ask(&mut h, "ui.clickWidget", json!({"id":format!("cull:frame:{}",ids[0].0)}));
+        assert!(crate::control::widget_hit(&h.app, "cull:companions").is_none());
+        for _ in 1..n {
+            key(&mut h, "Down");
+        }
+        assert_eq!(snapshot(&h).target.photo, raw.0);
+        assert_companion_in_sibling_matte(&h, &ids, words);
+        h.pixels_per_point = 2.0;
+        h.step();
+        assert!(h.settle(WAIT));
+        assert_companion_in_sibling_matte(&h, &ids, words);
+        assert_eq!(marks(&h), before);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(snapshot(&h).target.run, serial);
+    }
+}
+
+#[test]
+fn compact_companion_fold_preserves_full_refusal_notice_and_physical_scope() {
+    let (_lib, mut h, ids, raw, jpg) = compact_companion_fixture("compact-companion-refusal", 3, true);
+    let before = marks(&h);
+    let receipt = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    let target = snapshot(&h).target.run;
+    go(&mut h, raw);
+    let words = "RAW+JPEG/HEIF · Mixed decisions";
+    let normal = rect(&h, "cull:stage").height();
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:keep"}));
+    let message = h.app.cull_view.message.as_ref().expect("real refusal").clone();
+    assert!(message.contains("Different original decisions"));
+    let blocked = rect(&h, "cull:stage").height();
+    assert!(normal - blocked >= 10.0, "the separate measured notice must still be reserved");
+    assert_companion_in_sibling_matte(&h, &ids, words);
+    assert!(access_contains(&h, &message));
+    assert!(h.app.cull_view.armed.is_none());
+    assert_eq!(snapshot(&h).target.photo, raw.0);
+    let keep = crate::control::widget_hit(&h.app, "cull:keep").unwrap();
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: keep.id.accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    assert!(h.settle(WAIT));
+    assert_eq!(h.app.cull_view.message.as_deref(), Some(message.as_str()));
+    assert_eq!(marks(&h), before);
+    // Same genuine refusal words through the ordinary measured notice path
+    // control: companion status is not an extra height reservation.
+    go(&mut h, ids[0]);
+    h.app.cull_view.set_unowned_message(Some(message.clone()));
+    h.step();
+    assert!(h.settle(WAIT));
+    assert!((rect(&h, "cull:stage").height() - blocked).abs() <= 1.0);
+    go(&mut h, raw);
+    key(&mut h, "/");
+    assert!(h.app.cull_view.reads);
+    assert_companion_in_sibling_matte(&h, &ids, words);
+    real_worktable_hit(&h, &format!("exposure:inspect:{}", jpg.0));
+    assert_eq!(marks(&h), before);
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), receipt);
+    assert_eq!(snapshot(&h).target.run, target);
+}
+
+#[test]
+fn compact_dense_or_overflow_group_keeps_dedicated_companion_row() {
+    for n in [9, 12] {
+        let (_lib, mut h, ids, raw, _) = compact_companion_fixture("compact-companion-dense", n, true);
+        let ordinary_height = rect(&h, "cull:stage").height();
+        let before = marks(&h);
+        go(&mut h, raw);
+        let badge = companion_badge(&h, "RAW+JPEG/HEIF · Mixed decisions");
+        let card = real_worktable_hit(&h, &format!("cull:frame:{}", raw.0));
+        assert!(badge.top() >= card.bottom() - 1.0, "no stolen photo hit/scroll area when right matte is too small");
+        assert!(ordinary_height - rect(&h, "cull:stage").height() >= 18.0, "fallback retains dedicated reservation");
+        if n > 9 {
+            assert!(h.painted_text().iter().any(|t| t.contains("Scroll for all")));
+        }
+        assert_eq!(marks(&h), before);
+        assert!(h.app.cull_view.armed.is_none());
+        go(&mut h, ids[0]);
+        assert!(crate::control::widget_hit(&h.app, "cull:companions").is_none());
+    }
+}
+
+#[test]
+fn compact_companion_geometry_refuses_unabridged_long_or_tall_text() {
+    let (_lib, h, _, _, _) = compact_companion_fixture("compact-companion-long-label", 3, true);
+    let s = snapshot(&h);
+    let width = 1009.0;
+    let layout = super::sibling_strip_layout(&s, width, false);
+    let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 56.0));
+    // Same measured-galley extent gate as production, with deliberately
+    // excessive unabridged translation/large-font sizes. No clipping,
+    // elision or sibling area sacrifice can opt these into the fold.
+    assert!(layout.companion_slot(row, egui::vec2(181.0, 13.0)).is_some());
+    assert!(layout.companion_slot(row, egui::vec2(500.0, 13.0)).is_none());
+    assert!(layout.companion_slot(row, egui::vec2(181.0, 64.0)).is_none());
+    let narrow = super::sibling_strip_layout(&s, 650.0, false);
+    let narrow_row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(650.0, 56.0));
+    assert!(narrow.companion_slot(narrow_row, egui::vec2(181.0, 13.0)).is_none());
+}
+
+#[test]
+fn compact_fold_keeps_one_shown_exposure_of_real_hidden_group_explicit() {
+    let (_lib, mut h, ids, raw, _) = compact_companion_fixture("compact-companion-hidden", 3, true);
+    let before = marks(&h);
+    let partition = frozen_partition(&h);
+    super::action(&mut h.app, "cull.scope", json!({"scope":super::Scope::Picks}));
+    assert!(h.settle(WAIT));
+    go(&mut h, raw);
+    let s = snapshot(&h);
+    assert_eq!((s.frames.len(), s.hidden), (1, 2));
+    assert_whole_horizontal_siblings(&h, &[raw], 2);
+    assert!(access_contains(&h, "1 shown · 2 hidden"));
+    let badge = companion_badge(&h, "RAW+JPEG/HEIF · Mixed decisions");
+    let card = real_worktable_hit(&h, &format!("cull:frame:{}", raw.0));
+    assert!(badge.left() >= card.right() + 7.0 && badge.bottom() <= card.bottom() + 1.0);
+    for id in &ids[..2] {
+        assert!(crate::control::widget_hit(&h.app, &format!("cull:frame:{}", id.0)).is_none());
+    }
+    assert!(s.keep_scope.is_none() && h.app.cull_view.armed.is_none());
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(marks(&h), before);
+}
+
+fn companion_test_dock_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::NONE.fill(crate::theme::Tokens::get(ui.ctx()).chrome).inner_margin(egui::Margin::same(8))
+}
+
+// Deterministic host clip imposed *after* normal preflight: the planned
+// slot is fully admitted, then the real paint entry loses its lower part.
+// A passive failure must not own a response or permanently suppress its
+// own dedicated fallback on the following complete dock layouts.
+fn inject_late_companion_clip(h: &mut Headless, s: &Snapshot, time: f64) -> f32 {
+    let mut height = None;
+    let app = &mut h.app;
+    h.view.run(crate::headless::HeadlessView::raw_input(h.size, 1.0, time, vec![]), |ui| {
+        let frame = companion_test_dock_frame(ui);
+        let dock = super::stage_dock_layout(app, ui, s, true, false, frame);
+        let Some(fold) = dock.companion_fold.as_ref() else {
+            // A framework multipass may see the just-latched fallback.
+            // The first upstream plan must still have offered the fold.
+            assert!(height.is_some());
+            return;
+        };
+        height = Some(dock.height);
+        let width = ui.available_width() - frame.total_margin().sum().x;
+        let row = egui::Rect::from_min_size(ui.available_rect_before_wrap().min + egui::vec2(8.0, 8.0), egui::vec2(width, fold.strip.height));
+        let slot = fold.strip.companion_slot(row, fold.galley.size()).unwrap();
+        let mut host = ui.new_child(egui::UiBuilder::new().id_salt("late-clipped-companion-host").max_rect(row));
+        host.shrink_clip_rect(egui::Rect::from_min_max(row.min, egui::pos2(row.right(), slot.center().y)));
+        assert!(!host.clip_rect().contains_rect(slot), "the actual folded label cannot fit this late clip");
+        super::paint_folded_companion(app, &mut host, s, fold, row);
+    });
+    let geometry = crate::widgets::take_registry(&h.view.ctx);
+    assert!(!geometry.iter().any(|(id, _)| id == "cull:companions"), "no clipped status response");
+    height.expect("the normal upstream geometry permits the fold")
+}
+
+fn draw_companion_dock_after_clip(h: &mut Headless, s: &Snapshot, size: egui::Vec2, time: f64, folded: bool) -> f32 {
+    let mut height = 0.0;
+    let app = &mut h.app;
+    h.view.run(crate::headless::HeadlessView::raw_input(size, 1.0, time, vec![]), |ui| {
+        let frame = companion_test_dock_frame(ui);
+        let dock = super::stage_dock_layout(app, ui, s, true, false, frame);
+        height = dock.height;
+        assert_eq!(dock.companion_fold.is_some(), folded, "stable host geometry must not retry a failed fold on every paint");
+        super::stage_bottom(app, ui, s, false, false, &dock, frame);
+    });
+    let geometry = crate::widgets::take_registry(&h.view.ctx);
+    let badge: Vec<_> = geometry.iter().filter(|(id, _)| id == "cull:companions").collect();
+    assert_eq!(badge.len(), 1, "actual dedicated or folded status must exist once");
+    let right = geometry.iter().filter(|(id, _)| id.starts_with("cull:frame:")).map(|(_, r)| r.right()).fold(0.0f32, f32::max);
+    let bottom = geometry.iter().filter(|(id, _)| id.starts_with("cull:frame:")).map(|(_, r)| r.bottom()).fold(0.0f32, f32::max);
+    if folded {
+        assert!(badge[0].1.left() >= right + 7.0 && badge[0].1.bottom() <= bottom + 1.0);
+    } else {
+        assert!(badge[0].1.top() >= bottom - 1.0);
+    }
+    let words = "RAW+JPEG/HEIF · Mixed decisions";
+    assert!(access_contains(h, words));
+    assert_eq!(h.painted_text().iter().filter(|v| v.as_str() == words).count(), 1);
+    let (paint, clip) = h
+        .view
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == words => Some((t, shape.clip_rect)),
+            _ => None,
+        })
+        .expect("actual unelided fallback text paint");
+    assert!(!paint.galley.elided && clip.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+    height
+}
+
+#[test]
+fn compact_companion_late_host_clip_restores_full_row_without_oscillation() {
+    let (_lib, mut h, _, raw, _) = compact_companion_fixture("compact-companion-late-clip", 3, true);
+    go(&mut h, raw);
+    let before = marks(&h);
+    let selection = h.app.session.selection.clone();
+    let receipt = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    let s = snapshot(&h);
+    let t = h.time();
+    let size = h.size;
+    let _ = crate::widgets::take_registry(&h.view.ctx);
+    let initial = inject_late_companion_clip(&mut h, &s, t);
+    // Three actual complete dock paints under the same upstream geometry:
+    // the unmodified v1 would keep attempting the clipped fold.
+    for i in 1..=3 {
+        let fallback = draw_companion_dock_after_clip(&mut h, &s, size, t + i as f64 / 60.0, false);
+        assert!(fallback - initial >= 18.0, "the dedicated row really regained its reservation");
+    }
+    // A genuine viewport enlargement can try the photo-first fold again.
+    let expanded = draw_companion_dock_after_clip(&mut h, &s, egui::vec2(1100.0, 700.0), t + 4.0 / 60.0, true);
+    assert!((expanded - initial).abs() <= 1.0);
+    assert_eq!(snapshot(&h).target, s.target);
+    assert_eq!(marks(&h), before);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), receipt);
+}
+
+#[test]
+fn compact_companion_stale_clip_cannot_retire_the_current_layout() {
+    let (_lib, mut h, ids, raw, _) = compact_companion_fixture("compact-companion-stale-clip", 3, true);
+    go(&mut h, raw);
+    let stale = snapshot(&h);
+    let before = marks(&h);
+    go(&mut h, ids[0]);
+    let t = h.time();
+    let size = h.size;
+    let _ = crate::widgets::take_registry(&h.view.ctx);
+    inject_late_companion_clip(&mut h, &stale, t);
+    // Return before the next paint. A stale rejected geometry must not
+    // force a fallback for the current run at this otherwise valid size.
+    super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
+    let current = snapshot(&h);
+    draw_companion_dock_after_clip(&mut h, &current, size, t + 1.0 / 60.0, true);
+    assert_eq!(current.target.photo, raw.0);
+    assert_eq!(marks(&h), before);
+    assert!(h.app.cull_view.armed.is_none());
+}
 
 /// A wide row of ten siblings fits without scrolling. Narrowing the
 /// viewport must find the already selected last photo, not leave it outside
