@@ -2,9 +2,9 @@ use super::filters::{covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
 use super::import::{import_batch_done, import_params, list_auto_import_folder, missing_date, organization};
 use super::selection::{
-    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_targets, in_custom_album,
-    mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by, select_end,
-    set_custom_order, shown_order, step, step_matching, step_stop, strs,
+    album_param, album_targets, album_targets_or_err, change_flag, change_rating, cull, custom_album, flip, for_mark_targets, for_targets,
+    in_custom_album, mark_deleted, move_before, move_step, opt_album_param, order_ids, rotate, row_step, select_after_deletion, select_by,
+    select_end, set_custom_order, shown_order, step, step_matching, step_stop, strs,
 };
 use super::{
     Album, AlbumId, ColorLabel, CommandSpec, CopyrightStatus, Filter, Flag, GroupBy, LibrarySource, Op, PhotoId, Result, Selection, Session, Sort,
@@ -856,7 +856,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         .ok()
                         .filter(|r| *r <= 5)
                         .ok_or_else(|| bad("photo.rate", "rating must be a whole number 0..5"))?;
-                    cull(s, p, |s| for_targets(s, p, "Set Rating", |id| Some(Op::SetRating { id, rating: r as u8 })))
+                    cull(s, p, |s| for_mark_targets(s, p, "Set Rating", |id| Some(Op::SetRating { id, rating: r as u8 })))
                 }
             )
         },
@@ -895,7 +895,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 has_selection,
                 |s, p| {
                     let f = str_param(p, "flag").and_then(Flag::parse).ok_or_else(|| bad("photo.flag", "flag must be pick|reject|none"))?;
-                    cull(s, p, |s| for_targets(s, p, "Set Flag", |id| Some(Op::SetFlag { id, flag: f })))
+                    cull(s, p, |s| for_mark_targets(s, p, "Set Flag", |id| Some(Op::SetFlag { id, flag: f })))
                 }
             )
         },
@@ -953,7 +953,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some("P"),
                 "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
                 has_selection,
-                |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Pick", |id| Some(Op::SetFlag { id, flag: Flag::Pick }))) }
+                |s, p| { cull(s, p, |s| for_mark_targets(s, p, "Flag as Pick", |id| Some(Op::SetFlag { id, flag: Flag::Pick }))) }
             )
         },
         CommandSpec {
@@ -965,7 +965,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some("X"),
                 "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
                 has_selection,
-                |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
+                |s, p| { cull(s, p, |s| for_mark_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
             )
         },
         cmd!(
@@ -984,7 +984,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let stops = s.catalog.stops();
                 let stop = stops.stop_of(lead.0).ok_or_else(|| bad("photo.rejectStack", "photo is not in a library stop"))?;
                 let frames = stops.frames(stop);
-                let mut result = for_targets(s, &json!({"ids": frames}), "Reject Whole Stack", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))?;
+                let mut result =
+                    for_mark_targets(s, &json!({"ids": frames}), "Reject Whole Stack", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))?;
                 result["frames"] = json!(frames);
                 Ok(result)
             }
@@ -998,7 +999,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Some("U"),
                 "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
                 has_selection,
-                |s, p| { cull(s, p, |s| for_targets(s, p, "Unflag", |id| Some(Op::SetFlag { id, flag: Flag::None }))) }
+                |s, p| { cull(s, p, |s| for_mark_targets(s, p, "Unflag", |id| Some(Op::SetFlag { id, flag: Flag::None }))) }
             )
         },
         CommandSpec {
@@ -1019,7 +1020,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         None => return Err(bad("photo.label", "missing `label` (red|yellow|green|blue|purple|none)")),
                         Some(_) => return Err(bad("photo.label", "label must be red|yellow|green|blue|purple|none")),
                     };
-                    cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: l })))
+                    cull(s, p, |s| for_mark_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: l })))
                 }
             )
         },
@@ -1033,7 +1034,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 None,
                 "{ids?, advance?: bool} — `photo.label` with `none`; without `ids`, the selection moves on when this takes the active photo out of the view",
                 has_selection,
-                |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
+                |s, p| { cull(s, p, |s| for_mark_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
             )
         },
         // ---- orientation

@@ -255,7 +255,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             let mut p = cull_params(*reject_below, *pick_best, *burst_gap, *similarity);
             p["stackGroups"] = json!(stack_groups);
             p["resetBursts"] = json!(reset_bursts);
-            app.run("photo.analyze", p)
+            let result = app.run("photo.analyze", p)?;
+            if result["preservedMixedFlags"].as_u64().is_some_and(|n| n > 0) {
+                app.toast_error_now(crate::i18n::tr("Scores saved. Mixed original decisions were kept."));
+            }
+            Ok(result)
         }
         Dialog::SmartRules { id, name, rules, parent, allow_matching, cleared, pending_edit, .. } => {
             // Automation can confirm before the next frame has drawn the warning.

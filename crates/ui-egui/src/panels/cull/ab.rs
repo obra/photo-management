@@ -256,6 +256,19 @@ pub(super) fn active_expected_plan(app: &LightcraftApp) -> Option<serde_json::Va
 
 /// The candidate shortcut requires the exact presented candidate's own
 /// canonical plan. A missing plan is a refusal, never an inferred scope.
+/// A currently presented blocked choice deserves a specific refusal, not a
+/// suggestion that waiting could make the missing decision plan available.
+pub(super) fn original_choice_blocked(app: &LightcraftApp, left: bool) -> bool {
+    if let Some(pair) = current(app) {
+        return app.cull_view.ab.displayed.as_ref().is_some_and(|p| valid(app, p))
+            && super::requires_original_choice(app, if left { pair.candidate } else { pair.target.photo });
+    }
+    app.cull_view.mode == Mode::AB
+        && !covered(app)
+        && !source_mismatch(app)
+        && super::target(app).is_some_and(|t| super::requires_original_choice(app, t.photo))
+}
+
 pub(super) fn keep_choice(app: &LightcraftApp, left: bool) -> Option<(u64, serde_json::Value)> {
     if let Some(pair) = current(app) {
         let proof = app.cull_view.ab.displayed.as_ref().filter(|p| valid(app, p))?;
@@ -448,7 +461,9 @@ fn decision(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, rect: Rect, gestur
         Gesture::Pick => "pick-active",
         Gesture::Keep => "keep",
     };
-    let proof = displayed.filter(|p| gesture != Gesture::Keep || (p.keep_scope.is_some() && p.active_plan.is_some()));
+    // This is a receipt for the *refusal*, not a fallback decision plan.
+    let blocked_keep = gesture == Gesture::Keep && super::requires_original_choice(app, pair.target.photo);
+    let proof = displayed.filter(|p| gesture != Gesture::Keep || blocked_keep || (p.keep_scope.is_some() && p.active_plan.is_some()));
     let salt = proof.map(|p| {
         (
             p.candidate_stamp,
@@ -466,6 +481,10 @@ fn decision(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, rect: Rect, gestur
     let response = button(ui, rect, (id, (identity(pair), gesture, salt)), text, spoken, proof.is_some(), gesture == Gesture::Keep);
     let activated = proof.is_some_and(|p| activate(app, &response, p, gesture));
     super::release_pointer_focus(&response);
+    if activated && blocked_keep {
+        super::original_choice_refusal(app);
+        return false;
+    }
     activated
 }
 

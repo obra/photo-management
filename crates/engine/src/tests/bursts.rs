@@ -403,3 +403,110 @@ fn a_virtual_copy_parts_no_look_alikes_that_are_copies() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn legacy_burst_reorder_keeps_mixed_original_decisions_and_both_transfer_ends() {
+    use lightcraft_catalog::{ColorLabel, LibrarySettings, MediaKind};
+    for (mixed_is_old, linked) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = Session::new();
+        let jpeg = add(&mut s, "same.JPG", "2026-05-01T10:00:00", None);
+        let other = add(&mut s, "other.JPG", "2026-05-01T10:00:01", Some((Some(1), 60.0, !mixed_is_old)));
+        let raw = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(raw, Source::File { path: "/nowhere/same.NEF".into() }, "same.NEF", "NEF", 40, 30, "2026-05-01T12:00:00");
+        p.kind = MediaKind::Raw;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        p.analysis = Some(Analysis { sharpness: 80.0, group: Some(1), best: mixed_is_old, ..Default::default() });
+        s.catalog
+            .apply(Op::Batch {
+                ops: vec![
+                    Op::AddPhoto { photo: Box::new(p) },
+                    Op::SetLibrarySettings { settings: LibrarySettings { pairs: linked, ..Default::default() } },
+                    Op::SetFlag { id: raw, flag: if mixed_is_old { Flag::Pick } else { Flag::Reject } },
+                    Op::SetFlag { id: jpeg, flag: if mixed_is_old { Flag::Reject } else { Flag::Pick } },
+                    Op::SetFlag { id: other, flag: if mixed_is_old { Flag::Reject } else { Flag::Pick } },
+                    Op::SetRating { id: jpeg, rating: 3 },
+                    Op::SetLabel { id: jpeg, label: Some(ColorLabel::Blue) },
+                ],
+            })
+            .unwrap();
+        assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+        let before_order = s.catalog.burst(1);
+        let marks = |s: &Session| {
+            [raw, jpeg, other].map(|id| {
+                let p = s.catalog.photo(id).unwrap();
+                (p.flag, p.rating, p.label)
+            })
+        };
+        let before = marks(&s);
+        let new = if mixed_is_old { other } else { raw };
+        let old = if mixed_is_old { raw } else { other };
+        let commits = s.commits();
+        let r = mv(&mut s, json!({"ids":[new.0],"index":0}));
+        assert!(r["changed"].as_bool().unwrap());
+        assert_eq!(r["preservedMixedFlags"], 2);
+        assert_eq!(s.catalog.burst(1), vec![new, old]);
+        assert!(an(&s, new).best && !an(&s, old).best);
+        assert!(s.catalog.photo(jpeg).unwrap().analysis.is_none());
+        assert_eq!(marks(&s), before, "reorder cannot change either transfer end");
+        assert_eq!(s.commits(), commits + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.burst(1), before_order);
+        assert_eq!(marks(&s), before);
+    }
+}
+
+#[test]
+fn legacy_assisted_scoring_abstains_from_mixed_original_flags_but_scores_them() {
+    use lightcraft_catalog::{ColorLabel, LibrarySettings, MediaKind};
+    let dir = super::TestDir::new("legacy-mixed-assisted");
+    let raw_path = dir.join("same.DNG");
+    let jpeg_path = dir.join("same.JPG");
+    let other_path = dir.join("other.JPG");
+    let (w, h) = (192usize, 128usize);
+    let pixels = (0..w * h).map(|i| if (i % w / 3 + i / w / 3) % 2 == 0 { 512 } else { 14000 }).collect::<Vec<u16>>();
+    std::fs::write(&raw_path, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", pixels, None, Default::default())).unwrap();
+    let flat = lightcraft_raster::Rgb32f::filled(w, h, [0.3, 0.3, 0.3]);
+    let encoded = lightcraft_preview::encode_jpeg(&flat.to_srgb8()).unwrap();
+    std::fs::write(&jpeg_path, &encoded).unwrap();
+    std::fs::write(&other_path, &encoded).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = [s.catalog.alloc_photo_id(), s.catalog.alloc_photo_id(), s.catalog.alloc_photo_id()];
+    for (id, path, name, format, kind) in [
+        (ids[0], &raw_path, "same.DNG", "DNG", MediaKind::Raw),
+        (ids[1], &jpeg_path, "same.JPG", "JPEG", MediaKind::Image),
+        (ids[2], &other_path, "other.JPG", "JPEG", MediaKind::Image),
+    ] {
+        let mut p =
+            Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, name, format, w as u32, h as u32, "2026-05-01T12:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-05-01T10:00:00".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let [raw, jpeg, other] = ids;
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::SetFlag { id: jpeg, flag: Flag::Pick },
+                Op::SetRating { id: jpeg, rating: 3 },
+                Op::SetLabel { id: jpeg, label: Some(ColorLabel::Blue) },
+            ],
+        })
+        .unwrap();
+    for (params, ordinary) in [
+        (json!({"ids":[raw.0,other.0],"rejectBelow":101.0,"similarity":0.0}), Flag::Reject),
+        (json!({"ids":[raw.0,other.0],"pickBest":true,"similarity":0.0}), Flag::None),
+    ] {
+        let r = s.execute("photo.analyze", &params).unwrap();
+        assert_eq!(r["groups"], 1, "{r}");
+        assert!(an(&s, raw).best, "checker RAW should be sharper than flat control");
+        assert_eq!(r["preservedMixedFlags"], 1, "{r}");
+        assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, other)], [Flag::None, Flag::Pick, ordinary]);
+        assert_eq!(s.catalog.photo(jpeg).unwrap().rating, 3);
+        assert_eq!(s.catalog.photo(jpeg).unwrap().label, Some(ColorLabel::Blue));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(raw).unwrap().analysis.is_none());
+        assert_eq!([flag(&s, raw), flag(&s, jpeg), flag(&s, other)], [Flag::None, Flag::Pick, Flag::None]);
+    }
+}

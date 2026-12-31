@@ -711,11 +711,32 @@ pub(crate) fn source_mismatch(app: &LightcraftApp) -> bool {
     }
     source != current
 }
+fn requires_original_choice(app: &LightcraftApp, key: u64) -> bool {
+    app.session.cull_run.as_ref().is_some_and(|run| run.requires_original_choice(&app.session.catalog, key))
+}
+/// In the AB body there is no Stage dock message. One existing toast
+/// explains a blocked gesture there; Stage retains its inline message.
+fn original_choice_refusal(app: &mut LightcraftApp) {
+    app.cull_view.armed = None;
+    app.cull_view.armed_keep = None;
+    let message = tr("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.");
+    if app.cull_view.mode == Mode::AB {
+        app.toast_error_now(message);
+    } else {
+        app.cull_view.message = Some(message.into());
+    }
+}
 pub(crate) fn action(app: &mut LightcraftApp, id: &str, mut p: Value) {
     if source_mismatch(app) {
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
         app.cull_view.message = Some(tr("Source or filters changed. Start culling this source first.").into());
+        return;
+    }
+    if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label")
+        && target(app).is_some_and(|t| requires_original_choice(app, t.photo))
+    {
+        original_choice_refusal(app);
         return;
     }
     if matches!(id, "cull.commit" | "cull.pick" | "cull.reject" | "cull.clear" | "cull.rate" | "cull.label") && !ab::ready_or_single(app) {
@@ -2102,6 +2123,12 @@ fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
 }
 
 fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
+    if requires_original_choice(app, s.target.photo) {
+        return (
+            tr("Keep blocked").to_owned(),
+            tr("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.").to_owned(),
+        );
+    }
     let Some(scope) = s.keep_scope else {
         let unknown = tr("Keep; stack decision scope unavailable");
         return if app.cull_view.armed == Some(s.target) {

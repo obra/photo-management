@@ -333,8 +333,16 @@ impl CullRun {
         self.exposure_guards.borrow().legacy_reauth() && exposure_variation::current_frozen_trio(self.run.stops(), stop, &self.frozen).is_some()
     }
 
+    /// Visual pairing is independent of authority to overwrite mixed original marks.
+    pub fn requires_original_choice(&self, catalog: &Catalog, key: u64) -> bool {
+        catalog.settings().pairs && !catalog.companions(catalog.shown_for(PhotoId(key))).is_empty() && mixed_file_marks(catalog, key)
+    }
+
     pub fn plan(&self, catalog: &Catalog) -> Option<Commit> {
-        self.staged()?;
+        let key = self.staged()?;
+        if self.requires_original_choice(catalog, key) {
+            return None;
+        }
         self.run.plan_commit().map(|plan| self.protect_plan(catalog, plan))
     }
 
@@ -342,6 +350,9 @@ impl CullRun {
     /// same protection filter as the actual staged commit (no staging/IO).
     pub fn plan_for(&self, catalog: &Catalog, key: u64) -> Option<Commit> {
         self.staged()?;
+        if self.requires_original_choice(catalog, key) {
+            return None;
+        }
         self.run.plan_commit_for_current_stop(key).map(|plan| self.protect_plan(catalog, plan))
     }
 
