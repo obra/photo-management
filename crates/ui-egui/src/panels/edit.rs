@@ -838,7 +838,7 @@ mod auto_sync_banner_tests {
                     ui.set_width(110.0);
                     let tokens = crate::theme::Tokens::get(ui.ctx());
                     assert!(ui.available_width() - crate::widgets::text_button_size(ui, "Turn Off") - ui.spacing().item_spacing.x < 80.0);
-                    auto_sync_banner(&mut app, ui, 123, &tokens);
+                    super::auto_sync_banner(&mut app, ui, 123, &tokens);
                 });
             });
             action = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "button:autoSyncOff").map(|(_, rect)| rect);

@@ -1745,7 +1745,8 @@ fn assert_develop_sidebar_toggle(h: &Headless, visible: bool) {
     use egui::accesskit::{Role, Toggled};
     let hit = crate::control::widget_hit(&h.app, "icon:sidebar").expect("actual sidebar toggle");
     assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
-    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap().update();
+    let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let tree = access.update();
     let node = &tree.nodes.iter().find(|(id, _)| *id == hit.id.accesskit_id()).expect("native sidebar toggle").1;
     assert_eq!(node.role(), Role::Button);
     assert_eq!(node.label(), Some("Show/hide My Photos panel"));
