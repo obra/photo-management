@@ -1386,9 +1386,57 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
 }
 
+fn assert_blocked_keep_accessibility(h: &mut Headless, staged_target: super::Target) {
+    use egui::accesskit::{Action, Role};
+    let (id, node) = access_node(h, "cull:keep");
+    assert_eq!(node.role(), Role::Button);
+    assert!(node.label().is_some_and(|name| name.starts_with("Keep blocked.")
+        && name.contains("Different original decisions")
+        && name.contains("linked actions off")));
+    assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
+    access_action(h, Action::Focus, id);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    assert_eq!(tree.update().focus, id);
+    access_action(h, Action::Click, id);
+    assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
+    assert!(h.app.cull_view.armed.is_none());
+    assert_eq!(super::target(&h.app), Some(staged_target));
+}
+
+fn enter_compare_and_assert_blocked_keep(h: &mut Headless, cell: egui::Color32, compact_accent: egui::Color32) {
+    // The existing contact comparison uses the compact decision dock
+    // even when the enclosing Stage is wide.
+    key(h, "C");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    let keep = assert_keep_fill(h, "cull:keep", cell, compact_accent, true);
+    assert!((keep.width() - 122.0).abs() <= 1.0 && (keep.height() - 30.0).abs() <= 1.0, "{keep:?}");
+    let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
+    assert!(h.app.cull_view.armed.is_none());
+}
+
+fn return_to_ordinary_stage_and_assert_keep(h: &mut Headless, ordinary: u64, neutral: egui::Color32, accent: egui::Color32, width: f32) {
+    key(h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    super::action(&mut h.app, "cull.go", json!({"photo":ordinary}));
+    h.events.push(egui::Event::PointerGone);
+    for _ in 0..4 {
+        h.step();
+    }
+    let ordinary_stage = super::snapshot(&h.app).unwrap();
+    assert_eq!(ordinary_stage.target.photo, ordinary);
+    assert!(!super::requires_original_choice(&h.app, ordinary) && ordinary_stage.keep_scope.is_some());
+    let keep = assert_keep_fill(h, "cull:keep", neutral, accent, false);
+    assert!(keep.width() + 1.0 >= width && (keep.height() - 40.0).abs() <= 1.0, "{keep:?}");
+    assert!(!h.painted_text().iter().any(|s| s == "Keep blocked"));
+}
+
 #[test]
 fn mixed_keep_refusal_has_neutral_paint_and_keeps_the_real_dock_hit() {
-    use egui::accesskit::{Action, Role};
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
     let lib = SyntheticLibrary::with_photos("keeper-refusal-role", 2);
     let mut app = lib.app();
@@ -1449,48 +1497,12 @@ fn mixed_keep_refusal_has_neutral_paint_and_keeps_the_real_dock_hit() {
         assert_eq!(blocked, dock_control_rect(&h, "cull:keep"));
         assert!((blocked.width() - width).abs() <= 1.0 && (blocked.height() - 40.0).abs() <= 1.0, "{blocked:?}");
         assert!(h.painted_text().iter().any(|s| s == "Keep blocked"));
-        let (id, node) = access_node(&h, "cull:keep");
-        assert_eq!(node.role(), Role::Button);
-        assert!(node.label().is_some_and(|name| name.starts_with("Keep blocked.")
-            && name.contains("Different original decisions")
-            && name.contains("linked actions off")));
-        assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
-        access_action(&mut h, Action::Focus, id);
-        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
-        assert_eq!(tree.update().focus, id);
-        access_action(&mut h, Action::Click, id);
-        assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
-        assert!(h.app.cull_view.armed.is_none());
-        assert_eq!(super::target(&h.app), Some(staged.target));
+        assert_blocked_keep_accessibility(&mut h, staged.target);
         assert_eq!(physical(&h), before);
 
-        // The existing contact comparison uses the compact decision dock
-        // even when the enclosing Stage is wide.
-        key(&mut h, "C");
-        for _ in 0..4 {
-            h.step();
-        }
-        assert_eq!(h.app.cull_view.mode, Mode::Compare);
-        let keep = assert_keep_fill(&h, "cull:keep", t.cell, compact_accent, true);
-        assert!((keep.width() - 122.0).abs() <= 1.0 && (keep.height() - 30.0).abs() <= 1.0, "{keep:?}");
-        let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
-        assert_eq!(r["ok"], true, "{r}");
-        assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
-        assert!(h.app.cull_view.armed.is_none());
+        enter_compare_and_assert_blocked_keep(&mut h, t.cell, compact_accent);
         assert_eq!(physical(&h), before);
-        key(&mut h, "C");
-        assert_eq!(h.app.cull_view.mode, Mode::Stage);
-        super::action(&mut h.app, "cull.go", json!({"photo":ordinary[0].0}));
-        h.events.push(egui::Event::PointerGone);
-        for _ in 0..4 {
-            h.step();
-        }
-        let ordinary_stage = super::snapshot(&h.app).unwrap();
-        assert_eq!(ordinary_stage.target.photo, ordinary[0].0);
-        assert!(!super::requires_original_choice(&h.app, ordinary[0].0) && ordinary_stage.keep_scope.is_some());
-        let keep = assert_keep_fill(&h, "cull:keep", neutral, accent, false);
-        assert!(keep.width() + 1.0 >= width && (keep.height() - 40.0).abs() <= 1.0, "{keep:?}");
-        assert!(!h.painted_text().iter().any(|s| s == "Keep blocked"));
+        return_to_ordinary_stage_and_assert_keep(&mut h, ordinary[0].0, neutral, accent, width);
         assert_eq!(physical(&h), before);
         assert_eq!(h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap(), receipt_before);
     }

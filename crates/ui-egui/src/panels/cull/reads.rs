@@ -1262,45 +1262,12 @@ mod tests {
     #[test]
     fn mixed_stage_original_previews_are_passive_and_keep_review_context() {
         use crate::headless::Headless;
-        use lightcraft_catalog::{MediaKind, Op, Photo, Source};
         use std::time::Duration;
 
         for [width, height] in [[1025.0, 800.0], [1600.0, 1000.0]] {
-            let mut session = lightcraft_engine::Session::new();
-            let ids = std::array::from_fn::<_, 4, _>(|_| session.catalog.alloc_photo_id());
+            let (mut h, ids) = mixed_preview_stage(width, height);
             let [raw, jpeg, heif, other] = ids;
-            let captured = "2026-01-01T10:00:00";
-            for (id, name, format, kind, flag, rating, label) in [
-                (raw, "PAIR.DNG", "DNG", MediaKind::Raw, Flag::Reject, 4, None),
-                (jpeg, "PAIR.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3, Some(ColorLabel::Blue)),
-                (heif, "PAIR.HEIC", "HEIC", MediaKind::Image, Flag::None, 2, Some(ColorLabel::Red)),
-                (other, "OTHER.JPG", "JPEG", MediaKind::Image, Flag::None, 1, None),
-            ] {
-                let mut photo =
-                    Photo::new(id, Source::File { path: format!("/synthetic-review-preview/{name}") }, name, format, 6000, 4000, captured);
-                photo.kind = kind;
-                photo.captured = Some(captured.into());
-                photo.flag = flag;
-                photo.rating = rating;
-                photo.label = label;
-                session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-            }
-            assert_eq!(session.catalog.shown_for(jpeg), raw);
-            assert_eq!(session.catalog.shown_for(heif), raw);
-            assert_eq!(session.catalog.companions(raw).len(), 2);
-            let mut app = LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
-            app.ui.settings.gpu = false;
-            app.run("library.pairs", json!({"on":true})).unwrap();
-            app.run("reads.pause", json!({"on":true})).unwrap();
-            app.run("library.select", json!({"ids":[other.0],"active":other.0})).unwrap();
-            let mut h = Headless::new(app, [width, height], 1.0);
-            h.view.ctx.enable_accesskit();
             let timeout = Duration::from_secs(20);
-            h.app.run("view.cull", json!({"ids":[raw.0,other.0],"name":"Mixed originals"})).unwrap();
-            assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
-            h.app.run("cull.scope", json!({"scope":"all"})).unwrap();
-            h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
-            assert!(matches!(h.app.cull_view.mode, super::super::Mode::Stage));
             let marks = |h: &Headless| {
                 ids.map(|id| {
                     let p = h.app.session.catalog.photo(id).unwrap();
@@ -1322,101 +1289,16 @@ mod tests {
             };
             let before = facts(&h);
             let receipt = h.app.run("cull.undoLastInfo", json!({})).unwrap();
-            if !h.app.cull_view.reads {
-                h.step();
-                assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:reads-toggle"}), timeout)["ok"], true);
-            }
-            for member in [raw, jpeg, heif] {
-                let id = format!("exposure:preview-empty:{}", member.0);
-                assert!(h.step_until(timeout, |h| crate::control::widget_rect(&h.app, &id).is_some()), "{id}");
-                let r = crate::control::widget_rect(&h.app, &id).unwrap();
-                let stage = crate::control::widget_rect(&h.app, "cull:stage").unwrap();
-                assert!(r.is_positive() && r.left() >= stage.right() && r.right() <= width && r.bottom() <= height, "{id}: {r:?}, stage {stage:?}");
-                assert!(crate::control::widget_hit(&h.app, &id).is_none(), "a preview slot never owns a click");
-                assert!(crate::control::widget_rect(&h.app, &format!("exposure:preview:{}", member.0)).is_none(), "no borrowed preview");
-                assert!(
-                    crate::control::widget_hit(&h.app, &format!("exposure:inspect:{}", member.0)).is_some(),
-                    "existing Detail link remains available"
-                );
-            }
+            assert_empty_stage_preview_slots(&mut h, [raw, jpeg, heif], width, height, timeout);
             let original_hit = crate::control::widget_hit(&h.app, &format!("exposure:inspect:{}", jpeg.0)).unwrap();
             // Probe the exact production entry on a root paint with unswapped
             // snapshot arguments, not just the next normal paint.
             let old_target = super::super::target(&h.app).unwrap();
-            let draw_rows = |h: &mut Headless, target: super::super::Target| {
-                let mut view = crate::headless::HeadlessView::new();
-                crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
-                let mut geometry = Vec::new();
-                for i in 0..3 {
-                    view.run(crate::headless::HeadlessView::raw_input(vec2(260.0, 380.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
-                        exposure_files(&mut h.app, ui, target);
-                    });
-                    geometry = crate::widgets::take_registry(&view.ctx);
-                }
-                geometry
-            };
-            let current_rows = draw_rows(&mut h, old_target);
+            let current_rows = draw_mixed_preview_rows(&mut h, old_target);
             assert!(current_rows.iter().any(|(id, _)| id == &format!("exposure:preview-empty:{}", jpeg.0)), "direct probe positive control");
 
-            // Also exercise the real rows entry with a stale Stage paint
-            // after local drawer/mode changes. Compare and the actual AB
-            // pair/single fallback keep their existing read-only text links
-            // only when their own drawer is open, without the new previews.
-            let ab_reads = h.app.cull_view.ab.reads;
-            let inspect = format!("exposure:inspect:{}", jpeg.0);
-            h.app.cull_view.mode = super::super::Mode::Compare;
-            h.app.cull_view.reads = true;
-            let compare = draw_rows(&mut h, old_target);
-            assert!(compare.iter().any(|(id, _)| id == &inspect));
-            assert!(!compare.iter().any(|(id, _)| id.starts_with("exposure:preview")));
-            h.app.cull_view.reads = false;
-            assert!(!draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "closed Compare drawer");
-            h.app.cull_view.mode = super::super::Mode::AB;
-            let snapshot = super::super::snapshot(&h.app).unwrap();
-            let paired = super::super::ab::pair(&h.app, &snapshot).is_some();
-            h.app.cull_view.ab.reads = paired;
-            h.app.cull_view.reads = !paired;
-            let ab = draw_rows(&mut h, old_target);
-            assert!(ab.iter().any(|(id, _)| id == &inspect), "the active AB drawer still has its file links");
-            assert!(!ab.iter().any(|(id, _)| id.starts_with("exposure:preview")));
-            h.app.cull_view.ab.reads = !paired;
-            h.app.cull_view.reads = paired;
-            assert!(
-                !draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
-                "the inactive AB drawer cannot own a stale row"
-            );
-            h.app.cull_view.mode = super::super::Mode::Board;
-            h.app.cull_view.reads = true;
-            assert!(
-                !draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
-                "Board has no Stage drawer even at the same target"
-            );
-            h.app.cull_view.mode = super::super::Mode::Stage;
-            h.app.cull_view.ab.reads = ab_reads;
-            h.app.cull_view.reads = true;
-
-            // A host barrier can become visible after the parent snapshot.
-            // Probe before that overlay is drawn, without actually opening a
-            // library or executing any prompt action.
-            h.app.ui.dialog = Some(crate::state::Dialog::Archive);
-            assert!(!draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered dialog");
-            h.app.ui.dialog = None;
-            h.app.quit_prompt = Some(crate::QuitPrompt::Tasks("synthetic task prompt".into()));
-            assert!(crate::panels::notices::blocks_input(&h.app));
-            assert!(!draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered notices prompt");
-            h.app.quit_prompt = None;
-            h.app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new("/synthetic-no-open", "synthetic problem"));
-            assert!(crate::panels::library_problem::blocks_dialog_input(&h.app));
-            assert!(!draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered library problem");
-            h.app.library_problem = None;
-            assert!(crate::library_open::later(&mut h.app, "app.openLibrary", &json!({"path":"/synthetic-no-open"})).is_some());
-            assert!(crate::library_open::blocks_input(&h.app));
-            assert!(!draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered pending library open");
-            h.app.opening_library = None;
-            assert!(
-                draw_rows(&mut h, old_target).iter().any(|(id, _)| id == &inspect),
-                "the current open Stage drawer still renders after an unexecuted blocker"
-            );
+            assert_stale_stage_drawer_modes(&mut h, old_target, jpeg);
+            assert_stale_stage_host_barriers(&mut h, old_target, jpeg);
 
             assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("exposure:mark:") || id.starts_with("exposure:rate:")));
             assert_eq!(facts(&h), before);
@@ -1426,7 +1308,7 @@ mod tests {
             h.step();
             assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("exposure:preview")));
             assert!(
-                !draw_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
+                !draw_mixed_preview_rows(&mut h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
                 "closed Reads cannot demand a preview or register a file link"
             );
             assert_eq!(facts(&h), before);
@@ -1434,49 +1316,217 @@ mod tests {
             assert!(h.step_until(timeout, |h| crate::control::widget_rect(&h.app, &format!("exposure:preview-empty:{}", jpeg.0)).is_some()));
             assert_eq!(facts(&h), before);
 
-            // Moving deliberately to another exposure clears this rail's
-            // member geometry; returning displays current exact membership.
-            h.app.run("cull.go", json!({"photo":other.0})).unwrap();
-            assert_ne!(super::super::target(&h.app), Some(old_target));
-            let stale = draw_rows(&mut h, old_target);
-            assert!(
-                !stale.iter().any(|(id, _)| id.starts_with("exposure:preview") || id.starts_with("exposure:inspect")),
-                "old snapshot after navigation"
-            );
-            h.step();
-            assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("exposure:preview")));
-            h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
-            assert!(h.step_until(timeout, |h| crate::control::widget_rect(&h.app, &format!("exposure:preview-empty:{}", jpeg.0)).is_some()));
+            navigate_mixed_stage_away_and_back(&mut h, [raw, jpeg, other], old_target, timeout);
             assert_eq!(marks(&h), before.7);
             assert!(h.app.session.catalog.settings().pairs);
             assert_eq!(h.app.ui.view, crate::state::ViewMode::Cull);
             assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), receipt);
-            let fresh_hit = crate::control::widget_hit(&h.app, &format!("exposure:inspect:{}", jpeg.0)).unwrap();
-            assert_ne!(original_hit.id, fresh_hit.id, "stage ABA must retire the prior modified row's native identity");
-            h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
-                action: egui::accesskit::Action::Click,
-                target_tree: egui::accesskit::TreeId::ROOT,
-                target_node: original_hit.id.accesskit_id(),
-                data: None,
-            }));
-            h.step();
-            assert_eq!(h.app.ui.view, crate::state::ViewMode::Cull, "stale AX row must not switch to Detail");
+            assert_prior_stage_row_identity_retired(&mut h, jpeg, original_hit.id);
             assert_eq!(marks(&h), before.7);
 
-            // The old explicit link still leaves Review to inspect an exact
-            // file. Unlike the passive thumbnail, this does change selection.
-            let before_detail = h.app.session.cull_run.as_ref().unwrap().run().save_position();
-            assert_eq!(h.request("ui.clickWidget", json!({"id":format!("exposure:inspect:{}",jpeg.0)}), timeout)["ok"], true);
-            assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
-            let stale = draw_rows(&mut h, old_target);
-            assert!(!stale.iter().any(|(id, _)| id.starts_with("exposure:preview") || id.starts_with("exposure:inspect")), "old snapshot after exit");
-            assert_eq!(h.app.session.active(), Some(jpeg));
-            assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
-            assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().save_position(), before_detail);
+            assert_exact_mixed_stage_detail_link(&mut h, jpeg, old_target, timeout);
             assert_eq!(marks(&h), before.7);
             assert!(h.app.session.catalog.settings().pairs);
             assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), receipt);
         }
+    }
+
+    fn mixed_preview_stage(width: f32, height: f32) -> (crate::headless::Headless, [PhotoId; 4]) {
+        use crate::headless::Headless;
+        use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+        use std::time::Duration;
+
+        let mut session = lightcraft_engine::Session::new();
+        let ids = std::array::from_fn::<_, 4, _>(|_| session.catalog.alloc_photo_id());
+        let [raw, jpeg, heif, other] = ids;
+        let captured = "2026-01-01T10:00:00";
+        for (id, name, format, kind, flag, rating, label) in [
+            (raw, "PAIR.DNG", "DNG", MediaKind::Raw, Flag::Reject, 4, None),
+            (jpeg, "PAIR.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3, Some(ColorLabel::Blue)),
+            (heif, "PAIR.HEIC", "HEIC", MediaKind::Image, Flag::None, 2, Some(ColorLabel::Red)),
+            (other, "OTHER.JPG", "JPEG", MediaKind::Image, Flag::None, 1, None),
+        ] {
+            let mut photo = Photo::new(id, Source::File { path: format!("/synthetic-review-preview/{name}") }, name, format, 6000, 4000, captured);
+            photo.kind = kind;
+            photo.captured = Some(captured.into());
+            photo.flag = flag;
+            photo.rating = rating;
+            photo.label = label;
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        assert_eq!(session.catalog.shown_for(jpeg), raw);
+        assert_eq!(session.catalog.shown_for(heif), raw);
+        assert_eq!(session.catalog.companions(raw).len(), 2);
+        let mut app = LightcraftApp::new(session, crate::Services { png: None, ..Default::default() });
+        app.ui.settings.gpu = false;
+        app.run("library.pairs", json!({"on":true})).unwrap();
+        app.run("reads.pause", json!({"on":true})).unwrap();
+        app.run("library.select", json!({"ids":[other.0],"active":other.0})).unwrap();
+        let mut h = Headless::new(app, [width, height], 1.0);
+        h.view.ctx.enable_accesskit();
+        let timeout = Duration::from_secs(20);
+        h.app.run("view.cull", json!({"ids":[raw.0,other.0],"name":"Mixed originals"})).unwrap();
+        assert_eq!(h.request("ui.key", json!({"key":"Enter"}), timeout)["ok"], true);
+        h.app.run("cull.scope", json!({"scope":"all"})).unwrap();
+        h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
+        assert!(matches!(h.app.cull_view.mode, super::super::Mode::Stage));
+        (h, ids)
+    }
+
+    fn assert_empty_stage_preview_slots(
+        h: &mut crate::headless::Headless,
+        members: [PhotoId; 3],
+        width: f32,
+        height: f32,
+        timeout: std::time::Duration,
+    ) {
+        if !h.app.cull_view.reads {
+            h.step();
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"cull:reads-toggle"}), timeout)["ok"], true);
+        }
+        for member in members {
+            let id = format!("exposure:preview-empty:{}", member.0);
+            assert!(h.step_until(timeout, |h| crate::control::widget_rect(&h.app, &id).is_some()), "{id}");
+            let r = crate::control::widget_rect(&h.app, &id).unwrap();
+            let stage = crate::control::widget_rect(&h.app, "cull:stage").unwrap();
+            assert!(r.is_positive() && r.left() >= stage.right() && r.right() <= width && r.bottom() <= height, "{id}: {r:?}, stage {stage:?}");
+            assert!(crate::control::widget_hit(&h.app, &id).is_none(), "a preview slot never owns a click");
+            assert!(crate::control::widget_rect(&h.app, &format!("exposure:preview:{}", member.0)).is_none(), "no borrowed preview");
+            assert!(
+                crate::control::widget_hit(&h.app, &format!("exposure:inspect:{}", member.0)).is_some(),
+                "existing Detail link remains available"
+            );
+        }
+    }
+
+    fn draw_mixed_preview_rows(h: &mut crate::headless::Headless, target: super::super::Target) -> Vec<(String, Rect)> {
+        let mut view = crate::headless::HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
+        let mut geometry = Vec::new();
+        for i in 0..3 {
+            view.run(crate::headless::HeadlessView::raw_input(vec2(260.0, 380.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
+                exposure_files(&mut h.app, ui, target);
+            });
+            geometry = crate::widgets::take_registry(&view.ctx);
+        }
+        geometry
+    }
+
+    fn assert_stale_stage_drawer_modes(h: &mut crate::headless::Headless, old_target: super::super::Target, jpeg: PhotoId) {
+        // Also exercise the real rows entry with a stale Stage paint
+        // after local drawer/mode changes. Compare and the actual AB
+        // pair/single fallback keep their existing read-only text links
+        // only when their own drawer is open, without the new previews.
+        let ab_reads = h.app.cull_view.ab.reads;
+        let inspect = format!("exposure:inspect:{}", jpeg.0);
+        h.app.cull_view.mode = super::super::Mode::Compare;
+        h.app.cull_view.reads = true;
+        let compare = draw_mixed_preview_rows(h, old_target);
+        assert!(compare.iter().any(|(id, _)| id == &inspect));
+        assert!(!compare.iter().any(|(id, _)| id.starts_with("exposure:preview")));
+        h.app.cull_view.reads = false;
+        assert!(!draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "closed Compare drawer");
+        h.app.cull_view.mode = super::super::Mode::AB;
+        let snapshot = super::super::snapshot(&h.app).unwrap();
+        let paired = super::super::ab::pair(&h.app, &snapshot).is_some();
+        h.app.cull_view.ab.reads = paired;
+        h.app.cull_view.reads = !paired;
+        let ab = draw_mixed_preview_rows(h, old_target);
+        assert!(ab.iter().any(|(id, _)| id == &inspect), "the active AB drawer still has its file links");
+        assert!(!ab.iter().any(|(id, _)| id.starts_with("exposure:preview")));
+        h.app.cull_view.ab.reads = !paired;
+        h.app.cull_view.reads = paired;
+        assert!(
+            !draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
+            "the inactive AB drawer cannot own a stale row"
+        );
+        h.app.cull_view.mode = super::super::Mode::Board;
+        h.app.cull_view.reads = true;
+        assert!(
+            !draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")),
+            "Board has no Stage drawer even at the same target"
+        );
+        h.app.cull_view.mode = super::super::Mode::Stage;
+        h.app.cull_view.ab.reads = ab_reads;
+        h.app.cull_view.reads = true;
+    }
+
+    fn assert_stale_stage_host_barriers(h: &mut crate::headless::Headless, old_target: super::super::Target, jpeg: PhotoId) {
+        let inspect = format!("exposure:inspect:{}", jpeg.0);
+        // A host barrier can become visible after the parent snapshot.
+        // Probe before that overlay is drawn, without actually opening a
+        // library or executing any prompt action.
+        h.app.ui.dialog = Some(crate::state::Dialog::Archive);
+        assert!(!draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered dialog");
+        h.app.ui.dialog = None;
+        h.app.quit_prompt = Some(crate::QuitPrompt::Tasks("synthetic task prompt".into()));
+        assert!(crate::panels::notices::blocks_input(&h.app));
+        assert!(!draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered notices prompt");
+        h.app.quit_prompt = None;
+        h.app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new("/synthetic-no-open", "synthetic problem"));
+        assert!(crate::panels::library_problem::blocks_dialog_input(&h.app));
+        assert!(!draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered library problem");
+        h.app.library_problem = None;
+        assert!(crate::library_open::later(&mut h.app, "app.openLibrary", &json!({"path":"/synthetic-no-open"})).is_some());
+        assert!(crate::library_open::blocks_input(&h.app));
+        assert!(!draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id.starts_with("exposure:")), "covered pending library open");
+        h.app.opening_library = None;
+        assert!(
+            draw_mixed_preview_rows(h, old_target).iter().any(|(id, _)| id == &inspect),
+            "the current open Stage drawer still renders after an unexecuted blocker"
+        );
+    }
+
+    fn navigate_mixed_stage_away_and_back(
+        h: &mut crate::headless::Headless,
+        [raw, jpeg, other]: [PhotoId; 3],
+        old_target: super::super::Target,
+        timeout: std::time::Duration,
+    ) {
+        // Moving deliberately to another exposure clears this rail's
+        // member geometry; returning displays current exact membership.
+        h.app.run("cull.go", json!({"photo":other.0})).unwrap();
+        assert_ne!(super::super::target(&h.app), Some(old_target));
+        let stale = draw_mixed_preview_rows(h, old_target);
+        assert!(
+            !stale.iter().any(|(id, _)| id.starts_with("exposure:preview") || id.starts_with("exposure:inspect")),
+            "old snapshot after navigation"
+        );
+        h.step();
+        assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("exposure:preview")));
+        h.app.run("cull.go", json!({"photo":raw.0})).unwrap();
+        assert!(h.step_until(timeout, |h| crate::control::widget_rect(&h.app, &format!("exposure:preview-empty:{}", jpeg.0)).is_some()));
+    }
+
+    fn assert_prior_stage_row_identity_retired(h: &mut crate::headless::Headless, jpeg: PhotoId, original_hit_id: egui::Id) {
+        let fresh_hit = crate::control::widget_hit(&h.app, &format!("exposure:inspect:{}", jpeg.0)).unwrap();
+        assert_ne!(original_hit_id, fresh_hit.id, "stage ABA must retire the prior modified row's native identity");
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: original_hit_id.accesskit_id(),
+            data: None,
+        }));
+        h.step();
+        assert_eq!(h.app.ui.view, crate::state::ViewMode::Cull, "stale AX row must not switch to Detail");
+    }
+
+    fn assert_exact_mixed_stage_detail_link(
+        h: &mut crate::headless::Headless,
+        jpeg: PhotoId,
+        old_target: super::super::Target,
+        timeout: std::time::Duration,
+    ) {
+        // The old explicit link still leaves Review to inspect an exact
+        // file. Unlike the passive thumbnail, this does change selection.
+        let before_detail = h.app.session.cull_run.as_ref().unwrap().run().save_position();
+        assert_eq!(h.request("ui.clickWidget", json!({"id":format!("exposure:inspect:{}",jpeg.0)}), timeout)["ok"], true);
+        assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+        let stale = draw_mixed_preview_rows(h, old_target);
+        assert!(!stale.iter().any(|(id, _)| id.starts_with("exposure:preview") || id.starts_with("exposure:inspect")), "old snapshot after exit");
+        assert_eq!(h.app.session.active(), Some(jpeg));
+        assert_eq!(h.app.session.selection.ids.as_slice(), &[jpeg]);
+        assert_eq!(h.app.session.cull_run.as_ref().unwrap().run().save_position(), before_detail);
     }
 
     /// Synthetic loader, real renderer/current texture and trim. A visible
