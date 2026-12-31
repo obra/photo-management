@@ -218,14 +218,14 @@ mod tests {
         crate::theme::apply_kind(&view.ctx, theme);
         view.ctx.enable_accesskit();
         let expected = match score {
-            Some(v) if (1.0..=10.0).contains(&v) => format!("{v:.1} of 10"),
+            Some(v) if origin != Source::Unknown && (1.0..=10.0).contains(&v) => format!("{v:.1} of 10"),
             _ => "Reading unavailable".to_owned(),
         };
         let expected_origin = match origin {
             Source::File => "File preview",
             Source::Preview => "Camera preview",
             Source::Render => "Rendered preview (origin not recorded)",
-            Source::Unknown => unreachable!(),
+            Source::Unknown => "Reading unavailable",
         };
         let mut row = Rect::NOTHING;
         let mut spoken = false;
@@ -330,6 +330,9 @@ mod tests {
                     .any(|s| s.contains("1728") || s.contains("File preview") || s.contains("Camera preview") || s.contains("Rendered preview"))
             );
         }
+        let (_, unknown) = paint_source(Some(5.5), Source::Unknown, ThemeKind::Charcoal, 260.0);
+        assert!(unknown.iter().any(|s| s.contains("—")));
+        assert!(!unknown.iter().any(|s| s.contains("5.5")));
     }
 
     #[test]
