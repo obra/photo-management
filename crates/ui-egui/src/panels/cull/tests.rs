@@ -2517,6 +2517,33 @@ fn compact_notice_paint(h: &Headless, message: &str, must_fit: bool) -> (egui::R
     (text, rows)
 }
 
+/// Independently read the actual contact-cell response from the native tree.
+fn compact_compare_cell(h: &Headless, id: u64) -> egui::Rect {
+    use egui::accesskit::Role;
+    let name = format!("Photo {id}");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is enabled");
+    let bounds = tree
+        .update()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| (node.role() == Role::ListItem && node.label() == Some(name.as_str())).then(|| node.bounds()).flatten())
+        .expect("actual contact cell has bounds");
+    egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32))
+}
+
+fn compact_compare_canvas(h: &Headless, frames: &[lightcraft_catalog::PhotoId]) -> egui::Rect {
+    // Three actual cells span all four edges of the two-by-two matrix; the
+    // matte adds five points on each outside edge (pictures::multi).
+    assert_eq!(frames.len(), 3);
+    let cells = frames.iter().map(|id| compact_compare_cell(h, id.0)).reduce(|a, b| a.union(b)).unwrap().expand(5.0);
+    let canvas = h.app.canvas_rect.expect("current Compare canvas");
+    assert!(
+        canvas.is_positive() && (canvas.min - cells.min).length() <= 1.0 && (canvas.max - cells.max).length() <= 1.0,
+        "{canvas:?} != actual contact cells {cells:?}"
+    );
+    canvas
+}
+
 #[test]
 fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_boundary() {
     let lib = SyntheticLibrary::with_photos("compact-compare-notice", 4);
@@ -2545,7 +2572,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
         for _ in 0..4 {
             h.step();
         }
-        let baseline = h.app.canvas_rect.unwrap();
+        let baseline = compact_compare_canvas(&h, &ids[..3]);
         let keep_before = dock_control_rect(&h, "cull:keep");
         let undo_before = dock_control_rect(&h, "cull:undo");
         let scope_before = dock_control_rect(&h, "cull:scope");
@@ -2566,7 +2593,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
             "{text:?}, scope {scope:?}"
         );
         assert!(!text.intersects(keep) && !text.intersects(undo));
-        let used = baseline.height() - h.app.canvas_rect.unwrap().height();
+        let used = baseline.height() - compact_compare_canvas(&h, &ids[..3]).height();
         assert!((14.0..26.0).contains(&used), "a real one-line notice should not reserve the old unused 26pt row: {used}");
         assert_eq!(super::target(&h.app), target);
     }
@@ -2578,7 +2605,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     for _ in 0..4 {
         h.step();
     }
-    let notice_only = h.app.canvas_rect.unwrap().height();
+    let notice_only = compact_compare_canvas(&h, &ids[..3]).height();
     h.app.cull_view.hints = true;
     for _ in 0..4 {
         h.step();
@@ -2586,7 +2613,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     let (text, _) = compact_notice_paint(&h, message, true);
     assert!(text.bottom() <= h.size.y);
     assert!(h.painted_text().iter().any(|t| t == "←  Previous"));
-    let hint_used = notice_only - h.app.canvas_rect.unwrap().height();
+    let hint_used = notice_only - compact_compare_canvas(&h, &ids[..3]).height();
     assert!((24.0..=28.0).contains(&hint_used), "{hint_used}");
     h.app.cull_view.hints = false;
     let long = "Die Entscheidungen der Originaldateien unterscheiden sich. Öffnen Sie Belichtungsdateien oder deaktivieren Sie die verknüpften Aktionen, um eine Datei separat zu markieren. ".repeat(3);
@@ -2610,7 +2637,7 @@ fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_bou
     }
     let (_, rows) = compact_notice_paint(&h, &overflow, false);
     assert!(rows > 4);
-    assert!(notice_only - h.app.canvas_rect.unwrap().height() < 80.0);
+    assert!(notice_only - compact_compare_canvas(&h, &ids[..3]).height() < 80.0);
     dock_control_rect(&h, "cull:keep");
     dock_control_rect(&h, "cull:undo");
     assert_eq!(super::target(&h.app), target);
