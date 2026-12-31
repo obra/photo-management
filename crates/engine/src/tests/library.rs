@@ -1200,7 +1200,8 @@ fn pair_decisions_delete_restore_and_undo_follow_exposure_lead() {
     }
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
-    s.execute("photo.pick", &json!({"id": jpeg.0})).unwrap();
+    assert!(s.execute("photo.pick", &json!({"id": jpeg.0})).is_err(), "mixed physical ratings are not authority to mirror a single named file");
+    s.execute("photo.pick", &json!({"ids":[raw.0,jpeg.0]})).unwrap();
     for id in [raw, jpeg] {
         assert_eq!(s.catalog.photo(id).unwrap().flag, Flag::Pick);
     }
@@ -1587,4 +1588,79 @@ fn source_account_counts_distinct_catalog_original_paths_not_virtual_copies() {
     let account = s.execute("library.account", &json!({})).unwrap();
     assert_eq!(account["photos"], 3);
     assert_eq!(account["originalFiles"], 2, "the virtual copy shares the same stored path");
+}
+
+#[test]
+fn linked_mixed_marks_require_an_explicit_complete_physical_set() {
+    use lightcraft_catalog::{ColorLabel, Flag, LibrarySettings, MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let (raw, jpeg, other, heif) = (PhotoId(10001), PhotoId(10002), PhotoId(10003), PhotoId(10004));
+    let make = |id, name: &str, format, kind, flag, rating, label| {
+        let mut p = Photo::new(id, Source::File { path: format!("/fixtures/{name}") }, name, format, 600, 400, "2026-01-01T00:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T00:00:00".into());
+        p.flag = flag;
+        p.rating = rating;
+        p.label = label;
+        p
+    };
+    s.catalog
+        .apply(Op::Batch {
+            ops: vec![
+                Op::SetLibrarySettings { settings: LibrarySettings { pairs: true, ..Default::default() } },
+                Op::AddPhoto { photo: Box::new(make(raw, "same.NEF", "NEF", MediaKind::Raw, Flag::Reject, 4, Some(ColorLabel::Blue))) },
+                Op::AddPhoto { photo: Box::new(make(jpeg, "same.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3, Some(ColorLabel::Red))) },
+                Op::AddPhoto { photo: Box::new(make(other, "other.JPG", "JPEG", MediaKind::Image, Flag::None, 0, None)) },
+                Op::AddPhoto { photo: Box::new(make(heif, "same.HEIF", "HEIF", MediaKind::Image, Flag::None, 0, None)) },
+            ],
+        })
+        .unwrap();
+    assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
+    assert_eq!(s.catalog.companion_of(heif), Some(raw));
+    let marks = |s: &Session| {
+        [raw, jpeg, other, heif].map(|id| {
+            let p = s.catalog.photo(id).unwrap();
+            (p.flag, p.rating, p.label)
+        })
+    };
+    let before = marks(&s);
+    s.selection = crate::Selection::new(vec![raw], Some(raw));
+    let undo = s.undo.len();
+    let n = s.commits();
+    for (command, params) in [
+        ("photo.flag", json!({"ids":[raw.0],"flag":"none"})),
+        ("photo.flag", json!({"ids":[raw.0,jpeg.0],"flag":"none"})),
+        ("photo.rate", json!({"id":jpeg.0,"rating":5})),
+        ("photo.label", json!({"ids":[other.0,raw.0],"label":"green"})),
+        ("photo.clearLabel", json!({})),
+        ("photo.pick", json!({})),
+        ("photo.reject", json!({})),
+        ("photo.unflag", json!({})),
+        ("photo.cycleFlag", json!({})),
+        ("photo.increaseFlag", json!({})),
+        ("photo.decreaseFlag", json!({})),
+        ("photo.increaseRating", json!({})),
+        ("photo.decreaseRating", json!({})),
+        ("photo.rejectStack", json!({"id":raw.0})),
+    ] {
+        let e = s.execute(command, &params).expect_err(command).to_string();
+        assert!(e.contains("Different original decisions"), "{command}: {e}");
+        assert_eq!(marks(&s), before, "{command} must not affect even unrelated targets");
+        assert_eq!(s.undo.len(), undo);
+        assert_eq!(s.commits(), n);
+    }
+    assert_eq!(s.visible_cloned().len(), 2);
+    s.execute("photo.rate", &json!({"ids":[jpeg.0,raw.0,heif.0],"rating":5})).unwrap();
+    assert_eq!(marks(&s)[0].1, 5);
+    assert_eq!(marks(&s)[1].1, 5);
+    assert_eq!(marks(&s)[3].1, 5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(marks(&s), before);
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
+    s.execute("photo.flag", &json!({"id":jpeg.0,"flag":"none"})).unwrap();
+    assert_eq!(marks(&s)[0], before[0]);
+    assert_eq!(marks(&s)[1], (Flag::None, 3, Some(ColorLabel::Red)));
+    assert_eq!(s.visible_cloned().len(), 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(marks(&s), before);
 }

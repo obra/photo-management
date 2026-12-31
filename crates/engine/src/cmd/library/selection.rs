@@ -170,10 +170,51 @@ pub(super) fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(Ph
     Ok(json!({"changed": n}))
 }
 
+/// A linked visual group alone cannot authorize erasing an independent
+/// file-level decision. A genuinely explicit full physical ID set can still
+/// request the existing linked action; an implicit selection or one named
+/// logical lead cannot authorize the hidden members of a mixed group.
+fn mark_gesture_leads(s: &mut Session, p: &Value) -> Result<Vec<PhotoId>> {
+    let targets = s.gesture_targets(p)?;
+    if !s.catalog.settings().pairs {
+        return Ok(targets);
+    }
+    let explicitly_named = p.get("ids").is_some_and(Value::is_array);
+    let named: HashSet<_> = if explicitly_named { targets.iter().copied().collect() } else { HashSet::new() };
+    let mut seen = HashSet::with_capacity(targets.len());
+    let leads: Vec<_> = targets.into_iter().map(|id| s.catalog.shown_for(id)).filter(|id| seen.insert(*id)).collect();
+    for lead in &leads {
+        let companions = s.catalog.companions(*lead);
+        if !companions.is_empty()
+            && crate::cull_run::mixed_file_marks(&s.catalog, lead.0)
+            && !(named.contains(lead) && companions.iter().all(|id| named.contains(id)))
+        {
+            return Err(crate::EngineError::MixedOriginalDecisions);
+        }
+    }
+    Ok(leads)
+}
+
+/// Only decision commands use this stricter authority. Other file operations
+/// retain their existing separate review and confirmation requirements.
+pub(super) fn for_mark_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> Option<Op>) -> Result<Value> {
+    let leads = mark_gesture_leads(s, p)?;
+    let mut ops = Vec::new();
+    for lead in leads {
+        let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
+        ops.extend(std::iter::once(lead).chain(companions.iter().copied()).filter_map(&f));
+    }
+    let n = ops.len();
+    if n > 0 {
+        s.commit(label, Op::Batch { ops })?;
+    }
+    Ok(json!({"changed": n}))
+}
+
 /// Adjust the exposure lead's rating and mirror it onto companions; unchanged bounds do not create an undo step.
 pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<Value> {
     let mut ops = Vec::new();
-    for lead in s.gesture_leads(p)? {
+    for lead in mark_gesture_leads(s, p)? {
         let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.rating;
         let rating = (i16::from(old) + i16::from(delta)).clamp(0, 5) as u8;
         let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };
@@ -194,7 +235,7 @@ pub(super) fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) 
 /// raising/lowering clamps on reject < unflagged < pick. Unchanged photos make no history step.
 pub(super) fn change_flag(s: &mut Session, p: &Value, label: &str, step: impl Fn(Flag) -> Flag) -> Result<Value> {
     let mut ops = Vec::new();
-    for lead in s.gesture_leads(p)? {
+    for lead in mark_gesture_leads(s, p)? {
         let old = s.catalog.photo(lead).ok_or(lightcraft_catalog::CatalogError::NoPhoto(lead))?.flag;
         let flag = step(old);
         let companions = if s.catalog.settings().pairs { s.catalog.companions(lead) } else { &[] };

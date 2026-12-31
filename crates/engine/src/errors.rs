@@ -29,6 +29,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
     ModelMissing(AiModel),
+    /// A linked mark needs an explicit original-file choice.
+    MixedOriginalDecisions,
     Other,
 }
 
@@ -45,6 +47,7 @@ impl EngineError {
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
+            Self::MixedOriginalDecisions => ErrorKind::MixedOriginalDecisions,
             Self::Other(_) => ErrorKind::Other,
         }
     }

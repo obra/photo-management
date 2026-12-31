@@ -230,6 +230,11 @@ impl Session {
         if self.cull_run.as_ref().is_some_and(|run| !run.pair_scope_matches(&self.catalog)) {
             return Err(EngineError::Other("Exposure membership changed; start a fresh Cull run".into()));
         }
+        if self.cull_run.as_ref().is_some_and(|run| run.requires_original_choice(&self.catalog, chosen)) {
+            return Err(EngineError::Other(
+                "Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.".into(),
+            ));
+        }
         let ops = flag_ops(&self.catalog, marks);
         if ops.is_empty() {
             return Ok(false);

@@ -901,6 +901,9 @@ impl LightcraftApp {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
+                if e.kind == ErrorKind::MixedOriginalDecisions {
+                    self.toast_error_now(i18n::tr("Different original decisions. Review Exposure files or turn linked actions off."));
+                }
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);

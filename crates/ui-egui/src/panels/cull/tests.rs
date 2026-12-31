@@ -1349,6 +1349,7 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
         let stage = h.app.canvas_rect.expect("Cull stage is laid out");
         assert!(stage.width() >= 1025.0 * 0.55, "stage {stage:?}");
         assert!(h.painted_text().iter().any(|s| s.contains("Mixed decisions")));
+        assert!(h.painted_text().iter().any(|s| s.contains("Keep blocked")));
         for widget in ["cull:companions", "cull:keep", "cull:undo", "cull:scope"] {
             let rect = crate::control::widget_rect(&h.app, widget).unwrap_or_else(|| panic!("missing {widget}"));
             let hit = crate::control::widget_hit(&h.app, widget).unwrap_or_else(|| panic!("missing hit {widget}"));
@@ -1356,6 +1357,11 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
             assert!(hit.interact_rect.contains_rect(rect), "{widget} clipped: {:?} vs {rect:?}", hit.interact_rect);
         }
     }
+    key(&mut h, "Enter");
+    assert!(h.app.cull_view.armed.is_none(), "mixed selection must never arm Keep on an unread image");
+    assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
+    assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
+    assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
 }
 
 #[test]
