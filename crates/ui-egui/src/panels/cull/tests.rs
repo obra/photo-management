@@ -1307,6 +1307,28 @@ fn single_paired_stop_dock_preserves_mixed_originals_badge_and_progress() {
     }
 }
 
+/// Inspect the settled paint of the actual enabled response, not just its role
+/// name or a separate synthetic button. A stroke may be on a second rectangle.
+pub(super) fn assert_keep_fill(h: &Headless, name: &str, neutral: egui::Color32, accent: egui::Color32, blocked: bool) -> egui::Rect {
+    let rect = crate::control::widget_rect(&h.app, name).expect("Keep has a registered rectangle");
+    let hit = crate::control::widget_hit(&h.app, name).expect("Keep has a real response");
+    assert!(hit.enabled && hit.interact_rect.expand(1.0).contains_rect(rect), "{name}: {rect:?}");
+    assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), rect.center()), "{name} obstructed");
+    let fills: Vec<_> = h
+        .view
+        .painted_shapes()
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::epaint::Shape::Rect(r) if (r.rect.min - rect.min).length() <= 2.0 && (r.rect.max - rect.max).length() <= 2.0 => Some(r.fill),
+            _ => None,
+        })
+        .collect();
+    let (expected, other) = if blocked { (neutral, accent) } else { (accent, neutral) };
+    assert_ne!(expected, other);
+    assert!(fills.contains(&expected) && !fills.contains(&other), "{name} blocked={blocked}, rect={rect:?}, fills={fills:?}");
+    rect
+}
+
 #[test]
 fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
@@ -1362,6 +1384,116 @@ fn compact_paired_cull_keeps_mixed_status_and_dock_controls_unclipped() {
     assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
     assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
     assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+}
+
+#[test]
+fn mixed_keep_refusal_has_neutral_paint_and_keeps_the_real_dock_hit() {
+    use egui::accesskit::{Action, Role};
+    use lightcraft_catalog::{MediaKind, Op, Photo, Source};
+    let lib = SyntheticLibrary::with_photos("keeper-refusal-role", 2);
+    let mut app = lib.app();
+    let mut ordinary = app.session.visible_cloned();
+    ordinary.sort_unstable();
+    let dir = lib.paths()[0].parent().unwrap();
+    let raw = app.session.catalog.alloc_photo_id();
+    let jpeg = app.session.catalog.alloc_photo_id();
+    for (id, name, format, kind, flag, rating) in
+        [(raw, "MIXED.NEF", "NEF", MediaKind::Raw, Flag::Reject, 4), (jpeg, "MIXED.JPG", "JPEG", MediaKind::Image, Flag::Pick, 3)]
+    {
+        let mut p =
+            Photo::new(id, Source::File { path: dir.join(name).to_string_lossy().into_owned() }, name, format, 960, 640, "2026-01-01T11:00:00");
+        p.kind = kind;
+        p.captured = Some("2026-01-01T11:00:00".into());
+        p.flag = flag;
+        p.rating = rating;
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    app.run("library.pairs", json!({"on":true})).unwrap();
+    assert_eq!(app.session.catalog.companion_of(jpeg), Some(raw));
+    // A real grouped stage with two undecided siblings, not a wide viewport
+    // whose singleton would still render the compact dock.
+    app.run("stack.group", json!({"ids":[raw,ordinary[0],ordinary[1]],"top":raw,"collapsed":false})).unwrap();
+    for path in lib.paths() {
+        std::fs::remove_file(path).unwrap(); // no fabricated decision-quality picture
+    }
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":[raw,jpeg,ordinary[0],ordinary[1]]})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    let physical = |h: &Headless| {
+        [raw, jpeg, ordinary[0], ordinary[1]].map(|id| {
+            let p = h.app.session.catalog.photo(id).unwrap();
+            (p.flag, p.rating, p.label)
+        })
+    };
+    let before = physical(&h);
+    let receipt_before = h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap();
+    for (w, height) in [(1025.0, 700.0), (1280.0, 800.0), (1440.0, 900.0)] {
+        h.size = egui::vec2(w, height);
+        super::action(&mut h.app, "cull.go", json!({"photo":raw.0}));
+        h.events.push(egui::Event::PointerGone);
+        for _ in 0..4 {
+            h.step();
+        }
+        let staged = super::snapshot(&h.app).unwrap();
+        assert_eq!(staged.target.photo, raw.0);
+        assert_eq!(staged.frames.len(), 3);
+        assert!(super::grouped_stage(&h.app, &staged) && super::requires_original_choice(&h.app, raw.0));
+        let wide = w >= 1320.0 && height >= 840.0;
+        let t = crate::theme::Tokens::get(&h.view.ctx);
+        let p = crate::theme::ShellPalette::current(&h.view.ctx);
+        let compact_accent = super::selection_colors(t, h.view.ctx.global_style().visuals.dark_mode).0;
+        let (neutral, accent, width) = if wide { (p.field, p.accent, 204.0) } else { (t.cell, compact_accent, 122.0) };
+        let blocked = assert_keep_fill(&h, "cull:keep", neutral, accent, true);
+        assert_eq!(blocked, dock_control_rect(&h, "cull:keep"));
+        assert!((blocked.width() - width).abs() <= 1.0 && (blocked.height() - 40.0).abs() <= 1.0, "{blocked:?}");
+        assert!(h.painted_text().iter().any(|s| s == "Keep blocked"));
+        let (id, node) = access_node(&h, "cull:keep");
+        assert_eq!(node.role(), Role::Button);
+        assert!(node.label().is_some_and(|name| name.starts_with("Keep blocked.")
+            && name.contains("Different original decisions")
+            && name.contains("linked actions off")));
+        assert!(node.supports_action(Action::Focus) && node.supports_action(Action::Click));
+        access_action(&mut h, Action::Focus, id);
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+        assert_eq!(tree.update().focus, id);
+        access_action(&mut h, Action::Click, id);
+        assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
+        assert!(h.app.cull_view.armed.is_none());
+        assert_eq!(super::target(&h.app), Some(staged.target));
+        assert_eq!(physical(&h), before);
+
+        // The existing contact comparison uses the compact decision dock
+        // even when the enclosing Stage is wide.
+        key(&mut h, "C");
+        for _ in 0..4 {
+            h.step();
+        }
+        assert_eq!(h.app.cull_view.mode, Mode::Compare);
+        let keep = assert_keep_fill(&h, "cull:keep", t.cell, compact_accent, true);
+        assert!((keep.width() - 122.0).abs() <= 1.0 && (keep.height() - 30.0).abs() <= 1.0, "{keep:?}");
+        let r = h.request("ui.clickWidget", json!({"id":"cull:keep"}), TIMEOUT);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.app.cull_view.message.as_deref().is_some_and(|m| m.contains("Different original decisions")));
+        assert!(h.app.cull_view.armed.is_none());
+        assert_eq!(physical(&h), before);
+        key(&mut h, "C");
+        assert_eq!(h.app.cull_view.mode, Mode::Stage);
+        super::action(&mut h.app, "cull.go", json!({"photo":ordinary[0].0}));
+        h.events.push(egui::Event::PointerGone);
+        for _ in 0..4 {
+            h.step();
+        }
+        let ordinary_stage = super::snapshot(&h.app).unwrap();
+        assert_eq!(ordinary_stage.target.photo, ordinary[0].0);
+        assert!(!super::requires_original_choice(&h.app, ordinary[0].0) && ordinary_stage.keep_scope.is_some());
+        let keep = assert_keep_fill(&h, "cull:keep", neutral, accent, false);
+        assert!(keep.width() + 1.0 >= width && (keep.height() - 40.0).abs() <= 1.0, "{keep:?}");
+        assert!(!h.painted_text().iter().any(|s| s == "Keep blocked"));
+        assert_eq!(physical(&h), before);
+        assert_eq!(h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap(), receipt_before);
+    }
 }
 
 #[test]
@@ -1454,6 +1586,9 @@ fn cull_selection_and_recommendation_colors_remain_readable_in_every_theme() {
         assert!(contrast(selection, t.cell_selected) >= 3.0, "{kind:?}: active stop border");
         assert!(contrast(selection, t.chrome) >= 4.5, "{kind:?}: text accent on chrome");
         assert!(contrast(ink, selection) >= 4.5, "{kind:?}: text on primary action");
+        assert!(contrast(t.text, t.cell) >= 4.5, "{kind:?}: neutral compact refusal");
+        let p = crate::theme::ShellPalette::for_kind(kind);
+        assert!(contrast(p.text, p.field) >= 4.5 && contrast(p.text, p.control) >= 4.5, "{kind:?}: neutral wide and A/B refusal");
         assert!(contrast(t.photo_caution, t.photo_plate) >= 4.5, "{kind:?}: gold recommendation");
     }
 }
@@ -2342,4 +2477,131 @@ fn keep_press_and_deferred_authority_retire_when_mixed_peer_converges() {
     for id in [ids[0], ids[1], raw, jpg] {
         assert_eq!(h.app.session.catalog.photo(id).unwrap().flag, Flag::None);
     }
+}
+
+/// Inspect the actual paint with its inherited clipping, not just the full
+/// galley from painted_shapes(). A nested paint chunk may narrow the clip.
+fn compact_notice_paint(h: &Headless, message: &str, must_fit: bool) -> (egui::Rect, usize) {
+    fn find(shape: &egui::epaint::Shape, clip: egui::Rect, message: &str) -> Option<(egui::Rect, egui::Rect, usize, bool)> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.job.text == message => {
+                Some((t.visual_bounding_rect(), clip, t.galley.rows.len(), t.galley.elided))
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, clip, message)),
+            egui::epaint::Shape::PaintChunk(chunk) => chunk.iter().find_map(|s| find(&s.shape, clip.intersect(s.clip_rect), message)),
+            _ => None,
+        }
+    }
+    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+    let (text, clip, rows, elided) =
+        h.view.shapes.iter().find_map(|s| find(&s.shape, viewport.intersect(s.clip_rect), message)).expect("full notice galley is painted");
+    assert!(!elided, "a safety notice must not ellipsize");
+    if must_fit {
+        assert!(clip.contains_rect(text), "notice text is clipped: {text:?}, effective clip {clip:?}");
+    } else {
+        assert!(clip.intersect(text).is_positive(), "bounded scroll notice is invisible: {text:?}, clip {clip:?}");
+    }
+    access_text(h, message);
+    (text, rows)
+}
+
+#[test]
+fn compact_compare_reserves_a_readable_notice_row_at_both_sides_of_old_roomy_boundary() {
+    let lib = SyntheticLibrary::with_photos("compact-compare-notice", 4);
+    let mut app = lib.app();
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":&ids[..3],"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[0].0}));
+    key(&mut h, "C");
+    assert_eq!(h.app.cull_view.mode, Mode::Compare);
+    let target = super::target(&h.app);
+    let receipt = h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap();
+    let message = "Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.";
+    // 1165/1166 outer = 1149/1150 inside the actual 8+8pt frame: the old
+    // threshold put the same full message in different, often elided places.
+    for width in [1025.0, 1165.0, 1166.0, 1280.0] {
+        h.size.x = width;
+        h.app.cull_view.hints = false;
+        h.app.cull_view.message = None;
+        h.events.push(egui::Event::PointerGone);
+        for _ in 0..4 {
+            h.step();
+        }
+        let baseline = h.app.canvas_rect.unwrap();
+        let keep_before = dock_control_rect(&h, "cull:keep");
+        let undo_before = dock_control_rect(&h, "cull:undo");
+        let scope_before = dock_control_rect(&h, "cull:scope");
+        h.app.cull_view.message = Some(message.into());
+        for _ in 0..4 {
+            h.step();
+        }
+        let (text, rows) = compact_notice_paint(&h, message, true);
+        assert_eq!(rows, 1, "the actual English refusal fits the full row");
+        let keep = dock_control_rect(&h, "cull:keep");
+        let undo = dock_control_rect(&h, "cull:undo");
+        let scope = dock_control_rect(&h, "cull:scope");
+        for (before, after) in [(keep_before, keep), (undo_before, undo), (scope_before, scope)] {
+            assert!((before.left() - after.left()).abs() <= 1.0 && (before.size() - after.size()).length() <= 1.0, "{before:?} -> {after:?}");
+        }
+        assert!(
+            text.top() >= scope.bottom() - 1.0 && text.left() >= 0.0 && text.right() <= width && text.bottom() <= h.size.y,
+            "{text:?}, scope {scope:?}"
+        );
+        assert!(!text.intersects(keep) && !text.intersects(undo));
+        let used = baseline.height() - h.app.canvas_rect.unwrap().height();
+        assert!((14.0..26.0).contains(&used), "a real one-line notice should not reserve the old unused 26pt row: {used}");
+        assert_eq!(super::target(&h.app), target);
+    }
+
+    // Explicit hints are not silently hidden by a refusal or the old room
+    // threshold. Long localized-length stress must wrap, not truncate.
+    h.size.x = 1025.0;
+    h.app.cull_view.message = Some(message.into());
+    for _ in 0..4 {
+        h.step();
+    }
+    let notice_only = h.app.canvas_rect.unwrap().height();
+    h.app.cull_view.hints = true;
+    for _ in 0..4 {
+        h.step();
+    }
+    let (text, _) = compact_notice_paint(&h, message, true);
+    assert!(text.bottom() <= h.size.y);
+    assert!(h.painted_text().iter().any(|t| t == "←  Previous"));
+    let hint_used = notice_only - h.app.canvas_rect.unwrap().height();
+    assert!((24.0..=28.0).contains(&hint_used), "{hint_used}");
+    h.app.cull_view.hints = false;
+    let long = "Die Entscheidungen der Originaldateien unterscheiden sich. Öffnen Sie Belichtungsdateien oder deaktivieren Sie die verknüpften Aktionen, um eine Datei separat zu markieren. ".repeat(3);
+    h.app.cull_view.message = Some(long.clone());
+    for _ in 0..4 {
+        h.step();
+    }
+    let (text, rows) = compact_notice_paint(&h, &long, true);
+    assert!((2..=4).contains(&rows), "wrapped rows {rows}");
+    assert!(text.top() >= dock_control_rect(&h, "cull:scope").bottom() - 1.0 && text.bottom() <= h.size.y, "{text:?}");
+    assert!(text.right() <= h.size.x);
+    dock_control_rect(&h, "cull:keep");
+    dock_control_rect(&h, "cull:undo");
+
+    // Pathological external error text remains complete in a bounded notice
+    // scroll/accessible label, rather than clipping the photograph/dock away.
+    let overflow = long.repeat(12);
+    h.app.cull_view.message = Some(overflow.clone());
+    for _ in 0..4 {
+        h.step();
+    }
+    let (_, rows) = compact_notice_paint(&h, &overflow, false);
+    assert!(rows > 4);
+    assert!(notice_only - h.app.canvas_rect.unwrap().height() < 80.0);
+    dock_control_rect(&h, "cull:keep");
+    dock_control_rect(&h, "cull:undo");
+    assert_eq!(super::target(&h.app), target);
+    assert_eq!(h.app.session.execute("cull.undoLastInfo", &json!({})).unwrap(), receipt);
+    assert!(ids.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
 }

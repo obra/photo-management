@@ -99,7 +99,7 @@ fn button(ui: &mut Ui, rect: Rect, spec: Control<'_>) -> egui::Response {
     }
     if !spec.text.is_empty() {
         let t = Tokens::get(ui.ctx());
-        let mut font = if primary || matches!(spec.face, Face::Title) { t.semibold(13.0) } else { t.font(13.0) };
+        let mut font = if primary || matches!(spec.face, Face::Title) || spec.id == "keep" { t.semibold(13.0) } else { t.font(13.0) };
         if compact_text && painter.layout_no_wrap(spec.text.to_owned(), font.clone(), ink).size().x > right - x {
             // Tight matte or a longer real scope label: keep the control
             // and binding, fitting the text before last-resort ellipsis.
@@ -346,18 +346,20 @@ pub(super) fn dock(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rec
     let at = |x, w| Rect::from_min_size(pos2(x, y), vec2(w, 40.0));
     let keep_rect = at(area.left() + 24.0, 204.0);
     let (full_label, name) = super::keep_words(app, s);
+    let blocked = super::requires_original_choice(app, s.target.photo);
     let key = if app.cull_view.armed == Some(s.target) { String::new() } else { shortcut(app, "cullView.start") };
     let suffix = format!("  {key}");
     let fallback = full_label.strip_suffix(&suffix).unwrap_or(&full_label);
     let label = match s.keep_scope {
-        Some(plan) if app.cull_view.armed != Some(s.target) && !s.bracket && plan.rejects > 0 => {
+        Some(plan) if !blocked && app.cull_view.armed != Some(s.target) && !s.bracket && plan.rejects > 0 => {
             format!("{} {}", tr("Keep this + reject"), plan.rejects)
         }
         _ => fallback.to_owned(),
     };
     let r = ui
         .push_id(super::keep_widget_key(app), |ui| {
-            button(ui, keep_rect, Control { id: "keep", text: &label, spoken: &name, key: &key, icon: None, face: Face::Primary })
+            let face = if blocked { Face::Fill } else { Face::Primary };
+            button(ui, keep_rect, Control { id: "keep", text: &label, spoken: &name, key: &key, icon: None, face })
         })
         .inner;
     if release_pointer_focus(&r).clicked() {

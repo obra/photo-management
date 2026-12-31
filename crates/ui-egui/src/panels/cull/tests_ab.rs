@@ -830,6 +830,13 @@ fn mixed_ab_keep_refusal_is_actionable_without_decision_authority() {
         })
     };
     let before = physical(&h);
+    h.events.push(egui::Event::PointerGone);
+    h.step();
+    let palette = crate::theme::ShellPalette::current(&h.view.ctx);
+    let blocked = super::tests::assert_keep_fill(&h, "cull:ab-keep", palette.control, palette.accent, true);
+    assert_eq!(blocked, rect(&h, "cull:keep"));
+    assert!((blocked.width() - 215.0).abs() <= 1.0 && (blocked.height() - 44.0).abs() <= 1.0, "{blocked:?}");
+    assert!(h.painted_text().iter().any(|s| s == "Keep blocked"));
     for route in ["pointer", "right-key", "pick-key"] {
         h.app.ui.toast = None;
         if route == "pointer" {
@@ -852,6 +859,11 @@ fn mixed_ab_keep_refusal_is_actionable_without_decision_authority() {
     ask(&mut h, "ui.clickWidget", json!({"id":"cull:ab-stage-candidate"}));
     assert_eq!(staged(&h), ordinary[0]);
     assert!(h.step_until(WAIT, |h| super::ab::ready(&h.app)));
+    h.events.push(egui::Event::PointerGone);
+    h.step();
+    let keep = super::tests::assert_keep_fill(&h, "cull:ab-keep", palette.control, palette.accent, false);
+    assert_eq!(keep, rect(&h, "cull:keep"));
+    assert!(keep.width() + 1.0 >= 215.0 && (keep.height() - 44.0).abs() <= 1.0, "{keep:?}");
     h.app.ui.toast = None;
     key(&mut h, ",");
     h.step();

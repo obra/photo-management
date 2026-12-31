@@ -1140,11 +1140,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         // Both the dock and stage use this one decision, computed from the
         // pinned real preview and the exact panel reservation, not a prior
         // frame imageRect or catalog dimensions.
-        let dock = stage_dock_height(app, ui, &s, grouped, wide);
+        // Freeze the compact notice's actual wrapped text and footprint
+        // before allocating the dock or handling a decision control.
+        let dock = stage_dock_layout(app, ui, &s, grouped, wide, frame);
         let content = ui.available_rect_before_wrap();
-        let stage = egui::Rect::from_min_max(content.min, content.max - vec2(0.0, dock));
+        let stage = egui::Rect::from_min_max(content.min, content.max - vec2(0.0, dock.height));
         let side = wide && wide_side_room(stage, picture.as_ref(), app.cull_view.zoom);
-        stage_bottom(app, ui, &s, wide, side, dock, frame);
+        stage_bottom(app, ui, &s, wide, side, &dock, frame);
         // Keep both inspection rails while leaving the photograph dominant.
         // The original threshold kept the wide rails on 1025/1100px desktop
         // windows, reducing the actual canvas to roughly half the window.
@@ -1172,17 +1174,81 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     app.renderer.evict_thumbs(&Default::default());
 }
 
-fn stage_dock_height(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, wide: bool) -> f32 {
+/// A compact notice is never squeezed between decision buttons. Its actual
+/// galley is measured once and then painted in the reserved full-width row.
+/// Hints remain a separate, explicitly requested line.
+#[derive(Default)]
+struct CompactDockNotice {
+    message: Option<CompactNoticeRow>,
+    hints: bool,
+    extra_height: f32,
+}
+
+struct CompactNoticeRow {
+    text: String,
+    galley: std::sync::Arc<egui::Galley>,
+    content_height: f32,
+}
+
+fn compact_dock_notice(app: &LightcraftApp, ui: &Ui, grouped: bool, frame: egui::Frame) -> CompactDockNotice {
+    let hints = app.cull_view.hints;
+    let t = Tokens::get(ui.ctx());
+    let line = ui.text_style_height(&egui::TextStyle::Small).ceil();
+    // Reserve the ordinary compact dock's frame and even a solid scrollbar,
+    // so the same prewrapped galley fits if an unusually long error scrolls.
+    let scroll = &ui.spacing().scroll;
+    let scrollbar = scroll.allocated_width().max(scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin);
+    let width = (ui.available_width() - frame.total_margin().sum().x - scrollbar - 2.0).max(1.0);
+    let max_height = (line * 4.0).min(ui.available_height() * 0.20).max(line);
+    let message = app.cull_view.message.as_ref().map(|text| {
+        let galley = egui::WidgetText::from(RichText::new(text).small().color(t.text_label)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Wrap),
+            width,
+            egui::TextStyle::Body,
+        );
+        let content_height = galley.size().y.ceil().min(max_height);
+        CompactNoticeRow { text: text.clone(), galley, content_height }
+    });
+    // Match bottom()'s actual row gap; two points cover rounding/clip.
+    // Notice height is not a fixed, sometimes unused 26pt row.
+    let message_height = message.as_ref().map_or(0.0, |row| row.content_height + if grouped { 5.0 } else { 7.0 });
+    let extra_height = message_height + if hints { 26.0 } else { 0.0 };
+    CompactDockNotice { message, hints, extra_height }
+}
+
+fn paint_compact_notice(ui: &mut Ui, notice: &CompactNoticeRow) {
+    let label = |ui: &mut Ui| {
+        let response = ui.add(egui::Label::new(notice.galley.clone())).on_hover_text(&notice.text);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, &notice.text);
+    };
+    if notice.galley.size().y > notice.content_height {
+        egui::ScrollArea::vertical()
+            .id_salt("compact-review-notice")
+            .min_scrolled_height(0.0)
+            .max_height(notice.content_height)
+            .auto_shrink([false, true])
+            .show(ui, label);
+    } else {
+        label(ui);
+    }
+}
+
+struct StageDockLayout {
+    height: f32,
+    notice: CompactDockNotice,
+}
+
+fn stage_dock_layout(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, wide: bool, frame: egui::Frame) -> StageDockLayout {
+    let notice = if wide { CompactDockNotice::default() } else { compact_dock_notice(app, ui, grouped, frame) };
     let base_dock = if grouped {
         if wide {
             190.0 + 26.0 * (usize::from(app.cull_view.hints) + usize::from(app.cull_view.message.is_some())) as f32
         } else {
-            grouped_dock_height(ui.available_width()) + if app.cull_view.hints || app.cull_view.message.is_some() { 26.0 } else { 0.0 }
+            grouped_dock_height(ui.available_width()) + notice.extra_height
         }
-    } else if app.cull_view.hints || app.cull_view.message.is_some() {
-        158.0
     } else {
-        132.0
+        132.0 + notice.extra_height
     };
     // Only a paired exposure adds a dock row. Budget its actual small-text
     // height and the inter-row gap rather than clipping the progress/actions.
@@ -1194,16 +1260,16 @@ fn stage_dock_height(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, 
     // With one total stop, the compact navigator lives in the progress
     // row. No second thumbnail of the already staged exposure is needed.
     let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
-    base_dock + companion_row - stop_row
+    StageDockLayout { height: base_dock + companion_row - stop_row, notice }
 }
 
-fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, dock: f32, frame: egui::Frame) {
+fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, dock: &StageDockLayout, frame: egui::Frame) {
     let bottom_frame = if wide { egui::Frame::NONE.fill(crate::theme::ShellPalette::current(ui.ctx()).background) } else { frame };
-    egui::Panel::bottom("cull-bottom").exact_size(dock).show_separator_line(!wide).frame(bottom_frame).show(ui, |ui| {
+    egui::Panel::bottom("cull-bottom").exact_size(dock.height).show_separator_line(!wide).frame(bottom_frame).show(ui, |ui| {
         if wide {
             wide_grouped_bottom(app, ui, s, side);
         } else {
-            bottom(app, ui, s);
+            bottom(app, ui, s, &dock.notice);
         }
     });
 }
@@ -2155,10 +2221,9 @@ fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
 
 fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     if requires_original_choice(app, s.target.photo) {
-        return (
-            tr("Keep blocked").to_owned(),
-            tr("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.").to_owned(),
-        );
+        let label = tr("Keep blocked");
+        let reason = tr("Different original decisions. Open Exposure files or turn linked actions off to mark a file separately.");
+        return (label.to_owned(), format!("{label}. {reason}"));
     }
     let Some(scope) = s.keep_scope else {
         let unknown = tr("Keep; stack decision scope unavailable");
@@ -2232,11 +2297,10 @@ fn solitary_status(ui: &mut Ui, frame: &Frame) {
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
 }
 
-fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
+fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, notice: &CompactDockNotice) {
     let t = Tokens::get(ui.ctx());
     let grouped = grouped_stage(app, s);
     ui.spacing_mut().item_spacing.y = if grouped { 3.0 } else { 5.0 };
-    let roomy = ui.available_width() >= 1150.0;
     let one_stop = s.pos.stops == 1;
     let solitary = solitary_stage(app, s);
     if grouped {
@@ -2247,8 +2311,13 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     companion_line(app, ui, s);
     ui.horizontal(|ui| {
         let (label, name) = keep_words(app, s);
+        // A blocked gesture remains an enabled refusal, but it is not a
+        // positive decision. Keep its existing dock footprint and real hit.
+        let blocked = requires_original_choice(app, s.target.photo);
         if ui
-            .push_id(keep_widget_key(app), |ui| named_control_height(ui, "keep", &label, &name, true, Some(&name), if grouped { 40.0 } else { 30.0 }))
+            .push_id(keep_widget_key(app), |ui| {
+                named_control_size(ui, "keep", &label, &name, !blocked, Some(&name), vec2(122.0, if grouped { 40.0 } else { 30.0 }))
+            })
             .inner
         {
             commit_return(app);
@@ -2278,9 +2347,6 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             key_control(app, ui, "cullView.undo", "Undo", false);
             if solitary {
                 solitary_status(ui, &s.frames[0]);
-            }
-            if roomy && let Some(status) = app.cull_view.message.as_deref() {
-                ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
             }
         });
     });
@@ -2319,10 +2385,16 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
         };
         ui.add(egui::Label::new(RichText::new(&filename).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&filename);
     });
-    if let Some(status) = app.cull_view.message.as_deref().filter(|_| !roomy) {
-        ui.add(egui::Label::new(RichText::new(status).color(t.text_label).small()).truncate()).on_hover_text(status);
-    } else if app.cull_view.hints {
+    if let Some(row) = &notice.message {
+        paint_compact_notice(ui, row);
+    }
+    if notice.hints {
         key_hints_line(app, ui);
+    }
+    // A control can create or clear a notice in this paint. Never put the
+    // new words in the old, differently sized row; reserve them next pass.
+    if notice.message.as_ref().map(|row| row.text.as_str()) != app.cull_view.message.as_deref() || notice.hints != app.cull_view.hints {
+        ui.ctx().request_repaint();
     }
 }
 fn companion_line(app: &LightcraftApp, ui: &mut Ui, s: &Snapshot) {
