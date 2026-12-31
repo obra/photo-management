@@ -437,9 +437,16 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 
 `profile.import {paths}` (File ▸ Import Profiles & Presets…, drag & drop) reads `.cube` 3D LUTs — single files, folders
 or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
-take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
-(trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+take the Amount slider (0–200 %) like the built-in looks. These are **untyped display-look LUTs**: the table sees the
+finished colour in the chosen display or export primaries with the sRGB transfer curve, before final export encoding.
+An HDR finish applies the LUT to the SDR part and carries its headroom over. A numeric domain does not declare input
+primaries, an encoding such as a camera log curve, or a scene-referred stage. The CPU and GPU finishing paths both
+use trilinear interpolation and honor `DOMAIN_MIN` / `DOMAIN_MAX` within this input contract. New imports also honor a
+valid scalar `LUT_3D_INPUT_RANGE` (the same range on each channel), rejecting conflicts with Adobe-style bounds or
+invalid/unrepresentable ranges. An already imported LUT without the recorded explicit scalar range keeps its old
+interpretation. Reimport such a LUT to obtain the corrected range as a separate profile when it differs; existing
+photo edits keep their original profile. 1D LUTs and combined shapers are not supported. A library on disk keeps a
+copy of each file in its `Profiles/` folder.
 
 ## Profiles written as XMP (`PresetType="Look"`)
 

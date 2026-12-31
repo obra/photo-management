@@ -659,6 +659,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                         file: String::new(),
                         look: Some(l.info.clone()),
                         imported_as: None,
+                        cube_input_range: None,
                     },
                     false,
                 )
@@ -742,6 +743,7 @@ mod tests {
                 file: String::new(),
                 look: Some(crate::cmd::lut_profiles::LookInfo::default()),
                 imported_as: None,
+                cube_input_range: None,
             })
             .collect();
         let looks = vec![

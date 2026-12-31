@@ -730,6 +730,7 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
             file: String::new(),
             look: None,
             imported_as: None,
+            cube_input_range: None,
         });
     }
     let menu = s.profile_menu();

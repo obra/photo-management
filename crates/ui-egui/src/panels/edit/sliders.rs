@@ -322,22 +322,43 @@ pub(super) fn section(
         let current = app.ui.single_panel;
         let item =
             || Checkbox::new(Bind::given(current)).id_salt(("section-solo-mode", id)).label(crate::i18n::tr("Solo Mode")).sizing(Sizing::FillWidth);
-        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+        if measuring {
             // The Checkbox leaf measures only its box. Measure the full labelled flow in a public content-sized layout.
             // Container measurement is an invisible sizing run; it applies no action and publishes no live target here.
             let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
             let size = Row::new().measure_in(&child, Proposal::Ideal, |ui, _| item().show(ui));
             ui.allocate_exact_size(size, Sense::hover());
-            return;
-        }
-        let shown = item().show(ui);
-        crate::widgets::register_response("sectionMenu:solo", shown.response.interact_rect, &shown.response);
-        if let Some(solo) = shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current) {
-            // The existing command also keeps the last open section. A local bool assignment is not equivalent.
-            if let Err(e) = app.run("view.soloSections", json!({"on": solo})) {
-                app.toast(ui.ctx(), e);
+        } else {
+            let shown = item().show(ui);
+            crate::widgets::register_response("sectionMenu:solo", shown.response.interact_rect, &shown.response);
+            if let Some(solo) = shown.events.committed().copied().filter(|on| ui.is_enabled() && *on != current) {
+                // The existing command also keeps the last open section. A local bool assignment is not equivalent.
+                if let Err(e) = app.run("view.soloSections", json!({"on": solo})) {
+                    app.toast(ui.ctx(), e);
+                }
+                menu.request_close();
             }
-            menu.request_close();
+        }
+        if id == "effects" {
+            use craft::ui::menu::MenuItem;
+            let photo = app.session.active();
+            let enabled = crate::menus::ui_enabled(app, "develop.varyGrain")
+                && lightcraft_engine::find_command("develop.varyGrain").is_some_and(|spec| (spec.enabled)(&app.session).is_ok());
+            let shown = MenuItem::new(crate::i18n::tr("Vary Grain")).id_salt(("vary-grain", photo)).enabled(enabled).show(ui);
+            if !measuring {
+                crate::widgets::register_response("sectionMenu:varyGrain", shown.response.rect, &shown.response);
+                if enabled
+                    && ui.is_enabled()
+                    && shown.ran
+                    && let Some(photo) = photo
+                {
+                    if let Err(e) = app.run("develop.varyGrain", json!({"id": photo.0})) {
+                        app.toast(ui.ctx(), e);
+                    }
+                    menu.request_close();
+                }
+            }
         }
     });
     if open {

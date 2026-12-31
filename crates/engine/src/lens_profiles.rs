@@ -446,13 +446,32 @@ pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedL
         (Some(lens), Some(camera)) => (lens - camera).abs(),
         _ => 0.0,
     };
+    let rank = |l: &lightcraft_lensdb::Profile| (l.crop_factor.is_none(), off(l));
     let best = |mount: Option<&str>| {
-        let mut on = db.lenses.iter().filter(named).filter(|l| mount.is_none_or(|m| made_for(l, m))).peekable();
-        let first = *on.peek()?;
-        on.filter(|l| l.crop_factor.is_some()).min_by(|a, b| off(a).total_cmp(&off(b))).or(Some(first))
+        let on = || db.lenses.iter().filter(named).filter(|l| mount.is_none_or(|m| made_for(l, m)));
+        let preferred = on().min_by(|a, b| {
+            let (unknown_a, off_a) = rank(a);
+            let (unknown_b, off_b) = rank(b);
+            unknown_a.cmp(&unknown_b).then_with(|| off_a.total_cmp(&off_b))
+        })?;
+        // The UI offers only the shared display name. A database's file/element ordering is not
+        // evidence of which calibration the user requested. Identical geometry (with e.g. name
+        // aliases) is harmless; conflicting equal-rank calibrations must not replace an edit.
+        let same_calibration = |other: &lightcraft_lensdb::Profile| {
+            preferred.crop_factor == other.crop_factor
+                && preferred.aspect_ratio == other.aspect_ratio
+                && preferred.rectilinear == other.rectilinear
+                && preferred.distortion == other.distortion
+                && preferred.tca == other.tca
+                && preferred.vignetting == other.vignetting
+                && (focal.is_some_and(|f| f.is_finite() && f > 0.0)
+                    || preferred.models.iter().any(|m| names_a_zoom(m)) == other.models.iter().any(|m| names_a_zoom(m)))
+        };
+        let conflict = on().any(|other| rank(other) == rank(preferred) && !same_calibration(other));
+        Some(if conflict { Err(format!("{name} has conflicting calibrations; choose an unambiguous profile")) } else { Ok(preferred) })
     };
     let mounts = mounts_of(db, make, camera).unwrap_or_default();
-    let lens = mounts.iter().find_map(|m| best(Some(m))).or_else(|| best(None)).ok_or_else(|| format!("no lens profile named {name}"))?;
+    let lens = mounts.iter().find_map(|m| best(Some(m))).or_else(|| best(None)).ok_or_else(|| format!("no lens profile named {name}"))??;
     let focal = match focal.filter(|f| f.is_finite() && *f > 0.0) {
         Some(f) => f,
         None => {

@@ -30,6 +30,10 @@ pub struct LutProfile {
     /// file imported again is known by them, whatever the user calls the profile since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_as: Option<ImportedAs>,
+    /// The scalar input range explicitly declared by a newly imported Resolve-style 3D cube.
+    /// A missing field (especially old libraries) preserves the legacy interpretation of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cube_input_range: Option<[f32; 2]>,
 }
 
 /// The name and group a file gave its profile ([`LutProfile::imported_as`]).
@@ -460,6 +464,66 @@ fn read_cube(path: &Path) -> std::io::Result<String> {
     String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// A Resolve-style scalar input range applies to all three channels. The pinned legacy parser
+/// deliberately ignores unknown directives. Recognize this one only as an explicit new import
+/// contract, not as proof of a colour space, transfer curve, or a scene-referred LUT.
+fn declared_cube_range(text: &str, lut: &mut Lut3d) -> std::result::Result<Option<[f32; 2]>, String> {
+    let (mut range, mut min_declared, mut max_declared) = (None, false, false);
+    for raw in text.lines() {
+        let line = raw.trim();
+        // Match the legacy parser's DOMAIN_* prefix recognition; that parser has already
+        // validated the triplets. Do not mistake a quoted title or a comment for a directive.
+        min_declared |= line.starts_with("DOMAIN_MIN");
+        max_declared |= line.starts_with("DOMAIN_MAX");
+        let (key, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if key != "LUT_3D_INPUT_RANGE" {
+            continue;
+        }
+        if range.is_some() {
+            return Err("duplicate LUT_3D_INPUT_RANGE".into());
+        }
+        let mut values = rest.split('#').next().unwrap_or("").split_whitespace();
+        let parse = |v: Option<&str>| v.and_then(|v| v.parse::<f32>().ok());
+        let (Some(lo), Some(hi), None) = (parse(values.next()), parse(values.next()), values.next()) else {
+            return Err("bad LUT_3D_INPUT_RANGE: expected two numbers".into());
+        };
+        // CPU and GPU both bound their denominator by 1e-6. A smaller span (or an
+        // overflowed span) cannot represent this explicitly specified input range faithfully.
+        let span = hi - lo;
+        if !lo.is_finite() || !hi.is_finite() || !span.is_finite() || span < 1e-6 {
+            return Err("bad LUT_3D_INPUT_RANGE: expected finite increasing endpoints with span at least 0.000001".into());
+        }
+        range = Some([lo, hi]);
+    }
+    if let Some([lo, hi]) = range {
+        if (min_declared && lut.domain_min != [lo; 3]) || (max_declared && lut.domain_max != [hi; 3]) {
+            return Err("conflicting LUT_3D_INPUT_RANGE and DOMAIN_MIN/DOMAIN_MAX".into());
+        }
+        lut.domain_min = [lo; 3];
+        lut.domain_max = [hi; 3];
+    }
+    Ok(range)
+}
+
+fn parse_import_cube(text: &str) -> std::result::Result<(Lut3d, Option<[f32; 2]>), String> {
+    let mut lut = Lut3d::parse_cube(text)?;
+    let range = declared_cube_range(text, &mut lut)?;
+    Ok((lut, range))
+}
+
+/// A saved legacy profile continues to be parsed exactly as before. Only a new profile's
+/// persisted explicit range opts into the new interpretation. Do not infer a different range
+/// for an existing photo's profile if the library's copy has an incompatible declaration.
+fn parse_saved_cube(text: &str, range: Option<[f32; 2]>) -> std::result::Result<Lut3d, String> {
+    let mut lut = Lut3d::parse_cube(text)?;
+    if let Some(range) = range
+        && declared_cube_range(text, &mut lut)? != Some(range)
+    {
+        return Err("LUT_3D_INPUT_RANGE does not match the imported range; import the LUT as a new profile".into());
+    }
+    Ok(lut)
+}
+
 /// Register every imported profile's LUT with the pipeline (missing or damaged files are skipped: the profile is not
 /// accepted by `develop.profile` until its file is back; the entry is kept).
 ///
@@ -500,7 +564,15 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
             continue;
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
-        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| match parse_saved_cube(&t, p.cube_input_range) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                if p.cube_input_range.is_some() {
+                    warnings.push(format!("Profile “{}”: its LUT cannot be used ({e}).", p.name));
+                }
+                None
+            }
+        });
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;
@@ -589,7 +661,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
 fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
     let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
     if on_disk {
-        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
+        read_cube(Path::new(&p.file)).ok().and_then(|t| parse_saved_cube(&t, p.cube_input_range).ok()).is_some_and(|l| same_table(&l))
     } else {
         s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
     }
@@ -624,7 +696,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for (name, text, group) in files {
-        let lut = match Lut3d::parse_cube(&text) {
+        let (lut, cube_input_range) = match parse_import_cube(&text) {
             Ok(l) => l,
             Err(e) => {
                 failed.push(json!([name, e]));
@@ -667,7 +739,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, imported_as: None };
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, imported_as: None, cube_input_range };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
@@ -974,6 +1046,100 @@ mod tests {
 
     fn import(s: &mut Session, file: &std::path::Path) -> Value {
         s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()
+    }
+
+    #[test]
+    fn explicit_resolve_cube_range_matches_adobe_and_survives_reopen() {
+        let (dir, mut s, files) = twins("resolve-range");
+        std::fs::write(&files[0], format!("TITLE \"Resolve\"\nLUT_3D_INPUT_RANGE 0 2\n{SAME_TABLE}")).unwrap();
+        std::fs::write(&files[1], format!("TITLE \"Adobe\"\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n{SAME_TABLE}")).unwrap();
+        let ids = files.map(|file| import(&mut s, &file)["imported"][0]["id"].as_str().unwrap().to_owned());
+        for cold in [false, true] {
+            if cold {
+                drop(s);
+                s = Session::new().with_fs();
+                s.open_library(dir.join("lib"), false).unwrap();
+            }
+            let [resolve, adobe] = ids.each_ref().map(|id| s.media.imported_profiles.lut(id).unwrap());
+            assert_eq!(resolve.domain_min, [0.0; 3]);
+            assert_eq!(resolve.domain_max, [2.0; 3], "Resolve range must not be ignored (cold={cold})");
+            let input = [0.5, 0.6, 0.8];
+            assert_eq!(resolve.apply(input), adobe.apply(input), "equivalent declared domain (cold={cold})");
+            let out = resolve.apply(input);
+            assert!((out[0] - 0.2).abs() < 1e-6 && (out[1] - 0.3).abs() < 1e-6 && (out[2] - 0.4).abs() < 1e-6, "{out:?}");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_cube_import_refuses_malformed_or_conflicting_resolve_range() {
+        let (dir, mut s, files) = twins("bad-resolve-range");
+        for header in [
+            "LUT_3D_INPUT_RANGE 0 0",
+            "LUT_3D_INPUT_RANGE 2 0",
+            "LUT_3D_INPUT_RANGE 0 NaN",
+            "LUT_3D_INPUT_RANGE -3e38 3e38",
+            "LUT_3D_INPUT_RANGE 0 0.0000001",
+            "LUT_3D_INPUT_RANGE 0 2 extra",
+            "LUT_3D_INPUT_RANGE 0 1\nLUT_3D_INPUT_RANGE 0 2",
+            "DOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 1 2\nLUT_3D_INPUT_RANGE 0 2",
+        ] {
+            std::fs::write(&files[0], format!("{header}\n{SAME_TABLE}")).unwrap();
+            let result = import(&mut s, &files[0]);
+            assert_eq!(result["imported"], json!([]), "{header}: {result}");
+            assert_eq!(result["failed"].as_array().unwrap().len(), 1, "{header}: {result}");
+            assert!(result["failed"][0][1].as_str().unwrap().contains("LUT_3D_INPUT_RANGE"), "{header}: {result}");
+        }
+        assert!(s.lut_profiles.is_empty(), "no failed import registers a profile");
+        // A default scalar range, with equivalent Adobe bounds, is valid (not an unconditional header rejection).
+        std::fs::write(&files[0], format!("LUT_3D_INPUT_RANGE 0 1 # default\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n{SAME_TABLE}")).unwrap();
+        let result = import(&mut s, &files[0]);
+        assert_eq!(result["failed"], json!([]));
+        let id = result["imported"][0]["id"].as_str().unwrap();
+        let lut = s.media.imported_profiles.lut(id).unwrap();
+        assert_eq!(lut.domain_max, [1.0; 3]);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_cube_without_range_receipt_is_not_reinterpreted_on_upgrade() {
+        let (dir, mut s, files) = twins("legacy-resolve-range");
+        let text = format!("TITLE \"Legacy\"\nLUT_3D_INPUT_RANGE 0 2\n{SAME_TABLE}");
+        std::fs::write(&files[0], &text).unwrap();
+        let profiles = dir.join("lib").join("Profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let copy = profiles.join("imported-legacy.cube");
+        std::fs::write(&copy, &text).unwrap();
+        let old_id = "lut:imported-legacy";
+        // Simulate exact old library preference data, with no opt-in input-range metadata.
+        let old: super::LutProfile = serde_json::from_value(json!({
+            "id": old_id, "name": "Legacy", "group": "Imported", "file": copy.to_string_lossy(),
+        }))
+        .unwrap();
+        s.lut_profiles.push(old);
+        s.save_prefs().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        let old = s.media.imported_profiles.lut(old_id).unwrap();
+        assert_eq!(old.domain_max, [1.0; 3], "old renders keep their legacy interpretation");
+        let result = import(&mut s, &files[0]);
+        let new_id = result["imported"][0]["id"].as_str().unwrap().to_owned();
+        assert_ne!(new_id, old_id, "a corrected input domain is not the same profile");
+        assert_eq!(s.media.imported_profiles.lut(&new_id).unwrap().domain_max, [2.0; 3]);
+        assert_eq!(s.media.imported_profiles.lut(old_id).unwrap().apply([0.5; 3]), old.apply([0.5; 3]));
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert_eq!(s.media.imported_profiles.lut(old_id).unwrap().domain_max, [1.0; 3]);
+        assert_eq!(s.media.imported_profiles.lut(&new_id).unwrap().domain_max, [2.0; 3]);
+        let again = import(&mut s, &files[0]);
+        assert_eq!(again["imported"][0]["id"], new_id);
+        assert_eq!(again["imported"][0]["existing"], true);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two files with distinct titles and the same table, imported one by one into the default Imported group and neither
