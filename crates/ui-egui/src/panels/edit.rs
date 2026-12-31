@@ -269,6 +269,46 @@ fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) 
     });
 }
 
+/// Keep the edit-fanout warning readable even when the normal 270pt
+/// editor cannot fit its full text and the existing action on one line.
+fn auto_sync_scope_label(ui: &mut egui::Ui, text: &str, t: &Tokens) {
+    let response = ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, TypeRole::Label)).color(t.accent)).wrap().selectable(false));
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        crate::widgets::register_geometry(ui.ctx(), "label:autoSyncScope", response.rect);
+        crate::widgets::screen_reader_name(ui.ctx(), response.id, text);
+    }
+}
+
+fn auto_sync_banner(app: &mut LightcraftApp, ui: &mut egui::Ui, n: usize, t: &Tokens) {
+    let text = crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n);
+    let off = |ui: &mut egui::Ui| text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked();
+    // Reserve the actual translated button's intrinsic width before
+    // laying out the label; it may wrap, but the count must stay visible.
+    let action_width = crate::widgets::text_button_size(ui, "Turn Off");
+    let label_room = ui.available_width() - action_width - ui.spacing().item_spacing.x;
+    let clicked = if label_room >= 80.0 {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(label_room, 24.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(label_room);
+                auto_sync_scope_label(ui, &text, t);
+            });
+            off(ui)
+        })
+        .inner
+    } else {
+        // Very short room or a long localized action: place the same
+        // single action beneath the full warning, not over its ink.
+        ui.vertical(|ui| {
+            auto_sync_scope_label(ui, &text, t);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), off).inner
+        })
+        .inner
+    };
+    if clicked {
+        let _ = app.run("develop.autoSync", json!({"on": false}));
+    }
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     value_keys::guard(app, ui.ctx());
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
@@ -352,20 +392,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         quick_develop(app, ui, n);
     }
     if app.session.auto_sync && n > 1 {
-        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!("Auto Sync: edits apply to {n} photos", n = n))
-                        .font(Tokens::role(ui, TypeRole::Label))
-                        .color(t.accent),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if text_button_quiet(ui, "autoSyncOff", crate::i18n::tr("Turn Off"), false).clicked() {
-                        let _ = app.run("develop.autoSync", json!({"on": false}));
-                    }
-                });
-            });
-        });
+        egui::Frame::NONE.inner_margin(panel_margin(0.0, gap.section)).show(ui, |ui| auto_sync_banner(app, ui, n, &t));
     }
     divider(ui);
     // profile row
@@ -761,3 +788,108 @@ mod vignette_style_flow_tests;
 #[cfg(test)]
 #[path = "edit/camera_local_tone_flow_tests.rs"]
 mod camera_local_tone_flow_tests;
+
+#[cfg(test)]
+mod auto_sync_banner_tests {
+    use crate::{control, headless::Headless, state::RightPanel, tests::fixtures::SyntheticLibrary};
+    use serde_json::json;
+
+    fn check_actual_banner(h: &Headless, scope: &str) {
+        let panel = control::widget_rect(&h.app, "panel:right_panel").expect("real Develop editor");
+        let off = control::widget_rect(&h.app, "button:autoSyncOff").expect("real Turn Off");
+        let hit = control::widget_hit(&h.app, "button:autoSyncOff").expect("actual Turn Off response");
+        assert!(hit.enabled && panel.expand(0.5).contains_rect(off) && hit.interact_rect.expand(0.5).contains_rect(off));
+        assert!(control::widget_target_visible(&h.view.ctx, Some(hit), off.center()));
+        // Check actual painted text, not a declared label slot or its
+        // automation rectangle. The old 270pt row paints through Turn Off.
+        let painted: Vec<_> = h
+            .view
+            .painted_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) if text.galley.job.text == scope => Some(text.galley.rect.translate(text.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted.len(), 1, "one full visible edit-fanout warning");
+        let warning = painted[0];
+        assert!(panel.expand(0.5).contains_rect(warning), "scope warning clipped by editor {panel:?}: {warning:?}");
+        assert!(!warning.intersect(off).is_positive(), "scope warning {warning:?} overlaps actual Turn Off {off:?}");
+        let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("actual AccessKit tree");
+        assert!(
+            tree.update().nodes.iter().any(|(_, node)| node.label() == Some(scope) || node.value() == Some(scope)),
+            "full edit fanout must remain a real accessible label"
+        );
+    }
+
+    #[test]
+    fn narrow_auto_sync_banner_stacks_the_full_scope_and_action() {
+        use crate::headless::HeadlessView;
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut action = None;
+        let scope = "Auto Sync: edits apply to 123 photos";
+        for i in 0..3 {
+            view.run(HeadlessView::raw_input(egui::vec2(170.0, 180.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
+                // Allocate a real narrow body below the 80pt side-by-side cutoff.
+                ui.allocate_ui_with_layout(egui::vec2(110.0, 130.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(110.0);
+                    let tokens = crate::theme::Tokens::get(ui.ctx());
+                    assert!(ui.available_width() - crate::widgets::text_button_size(ui, "Turn Off") - ui.spacing().item_spacing.x < 80.0);
+                    super::auto_sync_banner(&mut app, ui, 123, &tokens);
+                });
+            });
+            action = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "button:autoSyncOff").map(|(_, rect)| rect);
+        }
+        let action = action.expect("real button in narrow fallback");
+        let labels: Vec<_> = view
+            .painted_shapes()
+            .into_iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(g) if g.galley.job.text == scope => Some(g.galley.rect.translate(g.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].bottom() <= action.top() + 0.5, "the action belongs on its own row, below full warning");
+        assert!(labels[0].width() <= 110.5);
+    }
+
+    #[test]
+    fn actual_auto_sync_warning_and_off_action_do_not_overlap_at_editor_widths() {
+        let wait = std::time::Duration::from_secs(20);
+        for width in [250.0, 270.0, 420.0] {
+            let fixture = SyntheticLibrary::with_dimensions(&format!("auto-sync-banner-{width}"), 3, [768, 512]);
+            let mut app = fixture.on_disk_app();
+            app.ui.settings.gpu = false;
+            app.ui.language = crate::i18n::Locale::En;
+            app.ui.follow_system_language = false;
+            app.ui.left_panel = true;
+            app.ui.right = RightPanel::Edit;
+            app.ui.right_width = width;
+            let mut ids = app.session.visible_cloned();
+            ids.sort_unstable();
+            app.run("library.select", json!({"ids":&ids[..2],"active":ids[0]})).unwrap();
+            app.run("workspace.develop", json!({})).unwrap();
+            app.run("develop.autoSync", json!({"on":true})).unwrap();
+            let mut h = Headless::new(app, [1200.0, 1400.0], 1.0);
+            h.view.ctx.enable_accesskit();
+            assert!(h.settle(wait));
+            let selected = h.app.session.selection.clone();
+            let before: Vec<_> = ids.iter().map(|id| h.app.run("develop.get", json!({"id":id})).unwrap()).collect();
+            let panel = control::widget_rect(&h.app, "panel:right_panel").expect("real Develop editor");
+            assert!((panel.width() - width).abs() <= 2.0, "actual editor width {panel:?}");
+            check_actual_banner(&h, "Auto Sync: edits apply to 2 photos");
+            assert_eq!(h.request("ui.clickWidget", json!({"id":"button:autoSyncOff"}), wait)["ok"], true);
+            assert!(h.settle(wait));
+            assert!(!h.app.session.auto_sync);
+            assert!(control::widget_rect(&h.app, "button:autoSyncOff").is_none());
+            assert!(!h.painted_text().iter().any(|text| text == "Auto Sync: edits apply to 2 photos"));
+            let after: Vec<_> = ids.iter().map(|id| h.app.run("develop.get", json!({"id":id})).unwrap()).collect();
+            assert_eq!(before, after, "turning off Sync never edits any original");
+            assert_eq!(h.app.session.selection, selected);
+        }
+    }
+}

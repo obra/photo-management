@@ -1235,6 +1235,27 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
     Some(r)
 }
 
+fn toggle_left_panel(app: &mut LightcraftApp) -> Result<Value, String> {
+    // The fresh compact Develop rail is a drawn-only collapse. The
+    // first explicit Show request exposes the original canonical pane;
+    // a subsequent ordinary toggle keeps its legacy meaning.
+    if crate::docking::compact_develop_sidebar_active(app) {
+        app.shell_nav.fresh_develop_sidebar = false;
+        if app.dock_flyout == Some(crate::docking::Panel::Library) {
+            app.dock_flyout = None;
+        }
+        if let Some(ctx) = &app.egui_ctx {
+            ctx.request_repaint();
+        }
+        return Ok(Value::Null);
+    }
+    if app.ui.left_panel && workspace_locked(app) {
+        return Err(locked_close_error());
+    }
+    app.ui.left_panel = !app.ui.left_panel;
+    Ok(Value::Null)
+}
+
 /// Part 4 of 12 of the UI commands; `None` means the id is not one of this part's.
 fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
@@ -1290,13 +1311,7 @@ fn ui_commands_4(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             app.shell_nav.library_controls_open = !app.shell_nav.library_controls_open;
             Ok(json!({"open": app.shell_nav.library_controls_open}))
         }
-        "view.leftPanel" => {
-            if app.ui.left_panel && workspace_locked(app) {
-                return Some(Err(locked_close_error()));
-            }
-            app.ui.left_panel = !app.ui.left_panel;
-            Ok(Value::Null)
-        }
+        "view.leftPanel" => toggle_left_panel(app),
         "view.rightPanel" => {
             // Classic's F8: hide the right panel, and bring back the same one next time (Edit when
             // none was hidden). Hiding a tool ends it, as closing its panel does.

@@ -150,6 +150,7 @@ fn compact_cue(about: About, c: Cue) -> &'static str {
         (About::Facing, Some(Level::Good), _) => "Facing camera",
         (About::Facing, Some(Level::Fair), _) => "Turned a little",
         (About::Facing, Some(Level::Poor), _) => "Turned away",
+        (About::Light, Some(Level::Good), _) => "No major issue",
         (About::FaceLight, Some(Level::Good), _) => "Fine",
         (About::FaceLight, Some(Level::Fair), _) => "A little off",
         (About::FaceLight, Some(Level::Poor), _) => "Dark or blown",
@@ -659,6 +660,36 @@ mod tests {
             shown |= view.painted_text().iter().any(|s| s.contains(expected));
         }
         assert!(shown, "actual hover must disclose the full reading: {expected}");
+    }
+
+    #[test]
+    fn positive_light_meter_discloses_preview_limit_without_idle_prose() {
+        use crate::headless::HeadlessView;
+        let mut view = HeadlessView::new();
+        crate::theme::apply_kind(&view.ctx, crate::theme::ThemeKind::Silver);
+        view.ctx.enable_accesskit();
+        let cue = Cue::is(Level::Good);
+        let expected = "Light: No major preview light problem detected; single-channel clipping not assessed";
+        let draw = |ui: &mut Ui| detail_row(ui, About::Light, cue);
+        let mut bound = None;
+        let mut spoken = false;
+        for i in 0..3 {
+            view.run(HeadlessView::raw_input(vec2(260.0, 180.0), 1.0, i as f64 / 60.0, vec![]), draw);
+            assert!(view.painted_text().iter().all(|s| !s.contains(expected)), "idle Light must remain a quiet meter");
+            bound = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "cull:meter:light").map(|(_, r)| r);
+            if let Some(update) = &view.accesskit {
+                spoken |= update.nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|s| s.contains(expected)));
+            }
+        }
+        let bound = bound.expect("real Light meter");
+        assert!(spoken, "the Light meter must speak its preview limitation");
+        let colors = meter_colors(&view, bound);
+        assert_eq!(colors[0], colors[1]);
+        assert_eq!(colors[1], colors[2]);
+        assert_meter_hover(&mut view, bound.center(), draw, expected);
+        assert_eq!(compact_cue(About::Light, cue), "No major issue");
+        assert_eq!(words::cue(About::Light, Cue::is(Level::Poor)), "Exposure is off");
+        assert_eq!(words::cue(About::Light, Cue::none(Gap::NoRead)), words::gap(Gap::NoRead));
     }
 
     #[test]
