@@ -3535,6 +3535,12 @@ mod tests {
         assert_eq!(marks(&h), before);
     }
 
+    fn step_sticky_test_frames(h: &mut crate::headless::Headless, count: usize) {
+        for _ in 0..count {
+            h.step();
+        }
+    }
+
     #[test]
     fn actual_sticky_header_does_not_cover_automatically_followed_h681_photo() {
         use crate::{control::widget_rect, headless::Headless, tests::fixtures::SyntheticLibrary};
@@ -3586,9 +3592,7 @@ mod tests {
             let manual_offset = h.app.grid_scroll.unwrap();
             assert!(manual_offset > 20.0);
             assert!(card(&h).top() < gallery(&h).top() + HEADER_H - 2.0);
-            for _ in 0..4 {
-                h.step();
-            }
+            step_sticky_test_frames(&mut h, 4);
             assert!((h.app.grid_scroll.unwrap() - manual_offset).abs() < 1.5, "manual scroll owns the viewport");
 
             // The actual discrete keyboard reveal now owns the new active
@@ -3601,9 +3605,7 @@ mod tests {
             assert_ne!(h.app.session.active(), Some(active));
             assert_revealed(&h);
             let corrected = h.app.grid_scroll.unwrap();
-            for _ in 0..5 {
-                h.step();
-            }
+            step_sticky_test_frames(&mut h, 5);
             assert!((h.app.grid_scroll.unwrap() - corrected).abs() < 1.5, "no correction oscillation");
             assert_eq!((h.app.session.source, h.app.session.filter.clone(), h.app.session.sort), context);
             assert_eq!(marked(&h), initial_marks);
