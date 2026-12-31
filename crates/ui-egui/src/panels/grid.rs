@@ -873,7 +873,8 @@ fn ordinary_manual_follow_scope(session: &lightcraft_engine::Session) -> bool {
 }
 
 fn standalone_follow_endpoint(cat: &Catalog, id: PhotoId) -> bool {
-    cat.photo(id).is_some_and(|p| p.in_library()) && (!cat.settings().pairs || (cat.companion_of(id).is_none() && cat.companions(id).is_empty()))
+    // Exposure pairing is display identity, independent of linked file actions.
+    cat.photo(id).is_some_and(|p| p.in_library()) && cat.companion_of(id).is_none() && cat.companions(id).is_empty()
 }
 
 fn eligible_manual_follow_stack(session: &lightcraft_engine::Session, physical: PhotoId) -> Option<StackId> {
@@ -928,10 +929,10 @@ fn collapsed_manual_follow(
     let stack = app.session.catalog.stack(stack)?;
     let mut representative = None;
     for &member in &stack.photos {
-        if let Some(&at) = ranks.get(&member) {
-            if ids.get(at) != Some(&member) || representative.replace(member).is_some() {
-                return None;
-            }
+        if let Some(&at) = ranks.get(&member)
+            && (ids.get(at) != Some(&member) || representative.replace(member).is_some())
+        {
+            return None;
         }
     }
     let shown = representative?;

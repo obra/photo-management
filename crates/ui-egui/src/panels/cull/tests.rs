@@ -198,6 +198,50 @@ fn oversized_board_row_has_only_explicit_stage_navigation() {
     }
 }
 
+fn assert_oversized_board_row(h: &Headless, giant_stop: u32, large: &[lightcraft_catalog::PhotoId], why: &lightcraft_cull::stops::Why, manual: bool) {
+    let row = h.app.cull_view.board["rows"].as_array().unwrap().iter().find(|r| r["stop"] == giant_stop).unwrap();
+    assert_eq!(row["oversized"], large.len());
+    assert_eq!(row["why"], json!(why));
+    let title = format!("{} {:02}", if manual { "Stack" } else { "Time group" }, giant_stop + 1);
+    let (_, lines) = compact_notice_paint(h, &title, true);
+    assert_eq!(lines, 1);
+    if !manual {
+        access_text(h, "grouped by capture timing, not a verified shutter burst");
+    }
+    assert_eq!(row["frames"], json!([]));
+    assert!(!row["onScreen"].as_bool().unwrap());
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:apply:{giant_stop}")).is_none());
+    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{giant_stop}:{}", large[0].0)).is_none());
+    // The Board header must not re-clone the giant staged stack's frames or decision plan.
+    let snapshot = super::snapshot(&h.app).unwrap();
+    assert!(snapshot.frames.is_empty());
+    assert!(snapshot.keep_scope.is_none());
+}
+
+fn assert_restricted_oversized_board_row(
+    h: &mut Headless,
+    large: &[lightcraft_catalog::PhotoId],
+    why: &lightcraft_cull::stops::Why,
+    all: &[lightcraft_catalog::PhotoId],
+) {
+    // A new restricted run may contain only two frames of this huge stack.
+    // Its tiny actual row stays eligible; the stale Stage plan must not
+    // re-materialize the 255 outside members for every Board header paint.
+    h.app.run("view.cull", json!({"ids":[large[0],large[1]],"restart":true})).unwrap();
+    key(h, "Enter");
+    key(h, "R");
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.len() == 1)));
+    let row = &h.app.cull_view.board["rows"][0];
+    assert_eq!(row["frames"], json!([large[0].0, large[1].0]));
+    assert_eq!(row["hidden"], 255);
+    assert_eq!(row["why"], json!(why));
+    assert!(row["oversized"].is_null());
+    let snapshot = super::snapshot(&h.app).unwrap();
+    assert!(snapshot.frames.is_empty());
+    assert!(snapshot.keep_scope.is_none());
+    assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+}
+
 fn oversized_board_navigation_case(manual: bool) {
     use lightcraft_catalog::{Op, Photo, Source};
     use lightcraft_cull::stops::Why;
@@ -234,23 +278,7 @@ fn oversized_board_navigation_case(manual: bool) {
     key(&mut h, "R");
     let open = format!("cull:board:open:{giant_stop}");
     assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, &open).is_some_and(|hit| hit.enabled)));
-    let row = h.app.cull_view.board["rows"].as_array().unwrap().iter().find(|r| r["stop"] == giant_stop).unwrap();
-    assert_eq!(row["oversized"], large.len());
-    assert_eq!(row["why"], json!(why));
-    let title = format!("{} {:02}", if manual { "Stack" } else { "Time group" }, giant_stop + 1);
-    let (_, lines) = compact_notice_paint(&h, &title, true);
-    assert_eq!(lines, 1);
-    if !manual {
-        access_text(&h, "grouped by capture timing, not a verified shutter burst");
-    }
-    assert_eq!(row["frames"], json!([]));
-    assert!(!row["onScreen"].as_bool().unwrap());
-    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:apply:{giant_stop}")).is_none());
-    assert!(crate::control::widget_hit(&h.app, &format!("cull:board:{giant_stop}:{}", large[0].0)).is_none());
-    // The Board header must not re-clone the giant staged stack's frames or decision plan.
-    let snapshot = super::snapshot(&h.app).unwrap();
-    assert!(snapshot.frames.is_empty());
-    assert!(snapshot.keep_scope.is_none());
+    assert_oversized_board_row(&h, giant_stop, &large, &why, manual);
     key(&mut h, "1");
     key(&mut h, "Space");
     key(&mut h, "Enter");
@@ -262,22 +290,7 @@ fn oversized_board_navigation_case(manual: bool) {
     let stage = super::snapshot(&h.app).unwrap();
     assert_eq!(stage.frames.len(), large.len(), "Stage is still the full explicit review");
     assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
-    // A new restricted run may contain only two frames of this huge stack.
-    // Its tiny actual row stays eligible; the stale Stage plan must not
-    // re-materialize the 255 outside members for every Board header paint.
-    h.app.run("view.cull", json!({"ids":[large[0],large[1]],"restart":true})).unwrap();
-    key(&mut h, "Enter");
-    key(&mut h, "R");
-    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.len() == 1)));
-    let row = &h.app.cull_view.board["rows"][0];
-    assert_eq!(row["frames"], json!([large[0].0, large[1].0]));
-    assert_eq!(row["hidden"], 255);
-    assert_eq!(row["why"], json!(why));
-    assert!(row["oversized"].is_null());
-    let snapshot = super::snapshot(&h.app).unwrap();
-    assert!(snapshot.frames.is_empty());
-    assert!(snapshot.keep_scope.is_none());
-    assert!(all.iter().all(|id| h.app.session.catalog.photo(*id).unwrap().flag == Flag::None));
+    assert_restricted_oversized_board_row(&mut h, &large, &why, &all);
 }
 
 #[test]
@@ -1835,6 +1848,61 @@ fn nearby_photos(tag: &str, n: usize) -> (SyntheticLibrary, crate::LightcraftApp
     (lib, app, ids)
 }
 
+fn assert_board_time_title_at_size(h: &mut Headless, manual: bool, title: &str, open: &str, w: f32, height: f32) {
+    h.size = egui::vec2(w, height);
+    for _ in 0..4 {
+        h.step();
+    }
+    let (_, lines) = compact_notice_paint(h, title, true);
+    assert_eq!(lines, 1, "the replacement title must not add a row");
+    assert!(!h.painted_text().iter().any(|t| t == if manual { "Time group 01" } else { "Stack 01" }));
+    if !manual {
+        access_text(h, "grouped by capture timing, not a verified shutter burst");
+    }
+    let rect = crate::control::widget_hit(&h.app, open).expect("existing navigation target").interact_rect;
+    assert!(rect.is_positive() && h.view.ctx.content_rect().contains_rect(rect));
+}
+
+fn split_inferred_board_membership_and_refuse_stale(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId], initial: &serde_json::Value) {
+    // Real existing structural edit yields a new frozen row; an old
+    // receipt with the old membership must never become current.
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    super::action(&mut h.app, "cull.splitStack", json!({"photo":ids[1]}));
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.run().counts().stops, 2);
+    let stops = cull.run().stops();
+    assert_eq!(stops.frames(0), &[ids[0].0]);
+    assert_eq!(stops.frames(1), &[ids[1].0, ids[2].0]);
+    assert!(!stops.is_stack(0));
+    assert!(stops.is_stack(1));
+    // Board lists open stacks, not singleton stops. Wait for the exact pair
+    // at its new stop, not just one row (the stale pre-split board also has one).
+    let remaining = json!([ids[1].0, ids[2].0]);
+    key(h, "R");
+    assert!(h.step_until(TIMEOUT, |h| {
+        h.app.cull_view.board["rows"].as_array().is_some_and(|rows| rows.len() == 1 && rows[0]["stop"] == 1 && rows[0]["frames"] == remaining)
+    }));
+    let current = h.app.cull_view.board.clone();
+    assert_eq!(current["totalRows"], 1, "the singleton remains a Stage stop, not a Board row");
+    assert_eq!(current["rows"][0]["stop"], 1);
+    assert_eq!(current["rows"][0]["frames"], remaining);
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    for row in current["rows"].as_array().unwrap() {
+        let stop = row["stop"].as_u64().unwrap() as usize;
+        assert_eq!(row["why"], json!(cull.run().stops().why(stop)));
+    }
+    assert_ne!(current["rows"][0]["frames"], initial["rows"][0]["frames"]);
+    let stale = h.app.run(
+        "cull.boardSeen",
+        json!({
+            "run":initial["run"],"libraryGeneration":initial["libraryGeneration"],"window":initial["window"],
+            "stop":initial["rows"][0]["stop"],"frames":initial["rows"][0]["frames"],"requireDecisionQuality":true
+        }),
+    );
+    let error = stale.expect_err("old frozen membership cannot be acknowledged");
+    assert!(error.contains("presentation changed") || error.contains("row has changed"), "{error}");
+}
+
 #[test]
 fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
     use lightcraft_cull::stops::Why;
@@ -1870,18 +1938,7 @@ fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
         let title = if manual { "Stack 01" } else { "Time group 01" };
 
         for (w, height) in [(1440.0, 900.0), (1280.0, 800.0), (1025.0, 700.0)] {
-            h.size = egui::vec2(w, height);
-            for _ in 0..4 {
-                h.step();
-            }
-            let (_, lines) = compact_notice_paint(&h, title, true);
-            assert_eq!(lines, 1, "the replacement title must not add a row");
-            assert!(!h.painted_text().iter().any(|t| t == if manual { "Time group 01" } else { "Stack 01" }));
-            if !manual {
-                access_text(&h, "grouped by capture timing, not a verified shutter burst");
-            }
-            let rect = crate::control::widget_hit(&h.app, open).expect("existing navigation target").interact_rect;
-            assert!(rect.is_positive() && h.view.ctx.content_rect().contains_rect(rect));
+            assert_board_time_title_at_size(&mut h, manual, title, open, w, height);
             assert_eq!(physical(&h), marks, "passive title paint is not a decision");
         }
 
@@ -1894,30 +1951,7 @@ fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
         assert_eq!(physical(&h), marks);
 
         if !manual {
-            // Real existing structural edit yields a new frozen row; an old
-            // receipt with the old membership must never become current.
-            super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
-            super::action(&mut h.app, "cull.splitStack", json!({"photo":ids[1]}));
-            let cull = h.app.session.cull_run.as_ref().unwrap();
-            assert_eq!(cull.run().counts().stops, 2);
-            key(&mut h, "R");
-            assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.board["rows"].as_array().is_some_and(|r| r.len() == 2)));
-            let current = h.app.cull_view.board.clone();
-            let cull = h.app.session.cull_run.as_ref().unwrap();
-            for row in current["rows"].as_array().unwrap() {
-                let stop = row["stop"].as_u64().unwrap() as usize;
-                assert_eq!(row["why"], json!(cull.run().stops().why(stop)));
-            }
-            assert_ne!(current["rows"][0]["frames"], initial["rows"][0]["frames"]);
-            let stale = h.app.run(
-                "cull.boardSeen",
-                json!({
-                    "run":initial["run"],"libraryGeneration":initial["libraryGeneration"],"window":initial["window"],
-                    "stop":initial["rows"][0]["stop"],"frames":initial["rows"][0]["frames"],"requireDecisionQuality":true
-                }),
-            );
-            let error = stale.expect_err("old frozen membership cannot be acknowledged");
-            assert!(error.contains("presentation changed") || error.contains("row has changed"), "{error}");
+            split_inferred_board_membership_and_refuse_stale(&mut h, &ids, &initial);
             assert_eq!(physical(&h), marks);
             key(&mut h, "Escape");
             assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Stage));

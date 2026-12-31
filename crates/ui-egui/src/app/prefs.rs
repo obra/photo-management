@@ -212,7 +212,7 @@ mod startup_preference_tests {
     }
 
     fn near(value: &Value, expected: f64) {
-        assert!((value.as_f64().unwrap() - expected).abs() < 1e-6, "{value}, expected {expected}");
+        assert!(value.as_f64().is_some_and(|v| (v - expected).abs() < 1e-6), "{value}, expected {expected}");
     }
 
     /// Engine preferences are process-wide. Exercise genuine first-frame

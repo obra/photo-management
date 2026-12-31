@@ -1010,6 +1010,12 @@ mod tests {
 
     #[test]
     fn manual_stack_scroll_geometry_abstains_at_paired_endpoints_and_special_sources() {
+        for link_actions in [false, true] {
+            assert_manual_stack_scroll_geometry_abstains_at_paired_endpoints(link_actions);
+        }
+    }
+
+    fn assert_manual_stack_scroll_geometry_abstains_at_paired_endpoints(link_actions: bool) {
         use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind, Stack, StackId};
         let mut s = lightcraft_engine::Session::new();
         let raw = PhotoId(1);
@@ -1033,7 +1039,10 @@ mod tests {
             ops.push(Op::AddPhoto { photo: Box::new(p) });
         }
         s.commit("paired endpoint fixture", Op::Batch { ops }).unwrap();
+        s.execute("library.pairs", &json!({"on":link_actions})).unwrap();
+        assert_eq!(s.catalog.settings().pairs, link_actions);
         assert_eq!(s.catalog.companion_of(jpg), Some(raw));
+        assert_eq!(s.catalog.companions(raw), &[jpg]);
         s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![raw, loose], collapsed: true } }).unwrap();
         let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
         let (g, ids) = app.session.visible_layout_shared();
@@ -1051,8 +1060,12 @@ mod tests {
         app.session.catalog.apply(Op::RemoveStack { id: StackId(1) }).unwrap();
         app.session.catalog.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![loose, raw], collapsed: true } }).unwrap();
         let (g, ids) = app.session.visible_layout_shared();
+        assert!(ids.contains(&loose) && !ids.contains(&raw), "paired active is actually hidden behind the ordinary representative");
         app.session.selection = lightcraft_engine::Selection::single(raw);
         assert_eq!(super::super::grid_follow_photo(&mut app, g, &ids, true), Some(raw));
+        assert_eq!(app.session.selection.active, Some(raw));
+        assert_eq!(app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(app.session.catalog.photo(jpg).unwrap().flag, Flag::Pick);
         for source in [
             lightcraft_engine::LibrarySource::Picks,
             lightcraft_engine::LibrarySource::RecentlyDeleted,

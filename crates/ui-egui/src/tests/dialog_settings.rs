@@ -1073,20 +1073,30 @@ fn ai_models_face_deep_link_lands_complete_and_is_one_shot() {
         );
         let late = Arc::new(AtomicBool::new(false));
         let force_late = late.clone();
+        let late_replayed = Arc::new(AtomicBool::new(false));
+        let observe_late_replay = late_replayed.clone();
         h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
         h.view.ctx.on_end_pass(
             "face landing: discard after actual row registration",
             Arc::new(move |ui| {
                 let ctx = ui.ctx();
-                let room_and_model = ctx.data(|d| d.get_temp::<crate::widgets::Registry>(egui::Id::unique("lc-registry"))).is_some_and(|r| {
-                    r.rects.iter().any(|(id, _)| id == "models:row:yunet-2023mar") && r.rects.iter().any(|(id, _)| id == "settings:pageRoom")
-                });
-                if room_and_model
+                let current = (ctx.cumulative_frame_nr(), ctx.current_pass_index());
+                let drawn = ctx.data(|d| d.get_temp::<(u64, u64, usize)>(egui::Id::unique("test-face-model-row-room-drawn")));
+                let discarded_id = egui::Id::unique("test-face-model-late-discarded-pass");
+                if let Some((epoch, frame, pass)) = drawn
+                    && (frame, pass) == current
                     && !ctx.will_discard()
-                    && ctx.current_pass_index() + 1 < ctx.options(|o| o.max_passes.get())
-                    && force_late.swap(false, Ordering::SeqCst)
                 {
-                    ctx.request_discard("face landing late layout discard");
+                    if ctx
+                        .data(|d| d.get_temp::<(u64, u64, usize)>(discarded_id))
+                        .is_some_and(|(old_epoch, old_frame, old_pass)| old_epoch == epoch && old_frame == frame && old_pass < pass)
+                    {
+                        observe_late_replay.store(true, Ordering::SeqCst);
+                    }
+                    if pass + 1 < ctx.options(|o| o.max_passes.get()) && force_late.swap(false, Ordering::SeqCst) {
+                        ctx.data_mut(|d| d.insert_temp(discarded_id, (epoch, frame, pass)));
+                        ctx.request_discard("face landing late layout discard");
+                    }
                 }
             }),
         );
@@ -1131,6 +1141,7 @@ fn ai_models_face_deep_link_lands_complete_and_is_one_shot() {
         late.store(true, Ordering::SeqCst);
         open(&mut h);
         assert!(!late.load(Ordering::SeqCst), "late discarded real model pass must be exercised");
+        assert!(late_replayed.load(Ordering::SeqCst), "same host frame must repaint the real detector row and scroll body after the late discard");
         assert_face_model_landing(&h);
         assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
         open(&mut h);

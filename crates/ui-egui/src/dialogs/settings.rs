@@ -711,12 +711,21 @@ mod face_landing_tests {
         assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
     }
 
+    // A bare context still emits texture updates (including its font
+    // atlas). Apply each frame's real delta as HeadlessView does; dropping
+    // FullOutput with pending updates violates epaint's host contract.
+    fn face_test_frame(ctx: &egui::Context, textures: &mut crate::softpaint::TextureStore, raw: egui::RawInput, draw: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(raw, draw);
+        textures.apply(std::mem::take(&mut output.textures_delta));
+    }
+
     #[test]
     fn face_landing_expires_with_no_row_and_manual_motion_wins() {
         let ctx = egui::Context::default();
+        let mut textures = crate::softpaint::TextureStore::default();
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
         let mut passes = 0;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if passes == 0 {
                 let frame = ctx.cumulative_frame_nr();
@@ -732,13 +741,13 @@ mod face_landing_tests {
         assert!(!face_landing_pending(&ctx));
         // Skip Settings entirely for one host frame; a later model status
         // publication cannot resurrect the stale owner.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |_| {});
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |ui| {
             face_landing_begin(ui.ctx(), 7, true);
             assert!(face_landing_epoch(ui.ctx()).is_none());
         });
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+        face_test_frame(&ctx, &mut textures, egui::RawInput { screen_rect, ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_space(ui.available_size());
             });
@@ -753,7 +762,7 @@ mod face_landing_tests {
             modifiers: egui::Modifiers::NONE,
         });
         let mut wheel_passes = 0;
-        let _ = ctx.run_ui(wheel, |ui| {
+        face_test_frame(&ctx, &mut textures, wheel, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 let ctx = ui.ctx();
                 // Wheel is only witnessed on discard pass zero before the

@@ -641,6 +641,24 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
                     crate::widgets::register(ui, "settings:page", ui.min_rect());
                 });
             crate::widgets::register(ui, "settings:pageRoom", area.inner_rect);
+            // The app drains the per-pass registry before egui's end-pass
+            // hooks. A test of a late discard needs a same-pass witness
+            // from the real detector row and actual scroll body, not that
+            // now-empty registry or a response from the preceding pass.
+            #[cfg(test)]
+            if live(ui)
+                && super::face_landing_pending(ui.ctx())
+                && super::face_landing_epoch(ui.ctx()) == Some(epoch)
+                && ui.ctx().data(|d| {
+                    d.get_temp::<crate::widgets::Registry>(egui::Id::unique("lc-registry")).is_some_and(|r| {
+                        r.rects.iter().any(|(id, _)| id == "models:row:yunet-2023mar") && r.rects.iter().any(|(id, _)| id == "settings:pageRoom")
+                    })
+                })
+            {
+                let ctx = ui.ctx();
+                let drawn = (epoch, ctx.cumulative_frame_nr(), ctx.current_pass_index());
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("test-face-model-row-room-drawn"), drawn));
+            }
         } else {
             let scroll_spacing = ui.spacing().item_spacing.y;
             body(ui, scroll_spacing);
