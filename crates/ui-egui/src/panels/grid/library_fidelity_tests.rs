@@ -948,3 +948,224 @@ fn compact_library_dock_boundary_preserves_open_filter_and_native_title_geometry
     assert_eq!(h.app.session.selection, selection);
     assert_eq!(physical_marks(&h), before);
 }
+
+fn short_saved_review(h: &mut Headless) {
+    click(h, "grid:review-collection");
+    if crate::control::widget_hit(&h.app, "cull:start").is_some() {
+        click(h, "cull:start");
+    }
+    assert!(h.step_until(WAIT, |h| crate::control::widget_hit(&h.app, "cull:keep").is_some()));
+    click(h, "cull:keep");
+    click(h, "lens:grid");
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+}
+
+fn assert_saved_review_state(h: &mut Headless, before: &Value) {
+    let after = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "counts", "position"] {
+        assert_eq!(before[key], after[key], "resizing must preserve saved Review {key}");
+    }
+}
+
+fn assert_short_header_geometry(h: &Headless, height: f32) {
+    let body = h.app.canvas_rect.expect("actual Library canvas");
+    let viewport = rect(h, "grid:scroll");
+    let title = rect(h, "grid:title");
+    let count = rect(h, "grid:count");
+    let date = rect(h, "grid:jump-date");
+    near(body.top(), 60.0, "quiet title row");
+    near(height - viewport.bottom(), 65.0, "unchanged 66pt ribbon, including native rounding");
+    assert!(title.bottom() <= count.top(), "collection title overlaps count: {title:?} {count:?}");
+    assert!(count.bottom() <= viewport.top() && title.right() <= body.right());
+    assert!(date.height() >= 48.0 && date.top() >= viewport.bottom() - 1.0, "real calendar still belongs to the ribbon");
+    assert!(rect(h, "slider:thumbSize").top() >= viewport.bottom() - 1.0, "density remains in the ribbon");
+    for id in ["grid:scope", "grid:filters", "grid:review-collection"] {
+        let r = rect(h, id);
+        near(r.height(), 36.0, "unchanged direct target height");
+        assert!(!r.intersect(title).is_positive() && !r.intersect(count).is_positive(), "{id} overlaps collection text");
+        assert!(r.bottom() <= viewport.top());
+    }
+}
+
+/// Same saved run, same photos and the actual native headless controls at
+/// every 680..700 height. The gallery must not shrink as the window expands.
+#[test]
+fn compact_library_short_height_has_one_shell_and_continuous_gallery_with_saved_review() {
+    let (_fixture, mut h) = gallery("short-library-saved-review", "paper");
+    short_saved_review(&mut h);
+    let review = h.app.run("cull.state", json!({})).unwrap();
+    let library = h.app.run("library.state", json!({})).unwrap();
+    let marks = physical_marks(&h);
+    let mut previous = None;
+    for height in [679.0, 680.0, 681.0, 690.0, 699.0, 700.0, 800.0] {
+        h.size = vec2(1024.0, height);
+        assert!(h.settle(WAIT));
+        let viewport = rect(&h, "grid:scroll");
+        if height < 680.0 {
+            // Below the new threshold retain the conservative legacy owner.
+            assert!(!crate::panels::topbar::library_reference(&h.app, &h.view.ctx));
+            assert!(crate::control::widget_hit(&h.app, "icon:filter").is_some_and(|hit| hit.enabled));
+            assert!(crate::control::widget_rect(&h.app, "grid:filters").is_none());
+        } else {
+            assert_short_header_geometry(&h, height);
+            assert_compact_shell_controls(&h, h.app.canvas_rect.unwrap(), 1024.0);
+            let card = rect(&h, "grid:resume-card");
+            let button = rect(&h, "grid:resume");
+            near(card.height(), 74.0, "saved Review card size");
+            near(button.height(), 36.0, "Resume pointer target");
+            assert!(card.contains_rect(button));
+            assert!(viewport.height() >= if height == 800.0 { 460.0 } else { 365.0 }, "{height}: {viewport:?}");
+            if let Some(last) = previous {
+                assert!(viewport.height() + 2.0 >= last, "short resize shrank the gallery at {height}: {viewport:?}");
+                if height <= 700.0 {
+                    assert!(viewport.height() <= last + 8.0, "short resize should not introduce a height cliff at {height}: {viewport:?}");
+                }
+            }
+            previous = Some(viewport.height());
+        }
+        assert_saved_review_state(&mut h, &review);
+        same_library_state(&library, &h.app.run("library.state", json!({})).unwrap());
+        assert_eq!(physical_marks(&h), marks);
+    }
+    // Real Resume at the reported troublesome height, not a direct command.
+    h.size = vec2(1024.0, 681.0);
+    assert!(h.settle(WAIT));
+    click(&mut h, "grid:resume");
+    assert_eq!(h.app.ui.view, ViewMode::Cull);
+    assert_saved_review_state(&mut h, &review);
+    assert_eq!(physical_marks(&h), marks);
+}
+
+#[test]
+fn compact_library_short_height_keeps_real_filter_and_scroll_without_a_saved_review() {
+    let (_fixture, mut h) = gallery("short-library-no-review", "charcoal");
+    h.size = vec2(1024.0, 681.0);
+    assert!(h.settle(WAIT));
+    assert!(h.app.session.cull_run.is_none());
+    assert_short_header_geometry(&h, 681.0);
+    assert!(crate::control::widget_rect(&h.app, "grid:resume-card").is_none());
+    assert!(crate::control::widget_rect(&h.app, "grid:resume").is_none());
+    assert!(rect(&h, "grid:scroll").height() >= 445.0, "no phantom Resume slot");
+    let selection = h.app.session.selection.clone();
+    let marks = physical_marks(&h);
+    command(&mut h, "library.filter", json!({"rating":5}));
+    assert!(h.app.session.visible_cloned().is_empty());
+    click(&mut h, "grid:scope");
+    click(&mut h, "grid:scope-clear");
+    assert_eq!(h.app.session.visible_cloned().len(), 12);
+    // Keep the independent selected exposure exact; clear-filter may change it.
+    command(&mut h, "library.select", json!({"ids":selection.ids,"active":selection.active}));
+    let before = h.app.run("library.state", json!({})).unwrap();
+    click(&mut h, "grid:jump-date");
+    click(&mut h, "grid:jump-date:2026-01");
+    same_library_state(&before, &h.app.run("library.state", json!({})).unwrap());
+    click(&mut h, "grid:filters");
+    assert!(h.app.ui.filter_bar);
+    let filter = crate::control::widget_hit(&h.app, "grid:filters").unwrap();
+    let access = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).unwrap();
+    let tree = access.update();
+    let node = &tree.nodes.iter().find(|(id, _)| *id == filter.id.accesskit_id()).unwrap().1;
+    assert_eq!(node.toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "grid:filters");
+    assert!(!h.app.ui.filter_bar);
+    click(&mut h, "icon:libraryControls");
+    assert!(crate::control::widget_hit(&h.app, "flag:pick").is_some());
+    assert!(crate::control::widget_hit(&h.app, "icon:filter").is_some());
+    command(&mut h, "view.libraryControls", json!({}));
+    assert!(crate::control::widget_hit(&h.app, "grid:filters").is_some());
+    assert!(crate::control::widget_rect(&h.app, "flag:pick").is_none());
+    ask(&mut h, "ui.set", json!({"thumbSize":320.0}));
+    let cursor = rect(&h, "grid:scroll").center();
+    ask(&mut h, "ui.move", json!({"x":cursor.x,"y":cursor.y}));
+    ask(&mut h, "ui.scroll", json!({"dy":-200.0,"source":"trackpad"}));
+    let offset = h.app.grid_scroll.unwrap_or_default();
+    assert!(offset > 10.0);
+    for height in [690.0, 700.0, 681.0] {
+        h.size = vec2(1024.0, height);
+        assert!(h.settle(WAIT));
+        near(h.app.grid_scroll.unwrap_or_default(), offset, "same scroll anchor");
+        same_library_state(&before, &h.app.run("library.state", json!({})).unwrap());
+        assert_eq!(physical_marks(&h), marks);
+    }
+}
+
+#[test]
+fn compact_library_short_height_handles_translated_controls_and_dock_fallback() {
+    let (_fixture, mut h) = gallery("short-library-translations", "paper");
+    h.size = vec2(1024.0, 681.0);
+    h.app.integrated_titlebar = true;
+    assert!(h.settle(WAIT));
+    click(&mut h, "grid:filters");
+    assert!(h.app.ui.filter_bar);
+    let selection = h.app.session.selection.clone();
+    let marks = physical_marks(&h);
+    // Predicted body width is 1024 - 256 - 8 = 760; 257 makes it 759.
+    for (dock_width, quiet) in [(256.0, true), (257.0, false), (256.0, true)] {
+        ask(&mut h, "ui.set", json!({"leftPanel":true,"leftWidth":dock_width}));
+        assert_eq!(crate::panels::topbar::library_reference(&h.app, &h.view.ctx), quiet);
+        assert!(h.app.ui.filter_bar);
+        let (live, retired) = if quiet { ("grid:filters", "icon:filter") } else { ("icon:filter", "grid:filters") };
+        let hit = crate::control::widget_hit(&h.app, live).expect("actual direct Filter");
+        assert!(hit.enabled && crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
+        assert!(crate::control::widget_rect(&h.app, retired).is_none());
+    }
+    for lang in ["de", "fi"] {
+        ask(&mut h, "ui.set", json!({"language":lang}));
+        assert_translated_title_targets(&h, lang);
+        assert!(h.app.ui.filter_bar);
+    }
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(physical_marks(&h), marks);
+}
+
+#[test]
+fn compact_library_short_height_resize_does_not_transfer_a_held_filter_or_resume_press() {
+    let (_fixture, mut h) = gallery("short-library-held-press", "paper");
+    short_saved_review(&mut h);
+    let review = h.app.run("cull.state", json!({})).unwrap();
+    let marks = physical_marks(&h);
+    let selection = h.app.session.selection.clone();
+    for (from, to, pressed) in [(681.0, 700.0, "grid:filters"), (700.0, 681.0, "grid:resume"), (681.0, 679.0, "grid:filters")] {
+        h.size = vec2(1024.0, from);
+        assert!(h.settle(WAIT));
+        let old = rect(&h, pressed).center();
+        h.events.push(egui::Event::PointerMoved(old));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: old, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.size = vec2(1024.0, to);
+        h.step();
+        let new = rect(&h, if to < 680.0 { "icon:filter" } else { "grid:review-collection" }).center();
+        h.events.push(egui::Event::PointerMoved(new));
+        h.events.push(egui::Event::PointerButton {
+            pos: new,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.settle(WAIT));
+        assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+        assert!(!h.app.ui.filter_bar);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(physical_marks(&h), marks);
+        assert_saved_review_state(&mut h, &review);
+    }
+}
+
+#[test]
+fn compact_library_short_height_does_not_extend_wide_sidebar_or_narrow_shell_admission() {
+    let (_fixture, mut h) = gallery("short-library-admission", "paper");
+    let selection = h.app.session.selection.clone();
+    let marks = physical_marks(&h);
+    for (width, height, quiet) in
+        [(1023.0, 681.0, false), (1024.0, 681.0, true), (1239.0, 681.0, true), (1240.0, 681.0, false), (1240.0, 700.0, true)]
+    {
+        h.size = vec2(width, height);
+        assert!(h.settle(WAIT));
+        assert_eq!(crate::panels::topbar::library_reference(&h.app, &h.view.ctx), quiet, "{width}×{height}");
+        near(h.app.canvas_rect.unwrap().top(), if quiet { 60.0 } else { 98.0 }, "existing owner at viewport boundary");
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(physical_marks(&h), marks);
+    }
+}

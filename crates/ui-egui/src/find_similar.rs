@@ -66,14 +66,30 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
     Ok(count)
 }
 
+fn result_toast(answer: &Value) -> String {
+    let n = answer["photos"].as_array().map_or(0, Vec::len);
+    let coverage = &answer["coverage"];
+    if coverage["unit"] == "catalogItem"
+        && let (Some(compared), Some(eligible)) = (coverage["compared"].as_u64(), coverage["eligible"].as_u64())
+        && compared < eligible
+    {
+        return crate::i18n::tr_format!(
+            "{n} matched · {compared}/{eligible} catalog items compared",
+            n = n,
+            compared = compared,
+            eligible = eligible
+        );
+    }
+    crate::i18n::tr_format!("{n} similar photo{} · View → Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n)
+}
+
 /// `library.findSimilar` from a menu: start reading → `{background: true, count}`. The grid shows
-/// what it found, and a toast says how many.
+/// what it found, and a toast says how many, including incomplete coverage.
 pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let count = start(app, p, |app, ctx, end| match end {
         End::Found(answer) => {
-            let n = answer["photos"].as_array().map_or(0, Vec::len);
             app.ui.view = app.ui.grid();
-            app.toast(ctx, crate::i18n::tr_format!("{n} similar photo{} · View → Clear Filters to see all", if n == 1 { "" } else { "s" }, n = n));
+            app.toast(ctx, result_toast(&answer));
         }
         // (whoever stopped it knows; a search of another library has nothing to say about this one)
         End::Dropped(_) => {}
@@ -106,5 +122,21 @@ pub fn library_changed(app: &LightcraftApp) {
     for row in app.session.activity.list().into_iter().filter(|r| r.kind == similar::KIND) {
         // (a row that has just ended can't be stopped: nothing to do)
         let _ = app.session.activity.cancel(row.id);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_comparison_is_not_presented_as_an_exhaustive_result() {
+        let answer = json!({"photos": [{"id": 1, "similarity": 1.0}], "coverage": {"scope": "library", "unit": "catalogItem", "eligible": 3, "compared": 2, "unavailable": 1}});
+        let text = result_toast(&answer);
+        assert!(text.contains("2/3 catalog items compared"), "{text}");
+        let full = json!({"photos": [{"id": 1, "similarity": 1.0}], "coverage": {"scope": "library", "unit": "catalogItem", "eligible": 3, "compared": 3, "unavailable": 0}});
+        let text = result_toast(&full);
+        assert!(!text.contains("compared"), "{text}");
+        assert!(text.contains("Clear Filters"), "{text}");
     }
 }

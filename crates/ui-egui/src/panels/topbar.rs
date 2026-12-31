@@ -169,6 +169,8 @@ pub(crate) const LIBRARY_REFERENCE_MIN_WIDTH: f32 = 1240.0;
 pub(crate) const LIBRARY_BODY_CONTROLS_MIN_WIDTH: f32 = 1000.0;
 pub(crate) const LIBRARY_COMPACT_MIN_WIDTH: f32 = 1024.0;
 pub(crate) const LIBRARY_COMPACT_BODY_MIN_WIDTH: f32 = 760.0;
+pub(crate) const LIBRARY_COMPACT_MIN_HEIGHT: f32 = 680.0;
+pub(crate) const LIBRARY_REFERENCE_MIN_HEIGHT: f32 = 700.0;
 
 /// A collection with sufficient body room uses calm single-row chrome.
 /// The compact plan preserves the same body actions; genuinely narrow or
@@ -184,17 +186,19 @@ pub(crate) fn library_reference(app: &LightcraftApp, ctx: &egui::Context) -> boo
 /// Keep complex/native sidebar ownership unchanged at these widths.
 fn library_compact_reference(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     let width = ctx.content_rect().width();
-    (LIBRARY_COMPACT_MIN_WIDTH..LIBRARY_REFERENCE_MIN_WIDTH).contains(&width) && library_editorial_room(app, ctx, LIBRARY_COMPACT_BODY_MIN_WIDTH)
+    (LIBRARY_COMPACT_MIN_WIDTH..LIBRARY_REFERENCE_MIN_WIDTH).contains(&width)
+        && library_editorial_room(app, ctx, LIBRARY_COMPACT_BODY_MIN_WIDTH, LIBRARY_COMPACT_MIN_HEIGHT)
 }
 
 /// Keep the same navigation input owner while selecting a Local folder.
 /// Its different grid/header actions must not replace the sidebar list or
 /// discard its keyboard focus midway through an ordinary source selection.
 pub(crate) fn library_reference_sidebar(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    ctx.content_rect().width() >= LIBRARY_REFERENCE_MIN_WIDTH && library_editorial_room(app, ctx, LIBRARY_BODY_CONTROLS_MIN_WIDTH)
+    ctx.content_rect().width() >= LIBRARY_REFERENCE_MIN_WIDTH
+        && library_editorial_room(app, ctx, LIBRARY_BODY_CONTROLS_MIN_WIDTH, LIBRARY_REFERENCE_MIN_HEIGHT)
 }
 
-fn library_editorial_room(app: &LightcraftApp, ctx: &egui::Context, min_body: f32) -> bool {
+fn library_editorial_room(app: &LightcraftApp, ctx: &egui::Context, min_body: f32, min_height: f32) -> bool {
     // Conservatively reserve each visible dock's saved width and its divider.
     // A temporarily narrowed/iconic/floating dock may leave more body room,
     // but a full toolbar is always preferable to losing the only direct Filter.
@@ -204,7 +208,7 @@ fn library_editorial_room(app: &LightcraftApp, ctx: &egui::Context, min_body: f3
     app.ui.workstation() == crate::state::Workstation::Library
         && app.ui.view == crate::state::ViewMode::PhotoGrid
         && width - left - right >= min_body
-        && ctx.content_rect().height() >= 700.0
+        && ctx.content_rect().height() >= min_height
         && !app.session.catalog.is_empty()
         && !app.shell_nav.library_controls_open
 }

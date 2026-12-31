@@ -414,7 +414,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Similar Photos",
             ["Photo"],
             None,
-            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)} — photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}]}. In the app the photos are read on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
+            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)} — photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}], coverage: {scope: library, unit: catalogItem, eligible, compared, unavailable}} (counts are catalog items, not unique content reads or matches; unreadable/unmeasured items are unavailable, not nonmatches). In the app the photos are read on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
             super::similar::no_search_running,
             super::similar::run
         ),

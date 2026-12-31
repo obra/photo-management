@@ -686,6 +686,107 @@ fn first_review_from_a_painted_selection_stages_it_and_compatible_resume_keeps_t
     assert!(physical_marks(&h) == marks, "Review changed exact physical marks");
 }
 
+/// A compact ordinary grid of landscape records, a named source and filter. The files are
+/// intentionally absent; layout/interaction must not depend on source-image decoding.
+fn thumbnail_reflow_grid() -> Headless {
+    use lightcraft_catalog::Flag;
+    let mut s = Session::new();
+    let ids: Vec<u64> = (1..=30).collect();
+    for &n in &ids {
+        let name = format!("Frame-{n:02}.jpg");
+        let path = format!("/lightcraft-grid-size-test/{name}");
+        let p = Photo::new(PhotoId(n), Source::File { path }, &name, "JPEG", 960, 640, "2026-01-01T00:00:00");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s.catalog.apply(Op::SetRating { id: PhotoId(n), rating: if [11, 15, 18, 23, 26].contains(&n) { 0 } else { 1 } }).unwrap();
+    }
+    s.catalog.apply(Op::SetFlag { id: PhotoId(5), flag: Flag::Pick }).unwrap();
+    s.catalog.apply(Op::SetFlag { id: PhotoId(7), flag: Flag::Reject }).unwrap();
+    let album = s.execute("album.create", &json!({"name":"Geometry contact sheet","ids":ids})).unwrap()["id"].as_u64().unwrap();
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.ui.settings.gpu = false;
+    app.ui.thumb_size = 220.0;
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    review_input(&mut h, "engine.execute", json!({"command":"view.theme","params":{"theme":"paper"}}));
+    review_input(&mut h, "engine.execute", json!({"command":"view.photoGrid"}));
+    review_input(&mut h, "engine.execute", json!({"command":"library.source","params":{"kind":"album","id":album,"wait":true}}));
+    review_input(&mut h, "engine.execute", json!({"command":"library.sort","params":{"key":"fileName","ascending":true,"group":"none"}}));
+    review_input(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":1,"wait":true}}));
+    let active = PhotoId(25);
+    assert_eq!(h.app.session.visible_cloned().len(), 25);
+    assert!(h.app.session.visible_cloned().contains(&active));
+    select(&mut h, active);
+    // Missing-file thumbnails can finish before the ordinary selection's egui
+    // scroll glide. Headless::settle only waits for 12 quiet frames (0.2s),
+    // not the full scroll animation. Advance the actual simulated clock by
+    // its configured bound, like the date-jump fixture; no offset injection
+    // or reduced-motion setting. The real card must still be fully hittable.
+    let glide = f64::from(h.view.ctx.global_style().scroll_animation.duration.max);
+    let deadline = h.time() + glide;
+    assert!(h.step_until(SETTLE, |h| h.time() > deadline), "bounded initial active-follow glide");
+    assert!(h.settle(SETTLE), "settling after the initial active-follow glide");
+    assert_eq!(h.app.session.selection.active, Some(active));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[active]);
+    assert!(viewport_card(&h, active).is_some(), "selected late card starts genuinely visible");
+    h
+}
+
+#[test]
+fn increasing_thumbnails_keeps_the_visible_active_card_in_the_ordinary_compact_grid() {
+    let mut h = thumbnail_reflow_grid();
+    let active = PhotoId(25);
+    let context = review_library_context(&mut h);
+    let marks = physical_marks(&h);
+    // Real View command from the packaged failing replay: from three
+    // columns to two, not a diagnostic pixel scroll or selection command.
+    for _ in 0..5 {
+        review_input(&mut h, "engine.execute", json!({"command":"view.thumbSizeUp"}));
+        assert!(viewport_card(&h, active).is_some(), "the selected camera exposure vanished at {}", h.app.ui.thumb_size);
+        assert_review_context(&mut h, &context);
+        assert_eq!(physical_marks(&h), marks);
+    }
+    // Decreasing size preserves the same selected target too.
+    review_input(&mut h, "engine.execute", json!({"command":"view.thumbSizeDown"}));
+    assert!(viewport_card(&h, active).is_some());
+    assert_review_context(&mut h, &context);
+    assert_eq!(physical_marks(&h), marks);
+}
+
+#[test]
+fn thumbnail_size_change_never_overrides_a_deliberately_scrolled_away_selection() {
+    let mut h = thumbnail_reflow_grid();
+    let active = PhotoId(25);
+    let context = review_library_context(&mut h);
+    let marks = physical_marks(&h);
+    let at = widget(&h, "grid:scroll").unwrap().center();
+    review_input(&mut h, "ui.move", json!({"x":at.x,"y":at.y}));
+    // A fresh viewport gesture arriving with a size command wins this frame.
+    h.app.run("view.thumbSizeUp", json!({})).unwrap();
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 10000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    assert!(h.settle(SETTLE));
+    assert!(h.app.grid_scroll.unwrap() < 1.0);
+    assert!(viewport_card(&h, active).is_none());
+    let viewport = widget(&h, "grid:scroll").unwrap();
+    assert!(widget(&h, "thumb:25").is_none_or(|r| !r.intersect(viewport).is_positive()), "active really is offscreen");
+
+    // A subsequent size command while the selection is offscreen must not
+    // jump to it. The top of this scroll excursion stays visible.
+    review_input(&mut h, "engine.execute", json!({"command":"view.thumbSizeUp"}));
+    assert!(h.app.grid_scroll.unwrap() < 1.0);
+    assert!(viewport_card(&h, active).is_none());
+    let viewport = widget(&h, "grid:scroll").unwrap();
+    assert!(widget(&h, "thumb:25").is_none_or(|r| !r.intersect(viewport).is_positive()), "reflow did not reveal even part of active");
+    assert!(viewport_card(&h, PhotoId(1)).is_some());
+    assert_review_context(&mut h, &context);
+    assert_eq!(physical_marks(&h), marks);
+}
+
 // Authored compact contact sheet with multiple real collapsed groups. The
 // first post-key geometry sample must show the current logical card, not an
 // offscreen new selection while the previous animated glide catches up.

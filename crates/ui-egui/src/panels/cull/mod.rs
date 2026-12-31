@@ -387,7 +387,7 @@ pub(crate) struct State {
     saved_selection_choice: Option<SavedSelectionChoice>,
     reads: bool,
     reads_explicit: bool,
-    reads_grouped: bool,
+    reads_quiet: bool,
     background_faces: bool,
     hints: bool,
     details: bool,
@@ -425,7 +425,7 @@ impl Default for State {
             saved_selection_choice: None,
             reads: true,
             reads_explicit: false,
-            reads_grouped: false,
+            reads_quiet: false,
             background_faces: false,
             hints: false,
             details: false,
@@ -1104,14 +1104,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         board::show(app, ui);
     } else {
         let grouped = grouped_stage(app, &s);
-        // A new grouped worktable defaults to the photograph; a deliberate
-        // disclosure choice persists while walking this sitting. Singletons
-        // and other review modes retain their established default.
-        if grouped != app.cull_view.reads_grouped {
+        // The grouped worktable and multi-photo contact comparison both
+        // default to photographs, not a permanent evidence inspector.
+        // Preserve deliberate disclosure choices across the sitting; single
+        // exposures and the other review modes keep their existing default.
+        let quiet_reads = grouped || multi_compare_reads(app, &s);
+        if quiet_reads != app.cull_view.reads_quiet {
             if !app.cull_view.reads_explicit {
-                app.cull_view.reads = !grouped;
+                app.cull_view.reads = !quiet_reads;
             }
-            app.cull_view.reads_grouped = grouped;
+            app.cull_view.reads_quiet = quiet_reads;
         }
         let wide = wide_layout && grouped;
         // Both the dock and stage use this one decision, computed from the
@@ -1717,6 +1719,12 @@ fn grouped_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
     app.cull_view.mode == Mode::Stage && !solitary_stage(app, s) && s.target.photo != 0
 }
 
+/// The contact comparison shows multiple photographs at once. Evidence is
+/// a deliberate disclosure; a one-frame fallback keeps the existing behavior.
+fn multi_compare_reads(app: &LightcraftApp, s: &Snapshot) -> bool {
+    app.cull_view.mode == Mode::Compare && s.frames.len() > 1
+}
+
 /// Tall and roomy Review alone uses the separate contact/action bands.
 fn wide_worktable(ui: &Ui, grouped: bool) -> bool {
     grouped && ui.available_width() >= 1320.0 && ui.ctx().content_rect().height() >= 840.0
@@ -1838,6 +1846,22 @@ fn hidden_card_balance_offset(hidden: bool, overflow: bool, available: f32, fit_
     if hidden && !overflow { ((available - fit_width) * 0.5).clamp(0.0, 16.0) } else { 0.0 }
 }
 
+/// In a complete one-stop manual stack the visible compact header already
+/// owns the exact same count. Do not reserve two empty side gutters and
+/// repeat that count if the actual photographic row fits. All distinct group
+/// counts, hidden siblings, inferred/bracket provenance, refresh and genuine
+/// overflow keep their existing contextual strip.
+fn compact_strip_has_redundant_scope(s: &Snapshot, width: f32, content_width: f32, gap: f32) -> bool {
+    s.pos.stops == 1
+        && s.why == Why::ByHand
+        && !s.bracket
+        && s.hidden == 0
+        && s.shown == s.frames.len()
+        && s.shown == s.counts.photos
+        && !s.stack_updates_ready
+        && content_width + 2.0 * gap <= width
+}
+
 /// Scope is independent from frame count. Paint only actual shown exposure
 /// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
 /// a continuous contact strip, not a second collection of run stops.
@@ -1858,7 +1882,14 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     let content_width = sibling_content_width(s.frames.len(), cell_width, gap, hidden_card);
     // Use the matte for progress and exact scope; preserve nine actual
     // normal siblings at 1440 and a continuous scrollbar for longer groups.
-    let scope_width = if wide { ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0) } else { (width * 0.20).min(152.0) };
+    let compact_full_row = !wide && compact_strip_has_redundant_scope(s, width, content_width, gap);
+    let scope_width = if wide {
+        ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0)
+    } else if compact_full_row {
+        0.0
+    } else {
+        (width * 0.20).min(152.0)
+    };
     let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
     let available = (width - 2.0 * (scope_width + gap)).max(1.0);
     let fit_width = content_width.max(1.0).min(available);
@@ -1871,7 +1902,7 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     if wide {
         wide_progress(app, ui, s, scope_rect, overflow, side);
         wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
-    } else {
+    } else if !compact_full_row {
         compact_strip_scope(ui, s, scope_rect, overflow);
     }
     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("grouped-siblings").max_rect(strip_rect));
@@ -2205,7 +2236,10 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
             key_control(app, ui, "cullView.zoom", zoom, false);
         }
-        if grouped {
+        // Compare has room for the same true evidence toggle at the
+        // compact/normal desktop widths. Below that, keep the existing More
+        // route instead of squeezing out More or Undo.
+        if grouped || (multi_compare_reads(app, s) && ui.available_width() >= 200.0) {
             let label = keyed(app, "Reads", "cullView.reads");
             let name = format!("{} · {}", tr("Technical reads"), tr(if app.cull_view.reads { "Open" } else { "Closed" }));
             if named_control(ui, "reads-toggle", &label, &name, false, Some(&name)) {
