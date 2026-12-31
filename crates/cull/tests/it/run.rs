@@ -531,3 +531,246 @@ fn renderer_driven_navigation_does_not_claim_unpresented_photos_were_seen() {
     assert!(!restored.is_seen(20));
     assert_eq!(*restored.counts(), *run.counts());
 }
+
+#[test]
+fn navigation_epoch_distinguishes_stage_and_scope_aba_without_paint_ticks() {
+    let mut run = run_of(&[3, 1]);
+    run.go_to(11);
+    run.go_to(10);
+    let opening = run.navigation_epoch().unwrap();
+    let before = run.save();
+    run.go_to(10);
+    assert!(run.acknowledge(10));
+    run.see(&[10, 11]);
+    run.set_best(0, Some(11));
+    run.clear_best();
+    assert_eq!(run.navigation_epoch(), Some(opening));
+    assert_eq!(run.save(), before);
+    run.go_to(11);
+    let away = run.navigation_epoch().unwrap();
+    assert!(away > opening);
+    run.go_to(10);
+    let back = run.navigation_epoch().unwrap();
+    assert!(back > away);
+    assert_eq!(run.save(), before, "the same saved facts are not an opening epoch");
+
+    run.set_scope(Scope::Undecided);
+    let other_scope = run.navigation_epoch().unwrap();
+    assert!(other_scope > back);
+    assert_eq!(run.staged(), Some(10));
+    run.set_scope(Scope::All);
+    let same_scope = run.navigation_epoch().unwrap();
+    assert!(same_scope > other_scope);
+    assert_eq!(run.save(), before);
+    // A deliberate scope request is a new presentation, even when the value is unchanged.
+    run.set_scope(Scope::All);
+    let reopened = run.navigation_epoch().unwrap();
+    assert!(reopened > same_scope);
+    run.review(Scope::All);
+    assert!(run.navigation_epoch().unwrap() > reopened);
+}
+
+#[test]
+fn navigation_epoch_survives_partition_aba_and_finish_without_entering_saved_format() {
+    let mut run = run_of(&[3, 1]);
+    run.go_to(11);
+    let opening = run.navigation_epoch().unwrap();
+    let original = run.stops().clone();
+    let before = run.save();
+    run.drop_photos(&|key| key == 12);
+    let reduced = run.navigation_epoch().unwrap();
+    assert!(reduced > opening);
+    assert_eq!(run.staged(), Some(11));
+    run.restack(original);
+    let restored = run.navigation_epoch().unwrap();
+    assert!(restored > reduced, "reconstructing Run must not reset its live epoch");
+    assert_eq!(run.save(), before);
+    run.drop_photos(&|_| false);
+    assert_eq!(run.navigation_epoch(), Some(restored), "no-op membership polling");
+    run.go_to(20);
+    let last = run.navigation_epoch().unwrap();
+    assert_eq!(run.next_stop(), Moved::Finished);
+    assert!(run.navigation_epoch().unwrap() > last);
+    // Saved is the old format; restoring is a new Run instance, not a continuation
+    // of a transient owner. Future authorization must bind the owning instance too.
+    let saved = run.save();
+    let resumed = Run::restore(run.stops().clone(), &saved, |_| Mark::None);
+    assert_eq!(resumed.save(), saved);
+}
+
+#[test]
+fn navigation_epoch_follows_effective_left_scope_membership_at_a_fixed_place() {
+    let mut run = run_of(&[3, 1]);
+    run.set_scope(Scope::Left);
+    let place = run.place();
+    assert_eq!(run.staged(), Some(10));
+    assert!(run.shows(10));
+    assert!(!run.shows(11));
+    let hidden = run.navigation_epoch().unwrap();
+    assert!(!run.acknowledge(11), "a hidden frame cannot acquire a scoped acknowledgment");
+    assert_eq!(run.navigation_epoch(), Some(hidden));
+
+    run.see(&[11]);
+    assert!(run.shows(11));
+    assert_eq!(run.place(), place);
+    let shown = run.navigation_epoch().unwrap();
+    assert!(shown > hidden, "the first actual observation adds a Left member");
+    let saved = run.save();
+    run.see(&[11]);
+    assert_eq!(run.navigation_epoch(), Some(shown), "repeat observation does not alter membership");
+    run.sync(&[11], |_| Mark::Pick);
+    assert!(!run.shows(11));
+    let removed = run.navigation_epoch().unwrap();
+    assert!(removed > shown);
+    run.sync(&[11], |_| Mark::None);
+    assert!(run.shows(11));
+    assert_eq!(run.place(), place);
+    assert_eq!(run.mark(11), Some(Mark::None));
+    assert_eq!(run.save(), saved);
+    assert!(run.navigation_epoch().unwrap() > removed, "the same visible membership cannot revive the old opening");
+}
+
+#[test]
+fn navigation_epoch_ignores_state_changes_that_do_not_change_effective_scope() {
+    let mut run = Run::new_observed(stops_of(&[3, 1]), |_| Mark::None, true);
+    let place = run.place();
+    let all = run.navigation_epoch();
+    assert!(run.acknowledge(10));
+    run.see(&[11]);
+    run.sync(&[11], |_| Mark::Reject);
+    run.sync(&[11], |_| Mark::None);
+    assert_eq!(run.navigation_epoch(), all, "All never changes shown membership through observations or flags");
+
+    run.set_scope(Scope::Undecided);
+    let open = run.navigation_epoch().unwrap();
+    assert!(run.acknowledge(12));
+    assert_eq!(run.navigation_epoch(), Some(open));
+    run.sync(&[11], |_| Mark::Pick);
+    assert!(!run.shows(11));
+    let removed = run.navigation_epoch().unwrap();
+    assert!(removed > open);
+    run.sync(&[11], |_| Mark::Reject);
+    assert_eq!(run.navigation_epoch(), Some(removed), "Pick to Reject remains hidden from Undecided");
+    run.sync(&[11], |_| Mark::None);
+    assert!(run.shows(11));
+    assert!(run.navigation_epoch().unwrap() > removed);
+    assert_eq!(run.place(), place);
+}
+
+#[test]
+fn navigation_epoch_tracks_actual_decided_and_skipped_scope_membership() {
+    for (scope, visible, hidden) in [(Scope::Picks, Mark::Pick, Mark::Reject), (Scope::Rejects, Mark::Reject, Mark::Pick)] {
+        let mut run = run_of(&[3, 1]);
+        run.sync(&[10], |_| visible);
+        run.set_scope(scope);
+        let place = run.place();
+        let opening = run.navigation_epoch().unwrap();
+        run.see(&[11]);
+        run.sync(&[11], |_| hidden);
+        assert_eq!(run.navigation_epoch(), Some(opening));
+        run.sync(&[11], |_| visible);
+        let added = run.navigation_epoch().unwrap();
+        assert!(added > opening);
+        assert!(run.shows(11));
+        run.sync(&[11], |_| hidden);
+        assert!(run.navigation_epoch().unwrap() > added);
+        assert!(!run.shows(11));
+        assert_eq!(run.place(), place);
+    }
+
+    let mut run = run_of(&[3, 1]);
+    run.skip();
+    run.set_scope(Scope::Skipped);
+    let place = run.place();
+    assert!(run.shows(10));
+    let opening = run.navigation_epoch().unwrap();
+    run.sync(&[10], |_| Mark::Pick);
+    let removed = run.navigation_epoch().unwrap();
+    assert!(removed > opening);
+    assert!(!run.shows(10));
+    run.sync(&[10], |_| Mark::None);
+    assert!(run.navigation_epoch().unwrap() > removed);
+    assert!(run.shows(10));
+    assert_eq!(run.place(), place);
+}
+
+#[test]
+fn navigation_epoch_retains_fresh_never_seen_members_until_a_real_scope_change() {
+    let mut run = Run::new_observed(stops_of(&[3, 1]), |_| Mark::None, true);
+    run.set_scope(Scope::NeverSeen);
+    let place = run.place();
+    let opening = run.navigation_epoch().unwrap();
+    assert!(run.acknowledge(10));
+    run.see(&[11]);
+    assert!(run.shows(10) && run.shows(11));
+    assert_eq!(run.navigation_epoch(), Some(opening), "freshly seen frames remain in NeverSeen");
+    run.sync(&[11], |_| Mark::Pick);
+    let removed = run.navigation_epoch().unwrap();
+    assert!(removed > opening);
+    assert!(!run.shows(11));
+    run.sync(&[11], |_| Mark::None);
+    let restored = run.navigation_epoch().unwrap();
+    assert!(restored > removed);
+    assert!(run.shows(11));
+    assert_eq!(run.place(), place);
+    run.set_scope(Scope::NeverSeen);
+    assert!(!run.shows(10) && !run.shows(11));
+    assert!(run.navigation_epoch().unwrap() > restored);
+}
+
+#[test]
+fn navigation_witness_is_instance_local_across_clone_restore_and_replacement() {
+    let mut run = run_of(&[3, 1]);
+    run.go_to(11);
+    let opened = run.navigation_witness().unwrap();
+    assert_eq!(run.navigation_witness().as_ref(), Some(&opened));
+    assert_eq!(opened.clone(), opened, "copying a witness does not make a new owner");
+
+    let clone = run.clone();
+    assert_eq!(clone.save(), run.save());
+    assert_eq!(clone.navigation_epoch(), run.navigation_epoch());
+    assert_ne!(clone.navigation_witness().as_ref(), Some(&opened));
+
+    let restored = Run::restore(run.stops().clone(), &run.save(), |_| Mark::None);
+    assert_eq!(restored.save(), run.save());
+    assert_ne!(restored.navigation_witness().as_ref(), Some(&opened));
+
+    let other = clone.navigation_witness().unwrap();
+    run = clone;
+    assert_eq!(run.navigation_witness().as_ref(), Some(&other));
+    assert_ne!(run.navigation_witness().as_ref(), Some(&opened));
+}
+
+#[test]
+fn navigation_witness_retires_run_local_policy_aba_without_moving_or_marking() {
+    let mut run = run_of(&[3, 1]);
+    let saved = run.save();
+    let opening = run.navigation_witness().unwrap();
+    run.set_auto_advance(true);
+    run.set_land_on_best(true);
+    run.set_observed_only(false);
+    assert_eq!(run.navigation_witness().as_ref(), Some(&opening));
+
+    run.set_auto_advance(false);
+    let first = run.navigation_witness().unwrap();
+    assert_ne!(first, opening);
+    run.set_auto_advance(true);
+    let second = run.navigation_witness().unwrap();
+    assert_ne!(second, opening);
+    assert_ne!(second, first);
+    run.set_land_on_best(false);
+    let third = run.navigation_witness().unwrap();
+    assert_ne!(third, second);
+    run.set_land_on_best(true);
+    let fourth = run.navigation_witness().unwrap();
+    assert_ne!(fourth, second);
+    assert_ne!(fourth, third);
+    run.set_observed_only(true);
+    let fifth = run.navigation_witness().unwrap();
+    assert_ne!(fifth, fourth);
+    run.set_observed_only(false);
+    let sixth = run.navigation_witness().unwrap();
+    assert_ne!(sixth, fourth);
+    assert_ne!(sixth, fifth);
+    assert_eq!(run.save(), saved, "policy ABA changes no saved facts, stage or marks");
+}

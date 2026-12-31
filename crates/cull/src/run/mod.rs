@@ -165,12 +165,51 @@ enum By {
 /// How far back and forward a saved run remembers photos to fall back on.
 const NEAR: usize = 48;
 
+/// The lifetime of one mutable walk, not one copy of its values.
+#[derive(Debug)]
+struct NavigationIdentity(std::sync::Arc<()>);
+
+impl NavigationIdentity {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(()))
+    }
+}
+
+// Run's ordinary Clone copies saved and observed facts, not its live owner.
+// Only carry_over (an internal mutation of the same Run) preserves identity.
+impl Clone for NavigationIdentity {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+/// An opaque, process-local observation of a live Run's navigation revision.
+/// Matching it proves only this Run's navigation lane; it is not a mark
+/// authorization and says nothing about a Session, catalog, or displayed file.
+#[derive(Clone, Debug)]
+pub struct NavigationWitness {
+    identity: std::sync::Arc<()>,
+    epoch: u64,
+}
+
+impl PartialEq for NavigationWitness {
+    fn eq(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && std::sync::Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for NavigationWitness {}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     stops: Stops,
     ledger: Ledger,
     place: Place,
     scope: Scope,
+    /// Ephemeral navigation/scope/partition revision within this Run owner.
+    /// A live opening must reject a changed epoch, or exhaustion (None).
+    navigation_epoch: Option<u64>,
+    navigation_identity: NavigationIdentity,
     auto_advance: bool,
     land_on_best: bool,
     /// Legacy headless runs observe a stage immediately. Renderer-driven runs acknowledge real presentation instead.
@@ -215,6 +254,8 @@ impl Run {
             ledger,
             place: Place::default(),
             scope: Scope::All,
+            navigation_epoch: Some(0),
+            navigation_identity: NavigationIdentity::new(),
             auto_advance: true,
             land_on_best: true,
             observed_only: false,
@@ -235,12 +276,32 @@ impl Run {
         self.place
     }
 
+    /// Monotonic within this live Run instance, not persisted or a standalone
+    /// authorization token. Distinguishes stage/scope/partition ABA. Clones
+    /// and restores do not identify the original live owner. None is exhausted.
+    pub fn navigation_epoch(&self) -> Option<u64> {
+        self.navigation_epoch
+    }
+
+    /// A checked witness includes the non-reusable live owner identity.
+    /// No witness is minted once this owner's checked revision is exhausted.
+    pub fn navigation_witness(&self) -> Option<NavigationWitness> {
+        self.navigation_epoch.map(|epoch| NavigationWitness { identity: self.navigation_identity.0.clone(), epoch })
+    }
+
+    fn advance_navigation_epoch(&mut self) {
+        self.navigation_epoch = self.navigation_epoch.and_then(|epoch| epoch.checked_add(1));
+    }
+
     /// True when only explicit renderer acknowledgments mark visited photos seen.
     pub fn observed_only(&self) -> bool {
         self.observed_only
     }
     /// Changes future navigation semantics; already observed photos retain their history.
     pub fn set_observed_only(&mut self, on: bool) {
+        if self.observed_only != on {
+            self.advance_navigation_epoch();
+        }
         self.observed_only = on;
     }
     /// A frontend confirmed it actually showed this frame.
@@ -380,11 +441,15 @@ impl Run {
     }
 
     fn change_scope(&mut self, scope: Scope) {
+        // An explicit scope request starts a new presentation, even when the
+        // value stays the same (NeverSeen can clear transient fresh classes).
+        self.advance_navigation_epoch();
         if self.scope == Scope::NeverSeen {
             for pos in 0..self.stops.photos() {
                 let state = self.ledger.state(pos);
                 if state.has(State::FRESH) {
-                    self.set_state(pos, state.with(State::FRESH, false));
+                    // The explicit scope request already retired the old presentation.
+                    self.write_changed_state(pos, state.with(State::FRESH, false));
                 }
             }
         }
@@ -396,7 +461,10 @@ impl Run {
     }
 
     pub fn set_auto_advance(&mut self, on: bool) {
-        self.auto_advance = on;
+        if self.auto_advance != on {
+            self.advance_navigation_epoch();
+            self.auto_advance = on;
+        }
     }
 
     pub fn land_on_best(&self) -> bool {
@@ -404,7 +472,10 @@ impl Run {
     }
 
     pub fn set_land_on_best(&mut self, on: bool) {
-        self.land_on_best = on;
+        if self.land_on_best != on {
+            self.advance_navigation_epoch();
+            self.land_on_best = on;
+        }
     }
 
     /// The recommended frame of a stop, or that there is none. It only decides where the stop is entered: nothing moves
@@ -448,7 +519,11 @@ impl Run {
             return Moved::Edge;
         }
         let stop = self.stops.stop_at(pos);
-        self.place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
+        let place = Place { stop: stop as u32, frame: (pos - self.stops.range(stop).start) as u32 };
+        if self.place != place {
+            self.advance_navigation_epoch();
+            self.place = place;
+        }
         if !self.observed_only {
             self.saw(pos);
         }
@@ -457,9 +532,22 @@ impl Run {
 
     fn set_state(&mut self, pos: usize, state: State) {
         if self.ledger.state(pos) != state {
-            self.changed.insert(self.stops.all()[pos]);
-            self.ledger.set(pos, state);
+            let shown = self.shown_classes();
+            let was_shown = self.ledger.is(pos, shown);
+            self.write_changed_state(pos, state);
+            // Seen/flag changes can alter the effective scope without moving
+            // Place. Inert observations and other-scope membership stay quiet.
+            if was_shown != self.ledger.is(pos, shown) {
+                self.advance_navigation_epoch();
+            }
         }
+    }
+
+    /// Record an already-known state change. An explicit scope choice has
+    /// already retired its presentation and needs no tick per cleared frame.
+    fn write_changed_state(&mut self, pos: usize, state: State) {
+        self.changed.insert(self.stops.all()[pos]);
+        self.ledger.set(pos, state);
     }
 
     fn saw(&mut self, pos: usize) {
@@ -480,6 +568,8 @@ impl Run {
             return self.stage(pos);
         }
         self.told = self.only_skipped_left();
+        // The owner can leave the stage for the end card without moving Place.
+        self.advance_navigation_epoch();
         Moved::Finished
     }
 
@@ -652,6 +742,7 @@ impl Run {
         };
         if is_news {
             self.told = Some(left);
+            self.advance_navigation_epoch();
         }
         is_news
     }
@@ -765,4 +856,62 @@ impl Run {
         let own = (pos..end).take(reach.saturating_add(1)).chain((start..pos).rev().take(reach));
         own.chain((end..photos).take(reach)).chain((0..start).rev().take(reach))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exhausted_navigation_epoch_cannot_be_revived_by_restack_or_new_scope() {
+    let mut run = Run::new(Stops::default(), |_| Mark::None);
+    run.navigation_epoch = Some(u64::MAX);
+    run.set_scope(Scope::Undecided);
+    assert_eq!(run.navigation_epoch(), None);
+    run.restack(Stops::default());
+    run.review(Scope::All);
+    assert_eq!(run.navigation_epoch(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn effective_scope_membership_exhausts_navigation_epoch_without_revival() {
+    let shots = [
+        crate::stops::Shot { key: 10, at_ms: Some(0), ..Default::default() },
+        crate::stops::Shot { key: 11, at_ms: Some(100), ..Default::default() },
+    ];
+    let stops = crate::stops::split(&shots, &crate::stops::Rules::default(), &|_, _| None);
+    let mut run = Run::new(stops, |_| Mark::None);
+    run.set_scope(Scope::Left);
+    assert!(!run.shows(11));
+    run.navigation_epoch = Some(u64::MAX);
+    run.see(&[11]);
+    assert!(run.shows(11));
+    assert_eq!(run.navigation_epoch(), None);
+    run.sync(&[11], |_| Mark::Pick);
+    run.sync(&[11], |_| Mark::None);
+    assert!(run.shows(11));
+    assert_eq!(run.navigation_epoch(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn live_navigation_identity_survives_restack_but_an_exhausted_owner_never_mints_a_witness() {
+    let shots = [
+        crate::stops::Shot { key: 10, at_ms: Some(0), ..Default::default() },
+        crate::stops::Shot { key: 11, at_ms: Some(100), ..Default::default() },
+    ];
+    let stops = crate::stops::split(&shots, &crate::stops::Rules::default(), &|_, _| None);
+    let mut run = Run::new(stops, |_| Mark::None);
+    let opening = run.navigation_witness().unwrap();
+    run.restack(run.stops().clone());
+    let after = run.navigation_witness().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&opening.identity, &after.identity));
+    assert_ne!(opening, after);
+    assert!(after.epoch > opening.epoch);
+
+    run.navigation_epoch = Some(u64::MAX);
+    assert!(run.navigation_witness().is_some());
+    run.set_auto_advance(false);
+    assert!(run.navigation_witness().is_none());
+    run.restack(run.stops().clone());
+    assert!(run.navigation_witness().is_none());
+    assert!(run.clone().navigation_witness().is_none());
 }

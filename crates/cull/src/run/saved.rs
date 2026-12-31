@@ -187,6 +187,12 @@ impl Run {
         };
         let best = self.best.iter().filter_map(still_best).collect();
         let mut run = Run::with_states(stops, states);
+        // A partition/membership replacement can retain the same stage and
+        // scope. Carry the live revision and owner over, including exhaustion.
+        // This is a mutation of one walk, not Run::clone or Run::restore.
+        run.navigation_identity = super::NavigationIdentity(self.navigation_identity.0.clone());
+        run.navigation_epoch = self.navigation_epoch;
+        run.advance_navigation_epoch();
         run.best = best;
         run.scope = self.scope;
         run.auto_advance = self.auto_advance;

@@ -404,7 +404,7 @@ impl LightcraftApp {
 
     /// Checked diagnostic for migrated local presentation paths only.
     /// Not a complete route epoch while legacy raw writes remain public.
-    #[cfg(test)]
+    /// A changed or exhausted diagnostic can retire pending presentation.
     pub(crate) fn host_route_mutation_revision(&self) -> Option<u64> {
         self.host_route_mutation_revision
     }
