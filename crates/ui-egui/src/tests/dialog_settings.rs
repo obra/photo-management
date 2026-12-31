@@ -606,6 +606,75 @@ fn reveal_model_widget(h: &mut Headless, room: egui::Rect, id: &str, dy: f32, st
     visible(h)
 }
 
+/// Reachability of a partial clipped row is not enough for a deferred control
+/// click: its move, press and release are delivered on different frames.
+fn model_click_rect(h: &Headless, id: &str) -> Option<egui::Rect> {
+    let r = crate::control::widget_rect(&h.app, id)?;
+    let room = crate::control::widget_rect(&h.app, "settings:pageRoom")?;
+    let hit = crate::control::widget_hit(&h.app, id)?;
+    let ctx = &h.view.ctx;
+    let interact = ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |t| t * hit.interact_rect);
+    (hit.enabled
+        && r.is_positive()
+        && room.expand(0.5).contains_rect(r)
+        && interact.contains(r.center())
+        && crate::panels::notices::allows_target(&h.app, Some(hit))
+        && crate::control::widget_target_visible(ctx, Some(hit), r.center()))
+    .then_some(r)
+}
+
+/// Keep the same wheel budget, but wait for the scrolling geometry to settle
+/// before issuing a click. Never retry a failed click or bypass its stale hit fence.
+fn reveal_model_click(h: &mut Headless, id: &str, dy: f32, steps: usize) -> bool {
+    for i in 0..=steps {
+        if let Some(mut last) = model_click_rect(h, id) {
+            let mut stable = 0;
+            for _ in 0..36 {
+                h.step();
+                let Some(now) = model_click_rect(h, id) else { break };
+                if same(last, now) && h.view.ctx.input(|input| input.smooth_scroll_delta.length_sq() < 0.01) {
+                    stable += 1;
+                    if stable == 4 {
+                        return true;
+                    }
+                } else {
+                    stable = 0;
+                }
+                last = now;
+            }
+        }
+        if i == steps {
+            break;
+        }
+        let room = rect(h, "settings:pageRoom");
+        h.events.push(egui::Event::PointerMoved(room.center()));
+        h.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.step();
+    }
+    false
+}
+
+fn click_revealed_model(h: &mut Headless, id: &str, size: [f32; 2]) {
+    let before = crate::control::widget_rect(&h.app, id);
+    let hit = crate::control::widget_hit(&h.app, id);
+    let reply = h.request("ui.clickWidget", json!({"id":id}), T);
+    assert_eq!(
+        reply["ok"],
+        true,
+        "{size:?}: actual click {id} failed: {reply}; before {before:?}, hit {hit:?}; after {:?}, hit {:?}, room {:?}",
+        crate::control::widget_rect(&h.app, id),
+        crate::control::widget_hit(&h.app, id),
+        crate::control::widget_rect(&h.app, "settings:pageRoom"),
+    );
+}
+
 #[test]
 fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
     let tmp = TempFolder::new("pinned-model-bar");
@@ -657,10 +726,18 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
         }
         assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
-        assert!(reveal_model_widget(&mut h, room, first, 120.0, 20));
-        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
-        h.step();
-        assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
+        assert!(
+            reveal_model_click(&mut h, first, 120.0, 20),
+            "{size:?}: YuNet checkbox must be fully visible and settled; target {:?}, hit {:?}, room {:?}",
+            crate::control::widget_rect(&h.app, first),
+            crate::control::widget_hit(&h.app, first),
+            crate::control::widget_rect(&h.app, "settings:pageRoom"),
+        );
+        click_revealed_model(&mut h, first, size);
+        h.settle(T);
+        assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled), "deselecting YuNet must disable acceptance");
+        assert!(reveal_model_click(&mut h, first, 120.0, 0), "{size:?}: YuNet checkbox must remain settled after deselection");
+        click_revealed_model(&mut h, first, size);
         h.step();
         if !pinned {
             assert!(reveal_model_widget(&mut h, room, accept, 120.0, 20));
