@@ -478,7 +478,7 @@ fn decision(app: &mut LightcraftApp, ui: &mut Ui, pair: Pair, rect: Rect, gestur
         )
     });
     let (text, spoken) = labels;
-    let response = button(ui, rect, (id, (identity(pair), gesture, salt)), text, spoken, proof.is_some(), gesture == Gesture::Keep);
+    let response = button(ui, rect, (id, (identity(pair), gesture, salt)), text, spoken, proof.is_some(), gesture == Gesture::Keep && !blocked_keep);
     let activated = proof.is_some_and(|p| activate(app, &response, p, gesture));
     super::release_pointer_focus(&response);
     if activated && blocked_keep {

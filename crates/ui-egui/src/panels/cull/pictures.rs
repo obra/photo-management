@@ -482,6 +482,8 @@ fn stage_body(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, paint: StagePa
     let zoom = app.cull_view.zoom;
     let active_ready;
     if matches!(mode, Mode::Grid | Mode::Compare | Mode::AB) {
+        // The canvas is the current contact area, not the previous Stage.
+        app.canvas_rect = Some(area);
         active_ready = multi(app, ui, s, area, mode, zoom);
     } else {
         // The full matte is the actual canvas. When side controls exist,
