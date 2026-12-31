@@ -1,7 +1,7 @@
 """Bounded acquisition of exact previously verified Commons display URLs. No source bytes leave runner."""
 import json,sys,time,urllib.request,urllib.parse,urllib.error,io,os,math
 from pathlib import Path
-from PIL import Image,ImageOps, __version__ as pillow_version
+from PIL import Image,ImageOps, UnidentifiedImageError, __version__ as pillow_version
 from collections import Counter
 MAN=Path(__file__).with_name('panel.json')
 ALLOWED={'CC BY-SA 4.0','CC BY-SA 3.0','CC BY-SA 2.0','CC BY 4.0','CC BY 2.0','FAL','Public domain','CC0'}
@@ -62,20 +62,40 @@ def transform(data,row):
         if max(im.size)!=800:raise ValueError('analysis_dimensions')
         out=io.BytesIO(); im.save(out,format='JPEG',quality=94,subsampling=0)
     return out.getvalue()
+# Fixed literal classes only: never expose exception text, URLs, file paths or image bytes.
+def failure_class(exc,stage):
+    if stage=='download':
+        if isinstance(exc,urllib.error.HTTPError):
+            if exc.code in (404,410):return 'http_missing'
+            if exc.code in (401,403):return 'http_denied'
+            if exc.code in (429,502,503,504):return 'http_transient'
+            return 'http_other'
+        if isinstance(exc,(urllib.error.URLError,TimeoutError)):return 'transport'
+        if isinstance(exc,ValueError) and str(exc) in ('not_jpeg','size','redirect','long_retry'):return str(exc)
+        return 'download_failed'
+    if stage=='transform':
+        if isinstance(exc,(UnidentifiedImageError,Image.DecompressionBombError)):return 'decode_failed'
+        if isinstance(exc,ValueError) and str(exc) in ('size','display_dimensions','analysis_dimensions'):return str(exc)
+        return 'transform_failed'
+    return 'local_write_failed'
 def main():
     if pillow_version!='13.0.0':raise ValueError('pillow_version')
     rows=validate(json.loads(MAN.read_text()))
     root=Path(sys.argv[1]); root.mkdir(mode=0o700,parents=False,exist_ok=False)
-    start=time.monotonic(); available=[]
+    start=time.monotonic(); available=[];failed=[]
     for row in rows:
-        if time.monotonic()-start>240:break
+        if time.monotonic()-start>240:
+            failed.append({'id':row['id'],'class':'deadline'});continue
+        stage='download'
         try:
-            out=transform(download(row['sourceUrl']),row)
+            data=download(row['sourceUrl']);stage='transform'
+            out=transform(data,row);stage='write'
             f=root/f"{row['id']:03}.jpg";f.write_bytes(out);f.chmod(0o400)
             available.append(row['id'])
-        except Exception: pass # suppress source identity/URL and raw errors
+        except Exception as exc:
+            failed.append({'id':row['id'],'class':failure_class(exc,stage)})
         time.sleep(2)
     (root/'available.json').write_text(json.dumps(available))
-    print(json.dumps({'planned':len(rows),'acquired':len(available)}))
+    print(json.dumps({'planned':len(rows),'acquired':len(available),'failed':failed},separators=(',',':')))
     if len(available)!=len(rows):raise SystemExit(2)
 if __name__=='__main__':main()

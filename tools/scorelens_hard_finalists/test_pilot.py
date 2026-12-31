@@ -1,7 +1,7 @@
 import json,unittest,copy,io
 from pathlib import Path
 from PIL import Image
-from acquire import validate,transform,MAN
+from acquire import validate,transform,MAN,failure_class
 import report
 from score_edge import edge_size, DOMAINS
 class Tests(unittest.TestCase):
@@ -45,6 +45,39 @@ class Tests(unittest.TestCase):
         b=io.BytesIO();Image.new('RGB',(960,640),(41,100,59)).save(b,format='JPEG')
         q={'displayDimensions':[960,640]}
         with Image.open(io.BytesIO(transform(b.getvalue(),q))) as im:self.assertEqual(im.size,(800,533))
+    def test_acquisition_failure_diagnostic(self):
+        import urllib.error
+        from PIL import UnidentifiedImageError
+        for e,stage,expected in [
+            (urllib.error.HTTPError('secret-url',404,'secret',{},None),'download','http_missing'),
+            (urllib.error.HTTPError('secret-url',403,'secret',{},None),'download','http_denied'),
+            (urllib.error.HTTPError('secret-url',429,'secret',{},None),'download','http_transient'),
+            (urllib.error.HTTPError('secret-url',500,'secret',{},None),'download','http_other'),
+            (urllib.error.URLError('secret-url'),'download','transport'),
+            (TimeoutError('secret-url'),'download','transport'),
+            (ValueError('not_jpeg'),'download','not_jpeg'),
+            (ValueError('secret-url'),'download','download_failed'),
+            (ValueError('display_dimensions'),'transform','display_dimensions'),
+            (UnidentifiedImageError('secret-url'),'transform','decode_failed'),
+            (OSError('secret-path'),'transform','transform_failed'),
+            (OSError('secret-path'),'write','local_write_failed')]:
+            self.assertEqual(failure_class(e,stage),expected)
+            self.assertNotIn('secret',failure_class(e,stage))
+    def test_acquisition_main_no_partial_success(self):
+        import acquire,contextlib,tempfile,sys
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'images';out=io.StringIO()
+            count=[0]
+            def fake_download(_):
+                count[0]+=1
+                if count[0]==17:raise ValueError('not_jpeg')
+                return b'synthetic'
+            with patch.object(sys,'argv',['acquire.py',str(root)]),patch.object(acquire,'download',side_effect=fake_download),patch.object(acquire,'transform',return_value=b'fixture'),patch.object(acquire.time,'sleep'),contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:acquire.main()
+            self.assertEqual(cm.exception.code,2)
+            self.assertEqual(json.loads(out.getvalue()),{'planned':48,'acquired':47,'failed':[{'id':17,'class':'not_jpeg'}]})
+            self.assertNotIn(17,json.loads((root/'available.json').read_text()))
     def test_reports(self):
         self.assertEqual(self.parse(self.base),self.base)
         self.assertEqual(self.parse({'status':'strict_schema'}),{'status':'strict_schema'})
