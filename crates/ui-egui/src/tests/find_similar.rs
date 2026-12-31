@@ -339,3 +339,104 @@ fn another_library_stops_the_search_and_gets_nothing_from_it() {
     assert_eq!(h.app.session.filter, Default::default());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A held thumbnail-signature worker is still useful as a cache warmer,
+/// but the explicit menu request no longer owns presentation after a
+/// typed route A → B → A. The final view values alone look identical.
+#[test]
+fn migrated_route_aba_retires_a_held_menu_find_similar() {
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::Detail);
+    let filter = h.app.session.filter.clone();
+    let old_route = h.app.host_route_mutation_revision().unwrap();
+    h.app.run("library.findSimilar", json!({"id": 1})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    h.app.present_route(ViewMode::Compare);
+    h.app.present_route(ViewMode::Detail);
+    assert!(h.app.host_route_mutation_revision().unwrap() > old_route);
+    assert_eq!(h.app.session.filter, filter);
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.filter, filter, "retired query must not constrain a new presentation");
+    assert_eq!(h.app.ui.view, ViewMode::Detail, "retired query must not force Grid");
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize, "same-library successful reads are still useful");
+    assert!(rows(&h).is_empty());
+    let fresh = h.app.run("library.findSimilar", json!({"id": 1})).unwrap();
+    assert_eq!(fresh["count"], 0, "fresh explicit search reuses the cache");
+    until_done(&mut h);
+    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+}
+
+/// A control request that would mutate the current filter must also
+/// retire when a migrated host presentation changes, even if no paint
+/// observes the intermediate route.
+#[test]
+fn migrated_route_aba_refuses_a_held_filtering_control_request() {
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::Detail);
+    let filter = h.app.session.filter.clone();
+    let rx = ask(&mut h);
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    h.app.present_route(ViewMode::Compare);
+    h.app.present_route(ViewMode::Detail);
+    drive.open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains("presentation changed")), "{reply}");
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+}
+
+/// A read-only control request does not own the presentation. Navigation
+/// does not suppress its truthful result/coverage within the same library.
+#[test]
+fn migrated_route_aba_preserves_a_held_read_only_control_answer() {
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::Detail);
+    let filter = h.app.session.filter.clone();
+    let rx = h.send("engine.execute", json!({"command": "library.findSimilar", "params": {"id": 1, "filter": false}})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    h.app.present_route(ViewMode::Compare);
+    h.app.present_route(ViewMode::Detail);
+    drive.open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["photos"].as_array().unwrap().len(), PHOTOS as usize / 2);
+    assert_eq!(
+        reply["result"]["coverage"],
+        json!({"scope": "library", "unit": "catalogItem", "eligible": PHOTOS, "compared": PHOTOS, "unavailable": 0})
+    );
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+}
+
+/// Archive opens and closes through real app commands between frames.
+/// The view, workstation, and migrated route revision end where they
+/// were. Only the existing workstation revision recorded the coverage.
+#[test]
+fn archive_roundtrip_retires_a_held_menu_find_similar() {
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::Detail);
+    let filter = h.app.session.filter.clone();
+    h.app.run("library.findSimilar", json!({"id": 1})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    let route = h.app.host_route_mutation_revision();
+    let workstation = h.app.ui.workstation();
+    let revision = h.app.ui.workstation_revision;
+    h.app.run("archive.open", json!({})).unwrap();
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Archive)));
+    h.app.run("view.back", json!({})).unwrap();
+    assert!(h.app.ui.dialog.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::Detail);
+    assert_eq!(h.app.ui.workstation(), workstation);
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_ne!(h.app.ui.workstation_revision, revision);
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.filter, filter, "covered query must not constrain the resumed presentation");
+    assert_eq!(h.app.ui.view, ViewMode::Detail, "covered query must not force Grid");
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert!(rows(&h).is_empty());
+}

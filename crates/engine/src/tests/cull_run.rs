@@ -926,6 +926,7 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     let first = PhotoId(state["photo"].as_u64().unwrap());
     let gate = json!({"photo":first.0,"run":state["run"],"libraryGeneration":state["libraryGeneration"],"requireDecisionQuality":true});
     let before = s.commits();
+    let epoch = s.cull_run.as_ref().unwrap().run().navigation_epoch().unwrap();
     assert!(s.execute("cull.commit", &gate).is_err());
     assert_eq!(s.commits(), before);
     await_pictures(&mut s, &ids);
@@ -958,6 +959,9 @@ fn actual_survey_guards_decisions_and_retires_stale_display_stamps() {
     ack(&mut s, first, &state);
     assert!(s.cull_seen_decision(first));
     assert!(s.cull_run.as_ref().unwrap().run().is_seen(first.0));
+    ack(&mut s, first, &state);
+    call(&mut s, "cull.survey", json!({"run":state["run"],"libraryGeneration":state["libraryGeneration"],"pause":true}));
+    assert_eq!(s.cull_run.as_ref().unwrap().run().navigation_epoch(), Some(epoch), "survey and real picture acknowledgments are not navigation");
     let mut settings = s.catalog.photo(first).unwrap().develop.clone();
     std::sync::Arc::make_mut(&mut settings).orientation = lightcraft_geom::Orientation::Rotate90;
     s.commit("Edit before deciding", Op::SetDevelop { id: first, settings, label: "Rotate".into(), edited: Some("2026-05-01T10:01:00".into()) })
@@ -3211,4 +3215,47 @@ fn staged_mixed_originals_refuse_keep_and_all_marks_without_cursor_or_history_ch
     assert_eq!(physical(&s)[2], original[2]);
     call(&mut s, "edit.undo", json!({}));
     assert_eq!(physical(&s), original);
+}
+
+// A true command-layer A -> B -> A restores the old facts, but not the
+// live Run navigation epoch. This does not authenticate an original mark.
+#[test]
+fn review_navigation_epoch_retires_aba_without_marks_or_receipt() {
+    let (mut s, [a, jpeg, c, d], raw) = comparison_plan_fixture(true);
+    call(&mut s, "library.select", json!({"ids":[raw.0],"active":raw.0}));
+    call(&mut s, "cull.start", json!({"ids":[a.0,raw.0,jpeg.0,c.0,d.0],"observedOnly":false}));
+    call(&mut s, "cull.scope", json!({"scope":"all"}));
+    call(&mut s, "cull.go", json!({"photo":a.0}));
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    let facts = |s: &Session| {
+        let run = s.cull_run.as_ref().unwrap();
+        (
+            s.library_generation(),
+            s.catalog.revision,
+            s.selection.ids.generation(),
+            s.cull_cursor(),
+            run.run().save_position(),
+            run.exposure_protection_ticket(),
+            [a, raw, jpeg, c, d].map(|id| flag(s, id)),
+        )
+    };
+    let epoch = |s: &Session| s.cull_run.as_ref().unwrap().run().navigation_epoch().unwrap();
+    let saved = facts(&s);
+    let opening = epoch(&s);
+    let undo = s.undo.len();
+    let commits = s.commits();
+    call(&mut s, "cull.go", json!({"photo":a.0}));
+    let away = epoch(&s);
+    assert!(away > opening);
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    let back = epoch(&s);
+    assert!(back > away);
+    assert_eq!(facts(&s), saved);
+    call(&mut s, "cull.state", json!({}));
+    assert_eq!(epoch(&s), back);
+    call(&mut s, "cull.go", json!({"photo":raw.0}));
+    assert_eq!(epoch(&s), back, "same photo is not a changed stage");
+    assert_eq!(s.undo.len(), undo);
+    assert_eq!(s.commits(), commits);
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
 }

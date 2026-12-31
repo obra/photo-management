@@ -30,13 +30,85 @@ enum End {
     Failed(String),
 }
 
+/// Negative retirement evidence only. Neither diagnostic is a complete
+/// host lease; the wrapping workstation counter additionally records Archive
+/// coverage and cross-workstation commands that preserve the local route.
+#[derive(Clone, Copy)]
+struct Presentation {
+    route: Option<u64>,
+    workstation_revision: u64,
+    view: crate::state::ViewMode,
+    workstation: crate::state::Workstation,
+}
+
+impl Presentation {
+    fn capture(app: &LightcraftApp) -> Self {
+        Self {
+            route: app.host_route_mutation_revision(),
+            workstation_revision: app.ui.workstation_revision,
+            view: app.ui.view,
+            workstation: app.ui.workstation(),
+        }
+    }
+
+    fn retired(self, app: &LightcraftApp) -> bool {
+        self.route.is_none()
+            || app.host_route_mutation_revision() != self.route
+            || app.ui.workstation_revision != self.workstation_revision
+            || app.ui.view != self.view
+            || app.ui.workstation() != self.workstation
+    }
+}
+
+/// Complete on the UI thread. Successful same-library reads remain useful
+/// even on retirement. Neither a stopped nor a retired presentation owns
+/// an error notice, filter mutation or navigation.
+fn finish(
+    app: &mut LightcraftApp,
+    library: u64,
+    stopped: &AtomicBool,
+    presentation: Option<Presentation>,
+    search: &similar::Search,
+    found: Result<Vec<similar::Signature>, String>,
+) -> End {
+    if app.session.library_generation() != library {
+        return End::Dropped("another library was opened before the search ended");
+    }
+    let error = match found {
+        Ok(found) => {
+            similar::keep(&mut app.session, found);
+            None
+        }
+        Err(e) => Some(e),
+    };
+    if stopped.load(Ordering::Relaxed) {
+        return End::Dropped("the search was stopped");
+    }
+    if presentation.is_some_and(|p| p.retired(app)) {
+        return End::Dropped("the presentation changed before the search ended");
+    }
+    if let Some(e) = error {
+        return End::Failed(e);
+    }
+    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, search)) {
+        Ok(answer) => End::Found(answer),
+        Err(e) => End::Failed(e.to_string()),
+    }
+}
+
 /// Start a search for `p`: `end` runs on the UI thread when it is over. How many contents it has to
 /// read, or why it can't start.
-fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp, &egui::Context, End) + Send + 'static) -> Result<usize, String> {
+fn start(
+    app: &mut LightcraftApp,
+    p: &Value,
+    presents: bool,
+    end: impl FnOnce(&mut LightcraftApp, &egui::Context, End) + Send + 'static,
+) -> Result<usize, String> {
     similar::no_search_running(&app.session).map_err(|why| format!("library.findSimilar: {why}"))?;
     let (search, reads) = similar::plan(&mut app.session, p).map_err(|e| e.to_string())?;
     let count = reads.len();
     let library = app.session.library_generation();
+    let presentation = presents.then(|| Presentation::capture(app));
     let cancel = Arc::new(AtomicBool::new(false));
     let (flag, stopped) = (cancel.clone(), cancel.clone());
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
@@ -45,21 +117,7 @@ fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp
         lightcraft_engine::guard::catch(LABEL, || similar::measure(reads, &flag, &|done| task.progress(done as u64, total)))
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, found: Result<Vec<similar::Signature>, String>| {
-        let ended = match found {
-            _ if app.session.library_generation() != library => End::Dropped("another library was opened before the search ended"),
-            Err(e) => End::Failed(e),
-            Ok(found) => {
-                similar::keep(&mut app.session, found);
-                if stopped.load(Ordering::Relaxed) {
-                    End::Dropped("the search was stopped")
-                } else {
-                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
-                        Ok(answer) => End::Found(answer),
-                        Err(e) => End::Failed(e.to_string()),
-                    }
-                }
-            }
-        };
+        let ended = finish(app, library, &stopped, presentation, &search, found);
         end(app, ctx, ended);
     };
     crate::tasks::spawn_tracked(app, LABEL, similar::KIND, cancel, work, done)?;
@@ -86,7 +144,7 @@ fn result_toast(answer: &Value) -> String {
 /// `library.findSimilar` from a menu: start reading → `{background: true, count}`. The grid shows
 /// what it found, and a toast says how many, including incomplete coverage.
 pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    let count = start(app, p, |app, ctx, end| match end {
+    let count = start(app, p, true, |app, ctx, end| match end {
         End::Found(answer) => {
             app.ui.view = app.ui.grid();
             app.toast(ctx, result_toast(&answer));
@@ -101,7 +159,8 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
 /// `library.findSimilar` from the control channel: `reply` gets the command's answer when the search
 /// ends, and the view stays where the agent left it.
 pub fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> Outcome {
-    let started = start(app, p, move |_, _, end| {
+    let presents = p.get("filter").and_then(Value::as_bool).unwrap_or(true);
+    let started = start(app, p, presents, move |_, _, end| {
         let answer = match end {
             End::Found(answer) => control::success(answer),
             End::Dropped(why) => control::failure(format!("library.findSimilar: {why}")),
@@ -138,5 +197,36 @@ mod coverage_tests {
         let text = result_toast(&full);
         assert!(!text.contains("compared"), "{text}");
         assert!(text.contains("Clear Filters"), "{text}");
+    }
+
+    /// The loader fixture reports a failed photo inside signature_of,
+    /// rather than escaping the outer worker guard. Exercise that actual
+    /// completion boundary directly with an outer error, not a fake worker.
+    #[test]
+    fn stopped_or_retired_outer_worker_error_is_not_a_failure_notice() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Default::default());
+        let id = app.session.catalog.photos().next().unwrap().id;
+        let (search, _) = similar::plan(&mut app.session, &json!({"id": id.0})).unwrap();
+        app.present_route(crate::state::ViewMode::Detail);
+        let presentation = Presentation::capture(&app);
+        let library = app.session.library_generation();
+        let filter = app.session.filter.clone();
+        let signatures = app.session.signatures.len();
+        let stop = AtomicBool::new(false);
+        let failure = || Err("outer worker error".to_owned());
+        assert!(matches!(finish(&mut app, library, &stop, Some(presentation), &search, failure()), End::Failed(e) if e == "outer worker error"));
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(finish(&mut app, library, &stop, Some(presentation), &search, failure()), End::Dropped("the search was stopped")));
+        stop.store(false, Ordering::Relaxed);
+        app.present_route(crate::state::ViewMode::Compare);
+        app.present_route(crate::state::ViewMode::Detail);
+        assert!(matches!(
+            finish(&mut app, library, &stop, Some(presentation), &search, failure()),
+            End::Dropped("the presentation changed before the search ended")
+        ));
+        assert!(matches!(finish(&mut app, library, &stop, None, &search, failure()), End::Failed(e) if e == "outer worker error"));
+        assert_eq!(app.session.filter, filter);
+        assert_eq!(app.ui.view, crate::state::ViewMode::Detail);
+        assert_eq!(app.session.signatures.len(), signatures);
     }
 }
