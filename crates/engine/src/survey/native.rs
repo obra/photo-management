@@ -1564,6 +1564,61 @@ impl Session {
 mod tests {
     use super::*;
     static KEEPER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // The worker tests exercise the real stand-in renderer and its exact
+    // error. This tests the owner's existing cooldown with that completion,
+    // without dispatching a decoder or scheduler-wide survey.
+    #[test]
+    fn canonical_standin_error_cools_only_the_ordinary_requested_member() -> Result<(), String> {
+        let mut s = Session::with_demo();
+        let id = s.active().ok_or("fixture active")?;
+        let photo = s.catalog.photo(id).ok_or("fixture photo")?;
+        let recipe = key(photo);
+        let marks = (photo.flag, photo.rating);
+        assert!(s.survey.pending.is_empty() && s.survey.queued.is_empty());
+        let retry_before = s.survey.retry_at;
+        let image = Arc::new(lightcraft_raster::Rgba8::new(64, 64));
+        let error = "canonical render unavailable; displaying stand-in";
+        s.survey
+            .tx
+            .send(Finished {
+                id,
+                key: recipe,
+                class: Class::Run,
+                result: Ok(Product {
+                    picture: CullPicture {
+                        image: image.clone(),
+                        quality: Quality::StandIn,
+                        source: Source::Unknown,
+                        stamp: super::super::presentation_stamp(recipe, Quality::StandIn),
+                    },
+                    thumb: image,
+                    frame: None,
+                    error: Some(error.to_owned()),
+                    decoded: true,
+                    aesthetic: None,
+                    semantic_pair: None,
+                }),
+            })
+            .map_err(|_| "fixture completion")?;
+        collect(&mut s);
+        assert_eq!(s.survey.retry_at, retry_before, "not a new archive-wide offline retry");
+        let (_, picture) = s.survey.pictures.peek(&id).ok_or("displayable stand-in")?;
+        assert_eq!(picture.quality, Quality::StandIn);
+        assert!(s.survey.frames.peek(&id).is_none());
+        assert_eq!(s.survey.errors.get(&id).ok_or("cooldown")?.1, error);
+        let wanted = Want { id, edge: CULL_EDGE, class: Class::Run, priority: 5 };
+        queue(&mut s, wanted, true);
+        assert!(s.survey.pending.is_empty(), "immediate requeue is refused");
+        s.survey.errors.get_mut(&id).ok_or("cooldown")?.2 = Instant::now() - std::time::Duration::from_secs(31);
+        queue(&mut s, wanted, true);
+        assert_eq!(s.survey.pending.len(), 1);
+        assert_eq!(s.survey.pending.front().ok_or("queued member")?.id, id);
+        assert!(s.survey.scan.is_none() && s.survey.flight.is_empty(), "no dispatch or scan");
+        let photo = s.catalog.photo(id).ok_or("fixture photo")?;
+        assert_eq!((photo.flag, photo.rating), marks);
+        Ok(())
+    }
+
     fn fixture(path: &Path, shift: usize) {
         fixture_size(path, shift, (1728, 1152));
     }
@@ -2498,6 +2553,8 @@ mod tests {
             let reading = s.aesthetic_reading(expected.member).ok_or("worker score")?;
             assert_score(&reading, &expected.score);
             assert_receipt(s, expected)?;
+            assert_eq!(s.aesthetic_display_reading(expected.member), Some((reading.mean, expected.source, expected.dimensions)));
+            assert!(s.aesthetic_display_reading(other).is_none());
             assert!(s.aesthetic_reading(other).is_none());
             eprintln!(
                 "embedded offline pipeline member={:?} source={:?} dimensions={:?} score={:.6} reference={:.6} dispersion={:.6} distribution={:?}",

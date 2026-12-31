@@ -96,7 +96,12 @@ fn rank(app: &mut LightcraftApp, ids: &[PhotoId], id: PhotoId, hint: usize) -> O
     // generation-keyed rank map handles an arbitrary jump without repeated full-list searches.
     let start = hint.saturating_sub(SECTION).min(ids.len());
     let end = hint.saturating_add(SECTION + 1).min(ids.len());
-    ids.get(start..end).and_then(|r| r.iter().position(|x| *x == id)).map(|i| start + i).or_else(|| app.session.visible_positions().get(&id).copied())
+    ids.get(start..end).and_then(|r| r.iter().position(|x| *x == id)).map(|i| start + i).or_else(|| {
+        // A header command can publish a different list in this pass. A
+        // current rank is usable only if it still names this exact photo in
+        // the borrowed layout, never a hidden exposure's neighboring card.
+        app.session.visible_positions().get(&id).copied().filter(|at| ids.get(*at) == Some(&id))
+    })
 }
 
 /// Geometry of the exact return card, in its measured section. Prefix
@@ -179,7 +184,7 @@ impl VirtualGrid {
             self.sections = Some(sections);
             return;
         }
-        let active = app.session.selection.active;
+        let active = super::grid_follow_photo(app);
         crate::widgets::register(ui, "grid:scroll", area);
         let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), area, area.height(), false);
         // The ordinary selection-follow still records Seen on every pass.
@@ -692,6 +697,122 @@ mod tests {
             h.step();
         }
         assert_eq!(h.app.session.visible_copies(), copies);
+    }
+
+    #[test]
+    fn fresh_grid_reveals_the_folded_card_for_a_retained_physical_companion_selection() {
+        use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind};
+
+        // Start the first actual Library paint with the retained physical selection,
+        // exactly like cold reopening after inspecting the JPEG of a mixed pair.
+        // Cover both the ordinary and sectioned grids, with the pair near the end.
+        for (n, inspect_heif) in [(30_u64, true), (5000, false)] {
+            let mut session = lightcraft_engine::Session::new();
+            let raw = PhotoId(n + 1);
+            let jpeg = PhotoId(n + 2);
+            let heif = PhotoId(n + 3);
+            let ops = (1..=n + 3)
+                .map(|i| {
+                    let (name, format, kind, captured) = if i >= raw.0 {
+                        let (ext, format, kind) = if i == raw.0 {
+                            ("DNG", "DNG", MediaKind::Raw)
+                        } else if i == jpeg.0 {
+                            ("JPG", "JPEG", MediaKind::Image)
+                        } else {
+                            ("HEIF", "HEIF", MediaKind::Image)
+                        };
+                        (format!("IMG_{:07}-PAIR.{ext}", n - 4), format, kind, "2026-01-01T11:00:00.123")
+                    } else {
+                        (format!("IMG_{i:07}.jpg"), "JPEG", MediaKind::Image, "2026-01-01T10:00:00")
+                    };
+                    let mut photo = Photo::new(
+                        PhotoId(i),
+                        Source::File { path: format!("/teststrip-synthetic-companion/{name}") },
+                        &name,
+                        format,
+                        1200,
+                        800,
+                        captured,
+                    );
+                    photo.kind = kind;
+                    photo.captured = Some(captured.into());
+                    photo.capture_provenance = CaptureProvenance::RecordedMetadata;
+                    if i == raw.0 {
+                        photo.flag = Flag::Reject;
+                        photo.rating = 4;
+                    } else if i == jpeg.0 {
+                        photo.flag = Flag::Pick;
+                        photo.rating = 3;
+                    } else if i == heif.0 {
+                        photo.rating = 2;
+                    } else if i == 1 {
+                        photo.rating = 5;
+                    }
+                    Op::AddPhoto { photo: Box::new(photo) }
+                })
+                .collect();
+            session.commit("Authored companion anchor fixture", Op::Batch { ops }).unwrap();
+            assert_eq!(session.catalog.companion_of(jpeg), Some(raw));
+            assert_eq!(session.catalog.companion_of(heif), Some(raw));
+            session.execute("library.sort", &json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+            // This is input setup, not a change to the selection machinery:
+            // the actual cold CLI already retains the exact companion.
+            session.selection = lightcraft_engine::Selection::single(if inspect_heif { heif } else { jpeg });
+            let selection = session.selection.clone();
+            let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+            crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+            app.ui.settings.gpu = false;
+            app.ui.thumb_size = 220.0;
+            let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+            assert!(h.step_until(Duration::from_secs(30), |h| h.app.widgets.iter().any(|(id, _)| id == "grid:scroll")));
+            assert!(h.settle(Duration::from_secs(60)));
+            for _ in 0..5 {
+                h.step();
+            }
+            let (generation, ids) = h.app.session.visible_layout_shared();
+            assert!(ids.contains(&raw) && !ids.contains(&jpeg) && !ids.contains(&heif));
+            assert_eq!(ids.len(), n as usize + 1);
+            let gallery = review_grid_clip(&h);
+            assert!(
+                cell(&h, raw).is_some_and(|r| gallery.contains(r.center())),
+                "physical companion had no meaningful painted folded card, n={n}, generation={generation}"
+            );
+            assert!(cell(&h, jpeg).is_none() && cell(&h, heif).is_none(), "do not add separate companion cards");
+            assert_eq!(h.app.session.selection, selection, "scroll geometry cannot retarget the physical selection");
+            assert_eq!(h.app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
+            assert_eq!(h.app.session.catalog.photo(raw).unwrap().rating, 4);
+            assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().flag, Flag::Pick);
+            assert_eq!(h.app.session.catalog.photo(jpeg).unwrap().rating, 3);
+            assert_eq!(h.app.session.catalog.photo(heif).unwrap().flag, Flag::None);
+            assert_eq!(h.app.session.catalog.photo(heif).unwrap().rating, 2);
+            if n > 4096 {
+                assert_rank_refuses_other_publication(&mut h, &ids, raw);
+            }
+        }
+    }
+
+    fn assert_rank_refuses_other_publication(h: &mut Headless, ids: &[PhotoId], raw: PhotoId) {
+        let at = ids.iter().position(|id| *id == raw).expect("folded representative present");
+        assert!(at > SECTION + 1 && at + 1 < ids.len(), "force the rank-map fallback outside the hint window");
+        assert_eq!(rank(&mut h.app, ids, raw, 0), Some(at));
+
+        // The header can publish another order in the same pass: the engine
+        // map's rank is not evidence that the borrowed layout contains that
+        // photo at that index. In particular, never scroll to its neighbor.
+        let mut stale_order = ids.to_vec();
+        stale_order.swap(at, at + 1);
+        assert_eq!(rank(&mut h.app, &stale_order, raw, 0), None, "do not treat a different row as the requested exposure");
+
+        // Borrow a real filtered publication excluding this mixed exposure,
+        // then publish All before consulting the old filtered layout. The
+        // current rank map sees the pair again, but the old list does not.
+        h.app.run("library.filter", json!({"rating":5,"wait":true})).unwrap();
+        let (_, filtered) = h.app.session.visible_layout_shared();
+        assert!(!filtered.is_empty() && !filtered.contains(&raw));
+        h.app.run("library.filter", json!({"rating":0,"wait":true})).unwrap();
+        let (_, current) = h.app.session.visible_layout_shared();
+        assert!(current.contains(&raw));
+        assert_eq!(rank(&mut h.app, &filtered, raw, 0), None, "a hidden exposure cannot borrow a visible card");
     }
 
     // Registry includes prefetched cells. Only a cell with a positive painted

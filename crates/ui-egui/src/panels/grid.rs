@@ -655,7 +655,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     };
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
     let total_h = lay.height + 12.0;
-    let active = app.session.selection.active;
+    let active = grid_follow_photo(app);
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; a new order (sort, reshuffle, grouping) keeps it in view if it was, else
     // starts at the top; otherwise the scroll position is the user's
@@ -840,6 +840,15 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     app.renderer.evict_thumbs(&visible_ids);
     // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
+}
+
+/// The Library lists one card per exposure. A cold view can retain the exact
+/// JPEG/HEIF selected by Inspect while its RAW is the only visible card. Map
+/// only the scroll geometry to that card, not the selection, ring, marks or
+/// any gesture target. The existing membership/rank lookup still refuses a
+/// representative outside this view.
+fn grid_follow_photo(app: &LightcraftApp) -> Option<PhotoId> {
+    app.session.selection.active.map(|id| app.session.catalog.shown_for(id))
 }
 
 /// How long a scroll to the active photo may glide (egui's scroll animation lasts a fraction of a second):

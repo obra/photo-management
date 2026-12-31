@@ -9,6 +9,7 @@ use crate::{
 use egui::{FontId, Rect, Stroke, Ui, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::AestheticStatus;
+use lightcraft_reads::Source;
 
 /// A Library grid paints the visible exposure lead. Explicit physical Detail
 /// in Library retains its own actual rendering member.
@@ -55,8 +56,7 @@ pub(crate) fn show(app: &LightcraftApp, ui: &mut Ui, id: PhotoId, widget: &str) 
     if matches!(app.session.aesthetic_status(), AestheticStatus::Off | AestheticStatus::Unavailable) {
         return;
     }
-    let value = app.session.aesthetic_reading(id).map(|r| r.mean);
-    meter(ui, widget, value);
+    meter(ui, widget, app.session.aesthetic_display_reading(id));
 }
 
 /// The sole explicit source admission belongs in the Library inspector, not
@@ -102,13 +102,26 @@ fn analyze_clicked(ui: &Ui, button: &egui::Response) -> bool {
         && crate::widgets::on_live_layer(button)
 }
 
-fn meter(ui: &mut Ui, widget: &str, mean: Option<f32>) {
+fn meter(ui: &mut Ui, widget: &str, reading: Option<(f32, Source, [u16; 2])>) {
     let t = Tokens::get(ui.ctx());
-    let mean = mean.filter(|v| v.is_finite() && (1.0..=10.0).contains(v));
+    let reading =
+        reading.filter(|(v, source, dimensions)| v.is_finite() && (1.0..=10.0).contains(v) && *source != Source::Unknown && !dimensions.contains(&0));
+    let mean = reading.map(|(v, _, _)| v);
     let name = tr("Aesthetics");
     let value = mean.map_or_else(|| "—".to_owned(), |v| format!("{v:.1}"));
     let about = mean.map_or_else(|| tr("Reading unavailable").to_owned(), |v| format!("{}: {v:.1} of 10", tr("Estimated aesthetic appeal")));
-    let full = format!("{name}: {about}. {} {}", tr("Independent of focus and your ratings."), tr("Does not know your intended subject."));
+    let mut full = format!("{name}: {about}. {} {}", tr("Independent of focus and your ratings."), tr("Does not know your intended subject."));
+    if let Some((_, source, [width, height])) = reading {
+        // Old rendered packs did not retain original-vs-Smart origin. Do not
+        // imply the original was read, or that this is the viewport's score.
+        let origin = match source {
+            Source::File => tr("File preview"),
+            Source::Preview => tr("Camera preview"),
+            Source::Render => tr("Rendered preview (origin not recorded)"),
+            Source::Unknown => tr("Reading unavailable"),
+        };
+        full.push_str(&format!(" {origin}, {width} × {height}. {}", tr("A different image representation may produce a different score.")));
+    }
     let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().min.x).max(1.0)).max(1.0);
     let font = FontId::proportional(12.0);
     let (row, response) = ui.allocate_exact_size(vec2(width, 20.0), egui::Sense::hover());
@@ -197,25 +210,43 @@ mod tests {
     use egui::Color32;
 
     fn paint(score: Option<f32>, theme: ThemeKind, width: f32) -> (Color32, Vec<String>) {
+        paint_source(score, Source::File, theme, width)
+    }
+
+    fn paint_source(score: Option<f32>, origin: Source, theme: ThemeKind, width: f32) -> (Color32, Vec<String>) {
         let mut view = HeadlessView::new();
         crate::theme::apply_kind(&view.ctx, theme);
         view.ctx.enable_accesskit();
         let expected = match score {
-            Some(v) if (1.0..=10.0).contains(&v) => format!("{v:.1} of 10"),
+            Some(v) if origin != Source::Unknown && (1.0..=10.0).contains(&v) => format!("{v:.1} of 10"),
             _ => "Reading unavailable".to_owned(),
+        };
+        let expected_origin = match origin {
+            Source::File => "File preview",
+            Source::Preview => "Camera preview",
+            Source::Render => "Rendered preview (origin not recorded)",
+            Source::Unknown => "Reading unavailable",
         };
         let mut row = Rect::NOTHING;
         let mut spoken = false;
         for i in 0..3 {
             view.run(HeadlessView::raw_input(vec2(width, 100.0), 1.0, i as f64 / 60.0, vec![]), |ui| {
-                meter(ui, "test:aesthetic-meter", score);
+                meter(ui, "test:aesthetic-meter", score.map(|mean| (mean, origin, [1728, 1152])));
             });
             if let Some((_, r)) = crate::widgets::take_registry(&view.ctx).into_iter().find(|(id, _)| id == "test:aesthetic-meter") {
                 row = r;
             }
             if let Some(update) = &view.accesskit {
                 spoken |= update.nodes.iter().any(|(_, n)| {
-                    n.label().or(n.value()).is_some_and(|s| s.contains(&expected) && s.contains("Does not know your intended subject."))
+                    n.label().or(n.value()).is_some_and(|s| {
+                        s.contains(&expected)
+                            && s.contains("Does not know your intended subject.")
+                            && if expected == "Reading unavailable" {
+                                !s.contains("1728")
+                            } else {
+                                s.contains(expected_origin) && s.contains("1728 × 1152") && !s.contains("Stored") && !s.contains("Retained")
+                            }
+                    })
                 });
             }
         }
@@ -286,6 +317,22 @@ mod tests {
         assert_ne!(new, cancel);
         assert!(!native_action_frame(&mut view, id, 4, true, vec![ax_click(new)]).2);
         assert!(native_action_frame(&mut view, id, 4, true, vec![ax_click(cancel)]).2);
+    }
+
+    #[test]
+    fn aesthetic_provenance_is_spoken_but_not_extra_painted_text() {
+        for source in [Source::File, Source::Preview, Source::Render] {
+            let (_, text) = paint_source(Some(5.5), source, ThemeKind::Charcoal, 260.0);
+            assert!(text.iter().any(|s| s.contains("5.5")));
+            assert!(
+                !text
+                    .iter()
+                    .any(|s| s.contains("1728") || s.contains("File preview") || s.contains("Camera preview") || s.contains("Rendered preview"))
+            );
+        }
+        let (_, unknown) = paint_source(Some(5.5), Source::Unknown, ThemeKind::Charcoal, 260.0);
+        assert!(unknown.iter().any(|s| s.contains("—")));
+        assert!(!unknown.iter().any(|s| s.contains("5.5")));
     }
 
     #[test]
