@@ -1130,8 +1130,8 @@ fn stack_refresh_refuses_to_drop_a_jpeg_when_its_raw_companion_arrives_late() {
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
 }
 
-/// Both grid and run use the same exposure lead, preserving discrepant
-/// companion ratings on undo and mirroring an explicit cull decision once.
+/// Grid and run share one exposure lead, requiring explicit full physical scope
+/// before reconciling mixed ratings while preserving independent undo.
 #[test]
 fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     use lightcraft_catalog::{LibrarySettings, MediaKind};
@@ -1157,20 +1157,39 @@ fn paired_grid_and_run_gestures_share_one_exposure_and_undo() {
     assert_eq!(s.catalog.companion_of(jpeg), Some(raw));
     assert_eq!(s.visible(), &[raw]);
     s.selection = crate::Selection::new(vec![raw, jpeg], Some(raw));
-    call(&mut s, "photo.rate", json!({"rating":3}));
+    let before = s.commits();
+    let undo = s.undo.len();
+    let problem = s.execute("photo.rate", &json!({"rating":3})).unwrap_err().to_string();
+    assert!(problem.contains("Different original decisions"), "{problem}");
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    assert_eq!((s.commits(), s.undo.len()), (before, undo));
+    call(&mut s, "photo.rate", json!({"ids":[raw.0,jpeg.0],"rating":3}));
     assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
     let before = s.commits();
     let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false}));
     assert_eq!(state["counts"]["photos"], 1);
-    assert_eq!(s.commits(), before);
+    assert_eq!(state["requiresOriginalChoice"], true);
+    assert!(state["plan"].is_null());
+    let undo = s.undo.len();
+    let problem = s.execute("cull.commit", &json!({"photo":raw.0})).unwrap_err().to_string();
+    assert!(problem.contains("Different original decisions"), "{problem}");
+    assert_eq!((s.commits(), s.undo.len()), (before, undo));
+    assert_eq!(s.cull_run.as_ref().unwrap().staged(), Some(raw.0));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (2, 4));
+    call(&mut s, "photo.rate", json!({"ids":[raw.0,jpeg.0],"rating":3}));
+    let before = s.commits();
+    let state = call(&mut s, "cull.start", json!({"ids":[jpeg.0,raw.0],"observedOnly":false,"restart":true}));
+    assert_eq!(state["counts"]["photos"], 1);
+    assert_eq!(s.commits(), before);
     call(&mut s, "cull.commit", json!({"photo":raw.0}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::Pick, Flag::Pick));
     assert_eq!(s.commits(), before + 1);
     call(&mut s, "edit.undo", json!({}));
     assert_eq!((flag(&s, raw), flag(&s, jpeg)), (Flag::None, Flag::None));
+    assert_eq!((s.catalog.photo(raw).unwrap().rating, s.catalog.photo(jpeg).unwrap().rating), (3, 3));
 }
 
 #[test]
