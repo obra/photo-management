@@ -253,6 +253,50 @@ fn live(ui: &egui::Ui) -> bool {
 fn button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
     controls::button(ui, id, label, enabled) && live(ui)
 }
+/// Follow an actual keyboard focus transition inside this model scroll body.
+/// The body-only registry slice is important: the fixed approval bar, Settings
+/// tabs and Close share this dialog layer and can geometrically overlap the
+/// body's *unclipped* layout. They must not ask this scroll area to move.
+fn reveal_model_body_focus(ui: &mut egui::Ui, first_hit: usize, state_key: egui::Id) {
+    if !live(ui) {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let focused = ctx.memory(|m| m.focused());
+    let target = ctx.data_mut(|d| {
+        let focus = focused?;
+        let registry = d.get_temp_mut_or_default::<crate::widgets::Registry>(egui::Id::unique("lc-registry"));
+        let (name, _) =
+            registry.hits.get(first_hit..)?.iter().rev().find(|(_, hit)| hit.id == focus && hit.enabled && hit.layer_id == ui.layer_id())?;
+        let (_, bounds) = registry.rects.iter().rev().find(|(id, _)| id == name)?;
+        (bounds.is_finite() && bounds.is_positive()).then_some((focus, *bounds))
+    });
+    let now = target.map(|(id, _)| id);
+    let before = ui.data_mut(|d| {
+        let before = d.get_temp::<Option<egui::Id>>(state_key).flatten();
+        d.insert_temp(state_key, now);
+        before
+    });
+    // Reuse the existing host input hooks: do not chase old focus when a
+    // person wheels the page, or move a control during its pointer gesture.
+    if before == now
+        || !crate::panels::scroll_focus::walked(&ctx)
+        || !crate::panels::scroll_focus::focus_by_keys(&ctx)
+        || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down())
+    {
+        return;
+    }
+    if let Some((_, bounds)) = target
+        && !ui.clip_rect().contains_rect(bounds)
+    {
+        // Keyboard navigation is discrete; reveal before the next keypress.
+        // Only scroll geometry changes: focus, selection, links and approval
+        // remain owned by the existing real controls.
+        ui.scroll_to_rect_animation(bounds, None, egui::style::ScrollAnimation::none());
+        ctx.request_discard("model keyboard focus moved outside the visible body");
+        ctx.request_repaint();
+    }
+}
 fn primary(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
     use craft::theme::Variant;
     use craft::ui::buttons::Button;
@@ -511,6 +555,7 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
         crate::widgets::register(ui, "settings:modelsApprovalBar", egui::Rect::from_min_max(bar_min, egui::pos2(bar_right, ui.cursor().top())));
     }
     {
+        let body_focus_key = egui::Id::unique(("models-body-focus", s.epoch, s.opening));
         let mut body = |ui: &mut egui::Ui| {
             if pinned_height.is_some() {
                 intro(ui, t, snap, batch);
@@ -551,7 +596,14 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
                     {
                         ui.scroll_to_cursor(Some(egui::Align::TOP));
                     }
-                    body(ui);
+                    let first_body_hit = live(ui)
+                        .then(|| ui.data_mut(|d| d.get_temp_mut_or_default::<crate::widgets::Registry>(egui::Id::unique("lc-registry")).hits.len()));
+                    // Keep trailing controls and sizes clear of the scrollbar.
+                    // The fixed approval bar and footer keep their original room.
+                    egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 }).show(ui, &mut body);
+                    if let Some(start) = first_body_hit {
+                        reveal_model_body_focus(ui, start, body_focus_key);
+                    }
                     crate::widgets::register(ui, "settings:page", ui.min_rect());
                 });
             crate::widgets::register(ui, "settings:pageRoom", area.inner_rect);

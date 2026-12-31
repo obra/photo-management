@@ -768,6 +768,12 @@ fn ai_models_compact_catalog_visible_at_desktop_minimum() {
         for id in ["check:modelsSelect-yunet-2023mar", "check:modelsSelect-rawnind-bayer-rawmakase"] {
             assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
         }
+        for id in
+            ["models:row:yunet-2023mar", "models:row:rawnind-bayer-rawmakase", "button:modelsDetails-yunet-2023mar", "button:modelsDetails-builtin"]
+        {
+            let trailing = room.right() - rect(&h, id).right();
+            assert!(trailing >= 6.0, "initial {size:?}: {id} needs scrollbar breathing room, got {trailing}");
+        }
         if size[0] == 1280.0 {
             for id in ["heading:Face readings", "heading:RAW denoise", "heading:Aesthetics", "heading:AI masks"] {
                 assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
@@ -812,4 +818,125 @@ fn ai_models_inline_terms_preserve_one_approval_without_downloading() {
     assert!(crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
     assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
     assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+}
+
+/// Use the exact live response id, not a raw rectangle or automation hover probe.
+fn focused_ai_model_widget(h: &Headless) -> Option<String> {
+    let focus = h.view.ctx.memory(|m| m.focused())?;
+    h.app.widget_hits.iter().rev().find(|(_, hit)| hit.id == focus).map(|(name, _)| name.clone())
+}
+
+#[test]
+fn ai_models_tab_walk_follows_body_focus_and_expanded_legal_links() {
+    let tmp = TempFolder::new("model-keyboard-reveal");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.face_models_dir = Some(tmp.0.join("faces"));
+    s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+    let mut h = headless(s, [900.0, 560.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let first = "check:modelsSelect-yunet-2023mar";
+    let accept = "button:modelsAcceptSelected";
+    let select = h.request("ui.clickWidget", json!({"id":"button:modelsSelectRecommended"}), T);
+    assert_eq!(select["ok"], true, "{select}");
+    h.settle(T);
+
+    // Open both real inline notices. No link or Accept is activated.
+    for id in ["button:modelsTerms-yunet-2023mar", "button:modelsTerms-rawnind-bayer-rawmakase"] {
+        assert!(reveal_model_click(&mut h, id, -120.0, 20), "{id} must be reachable");
+        click_revealed_model(&mut h, id, [900.0, 560.0]);
+        h.settle(T);
+    }
+    assert!(reveal_model_click(&mut h, first, 120.0, 20));
+    if let Some(id) = h.view.ctx.memory(|m| m.focused()) {
+        h.view.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    h.settle(T);
+    let old = crate::control::widget_hit(&h.app, accept).unwrap().id;
+    let pinned = rect(&h, accept);
+    let required = [
+        first,
+        "button:modelsTerms-yunet-2023mar",
+        "link:modelsLicence-yunet-2023mar",
+        "link:modelsSource-yunet-2023mar",
+        "check:modelsSelect-rawnind-bayer-rawmakase",
+        "button:modelsTerms-rawnind-bayer-rawmakase",
+        "link:modelsLicence-rawnind-bayer-rawmakase",
+        "link:modelsSource-rawnind-bayer-rawmakase",
+        "button:modelsDetails-sface-2021dec",
+    ];
+    for reverse in [false, true] {
+        let mut seen = std::collections::HashSet::new();
+        let mut order = Vec::new();
+        let end = if reverse { "field:settingsFilter" } else { "button:dialogOk" };
+        for _ in 0..64 {
+            let previous = rect(&h, first);
+            let reply = h.request("ui.key", json!({"key":"Tab","shift":reverse}), T);
+            assert_eq!(reply["ok"], true, "{reply}");
+            h.settle(T);
+            let name = focused_ai_model_widget(&h).unwrap_or_else(|| format!("<unregistered:{:?}>", h.view.ctx.memory(|m| m.focused())));
+            order.push(name.clone());
+            // Every required model control, including the native egui link,
+            // must own its fully revealed interaction rectangle.
+            if required.contains(&name.as_str())
+                || name.starts_with("button:modelsDetails-")
+                || name.starts_with("button:modelsTerms-")
+                || name.starts_with("link:models")
+            {
+                assert!(
+                    model_click_rect(&h, &name).is_some(),
+                    "focus on {name} is clipped; reverse={reverse}, target {:?}, hit {:?}, room {:?}; order {order:?}",
+                    crate::control::widget_rect(&h.app, &name),
+                    crate::control::widget_hit(&h.app, &name),
+                    crate::control::widget_rect(&h.app, "settings:pageRoom"),
+                );
+                seen.insert(name.clone());
+            }
+            // Never move the model viewport to the fixed approval/header/footer.
+            if name == end || name == accept || name.starts_with("button:settingsTab-") {
+                assert!(same(rect(&h, first), previous), "focus on fixed control {name} unexpectedly scrolled the model body");
+            }
+            assert!(same(rect(&h, accept), pinned));
+            let hit = crate::control::widget_hit(&h.app, accept).unwrap();
+            assert!(hit.enabled && hit.id == old, "navigating focus must not change approval intent");
+            if name == end {
+                break;
+            }
+        }
+        assert_eq!(order.last().map(String::as_str), Some(end), "keyboard traversal must reach {end}; order {order:?}");
+        for name in required {
+            assert!(seen.contains(name), "missing {name}; reverse={reverse}; order {order:?}");
+        }
+    }
+
+    // Focus YuNet by keyboard, then manually wheel away without moving focus.
+    // The reveal follows focus changes, not the old focus after pointer scrolling.
+    for _ in 0..24 {
+        if focused_ai_model_widget(&h).as_deref() == Some(first) {
+            break;
+        }
+        let reply = h.request("ui.key", json!({"key":"Tab"}), T);
+        assert_eq!(reply["ok"], true, "{reply}");
+        h.settle(T);
+    }
+    assert_eq!(focused_ai_model_widget(&h).as_deref(), Some(first));
+    assert!(model_click_rect(&h, first).is_some());
+    let previous = rect(&h, first);
+    let room = rect(&h, "settings:pageRoom");
+    h.events.push(egui::Event::PointerMoved(room.center()));
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -240.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.settle(T);
+    assert!(rect(&h, first).min.y < previous.min.y - 80.0, "pointer wheel must not snap back to previously focused YuNet");
+    assert!(same(rect(&h, accept), pinned));
+    assert_eq!(crate::control::widget_hit(&h.app, accept).unwrap().id, old);
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+    assert_eq!(h.app.session.execute("denoise.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
 }
