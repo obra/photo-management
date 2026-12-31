@@ -1846,6 +1846,22 @@ fn hidden_card_balance_offset(hidden: bool, overflow: bool, available: f32, fit_
     if hidden && !overflow { ((available - fit_width) * 0.5).clamp(0.0, 16.0) } else { 0.0 }
 }
 
+/// In a complete one-stop manual stack the visible compact header already
+/// owns the exact same count. Do not reserve two empty side gutters and
+/// repeat that count if the actual photographic row fits. All distinct group
+/// counts, hidden siblings, inferred/bracket provenance, refresh and genuine
+/// overflow keep their existing contextual strip.
+fn compact_strip_has_redundant_scope(s: &Snapshot, width: f32, content_width: f32, gap: f32) -> bool {
+    s.pos.stops == 1
+        && s.why == Why::ByHand
+        && !s.bracket
+        && s.hidden == 0
+        && s.shown == s.frames.len()
+        && s.shown == s.counts.photos
+        && !s.stack_updates_ready
+        && content_width + 2.0 * gap <= width
+}
+
 /// Scope is independent from frame count. Paint only actual shown exposure
 /// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
 /// a continuous contact strip, not a second collection of run stops.
@@ -1866,7 +1882,14 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     let content_width = sibling_content_width(s.frames.len(), cell_width, gap, hidden_card);
     // Use the matte for progress and exact scope; preserve nine actual
     // normal siblings at 1440 and a continuous scrollbar for longer groups.
-    let scope_width = if wide { ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0) } else { (width * 0.20).min(152.0) };
+    let compact_full_row = !wide && compact_strip_has_redundant_scope(s, width, content_width, gap);
+    let scope_width = if wide {
+        ((width - content_width - 2.0 * gap) * 0.5).clamp(144.0, 230.0)
+    } else if compact_full_row {
+        0.0
+    } else {
+        (width * 0.20).min(152.0)
+    };
     let scope_rect = egui::Rect::from_min_size(row.min, vec2(scope_width, height));
     let available = (width - 2.0 * (scope_width + gap)).max(1.0);
     let fit_width = content_width.max(1.0).min(available);
@@ -1879,7 +1902,7 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
     if wide {
         wide_progress(app, ui, s, scope_rect, overflow, side);
         wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
-    } else {
+    } else if !compact_full_row {
         compact_strip_scope(ui, s, scope_rect, overflow);
     }
     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("grouped-siblings").max_rect(strip_rect));

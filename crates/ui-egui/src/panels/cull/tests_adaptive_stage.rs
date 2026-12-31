@@ -683,21 +683,58 @@ fn grouped_worktable_mixed_pair_is_one_sibling_and_retains_exact_file_inspection
     assert_eq!(marks(&h), physical);
 }
 
-/// A wide row of nine siblings fits without scrolling. Narrowing the
+#[test]
+fn complete_manual_stack_fits_nine_actual_compact_siblings_without_duplicate_scope() {
+    let lib = SyntheticLibrary::with_dimensions("worktable-nine-compact", 9, [960, 640]);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
+    let mut h = Headless::new(app, [1025.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    go(&mut h, ids[0]);
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let selection = h.app.session.selection.clone();
+    assert_eq!(snapshot(&h).why, super::Why::ByHand);
+    assert_eq!(snapshot(&h).pos.stops, 1);
+    assert_whole_horizontal_siblings(&h, &ids, 0);
+    let text = h.painted_text();
+    assert_eq!(text.iter().filter(|v| v.as_str() == "9 shown · 0 hidden").count(), 1, "the visible header owns the sole scope count");
+    assert!(!text.iter().any(|v| v.contains("Scroll for all")), "an entirely visible row does not need a scroll instruction");
+    let first = real_worktable_hit(&h, &format!("cull:frame:{}", ids[0].0));
+    let last = real_worktable_hit(&h, &format!("cull:frame:{}", ids[8].0));
+    assert!((last.right() - first.left() - 850.0).abs() <= 2.0, "nine full native hit targets");
+    assert!((first.height() - 56.0).abs() <= 2.0, "no scrollbar height consumed");
+    ask(&mut h, "ui.clickWidget", json!({"id":format!("cull:frame:{}",ids[8].0)}));
+    assert_eq!(snapshot(&h).target.photo, ids[8].0);
+    assert_whole_horizontal_siblings(&h, &ids, 0);
+    key(&mut h, "Up");
+    assert_eq!(snapshot(&h).target.photo, ids[7].0);
+    assert_eq!(marks(&h), physical);
+    assert_eq!(frozen_partition(&h), partition);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+/// A wide row of ten siblings fits without scrolling. Narrowing the
 /// viewport must find the already selected last photo, not leave it outside
 /// the filmstrip merely because the actual decision target did not change.
 /// A deliberate wheel move remains owned by the user until a real scope or
 /// selection change invalidates the old viewport.
 #[test]
 fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
-    let lib = SyntheticLibrary::with_dimensions("worktable-long-anchor", 9, [960, 640]);
+    let lib = SyntheticLibrary::with_dimensions("worktable-long-anchor", 10, [960, 640]);
     let mut app = lib.app();
     app.ui.settings.gpu = false;
     let mut ids = app.session.visible_cloned();
     ids.sort_unstable();
     app.run("stack.group", json!({"ids":ids,"top":ids[0],"collapsed":false})).unwrap();
     app.run("photo.flag", json!({"id":ids[0],"flag":"pick"})).unwrap();
-    let mut h = Headless::new(app, [1440.0, 900.0], 1.0);
+    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     h.view.ctx.enable_accesskit();
     h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
@@ -713,7 +750,7 @@ fn grouped_long_strip_reanchors_on_resize_and_scope_but_respects_the_wheel() {
     real_worktable_hit(&h, &first_hit);
     real_worktable_hit(&h, &last_hit);
 
-    h.size = egui::vec2(1025.0, 700.0);
+    h.size = egui::vec2(900.0, 700.0);
     assert!(h.settle(WAIT));
     real_worktable_hit(&h, &last_hit);
     assert_eq!(snapshot(&h).target, target, "resize must not change the selected photograph");

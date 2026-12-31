@@ -712,7 +712,20 @@ fn thumbnail_reflow_grid() -> Headless {
     review_input(&mut h, "engine.execute", json!({"command":"library.sort","params":{"key":"fileName","ascending":true,"group":"none"}}));
     review_input(&mut h, "engine.execute", json!({"command":"library.filter","params":{"rating":1,"wait":true}}));
     let active = PhotoId(25);
+    assert_eq!(h.app.session.visible_cloned().len(), 25);
+    assert!(h.app.session.visible_cloned().contains(&active));
     select(&mut h, active);
+    // Missing-file thumbnails can finish before the ordinary selection's egui
+    // scroll glide. Headless::settle only waits for 12 quiet frames (0.2s),
+    // not the full scroll animation. Advance the actual simulated clock by
+    // its configured bound, like the date-jump fixture; no offset injection
+    // or reduced-motion setting. The real card must still be fully hittable.
+    let glide = f64::from(h.view.ctx.global_style().scroll_animation.duration.max);
+    let deadline = h.time() + glide;
+    assert!(h.step_until(SETTLE, |h| h.time() > deadline), "bounded initial active-follow glide");
+    assert!(h.settle(SETTLE), "settling after the initial active-follow glide");
+    assert_eq!(h.app.session.selection.active, Some(active));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[active]);
     assert!(viewport_card(&h, active).is_some(), "selected late card starts genuinely visible");
     h
 }
@@ -759,12 +772,16 @@ fn thumbnail_size_change_never_overrides_a_deliberately_scrolled_away_selection(
     assert!(h.settle(SETTLE));
     assert!(h.app.grid_scroll.unwrap() < 1.0);
     assert!(viewport_card(&h, active).is_none());
+    let viewport = widget(&h, "grid:scroll").unwrap();
+    assert!(widget(&h, "thumb:25").is_none_or(|r| !r.intersect(viewport).is_positive()), "active really is offscreen");
 
     // A subsequent size command while the selection is offscreen must not
     // jump to it. The top of this scroll excursion stays visible.
     review_input(&mut h, "engine.execute", json!({"command":"view.thumbSizeUp"}));
     assert!(h.app.grid_scroll.unwrap() < 1.0);
     assert!(viewport_card(&h, active).is_none());
+    let viewport = widget(&h, "grid:scroll").unwrap();
+    assert!(widget(&h, "thumb:25").is_none_or(|r| !r.intersect(viewport).is_positive()), "reflow did not reveal even part of active");
     assert!(viewport_card(&h, PhotoId(1)).is_some());
     assert_review_context(&mut h, &context);
     assert_eq!(physical_marks(&h), marks);
