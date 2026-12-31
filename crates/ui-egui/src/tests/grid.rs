@@ -502,7 +502,7 @@ fn review_library_context(h: &mut Headless) -> serde_json::Value {
         "folder": h.app.session.library_folder,
         "filter": h.app.session.filter,
         "browse": h.app.session.browse,
-        "narrow": h.app.session.narrow,
+        "narrow": h.app.session.narrow(),
         "sort": h.app.session.sort,
         "selection": h.app.session.selection,
         "visible": visible,

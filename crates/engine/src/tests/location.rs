@@ -92,7 +92,7 @@ fn a_views_narrowing_sits_on_the_filter_and_goes_away_cleanly() {
     let (base_gen, all) = s.visible_shared();
     let filter = s.filter.clone();
     let rules: RuleSet = serde_json::from_value(json!({"rules": [{"field": "hasGps", "op": "is", "value": true}]})).unwrap();
-    s.narrow = Some(rules);
+    s.host_set_narrow(Some(rules));
     let (narrowed_gen, tagged) = s.visible_shared();
     assert_ne!(narrowed_gen, base_gen, "a new list");
     assert_eq!(sorted(tagged.to_vec()), sorted(ids.clone()));
@@ -110,15 +110,16 @@ fn a_views_narrowing_sits_on_the_filter_and_goes_away_cleanly() {
         .unwrap();
     assert_eq!(sorted(s.visible_cloned()), sorted(vec![ids[1], ids[2]]));
     s.execute("library.filter", &json!({"ruleSet": null})).unwrap();
-    s.narrow = None;
+    s.host_set_narrow(None);
     assert_eq!(s.visible_cloned().len(), all.len());
 }
 
 #[test]
 fn narrowing_an_empty_library_is_empty() {
     let mut s = Session::new();
-    s.narrow =
-        Some(serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(-90.0, -180.0, 90.0, 180.0)}]})).unwrap());
+    s.host_set_narrow(Some(
+        serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(-90.0, -180.0, 90.0, 180.0)}]})).unwrap(),
+    ));
     assert!(s.visible().is_empty());
     assert!(s.visible_base_shared().1.is_empty());
 }
@@ -144,7 +145,9 @@ fn narrowing_and_counting_many_photos() {
         s.catalog.apply(op).unwrap();
     }
     assert_eq!(s.visible().len(), 50_000);
-    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(45.0, 0.0, 50.0, 10.0)}]})).unwrap());
+    s.host_set_narrow(Some(
+        serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(45.0, 0.0, 50.0, 10.0)}]})).unwrap(),
+    ));
     let t = std::time::Instant::now();
     let n = s.visible().len();
     let narrow_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -156,4 +159,92 @@ fn narrowing_and_counting_many_photos() {
     let count_ms = t.elapsed().as_secs_f64() * 1e3;
     eprintln!("location filter: narrowed 50 000 photos to {n} in {narrow_ms:.1} ms; counted {inside} of 20 000 in {count_ms:.2} ms");
     assert!(narrow_ms < 5_000.0 && count_ms < 1_000.0);
+}
+
+/// Different actual Map rules can retain the same visible photo. That is still
+/// a scope transition, not a fresh grant to an older opening.
+#[test]
+fn narrow_scope_same_members_aba_retires_only_real_rule_changes() {
+    let (mut s, ids) = tagged();
+    s.execute("photo.rate", &json!({"id": ids[0].0, "rating": 4})).unwrap();
+    s.execute("photo.flag", &json!({"id": ids[0].0, "flag": "pick"})).unwrap();
+    s.execute("photo.label", &json!({"id": ids[0].0, "label": "blue"})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
+    let all = s.visible_cloned();
+    let selection = s.selection.clone();
+    let filter = s.filter.clone();
+    let source = s.source;
+    let sort = s.sort;
+    let revision = s.catalog.revision;
+    let marks = |session: &Session| {
+        let mut flags: Vec<_> = session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect();
+        flags.sort_by_key(|p| p.0);
+        flags
+    };
+    let original_marks = marks(&s);
+    let a: RuleSet = serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(45.0, -5.0, 55.0, 10.0)}]})).unwrap();
+    let b: RuleSet = serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(48.0, 1.0, 49.0, 3.0)}]})).unwrap();
+    assert_ne!(a, b);
+    let before = s.host_scope_mutation_revision().unwrap();
+    s.host_set_narrow(Some(a.clone()));
+    let opening = s.host_scope_mutation_revision().unwrap();
+    assert_eq!(opening, before + 1);
+    assert_eq!(s.narrow(), Some(&a));
+    let (generation, first) = s.visible_shared();
+    assert_eq!(first.as_ref(), &[ids[0]]);
+    s.host_set_narrow(Some(a.clone()));
+    assert_eq!(s.host_scope_mutation_revision(), Some(opening), "an equivalent Map repaint is quiet");
+    assert_eq!(s.visible_shared().0, generation);
+    s.host_set_narrow(Some(b.clone()));
+    assert_eq!(s.narrow(), Some(&b));
+    assert_eq!(s.visible_cloned().as_slice(), first.as_ref());
+    assert_eq!(s.host_scope_mutation_revision(), Some(opening + 1));
+    s.host_set_narrow(Some(a.clone()));
+    assert_eq!(s.narrow(), Some(&a));
+    assert_eq!(s.visible_cloned().as_slice(), first.as_ref());
+    assert_eq!(s.host_scope_mutation_revision(), Some(opening + 2), "same current member and rule, but the old revision is stale");
+    s.host_set_narrow(None);
+    assert_eq!(s.visible_cloned(), all);
+    assert_eq!(s.host_scope_mutation_revision(), Some(opening + 3));
+    s.host_set_narrow(None);
+    assert_eq!(s.host_scope_mutation_revision(), Some(opening + 3), "leaving an already unnarrowed view is quiet");
+    assert!(s.narrow().is_none());
+    assert_eq!(s.selection, selection);
+    assert_eq!(s.filter, filter);
+    assert_eq!(s.source, source);
+    assert_eq!(s.sort, sort);
+    assert_eq!(s.catalog.revision, revision);
+    assert_eq!(marks(&s), original_marks);
+}
+
+/// Shell source-account workers own a detached Session, even when the catalog
+/// and rule values are copied from the visible owner's current presentation.
+#[test]
+fn detached_narrow_snapshot_does_not_touch_the_live_owner() {
+    let (mut live, ids) = tagged();
+    let rules: RuleSet =
+        serde_json::from_value(json!({"rules": [{"field": "gpsArea", "op": "inside", "value": area(48.0, 1.0, 49.0, 3.0)}]})).unwrap();
+    live.host_set_narrow(Some(rules.clone()));
+    assert_eq!(live.visible_cloned(), vec![ids[0]]);
+    let opening = live.host_scope_mutation_revision();
+    let revision = live.catalog.revision;
+    let selection = live.selection.clone();
+    let filter = live.filter.clone();
+    let mut detached = Session::new();
+    detached.catalog = live.catalog.clone();
+    detached.source = live.source;
+    detached.filter = filter.clone();
+    detached.host_set_narrow(live.narrow().cloned());
+    assert_eq!(detached.visible_cloned(), vec![ids[0]]);
+    assert_eq!(detached.narrow(), Some(&rules));
+    let detached_revision = detached.host_scope_mutation_revision().unwrap();
+    detached.host_set_narrow(None);
+    assert!(detached.narrow().is_none());
+    assert_eq!(detached.host_scope_mutation_revision(), Some(detached_revision + 1));
+    assert_eq!(live.narrow(), Some(&rules));
+    assert_eq!(live.visible_cloned(), vec![ids[0]]);
+    assert_eq!(live.host_scope_mutation_revision(), opening);
+    assert_eq!(live.catalog.revision, revision);
+    assert_eq!(live.selection, selection);
+    assert_eq!(live.filter, filter);
 }

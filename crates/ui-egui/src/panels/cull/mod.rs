@@ -705,7 +705,7 @@ pub(crate) fn source_mismatch(app: &LightcraftApp) -> bool {
     if source.get("source").is_none() {
         return false;
     }
-    let mut current = json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow});
+    let mut current = json!({"source":s.source,"folder":s.library_folder,"filter":s.filter,"browse":s.browse,"narrow":s.narrow()});
     if s.catalog.settings().pairs {
         current["pairMode"] = json!(true);
     }

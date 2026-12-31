@@ -42,7 +42,7 @@ impl Scope {
             folder: s.library_folder.clone(),
             browse: s.browse.clone(),
             filter: s.filter.clone(),
-            narrow: s.narrow.clone(),
+            narrow: s.narrow().cloned(),
             smart: Self::smart(s).cloned(),
             sort: s.sort,
             hold: s.hold_view,
@@ -57,7 +57,7 @@ impl Scope {
             && self.folder == s.library_folder
             && self.browse == s.browse
             && self.filter == s.filter
-            && self.narrow == s.narrow
+            && self.narrow.as_ref() == s.narrow()
             && self.smart.as_ref() == Self::smart(s)
             && self.sort == s.sort
             && self.hold == s.hold_view

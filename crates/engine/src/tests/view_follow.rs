@@ -572,7 +572,7 @@ fn a_rating_in_capture_order_keeps_the_visible_order_generation() {
 #[test]
 fn a_hidden_change_recomputes_a_narrow_view_without_reordering_the_base() {
     let (mut s, _, ids) = relative_clock_session(&["2026-10-23T12:00:00", "2026-10-23T12:01:00"]);
-    s.narrow = Some(serde_json::from_value(json!({"rules":[{"field":"rating","op":"gte","value":4}]})).unwrap());
+    s.host_set_narrow(Some(serde_json::from_value(json!({"rules":[{"field":"rating","op":"gte","value":4}]})).unwrap()));
     assert!(s.visible().is_empty());
     let generation = s.visible_base_shared().0;
     s.catalog.apply(Op::SetRating { id: ids[0], rating: 4 }).unwrap();

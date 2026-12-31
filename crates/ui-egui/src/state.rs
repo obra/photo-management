@@ -984,19 +984,6 @@ impl UiState {
         Workstation::for_view(self.view, self.workstation_intent)
     }
 
-    /// A local presentation transition (e.g. a double click from Map) keeps
-    /// its current task. Review has its own internal modes; leaving that
-    /// presentation for a legacy standalone view is a Library operation.
-    pub(crate) fn present(&mut self, view: ViewMode) {
-        let before = self.workstation();
-        self.view = view;
-        self.workstation_intent = Workstation::ambiguous(view).then_some(match before {
-            Workstation::Develop => Workstation::Develop,
-            _ => Workstation::Library,
-        });
-        self.note_workstation_change(before);
-    }
-
     pub(crate) fn note_workstation_change(&mut self, before: Workstation) {
         if !Workstation::ambiguous(self.view) {
             self.workstation_intent = None;

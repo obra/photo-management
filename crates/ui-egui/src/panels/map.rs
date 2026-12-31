@@ -164,9 +164,7 @@ pub fn sync_location_filter(app: &mut LightcraftApp) {
         app.ui.map.hover_card = None;
     }
     let want = if app.ui.view == ViewMode::Map { location_rules(&app.ui.map) } else { None };
-    if app.session.narrow != want {
-        app.session.narrow = want;
-    }
+    app.session.host_set_narrow(want);
 }
 
 /// The filter bar's counts: `{mode, visible, tagged, untagged, all, area, countMs}` (`area`: what
@@ -814,7 +812,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(id) = double_clicked_photo {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
-        app.ui.present(ViewMode::Detail);
+        app.present_route(ViewMode::Detail);
     }
     pin_menu(app, &canvas_response, &clusters, (local, |p: Pos2| vp.to_lat_lon(local(p))), &mut map_ui);
     if let Some(d) = map_ui.pin_drag {
@@ -2163,6 +2161,7 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
 
     let Some(ph) = app.session.catalog.photo(photo_id) else { return };
     let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
+    let mut open_detail = false;
 
     card_ui.vertical(|ui| {
         ui.add_space(gap.stack);
@@ -2189,10 +2188,15 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
         ui.horizontal(|ui| {
             ui.add_space(gap.item);
             if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
-                app.ui.present(ViewMode::Detail);
+                open_detail = true;
             }
         });
     });
+    // The card borrowed the catalog photo. Retire the host route after
+    // drawing that same card, once the borrow no longer overlaps App.
+    if open_detail {
+        app.present_route(ViewMode::Detail);
+    }
 }
 
 /// `center` moved by `delta` screen pixels at `zoom` (longitude wraps, latitude stops at the map's edge).

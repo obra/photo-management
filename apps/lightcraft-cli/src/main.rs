@@ -751,7 +751,7 @@ fn import_and_select(session: &mut Session, imports: &[String]) -> Result<(), St
         Ok::<(), String>(())
     })();
     if result.is_err() {
-        session.selection = selection;
+        session.host_replace_selection(selection);
     }
     result
 }
@@ -1305,8 +1305,11 @@ mod import_target_tests {
         let session = &mut headless.session;
         let selection = session.selection.clone();
         assert!(selection.ids.is_empty() && selection.active.is_none());
+        let before_restore = session.host_scope_mutation_revision().unwrap();
         assert!(import_and_select(session, &[input.to_string_lossy().into_owned(), broken.to_string_lossy().into_owned()]).is_err());
         assert_eq!(session.selection, selection);
+        assert_eq!(session.selection.ids.generation(), selection.ids.generation());
+        assert!(session.host_scope_mutation_revision().unwrap() > before_restore);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

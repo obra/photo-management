@@ -182,14 +182,15 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
     let through_dotdot = std::path::Path::new(path).components().any(|c| c == std::path::Component::ParentDir);
     if running && !through_dotdot && app.session.browse.as_ref().is_some_and(|b| b.path == dir_s && b.subfolders == subfolders) {
         // already reading this folder: clicking it again must not restart the progress
-        app.session.source = lightcraft_engine::LibrarySource::Folder;
+        app.session.host_browse_folder(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
         app.session.keep_active_in_view();
         return Ok(json!({"path": dir_s, "subfolders": subfolders, "scanning": true}));
     }
+    // This is a new worker even when its normalized folder is the same.
+    // Retire scope before stopping old tasks or starting the new one.
+    app.session.host_begin_browse_folder(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
     stop_scan(app);
     app.import = None;
-    app.session.browse = Some(lightcraft_engine::Browse { path: dir_s.clone(), subfolders });
-    app.session.source = lightcraft_engine::LibrarySource::Folder;
     // the photos the library already knows from this folder show at once: keep or pick the active one
     app.session.keep_active_in_view();
     let (mut input, _) = ScanInput::new(&mut app.session, std::slice::from_ref(&dir_s));
@@ -299,9 +300,8 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     // the worker resolved the browsed folder: the view takes its spelling (before its listing, sent after it)
     if let Some(root) = task.resolved.as_ref().and_then(|r| r.try_recv().ok())
-        && let Some(b) = app.session.browse.as_mut().filter(|b| b.path != root)
+        && app.session.host_resolve_browse_path(root)
     {
-        b.path = root;
         app.session.keep_active_in_view();
     }
     let Some(task) = app.scan.as_ref() else { return };

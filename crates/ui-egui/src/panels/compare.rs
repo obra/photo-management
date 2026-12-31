@@ -89,7 +89,7 @@ pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, Ph
 pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     app.ui.compare = None;
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
-    app.ui.present(ViewMode::Compare);
+    app.present_route(ViewMode::Compare);
     // the candidate is active: rating/flag keys judge it against the select
     select_pair(app, a, b, b, false)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
@@ -232,7 +232,7 @@ pub fn survey_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> {
     }
     let i = app.session.selection.active.map(|id| app.session.catalog.shown_for(id)).and_then(|a| v.iter().position(|x| *x == a)).unwrap_or(0);
     let j = (i as isize + d).clamp(0, v.len() as isize - 1) as usize;
-    app.session.selection.active = Some(v[j]);
+    app.session.host_set_active(Some(v[j]));
     Ok(json!({"active": v[j].0}))
 }
 
@@ -827,11 +827,11 @@ fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "toggle"}));
             }
         } else if resp.clicked() {
-            app.session.selection.active = Some(*id);
+            app.session.host_set_active(Some(*id));
         }
         if resp.double_clicked() {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
-            app.ui.present(ViewMode::Detail);
+            app.present_route(ViewMode::Detail);
         }
         // remove from the survey (deselect) on hover; the × stays while the pointer is on it, where
         // the tile has lost its hover to the × (tied to `hovered()`, it vanished before a click landed)
@@ -882,9 +882,33 @@ fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
         if compare_action(ui, "compare:clearReference", "Clear Reference") {
             app.ui.reference = None;
-            app.ui.present(ViewMode::Detail);
+            app.present_route(ViewMode::Detail);
         }
     });
     let mid = area.center().x;
     ui.painter().line_segment([pos2(mid, area.top()), pos2(mid, area.bottom())], Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
+}
+
+#[cfg(test)]
+mod host_scope_mutation_tests {
+    use super::*;
+
+    #[test]
+    fn survey_step_active_only_aba_routes_through_host_scope_mutation() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let visible = app.session.visible_cloned();
+        assert!(visible.len() >= 2);
+        let (a, b) = (visible[0], visible[1]);
+        let selection = lightcraft_engine::Selection::new(vec![a, b], Some(a));
+        app.session.host_replace_selection(selection.clone());
+        let first = app.session.host_scope_mutation_revision().unwrap();
+        survey_step(&mut app, 1).unwrap();
+        let middle = app.session.host_scope_mutation_revision().unwrap();
+        assert!(middle > first);
+        assert_eq!(app.session.selection.active, Some(b));
+        assert_eq!(app.session.selection.ids, selection.ids);
+        survey_step(&mut app, -1).unwrap();
+        assert_eq!(app.session.selection, selection);
+        assert!(app.session.host_scope_mutation_revision().unwrap() > middle);
+    }
 }

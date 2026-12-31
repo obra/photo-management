@@ -199,15 +199,30 @@ fn a_browse_through_dot_dot_reads_again_while_its_spelling_is_being_read() {
     let plain = dir.to_string_lossy().to_string();
     crate::import::HELD_RESOLVES.lock().unwrap().push(plain.clone());
     let row = |h: &Headless| h.app.session.activity.list().iter().find(|t| t.kind == "scan").map(|t| t.id);
+    let before = h.app.session.host_scope_mutation_revision().unwrap();
     crate::import::browse(&mut h.app, &plain, None).unwrap();
     let first = row(&h);
     assert!(first.is_some(), "the browse's row");
+    let first_revision = h.app.session.host_scope_mutation_revision().unwrap();
+    assert_eq!(first_revision, before + 1);
+    let spelled = h.app.session.browse.clone();
     crate::import::browse(&mut h.app, &plain, None).unwrap();
     assert_eq!(row(&h), first, "the same folder again: the same read");
+    assert_eq!(h.app.session.host_scope_mutation_revision(), Some(first_revision));
     let given = dir.join("sub").join("..").to_string_lossy().to_string();
     crate::import::browse(&mut h.app, &given, None).unwrap();
     assert_ne!(row(&h), first, "through `..`: read again");
+    assert_eq!(h.app.session.browse, spelled, "new worker has the same normalized spelling until actual resolution");
+    assert_eq!(h.app.session.host_scope_mutation_revision(), Some(first_revision + 1), "explicit fresh browse retires despite identical spelling");
     crate::import::HELD_RESOLVES.lock().unwrap().retain(|p| *p != plain);
     assert!(h.step_until(T, |h| h.app.scan.is_none()), "the browse ended");
+
+    // The completed folder can be requested again without a running task.
+    // Use the resolved spelling so the visible input really is unchanged.
+    let resolved = h.app.session.browse.as_ref().unwrap().path.clone();
+    let before_fresh = h.app.session.host_scope_mutation_revision().unwrap();
+    crate::import::browse(&mut h.app, &resolved, None).unwrap();
+    assert_eq!(h.app.session.host_scope_mutation_revision(), Some(before_fresh + 1), "fresh same folder with no running scan");
+    assert!(h.step_until(T, |h| h.app.scan.is_none()), "fresh browse ended");
     let _ = std::fs::remove_dir_all(&dir);
 }

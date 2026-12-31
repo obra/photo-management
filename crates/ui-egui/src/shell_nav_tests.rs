@@ -281,7 +281,7 @@ fn workspace_library_develop_preserves_collection_and_active() {
 
     let collection = |a: &LightcraftApp| {
         let s = &a.session;
-        json!({"source":s.source,"filter":s.filter,"browse":s.browse,"narrow":s.narrow,"folder":s.library_folder,"sort":s.sort})
+        json!({"source":s.source,"filter":s.filter,"browse":s.browse,"narrow":s.narrow(),"folder":s.library_folder,"sort":s.sort})
     };
     let marks = |a: &LightcraftApp| {
         ids.iter()

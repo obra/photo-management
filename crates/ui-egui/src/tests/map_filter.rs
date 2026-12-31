@@ -112,7 +112,7 @@ fn it_sits_on_the_librarys_filter_and_leaving_the_map_restores_the_grid() {
     assert_eq!(h.app.session.filter, filter_before, "the library's filter is untouched");
     h.app.run("view.photoGrid", json!({})).unwrap();
     frames(&mut h, 2);
-    assert!(h.app.session.narrow.is_none());
+    assert!(h.app.session.narrow().is_none());
     assert_eq!(shown(&mut h), grid, "the grid's list, exactly");
     h.app.run("view.map", json!({})).unwrap();
     frames(&mut h, 2);
