@@ -585,6 +585,27 @@ fn ai_models_local_receipt_repick_retires_stale_native_accept() {
     assert!(!tmp.0.join("faces").exists());
 }
 
+fn reveal_model_widget(h: &mut Headless, room: egui::Rect, id: &str, dy: f32, steps: usize) -> bool {
+    let visible =
+        |h: &Headless| crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled && hit.interact_rect.intersect(room).is_positive());
+    for _ in 0..steps {
+        if visible(h) {
+            return true;
+        }
+        h.events.push(egui::Event::PointerMoved(room.center()));
+        h.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.step();
+    }
+    visible(h)
+}
+
 #[test]
 fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
     let tmp = TempFolder::new("pinned-model-bar");
@@ -604,28 +625,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(pinned, "normal Settings should pin model approval");
         }
         let room = rect(&h, "settings:pageRoom");
-        let scroll = |h: &mut Headless, dy: f32| {
-            h.events.push(egui::Event::PointerMoved(room.center()));
-            h.events.push(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, dy),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-                modifiers: egui::Modifiers::NONE,
-            });
-            h.step();
-            h.step();
-        };
-        let visible = |h: &Headless, id: &str| {
-            crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled && hit.interact_rect.intersect(room).is_positive())
-        };
-        for _ in 0..12 {
-            if visible(&h, first) {
-                break;
-            }
-            scroll(&mut h, -120.0);
-        }
-        assert!(visible(&h, first));
+        assert!(reveal_model_widget(&mut h, room, first, -120.0, 12));
         assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
         h.step();
         assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled)));
@@ -635,13 +635,7 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(rect(&h, bar).contains_rect(old_rect));
             assert!(rect(&h, bar).max.y <= room.min.y + 1.0);
         }
-        for _ in 0..20 {
-            if visible(&h, people) {
-                break;
-            }
-            scroll(&mut h, -120.0);
-        }
-        assert!(visible(&h, people), "recognition detail must be reachable");
+        assert!(reveal_model_widget(&mut h, room, people, -120.0, 20), "recognition detail must be reachable");
         for id in ["check:modelsSelect-sface-2021dec", "check:modelsSelect-auraface-v1"] {
             assert!(!crate::control::widget_hit(&h.app, id).is_some_and(|hit| hit.enabled));
         }
@@ -651,25 +645,13 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
             assert!(same(rect(&h, accept), old_rect), "only the terms should scroll");
         }
         assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == accept).count(), 1);
-        for _ in 0..20 {
-            if visible(&h, first) {
-                break;
-            }
-            scroll(&mut h, 120.0);
-        }
-        assert!(visible(&h, first));
+        assert!(reveal_model_widget(&mut h, room, first, 120.0, 20));
         assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
         h.step();
         assert_eq!(h.request("ui.clickWidget", json!({"id":first}), T)["ok"], true);
         h.step();
         if !pinned {
-            for _ in 0..20 {
-                if visible(&h, accept) {
-                    break;
-                }
-                scroll(&mut h, 120.0);
-            }
-            assert!(visible(&h, accept));
+            assert!(reveal_model_widget(&mut h, room, accept, 120.0, 20));
         }
         assert!(h.step_until(T, |h| crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled && hit.id != old)));
         h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {

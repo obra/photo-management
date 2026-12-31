@@ -317,18 +317,18 @@ fn intro(ui: &mut egui::Ui, t: &Tokens, snap: &Value, batch: &Value) {
     if snap["approvalStorage"] == "unavailable" {
         ui.colored_label(t.error, tr("Saved approvals could not be read or written. Review model approval storage before retrying."));
     }
-    if let Some(state) = snap["customSetup"]["state"].as_str() {
-        if matches!(state, "failed" | "cancelled" | "installed") {
-            ui.label(format!(
-                "{} · {}",
-                snap["customSetup"]["name"].as_str().unwrap_or("Configured model"),
-                tr(match state {
-                    "failed" => "Setup incomplete",
-                    "cancelled" => "Cancelled",
-                    _ => "Installed",
-                })
-            ));
-        }
+    if let Some(state) = snap["customSetup"]["state"].as_str()
+        && matches!(state, "failed" | "cancelled" | "installed")
+    {
+        ui.label(format!(
+            "{} · {}",
+            snap["customSetup"]["name"].as_str().unwrap_or("Configured model"),
+            tr(match state {
+                "failed" => "Setup incomplete",
+                "cancelled" => "Cancelled",
+                _ => "Installed",
+            })
+        ));
     }
     if !busy(batch)
         && let Some(e) = batch["error"].as_str().filter(|x| !x.is_empty())
@@ -384,10 +384,9 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
         && !pending
         && matches!(snap["customSetup"]["state"].as_str(), Some("failed" | "cancelled"))
         && let Some(id) = snap["customSetup"]["id"].as_str()
+        && button(ui, "modelsReviewCatalogAgain", "Review and retry configured model", true)
     {
-        if button(ui, "modelsReviewCatalogAgain", "Review and retry configured model", true) {
-            action = Some(Action::PrepareCatalog(id.to_owned()));
-        }
+        action = Some(Action::PrepareCatalog(id.to_owned()));
     }
     if pinned_height.is_none() {
         intro(ui, t, snap, batch);
@@ -542,26 +541,7 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
             ui.ctx().request_repaint();
         }
     } else if accept && real && action.is_none() {
-        if let Some(r) = local {
-            if before_local && local_allowed(r) {
-                action = Some(Action::AcceptLocal(r.serial));
-                s.local_checked = false;
-            }
-        } else if let Some(r) = remote {
-            if before_local {
-                action = Some(Action::AcceptRemote(r.serial));
-                s.local_checked = false;
-            }
-        } else if !before.is_empty() {
-            let remember: Vec<_> = before.iter().filter(|e| e["action"] == "installOnly").filter_map(offer_id).collect();
-            let request = if storage_ready && before_remember && !remember.is_empty() {
-                json!({"schema":1,"items":before,"acknowledged":true,"remember":remember})
-            } else {
-                json!({"schema":1,"items":before,"acknowledged":true})
-            };
-            action = Some(Action::Begin(request));
-            s.items.clear();
-        }
+        action = accepted_action(&mut s, local, remote, &before, before_local, before_remember, storage_ready);
         s.revision = s.revision.wrapping_add(1);
     }
     if real {
@@ -571,6 +551,41 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
         });
     }
     action
+}
+/// Commit intent only after draw_impl has checked the single live acceptance and
+/// compared the still-current selection with the exact summary that was painted.
+fn accepted_action(
+    s: &mut Consent,
+    local: Option<&LocalReceipt>,
+    remote: Option<&RemoteReceipt>,
+    before: &[Value],
+    before_local: bool,
+    before_remember: bool,
+    storage_ready: bool,
+) -> Option<Action> {
+    if let Some(r) = local {
+        return (before_local && local_allowed(r)).then(|| {
+            s.local_checked = false;
+            Action::AcceptLocal(r.serial)
+        });
+    }
+    if let Some(r) = remote {
+        return before_local.then(|| {
+            s.local_checked = false;
+            Action::AcceptRemote(r.serial)
+        });
+    }
+    if before.is_empty() {
+        return None;
+    }
+    let remember: Vec<_> = before.iter().filter(|e| e["action"] == "installOnly").filter_map(offer_id).collect();
+    let request = if storage_ready && before_remember && !remember.is_empty() {
+        json!({"schema":1,"items":before,"acknowledged":true,"remember":remember})
+    } else {
+        json!({"schema":1,"items":before,"acknowledged":true})
+    };
+    s.items.clear();
+    Some(Action::Begin(request))
 }
 fn draw_local(ui: &mut egui::Ui, t: &Tokens, r: &LocalReceipt, s: &mut Consent, selectable: bool) -> Option<Action> {
     let mut action = None;
@@ -840,13 +855,12 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
                             ui.label(size(n));
                         }
                     });
-                    if row["versionMismatch"] == true
+                    if (row["versionMismatch"] == true
                         || matches!(row["state"].as_str(), Some("unavailable" | "failed"))
-                        || matches!(row["kind"].as_str(), Some("optional" | "manual" | "gated"))
+                        || matches!(row["kind"].as_str(), Some("optional" | "manual" | "gated")))
+                        && let Some(reason) = row["detail"].as_str().filter(|r| !r.is_empty())
                     {
-                        if let Some(reason) = row["detail"].as_str().filter(|r| !r.is_empty()) {
-                            ui.label(reason);
-                        }
+                        ui.label(reason);
                     }
                 }
                 if let Some(saved) =
@@ -862,15 +876,11 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
                 if *id == "idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1" && snap["aesthetics"]["sessionAccepted"] == true {
                     ui.label(tr("Terms accepted for this session"));
                     match snap["aesthetics"]["status"].as_str() {
-                        Some("off" | "failed") => {
-                            if button(ui, "modelsEnableAesthetics", "Enable", true) {
-                                action = Some(Action::EnableAesthetics);
-                            }
+                        Some("off" | "failed") if button(ui, "modelsEnableAesthetics", "Enable", true) => {
+                            action = Some(Action::EnableAesthetics);
                         }
-                        Some("loading" | "ready") => {
-                            if button(ui, "modelsDisableAesthetics", "Disable", true) {
-                                action = Some(Action::DisableAesthetics);
-                            }
+                        Some("loading" | "ready") if button(ui, "modelsDisableAesthetics", "Disable", true) => {
+                            action = Some(Action::DisableAesthetics);
                         }
                         _ => {}
                     }
