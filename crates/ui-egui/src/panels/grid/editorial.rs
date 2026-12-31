@@ -18,10 +18,20 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump_width: f32) -> (Rect, Rect) {
     let wide = ui.ctx().content_rect().width() >= crate::panels::topbar::LIBRARY_REFERENCE_MIN_WIDTH;
     let quiet = crate::panels::topbar::library_reference(app, ui.ctx());
-    // Keep the collection header's vertical allocation continuous across
-    // the typography breakpoint. Compact widths still use smaller type.
-    let tall = wide || quiet;
-    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), if tall { 114.0 } else { 94.0 }), Sense::hover());
+    // Compact quiet chrome now admits the 680–699pt band as well.
+    // Trade added window height for header breathing room continuously,
+    // without shrinking the gallery or any direct target. Preserve the
+    // wide and fallback header geometries exactly.
+    let room_fraction = if wide {
+        1.0
+    } else if quiet {
+        use crate::panels::topbar::{LIBRARY_COMPACT_MIN_HEIGHT, LIBRARY_REFERENCE_MIN_HEIGHT};
+        ((ui.ctx().content_rect().height() - LIBRARY_COMPACT_MIN_HEIGHT) / (LIBRARY_REFERENCE_MIN_HEIGHT - LIBRARY_COMPACT_MIN_HEIGHT))
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 94.0 + 20.0 * room_fraction), Sense::hover());
     let p = ShellPalette::current(ui.ctx());
     let inset = gallery_inset(ui.ctx(), false);
     ui.painter().rect_filled(hr, 0.0, p.background);
@@ -29,7 +39,7 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     let full_controls = wide && hr.width() >= crate::panels::topbar::LIBRARY_BODY_CONTROLS_MIN_WIDTH;
     let controls = full_controls || quiet;
     let edge = hr.right() - inset;
-    let y = hr.top() + if tall { 63.0 } else { 48.0 };
+    let y = hr.top() + 48.0 + 15.0 * room_fraction;
     // The compact set uses the same semantic buttons and their real input
     // owners. Filter fits as an icon; the two scope/review labels stay.
     let (scope_w, filter_w, review_w) = if full_controls { (136.0, 104.0, 204.0) } else { (136.0, 36.0, 160.0) };
@@ -44,12 +54,12 @@ pub(super) fn header(app: &mut LightcraftApp, ui: &mut egui::Ui, cnt: &str, jump
     let room = (right - x).max(0.0);
     let full = crate::i18n::source_title(&app.session);
     let collection = if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) { "COLLECTION" } else { "LIBRARY" };
-    let eyebrow_y = hr.top() + if tall { 18.0 } else { 8.0 };
+    let eyebrow_y = hr.top() + 8.0 + 10.0 * room_fraction;
     ui.painter().text(pos2(x, eyebrow_y), Align2::LEFT_TOP, crate::i18n::tr(collection), Tokens::get(ui.ctx()).semibold(10.0), p.muted);
     let font = editorial_font(if wide { 49.0 } else { 39.0 });
     let title = widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), p.text).size().x);
     let title_rect = ui.painter().with_clip_rect(hr.intersect(ui.clip_rect())).text(
-        pos2(x, hr.top() + if tall { 32.0 } else { 20.0 }),
+        pos2(x, hr.top() + 20.0 + 12.0 * room_fraction),
         Align2::LEFT_TOP,
         &title,
         font,

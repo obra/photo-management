@@ -1087,8 +1087,19 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // This is a writable library session, even though desktop UI preferences are not loaded
+    // or written. On normal script completion, close it just as the desktop and the command
+    // host do: persist the Library source/sort/selection, flush the catalog and Review checkpoint.
+    // Wait for Apple Photos before closing, as the headless host already does on Drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    h.app.session.wait_for_photos_imports();
+    let saved = h.app.session.close_library().map_err(|e| format!("snapshot: could not save library: {e}"));
     eprintln!("{CLI} snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
-    if failed > 0 { Err(format!("{failed} scripted request(s) failed")) } else { Ok(()) }
+    match (failed, saved) {
+        (0, result) => result,
+        (_, Ok(())) => Err(format!("{failed} scripted request(s) failed")),
+        (_, Err(e)) => Err(format!("{failed} scripted request(s) failed; {e}")),
+    }
 }
 
 fn commands(args: &[String]) -> Result<(), String> {

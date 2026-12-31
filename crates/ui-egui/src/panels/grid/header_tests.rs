@@ -511,8 +511,8 @@ fn compact_editorial_resize_keeps_mixed_physical_raw_jpeg_records_and_exposures(
     header_command(&mut h, "photo.rate", serde_json::json!({"ids":[ids[1]],"rating":2}));
     header_command(&mut h, "library.select", serde_json::json!({"ids":[ids[1]],"active":ids[1]}));
     let selection = h.app.session.selection.clone();
-    for width in [1025.0, 1239.0, 1240.0, 1600.0] {
-        h.size = vec2(width, 800.0);
+    for (width, height) in [(1024.0, 680.0), (1024.0, 681.0), (1024.0, 699.0), (1025.0, 800.0), (1239.0, 800.0), (1240.0, 800.0), (1600.0, 800.0)] {
+        h.size = vec2(width, height);
         assert!(h.settle(HEADER_TIMEOUT));
         assert!(crate::control::widget_hit(&h.app, "grid:filters").is_some_and(|hit| hit.enabled));
         assert_eq!(h.app.session.catalog.shown_for(ids[1]), ids[0]);

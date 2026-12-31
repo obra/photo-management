@@ -387,7 +387,7 @@ pub(crate) struct State {
     saved_selection_choice: Option<SavedSelectionChoice>,
     reads: bool,
     reads_explicit: bool,
-    reads_grouped: bool,
+    reads_quiet: bool,
     background_faces: bool,
     hints: bool,
     details: bool,
@@ -425,7 +425,7 @@ impl Default for State {
             saved_selection_choice: None,
             reads: true,
             reads_explicit: false,
-            reads_grouped: false,
+            reads_quiet: false,
             background_faces: false,
             hints: false,
             details: false,
@@ -1104,14 +1104,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         board::show(app, ui);
     } else {
         let grouped = grouped_stage(app, &s);
-        // A new grouped worktable defaults to the photograph; a deliberate
-        // disclosure choice persists while walking this sitting. Singletons
-        // and other review modes retain their established default.
-        if grouped != app.cull_view.reads_grouped {
+        // The grouped worktable and multi-photo contact comparison both
+        // default to photographs, not a permanent evidence inspector.
+        // Preserve deliberate disclosure choices across the sitting; single
+        // exposures and the other review modes keep their existing default.
+        let quiet_reads = grouped || multi_compare_reads(app, &s);
+        if quiet_reads != app.cull_view.reads_quiet {
             if !app.cull_view.reads_explicit {
-                app.cull_view.reads = !grouped;
+                app.cull_view.reads = !quiet_reads;
             }
-            app.cull_view.reads_grouped = grouped;
+            app.cull_view.reads_quiet = quiet_reads;
         }
         let wide = wide_layout && grouped;
         // Both the dock and stage use this one decision, computed from the
@@ -1717,6 +1719,12 @@ fn grouped_stage(app: &LightcraftApp, s: &Snapshot) -> bool {
     app.cull_view.mode == Mode::Stage && !solitary_stage(app, s) && s.target.photo != 0
 }
 
+/// The contact comparison shows multiple photographs at once. Evidence is
+/// a deliberate disclosure; a one-frame fallback keeps the existing behavior.
+fn multi_compare_reads(app: &LightcraftApp, s: &Snapshot) -> bool {
+    app.cull_view.mode == Mode::Compare && s.frames.len() > 1
+}
+
 /// Tall and roomy Review alone uses the separate contact/action bands.
 fn wide_worktable(ui: &Ui, grouped: bool) -> bool {
     grouped && ui.available_width() >= 1320.0 && ui.ctx().content_rect().height() >= 840.0
@@ -2205,7 +2213,10 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
             key_control(app, ui, "cullView.zoom", zoom, false);
         }
-        if grouped {
+        // Compare has room for the same true evidence toggle at the
+        // compact/normal desktop widths. Below that, keep the existing More
+        // route instead of squeezing out More or Undo.
+        if grouped || (multi_compare_reads(app, s) && ui.available_width() >= 200.0) {
             let label = keyed(app, "Reads", "cullView.reads");
             let name = format!("{} · {}", tr("Technical reads"), tr(if app.cull_view.reads { "Open" } else { "Closed" }));
             if named_control(ui, "reads-toggle", &label, &name, false, Some(&name)) {

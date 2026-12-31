@@ -616,14 +616,31 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     let limit = (total_h - scroll_rect.height()).max(0.0);
     let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, wheel != egui::Vec2::ZERO || !pages.is_empty());
     let returned = restore_offset.is_some() || user_won;
+    // A small grid's column count can change while the numeric scroll offset
+    // stays put, sending the previously visible selection far out of view.
+    // A completed exact presentation, not a raw or prefetched rectangle,
+    // proves this is a size reflow of a visible selection.
+    let reflow = host::live(ui)
+        && !ui.ctx().will_discard()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && !ui.ctx().input(|i| i.viewport().visible() == Some(false))
+        && !app.ui.fullscreen
+        && crate::contact_sheet::active_before_thumbnail_reflow(app, generation);
+    // A scrollbar/touch gesture in the gallery takes precedence. A press
+    // on the size slider below it is not such a gesture.
+    let reflow_input = reflow
+        && (wheel != egui::Vec2::ZERO
+            || !pages.is_empty()
+            || ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.press_origin().is_some_and(|p| scroll_rect.contains(p))));
+    let reflow_reveal = reflow && !reflow_input;
     // A concurrent wheel/page/touch/scrollbar gesture owns the viewport,
     // not a pending active-card reveal. No keyboard ticket survives it.
     let manual = keyboard_reveal && (wheel != egui::Vec2::ZERO || !pages.is_empty() || ui.input(|i| i.pointer.any_down()));
-    let follow = if returned || manual {
+    let follow = if returned || manual || reflow_input {
         Follow::Stay
-    } else if keyboard_reveal && follow == Follow::Stay {
+    } else if (keyboard_reveal || reflow_reveal) && follow == Follow::Stay {
         // A measuring/discarded pass may already have recorded Seen. The
-        // live exact ticket still owns this one actual reveal.
+        // live exact input or previous presentation still owns this reveal.
         Follow::Active
     } else {
         follow
@@ -638,7 +655,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         Follow::NewOrder | Follow::Stay => None,
     };
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
-    let snap = keyboard_reveal && follow == Follow::Active && scroll_to.is_some();
+    let snap = (keyboard_reveal || reflow_reveal) && follow == Follow::Active && scroll_to.is_some();
     let mut active_seen = false;
     let mut visible_ids = HashSet::new();
     let mut visited = 0u64;
@@ -647,7 +664,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         // Set an explicit offset before layout. A delta/scroll_to_rect could
         // preserve an old animated target or choose a different alignment.
         scroll_area = scroll_area.vertical_scroll_offset(offset);
-    } else if user_won || manual || snap || follow == Follow::NewOrder {
+    } else if user_won || manual || reflow_input || snap || follow == Follow::NewOrder {
         // A previous glide targets rectangles in the old order or an older
         // active card. A discrete keyboard reveal must not inherit it. If the new active
         // cell is already visible, egui's scroll_to_rect produces zero delta and
@@ -670,7 +687,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
             let target = r.translate(origin.to_vec2());
             if snap {
                 // Same alignment/visibility policy as the usual follow;
-                // bypass only this scroll request's animation.
+                // bypass only this keyboard or size-reflow request's animation.
                 ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
             } else {
                 ui.scroll_to_rect(target, None);
@@ -724,7 +741,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
     // for and may still be gliding (`SCROLL_SETTLE`)
     let now = ui.ctx().input(|i| i.time);
-    let settled = if returned || manual {
+    let settled = if returned || manual || reflow_input {
         // Do not carry an obsolete active-follow glide into the next reorder.
         (active_seen, 0.0)
     } else if snap {
