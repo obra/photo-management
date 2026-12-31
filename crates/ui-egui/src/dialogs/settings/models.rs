@@ -1,6 +1,7 @@
 //! Local model setup. Rendering consumes a host-logic snapshot; an accepted live action is dispatched after layout.
 use super::{Tokens, controls, heading};
 use crate::{LightcraftApp, i18n::tr};
+use craft::theme::TypeRole;
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -207,8 +208,8 @@ fn local_allowed(r: &LocalReceipt) -> bool {
 }
 const GROUPS: &[(&str, &[&str], Option<&str>)] = &[
     ("Face readings", &["yunet-2023mar"], Some("faces")),
+    ("RAW denoise", &["rawnind-bayer-rawmakase", "builtin"], Some("denoise")),
     ("Aesthetics", &["idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1"], Some("aesthetics")),
-    ("RAW denoise", &["builtin", "rawnind-bayer-rawmakase"], Some("denoise")),
     ("AI masks", &["sam3"], Some("sam")),
     ("AI defringe", &["ai-defringe"], Some("aidefringe")),
     ("People recognition", &["sface-2021dec", "auraface-v1"], Some("faces")),
@@ -238,7 +239,7 @@ fn status(row: &Value) -> &'static str {
         Some("failed") => "Failed",
         Some("cancelled") => "Cancelled",
         Some("missing") => match row["kind"].as_str() {
-            Some("recommended") => "Download available",
+            Some("recommended") => "Available",
             Some("optional") => "Optional",
             Some("manual" | "gated") => "Setup required",
             _ => "Unavailable",
@@ -251,6 +252,21 @@ fn live(ui: &egui::Ui) -> bool {
 }
 fn button(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
     controls::button(ui, id, label, enabled) && live(ui)
+}
+fn primary(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
+    use craft::theme::Variant;
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    // Same Settings control owner and real-pass gate as controls::button; only
+    // its variant differs. The dispatch still belongs to accepted_action.
+    let shown = Button::new(tr(label).to_owned()).id_salt(("settings-button", id)).enabled(enabled).variant(Variant::PRIMARY).show(ui);
+    if controls::live(ui) {
+        crate::widgets::register_response(format!("button:{id}"), shown.response.rect, &shown.response);
+    }
+    live(ui) && enabled && shown.clicked()
+}
+fn caption(ui: &mut egui::Ui, color: egui::Color32, text: impl Into<String>) -> egui::Response {
+    ui.add(egui::Label::new(egui::RichText::new(text.into()).font(Tokens::role(ui, TypeRole::Caption)).color(color)).wrap())
 }
 fn consent_id() -> egui::Id {
     egui::Id::unique("settings-ai-models-consent")
@@ -306,11 +322,15 @@ pub(super) fn draw_pinned(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, he
 }
 fn intro(ui: &mut egui::Ui, t: &Tokens, snap: &Value, batch: &Value) {
     heading(ui, t, "AI Models");
-    ui.label(tr(if snap["samSetup"]["remoteConfigured"] == true {
-        "Local model downloads. An external mask worker is configured separately."
-    } else {
-        "Select models to approve. Photo processing stays on this computer."
-    }));
+    caption(
+        ui,
+        t.text_label,
+        tr(if snap["samSetup"]["remoteConfigured"] == true {
+            "Local models · External mask worker configured separately"
+        } else {
+            "Photo processing stays on this computer."
+        }),
+    );
     if snap.is_null() {
         ui.label(tr("Loading model status…"));
     }
@@ -463,10 +483,7 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
                     } else {
                         !before.is_empty()
                     };
-                    accept = button(ui, "modelsAcceptSelected", "Accept selected", ready);
-                    if !pending && storage_ready && before.iter().any(|e| e["action"] == "installOnly") {
-                        let _ = super::check(ui, "modelsRememberSelected", &mut s.remember, "Remember approvals for future feature downloads");
-                    }
+                    accept = primary(ui, "modelsAcceptSelected", "Accept selected", ready);
                     if pending && before_local {
                         ui.label(if let Some(r) = remote {
                             format!("1 model · {}", size(r.offer.summary()["sizeBytes"].as_u64().unwrap_or(0)))
@@ -475,9 +492,18 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
                         });
                     } else if !before.is_empty() {
                         let n = before.iter().map(download_bytes).sum::<u64>();
-                        ui.label(format!("{} selected · {}", before.len(), if n == 0 { tr("No download").to_owned() } else { size(n) }));
+                        caption(
+                            ui,
+                            t.text_label,
+                            format!("{} selected · {}", before.len(), if n == 0 { tr("No download").to_owned() } else { size(n) }),
+                        );
+                    } else if !pending {
+                        caption(ui, t.text_dim, tr("No models selected"));
                     }
                 });
+                if !pending && storage_ready && before.iter().any(|e| e["action"] == "installOnly") {
+                    let _ = super::check(ui, "modelsRememberSelected", &mut s.remember, "Remember approvals for future feature downloads");
+                }
             });
         }
     }
@@ -670,7 +696,7 @@ fn draw_local(ui: &mut egui::Ui, t: &Tokens, r: &LocalReceipt, s: &mut Consent, 
     action
 }
 fn fixed_link(ui: &mut egui::Ui, id: &str, label: &str, url: &str) -> Option<Action> {
-    let r = ui.link(tr(label));
+    let r = ui.link(tr(label)).on_hover_text(url);
     if live(ui) {
         crate::widgets::register_response(id, r.rect, &r);
         if r.clicked() {
@@ -746,9 +772,12 @@ fn draw_sam_prereq(ui: &mut egui::Ui, snap: &Value, can_select: bool, folder: bo
     if d["localInstalled"] == true {
         return None;
     }
-    ui.label(tr(
-        "Meta's licence applies. Obtain publisher authorization first; review a configured source or place the authorized files in the model folder.",
-    ));
+    let t = Tokens::get(ui.ctx());
+    caption(
+        ui,
+        t.caution,
+        tr("Meta’s licence applies. Obtain publisher authorization first; review a configured source or use the authorized local files."),
+    );
     ui.horizontal_wrapped(|ui| {
         if let Some(a) = fixed_link(ui, "link:samLicense", "Read the SAM License", lightcraft_engine::segment::LICENSE_URL) {
             action = Some(a);
@@ -765,7 +794,7 @@ fn draw_sam_prereq(ui: &mut egui::Ui, snap: &Value, can_select: bool, folder: bo
             action = Some(Action::PrepareSam);
         }
     } else {
-        ui.label(tr("No download source configured. Put model.safetensors, vocab.json and merges.txt in the model folder."));
+        caption(ui, t.text_label, tr("No source configured. Put model.safetensors, vocab.json and merges.txt in the model folder."));
     }
     if d["folderAvailable"] != true {
         ui.label(tr("No local model folder configured."));
@@ -777,104 +806,208 @@ fn draw_sam_prereq(ui: &mut egui::Ui, snap: &Value, can_select: bool, folder: bo
     }
     action
 }
-fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &mut Consent, selectable: bool, sam_folder: bool) -> Option<Action> {
+/// Compact, independently readable status/size. Do not use colour alone
+/// to indicate admission, installed state or availability.
+fn row_status(ui: &mut egui::Ui, t: &Tokens, row: &Value, amount: Option<String>, trailing: bool) {
+    let id = row["id"].as_str().unwrap_or("");
+    let color = if row["state"] == "failed" { t.error } else { t.text_label };
+    if trailing && let Some(amount) = &amount {
+        caption(ui, t.text_dim, amount.clone());
+    }
+    let badge = egui::Frame::new()
+        .fill(t.inset)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| caption(ui, color, tr(status(row))));
+    if live(ui) {
+        crate::widgets::register(ui, format!("models:status:{id}"), badge.response.rect);
+    }
+    if !trailing && let Some(amount) = amount {
+        caption(ui, t.text_dim, amount);
+    }
+}
+/// The checkbox itself owns selection and its accessible model name, rather
+/// than making the entire model row a second overlapping target.
+fn model_title(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: Option<&Value>, s: &mut Consent, selectable: bool) {
+    let id = row["id"].as_str().unwrap_or("");
+    let name = row["name"].as_str().unwrap_or(id);
+    if let Some(entry) = entry.filter(|_| selectable) {
+        let mut checked = s.items.contains(entry);
+        if super::check(ui, &format!("modelsSelect-{id}"), &mut checked, name) && live(ui) {
+            if checked {
+                s.items.push(entry.clone());
+            } else {
+                s.items.retain(|x| x != entry);
+            }
+        }
+    } else {
+        ui.add(egui::Label::new(egui::RichText::new(name).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text)).wrap());
+    }
+}
+fn model_identity(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: Option<&Value>, s: &mut Consent, selectable: bool) {
+    let amount = if entry.is_some_and(|e| e["action"] == "acceptThisSession") {
+        Some(tr("No download").to_owned())
+    } else {
+        row["sizeBytes"].as_u64().filter(|n| *n > 0).map(size)
+    };
+    // At the normal fixed Settings width, keep the model identity and the
+    // right-aligned status/size in distinct columns. Below that room, wrap
+    // rather than pushing the status off-screen.
+    if ui.available_width() >= 460.0 {
+        let w = ui.available_width();
+        ui.horizontal_top(|ui| {
+            let right = 180.0_f32.min(w * 0.34);
+            let left = (w - right - ui.spacing().item_spacing.x).max(1.0);
+            ui.allocate_ui_with_layout(egui::vec2(left, 24.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(left);
+                model_title(ui, t, row, entry, s, selectable);
+            });
+            ui.allocate_ui_with_layout(egui::vec2(right, 24.0), egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+                ui.set_width(right);
+                // RTL layout puts the byte count against the trailing edge.
+                row_status(ui, t, row, amount, true);
+            });
+        });
+    } else {
+        model_title(ui, t, row, entry, s, selectable);
+        ui.horizontal_wrapped(|ui| row_status(ui, t, row, amount, false));
+    }
+}
+/// The fixed known offers have a short, material risk summary; the immutable
+/// complete notice and source remain on this same page. Unknown descriptors
+/// default to showing the full notice and provenance, never a guessed summary.
+fn material_summary(id: &str, version: &str, licence: &str) -> Option<&'static str> {
+    match (id, version, licence) {
+        ("yunet-2023mar", "2023mar", "MIT") => Some("WIDER FACE training terms unsettled; detects faces, does not identify people."),
+        ("rawnind-bayer-rawmakase", "4350000-ce76dbf", "CC-BY-4.0") => {
+            Some("If redistributed: give credit, link the licence and note changes. No warranties.")
+        }
+        ("idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1", "canonical-v1", "Apache-2.0") => {
+            Some("AVA and ImageNet training-data rights unverified. Session-only acceptance; enabling is separate.")
+        }
+        _ => None,
+    }
+}
+fn offer_metadata(offer: &Value) -> String {
+    let licence = offer["licence"]["name"].as_str().unwrap_or("");
+    let host = offer["sourceUrl"]
+        .as_str()
+        .or_else(|| offer["sourceRepository"].as_str())
+        .and_then(|x| x.strip_prefix("https://"))
+        .and_then(|x| x.split('/').next())
+        .unwrap_or("");
+    [licence, host].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+fn offer_terms(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: &Value, s: &Consent) -> Option<Action> {
+    let id = row["id"].as_str().unwrap_or("");
+    let offer = &entry["offer"];
+    let version = offer["version"].as_str().unwrap_or("");
+    // Visual-only disclosure state. Reopening/route ABA or a changed offer
+    // version retires it; changing a selection does not collapse its terms.
+    let disclosure_id = egui::Id::unique(("ai-model-terms", s.epoch, s.opening, id, version));
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(disclosure_id)).unwrap_or(false);
+    let filtering = super::reading_for_filter(ui.ctx());
+    let summary = material_summary(id, version, offer["licence"]["name"].as_str().unwrap_or(""));
+    let summary_row = ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            caption(ui, t.text_label, offer_metadata(offer));
+            // Unknown offers must show their terms continuously, without
+            // promising a collapse action that cannot actually collapse them.
+            if summary.is_some() && button(ui, &format!("modelsTerms-{id}"), if expanded { "Hide terms & source" } else { "Terms & source" }, true) {
+                expanded = !expanded;
+                ui.data_mut(|d| d.insert_temp(disclosure_id, expanded));
+                ui.ctx().request_repaint();
+            }
+        });
+        if let Some(summary) = summary {
+            caption(ui, t.caution, tr(summary));
+        }
+    });
+    if live(ui) {
+        crate::widgets::register(ui, format!("models:summary:{id}"), summary_row.response.rect);
+    }
+    // Also expose the full text when the Settings filter measures its pages.
+    // Only the real, live pass can open a link.
+    if !expanded && !filtering && summary.is_some() {
+        return None;
+    }
     let mut action = None;
-    let rows = snap["models"].as_array();
-    for (name, ids, detail) in GROUPS {
-        heading(ui, t, name);
-
-        for id in *ids {
-            if let Some(row) = rows.into_iter().flatten().find(|m| m["id"].as_str() == Some(*id)) {
-                let entry = offers.iter().find(|e| offer_id(e) == Some(*id));
-                if let Some(entry) = entry {
-                    let offer = &entry["offer"];
-                    let mut checked = s.items.contains(entry);
-                    let version = offer["version"].as_str().unwrap_or("");
-                    ui.push_id(("model-select", s.epoch, s.opening, id, version), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if selectable
-                                && super::check(ui, &format!("modelsSelect-{id}"), &mut checked, row["name"].as_str().unwrap_or(*id))
-                                && live(ui)
-                            {
-                                if checked {
-                                    s.items.push(entry.clone());
-                                } else {
-                                    s.items.retain(|x| x != entry);
-                                }
-                            } else if !selectable {
-                                ui.label(row["name"].as_str().unwrap_or(*id));
-                            }
-                            ui.label(tr(status(row)));
-                            if entry["action"] == "acceptThisSession" {
-                                ui.label(tr("Included · no download"));
-                            } else {
-                                ui.label(size(download_bytes(entry)));
-                            }
-                            ui.label(offer["licence"]["name"].as_str().unwrap_or(""));
-                            if let Some(host) = offer["sourceUrl"]
-                                .as_str()
-                                .or_else(|| offer["sourceRepository"].as_str())
-                                .and_then(|x| x.strip_prefix("https://"))
-                                .and_then(|x| x.split('/').next())
-                            {
-                                ui.label(host);
-                            }
-                        });
-                        // Full terms/notice are on this page, not another acceptance popup.
-                        // Display before/independently of selection, e.g. concise terms disclosure with native link.
-                        if let Some(notice) = offer["licence"]["notice"].as_str() {
-                            ui.label(notice);
-                        }
-                        if let Some(provenance) = row["provenance"].as_str().filter(|x| !x.is_empty()) {
-                            ui.label(provenance);
-                        }
-                        if entry["action"] == "acceptThisSession" {
-                            ui.label(tr("Accept the included model for this session; enabling is separate."));
-                            if let Some(path) = offer["sourcePath"].as_str() {
-                                ui.label(path);
-                            }
-                            if let Some(revision) = offer["sourceRevision"].as_str() {
-                                ui.label(revision);
-                            }
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(a) = link(ui, "Licence", &offer["licence"]["url"]) {
-                                action = Some(a);
-                            }
-                            let source = if entry["action"] == "acceptThisSession" { &offer["sourceRepository"] } else { &offer["sourceUrl"] };
-                            if let Some(a) = link(ui, "Source", source) {
-                                action = Some(a);
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(row["name"].as_str().unwrap_or(*id));
-                        ui.label(tr(status(row)));
-                        if let Some(n) = row["sizeBytes"].as_u64().filter(|n| *n > 0) {
-                            ui.label(size(n));
-                        }
-                    });
-                    if (row["versionMismatch"] == true
-                        || matches!(row["state"].as_str(), Some("unavailable" | "failed"))
-                        || matches!(row["kind"].as_str(), Some("optional" | "manual" | "gated")))
-                        && let Some(reason) = row["detail"].as_str().filter(|r| !r.is_empty())
-                    {
-                        ui.label(reason);
+    let terms = egui::Frame::new().fill(t.inset).corner_radius(4).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        if let Some(v) = offer["version"].as_str() {
+            caption(ui, t.text_label, format!("{}: {v}", tr("Version")));
+        }
+        if let Some(notice) = offer["licence"]["notice"].as_str() {
+            ui.label(notice);
+        }
+        if let Some(provenance) = row["provenance"].as_str().filter(|x| !x.is_empty()) {
+            ui.label(provenance);
+        }
+        if entry["action"] == "acceptThisSession" {
+            ui.label(tr("Accept the included model for this session; enabling is separate."));
+            if let Some(path) = offer["sourcePath"].as_str() {
+                ui.label(path);
+            }
+            if let Some(revision) = offer["sourceRevision"].as_str() {
+                ui.label(revision);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(url) = offer["licence"]["url"].as_str()
+                && let Some(a) = fixed_link(ui, &format!("link:modelsLicence-{id}"), "Licence", url)
+            {
+                action = Some(a);
+            }
+            let source = if entry["action"] == "acceptThisSession" { &offer["sourceRepository"] } else { &offer["sourceUrl"] };
+            if let Some(url) = source.as_str()
+                && let Some(a) = fixed_link(ui, &format!("link:modelsSource-{id}"), "Source", url)
+            {
+                action = Some(a);
+            }
+        });
+    });
+    if live(ui) {
+        crate::widgets::register(ui, format!("models:termsBody:{id}"), terms.response.rect);
+    }
+    action
+}
+fn model_row(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: Option<&Value>, snap: &Value, s: &mut Consent, selectable: bool) -> Option<Action> {
+    let id = row["id"].as_str().unwrap_or("");
+    let mut action = None;
+    let version = entry.and_then(|e| e["offer"]["version"].as_str()).unwrap_or("");
+    let content = ui.push_id(("model-select", s.epoch, s.opening, id, version), |ui| {
+        ui.vertical(|ui| {
+            // Row rhythm is intentionally tighter than the settings form's
+            // default gap. Every interactive control retains its real height.
+            ui.spacing_mut().item_spacing.y = 3.0;
+            model_identity(ui, t, row, entry, s, selectable);
+            if let Some(entry) = entry {
+                if let Some(next) = offer_terms(ui, t, row, entry, s) {
+                    action = Some(next);
+                }
+            } else if (row["versionMismatch"] == true
+                || matches!(row["state"].as_str(), Some("unavailable" | "failed"))
+                || matches!(row["kind"].as_str(), Some("optional" | "manual" | "gated")))
+                && let Some(reason) = row["detail"].as_str().filter(|r| !r.is_empty())
+            {
+                caption(ui, t.text_label, reason);
+            }
+            if let Some(saved) =
+                snap["rememberedApprovals"].as_array().into_iter().flatten().find(|r| r["id"].as_str() == Some(id) && r["recorded"] == true)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    caption(
+                        ui,
+                        t.text_label,
+                        tr(if saved["retryRequired"] == true { "Approval saved · explicit retry required" } else { "Approval saved" }),
+                    );
+                    if selectable && button(ui, &format!("modelsForget-{id}"), "Forget approval", true) {
+                        action = Some(Action::Forget(id.to_owned()));
                     }
-                }
-                if let Some(saved) =
-                    snap["rememberedApprovals"].as_array().into_iter().flatten().find(|r| r["id"].as_str() == Some(*id) && r["recorded"] == true)
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(tr(if saved["retryRequired"] == true { "Approval saved · explicit retry required" } else { "Approval saved" }));
-                        if selectable && button(ui, &format!("modelsForget-{id}"), "Forget approval", true) {
-                            action = Some(Action::Forget((*id).to_owned()));
-                        }
-                    });
-                }
-                if *id == "idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1" && snap["aesthetics"]["sessionAccepted"] == true {
-                    ui.label(tr("Terms accepted for this session"));
+                });
+            }
+            if id == "idealo-nima-mobilenetv1-aesthetic-keras216-canonical-v1" && snap["aesthetics"]["sessionAccepted"] == true {
+                ui.horizontal_wrapped(|ui| {
+                    caption(ui, t.text_label, tr("Terms accepted for this session"));
                     match snap["aesthetics"]["status"].as_str() {
                         Some("off" | "failed") if button(ui, "modelsEnableAesthetics", "Enable", true) => {
                             action = Some(Action::EnableAesthetics);
@@ -884,17 +1017,54 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
                         }
                         _ => {}
                     }
-                }
+                });
+            }
+        })
+    });
+    if live(ui) {
+        crate::widgets::register(ui, format!("models:row:{id}"), content.inner.response.rect);
+    }
+    action
+}
+fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &mut Consent, selectable: bool, sam_folder: bool) -> Option<Action> {
+    let mut action = None;
+    let rows = snap["models"].as_array();
+    for (index, (name, ids, detail)) in GROUPS.iter().enumerate() {
+        if index != 0 {
+            ui.separator();
+        }
+        // Keep the original registered section and the direct feature
+        // route, but place Settings beside the heading instead of under a
+        // long stack of technical text.
+        ui.horizontal_wrapped(|ui| {
+            heading(ui, t, name);
+            if let Some(detail) = detail
+                && *detail != "sam"
+                && *name != "People recognition"
+                && super::known_tab(detail)
+            {
+                let detail_id = if *detail == "denoise" { "builtin" } else { ids[0] };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, &format!("modelsDetails-{detail_id}"), "Settings…", true) {
+                        action = Some(Action::Detail(*detail));
+                    }
+                });
+            }
+        });
+        for id in *ids {
+            if let Some(row) = rows.into_iter().flatten().find(|m| m["id"].as_str() == Some(*id))
+                && let Some(next) = model_row(ui, t, row, offers.iter().find(|e| offer_id(e) == Some(*id)), snap, s, selectable)
+            {
+                action = Some(next);
             }
         }
-        if let Some(detail) = detail {
-            if *detail == "sam" {
-                if let Some(a) = draw_sam_prereq(ui, snap, selectable, sam_folder) {
-                    action = Some(a);
-                }
-            } else if super::known_tab(detail) && button(ui, &format!("modelsDetails-{}", ids[0]), "Details…", true) {
-                action = Some(Action::Detail(detail));
-            }
+        if *name == "People recognition" && button(ui, "modelsDetails-sface-2021dec", "Settings…", true) {
+            action = Some(Action::Detail("faces"));
+        }
+        if *detail == Some("sam")
+            && let Some(next) = draw_sam_prereq(ui, snap, selectable, sam_folder)
+        {
+            action = Some(next);
         }
     }
     action
@@ -970,6 +1140,24 @@ fn accept_local(app: &mut LightcraftApp, serial: u64) -> Result<Value, String> {
                 crate::panels::aidefringe::local_install_finished(app);
             }
             result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::material_summary;
+
+    #[test]
+    fn material_summary_requires_known_offer_version_and_licence() {
+        assert!(material_summary("yunet-2023mar", "2023mar", "MIT").is_some());
+        for (id, version, licence) in [
+            ("yunet-2023mar", "new-version", "MIT"),
+            ("yunet-2023mar", "2023mar", "Other"),
+            ("unknown-model", "2023mar", "MIT"),
+            ("rawnind-bayer-rawmakase", "4350000-ce76dbf", "Other"),
+        ] {
+            assert!(material_summary(id, version, licence).is_none(), "unknown terms must remain fully displayed");
         }
     }
 }

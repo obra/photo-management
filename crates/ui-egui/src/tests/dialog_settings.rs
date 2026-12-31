@@ -665,3 +665,62 @@ fn ai_models_single_approval_stays_reachable_while_scrolling_terms() {
         assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
     }
 }
+
+#[test]
+fn ai_models_compact_catalog_visible_at_desktop_minimum() {
+    let tmp = TempFolder::new("model-catalog-density");
+    for size in [[1280.0, 800.0], [900.0, 560.0]] {
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.face_models_dir = Some(tmp.0.join("faces"));
+        s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+        let mut h = headless(s, size);
+        show(&mut h, "models");
+        let room = rect(&h, "settings:pageRoom");
+        for id in ["check:modelsSelect-yunet-2023mar", "check:modelsSelect-rawnind-bayer-rawmakase"] {
+            assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
+        }
+        if size[0] == 1280.0 {
+            for id in ["heading:Face readings", "heading:RAW denoise", "heading:Aesthetics", "heading:AI masks"] {
+                assert!(room.expand(1.0).contains_rect(rect(&h, id)), "initial {size:?}: {id} outside body");
+            }
+        }
+        assert_eq!(h.app.widgets.iter().filter(|(id, _)| id == "button:modelsAcceptSelected").count(), 1);
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    }
+}
+
+#[test]
+fn ai_models_inline_terms_preserve_one_approval_without_downloading() {
+    let tmp = TempFolder::new("model-inline-terms");
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.face_models_dir = Some(tmp.0.join("faces"));
+    s.set_denoise_models_dir(Some(tmp.0.join("denoise")));
+    let mut h = headless(s, [1280.0, 800.0]);
+    h.view.ctx.enable_accesskit();
+    show(&mut h, "models");
+    let room = rect(&h, "settings:pageRoom");
+    let accept = "button:modelsAcceptSelected";
+    let terms = "button:modelsTerms-yunet-2023mar";
+    let body = "models:termsBody:yunet-2023mar";
+    let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(h.painted_text().iter().any(|s| s.contains("WIDER FACE")));
+    assert!(!has(&h, body));
+    assert!(reveal_model_widget(&mut h, room, terms, -120.0, 8));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":terms}), T)["ok"], true);
+    h.settle(T);
+    assert!(has(&h, body));
+    assert!(has(&h, "link:modelsLicence-yunet-2023mar"));
+    assert!(has(&h, "link:modelsSource-yunet-2023mar"));
+    assert!(h.painted_text().iter().any(|s| s.contains("copyright Shiqi Yu")));
+    assert!(!crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.request("ui.clickWidget", json!({"id":"check:modelsSelect-yunet-2023mar"}), T)["ok"], true);
+    h.settle(T);
+    assert!(crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert!(has(&h, body), "selection must not retire the currently opened offer terms");
+    assert_eq!(h.request("ui.clickWidget", json!({"id":terms}), T)["ok"], true);
+    h.settle(T);
+    assert!(!has(&h, body));
+    assert!(crate::control::widget_hit(&h.app, accept).is_some_and(|hit| hit.enabled));
+    assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    assert_eq!(h.app.session.execute("faces.models.downloads", &json!({})).unwrap()["downloads"], json!([]));
+}
