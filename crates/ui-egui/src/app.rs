@@ -420,6 +420,7 @@ impl LightcraftApp {
             _ => state::Workstation::Library,
         });
         if self.ui.view != view || self.ui.workstation_intent != intent {
+            panels::cull::retire_stage_display(self);
             self.host_route_mutation_revision = self.host_route_mutation_revision.and_then(|previous| previous.checked_add(1));
         }
         self.ui.view = view;

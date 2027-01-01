@@ -93,6 +93,8 @@ pub(crate) struct Presentation {
     workstation_revision: u64,
     shown: Vec<(PhotoId, lightcraft_preview::Hash128)>,
     stage: Option<(Target, bool)>,
+    stage_display_request: Option<lightcraft_engine::survey::StageDisplayOwner>,
+    stage_display_receipt: Option<(lightcraft_engine::survey::StageDisplayOwner, u64)>,
     keep_authority: Option<KeepAuthority>,
     ab_revision: Option<u64>,
     ab: Option<ab::Proof>,
@@ -115,6 +117,75 @@ pub(crate) fn capture_presentation(app: &mut LightcraftApp) -> Presentation {
     }
 }
 
+pub(super) fn stage_display_owner(app: &LightcraftApp) -> Option<lightcraft_engine::survey::StageDisplayOwner> {
+    if app.ui.view != ViewMode::Cull || app.cull_view.mode != Mode::Stage || app.cull_view.zoom || ab::covered(app) || source_mismatch(app) {
+        return None;
+    }
+    app.session.stage_display_owner(app.cull_view.stage_route.clone())
+}
+
+/// Retire both the host epoch and its engine intent before any other route
+/// can reuse an old completed Stage texture or arm a gesture.
+pub(crate) fn retire_stage_display(app: &mut LightcraftApp) {
+    app.cull_view.stage_route = std::sync::Arc::new(());
+    app.session.stage_display_request(None);
+    if std::mem::take(&mut app.cull_view.stage_display_active) {
+        app.cull_view.displayed = None;
+        app.cull_view.displayed_ready = false;
+        app.cull_view.displayed_keep = None;
+        app.cull_view.armed = None;
+        app.cull_view.armed_keep = None;
+        app.cull_view.presentation.stage_display_request = None;
+        app.cull_view.presentation.stage_display_receipt = None;
+    }
+}
+
+/// Revoke the old fit-view owner before changing zoom, including an on/off
+/// pair of inputs that arrives before either can paint.
+fn set_stage_zoom(app: &mut LightcraftApp, zoom: bool) {
+    if app.cull_view.zoom != zoom {
+        retire_stage_display(app);
+        app.cull_view.presentation.stage_display_request = None;
+        app.cull_view.presentation.stage_display_receipt = None;
+        app.cull_view.zoom = zoom;
+    }
+}
+
+fn complete_stage_display(app: &mut LightcraftApp, ctx: &egui::Context, p: &mut Presentation) -> bool {
+    let current_stage_owner = stage_display_owner(app);
+    let requested = p.stage_display_request.take().filter(|owner| current_stage_owner.as_ref() == Some(owner));
+    let receipt = p.stage_display_receipt.take();
+    let had_receipt = receipt.is_some();
+    let mut accepted = !had_receipt;
+    if let Some(owner) = requested {
+        app.cull_view.stage_display_active = true;
+        app.session.stage_display_request(Some(owner.clone()));
+        if let Some((painted, serial)) = receipt
+            && painted == owner
+        {
+            accepted = app.session.stage_display_presented(&owner, serial);
+        }
+        if !had_receipt && (app.session.stage_display_waiting() || app.session.stage_display_picture(&owner).is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    } else {
+        retire_stage_display(app);
+    }
+    // A rejected Stage body may never borrow a different body's decision
+    // acknowledgment or leave an armed gesture for a later paint.
+    if !accepted {
+        // Recover after a rejected real Stage receipt even if its request
+        // is no longer current. Ordinary idle frames have no receipt.
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        p.keep_authority = None;
+        app.cull_view.displayed_ready = false;
+        app.cull_view.displayed_keep = None;
+        app.cull_view.armed = None;
+        app.cull_view.armed_keep = None;
+    }
+    accepted
+}
+
 pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, mut p: Presentation, hidden: bool) {
     recovery::complete(app, ctx, p.recovery.take(), hidden);
     complete_saved_new(app, ctx, p.saved_new.take(), hidden);
@@ -122,6 +193,7 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         ab::revoke_for_input(app, ctx);
     }
     let Some(context) = p.context else {
+        retire_stage_display(app);
         app.cull_view.displayed_keep = None;
         app.cull_view.armed = None;
         if app.cull_view.mode == Mode::AB && (hidden || ab::covered(app) || app.ui.view != ViewMode::Cull) {
@@ -130,6 +202,7 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         return;
     };
     if p.workstation_revision != app.ui.workstation_revision {
+        retire_stage_display(app);
         app.cull_view.displayed_keep = None;
         app.cull_view.armed = None;
         return; // a prior Review/Archive route cannot provide current readiness
@@ -141,6 +214,7 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         && app.ui.dialog.is_none()
         && !source_mismatch(app);
     if !valid {
+        retire_stage_display(app);
         app.cull_view.displayed_keep = None;
         app.cull_view.armed = None;
         app.cull_view.displayed_ready = false;
@@ -150,9 +224,11 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         return;
     }
     if p.ab_revision != (app.cull_view.mode == Mode::AB).then(|| ab::revision(app)) {
+        retire_stage_display(app);
         return; // even a singleton needs its own completed current body
     }
     if p.ab.as_ref().is_some_and(|proof| !ab::matches_presentation(app, ctx, proof)) {
+        retire_stage_display(app);
         if app.cull_view.mode == Mode::AB {
             ab::retire(app);
             ctx.request_repaint();
@@ -160,10 +236,12 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
         return; // a retired exact pair cannot authorize any decision
     }
     if p.board_window.is_some() && p.board_window != board::ticket(app) {
+        retire_stage_display(app);
         return; // no observations from a retired viewport or mode
     }
+    let stage_body_accepted = complete_stage_display(app, ctx, &mut p);
     for (id, stamp) in p.shown {
-        if !app.session.cull_seen_decision(id) {
+        if app.session.cull_seen_stamp(id).is_none() {
             let _ =
                 app.run("cull.presented", json!({"run":context.run,"libraryGeneration":context.generation,"photo":id.0,"stamp":stamp.to_string()}));
         }
@@ -179,7 +257,11 @@ pub(crate) fn apply_presentation(app: &mut LightcraftApp, ctx: &egui::Context, m
     }
     if let Some((staged, ready)) = p.stage {
         let current = target(app);
-        let ready = ready && current == Some(staged) && app.session.cull_seen_decision(PhotoId(staged.photo)) && (!paired_paint || ab::ready(app));
+        let ready = ready
+            && stage_body_accepted
+            && current == Some(staged)
+            && app.session.cull_seen_decision(PhotoId(staged.photo))
+            && (!paired_paint || ab::ready(app));
         app.cull_view.displayed = (current == Some(staged)).then_some(staged);
         app.cull_view.displayed_ready = ready;
         let authority = keep_authority(app);
@@ -391,6 +473,8 @@ pub(crate) struct State {
     displayed_keep: Option<KeepAuthority>,
     armed_keep: Option<KeepAuthority>,
     presentation: Presentation,
+    stage_route: std::sync::Arc<()>,
+    stage_display_active: bool,
     generation: u64,
     serial: u64,
     resumed: bool,
@@ -433,6 +517,8 @@ impl Default for State {
             displayed_keep: None,
             armed_keep: None,
             presentation: Presentation::default(),
+            stage_route: std::sync::Arc::new(()),
+            stage_display_active: false,
             generation: 0,
             serial: 0,
             resumed: false,
@@ -687,6 +773,7 @@ fn command(app: &mut LightcraftApp, id: &str, p: Value) -> Option<Value> {
                 app.cull_view.displayed = None;
             }
             if r["moved"] == "finished" {
+                retire_stage_display(app);
                 app.cull_view.mode = Mode::End;
             }
             if r["moved"] == "edge" {
@@ -958,6 +1045,9 @@ pub(crate) fn ab_before_command(app: &mut LightcraftApp, id: &str) -> bool {
     }
     reconcile_saved_choice(app);
     let covered = ab::covered(app);
+    if covered {
+        retire_stage_display(app);
+    }
     if app.cull_view.mode == Mode::AB
         && (covered
             || (id.starts_with("cull.") && !matches!(id, "cull.state" | "cull.presented" | "cull.survey"))
@@ -973,6 +1063,9 @@ pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
     // revive the old refusal. Reads and same-target go remain harmless.
     reconcile_original_choice_notice(app);
     reconcile_saved_choice(app);
+    if covered_before || ab::covered(app) || app.ui.view != ViewMode::Cull || app.cull_view.mode != Mode::Stage || source_mismatch(app) {
+        retire_stage_display(app);
+    }
     if app.cull_view.mode == Mode::AB && (covered_before || ab::covered(app) || source_mismatch(app)) {
         // Even if a direct Control cancel closes the modal before another
         // paint, the command that opened it already retired the proof.
@@ -985,12 +1078,17 @@ pub(crate) fn ab_after_command(app: &mut LightcraftApp, covered_before: bool) {
 pub(crate) fn recovery_logic_boundary(app: &mut LightcraftApp, ctx: &egui::Context) {
     reconcile_choice_viewport(app, ctx, false);
     recovery::logic_boundary(app, ctx);
+    if ctx.input(|i| i.viewport().visible() == Some(false)) || ab::covered(app) || app.ui.view != ViewMode::Cull || app.cull_view.mode != Mode::Stage
+    {
+        retire_stage_display(app);
+    }
 }
 
 /// An explicit host resize/scale or direct dialog dismissal is not
 /// routed through run_typed. Revoke input authority before returning to
 /// a script which may submit another command ahead of the next paint.
 pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
+    retire_stage_display(app);
     revoke_saved_choice(app);
     app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB {
@@ -1001,6 +1099,7 @@ pub(crate) fn ab_host_boundary(app: &mut LightcraftApp) {
 /// Only transient UI input/ready proof is invalidated. The frozen run,
 /// scope, observed decisions and current cursor stay in the engine.
 pub(crate) fn clear_route_input(app: &mut LightcraftApp) {
+    retire_stage_display(app);
     app.cull_view.retire_original_choice_notice();
     revoke_saved_choice(app);
     app.cull_view.recovery.retire();
@@ -1036,6 +1135,7 @@ pub(crate) fn mode(app: &mut LightcraftApp, mode: Mode) {
     if pending_saved_choice(app) {
         return;
     }
+    retire_stage_display(app);
     app.cull_view.recovery.retire();
     if app.cull_view.mode == Mode::AB || mode == Mode::AB {
         ab::retire(app);
@@ -2383,12 +2483,6 @@ fn current_stop_control(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide
     }
 }
 
-fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, primary: bool) {
-    let label = keyed(app, text, id);
-    if control(ui, id.trim_start_matches("cullView."), &label, text, primary) {
-        let _ = keys::run(app, id);
-    }
-}
 fn can_split_before_frame(s: &Snapshot) -> bool {
     // The inferred temporal group is an editable review stop, not a
     // shutter event. Only offer a boundary after an earlier shown frame.

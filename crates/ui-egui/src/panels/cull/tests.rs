@@ -3379,3 +3379,258 @@ fn mixed_original_notice_expires_on_same_target_partition_refresh() {
     assert_eq!(original_notice_marks(&h, ids), before);
     assert_eq!(original_notice_receipt(&mut h), receipt);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod paused_selected_stage {
+    use super::*;
+    use crate::state::ViewMode;
+    use crate::{LightcraftApp, Services};
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_engine::{Session, survey::Quality};
+
+    fn open(tag: &str) -> (SyntheticLibrary, Headless, Vec<PhotoId>, PhotoId, u64) {
+        let lib = SyntheticLibrary::with_dimensions(tag, 4, [640, 384]);
+        let mut seed = lib.on_disk_app();
+        let ids: Vec<_> = seed.session.catalog.photos().map(|p| p.id).collect();
+        assert_eq!(ids.len(), 4);
+        let selected = ids[1];
+        seed.session.execute("reads.pause", &json!({"on":true})).unwrap();
+        assert_no_reads(&mut seed.session, &ids);
+        seed.session.execute("cull.start", &json!({"sourceOnly":true,"observedOnly":true})).unwrap();
+        seed.session.execute("cull.option", &json!({"autoAdvance":false,"landOnBest":false})).unwrap();
+        let saved = seed.session.execute("cull.go", &json!({"photo":selected.0})).unwrap();
+        let serial = saved["run"].as_u64().expect("saved run serial");
+        assert!(serial > 0);
+        assert_saved(&saved, selected, serial);
+        assert_no_reads(&mut seed.session, &ids);
+        let dir = lib.paths()[0].parent().unwrap().join("lib");
+        seed.session.close_library().unwrap();
+        drop(seed);
+        let mut session = Session::new().with_fs();
+        session.open_library(dir, false).unwrap();
+        session.execute("reads.pause", &json!({"on":true})).unwrap();
+        assert_no_reads(&mut session, &ids);
+        let restored = session.execute("cull.state", &json!({})).unwrap();
+        assert_saved(&restored, selected, serial);
+        let h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+        (lib, h, ids, selected, serial)
+    }
+
+    fn assert_saved(state: &serde_json::Value, selected: PhotoId, serial: u64) {
+        assert_eq!(state["active"], true, "{state}");
+        assert_eq!(state["run"], serial, "{state}");
+        assert_eq!(state["photo"], selected.0, "{state}");
+        assert_eq!(state["decisionSeen"], false, "{state}");
+        assert_eq!(state["autoAdvance"], false, "{state}");
+        assert_eq!(state["landOnBest"], false, "{state}");
+        assert_eq!(state["observedOnly"], true, "{state}");
+    }
+
+    fn assert_no_reads(session: &mut Session, ids: &[PhotoId]) {
+        let state = session.execute("reads.state", &json!({})).unwrap();
+        assert_eq!(state["paused"], true, "{state}");
+        for field in ["known", "done", "decoded", "examined", "running", "unavailable", "rememberedUnavailable", "cacheBytes"] {
+            assert_eq!(state[field], 0, "{field}: {state}");
+        }
+        assert_eq!(state["faceModel"], "notChecked", "{state}");
+        for id in ids {
+            let reading = session.execute("reads.of", &json!({"id":id.0})).unwrap();
+            assert_eq!(reading["status"], "notAnalyzed", "{reading}");
+        }
+    }
+
+    fn no_reads(h: &mut Headless, ids: &[PhotoId]) {
+        assert_no_reads(&mut h.app.session, ids);
+    }
+
+    fn no_marks(h: &Headless, ids: &[PhotoId]) {
+        for id in ids {
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::None, 0, None, false));
+        }
+    }
+
+    fn enter_saved_stage(h: &mut Headless, selected: PhotoId, serial: u64) {
+        h.app.run("view.cull", json!({"sourceOnly":true})).unwrap();
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert!(h.app.cull_view.resumed);
+        assert!(h.step_until(TIMEOUT, |h| crate::control::widget_hit(&h.app, "cull:start").is_some_and(|hit| hit.enabled)));
+        h.step(); // complete the actual, reachable Start card before acting
+        assert!(crate::control::widget_hit(&h.app, "cull:start").is_some_and(|hit| hit.enabled));
+        assert_eq!(h.app.cull_view.mode, Mode::Start);
+        assert!(h.app.cull_view.resumed);
+        let restored = h.app.session.execute("cull.state", &json!({})).unwrap();
+        assert_saved(&restored, selected, serial);
+        assert!(h.app.image_rect.is_none() && h.app.loupe_shown.is_none());
+        assert!(!h.app.session.cull_seen_decision(selected));
+        key(h, "Enter");
+        assert_eq!(h.app.cull_view.mode, Mode::Stage);
+        assert_eq!(super::super::snapshot(&h.app).unwrap().target.photo, selected.0);
+    }
+
+    #[test]
+    fn cold_saved_visible_stage_can_observe_one_picture_while_reads_stay_paused() {
+        let (_lib, mut h, ids, selected, serial) = open("paused-saved-selected");
+        no_reads(&mut h, &ids);
+        no_marks(&h, &ids);
+        // An ordinary queued Cull-size request is not an explicit visible Stage request.
+        for id in &ids {
+            assert!(h.app.session.cull_picture(*id, 2048).is_none());
+        }
+        for _ in 0..8 {
+            h.app.session.execute("reads.pump", &json!({})).unwrap();
+        }
+        no_reads(&mut h, &ids);
+        let state = h.app.session.execute("reads.state", &json!({})).unwrap();
+        assert_eq!(state["queued"], ids.len(), "{state}");
+        assert!(ids.iter().all(|id| !h.app.session.cull_seen_decision(*id)));
+
+        enter_saved_stage(&mut h, selected, serial);
+        assert!(
+            h.step_until(TIMEOUT, |h| {
+                h.app.ui.view == ViewMode::Cull
+                    && h.app.cull_view.mode == Mode::Stage
+                    && h.app.cull_view.displayed_ready
+                    && super::super::snapshot(&h.app)
+                        .is_some_and(|s| s.target.photo == selected.0 && s.target.run == serial && h.app.cull_view.displayed == Some(s.target))
+                    && h.app.loupe_shown == Some((selected, "Cull"))
+                    && h.app
+                        .image_rect
+                        .is_some_and(|r| r.is_positive() && h.app.canvas_rect.is_some_and(|canvas| canvas.expand(0.5).contains_rect(r)))
+                    && h.app.session.cull_seen_decision(selected)
+            }),
+            "the selected cold Stage never painted an accepted decision picture while Reads were paused"
+        );
+        assert_eq!(super::super::snapshot(&h.app).unwrap().target.photo, selected.0);
+        assert!(ids.iter().all(|id| *id == selected || !h.app.session.cull_seen_decision(*id)));
+        no_reads(&mut h, &ids);
+        no_marks(&h, &ids);
+        // The Stage decision picture must not become a generic survey picture for any scope.
+        for id in &ids {
+            assert!(h.app.session.cull_picture(*id, 2048).is_none());
+        }
+        no_reads(&mut h, &ids);
+        assert!(h.app.session.cull_seen_decision(selected));
+        assert!(ids.iter().all(|id| *id == selected || !h.app.session.cull_seen_decision(*id)));
+
+        // No mark until the explicit, ordinary Stage gesture.
+        key(&mut h, "P");
+        assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(selected).unwrap().flag == Flag::Pick));
+        for id in &ids {
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            assert_eq!(p.flag, if *id == selected { Flag::Pick } else { Flag::None });
+            assert_eq!((p.rating, p.label, p.deleted), (0, None, false));
+        }
+        no_reads(&mut h, &ids);
+
+        // Explicit marking also cannot promote the isolated Stage display into an ordinary picture.
+        for id in &ids {
+            assert!(h.app.session.cull_picture(*id, 2048).is_none());
+        }
+        no_reads(&mut h, &ids);
+
+        // A display-only picture must not suppress the real deferred background products.
+        resume_reads_and_assert_products(&mut h, &ids, selected);
+        h.app.session.close_library().unwrap();
+    }
+
+    fn resume_reads_and_assert_products(h: &mut Headless, ids: &[PhotoId], selected: PhotoId) {
+        h.app.run("reads.pause", json!({"on":false})).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            let state = h.app.session.execute("reads.state", &json!({})).unwrap();
+            if state["known"] == ids.len() && state["done"] == ids.len() && state["running"] == 0 && state["queued"] == 0 {
+                assert_eq!(state["paused"], false, "{state}");
+                assert_eq!(state["decoded"], ids.len(), "{state}");
+                assert!(state["cacheBytes"].as_u64().unwrap() > 0, "{state}");
+                break;
+            }
+            assert!(start.elapsed() < TIMEOUT, "ordinary Reads did not resume for all fixture files: {state}");
+        }
+        for id in ids {
+            let reading = h.app.session.execute("reads.of", &json!({"id":id.0})).unwrap();
+            assert_eq!(reading["status"], "measured", "{reading}");
+            let picture = h.app.session.cull_picture(*id, 2048).expect("ordinary Class::Run picture after resume");
+            assert_ne!(picture.quality, Quality::StandIn);
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            assert_eq!(p.flag, if *id == selected { Flag::Pick } else { Flag::None });
+            assert_eq!((p.rating, p.label, p.deleted), (0, None, false));
+        }
+    }
+
+    fn ready_paused_fit_owner(h: &mut Headless, selected: PhotoId, run: u64) -> (lightcraft_engine::survey::StageDisplayOwner, u64) {
+        assert!(h.step_until(TIMEOUT, |h| {
+            h.app.ui.view == ViewMode::Cull
+                && h.app.cull_view.mode == Mode::Stage
+                && !h.app.cull_view.zoom
+                && h.app.cull_view.displayed_ready
+                && super::super::snapshot(&h.app)
+                    .is_some_and(|s| s.target.photo == selected.0 && s.target.run == run && h.app.cull_view.displayed == Some(s.target))
+                && h.app.loupe_shown == Some((selected, "Cull"))
+                && h.app.image_rect.is_some_and(|r| r.is_positive() && h.app.canvas_rect.is_some_and(|canvas| canvas.expand(0.5).contains_rect(r)))
+                && h.app.session.cull_seen_decision(selected)
+        }));
+        let owner = super::super::stage_display_owner(&h.app).expect("real accepted fit Stage owner");
+        let pic = h.app.session.stage_display_picture(&owner).expect("the real accepted isolated picture");
+        assert_ne!(pic.picture.quality, Quality::StandIn);
+        assert!(pic.serial > 0);
+        assert!(h.app.session.cull_seen_stamp(selected).is_none(), "isolated Stage does not mint an ordinary stamp");
+        (owner, pic.serial)
+    }
+
+    #[test]
+    fn actual_paused_fit_stage_zoom_aba_retires_real_receipt_before_another_paint() {
+        let (_lib, mut h, ids, selected, run) = open("paused-stage-zoom-aba");
+        enter_saved_stage(&mut h, selected, run);
+        let (old_owner, old_receipt) = ready_paused_fit_owner(&mut h, selected, run);
+        no_reads(&mut h, &ids);
+        no_marks(&h, &ids);
+
+        // These are the real command routes with no Headless step between
+        // them. The old painted frame still exists in the host's registry.
+        h.app.run("cullView.zoom", json!({})).unwrap();
+        assert!(h.app.cull_view.zoom);
+        assert!(!h.app.cull_view.displayed_ready && !h.app.session.cull_seen_decision(selected));
+        assert!(h.app.session.stage_display_picture(&old_owner).is_none());
+        h.app.run("cullView.pick", json!({})).unwrap();
+        no_marks(&h, &ids);
+
+        h.app.run("cullView.zoom", json!({})).unwrap();
+        assert!(!h.app.cull_view.zoom);
+        let current = super::super::stage_display_owner(&h.app).expect("same fit route, new host owner");
+        assert_ne!(current, old_owner);
+        assert!(!h.app.cull_view.displayed_ready && !h.app.session.cull_seen_decision(selected));
+        assert!(h.app.session.stage_display_picture(&current).is_none());
+        // Replay only the prior real accepted owner's exact serial at the
+        // normal receipt endpoint: a delayed old completion cannot revive it.
+        assert!(!h.app.session.stage_display_presented(&old_owner, old_receipt));
+        assert!(!h.app.session.cull_seen_decision(selected));
+        h.app.run("cullView.pick", json!({})).unwrap();
+        no_marks(&h, &ids);
+        no_reads(&mut h, &ids);
+
+        // A new accepted actual fit render is required even though the
+        // persisted run and selected photo did not change.
+        let (fresh_owner, fresh_receipt) = ready_paused_fit_owner(&mut h, selected, run);
+        assert_ne!(fresh_owner, old_owner);
+        assert_ne!(fresh_receipt, old_receipt);
+        assert!(!h.app.session.stage_display_presented(&old_owner, old_receipt));
+        assert!(h.app.session.cull_seen_decision(selected));
+        assert!(ids.iter().all(|id| *id == selected || !h.app.session.cull_seen_decision(*id)));
+        for id in &ids {
+            assert!(h.app.session.cull_picture(*id, 2048).is_none());
+        }
+        no_marks(&h, &ids);
+        no_reads(&mut h, &ids);
+        key(&mut h, "P");
+        assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(selected).unwrap().flag == Flag::Pick));
+        for id in &ids {
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            assert_eq!(p.flag, if *id == selected { Flag::Pick } else { Flag::None });
+            assert_eq!((p.rating, p.label, p.deleted), (0, None, false));
+        }
+        no_reads(&mut h, &ids);
+        h.app.session.close_library().unwrap();
+    }
+}

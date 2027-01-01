@@ -51,7 +51,8 @@ pub(crate) fn default_key(id: &str) -> Option<&'static str> {
 fn toggle(app: &mut LightcraftApp, id: &str) -> bool {
     match id {
         "cullView.zoom" => {
-            app.cull_view.zoom = !app.cull_view.zoom;
+            let zoom = !app.cull_view.zoom;
+            super::set_stage_zoom(app, zoom);
             if app.cull_view.mode == Mode::AB {
                 super::ab::retire(app);
             }

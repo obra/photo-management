@@ -52,7 +52,15 @@ fn quality_required(s: &Session, p: &Value, command: &str) -> Result<bool> {
 }
 fn require_picture(s: &Session, p: &Value, id: u64, command: &str) -> Result<bool> {
     let required = quality_required(s, p, command)?;
-    if required && !s.cull_seen_decision(PhotoId(id)) {
+    // Comparison and Board may only use ordinary survey presentation.
+    // A Stage-only display can qualify the currently owned individual/Keep
+    // gesture, never a different view's decision.
+    let seen = if command == "cull.keep" || command.starts_with("cull.board") {
+        s.cull_seen_stamp(PhotoId(id)).is_some()
+    } else {
+        s.cull_seen_decision(PhotoId(id))
+    };
+    if required && !seen {
         return Err(bad(command, "the frame has not been presented at decision quality"));
     }
     Ok(required)
@@ -773,7 +781,7 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
             .into_iter()
             .flat_map(|b| b.rows())
             .flat_map(|r| r.frames.iter().copied())
-            .filter(|id| s.cull_seen_decision(PhotoId(*id)))
+            .filter(|id| s.cull_seen_stamp(PhotoId(*id)).is_some())
             .collect()
     } else {
         Default::default()
