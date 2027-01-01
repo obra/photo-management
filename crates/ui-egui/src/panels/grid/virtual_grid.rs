@@ -1468,6 +1468,61 @@ mod tests {
         assert_eq!(review_marks(&f.h), marks);
     }
 
+    type ExpansionPointerPass = (u64, usize, [bool; 5]);
+
+    fn observe_expansion_pointer_frames(h: &Headless, first: u64, aggregate: bool) -> Arc<std::sync::Mutex<Vec<ExpansionPointerPass>>> {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let witness = observed.clone();
+        h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+        h.view.ctx.on_begin_pass(
+            "expanded member later secondary press or release",
+            Arc::new(move |ui| {
+                let ctx = ui.ctx();
+                let frame = ctx.cumulative_frame_nr();
+                if ctx.viewport_id() != egui::ViewportId::ROOT || !(frame == first || (aggregate && frame == first + 1)) {
+                    return;
+                }
+                let pass = ctx.current_pass_index();
+                let bits = ui.input(|i| {
+                    [
+                        i.pointer.any_pressed(),
+                        i.pointer.button_pressed(egui::PointerButton::Secondary),
+                        i.pointer.any_released(),
+                        i.pointer.button_released(egui::PointerButton::Secondary),
+                        i.pointer.any_down(),
+                    ]
+                });
+                witness.lock().unwrap().push((frame, pass, bits));
+                if pass == 0 {
+                    ctx.request_discard("actual later pointer input on first discarded pass");
+                }
+            }),
+        );
+        observed
+    }
+
+    fn assert_expansion_pointer_host(
+        h: &mut Headless,
+        observed: &std::sync::Mutex<Vec<ExpansionPointerPass>>,
+        frame: u64,
+        pressed: bool,
+        released: bool,
+        held: bool,
+    ) {
+        assert_eq!(h.view.ctx.cumulative_frame_nr(), frame);
+        h.step();
+        assert_eq!(h.view.ctx.cumulative_frame_nr(), frame + 1, "one later host frame completed");
+        let passes: Vec<_> = observed.lock().unwrap().iter().filter(|(found, _, _)| *found == frame).copied().collect();
+        assert!(passes.len() >= 2, "genuine input-owning pass and its discarded retry must both execute: {passes:?}");
+        assert_eq!(passes[0], (frame, 0, [pressed, pressed, released, released, held]), "actual first-pass Secondary and any-button input");
+        assert_eq!(passes[1].1, 1, "the next observation is the same host's retry");
+        for &(_, _, bits) in &passes[1..] {
+            assert_eq!(bits, [false, false, false, false, held], "retry must not replay pointer events or the carried release");
+        }
+        assert_eq!(h.view.ctx.input(|i| i.pointer.any_down()), held, "actual final held state");
+        assert_eq!(crate::contact_sheet::pending_expanded_member_for_test(&h.app), None, "later competing input consumes the exact pending reveal");
+    }
+
     #[test]
     fn expanded_member_later_release_or_aggregate_press_release_yields_viewport() {
         for aggregate in [false, true] {
@@ -1475,6 +1530,12 @@ mod tests {
             let mut f = own_stack_expansion_fixture(tag, false);
             let selection = f.h.app.session.selection.clone();
             let marks = review_marks(&f.h);
+            let preserve = |f: &OwnStackExpansionFixture| {
+                assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
+                assert!(!review_grid_contains(&f.h, f.active));
+                assert_eq!(f.h.app.session.selection, selection);
+                assert_eq!(review_marks(&f.h), marks);
+            };
             queue_expanded_member_from_top(&mut f);
             // An outside held input is deliberately harmless to the catalog,
             // but the conservative viewport guard still respects it.
@@ -1485,48 +1546,31 @@ mod tests {
                 f.h.events.extend([egui::Event::PointerMoved(p), pointer(true)]);
             }
             f.h.step(); // construction frame: no restore
-            assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
-            if !aggregate {
-                assert!(f.h.view.ctx.input(|i| i.pointer.any_down()), "actual held press before release");
-            }
-            // A host frame may have multiple layout passes. egui takes
-            // raw events on the first pass and clears pointer_events on
-            // each retry, so the final ctx input need not retain the release.
-            // Observe the actual input while this one later host step owns it.
+            preserve(&f);
+            assert_eq!(crate::contact_sheet::pending_expanded_member_for_test(&f.h.app), Some(f.active), "the same exact reveal remains pending");
+            assert_eq!(f.h.view.ctx.input(|i| i.pointer.any_down()), !aggregate, "actual held press only in release-only construction");
+
+            // The host really supplies the aggregate pair in one RawInput.
+            // Craft's H0 hook ends that input at the first press and carries
+            // the release into the next host frame, never a discard retry.
             let later_frame = f.h.view.ctx.cumulative_frame_nr();
-            let observed = Arc::new(std::sync::Mutex::new(None));
-            let witness = observed.clone();
-            f.h.view.ctx.on_begin_pass(
-                "expanded member later secondary release",
-                Arc::new(move |ui| {
-                    if ui.ctx().viewport_id() == egui::ViewportId::ROOT && ui.ctx().cumulative_frame_nr() == later_frame {
-                        ui.input(|i| {
-                            if i.pointer.any_released() && i.pointer.button_released(egui::PointerButton::Secondary) && !i.pointer.any_down() {
-                                *witness.lock().unwrap() =
-                                    Some((later_frame, i.pointer.any_pressed(), i.pointer.button_pressed(egui::PointerButton::Secondary)));
-                            }
-                        });
-                    }
-                }),
-            );
+            let observed = observe_expansion_pointer_frames(&f.h, later_frame, aggregate);
             f.h.events.push(egui::Event::PointerMoved(p));
             if aggregate {
                 f.h.events.push(pointer(true));
             }
             f.h.events.push(pointer(false));
-            f.h.step();
-            assert_eq!(f.h.view.ctx.cumulative_frame_nr(), later_frame + 1, "one later host frame completed");
-            assert_eq!(
-                *observed.lock().unwrap(),
-                Some((later_frame, aggregate, aggregate)),
-                "actual later Secondary release with aggregate press only in the aggregate case"
-            );
-            assert!(!f.h.view.ctx.input(|i| i.pointer.any_down()), "real release cleared the held pointer");
+            assert_expansion_pointer_host(&mut f.h, &observed, later_frame, aggregate, !aggregate, aggregate);
+            preserve(&f);
+            if aggregate {
+                // No test-injected release: only the framework's carried
+                // input may clear the actual held button on this host frame.
+                assert!(f.h.events.is_empty());
+                assert_expansion_pointer_host(&mut f.h, &observed, later_frame + 1, false, true, false);
+                preserve(&f);
+            }
             settle_ordinary_expansion_grid(&mut f.h);
-            assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
-            assert!(!review_grid_contains(&f.h, f.active));
-            assert_eq!(f.h.app.session.selection, selection);
-            assert_eq!(review_marks(&f.h), marks);
+            preserve(&f);
         }
     }
 

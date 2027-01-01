@@ -487,6 +487,16 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
     Restore::Deferred
 }
 
+#[cfg(test)]
+pub(crate) fn pending_expanded_member_for_test(app: &LightcraftApp) -> Option<PhotoId> {
+    let pending = app.contact_sheet.pending.as_ref()?;
+    if matches!(pending.exact_destination.as_ref(), Some(ExactDestination::ExpandedMember { .. })) {
+        pending.anchor.map(|anchor| anchor.id)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn cancel_restore(app: &mut LightcraftApp) {
     app.contact_sheet.pending = None;
     if let Some(p) = &mut app.contact_sheet.pass {
