@@ -1191,22 +1191,27 @@ mod tests {
     #[test]
     fn ordinary_own_manual_badge_expansion_keeps_already_visible_selected_card_in_place() {
         let mut f = own_stack_expansion_fixture("own-manual-member-already-visible", false);
-        // A second manual group begins in the first row. At smaller density,
-        // its fourth physical card fits in the second row at retained scroll 0,
-        // yet a top-align request would still move this longer contact sheet.
+        // Leave a complete ordinary row before the second manual group.
+        // At the explicit warm density below, its fourth member should fit
+        // away from the top at scroll 0, whereas top alignment would move it.
         let ids = f.h.app.session.visible_cloned();
-        let group = &ids[..4];
+        let group = &ids[4..8];
         let lead = group[0];
         let active = group[3];
         f.h.app.run("stack.group", json!({"ids":group,"top":lead,"collapsed":true})).unwrap();
         let stack = f.h.app.session.catalog.stack_of(lead).unwrap().id;
-        f.h.app.run("stack.toggle", json!({"ids":[lead],"collapsed":false})).unwrap();
+        // Explicit collapse intentionally moves a hidden active member to
+        // its representative. Select the exact catalog member only after
+        // all organization, leaving the group genuinely collapsed.
+        assert_eq!(f.h.app.session.stack_collapsed(stack), Some(true));
+        assert!(!f.h.app.session.visible_cloned().contains(&active));
         f.h.app.run("library.select", json!({"ids":[active],"active":active})).unwrap();
-        f.h.app.run("stack.toggle", json!({"ids":[lead],"collapsed":true})).unwrap();
         assert_eq!(f.h.app.session.selection.active, Some(active));
         f.h.app.ui.thumb_size = 160.0;
         settle_ordinary_expansion_grid(&mut f.h);
         scroll_expansion_grid_to_top(&mut f.h);
+        assert_eq!(f.h.app.session.selection.active, Some(active));
+        assert_eq!(f.h.app.session.stack_collapsed(stack), Some(true));
         assert!(full_expansion_card_visible(&f.h, lead));
         assert!(cell(&f.h, active).is_none());
         let before = f.h.app.grid_scroll.unwrap();
@@ -1484,16 +1489,39 @@ mod tests {
             if !aggregate {
                 assert!(f.h.view.ctx.input(|i| i.pointer.any_down()), "actual held press before release");
             }
+            // A host frame may have multiple layout passes. egui takes
+            // raw events on the first pass and clears pointer_events on
+            // each retry, so the final ctx input need not retain the release.
+            // Observe the actual input while this one later host step owns it.
+            let later_frame = f.h.view.ctx.cumulative_frame_nr();
+            let observed = Arc::new(std::sync::Mutex::new(None));
+            let witness = observed.clone();
+            f.h.view.ctx.on_begin_pass(
+                "expanded member later secondary release",
+                Arc::new(move |ui| {
+                    if ui.ctx().viewport_id() == egui::ViewportId::ROOT && ui.ctx().cumulative_frame_nr() == later_frame {
+                        ui.input(|i| {
+                            if i.pointer.any_released() && i.pointer.button_released(egui::PointerButton::Secondary) && !i.pointer.any_down() {
+                                *witness.lock().unwrap() =
+                                    Some((later_frame, i.pointer.any_pressed(), i.pointer.button_pressed(egui::PointerButton::Secondary)));
+                            }
+                        });
+                    }
+                }),
+            );
             f.h.events.push(egui::Event::PointerMoved(p));
             if aggregate {
                 f.h.events.push(pointer(true));
             }
             f.h.events.push(pointer(false));
             f.h.step();
-            assert!(f.h.view.ctx.input(|i| i.pointer.any_released() && !i.pointer.any_down()), "later release is a real input witness");
-            if aggregate {
-                assert!(f.h.view.ctx.input(|i| i.pointer.any_pressed()), "aggregate press and release in one frame");
-            }
+            assert_eq!(f.h.view.ctx.cumulative_frame_nr(), later_frame + 1, "one later host frame completed");
+            assert_eq!(
+                *observed.lock().unwrap(),
+                Some((later_frame, aggregate, aggregate)),
+                "actual later Secondary release with aggregate press only in the aggregate case"
+            );
+            assert!(!f.h.view.ctx.input(|i| i.pointer.any_down()), "real release cleared the held pointer");
             settle_ordinary_expansion_grid(&mut f.h);
             assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
             assert!(!review_grid_contains(&f.h, f.active));

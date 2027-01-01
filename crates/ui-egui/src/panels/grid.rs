@@ -429,6 +429,18 @@ fn restore_contact_sheet(
     }
 }
 
+/// Resolve only the exact expanded member in this ordinary layout; an
+/// unavailable cell releases the one-use destination to normal follow.
+fn expanded_member_cell(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], restore: &mut crate::contact_sheet::Restore) -> Option<Rect> {
+    let crate::contact_sheet::Restore::ExpandedAnchor(anchor) = &*restore else { return None };
+    let cell = (ids.get(anchor.rank) == Some(&anchor.id)).then(|| cells.get(anchor.rank).copied()).flatten();
+    if cell.is_none() {
+        crate::contact_sheet::anchor_unavailable(app);
+        *restore = crate::contact_sheet::Restore::None;
+    }
+    cell
+}
+
 /// Only the live ordinary ScrollArea's exact viewport and inherited clip
 /// can attest that an expanded member already fits. Do not shift a fully
 /// visible card; otherwise move only as far as needed (top-align too tall).
@@ -705,16 +717,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
     let limit = (total_h - scroll_rect.height()).max(0.0);
     let mut restore = crate::contact_sheet::restore_grid(app, ui, generation, &ids, wheel != egui::Vec2::ZERO || !pages.is_empty());
-    let expanded_cell = if let crate::contact_sheet::Restore::ExpandedAnchor(anchor) = &restore {
-        let cell = (ids.get(anchor.rank) == Some(&anchor.id)).then(|| lay.cells.get(anchor.rank).copied()).flatten();
-        if cell.is_none() {
-            crate::contact_sheet::anchor_unavailable(app);
-            restore = crate::contact_sheet::Restore::None;
-        }
-        cell
-    } else {
-        None
-    };
+    let expanded_cell = expanded_member_cell(app, &ids, &lay.cells, &mut restore);
     let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, restore);
     let returned = restore_offset.is_some() || user_won;
     // A small grid's column count can change while the numeric scroll offset

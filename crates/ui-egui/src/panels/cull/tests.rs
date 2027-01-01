@@ -1978,10 +1978,106 @@ fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
     }
 }
 
+struct CompactInferredDockBaseline {
+    target: super::Target,
+    stage: egui::Rect,
+    image: egui::Rect,
+    keep: egui::Rect,
+    siblings: Vec<egui::Rect>,
+}
+
+fn capture_compact_inferred_dock_baseline(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId]) -> CompactInferredDockBaseline {
+    use lightcraft_cull::stops::Why;
+    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.displayed_ready && h.app.session.cull_seen_decision(ids[1])));
+    assert!(h.settle(TIMEOUT));
+    let pre = super::snapshot(&h.app).unwrap();
+    assert_eq!(pre.why, Why::Burst);
+    assert_eq!(pre.target.photo, ids[1].0);
+    assert!(!pre.bracket && pre.frames.len() == 3);
+    let c = h.app.session.cull_run.as_ref().unwrap();
+    let plan = c.plan(&h.app.session.catalog).unwrap();
+    assert_eq!(plan.reject, vec![ids[0].0, ids[2].0]);
+    assert!(!plan.exposure_variation && !plan.exposure_protection_uncertain);
+    assert!(h.painted_text().iter().any(|t| t.contains("Keep + reject 2")));
+    assert!(!h.painted_text().iter().any(|t| t == "No bulk rejects"));
+    compact_notice_paint(h, "Inferred time group", true);
+    let stage = h.app.canvas_rect.expect("actual compact Stage");
+    let image = h.app.image_rect.expect("actual ready photograph");
+    let keep = dock_control_rect(h, "cull:keep");
+    let siblings: Vec<_> = ids.iter().map(|id| crate::control::widget_rect(&h.app, &format!("cull:frame:{}", id.0)).unwrap()).collect();
+    CompactInferredDockBaseline { target: pre.target, stage, image, keep, siblings }
+}
+
+fn split_ready_inferred_trio(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId]) {
+    // Existing exact structural action, not a new mark or bypass. Undo
+    // is the genuine Stage keyboard route, with real ready pixels again.
+    super::action(&mut h.app, "cull.splitStack", json!({"photo":ids[1]}));
+    assert!(h.step_until(TIMEOUT, |h| { h.app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().stops == 2) }));
+    assert!(h.settle(TIMEOUT));
+    let c = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(c.run().stops().frames(0), &[ids[0].0]);
+    assert_eq!(c.run().stops().frames(1), &[ids[1].0, ids[2].0]);
+}
+
+fn undo_ready_inferred_trio(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId], pre_target: super::Target) {
+    use lightcraft_cull::stops::Why;
+    key(h, "Backspace");
+    assert!(h.step_until(TIMEOUT, |h| {
+        h.app.cull_view.displayed_ready
+            && h.app.session.cull_seen_decision(ids[1])
+            && h.app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().stops == 1)
+    }));
+    assert!(h.settle(TIMEOUT));
+    let post = super::snapshot(&h.app).unwrap();
+    assert_eq!(post.target, pre_target);
+    assert_eq!(post.why, Why::Burst);
+    assert_eq!(post.frames.iter().map(|f| f.id).collect::<Vec<_>>(), ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    assert_undo_restored_protected_trio(h, ids);
+    assert!(!post.stack_updates_ready && crate::control::widget_hit(&h.app, "cull:refresh-stacks").is_none());
+    assert!(h.app.cull_view.armed.is_none() && !post.bracket);
+}
+
+fn assert_restored_inferred_dock_geometry(h: &Headless, ids: &[lightcraft_catalog::PhotoId], baseline: CompactInferredDockBaseline) {
+    let CompactInferredDockBaseline { stage, image, keep, siblings, .. } = baseline;
+    // The old full provenance stays visible. A new passive protection
+    // label occupies only spare existing left matte, never a new row
+    // in the dock or a change in the actual photographic sibling strip.
+    let (provenance, _) = compact_notice_paint(h, "Inferred time group", true);
+    let (ink, lines) = compact_notice_paint(h, "No bulk rejects", true);
+    assert_eq!(lines, 1);
+    assert!(ink.top() >= provenance.bottom() - 1.0);
+    assert!(ink.left() >= 0.0 && ink.top() >= stage.bottom() - 1.0 && ink.right() < siblings[0].left() && ink.bottom() < keep.top());
+    assert_eq!(h.app.canvas_rect.unwrap(), stage);
+    assert_eq!(h.app.image_rect.unwrap(), image);
+    for (id, before) in ids.iter().zip(siblings) {
+        assert_eq!(crate::control::widget_rect(&h.app, &format!("cull:frame:{}", id.0)).unwrap(), before);
+    }
+    let after = dock_control_rect(h, "cull:keep");
+    assert_eq!((after.left(), after.top(), after.height()), (keep.left(), keep.top(), keep.height()));
+    assert!(h.painted_text().iter().any(|t| t == "Keep" || t == "Keep  ↵"));
+    assert!(!h.painted_text().iter().any(|t| t.contains("Keep + reject")));
+    assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == "No bulk rejects").count(), 1);
+    access_text(h, "No bulk rejects. Exposure evidence uncertain; other decisions stay unchanged.");
+    let (_, keep_node) = access_node(h, "cull:keep");
+    assert!(keep_node.label().unwrap().contains("Exposure evidence uncertain; other decisions stay unchanged."));
+    assert!(keep_node.supports_action(egui::accesskit::Action::Click) && keep_node.supports_action(egui::accesskit::Action::Focus));
+}
+
+fn assert_narrow_restored_inferred_dock(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId]) {
+    // The narrow overfull photographic rail retains its existing scroll hint;
+    // an optional protection disclosure must not displace any real content.
+    h.size = egui::vec2(400.0, 700.0);
+    assert!(h.settle(TIMEOUT));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!h.painted_text().iter().any(|t| t == "No bulk rejects"));
+    access_text(h, "Exposure evidence uncertain; other decisions stay unchanged.");
+    assert_undo_restored_protected_trio(h, ids);
+}
+
 #[test]
 fn compact_restored_inferred_group_discloses_guard_without_more_dock_height() {
-    use lightcraft_cull::stops::Why;
-
     let (_lib, mut app, ids) = nearby_photos("cull-compact-undo-protection-disclosure", 3);
     app.ui.settings.gpu = false;
     let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
@@ -1998,85 +2094,19 @@ fn compact_restored_inferred_group_discloses_guard_without_more_dock_height() {
     h.app.run("view.cull", json!({"ids":ids})).unwrap();
     key(&mut h, "Enter");
     super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
-    assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.displayed_ready && h.app.session.cull_seen_decision(ids[1])));
-    assert!(h.settle(TIMEOUT));
-    let pre = super::snapshot(&h.app).unwrap();
-    assert_eq!(pre.why, Why::Burst);
-    assert_eq!(pre.target.photo, ids[1].0);
-    assert!(!pre.bracket && pre.frames.len() == 3);
-    let c = h.app.session.cull_run.as_ref().unwrap();
-    let plan = c.plan(&h.app.session.catalog).unwrap();
-    assert_eq!(plan.reject, vec![ids[0].0, ids[2].0]);
-    assert!(!plan.exposure_variation && !plan.exposure_protection_uncertain);
-    assert!(h.painted_text().iter().any(|t| t.contains("Keep + reject 2")));
-    assert!(!h.painted_text().iter().any(|t| t == "No bulk rejects"));
-    compact_notice_paint(&h, "Inferred time group", true);
-    let stage = h.app.canvas_rect.expect("actual compact Stage");
-    let image = h.app.image_rect.expect("actual ready photograph");
-    let keep = dock_control_rect(&h, "cull:keep");
-    let siblings: Vec<_> = ids.iter().map(|id| crate::control::widget_rect(&h.app, &format!("cull:frame:{}", id.0)).unwrap()).collect();
+    let baseline = capture_compact_inferred_dock_baseline(&mut h, &ids);
     let mark_undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
 
-    // Existing exact structural action, not a new mark or bypass. Undo
-    // is the genuine Stage keyboard route, with real ready pixels again.
-    super::action(&mut h.app, "cull.splitStack", json!({"photo":ids[1]}));
-    assert!(h.step_until(TIMEOUT, |h| { h.app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().stops == 2) }));
-    assert!(h.settle(TIMEOUT));
-    let c = h.app.session.cull_run.as_ref().unwrap();
-    assert_eq!(c.run().stops().frames(0), &[ids[0].0]);
-    assert_eq!(c.run().stops().frames(1), &[ids[1].0, ids[2].0]);
+    split_ready_inferred_trio(&mut h, &ids);
     assert_eq!(physical(&h), marks);
-    key(&mut h, "Backspace");
-    assert!(h.step_until(TIMEOUT, |h| {
-        h.app.cull_view.displayed_ready
-            && h.app.session.cull_seen_decision(ids[1])
-            && h.app.session.cull_run.as_ref().is_some_and(|run| run.run().counts().stops == 1)
-    }));
-    assert!(h.settle(TIMEOUT));
-    let post = super::snapshot(&h.app).unwrap();
-    assert_eq!(post.target, pre.target);
-    assert_eq!(post.why, Why::Burst);
-    assert_eq!(post.frames.iter().map(|f| f.id).collect::<Vec<_>>(), ids.iter().map(|id| id.0).collect::<Vec<_>>());
-    assert_undo_restored_protected_trio(&h, &ids);
-    assert!(!post.stack_updates_ready && crate::control::widget_hit(&h.app, "cull:refresh-stacks").is_none());
-    assert!(h.app.cull_view.armed.is_none() && !post.bracket);
+    undo_ready_inferred_trio(&mut h, &ids, baseline.target);
     assert_eq!(physical(&h), marks);
     assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), mark_undo);
 
-    // The old full provenance stays visible. A new passive protection
-    // label occupies only spare existing left matte, never a new row
-    // in the dock or a change in the actual photographic sibling strip.
-    let (provenance, _) = compact_notice_paint(&h, "Inferred time group", true);
-    let (ink, lines) = compact_notice_paint(&h, "No bulk rejects", true);
-    assert_eq!(lines, 1);
-    assert!(ink.top() >= provenance.bottom() - 1.0);
-    assert!(ink.left() >= 0.0 && ink.top() >= stage.bottom() - 1.0 && ink.right() < siblings[0].left() && ink.bottom() < keep.top());
-    assert_eq!(h.app.canvas_rect.unwrap(), stage);
-    assert_eq!(h.app.image_rect.unwrap(), image);
-    for (id, before) in ids.iter().zip(siblings) {
-        assert_eq!(crate::control::widget_rect(&h.app, &format!("cull:frame:{}", id.0)).unwrap(), before);
-    }
-    let after = dock_control_rect(&h, "cull:keep");
-    assert_eq!((after.left(), after.top(), after.height()), (keep.left(), keep.top(), keep.height()));
-    assert!(h.painted_text().iter().any(|t| t == "Keep" || t == "Keep  ↵"));
-    assert!(!h.painted_text().iter().any(|t| t.contains("Keep + reject")));
-    assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == "No bulk rejects").count(), 1);
-    access_text(&h, "No bulk rejects. Exposure evidence uncertain; other decisions stay unchanged.");
-    let (_, keep_node) = access_node(&h, "cull:keep");
-    assert!(keep_node.label().unwrap().contains("Exposure evidence uncertain; other decisions stay unchanged."));
-    assert!(keep_node.supports_action(egui::accesskit::Action::Click) && keep_node.supports_action(egui::accesskit::Action::Focus));
+    assert_restored_inferred_dock_geometry(&h, &ids, baseline);
     assert_eq!(physical(&h), marks);
 
-    // The narrow overfull photographic rail retains its existing scroll hint;
-    // an optional protection disclosure must not displace any real content.
-    h.size = egui::vec2(400.0, 700.0);
-    assert!(h.settle(TIMEOUT));
-    for _ in 0..4 {
-        h.step();
-    }
-    assert!(!h.painted_text().iter().any(|t| t == "No bulk rejects"));
-    access_text(&h, "Exposure evidence uncertain; other decisions stay unchanged.");
-    assert_undo_restored_protected_trio(&h, &ids);
+    assert_narrow_restored_inferred_dock(&mut h, &ids);
     assert_eq!(physical(&h), marks);
 }
 
