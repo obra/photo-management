@@ -412,6 +412,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     let before = s.before_step();
     let undo0 = s.undo.len();
     prepared.normal.revalidate_add(s);
+    let existing_marks = lightroom_catalog::marks_before_import(s, &prepared.data, &prepared.index);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
     // A file step that fails may have committed a partly applied step: the history then stays as the command left it.
@@ -434,6 +435,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
             missing_sources: &prepared.missing_sources,
             undo0,
         },
+        &existing_marks,
     ) {
         Ok(applied) => {
             s.step_kept(before);
@@ -684,7 +686,7 @@ mod tests {
         let prepared = prepared_for(&session, path, 5);
         commit_prepared(&mut session, prepared).unwrap();
         assert_eq!(session.catalog.photo(id).map(|photo| photo.develop.clone()), before);
-        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(5));
+        assert_eq!(session.catalog.photo(id).map(|photo| photo.rating), Some(4), "reimport keeps the existing rating independent of Develop");
         assert_eq!(session.undo.len(), 3);
     }
 

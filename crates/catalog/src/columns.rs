@@ -358,11 +358,26 @@ pub(crate) struct Row {
     pub(crate) body: u32,
     place: u32,
     pub(crate) facts: Facts,
+    /// None: ordinary in-place evidence; Some(0): unproven transfer; otherwise reciprocal peer.
+    pub(crate) transfer_peer: Option<PhotoId>,
 }
 
 impl Row {
     fn empty(id: PhotoId) -> Row {
-        Row { id, tags: 0, captured: 0, imported: 0, name: 0, folder: 0, gear: 0, keywords: 0, body: 0, place: 0, facts: Facts::NONE }
+        Row {
+            id,
+            tags: 0,
+            captured: 0,
+            imported: 0,
+            name: 0,
+            folder: 0,
+            gear: 0,
+            keywords: 0,
+            body: 0,
+            place: 0,
+            facts: Facts::NONE,
+            transfer_peer: None,
+        }
     }
 }
 
@@ -400,6 +415,7 @@ pub(crate) struct Chunk {
     pub(crate) stack: Vec<StackId>,
     /// The row of the photo it is paired with ([`tag::PAIRED`]): of a raw, the first of its companions.
     pub(crate) partner: Vec<u32>,
+    pub(crate) transfer_peer: Vec<Option<PhotoId>>,
     /// The texts a search looks through that are a photo's own, in lower case, one photo after the other: file name,
     /// title, caption, location and the people's names, with a [`SEP`] between them and one after the last.
     pub(crate) text: String,
@@ -425,6 +441,7 @@ impl Chunk {
             body: *self.body.get(i)?,
             place: *self.place.get(i)?,
             facts: self.facts.at(i)?,
+            transfer_peer: *self.transfer_peer.get(i)?,
         })
     }
 
@@ -440,6 +457,7 @@ impl Chunk {
         put(&mut self.body, i, row.body);
         put(&mut self.place, i, row.place);
         self.facts.set(i, row.facts);
+        put(&mut self.transfer_peer, i, row.transfer_peer);
     }
 
     /// Row `i` has these [`tag::PAIR`] tags, and the photo in row `partner` with it.
@@ -463,6 +481,7 @@ impl Chunk {
         self.body.push(row.body);
         self.place.push(row.place);
         self.facts.push(row.facts);
+        self.transfer_peer.push(row.transfer_peer);
         self.stack.push(NO_STACK);
         self.partner.push(0);
         self.ends.push(u32::try_from(self.text.len()).unwrap_or(u32::MAX));
@@ -647,8 +666,29 @@ impl Reader {
             body,
             place,
             facts: Facts::of(p),
+            transfer_peer: p
+                .transfer_exposure
+                .as_ref()
+                .map(
+                    |proof| {
+                        if matches!(&p.source, Source::File { path } if path == &proof.path) { proof.peer.unwrap_or(PhotoId(0)) } else { PhotoId(0) }
+                    },
+                )
+                .or_else(|| p.managed_copy.is_some().then_some(PhotoId(0))),
         }
     }
+}
+
+/// Check the same recorded-camera compatibility used by the live exposure index
+/// before the importer records positive reciprocal transfer evidence.
+pub fn transfer_pair_compatible(a: &Photo, b: &Photo) -> bool {
+    let mut cols = Columns::default();
+    let mut reader = Reader::default();
+    let mut text = String::new();
+    let a = reader.read(a, &mut cols.pools, &mut text);
+    text.clear();
+    let b = reader.read(b, &mut cols.pools, &mut text);
+    (a.tags & tag::RAW != 0 && b.tags & tag::PICTURE != 0 || b.tags & tag::RAW != 0 && a.tags & tag::PICTURE != 0) && cols.positive_agree(&a, &b)
 }
 
 /// The tags of the rating, flag, label and kind of `p`.
@@ -919,6 +959,7 @@ fn read_chunk(slots: &[(PhotoId, Option<&Photo>)], pools: &mut Pools, reader: &m
         facts: facts::Columns::with_capacity(n),
         stack: Vec::with_capacity(n),
         partner: Vec::with_capacity(n),
+        transfer_peer: Vec::with_capacity(n),
         text: String::with_capacity(n * 16),
         ends: Vec::with_capacity(n),
     };

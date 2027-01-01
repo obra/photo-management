@@ -418,6 +418,16 @@ pub struct ManagedCopyPublication {
     pub ctime: (i64, i64),
 }
 
+/// A transferred original is not entitled to pair merely because its new name matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferExposure {
+    /// The exact published destination associated with this evidence.
+    pub path: String,
+    /// The independently catalogued companion of this same source exposure. Both records must
+    /// name each other; an absent peer means this transferred original is unproven.
+    pub peer: Option<PhotoId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Photo {
     pub id: PhotoId,
@@ -486,6 +496,9 @@ pub struct Photo {
     /// have no proof; the ordinary file facts above never create one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_copy: Option<Box<ManagedCopyPublication>>,
+    /// Transfer-specific exposure evidence, persisted with the physical record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_exposure: Option<Box<TransferExposure>>,
     /// Hash of the file's size, head and tail (hex): who a photo added in place is until its whole file has been read
     /// ([`Photo::content_hash`]). Kept afterwards, so what was stored under it is still found. Never enough on its own
     /// to remove a file.
@@ -735,6 +748,15 @@ impl Photo {
         Some(self.history_cursor.map_or(last, |c| c.min(last)))
     }
 
+    /// A catalog file pointer or content replacement cannot prove that the original
+    /// published file is still its owner. Retire this authority permanently; a catalog
+    /// history inverse restores the pointer or metadata, not physical custody.
+    pub(crate) fn retire_transfer_peer(&mut self) {
+        if let Some(proof) = &mut self.transfer_exposure {
+            proof.peer = None;
+        }
+    }
+
     pub fn new(id: PhotoId, source: Source, file_name: &str, format: &str, width: u32, height: u32, imported: &str) -> Photo {
         Photo {
             id,
@@ -765,6 +787,7 @@ impl Photo {
             content_hash: None,
             modified: None,
             managed_copy: None,
+            transfer_exposure: None,
             quick_hash: None,
             ingest: None,
             stop_hint: StopHint::None,

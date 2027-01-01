@@ -1,5 +1,16 @@
 use super::*;
 use lightcraft_geom::CropGeometry;
+// These direct catalog-stage tests construct normal-file receipts rather than
+// running the real file step. Their imported IDs represent newly allocated
+// records. Real Session imports capture marks before that step instead.
+fn apply_prepared(s: &mut crate::Session, data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
+    let mut existing_marks = marks_before_import(s, &data, context.index);
+    for &id in &context.files.imported {
+        existing_marks.remove(&PhotoId(id));
+    }
+    super::apply_prepared(s, data, context, &existing_marks)
+}
+
 fn row(v: Value) -> Row {
     serde_json::from_value(v).unwrap()
 }

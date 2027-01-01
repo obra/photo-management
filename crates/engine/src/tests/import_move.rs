@@ -442,7 +442,7 @@ fn assert_copy_pair_groups(s: &mut Session, rows: &[CopyPairRecord; 4]) {
     let account = copy_pair_account(s);
     assert_eq!(account["photos"], 2, "same-source pairs were separated: {rows:?}");
     assert_eq!(account["companionsFolded"], 2);
-    for pair in rows.chunks_exact(2) {
+    for pair in rows.as_chunks::<2>().0 {
         let (raw, jpg) = (&pair[0], &pair[1]);
         assert_eq!(raw.path.parent(), jpg.path.parent());
         assert_eq!(raw.path.file_stem(), jpg.path.file_stem(), "paired destination suffix must be shared");
@@ -626,6 +626,22 @@ fn same_capture_pair_records(s: &Session, f: &CopyPairFixture, dest: &Path, ids:
     })
 }
 
+// Repeat each completed source-root receipt independently. Fixed four-element
+// arrays guarantee that partitioning into pairs leaves no remainder.
+fn same_capture_pair_assert_repeat(s: &mut Session, f: &CopyPairFixture, first: &[CopyPairRecord; 4], dest: &Path) {
+    for (source_pair, rows) in f.paths.as_chunks::<2>().0.iter().zip(first.as_chunks::<2>().0) {
+        let r = copy_pair_import(s, source_pair, dest);
+        assert_eq!(len(&r, "imported"), 0, "{r}");
+        assert_eq!(len(&r, "failed"), 0, "{r}");
+        assert_eq!(len(&r, "duplicates"), 2, "{r}");
+        for (path, row) in source_pair.iter().zip(rows) {
+            let d = r["duplicates"].as_array().unwrap().iter().find(|d| d["path"] == path.to_str().unwrap()).unwrap();
+            assert_eq!(d["existing"], row.id.0, "{d}");
+            assert_eq!(d["reason"], "content", "{d}");
+        }
+    }
+}
+
 #[test]
 fn flat_copy_sequential_same_capture_metadata_never_folds_across_source_receipts() {
     use lightcraft_catalog::{MediaKind, PhotoId};
@@ -644,7 +660,7 @@ fn flat_copy_sequential_same_capture_metadata_never_folds_across_source_receipts
     let mut expected_inventory = copy_pair_inventory(&dest);
     let mut s = copy_pair_session(&lib);
     let mut ids = Vec::new();
-    for source_pair in f.paths.chunks_exact(2) {
+    for source_pair in f.paths.as_chunks::<2>().0 {
         // Separate completed receipts provide the source-root identity;
         // the catalog's current location and metadata cannot distinguish them.
         let r = copy_pair_import(&mut s, source_pair, &dest);
@@ -674,17 +690,7 @@ fn flat_copy_sequential_same_capture_metadata_never_folds_across_source_receipts
     assert_eq!(copy_pair_inventory(&dest), expected_inventory);
     f.assert_source_paths_and_sizes();
     copy_pair_mark_separately(&mut s, &first);
-    for (source_pair, rows) in f.paths.chunks_exact(2).zip(first.chunks_exact(2)) {
-        let r = copy_pair_import(&mut s, source_pair, &dest);
-        assert_eq!(len(&r, "imported"), 0, "{r}");
-        assert_eq!(len(&r, "failed"), 0, "{r}");
-        assert_eq!(len(&r, "duplicates"), 2, "{r}");
-        for (path, row) in source_pair.iter().zip(rows) {
-            let d = r["duplicates"].as_array().unwrap().iter().find(|d| d["path"] == path.to_str().unwrap()).unwrap();
-            assert_eq!(d["existing"], row.id.0, "{d}");
-            assert_eq!(d["reason"], "content", "{d}");
-        }
-    }
+    same_capture_pair_assert_repeat(&mut s, &f, &first, &dest);
     copy_pair_blocked_destination(&mut s, &f.base);
     assert_eq!(same_capture_pair_records(&s, &f, &dest, ids), first);
     copy_pair_assert_marks(&s, &first, true);
@@ -889,6 +895,310 @@ fn exercise_unpaired_copy_foreign_jpeg(same_folder: bool) {
 fn flat_copy_of_unpaired_raw_never_folds_with_independently_added_foreign_jpeg() {
     exercise_unpaired_copy_foreign_jpeg(false);
     exercise_unpaired_copy_foreign_jpeg(true);
+}
+
+/// A foreign JPEG that appears only after a lone Copy cannot gain source-family
+/// identity from a previously published RAW, even with identical metadata.
+fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
+    use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind, PhotoId};
+    let base = std::fs::canonicalize(temp_dir(if same_folder { "lone-copy-then-foreign-add" } else { "lone-copy-then-separate-add" })).unwrap();
+    let lib = base.join("library");
+    let source = base.join("source");
+    let dest = base.join("destination");
+    let foreign = if same_folder { dest.clone() } else { base.join("foreign") };
+    for dir in [&source, &dest, &foreign] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let raw = source.join("IMG_0001.DNG");
+    let (w, h) = SAME_PAIR_DIM;
+    let pixels = (0..w * h).map(|i| (512 + (i % w * 17 + i / w * 23 + 211 * 791 + (i % 2) * 1171) % 14000) as u16).collect();
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", pixels, None, copy_pair_metadata(SAME_PAIR_DATE))).unwrap();
+    let raw_size = std::fs::metadata(&raw).unwrap().len();
+    assert!(raw_size > 0 && raw_size < 1_000_000);
+    assert!(copy_pair_inventory(&dest).is_empty());
+    assert!(copy_pair_inventory(&foreign).is_empty());
+
+    let single_id = |r: &Value| {
+        assert_eq!(len(r, "imported"), 1, "{r}");
+        assert_eq!(len(r, "failed"), 0, "{r}");
+        assert_eq!(len(r, "duplicates"), 0, "{r}");
+        PhotoId(r["imported"][0].as_u64().unwrap())
+    };
+    let mark = |s: &mut Session, id: PhotoId, flag: &str, rating: u8, label: &str| {
+        s.execute("photo.flag", &json!({"id":id.0,"flag":flag})).unwrap();
+        s.execute("photo.rate", &json!({"id":id.0,"rating":rating})).unwrap();
+        s.execute("photo.label", &json!({"ids":[id.0],"label":label})).unwrap();
+    };
+    let assert_raw_mark = |s: &Session, id: PhotoId| {
+        let p = s.catalog.photo(id).unwrap();
+        let green = s.catalog.label_from_name("Green");
+        assert!(green.is_some());
+        assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Pick, 5, green, false));
+    };
+    let mut s = copy_pair_session(&lib);
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
+    let copied = copy_pair_import(&mut s, std::slice::from_ref(&raw), &dest);
+    let raw_id = single_id(&copied);
+    let p = s.catalog.photo(raw_id).unwrap();
+    assert_eq!(s.catalog.len(), 1);
+    assert_eq!(p.kind, MediaKind::Raw);
+    assert_eq!(p.captured.as_deref(), Some(SAME_PAIR_DATE));
+    assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+    assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+    assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
+    assert_eq!(p.file_size, raw_size);
+    let copied_path = PathBuf::from(p.library_file().unwrap());
+    assert_eq!(copied_path.parent(), Some(dest.as_path()));
+    let copied_name = copied_path.file_name().unwrap().to_str().unwrap().to_string();
+    // Name the later foreign JPEG after the actual published RAW stem, not
+    // after a predicted allocator choice. Even renaming every Copy cannot
+    // prevent this separately created file from being admitted later.
+    let jpg = foreign.join(&copied_name).with_extension("JPG");
+    let jpg_name = jpg.file_name().unwrap().to_str().unwrap().to_string();
+    let account = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(account["originalFiles"], 1);
+    assert_eq!(account["photos"], 1);
+    assert_eq!(account["companionsFolded"], 0);
+    mark(&mut s, raw_id, "pick", 5, "green");
+    assert_raw_mark(&s, raw_id);
+    let dest_before = copy_pair_inventory(&dest);
+    assert_eq!(dest_before, [(copied_name, raw_size)]);
+    assert!(!jpg.exists());
+    s.close_library().unwrap();
+    drop(s);
+
+    // A different authoring/publication occurs only after the original Copy
+    // has finished and its catalog owner has been closed. No allocator at
+    // Copy time could have seen this later file.
+    assert!(!jpg.exists());
+    write_copy_pair_jpeg(&jpg, SAME_PAIR_DIM, 39, SAME_PAIR_DATE);
+    let jpg_size = std::fs::metadata(&jpg).unwrap().len();
+    assert!(jpg_size > 0 && raw_size + jpg_size < 1_000_000);
+    let mut expected = dest_before;
+    if same_folder {
+        expected.push((jpg_name.clone(), jpg_size));
+    }
+    expected.sort();
+    assert_eq!(copy_pair_inventory(&dest), expected);
+    let mut s = copy_pair_session(&lib);
+    assert_eq!(s.catalog.len(), 1);
+    assert_raw_mark(&s, raw_id);
+    let p = s.catalog.photo(raw_id).unwrap();
+    assert_eq!(Path::new(p.library_file().unwrap()), copied_path);
+    let before_add = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(before_add["originalFiles"], 1);
+    assert_eq!(before_add["photos"], 1);
+    assert_eq!(before_add["companionsFolded"], 0);
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
+    let added = s.execute("library.import", &json!({"paths":[&jpg],"mode":"add"})).unwrap();
+    let jpg_id = single_id(&added);
+    assert_ne!(jpg_id, raw_id);
+    let ids = [jpg_id, raw_id];
+    let records = |s: &Session| {
+        assert_eq!(s.catalog.len(), 2);
+        let rows: [CopyPairRecord; 2] = std::array::from_fn(|i| {
+            let p = s.catalog.photo(ids[i]).unwrap();
+            assert_eq!(p.kind, if i == 0 { MediaKind::Image } else { MediaKind::Raw });
+            assert_eq!(p.format, if i == 0 { "JPEG" } else { "DNG" });
+            assert_eq!(p.captured.as_deref(), Some(SAME_PAIR_DATE));
+            assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+            assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+            assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
+            assert_eq!(p.file_size, [jpg_size, raw_size][i]);
+            assert!(!p.deleted && p.copy_of.is_none());
+            let path = PathBuf::from(p.library_file().unwrap());
+            assert_eq!(path.parent(), Some(if i == 0 { foreign.as_path() } else { dest.as_path() }));
+            assert_eq!(p.file_name, path.file_name().unwrap().to_str().unwrap());
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            assert!(m.is_file());
+            assert_eq!(m.len(), p.file_size);
+            CopyPairRecord { id: p.id, path }
+        });
+        assert_eq!(rows[0].path, jpg);
+        assert_ne!(rows[0].path, rows[1].path);
+        rows
+    };
+    let account = |s: &mut Session| {
+        let a = s.execute("library.account", &json!({})).unwrap();
+        assert_eq!(a["originalFiles"], 2);
+        assert_eq!(a["hiddenByFilters"], 0);
+        assert_eq!(a["photos"].as_u64().unwrap() + a["companionsFolded"].as_u64().unwrap(), 2);
+        a
+    };
+    let assert_marks = |s: &Session| {
+        assert_raw_mark(s, raw_id);
+        let p = s.catalog.photo(jpg_id).unwrap();
+        let red = s.catalog.label_from_name("Red");
+        assert!(red.is_some());
+        assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Reject, 1, red, false));
+    };
+    let first = records(&s);
+    assert_eq!(first[1].path, copied_path);
+    let before_mark = s.catalog.photo(jpg_id).unwrap();
+    assert_eq!((before_mark.flag, before_mark.rating, before_mark.label), (Flag::None, 0, None));
+    mark(&mut s, jpg_id, "reject", 1, "red");
+    assert_marks(&s);
+    s.execute("library.pairs", &json!({"on":true})).unwrap();
+    assert!(s.catalog.settings().pairs);
+    assert_marks(&s);
+    let warm = account(&mut s);
+    let warm_parents = ids.map(|id| s.catalog.companion_of(id));
+    let warm_members = ids.map(|id| s.catalog.companions(id).to_vec());
+    let assert_paths = || {
+        assert_eq!(copy_pair_inventory(&dest), expected);
+        assert_eq!(copy_pair_inventory(&source), [(String::from("IMG_0001.DNG"), raw_size)]);
+        assert_eq!(std::fs::symlink_metadata(&jpg).unwrap().len(), jpg_size);
+        assert!(std::fs::symlink_metadata(&jpg).unwrap().is_file());
+        if !same_folder {
+            assert_eq!(copy_pair_inventory(&foreign), [(jpg_name.clone(), jpg_size)]);
+        }
+    };
+    assert_paths();
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut cold = copy_pair_session(&lib);
+    assert!(cold.catalog.settings().pairs);
+    assert_eq!(records(&cold), first);
+    assert_marks(&cold);
+    assert_paths();
+    let after = account(&mut cold);
+    let cold_parents = ids.map(|id| cold.catalog.companion_of(id));
+    let cold_members = ids.map(|id| cold.catalog.companions(id).to_vec());
+    for key in ["photos", "companionsFolded", "originalFiles", "picked", "rejected", "undecided"] {
+        assert_eq!(warm[key], after[key], "{key}");
+    }
+    assert_eq!(warm_parents, cold_parents);
+    assert_eq!(warm_members, cold_members);
+    eprintln!(
+        "lone Copy={raw_id:?} later foreign Add={jpg_id:?} same folder={same_folder}: parents={cold_parents:?}, members={cold_members:?}, account={after}"
+    );
+    // Late desired guard. The physically separate control must pass first.
+    // In the old same-folder lane the picked RAW acquires the rejected JPEG.
+    // No linked action is exercised on the wrong group.
+    assert_eq!(cold_parents, [None, None], "later unrelated Add must not become a prior Copy's companion; {first:?}");
+    assert!(cold_members.iter().all(Vec::is_empty));
+    assert_eq!(after["photos"], 2);
+    assert_eq!(after["companionsFolded"], 0);
+    cold.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn later_foreign_jpeg_add_never_folds_with_previously_copied_lone_raw() {
+    exercise_later_foreign_add_after_lone_copy(false);
+    exercise_later_foreign_add_after_lone_copy(true);
+}
+
+/// Equal physical marks do not make unrelated import receipts a trusted
+/// exposure. A single linked rating must not silently reach the later JPEG.
+#[test]
+fn linked_rating_on_previously_copied_lone_raw_never_mutates_unrelated_later_jpeg() {
+    use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind, PhotoId};
+    let base = std::fs::canonicalize(temp_dir("linked-rate-lone-copy-later-foreign-add")).unwrap();
+    let lib = base.join("library");
+    let source = base.join("source");
+    let dest = base.join("destination");
+    for dir in [&source, &dest] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let raw = source.join("IMG_0001.DNG");
+    let (w, h) = SAME_PAIR_DIM;
+    let pixels = (0..w * h).map(|i| (512 + (i % w * 17 + i / w * 23 + 227 * 791 + (i % 2) * 1171) % 14000) as u16).collect();
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", pixels, None, copy_pair_metadata(SAME_PAIR_DATE))).unwrap();
+    let raw_size = std::fs::metadata(&raw).unwrap().len();
+    assert!(raw_size > 0 && raw_size < 1_000_000);
+    assert!(copy_pair_inventory(&dest).is_empty());
+    let single_id = |r: &Value| {
+        assert_eq!(len(r, "imported"), 1, "{r}");
+        assert_eq!(len(r, "failed"), 0, "{r}");
+        assert_eq!(len(r, "duplicates"), 0, "{r}");
+        PhotoId(r["imported"][0].as_u64().unwrap())
+    };
+    let mut s = copy_pair_session(&lib);
+    let r = copy_pair_import(&mut s, std::slice::from_ref(&raw), &dest);
+    let raw_id = single_id(&r);
+    let p = s.catalog.photo(raw_id).unwrap();
+    assert_eq!(s.catalog.len(), 1);
+    assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::None, 0, None, false));
+    assert_eq!(p.kind, MediaKind::Raw);
+    let raw_path = PathBuf::from(p.library_file().unwrap());
+    assert_eq!(raw_path.parent(), Some(dest.as_path()));
+    let raw_name = raw_path.file_name().unwrap().to_str().unwrap().to_string();
+    let jpg = raw_path.with_extension("JPG");
+    assert!(!jpg.exists());
+    assert_eq!(copy_pair_inventory(&dest), [(raw_name.clone(), raw_size)]);
+    s.close_library().unwrap();
+    drop(s);
+
+    // The unrelated authored JPEG comes into existence only after Copy and
+    // its owner have finished. Match the actual published stem, not a guess.
+    assert!(!jpg.exists());
+    write_copy_pair_jpeg(&jpg, SAME_PAIR_DIM, 41, SAME_PAIR_DATE);
+    let jpg_size = std::fs::metadata(&jpg).unwrap().len();
+    assert!(jpg_size > 0 && raw_size + jpg_size < 1_000_000);
+    let mut inventory = vec![(raw_name, raw_size), (jpg.file_name().unwrap().to_str().unwrap().to_string(), jpg_size)];
+    inventory.sort();
+    let mut s = copy_pair_session(&lib);
+    assert_eq!(s.catalog.len(), 1);
+    let r = s.execute("library.import", &json!({"paths":[&jpg],"mode":"add"})).unwrap();
+    let jpg_id = single_id(&r);
+    assert_ne!(raw_id, jpg_id);
+    let ids = [raw_id, jpg_id];
+    s.execute("library.pairs", &json!({"on":true})).unwrap();
+    let records = |s: &Session| {
+        assert_eq!(s.catalog.len(), 2);
+        for (i, id) in ids.iter().enumerate() {
+            let p = s.catalog.photo(*id).unwrap();
+            let path = [&raw_path, &jpg][i];
+            assert_eq!(p.kind, [MediaKind::Raw, MediaKind::Image][i]);
+            assert_eq!(p.format, ["DNG", "JPEG"][i]);
+            assert_eq!(p.captured.as_deref(), Some(SAME_PAIR_DATE));
+            assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+            assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+            assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
+            assert_eq!(p.file_size, [raw_size, jpg_size][i]);
+            assert_eq!(Path::new(p.library_file().unwrap()), path.as_path());
+            assert!(!p.deleted && p.copy_of.is_none());
+            let m = std::fs::symlink_metadata(path).unwrap();
+            assert!(m.is_file());
+            assert_eq!(m.len(), p.file_size);
+        }
+        assert_eq!(copy_pair_inventory(&source), [(String::from("IMG_0001.DNG"), raw_size)]);
+        assert_eq!(copy_pair_inventory(&dest), inventory);
+        ids.map(|id| {
+            let p = s.catalog.photo(id).unwrap();
+            (p.flag, p.rating, p.label, p.deleted)
+        })
+    };
+    let before = records(&s);
+    assert_eq!(before, [(Flag::None, 0, None, false); 2]);
+    s.close_library().unwrap();
+    drop(s);
+
+    // Fresh owner means the single rating is the only decision that could
+    // generate a new undo step. Single explicit RAW ID, not a complete pair.
+    let mut s = copy_pair_session(&lib);
+    assert!(s.catalog.settings().pairs);
+    assert_eq!(records(&s), before);
+    let parents = ids.map(|id| s.catalog.companion_of(id));
+    let rated = s.execute("photo.rate", &json!({"id":raw_id.0,"rating":3})).unwrap();
+    let after_rating = records(&s);
+    let undone = s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undone["undone"], "Set Rating");
+    assert_eq!(records(&s), before);
+    s.close_library().unwrap();
+    drop(s);
+    let mut cold = copy_pair_session(&lib);
+    assert!(cold.catalog.settings().pairs);
+    assert_eq!(records(&cold), before);
+    eprintln!("single rating RAW={raw_id:?}, later Add={jpg_id:?}, parents={parents:?}, result={rated}, actual marks={after_rating:?}");
+    // Deliberately after Undo and cold restoration. Old behavior changed two
+    // physical ratings; neither the group nor equal marks authorize the JPEG.
+    assert_eq!(rated["changed"], 1, "one explicit RAW rating must not expand to an independent receipt");
+    assert_eq!(after_rating, [(Flag::None, 3, None, false), before[1]]);
+    cold.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Copy verifies against the probe's content hash (issue #134): the hash, not a re-read of the

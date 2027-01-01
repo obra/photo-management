@@ -967,6 +967,38 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     Ok(report)
 }
 
+/// A proof is minted only from the two successful additions in this exact prepared
+/// batch, never a duplicate receipt or a candidate that was refused at commit.
+fn bind_transfer_pairs(ops: &mut [Op], candidates: &HashMap<String, String>, transferable: &HashMap<String, usize>) {
+    for (source, peer) in candidates {
+        if source >= peer || candidates.get(peer) != Some(source) {
+            continue;
+        }
+        let (Some(&a), Some(&b)) = (transferable.get(source), transferable.get(peer)) else { continue };
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        if a == b {
+            continue;
+        }
+        let (left, right) = ops.split_at_mut(b);
+        let (Some(Op::AddPhoto { photo: a }), Some(Op::AddPhoto { photo: b })) = (left.get_mut(a), right.first_mut()) else { continue };
+        if !lightcraft_catalog::transfer_pair_compatible(a, b) {
+            continue;
+        }
+        let (Some(a_proof), Some(b_proof)) = (&mut a.transfer_exposure, &mut b.transfer_exposure) else { continue };
+        let (a_path, b_path) = (Path::new(&a_proof.path), Path::new(&b_proof.path));
+        let same_stem = a_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .zip(b_path.file_stem().and_then(|stem| stem.to_str()))
+            .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase());
+        if a_path.parent() != b_path.parent() || !same_stem {
+            continue;
+        }
+        a_proof.peer = Some(b.id);
+        b_proof.peer = Some(a.id);
+    }
+}
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
 /// [`ImportCleanup::job`] after the last batch.
 pub fn commit_batch(
@@ -999,6 +1031,8 @@ pub fn commit_batch(
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
+    let mut transferable = HashMap::new();
+    let transfer_candidates = prepared.transfer_candidates;
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
@@ -1078,9 +1112,17 @@ pub fn commit_batch(
                 // A normal Copy already verified and published its own output. Only the original
                 // worker stamp can supply precise cleanup facts; Add/Move/legacy entries without
                 // that stamp remain unknown. Never infer a fresh mtime from an unqualified path.
+                // Record the transfer before platform-specific quarantine provenance takes ownership.
+                let transferred = path != stored;
+                let verified_candidate = transferred && transfer_candidates.contains_key(&path) && copy.is_some();
+                let transfer_exposure = transferred.then(|| Box::new(lightcraft_catalog::TransferExposure { path: stored.clone(), peer: None }));
                 // Linux is the only managed quarantine pilot platform.
                 #[cfg(target_os = "linux")]
                 let recorded_modified = copy.as_ref().and_then(|output| output.recorded_millis(&stored, info.file_size));
+                // Reuse the already-required Linux publication observation; do not probe again.
+                // This also permits an ordinary external destination, unlike managed quarantine proof.
+                #[cfg(target_os = "linux")]
+                let verified_candidate = verified_candidate && recorded_modified.is_some();
                 #[cfg(target_os = "linux")]
                 let managed_copy = if opts.mode == super::ImportMode::Copy {
                     copy.as_ref().and_then(|output| output.managed_publication(s, &stored, info.file_size))
@@ -1091,6 +1133,7 @@ pub fn commit_batch(
                 let _ = copy;
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
+                p.transfer_exposure = transfer_exposure;
                 p.file_size = info.file_size;
                 #[cfg(target_os = "linux")]
                 {
@@ -1176,10 +1219,14 @@ pub fn commit_batch(
                     // being forgotten
                     p.set_local_baseline();
                 }
+                if verified_candidate {
+                    transferable.insert(path, ops.len());
+                }
                 ops.push(Op::AddPhoto { photo: Box::new(p) });
             }
         }
     }
+    bind_transfer_pairs(&mut ops, &transfer_candidates, &transferable);
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {
         ops.insert(0, s.catalog.delete_photos_permanently_ops(&purge));

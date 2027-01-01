@@ -447,6 +447,11 @@ impl Manifest {
         Ok(m)
     }
 
+    /// The format of this selected point, for field admission.
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
     /// Refuse one of a newer version, named `what`: read as ours, it would lose what we don't know of.
     fn check_version(&self, what: &str) -> Result<()> {
         if readable(self.version) { Ok(()) } else { Err(newer(format!("{what} is catalog format v{}", self.version))) }

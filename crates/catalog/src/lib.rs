@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use album_photos::AlbumRun;
-pub use columns::{GearCounts, LibraryCounts};
+pub use columns::{GearCounts, LibraryCounts, transfer_pair_compatible};
 pub use dates::{DateRun, GroupBy};
 pub use folders::{FolderNode, FolderRecord};
 use index::file_path;
@@ -1390,11 +1390,12 @@ impl Catalog {
         }
         let marks = self.changes.marks;
         let before = self.revision;
-        let inv = match self.apply_inner(op) {
+        let mut revoke = self.transfer_revocations(&op);
+        let mut inv = match self.apply_inner(op) {
             Ok(inv) => inv,
             Err(cause) => {
                 let made = self.revision.saturating_add(1);
-                let left = std::mem::take(&mut self.changes.leftover);
+                let mut left = std::mem::take(&mut self.changes.leftover);
                 if left.is_empty() {
                     // (everything the failed op, or the rollback of a batch, noted was made for the revision it
                     // would have made)
@@ -1406,6 +1407,14 @@ impl Catalog {
                 // (a batch the rollback of which failed changed something and says not what: it makes a revision, so
                 // what is kept for the one before is dropped, and anything may have changed, as after an op of a
                 // wider reach)
+                // The whole partially applied forward op is journaled, so this
+                // conservative retirement repeats on replay. A fully reverted
+                // batch returned above without changing any transfer authority.
+                self.expand_transfer_revocations(&mut revoke);
+                self.retire_transfer_ids(&revoke);
+                for op in &mut left {
+                    strip_transfer_inverse(op, &revoke);
+                }
                 self.changes = Changes::from(made);
                 self.revision = made;
                 self.index.keywords_changed();
@@ -1413,6 +1422,14 @@ impl Catalog {
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
+        // Only at the successful outer transaction boundary. Inner inverse
+        // rollback must retain evidence, while user pointer/content Undo cannot
+        // prove that an original publication physically returned.
+        self.expand_transfer_revocations(&mut revoke);
+        self.retire_transfer_ids(&revoke);
+        if !revoke.is_empty() {
+            strip_transfer_inverse(&mut inv, &revoke);
+        }
         let decorated = receipt.is_some();
         if clear {
             self.last_cull_receipt = receipt.map(Box::new);
@@ -2201,6 +2218,91 @@ impl Catalog {
         changed
     }
 
+    /// Only a file-pointer/content operation can retire an existing positive
+    /// proof. Include its exact reciprocal counterpart, never name neighbors.
+    fn transfer_revocations(&self, op: &Op) -> Vec<PhotoId> {
+        let mut ids = Vec::new();
+        let mut pending = vec![op];
+        while let Some(op) = pending.pop() {
+            let id = match op {
+                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetContent { id, .. } => *id,
+                Op::Batch { ops } => {
+                    pending.extend(ops);
+                    continue;
+                }
+                _ => continue,
+            };
+            // Include the changed record itself even if it is added in the
+            // same batch; the after-state is retired as well.
+            ids.push(id);
+        }
+        self.expand_transfer_revocations(&mut ids);
+        ids
+    }
+
+    fn expand_transfer_revocations(&self, ids: &mut Vec<PhotoId>) {
+        let peers: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                let peer = self.photos.get(id)?.transfer_exposure.as_ref()?.peer?;
+                self.photos.get(&peer)?.transfer_exposure.as_ref().is_some_and(|proof| proof.peer == Some(*id)).then_some(peer)
+            })
+            .collect();
+        ids.extend(peers);
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
+    fn retire_transfer_ids(&mut self, ids: &[PhotoId]) {
+        let mut retired = false;
+        for id in ids {
+            if self.photos.get(id).is_some_and(|p| p.transfer_exposure.as_ref().is_some_and(|proof| proof.peer.is_some())) {
+                self.changes.now = Aspects::PRESENCE.with(Aspects::FILE);
+                if let Ok(p) = self.photo_mut(*id) {
+                    p.retire_transfer_peer();
+                    retired = true;
+                }
+            }
+        }
+        if retired {
+            match self.kept.settle(&self.photos) {
+                Some(paired) => {
+                    self.changes.now = Aspects::PRESENCE.with(Aspects::FILE);
+                    paired.into_iter().for_each(|id| self.note_touched(id));
+                }
+                None => self.changes.forget(self.revision.saturating_add(1)),
+            }
+        }
+    }
+
+    /// Loading a damaged or selected backup must not carry dangling or one-sided
+    /// transfer authority into a new library, where numeric PhotoIds can be reused.
+    /// This deliberately does not derive a replacement from names or metadata.
+    pub(crate) fn retire_invalid_transfer_pairs(&mut self, allow_positive: bool) -> usize {
+        let path_matches = |p: &Photo, proof: &TransferExposure| matches!(&p.source, Source::File { path } if path == &proof.path);
+        let invalid: Vec<PhotoId> = self
+            .photos
+            .values()
+            .filter_map(|p| {
+                let proof = p.transfer_exposure.as_ref()?;
+                let peer = proof.peer?;
+                let reciprocal = self.photos.get(&peer).is_some_and(|other| {
+                    other.transfer_exposure.as_ref().is_some_and(|other_proof| other_proof.peer == Some(p.id) && path_matches(other, other_proof))
+                });
+                (!allow_positive || p.id.0 == 0 || peer.0 == 0 || peer == p.id || !path_matches(p, proof) || !reciprocal).then_some(p.id)
+            })
+            .collect();
+        for id in &invalid {
+            if let Ok(p) = self.photo_mut(*id) {
+                p.retire_transfer_peer();
+            }
+        }
+        if !invalid.is_empty() {
+            self.kept = columns::Kept::default();
+        }
+        invalid.len()
+    }
+
     /// [`Self::repair`] of everything but the photos themselves.
     fn repair_tables(&mut self, changed: &mut Vec<String>) {
         for (id, a) in self.albums.iter_mut() {
@@ -2367,6 +2469,16 @@ impl Catalog {
         let mut s = serde_json::to_string(op).unwrap_or_default();
         s.push('\n');
         s
+    }
+}
+
+/// A batch may have removed a record after replacing its file. Do not let the
+/// returned AddPhoto inverse bring that retired publication back into authority.
+fn strip_transfer_inverse(op: &mut Op, revoked: &[PhotoId]) {
+    match op {
+        Op::AddPhoto { photo } if revoked.binary_search(&photo.id).is_ok() => photo.retire_transfer_peer(),
+        Op::Batch { ops } => ops.iter_mut().for_each(|op| strip_transfer_inverse(op, revoked)),
+        _ => {}
     }
 }
 

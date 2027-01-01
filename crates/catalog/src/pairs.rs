@@ -172,7 +172,7 @@ impl Columns {
         self.chunks.get(row as usize / ROWS)?.row(row as usize % ROWS)
     }
 
-    fn agree(&self, a: &Row, b: &Row) -> bool {
+    pub(crate) fn agree(&self, a: &Row, b: &Row) -> bool {
         let time = |r: &Row| if r.facts.bits & facts::bit::CLOCK_UNTRUSTED != 0 { 0 } else { r.captured };
         let (a_time, b_time) = (time(a), time(b));
         let precise = |r: &Row| r.facts.bits & facts::bit::KNOWN_SUBSECOND != 0;
@@ -181,6 +181,16 @@ impl Columns {
         // explicit .000 is evidence, not the same thing as missing subseconds.
         let fractions_agree = !precise(a) || !precise(b) || a_time == b_time;
         same_time(a_time, b_time) && fractions_agree && same_shape(a.facts.bits, b.facts.bits) && self.same_camera(a, b)
+    }
+
+    /// A managed transfer needs positive evidence, not merely an absence of contradiction
+    /// in the permissive legacy Add-in-place rule.
+    pub(crate) fn positive_agree(&self, a: &Row, b: &Row) -> bool {
+        let known =
+            |r: &Row| r.id.0 != 0 && r.captured > 1 && r.facts.bits & facts::bit::RECORDED_TIME != 0 && r.facts.bits >> facts::bit::SHAPE_AT != 0;
+        let serial = |r: &Row| self.pools.body.get(r.body).starts_with(facts::SERIAL);
+        let named = |r: &Row| columns::parts(self.pools.gear.get(r.gear)).next().is_some_and(|name| !name.trim().is_empty());
+        known(a) && known(b) && ((serial(a) && serial(b)) || (named(a) && named(b))) && self.agree(a, b)
     }
 
     fn same_camera(&self, a: &Row, b: &Row) -> bool {
@@ -236,9 +246,26 @@ impl Columns {
         let members: Vec<(u32, Row)> = rows.iter().filter_map(|row| Some((*row, self.row(*row)?))).collect();
         for state in [0, tag::LOCAL, tag::DELETED, tag::LOCAL | tag::DELETED] {
             let here = || members.iter().filter(move |(_, r)| r.tags & (tag::DELETED | tag::LOCAL) == state);
-            let mut raws = here().filter(|(_, r)| r.tags & tag::RAW != 0);
+            // Destination name is not source provenance. A transferred original may only
+            // join its explicit reciprocal peer under the usual recorded-camera guards.
+            for (raw, lead) in here().filter(|(_, r)| r.tags & tag::RAW != 0 && r.transfer_peer.is_some_and(|id| id.0 != 0)) {
+                let Some((picture, _)) = here().find(|(_, r)| {
+                    r.tags & tag::PICTURE != 0 && lead.transfer_peer == Some(r.id) && r.transfer_peer == Some(lead.id) && self.positive_agree(lead, r)
+                }) else {
+                    continue;
+                };
+                for f in &mut found {
+                    if f.row == *raw {
+                        (f.tags, f.partner) = (tag::PAIRED, *picture);
+                    } else if f.row == *picture {
+                        (f.tags, f.partner) = (tag::PAIR, *raw);
+                    }
+                }
+            }
+            let mut raws = here().filter(|(_, r)| r.tags & tag::RAW != 0 && r.transfer_peer.is_none());
             let (Some((raw, lead)), None) = (raws.next(), raws.next()) else { continue };
-            let with: Vec<u32> = here().filter(|(_, r)| r.tags & tag::PICTURE != 0 && self.agree(lead, r)).map(|(row, _)| *row).collect();
+            let with: Vec<u32> =
+                here().filter(|(_, r)| r.tags & tag::PICTURE != 0 && r.transfer_peer.is_none() && self.agree(lead, r)).map(|(row, _)| *row).collect();
             let Some(first) = with.first() else { continue };
             for f in &mut found {
                 if f.row == *raw {

@@ -1,8 +1,12 @@
 use super::batch::run_batch;
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
-use super::options::{DestinationMode, ExportFormat};
+use super::options::{DestinationMode, ExportFormat, Resize};
 use super::params::apple_photos_unsupported;
 use super::{ExportOptions, Metadata, OutputDepth};
+use crate::media::{DecodedSource, RenderJob, RenderResult, SourceLevel, SourceRef};
+use lightcraft_develop::DevelopSettings;
+use lightcraft_pipeline::SourceInfo;
+use lightcraft_raster::Rgb32f;
 
 /// One exported file.
 pub struct Exported {
@@ -26,7 +30,8 @@ pub struct Exported {
     pub limit_quality: Option<u8>,
 }
 
-/// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
+/// Nominal output size before a source is decoded (also used for the dialog and raw DNG
+/// sizing). A rendered export resolves decoded optical geometry before developing.
 pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
     let (w, h) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
     // whole pixels first: a crop's float noise (5999.999… for 6000) must not decide a half-pixel tie
@@ -63,9 +68,11 @@ pub struct PreparedExport {
 }
 
 struct RenderWork {
-    job: crate::media::RenderJob,
+    job: RenderJob,
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
-    hdr_job: Option<crate::media::RenderJob>,
+    hdr_job: Option<RenderJob>,
+    /// Potential decoded lens/automatic CA sizing, independent of the current session.
+    sizing: Option<CorrectedSizing>,
     meta: Option<Metadata>,
     opts: ExportOptions,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
@@ -81,10 +88,10 @@ impl RenderWork {
         file_name: String,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
-        let RenderWork { mut job, hdr_job, meta, opts, locations_unknown } = self;
+        let RenderWork { mut job, mut hdr_job, sizing, meta, opts, locations_unknown } = self;
         job.request.omit_deep_preview = hdr_job.is_none();
         let deep_only = job.request.deep_only();
-        let result = job.run_staged(before_develop);
+        let result = render_sized(job, sizing.as_ref(), hdr_job.as_mut(), before_develop);
         let r = result.rendered?;
         let gpu_fallback = result.gpu_fallback;
         let (width, height) = if deep_only {
@@ -114,6 +121,145 @@ impl RenderWork {
             })
         })
     }
+}
+
+/// A rendered export's possible corrected size and conservative reservation, detached
+/// from the catalog. Source resolution/optics authority is decided on the worker.
+struct CorrectedSizing {
+    native: (usize, usize),
+    raw: bool,
+    resize: Option<Resize>,
+    label: String,
+    reserved: usize,
+}
+
+fn may_change_decoded_geometry(s: &DevelopSettings) -> bool {
+    s.section_enabled("optics") && (s.optics.remove_ca || (s.optics.lens_profile && s.optics.profile_distortion > 0.0))
+}
+
+fn has_decoded_geometry(s: &DevelopSettings, info: &SourceInfo) -> bool {
+    s.optics.remove_ca
+        || (s.optics.lens_profile && s.optics.profile_distortion > 0.0 && info.lens.is_some_and(|lens| lens.warp.is_some() || lens.has_stages()))
+}
+
+/// A native-size hint is usable only if it bounds the accepted source and fits its
+/// aspect to within the rounding of a reduced decode.
+fn native_hint_fits(native: (usize, usize), src: &Rgb32f) -> bool {
+    if src.width == 0 || src.height == 0 || native.0 < src.width || native.1 < src.height {
+        return false;
+    }
+    let scale = src.width.max(src.height) as f64 / native.0.max(native.1) as f64;
+    let near = |n: usize, observed: usize| ((n as f64 * scale).round() as usize).abs_diff(observed) <= 1;
+    near(native.0, src.width) && near(native.1, src.height)
+}
+
+fn rounded_resize(size: (f64, f64), resize: Option<Resize>) -> (usize, usize) {
+    let (w, h) = (size.0.round().max(1.0), size.1.round().max(1.0));
+    resize.map_or((w as usize, h as usize), |r| r.apply(w, h))
+}
+
+impl CorrectedSizing {
+    fn candidate(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> Option<Self> {
+        (matches!(p.source, lightcraft_catalog::Source::File { .. }) && p.preview_only.is_none() && may_change_decoded_geometry(&p.develop)).then(
+            || Self {
+                native: (p.width as usize, p.height as usize),
+                raw: p.develops_raw(),
+                resize: o.resize,
+                label: p.file_name.clone(),
+                reserved: 0,
+            },
+        )
+    }
+
+    /// The unconstrained crop also bounds an ordinary expansion when a decoded profile
+    /// cancels manual distortion. Round source dimensions up, leave small box-rounding
+    /// slack, and reserve the maximum possible spot snapshot (one RGB float frame).
+    /// Do not decode or acquire a second permit if the actual size later exceeds this.
+    fn reserve(&mut self, job: &RenderJob, nominal: (usize, usize), ordinary: usize) -> usize {
+        let (w, h) = (self.native.0.max(1), self.native.1.max(1));
+        let (ow, oh) = if job.settings.orientation.swaps_axes() { (h, w) } else { (w, h) };
+        let (ow, oh) = (ow as f64, oh as f64);
+        let crop = job.settings.crop.geometry.bounded(ow, oh).rect_px(ow, oh);
+        let upper = rounded_resize((crop.width(), crop.height()), self.resize);
+        let slack = |(w, h): (usize, usize)| w.saturating_add(2).saturating_mul(h.saturating_add(2));
+        let out_px = slack(nominal).max(slack(upper));
+        let scale = job.level.max_edge().min(w.max(h)) as f64 / w.max(h) as f64;
+        let src_px = ((w as f64 * scale).ceil() as usize).saturating_mul((h as f64 * scale).ceil() as usize);
+        self.reserved = ordinary.max(corrected_weight(src_px, out_px, &job.settings));
+        self.reserved
+    }
+
+    fn resolve(
+        &self,
+        src: &Rgb32f,
+        decoded: &DecodedSource,
+        info: &SourceInfo,
+        s: &DevelopSettings,
+        level: SourceLevel,
+    ) -> Result<Option<(usize, usize)>, String> {
+        // Proxy or camera-JPEG fallback is not evidence of the original's geometry.
+        // The already established nominal fallback remains usable.
+        let Some(facts) = decoded.info.as_ref() else { return Ok(None) };
+        if decoded.from_proxy || decoded.reduced || (self.raw && !facts.raw) || !has_decoded_geometry(s, info) {
+            return Ok(None);
+        }
+        let native = if level == SourceLevel::Full && src.width > 0 && src.height > 0 {
+            (src.width, src.height)
+        } else {
+            facts
+                .native_size
+                .filter(|&size| native_hint_fits(size, src))
+                .or_else(|| native_hint_fits(self.native, src).then_some(self.native))
+                .ok_or_else(|| format!("{}: the corrected export has no compatible native dimensions; reread the original", self.label))?
+        };
+        let size = lightcraft_pipeline::native_export_size(src, info, s, native);
+        if !size.0.is_finite() || !size.1.is_finite() {
+            return Err(format!("{}: the corrected export footprint is not finite; reread the original", self.label));
+        }
+        let (nw, nh) = rounded_resize(size, None);
+        let out = rounded_resize(size, self.resize);
+        lightcraft_pipeline::check_output_size(out.0, out.1).map_err(|why| format!("{}: {why}", self.label))?;
+        let actual = corrected_weight(src.width.saturating_mul(src.height), out.0.saturating_mul(out.1), s);
+        if actual > self.reserved {
+            return Err(format!(
+                "{}: corrected export geometry needs more memory than reserved; choose a smaller size or reread the original",
+                self.label
+            ));
+        }
+        if let Some(why) = too_big_for_memory(out, nw.saturating_mul(nh), actual, crate::memory::total_ram()) {
+            return Err(format!("{}: {why}", self.label));
+        }
+        Ok(Some(out))
+    }
+}
+
+fn corrected_weight(src_px: usize, out_px: usize, settings: &DevelopSettings) -> usize {
+    let per_output = if settings.spots.is_empty() { 36 } else { 48 };
+    src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(per_output))
+}
+
+/// Use exactly the source accepted for SDR if a gain-map render also needs the
+/// newly resolved geometry. Unaffected jobs retain their existing path.
+fn render_sized(
+    job: RenderJob,
+    sizing: Option<&CorrectedSizing>,
+    mut hdr: Option<&mut RenderJob>,
+    before_develop: &mut dyn FnMut() -> Result<bool, String>,
+) -> RenderResult {
+    let Some(sizing) = sizing else { return job.run_staged(before_develop, None) };
+    let mut resolve = |src: &Rgb32f, decoded: &DecodedSource, info: &SourceInfo, settings: &DevelopSettings, level: SourceLevel| {
+        let size = sizing.resolve(src, decoded, info, settings, level)?;
+        if let Some((w, h)) = size
+            && let Some(hdr) = hdr.as_deref_mut()
+        {
+            hdr.request.max_w = w;
+            hdr.request.max_h = h;
+            hdr.request.exact_size = true;
+            hdr.source = SourceRef::Loaded(Box::new(decoded.clone()));
+        }
+        Ok(size)
+    };
+    job.run_staged(before_develop, Some(&mut resolve))
 }
 
 /// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
@@ -329,6 +475,7 @@ fn prepare_guarded(
         let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
+        let mut sizing = CorrectedSizing::candidate(p, o);
         let meta = export_metadata(p, &session.catalog, o);
         let mut opts = o.clone();
         if let Some(wm) = &mut opts.watermark {
@@ -339,7 +486,8 @@ fn prepare_guarded(
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
+        let ordinary = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
+        let weight = sizing.as_mut().map_or(ordinary, |size| size.reserve(&job, (w, h), ordinary));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
@@ -351,7 +499,7 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, sizing, meta, opts, locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -501,7 +649,7 @@ impl PreparedExport {
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
-        let RenderWork { job, opts, .. } = *work;
+        let RenderWork { job, sizing, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
@@ -514,7 +662,7 @@ impl PreparedExport {
                 .filter(|path| !path.is_empty())
                 .map(super::watermark::watermark_logo_checked)
                 .transpose()?;
-            let mut image = job.run().rendered?.image;
+            let mut image = render_sized(job, sizing.as_ref(), None, &mut || Ok(true)).rendered?.image;
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
             Ok(Some(image))
         })?
