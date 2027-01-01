@@ -2983,15 +2983,20 @@ fn legacy_exposure_ticket_rotates_on_repeated_refresh_even_with_old_zero_partiti
     lightcraft_catalog::safe_file::write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&*dir, false).unwrap();
-    assert_eq!(call(&mut s, "cull.state", json!({}))["active"], true);
+    let restored = call(&mut s, "cull.state", json!({}));
+    assert_eq!(restored["active"], true);
+    // The zero-epoch fixture now also invalidates the persisted clock scope.
+    // Refresh can clear current uncertainty, but it must retire its authority.
+    assert_eq!(restored["plan"]["clockProtection"], "uncertainScope");
     // Exact current measured evidence keeps protecting after each explicit
     // refresh; authority must still rotate within this same opening/epoch.
-    call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(call(&mut s, "cull.refreshStacks", json!({}))["plan"]["exposureVariation"], true);
     let first = call(&mut s, "cull.board", json!({"rows":2}));
     let old = first["legacyPresentationTicket"].clone();
     assert!(old.is_string());
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":ids[0].0,"legacyPresentationTicket":old}));
     call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":old}));
-    call(&mut s, "cull.refreshStacks", json!({}));
+    assert_eq!(call(&mut s, "cull.refreshStacks", json!({}))["plan"]["exposureVariation"], true);
     let second = call(&mut s, "cull.board", json!({"rows":2}));
     let fresh = second["legacyPresentationTicket"].clone();
     assert!(fresh.is_string());
@@ -2999,7 +3004,16 @@ fn legacy_exposure_ticket_rotates_on_repeated_refresh_even_with_old_zero_partiti
     assert!(s.execute("cull.boardSeen", &json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":old})).is_err());
     assert!(s.execute("cull.boardCommit", &json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":old})).is_err());
     call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":fresh}));
-    call(&mut s, "cull.boardCommit", json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":fresh}));
+    // A fresh seen receipt alone cannot invent an explicit keep choice.
+    let fresh_commit = json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":fresh});
+    forbid(&mut s, "cull.boardCommit", &fresh_commit);
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    call(&mut s, "cull.boardKeepOnly", json!({"photo":ids[0].0,"legacyPresentationTicket":fresh}));
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":fresh}));
+    // Once current choice and presentation exist, stale authority still fails.
+    forbid(&mut s, "cull.boardCommit", &json!({"rows":[{"stop":0,"keep":[ids[0].0]}],"legacyPresentationTicket":old}));
+    assert_eq!(ids.map(|id| flag(&s, id)), [Flag::None; 3]);
+    call(&mut s, "cull.boardCommit", fresh_commit);
     assert_eq!(ids.map(|id| flag(&s, id)), [Flag::Pick, Flag::None, Flag::None]);
     s.close_library().unwrap();
 }
