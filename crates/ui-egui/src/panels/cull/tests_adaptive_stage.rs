@@ -549,6 +549,447 @@ fn grouped_worktable_has_one_horizontal_six_frame_strip_and_distinct_group_navig
     }
 }
 
+/// Match the actual compact 1025×700 grouped Reads witness: four authored
+/// photographs, a three-frame manual group, valid rendered pixels, and a
+/// deterministic missing optional face detector. No user originals or model.
+fn compact_reads_fit_fixture(tag: &str, dimensions: [usize; 2]) -> (SyntheticLibrary, Headless, Vec<PhotoId>) {
+    let lib = SyntheticLibrary::with_dimensions(tag, 4, dimensions);
+    let mut app = lib.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    let models = lib.paths()[0].parent().unwrap().join("models");
+    let h = compact_reads_fit_host(app, &ids, models, &ids[1..2]);
+    (lib, h, ids)
+}
+
+fn compact_reads_fit_host(mut app: crate::LightcraftApp, ids: &[PhotoId], models: std::path::PathBuf, scan_ids: &[PhotoId]) -> Headless {
+    app.run("stack.group", json!({"ids":&ids[..3],"top":ids[0],"collapsed":false})).unwrap();
+    app.run("photo.flag", json!({"id":ids[0],"flag":"reject"})).unwrap();
+    app.run("photo.flag", json!({"id":ids[1],"flag":"pick"})).unwrap();
+    app.run("photo.rate", json!({"ids":&ids[..2],"rating":1})).unwrap();
+    app.session.face_models_dir = Some(models);
+    app.session.execute("reads.scan", &json!({"ids":scan_ids,"wait":true})).unwrap();
+    assert_eq!(app.session.execute("reads.of", &json!({"id":ids[1]})).unwrap()["faces"], "notAnalyzed");
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    // Prepare the exact A cursor while still in Start, before any real Stage
+    // body can acknowledge a different frame. Enter remains actual host input.
+    super::action(&mut h.app, "cull.scope", json!({"scope":"all"}));
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    assert_eq!(h.app.cull_view.mode, Mode::Start);
+    assert_eq!(snapshot(&h).target.photo, ids[1].0);
+    key(&mut h, "Enter");
+    settle_compact_fit_photo(&mut h, ids[1]);
+    assert_eq!(h.app.cull_view.mode, Mode::Stage);
+    assert!(!h.app.cull_view.reads && !h.app.cull_view.zoom);
+    assert_eq!(snapshot(&h).frames.len(), 3);
+    assert_group_rail(&h, &ids[..3], 0);
+    h
+}
+
+// Wait for the real accepted current frame, never a cached placeholder or
+// an earlier owner's geometry. This is identical to the readiness gate used
+// in the native responsive Stage dock tests.
+fn await_compact_fit_owner(h: &mut Headless, id: PhotoId) {
+    let target = snapshot(h).target;
+    assert_eq!(target.photo, id.0);
+    assert!(h.step_until(WAIT, |h| {
+        h.app.cull_view.displayed_ready
+            && h.app.cull_view.displayed == Some(target)
+            && h.app.loupe_shown == Some((id, "Cull"))
+            && h.app.session.cull_seen_decision(id)
+    }));
+    compact_fit_ready_photo(h);
+}
+
+fn settle_compact_fit_photo(h: &mut Headless, id: PhotoId) {
+    await_compact_fit_owner(h, id);
+    assert!(h.settle(WAIT));
+    compact_fit_ready_photo(h);
+}
+
+fn compact_fit_ready_photo(h: &Headless) -> egui::Rect {
+    let target = snapshot(h).target;
+    assert!(h.app.cull_view.displayed_ready, "actual Stage paint must be decision-ready");
+    assert_eq!(h.app.cull_view.displayed, Some(target), "fit must refer to the exact painted target");
+    assert!(h.app.session.cull_seen_decision(PhotoId(target.photo)), "exact physical frame must already be observed at decision quality");
+    assert_eq!(h.app.loupe_shown, Some((PhotoId(target.photo), "Cull")), "actual fitted texture belongs to the accepted frame");
+    let photo = h.app.image_rect.expect("actual decision-quality Stage photo painted");
+    let stage = rect(h, "cull:stage");
+    assert_eq!(h.app.canvas_rect, Some(stage), "the completed Stage canvas and registry agree");
+    assert!(stage.expand(0.5).contains_rect(photo), "actual photo must be inside its own Stage canvas");
+    photo
+}
+
+fn compact_fit_geometry_near(a: egui::Rect, b: egui::Rect) -> bool {
+    (a.min - b.min).length() <= 1.5 && (a.max - b.max).length() <= 1.5
+}
+
+fn compact_fit_read_disclosure_preserves_plan(h: &mut Headless, before: &Value, undo: &Value, physical: &[(PhotoId, Flag, u8, Option<ColorLabel>)]) {
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    for key in ["run", "photo", "place", "frames", "plan", "scope", "decisionSeen"] {
+        assert_eq!(&before[key], &state[key], "geometry must not change review authority {key}");
+    }
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), *undo);
+    assert_eq!(marks(h), physical);
+    assert!(h.app.session.catalog.photos().all(|p| !p.deleted));
+}
+
+/// Verify the actual opened 3:2 fit and the minimum one-sided extension.
+fn assert_compact_landscape_open_fit(h: &Headless, closed: egui::Rect, closed_stage: egui::Rect, old_symmetric_width: f32, old_fit_area: f32) {
+    assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+    let opened = compact_fit_ready_photo(h);
+    let opened_stage = rect(h, "cull:stage");
+    let setup = real_worktable_hit(h, "cull:faceSetup");
+    assert!(access_contains(h, "Faces"));
+    assert!(!setup.intersects(opened));
+    assert!(opened_stage.right() <= h.size.x - 200.0 - 10.0 + 1.0, "right drawer retains its own input space");
+    assert!(
+        (opened.width() - closed.width()).abs() <= 2.0 && (opened.height() - closed.height()).abs() <= 2.0,
+        "recover actual photo size with only right drawer reserved: {closed:?} -> {opened:?}"
+    );
+    assert!((opened.width() / opened.height() - 1.5).abs() < 0.02);
+    assert!(opened.width() * opened.height() > old_fit_area * 1.10, "must recover image, not just matte");
+    let extension = closed.width() - old_symmetric_width;
+    let expected_stage =
+        egui::Rect::from_min_max(closed_stage.left_top() + egui::vec2(200.0 - extension, 0.0), closed_stage.right_bottom() - egui::vec2(200.0, 0.0));
+    assert!(
+        (opened_stage.left() - expected_stage.left()).abs() <= 2.0 && (opened_stage.right() - expected_stage.right()).abs() <= 1.0,
+        "only the needed left matte may change; preserve the existing right drawer reserve: {opened_stage:?}, expected {expected_stage:?}"
+    );
+    let necessary_shift = extension * 0.5;
+    assert!(
+        opened.center().x <= closed.center().x + 1.0 && (opened.center().x - closed.center().x).abs() <= necessary_shift + 2.0,
+        "reclaim only enough left matte for the actual fit, do not unnecessarily shift the photo"
+    );
+    assert!(
+        ((closed.center().x - opened.center().x) - necessary_shift).abs() <= 2.0,
+        "actual fit must use the minimum lateral shift, expected {necessary_shift}: {closed:?} -> {opened:?}"
+    );
+    assert!((opened_stage.top() - closed_stage.top()).abs() <= 1.0 && (opened_stage.bottom() - closed_stage.bottom()).abs() <= 1.0);
+}
+
+#[test]
+fn compact_grouped_reads_uses_only_needed_empty_matte_to_preserve_photo_fit() {
+    let (_lib, mut h, ids) = compact_reads_fit_fixture("compact-reads-preserve-three-two", [960, 640]);
+    let closed = compact_fit_ready_photo(&h);
+    let closed_stage = rect(&h, "cull:stage");
+    let selection = h.app.session.selection.clone();
+    let physical = marks(&h);
+    assert_eq!(
+        physical,
+        vec![(ids[0], Flag::Reject, 1, None), (ids[1], Flag::Pick, 1, None), (ids[2], Flag::None, 0, None), (ids[3], Flag::None, 0, None)],
+        "fixture has exact nontrivial physical marks and ratings before any disclosure"
+    );
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    let undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    assert_eq!(state["decisionSeen"], true);
+    assert!(!undo["available"].as_bool().unwrap(), "disclosure must not create a culling receipt");
+    assert!((closed.width() / closed.height() - 1.5).abs() < 0.02);
+    assert!((closed.center().x - 512.5).abs() < 2.0);
+    let keep = real_worktable_hit(&h, "cull:keep");
+    let read_toggle = real_worktable_hit(&h, "cull:reads-toggle");
+    let cards: Vec<_> = ids[..3].iter().map(|id| real_worktable_hit(&h, &format!("cull:frame:{}", id.0))).collect();
+
+    // The genuine compact drawer is 200pt and has no corresponding context
+    // controls on the left. Its old symmetrical stage loses 400pt in total.
+    // This 3:2 fixture fits entirely even with only the right drawer reserved.
+    let old_symmetric_width = closed_stage.width() - 400.0;
+    let old_fit_area = old_symmetric_width * (old_symmetric_width / 1.5);
+    assert!(
+        closed.width() > old_symmetric_width + 20.0 && closed.width() < closed_stage.width() - 200.0 - 4.0,
+        "fixture must have recoverable image loss, not only unused matte: {closed:?}, {closed_stage:?}"
+    );
+    assert!(
+        closed.width() * closed.height() > old_fit_area * 1.10,
+        "fixture must offer more than a 10% genuine fitted-image area recovery before opening Reads"
+    );
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    assert_compact_landscape_open_fit(&h, closed, closed_stage, old_symmetric_width, old_fit_area);
+    assert!(compact_fit_geometry_near(keep, real_worktable_hit(&h, "cull:keep")));
+    assert!(compact_fit_geometry_near(read_toggle, real_worktable_hit(&h, "cull:reads-toggle")));
+    for (i, id) in ids[..3].iter().enumerate() {
+        assert!(compact_fit_geometry_near(cards[i], real_worktable_hit(&h, &format!("cull:frame:{}", id.0))));
+    }
+    assert_group_rail(&h, &ids[..3], 0);
+    compact_fit_read_disclosure_preserves_plan(&mut h, &state, &undo, &physical);
+    assert_eq!(h.app.session.selection, selection);
+
+    // Close via the established keyboard route; the original full canvas,
+    // centre and all exact decision readiness return without a new action.
+    key(&mut h, "/");
+    assert!(!h.app.cull_view.reads && !h.app.cull_view.zoom);
+    assert!(compact_fit_geometry_near(closed, compact_fit_ready_photo(&h)));
+    assert!(compact_fit_geometry_near(closed_stage, rect(&h, "cull:stage")));
+    assert!(crate::control::widget_hit(&h.app, "cull:faceSetup").is_none());
+    compact_fit_read_disclosure_preserves_plan(&mut h, &state, &undo, &physical);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+#[test]
+fn compact_grouped_reads_keeps_height_limited_portrait_centered() {
+    let (_lib, mut h, ids) = compact_reads_fit_fixture("compact-reads-centered-portrait", [640, 960]);
+    let closed = compact_fit_ready_photo(&h);
+    let closed_stage = rect(&h, "cull:stage");
+    let selection = h.app.session.selection.clone();
+    let physical = marks(&h);
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    let undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    assert_eq!(state["decisionSeen"], true);
+    assert!((closed.width() / closed.height() - 2.0 / 3.0).abs() < 0.02);
+    assert!(closed.width() < closed_stage.width() - 400.0 - 20.0, "portrait fits existing symmetrical matte");
+    let keep = real_worktable_hit(&h, "cull:keep");
+    let read_toggle = real_worktable_hit(&h, "cull:reads-toggle");
+    let cards: Vec<_> = ids[..3].iter().map(|id| real_worktable_hit(&h, &format!("cull:frame:{}", id.0))).collect();
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+    let open = compact_fit_ready_photo(&h);
+    assert!(compact_fit_geometry_near(closed, open), "no lateral photo shift without a fit gain: {closed:?} -> {open:?}");
+    assert!(!real_worktable_hit(&h, "cull:faceSetup").intersects(open));
+    assert!(access_contains(&h, "Faces"));
+    let opened_stage = rect(&h, "cull:stage");
+    assert!(
+        compact_fit_geometry_near(opened_stage, closed_stage.shrink2(egui::vec2(200.0, 0.0))),
+        "height-limited portrait must retain the existing centered canvas and right drawer reserve"
+    );
+    assert!(compact_fit_geometry_near(keep, real_worktable_hit(&h, "cull:keep")));
+    assert!(compact_fit_geometry_near(read_toggle, real_worktable_hit(&h, "cull:reads-toggle")));
+    for (i, id) in ids[..3].iter().enumerate() {
+        assert!(compact_fit_geometry_near(cards[i], real_worktable_hit(&h, &format!("cull:frame:{}", id.0))));
+    }
+    assert_group_rail(&h, &ids[..3], 0);
+    compact_fit_read_disclosure_preserves_plan(&mut h, &state, &undo, &physical);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+// Force a late discard only on an actual pointer-release pass. The
+// replacement pass must belong to that same host frame. Like the existing
+// grid-badge regression, this exercises the host's real end-pass boundary,
+// not an invented call to a product geometry helper.
+type CompactFitFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+fn compact_fit_late_release_witness(h: &mut Headless) -> (CompactFitFlag, CompactFitFlag) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+    let armed = Arc::new(AtomicBool::new(false));
+    let requested = armed.clone();
+    let discarded_frame = Arc::new(AtomicU64::new(0));
+    let witness = discarded_frame.clone();
+    let replayed = Arc::new(AtomicBool::new(false));
+    let its_replay = replayed.clone();
+    h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+    h.view.ctx.on_end_pass(
+        "compact Reads fit late release discard",
+        Arc::new(move |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr() + 1;
+            if witness.load(Ordering::SeqCst) == frame {
+                its_replay.store(true, Ordering::SeqCst);
+            }
+            if ctx.input(|i| i.pointer.any_released())
+                && !ctx.will_discard()
+                && ctx.current_pass_index() + 1 < ctx.options(|o| o.max_passes.get())
+                && requested.swap(false, Ordering::SeqCst)
+            {
+                witness.store(frame, Ordering::SeqCst);
+                ctx.request_discard("actual compact Reads Stage release late discard");
+            }
+        }),
+    );
+    (armed, replayed)
+}
+
+// A fit improvement must not jump back to the old centered matte on
+// every real pointer press/drag/release or a wheel inside the Reads drawer.
+// Baseline centered fit should pass this stability test; the separate
+// minimum-extension test requires the improved geometry.
+#[test]
+fn compact_grouped_reads_fit_does_not_jump_during_photo_or_drawer_input() {
+    let (_lib, mut h, _ids) = compact_reads_fit_fixture("compact-reads-input-stability", [960, 640]);
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    let opened = compact_fit_ready_photo(&h);
+    let stage = rect(&h, "cull:stage");
+    let physical = marks(&h);
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    let undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    let selection = h.app.session.selection.clone();
+    let stable = |h: &Headless| {
+        assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+        assert!(compact_fit_geometry_near(opened, compact_fit_ready_photo(h)), "actual fit jumped during real input");
+        assert!(compact_fit_geometry_near(stage, rect(h, "cull:stage")), "actual Stage hit region jumped during real input");
+    };
+
+    // Actual pointer press, held frame, dragged movement and release, not
+    // an action helper which settles away the transient paint.
+    let (discard, replayed) = compact_fit_late_release_witness(&mut h);
+    let start = opened.center();
+    let end = start + egui::vec2(24.0, 0.0);
+    h.events.push(egui::Event::PointerMoved(start));
+    h.events.push(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    stable(&h);
+    h.step();
+    stable(&h);
+    h.events.push(egui::Event::PointerMoved(end));
+    h.step();
+    stable(&h);
+    use std::sync::atomic::Ordering;
+    discard.store(true, Ordering::SeqCst);
+    h.events.push(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert!(!discard.load(Ordering::SeqCst) && replayed.load(Ordering::SeqCst), "real release and same-frame late discarded retry must execute");
+    stable(&h);
+    h.step();
+    stable(&h);
+
+    let drawer = real_worktable_hit(&h, "cull:faceSetup");
+    assert!(!drawer.intersects(stage));
+    h.events.push(egui::Event::PointerMoved(drawer.center()));
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -72.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    stable(&h);
+    h.step();
+    stable(&h);
+    assert!(h.settle(WAIT));
+    stable(&h);
+    // A real compact More popup must neither acquire the Stage fit nor
+    // disarm the already established geometry. Closing it returns the same
+    // exact image and drawer to their ordinary input ownership.
+    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:more"}));
+    h.step();
+    assert!(egui::Popup::is_any_open(&h.view.ctx));
+    stable(&h);
+    ask(&mut h, "ui.click", json!({"x":100,"y":350}));
+    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    stable(&h);
+    compact_fit_read_disclosure_preserves_plan(&mut h, &state, &undo, &physical);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+fn compact_fit_sibling_pointer(h: &mut Headless, id: PhotoId, discard: Option<&std::sync::atomic::AtomicBool>) {
+    let before = snapshot(h).target;
+    let name = format!("cull:frame:{}", id.0);
+    let at = real_worktable_hit(h, &name).center();
+    let pointer = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at), pointer(true)]);
+    h.step();
+    assert_eq!(snapshot(h).target, before, "press alone must not retarget the exact accepted body");
+    if let Some(discard) = discard {
+        discard.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    h.events.extend([egui::Event::PointerMoved(at), pointer(false)]);
+    h.step();
+    assert_eq!(snapshot(h).target.photo, id.0, "real sibling release targets the exact frame");
+}
+
+/// Allow only B's real, ordinary survey presentation receipt to differ.
+fn compact_fit_witness_portrait_ack(h: &mut Headless, tall: PhotoId, b_index: usize, state: &Value) -> Value {
+    assert!(h.settle(WAIT));
+    assert!(h.app.session.cull_seen_stamp(tall).is_some(), "prewarmed ordinary B exposes the durable exact survey receipt");
+    let b_state = h.app.run("cull.state", json!({})).unwrap();
+    assert_eq!(b_state["photo"], tall.0);
+    assert_eq!(b_state["decisionSeen"], true);
+    let witnessed = &b_state["frames"][b_index];
+    for key in ["id", "flag", "skipped"] {
+        assert_eq!(witnessed[key], state["frames"][b_index][key], "B's observed row must retain {key}");
+    }
+    assert_eq!(witnessed["seen"], true);
+    assert_eq!(witnessed["decisionSeen"], true);
+    // Exactly the actual witnessed B acknowledgment may differ on return to
+    // A. All remaining rows, their order and every decision field stay exact.
+    let mut expected_state = (*state).clone();
+    for key in ["seen", "decisionSeen"] {
+        expected_state["frames"][b_index][key] = witnessed[key].clone();
+    }
+    expected_state
+}
+
+// Use distinct, real portrait pixels in the same frozen group as the
+// landscape. A completed fit associated only with group/viewport, rather
+// than the selected physical photo and its accepted body, would leak A's
+// asymmetric geometry into B. Closing Reads in each frame gives the
+// independent reference size and center.
+#[test]
+fn compact_grouped_reads_fit_replaces_completed_owner_on_photo_navigation() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let landscape = SyntheticLibrary::with_dimensions("compact-reads-owner-wide", 3, [960, 640]);
+    let portrait = SyntheticLibrary::with_dimensions("compact-reads-owner-tall", 1, [640, 960]);
+    let mut app = landscape.app();
+    app.ui.settings.gpu = false;
+    let mut ids = app.session.visible_cloned();
+    ids.sort_unstable();
+    let tall = app.session.catalog.alloc_photo_id();
+    let path = portrait.paths()[0].to_string_lossy().into_owned();
+    let captured = "2026-01-01T10:04:00";
+    let mut photo = Photo::new(tall, Source::File { path }, "portrait.png", "PNG", 640, 960, captured);
+    photo.captured = Some(captured.into());
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    ids.insert(2, tall);
+    let models = landscape.paths()[0].parent().unwrap().join("models");
+    let mut h = compact_reads_fit_host(app, &ids, models, &ids[..3]);
+    let selected = ids[1];
+    let closed = compact_fit_ready_photo(&h);
+    let selection = h.app.session.selection.clone();
+    let physical = marks(&h);
+    let partition = frozen_partition(&h);
+    let undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    let state = h.app.run("cull.state", json!({})).unwrap();
+    let b_index = state["frames"].as_array().unwrap().iter().position(|row| row["id"] == tall.0).expect("portrait in this exact group");
+    assert_eq!(state["frames"][b_index]["decisionSeen"], false, "B has never been acknowledged at decision quality");
+    assert!(!h.app.session.cull_seen_decision(tall));
+
+    ask(&mut h, "ui.clickWidget", json!({"id":"cull:reads-toggle"}));
+    let landscape_open = compact_fit_ready_photo(&h);
+    let landscape_stage = rect(&h, "cull:stage");
+    let (discard, replayed) = compact_fit_late_release_witness(&mut h);
+    compact_fit_sibling_pointer(&mut h, tall, Some(&discard));
+    use std::sync::atomic::Ordering;
+    assert!(
+        !discard.load(Ordering::SeqCst) && replayed.load(Ordering::SeqCst),
+        "actual B selection release retried within a late discarded host frame"
+    );
+    // No settling before this witness: B's first actually accepted complete body
+    // must never carry the previously displayed A-owned asymmetric geometry.
+    await_compact_fit_owner(&mut h, tall);
+    let portrait_open = compact_fit_ready_photo(&h);
+    let portrait_stage = rect(&h, "cull:stage");
+    assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+    assert!((portrait_open.width() / portrait_open.height() - 2.0 / 3.0).abs() < 0.02, "real portrait owner, not A's old texture");
+    assert!((portrait_open.center().x - 512.5).abs() <= 2.0, "height-limited B must not inherit asymmetric A geometry");
+    let expected_state = compact_fit_witness_portrait_ack(&mut h, tall, b_index, &state);
+    assert!(compact_fit_geometry_near(portrait_open, compact_fit_ready_photo(&h)));
+    assert!(compact_fit_geometry_near(portrait_stage, rect(&h, "cull:stage")));
+    assert!(!real_worktable_hit(&h, "cull:faceSetup").intersects(portrait_open));
+    key(&mut h, "/");
+    let portrait_closed = compact_fit_ready_photo(&h);
+    assert!(compact_fit_geometry_near(portrait_closed, portrait_open));
+    assert!(compact_fit_geometry_near(rect(&h, "cull:stage").shrink2(egui::vec2(200.0, 0.0)), portrait_stage));
+    key(&mut h, "/");
+    assert!(compact_fit_geometry_near(portrait_open, compact_fit_ready_photo(&h)));
+
+    compact_fit_sibling_pointer(&mut h, selected, None);
+    settle_compact_fit_photo(&mut h, selected);
+    assert!(h.app.cull_view.reads && !h.app.cull_view.zoom);
+    assert!(compact_fit_geometry_near(landscape_open, compact_fit_ready_photo(&h)), "returning A must restore only A's fit");
+    assert!(compact_fit_geometry_near(landscape_stage, rect(&h, "cull:stage")));
+    key(&mut h, "/");
+    assert!(compact_fit_geometry_near(closed, compact_fit_ready_photo(&h)));
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(frozen_partition(&h), partition);
+    compact_fit_read_disclosure_preserves_plan(&mut h, &expected_state, &undo, &physical);
+}
+
 #[test]
 fn grouped_worktable_reads_disclosure_keeps_the_same_center_and_real_optional_setup() {
     let (_lib, mut h, ids) = grouped_worktable("worktable-stable-center");

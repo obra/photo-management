@@ -1245,6 +1245,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         app.renderer.evict_thumbs(&Default::default());
         return;
     }
+    let compact_fit_owner = CompactFitOwner::capture(app, &s);
     let picture = if s.target.photo != 0 && matches!(app.cull_view.mode, Mode::Stage | Mode::Grid | Mode::Compare | Mode::AB) {
         pictures::warm_stage_texture(app, ui.ctx(), PhotoId(s.target.photo))
     } else {
@@ -1332,7 +1333,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         let matte = if wide { crate::theme::ShellPalette::current(ui.ctx()).background } else { t.canvas };
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(matte)).show(ui, |ui| {
             if grouped {
-                grouped_worktable(app, ui, &s, wide, side, picture);
+                grouped_worktable(app, ui, &s, wide, side, picture, compact_fit_owner.as_ref());
             } else {
                 pictures::stage(app, ui, &s);
             }
@@ -2106,17 +2107,106 @@ fn wide_side_room(stage: egui::Rect, picture: Option<&pictures::Painted>, zoom: 
         })
 }
 
-fn grouped_worktable(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, picture: Option<pictures::Painted>) {
+/// Per-body authority for using the exact warmed Stage texture. The header
+/// and dock can navigate or change the route before the stage is painted;
+/// never give a stale warm lookup the new body's geometry or pixels.
+struct CompactFitOwner {
+    target: Target,
+    navigation: lightcraft_cull::run::NavigationWitness,
+    workstation: u64,
+    revision: u64,
+    stage_route: std::sync::Arc<()>,
+}
+
+impl CompactFitOwner {
+    fn capture(app: &LightcraftApp, s: &Snapshot) -> Option<Self> {
+        if !grouped_stage(app, s) || app.cull_view.zoom || target(app) != Some(s.target) {
+            return None;
+        }
+        Some(Self {
+            target: s.target,
+            navigation: app.session.cull_run.as_ref()?.run().navigation_witness()?,
+            workstation: app.ui.workstation_revision,
+            revision: app.session.catalog.revision,
+            stage_route: app.cull_view.stage_route.clone(),
+        })
+    }
+
+    fn matches(&self, app: &LightcraftApp, s: &Snapshot) -> bool {
+        app.ui.view == ViewMode::Cull
+            && grouped_stage(app, s)
+            && !app.cull_view.zoom
+            && self.target == s.target
+            && target(app) == Some(self.target)
+            && app.session.cull_run.as_ref().and_then(|r| r.run().navigation_witness()).is_some_and(|nav| nav == self.navigation)
+            && app.ui.workstation_revision == self.workstation
+            && app.session.catalog.revision == self.revision
+            && std::sync::Arc::ptr_eq(&app.cull_view.stage_route, &self.stage_route)
+            && !ab::covered(app)
+            && !source_mismatch(app)
+    }
+}
+
+/// Reclaim just enough unused left matte for the pinned real landscape,
+/// retaining the old right and vertical inset. In particular, widening the
+/// outer child must not recalculate the compact 10/16pt inset at its new width.
+fn compact_reads_fit(
+    available: egui::Rect,
+    symmetric_outer: egui::Rect,
+    root_width: f32,
+    picture: &pictures::Painted,
+) -> Option<(egui::Rect, egui::Rect)> {
+    let closed = pictures::stage_area(available, root_width);
+    let inner = pictures::stage_area(symmetric_outer, root_width);
+    if !closed.is_finite() || !closed.is_positive() || !inner.is_finite() || !inner.is_positive() {
+        return None;
+    }
+    let reference = egui::Rect::from_min_max(egui::pos2(closed.left(), inner.top()), egui::pos2(closed.right(), inner.bottom()));
+    let wanted = picture.fitted(reference).width();
+    if !wanted.is_finite() {
+        return None;
+    }
+    let extension = (wanted - inner.width()).clamp(0.0, (inner.left() - closed.left()).max(0.0));
+    let extend_left = |r: egui::Rect| egui::Rect::from_min_max(r.left_top() - vec2(extension, 0.0), r.right_bottom());
+    Some((extend_left(symmetric_outer), extend_left(inner)))
+}
+
+fn grouped_worktable(
+    app: &mut LightcraftApp,
+    ui: &mut Ui,
+    s: &Snapshot,
+    wide: bool,
+    side: bool,
+    picture: Option<pictures::Painted>,
+    fit_owner: Option<&CompactFitOwner>,
+) {
     let available = ui.available_rect_before_wrap();
     let read_width = if available.width() >= 1200.0 { 244.0 } else { 200.0 };
     let show_reads = app.cull_view.reads && available.width() > 2.0 * read_width + 240.0;
     let photo = if show_reads && !side { available.shrink2(vec2(read_width, 0.0)) } else { available };
+    let compact_fit = if !wide
+        && !side
+        && show_reads
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && !ui.ctx().input(|i| i.viewport().visible() == Some(false))
+        && fit_owner.is_some_and(|owner| owner.matches(app, s))
+    {
+        picture
+            .as_ref()
+            .filter(|p| p.ready_for(PhotoId(s.target.photo)))
+            .and_then(|p| compact_reads_fit(available, photo, ui.ctx().content_rect().width(), p))
+    } else {
+        None
+    };
+    let (photo, compact_area) = compact_fit.map_or((photo, None), |(photo, area)| (photo, Some(area)));
     let ready = picture.as_ref().is_some_and(pictures::Painted::decision_ready);
     let mut stage = ui.new_child(egui::UiBuilder::new().id_salt("grouped-stage").max_rect(photo));
     stage.shrink_clip_rect(photo);
     if wide {
         let area = wide_photo_area(photo);
         pictures::wide_stage(app, &mut stage, s, area, picture, side);
+    } else if let (Some(area), Some(picture)) = (compact_area, picture) {
+        pictures::compact_grouped_stage(app, &mut stage, s, area, picture);
     } else {
         pictures::stage(app, &mut stage, s);
     }

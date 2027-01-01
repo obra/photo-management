@@ -148,6 +148,10 @@ impl Painted {
     pub(super) fn decision_ready(&self) -> bool {
         self.key.quality > 0
     }
+
+    pub(super) fn ready_for(&self, id: PhotoId) -> bool {
+        self.key.id == id && self.decision_ready()
+    }
 }
 
 fn fit(area: Rect, aspect: f32) -> Rect {
@@ -481,10 +485,20 @@ pub(super) fn board_image(app: &mut LightcraftApp, ui: &mut Ui, id: u64, area: R
 pub(super) fn stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     // The stage is intentionally only photograph; decision controls are
     // in the dock below, outside this clipped photo region.
-    let side = if ui.available_width() < 600.0 { 10.0 } else { 16.0 };
-    let vertical = if ui.ctx().content_rect().width() < 1200.0 { 8.0 } else { side };
-    let area = ui.available_rect_before_wrap().shrink2(vec2(side, vertical));
+    let area = stage_area(ui.available_rect_before_wrap(), ui.ctx().content_rect().width());
     stage_in(app, ui, s, area);
+}
+
+pub(super) fn stage_area(outer: Rect, root_width: f32) -> Rect {
+    let side = if outer.width() < 600.0 { 10.0 } else { 16.0 };
+    let vertical = if root_width < 1200.0 { 8.0 } else { side };
+    outer.shrink2(vec2(side, vertical))
+}
+
+/// The exact compact inner area and warm texture already determined the
+/// fit. Keep ordinary Stage interaction and completion, with no second lookup.
+pub(super) fn compact_grouped_stage(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect, picture: Painted) {
+    stage_body(app, ui, s, StagePaint { area, hit: area, picture: Some(Some(picture)), wide: false, side: false });
 }
 
 pub(super) fn stage_in(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, area: Rect) {

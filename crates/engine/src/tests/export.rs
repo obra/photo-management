@@ -2682,3 +2682,96 @@ fn a_location_dropped_from_locations_json_keeps_exports_protected_after_reopen()
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The native export footprint comes from the same decoded optics geometry
+/// as the render, even when a legacy catalog has no embedded lens record.
+#[test]
+fn rendered_export_uses_decoded_lens_footprint_before_sizing_warm_or_cold() {
+    use crate::SourceLevel;
+    use lightcraft_catalog::Op;
+    use lightcraft_develop::LensSource;
+
+    let dir = crate::tests::TestDir::new("export-decoded-optics-footprint");
+    let src = dir.join("Warp.dng");
+    let library = dir.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let (w, h) = (1200usize, 800usize);
+    let data = (0..w * h).map(|i| 256 + (i % 7000) as u16).collect();
+    let bytes = crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default());
+    let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+    // Centered 1.125 inverse warp: valid corrected footprint is about
+    // 1067 × 711, preserving the original 3:2 shape.
+    raw.opcodes.list3 = vec![lightcraft_raw::Opcode::WarpRectilinear { planes: vec![[1.125, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }];
+    std::fs::write(&src, lightcraft_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+
+    let mut warm = Session::new().with_fs();
+    warm.open_library(&library, false).unwrap();
+    warm.execute("library.import", &json!({"paths":[src.to_string_lossy()]})).unwrap();
+    let id = warm.catalog.photos().next().unwrap().id;
+    let p = warm.catalog.photo(id).unwrap();
+    assert_eq!((p.width, p.height), (w as u32, h as u32));
+    assert!(p.develop.optics.lens_profile && p.embedded_lens.is_some(), "authored embedded correction is active");
+    // Isolate the authored geometric correction from automatic lateral CA.
+    let mut settings = (*p.develop).clone();
+    settings.optics.remove_ca = false;
+    settings.optics.profile_distortion = 100.0;
+    warm.commit(
+        "Authored optics fixture",
+        Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Authored optics fixture".into(), edited: None },
+    )
+    .unwrap();
+    // A genuinely persisted legacy catalog can lack the decoded file's
+    // lens record. Keep the already chosen correction setting enabled.
+    warm.commit("Legacy catalog fixture", Op::SetEmbeddedLens { id, lens: None }).unwrap();
+    let pixels = warm.source_now(id, SourceLevel::Full).unwrap();
+    assert_eq!((pixels.width, pixels.height), (w, h));
+    let info = warm.source_info(id);
+    assert!(info.lens.as_ref().is_some_and(|lens| lens.source == LensSource::File && lens.warp.is_some()));
+    let p = warm.catalog.photo(id).unwrap();
+    assert!(p.embedded_lens.is_none() && p.develop.optics.lens_profile);
+    let frame = lightcraft_pipeline::frame_for(&pixels, &info, &p.develop, true);
+    let (nw, nh) = frame.native_size();
+    let native = (nw.round() as usize, nh.round() as usize);
+    assert_eq!(native, (1067, 711), "decoded geometry fixture must truly shrink the native footprint");
+
+    let render = |s: &mut Session, params: serde_json::Value| {
+        let e = export_photo(s, id, &ExportOptions::from_json(&params), 1).unwrap();
+        let d = lightcraft_codecs::decode(&e.bytes, Default::default()).unwrap();
+        let actual = (d.width as usize, d.height as usize);
+        assert_eq!((e.width, e.height), actual, "reported output is the encoded image");
+        actual
+    };
+    let full = json!({"format":"png","longEdge":0});
+    let capped = json!({"format":"png","longEdge":1800,"dontEnlarge":true});
+    let warm_full = render(&mut warm, full.clone());
+    let warm_capped = render(&mut warm, capped.clone());
+    assert_eq!(render(&mut warm, json!({"format":"png","longEdge":600,"dontEnlarge":true})), (600, 400));
+    assert_eq!(render(&mut warm, json!({"format":"png","longEdge":1200,"dontEnlarge":false})), (1200, 800));
+    for format in ["original", "dng"] {
+        let e = export_photo(&mut warm, id, &ExportOptions::from_json(&json!({"format":format})), 1).unwrap();
+        let d = lightcraft_raw::decode(&e.bytes).unwrap();
+        assert_eq!((d.width, d.height), (w, h), "{format} remains a raw-sized export");
+    }
+    warm.close_library().unwrap();
+    drop(warm);
+
+    // Each cold export is the first render in a fresh reopened session;
+    // the reference decode above must not prewarm its geometry.
+    let cold = |params| {
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert!(p.embedded_lens.is_none() && p.develop.optics.lens_profile);
+        assert!([SourceLevel::Full, SourceLevel::Preview, SourceLevel::Thumb].into_iter().all(|level| !s.media.has_source(id, level)));
+        let size = render(&mut s, params);
+        s.close_library().unwrap();
+        size
+    };
+    let cold_full = cold(full);
+    let cold_capped = cold(capped);
+    assert_eq!(
+        (warm_full, warm_capped, cold_full, cold_capped),
+        (native, native, native, native),
+        "full size and Don't Enlarge use the decoded corrected footprint, not the catalog raster size"
+    );
+}

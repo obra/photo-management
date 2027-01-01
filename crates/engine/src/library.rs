@@ -1228,6 +1228,8 @@ impl Session {
         if !reused {
             return Err(EngineError::Other("the current library folder changed; open it again before restoring".into()));
         }
+        // Preserve only the effective pause belonging to this running destination session.
+        let survey_paused = self.survey_paused_for_current_library();
         let result = crate::guard::catch("catalog restore", || {
             self.save_before_switch()?;
             self.flush_log()?;
@@ -1284,6 +1286,10 @@ impl Session {
             lib.lock = lock.take();
         }
         result?;
+        // Adoption retires the old Survey. Follow the restored identity before reinstating the pause.
+        if survey_paused {
+            self.survey_pause(true);
+        }
         Ok(self.catalog.len())
     }
 
