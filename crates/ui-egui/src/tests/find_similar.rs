@@ -368,6 +368,306 @@ fn migrated_route_aba_retires_a_held_menu_find_similar() {
     assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
 }
 
+/// A held real signature worker no longer owns the filter after a newer
+/// explicit filter and selection, even while the same Grid route stays open.
+#[test]
+fn same_route_manual_filter_retires_held_menu_find_similar() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let fixture = |name: &str| h.app.session.catalog.photos().find(|p| p.file_name == name).expect("authored fixture").id;
+    // The existing loader produces horizontal gradients for even filenames,
+    // vertical for odd. The target of the newer filter is not a match.
+    let query = fixture("IMG_0000.arw");
+    let newer = fixture("IMG_0001.arw");
+    let route = h.app.host_route_mutation_revision();
+    assert!(route.is_some(), "same-route retirement witness must be available");
+    let workstation = h.app.ui.workstation_revision;
+    let library = h.app.session.library_generation();
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks_before = physical(&h);
+
+    h.app.run("library.findSimilar", json!({"id": query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    assert_eq!(rows(&h).len(), 1);
+
+    // Real command path, not writes to public Session fields or fake result IDs.
+    // This filter obtains independent ownership of the visible cohort.
+    h.app.run("library.filter", json!({"only": [newer.0], "wait": true})).unwrap();
+    h.app.run("library.select", json!({"ids": [newer.0], "active": newer.0})).unwrap();
+    let filter = h.app.session.filter.clone();
+    assert_eq!(filter.only, vec![newer]);
+    assert_eq!(h.app.session.visible_cloned(), vec![newer]);
+    assert_eq!(h.app.session.active(), Some(newer));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[newer]);
+    assert_eq!(h.app.host_route_mutation_revision(), route, "must exercise same-route supersession");
+    assert_eq!(h.app.ui.workstation_revision, workstation);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.library_generation(), library);
+
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1, "manual commands completed while real worker remained held");
+    assert!(started.elapsed() < GUARD, "held worker guard expired before releasing the drive");
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize, "same-library successful reads remain useful");
+    assert!(rows(&h).is_empty());
+    assert_eq!(h.app.session.filter, filter, "retired worker must not replace the newer visible filter");
+    assert_eq!(h.app.session.visible_cloned(), vec![newer]);
+    assert_eq!(h.app.session.active(), Some(newer));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[newer]);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(physical(&h), marks_before, "supersession must not change physical marks");
+    assert!(
+        !h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("similar photo") || t.0.contains("catalog items compared")),
+        "retired result must not announce itself"
+    );
+}
+
+// Same-route supersession is independent of old route cancellation.
+// The controlled fixture still executes the real signature worker and
+// derives ids from its authored catalog, never a fabricated result.
+fn held_menu_scope_case(setup: impl FnOnce(&mut Headless, PhotoId, PhotoId), supersede: impl FnOnce(&mut Headless, PhotoId, PhotoId)) {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    let newer = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0001.arw").unwrap().id;
+    h.app.run("library.select", json!({"ids":[query.0],"active":query.0})).unwrap();
+    setup(&mut h, query, newer);
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks = physical(&h);
+    assert!(h.app.session.cull_run.is_none(), "this is a Library fixture, not a live Cull receipt test");
+    let route = h.app.host_route_mutation_revision();
+    let workstation = h.app.ui.workstation_revision;
+    let library = h.app.session.library_generation();
+    assert!(route.is_some());
+    h.app.run("library.findSimilar", json!({"id":query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    assert_eq!(rows(&h).len(), 1);
+
+    supersede(&mut h, query, newer);
+    let filter = h.app.session.filter.clone();
+    let source = h.app.session.source;
+    let selection = h.app.session.selection.clone();
+    let visible = h.app.session.visible_cloned();
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_eq!(h.app.ui.workstation_revision, workstation);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.library_generation(), library);
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD, "invalid setup: worker guard elapsed");
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize, "retirement must retain genuine same-library reads");
+    assert!(rows(&h).is_empty());
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.visible_cloned(), visible);
+    assert_eq!(physical(&h), marks);
+    assert!(h.app.session.cull_run.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert!(!h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("similar photo") || t.0.contains("catalog items compared")));
+}
+
+#[test]
+fn same_route_filter_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |h, _, newer| {
+            // Explicit even query is independent of the already selected odd
+            // photo; filter ABA cannot be mistaken for selection retirement.
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+        },
+        |h, _, newer| {
+            let initial = h.app.session.filter.clone();
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(newer));
+            assert_eq!(selected.ids.as_slice(), &[newer]);
+            h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+            assert_ne!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected, "filter alone changed");
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            assert_eq!(h.app.session.filter, initial, "ABA occurred between paints");
+            assert_eq!(h.app.session.selection, selected, "no selection-only retirement explanation");
+        },
+    );
+}
+
+#[test]
+fn same_route_preset_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |h, _, newer| {
+            // Save and apply a real filter preset, not a forged in-memory spec.
+            // This fixture's Session has no disk library; save_prefs is a no-op.
+            h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+            h.app.run("filter.savePreset", json!({"name":"Different visible cohort"})).unwrap();
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+        },
+        |h, _, newer| {
+            let initial = h.app.session.filter.clone();
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(newer));
+            assert_eq!(selected.ids.as_slice(), &[newer]);
+            h.app.run("filter.applyPreset", json!({"name":"Different visible cohort"})).unwrap();
+            assert_ne!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected);
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            assert_eq!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected);
+        },
+    );
+}
+
+#[test]
+fn same_route_source_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let initial = h.app.session.source;
+            let selected = h.app.session.selection.clone();
+            h.app.run("library.source", json!({"kind":"recentlyAdded","wait":true})).unwrap();
+            assert_ne!(h.app.session.source, initial);
+            h.app.run("library.source", json!({"kind":"all","wait":true})).unwrap();
+            assert_eq!(h.app.session.source, initial);
+            assert_eq!(h.app.session.selection, selected, "source-only ABA must not rely on a changed selection");
+        },
+    );
+}
+
+#[test]
+fn same_value_explicit_filter_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let initial = h.app.session.filter.clone();
+            h.app.run("library.filter", json!({"only":[],"wait":true})).unwrap();
+            assert_eq!(h.app.session.filter, initial, "explicit Filter intent, unchanged value");
+        },
+    );
+}
+
+#[test]
+fn same_selection_host_restore_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let selection = h.app.session.selection.clone();
+            let revision = h.app.session.host_scope_mutation_revision().unwrap();
+            h.app.session.host_replace_selection(selection.clone());
+            assert_eq!(h.app.session.selection, selection);
+            assert!(h.app.session.host_scope_mutation_revision().unwrap() > revision);
+        },
+    );
+}
+
+#[test]
+fn same_route_new_selection_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, newer| {
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+            assert_eq!(h.app.session.active(), Some(newer));
+        },
+    );
+}
+
+#[test]
+fn explicit_same_target_select_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, query, _| {
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(query));
+            assert_eq!(selected.ids.as_slice(), &[query]);
+            // A deliberate reselect owns this presentation despite logically
+            // identical membership. Policy is explicit intent, not generation equality.
+            h.app.run("library.select", json!({"ids":[query.0],"active":query.0,"mode":"replace"})).unwrap();
+            assert_eq!(h.app.session.selection, selected);
+        },
+    );
+}
+
+#[test]
+fn same_route_passive_view_queries_and_host_noop_keep_held_search_current() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    h.app.run("library.select", json!({"ids":[query.0],"active":query.0})).unwrap();
+    assert_eq!(h.app.session.active(), Some(query));
+    let route = h.app.host_route_mutation_revision();
+    h.app.run("library.findSimilar", json!({"id":query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    let before = h.app.session.filter.clone();
+    let selected = h.app.session.selection.clone();
+    let host = h.app.session.host_scope_mutation_revision();
+    let active = h.app.session.selection.active;
+    assert_eq!(active, Some(query));
+    h.app.session.host_set_active(active);
+    assert_eq!(h.app.session.host_scope_mutation_revision(), host);
+    h.app.run("library.viewState", json!({})).unwrap();
+    h.app.run("library.waitView", json!({})).unwrap();
+    assert!(h.app.run("library.filter", json!({"notAFilter":true})).is_err(), "invalid filter never took ownership");
+    assert_eq!(h.app.session.filter, before);
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD);
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2, "legitimate no-op must not discard useful answer");
+    assert!(h.app.session.filter.only.contains(&query));
+}
+
+#[test]
+fn same_route_filter_change_does_not_retire_read_only_control_answer() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    let newer = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0001.arw").unwrap().id;
+    let rx = h.send("engine.execute", json!({"command":"library.findSimilar","params":{"id":query.0,"filter":false}})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+    let filter = h.app.session.filter.clone();
+    assert_eq!(filter.only, vec![newer]);
+    let source = h.app.session.source;
+    let selection = h.app.session.selection.clone();
+    let visible = h.app.session.visible_cloned();
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks = physical(&h);
+    assert!(h.app.session.cull_run.is_none());
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD);
+    drive.open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["photos"].as_array().unwrap().len(), PHOTOS as usize / 2);
+    assert_eq!(reply["result"]["coverage"], json!({"scope":"library","unit":"catalogItem","eligible":PHOTOS,"compared":PHOTOS,"unavailable":0}));
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.visible_cloned(), visible);
+    assert_eq!(physical(&h), marks);
+    assert!(h.app.session.cull_run.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+}
+
 /// A control request that would mutate the current filter must also
 /// retire when a migrated host presentation changes, even if no paint
 /// observes the intermediate route.

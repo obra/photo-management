@@ -213,3 +213,236 @@ fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     );
     assert!(on_unselected.is_empty(), "{on_unselected:?}");
 }
+
+// The first completed headless paint is the evidence here, not the number
+// of retired/discarded paint passes nor a per-ID renderer request trace.
+fn ordinary_follow_fixture() -> (crate::tests_fixtures::SyntheticLibrary, Headless, Vec<lightcraft_catalog::PhotoId>) {
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("film-follow-disjoint", 26);
+    let mut app = library.app();
+    app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+    let ids = app.session.visible_cloned();
+    app.run("library.select", json!({"ids":[ids[0]]})).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let r = h.request("ui.set", json!({"view":"detail","filmstrip":true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(SETTLE));
+    (library, h, ids)
+}
+
+fn ordinary_strip_rect(h: &Headless) -> egui::Rect {
+    h.app.widgets.iter().find(|(name, _)| name == "filmstrip").expect("actual strip").1
+}
+
+fn ordinary_strip_cell(h: &Headless, id: lightcraft_catalog::PhotoId) -> Option<egui::Rect> {
+    h.app.widgets.iter().find(|(name, _)| name == &format!("film:{}", id.0)).map(|(_, r)| *r)
+}
+
+fn ordinary_strip_target_visible(h: &Headless, id: lightcraft_catalog::PhotoId) -> bool {
+    let Some(cell) = ordinary_strip_cell(h, id) else {
+        return false;
+    };
+    let strip = ordinary_strip_rect(h);
+    let Some(hit) = crate::control::widget_hit(&h.app, &format!("film:{}", id.0)) else {
+        return false;
+    };
+    cell.left() >= strip.left() - 0.5
+        && cell.right() <= strip.right() + 0.5
+        && hit.enabled
+        && hit.interact_rect.is_positive()
+        && crate::control::widget_target_visible(&h.view.ctx, Some(hit), cell.center())
+}
+
+fn ordinary_strip_ids(h: &Headless) -> Vec<u64> {
+    let mut ids = h.app.widgets.iter().filter_map(|(name, _)| name.strip_prefix("film:")?.parse().ok()).collect::<Vec<u64>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[test]
+fn ordinary_filmstrip_disjoint_active_follow_paints_destination_without_intermediate_cells() {
+    let (_library, mut h, ids) = ordinary_follow_fixture();
+    let marks = filmstrip_marks(&h);
+    let source = h.app.session.source;
+    let old = h.app.film_scroll.unwrap();
+    let width = ordinary_strip_rect(&h).width();
+    let cell = ordinary_strip_cell(&h, ids[0]).unwrap().width();
+    let near_rank = (width / cell).ceil() as usize;
+    let near = ids[near_rank];
+    h.app.run("library.select", json!({"ids":[near]})).unwrap();
+    h.step();
+    assert!((h.app.film_scroll.unwrap() - old).abs() < width, "near follow retains its glide");
+    assert!(h.step_until(T, |h| ordinary_strip_target_visible(h, near)), "adjacent follow eventually reveals its target");
+    assert!(h.settle(SETTLE));
+    let far = ids[22];
+    let old = h.app.film_scroll.unwrap();
+    h.app.run("library.select", json!({"ids":[far]})).unwrap();
+    h.step();
+    assert!(h.app.film_scroll.unwrap() > old + width, "disjoint view lands before its completed paint");
+    assert!(ordinary_strip_target_visible(&h, far), "full destination thumbnail and enabled registered hit");
+    assert_real_filmstrip_selected_node(&h, far);
+    let offset = h.app.film_scroll.unwrap();
+    let viewport = ordinary_strip_rect(&h).width();
+    let low = (((offset - 4.0 * cell) / cell).floor().max(0.0) as usize).min(ids.len());
+    let high = (((offset + viewport + 4.0 * cell) / cell).ceil() as usize).min(ids.len());
+    let mut expected = ids[low..high].iter().map(|id| id.0).collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(ordinary_strip_ids(&h), expected, "registered cells are destination viewport + existing four-cell overscan only");
+    assert_eq!(h.app.session.selection.active, Some(far));
+    // Explicit horizontal scroll owns the view, even with far selection held.
+    let at = ordinary_strip_rect(&h).center();
+    assert_eq!(h.request("ui.move", json!({"x":at.x,"y":at.y}), T)["ok"], true);
+    assert_eq!(h.request("ui.scroll", json!({"dx":6000.0,"source":"trackpad","unit":"point"}), T)["ok"], true);
+    assert!(h.settle(SETTLE));
+    assert!(!ordinary_strip_target_visible(&h, far));
+    assert_eq!(h.app.session.selection.active, Some(far));
+    h.size = egui::vec2(1120.0, 760.0);
+    h.step();
+    assert_eq!(h.app.session.selection.active, Some(far));
+    assert!(!ordinary_strip_target_visible(&h, far), "resize alone does not take back manual scroll");
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(filmstrip_marks(&h), marks);
+}
+
+#[test]
+fn ordinary_filmstrip_disjoint_follow_declines_held_outside_and_release_frames() {
+    for release in [false, true] {
+        let (_library, mut h, ids) = ordinary_follow_fixture();
+        let strip = ordinary_strip_rect(&h);
+        let at = egui::pos2(strip.center().x, strip.bottom() - 1.0);
+        assert!(strip.contains(at));
+        assert!(!ids.iter().filter_map(|id| ordinary_strip_cell(&h, *id)).any(|r| r.contains(at)), "actual rail gutter, not photo drag");
+        let outside = egui::pos2(strip.center().x, strip.top() - 20.0);
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.events.push(egui::Event::PointerMoved(outside));
+        h.step();
+        assert_eq!(h.view.ctx.input(|i| i.pointer.press_origin()), Some(at));
+        assert!(h.view.ctx.input(|i| i.pointer.any_down()));
+        assert!(h.app.ui.dragging_photos.is_none());
+        let old = h.app.film_scroll.unwrap();
+        let marks = filmstrip_marks(&h);
+        let far = ids[22];
+        h.app.run("library.select", json!({"ids":[far]})).unwrap();
+        if release {
+            h.events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.step();
+        assert_eq!(h.app.session.selection.active, Some(far));
+        assert!(
+            (h.app.film_scroll.unwrap() - old).abs() < strip.width(),
+            "held/released manual gesture must not teleport to far active on that paint"
+        );
+        assert_eq!(filmstrip_marks(&h), marks);
+    }
+}
+
+fn filmstrip_marks(h: &Headless) -> Vec<(lightcraft_catalog::PhotoId, lightcraft_catalog::Flag, u8, Option<lightcraft_catalog::ColorLabel>, bool)> {
+    let mut marks: Vec<_> = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect();
+    marks.sort_unstable_by_key(|p| p.0);
+    marks
+}
+
+fn assert_real_filmstrip_selected_node(h: &Headless, id: lightcraft_catalog::PhotoId) {
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("real AccessKit tree");
+    let node_id = egui::Id::unique(("film", h.app.session.library_generation(), id.0)).accesskit_id();
+    let node = tree.update().nodes.iter().find(|(key, _)| *key == node_id).expect("real filmstrip cell AX node").1.clone();
+    assert_eq!(node.role(), egui::accesskit::Role::ListItem);
+    assert_eq!(node.is_selected(), Some(true));
+}
+
+#[test]
+fn first_completed_loupe_filmstrip_paints_far_selected_exposure_without_intermediate_cells() {
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("film-follow-first-far", 26);
+    let mut app = library.app();
+    app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+    let ids = app.session.visible_cloned();
+    let far = ids[22];
+    app.run("library.select", json!({"ids":[far]})).unwrap();
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    assert!(h.app.widgets.iter().all(|(name, _)| name != "filmstrip"));
+    let selection = h.app.session.selection.clone();
+    let source = h.app.session.source;
+    let marks = filmstrip_marks(&h);
+    // Queue the real route change without the extra frames in request().
+    let reply = h.send("ui.set", json!({"view":"detail","filmstrip":true})).unwrap();
+    h.step();
+    assert_eq!(reply.try_recv().expect("route evaluated on this host frame")["ok"], true);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert!(ordinary_strip_target_visible(&h, far), "far destination owns a full cell on the first completed filmstrip paint");
+    assert_real_filmstrip_selected_node(&h, far);
+    let width = ordinary_strip_rect(&h).width();
+    let cell = ordinary_strip_cell(&h, far).unwrap().width();
+    let offset = h.app.film_scroll.unwrap();
+    assert!(offset > width);
+    let low = (((offset - 4.0 * cell) / cell).floor().max(0.0) as usize).min(ids.len());
+    let high = (((offset + width + 4.0 * cell) / cell).ceil() as usize).min(ids.len());
+    let mut expected = ids[low..high].iter().map(|id| id.0).collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(ordinary_strip_ids(&h), expected, "only the destination and existing overscan are registered");
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(filmstrip_marks(&h), marks);
+}
+
+#[test]
+fn ordinary_filmstrip_changed_filtered_publication_keeps_legacy_follow() {
+    let (_library, mut h, ids) = ordinary_follow_fixture();
+    // Keep a genuinely long filtered list, but remove one physical member
+    // from the already painted source. Same album/order, new publication.
+    h.app.run("photo.rate", json!({"ids": &ids[1..], "rating":1})).unwrap();
+    assert!(h.settle(SETTLE));
+    h.step();
+    let (old_gen, old_ids) = h.app.session.visible_shared();
+    assert_eq!(old_ids.len(), ids.len());
+    let source = h.app.session.source;
+    let old_scroll = h.app.film_scroll.unwrap();
+    let width = ordinary_strip_rect(&h).width();
+    let marks = filmstrip_marks(&h);
+    let far = ids[22];
+    h.app.run("library.filter", json!({"rating":1,"wait":true})).unwrap();
+    h.app.run("library.select", json!({"ids":[far]})).unwrap();
+    let (new_gen, new_ids) = h.app.session.visible_shared();
+    assert_ne!(new_gen, old_gen);
+    assert!(!std::sync::Arc::ptr_eq(&old_ids, &new_ids));
+    assert_eq!(new_ids.len(), ids.len() - 1);
+    assert!(!new_ids.contains(&ids[0]) && new_ids.contains(&far));
+    h.step();
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection.active, Some(far));
+    assert_eq!(filmstrip_marks(&h), marks);
+    assert!((h.app.film_scroll.unwrap() - old_scroll).abs() < width, "an unrelated previous publication may not teleport");
+}
+
+#[test]
+fn ordinary_filmstrip_modal_blocks_new_snap_even_with_far_active() {
+    let (_library, mut h, ids) = ordinary_follow_fixture();
+    let old_scroll = h.app.film_scroll.unwrap();
+    let width = ordinary_strip_rect(&h).width();
+    let marks = filmstrip_marks(&h);
+    let source = h.app.session.source;
+    let far = ids[22];
+    h.app.run("library.select", json!({"ids":[far]})).unwrap();
+    h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+    assert!(h.app.ui.dialog.is_some(), "a real modal owns the route");
+    h.step();
+    assert!(h.app.ui.dialog.is_some());
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection.active, Some(far));
+    assert_eq!(filmstrip_marks(&h), marks);
+    // A fully covered background may skip its filmstrip; if it is still
+    // painted, it must retain the legacy no-teleport first paint.
+    if h.app.widgets.iter().any(|(name, _)| name == "filmstrip") {
+        assert!((h.app.film_scroll.unwrap() - old_scroll).abs() < width, "a modal may not enable the new background snap");
+    }
+}
