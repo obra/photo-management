@@ -116,6 +116,7 @@ fn in_place_completion_names_excluded_videos_without_claiming_pairing() {
             .contains("Not photos (not added as photos; left in place by this import): 2 videos, 0 sidecars, 0 hidden files, 1 other files")
     );
     let expected = "2 videos not added; left in place by this import";
+    assert_eq!(super::video_scope_notice(&receipt).as_deref(), Some(expected));
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
     assert!(toast.contains(expected), "{toast}");
     let all = h.app.session.catalog.photos().collect::<Vec<_>>();
@@ -126,4 +127,12 @@ fn in_place_completion_names_excluded_videos_without_claiming_pairing() {
     for (p, size) in sizes {
         assert_eq!(p.metadata().unwrap().len(), size);
     }
+}
+
+#[test]
+fn in_place_video_scope_notice_uses_only_positive_video_count() {
+    assert_eq!(super::video_scope_notice(&json!({})), None);
+    assert_eq!(super::video_scope_notice(&json!({"videos":0,"other":9,"unsupported":4})), None);
+    assert_eq!(super::video_scope_notice(&json!({"videos":1,"other":9})).as_deref(), Some("1 video not added; left in place by this import"));
+    assert_eq!(super::video_scope_notice(&json!({"videos":2})).as_deref(), Some("2 videos not added; left in place by this import"));
 }

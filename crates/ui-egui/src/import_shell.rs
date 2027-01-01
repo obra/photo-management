@@ -251,15 +251,17 @@ pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value
             if app.import_shell.history_loaded {
                 refresh_history(app, None);
             }
-            app.toast(
-                ctx,
-                tr_format!(
-                    "Import {status}: {added} added, {refused} refused",
-                    status = tr(&status),
-                    added = count(&state["last"], "added"),
-                    refused = count(&state["last"], "refused")
-                ),
+            let mut message = tr_format!(
+                "Import {status}: {added} added, {refused} refused",
+                status = tr(&status),
+                added = count(&state["last"], "added"),
+                refused = count(&state["last"], "refused")
             );
+            if let Some(notice) = video_scope_notice(&state["last"]) {
+                message.push_str(" · ");
+                message.push_str(&notice);
+            }
+            app.toast(ctx, message);
         }
     }
     app.import_shell.state = state;
@@ -355,6 +357,16 @@ fn register_disclosure(ui: &egui::Ui, id: &str, response: &egui::Response) {
     }
 }
 
+/// Only the Add in Place ledger's separately classified videos. This is
+/// a historical action receipt, not a fresh check that files exist.
+fn video_scope_notice(v: &Value) -> Option<String> {
+    match count(v, "videos") {
+        0 => None,
+        1 => Some(tr("1 video not added; left in place by this import").into()),
+        n => Some(tr_format!("{n} videos not added; left in place by this import", n = n)),
+    }
+}
+
 fn summary(ui: &mut egui::Ui, v: &Value) {
     ui.label(tr_format!(
         "{found} found  •  {added} added  •  {here} already here  •  {refused} refused",
@@ -363,6 +375,9 @@ fn summary(ui: &mut egui::Ui, v: &Value) {
         here = count(v, "here"),
         refused = count(v, "refused")
     ));
+    if let Some(notice) = video_scope_notice(v) {
+        ui.label(notice);
+    }
     if count(v, "waiting") > 0 {
         ui.label(tr_format!("{waiting} waiting", waiting = count(v, "waiting")));
     }

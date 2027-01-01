@@ -423,9 +423,9 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 }
 
 /// Preserve the exact saved selection across background import batches.
-fn restore_import_selection(app: &mut LightcraftApp, task: &ImportTask) {
+fn restore_import_selection(app: &mut LightcraftApp, task: &ImportTask, before_batch: &lightcraft_engine::Selection) {
     if let Some(sel) = &task.keep_selection {
-        app.session.host_replace_selection(sel.clone());
+        app.session.host_restore_import_selection(sel.clone(), before_batch);
     }
 }
 
@@ -483,9 +483,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         task.moved_on = true;
     }
     for prepared in batches.into_iter().flatten() {
+        let selection_before_batch = app.session.selection.clone();
         commit_batch(app, &mut task, prepared);
         // arriving photos don't take over the selection
-        restore_import_selection(app, &task);
+        restore_import_selection(app, &task, &selection_before_batch);
         // a Local folder still on screen: its first photo becomes active once there is one (#1447)
         if task.browse && app.session.source == lightcraft_engine::LibrarySource::Folder {
             app.session.keep_active_in_view();
@@ -969,15 +970,31 @@ mod kept_profile_tests {
         );
         app.session.host_replace_selection(saved.clone());
         let before = app.session.host_scope_mutation_revision().unwrap();
-        restore_import_selection(&mut app, &task);
+        let scope_before = app.session.find_similar_presentation_revision();
+        restore_import_selection(&mut app, &task, &saved);
         assert_eq!(app.session.host_scope_mutation_revision(), Some(before));
+        assert_eq!(app.session.find_similar_presentation_revision(), scope_before);
         task.keep_selection = Some(saved.clone());
         app.session.host_replace_selection(lightcraft_engine::Selection::single(lightcraft_catalog::PhotoId(10)));
         let changed = app.session.host_scope_mutation_revision().unwrap();
-        restore_import_selection(&mut app, &task);
+        let changed_scope = app.session.find_similar_presentation_revision().unwrap();
+        let different_before_batch = app.session.selection.clone();
+        restore_import_selection(&mut app, &task, &different_before_batch);
+        assert!(app.session.find_similar_presentation_revision().unwrap() > changed_scope);
         assert_eq!(app.session.selection, saved);
         assert_eq!(app.session.selection.ids.generation(), saved.ids.generation());
         assert!(app.session.host_scope_mutation_revision().unwrap() > changed);
+
+        // A transient selection inside a batch is not a new user presentation.
+        // Exercise the preservation boundary separately from explicit restore.
+        let scope = app.session.find_similar_presentation_revision();
+        let host = app.session.host_scope_mutation_revision().unwrap();
+        app.session.selection = lightcraft_engine::Selection::single(lightcraft_catalog::PhotoId(10));
+        restore_import_selection(&mut app, &task, &saved);
+        assert_eq!(app.session.selection, saved);
+        assert_eq!(app.session.selection.ids.generation(), saved.ids.generation());
+        assert_eq!(app.session.find_similar_presentation_revision(), scope);
+        assert!(app.session.host_scope_mutation_revision().unwrap() > host);
     }
 
     /// An Auto Import whose photos kept their own profile says so also when it has XMP warnings to show. Before, the

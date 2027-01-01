@@ -623,6 +623,10 @@ pub struct Session {
     // scope owner while legacy Session fields and ordinary commands can
     // still mutate the same view directly; never use this as authority.
     host_scope_mutation_revision: Option<u64>,
+    // Checked negative retirement evidence for filtering Find Similar only.
+    // Explicit view ownership is distinct from passive catalog updates and
+    // the older host/semantic diagnostic; this is not general authority.
+    find_similar_presentation_revision: Option<u64>,
     grouped_relink_plan: Option<cmd::missing::GroupedRelinkPlan>,
     grouped_relink_serial: u64,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
@@ -1049,6 +1053,16 @@ impl Session {
         self.host_scope_mutation_revision
     }
 
+    /// Negative retirement evidence for a filtering Find Similar worker.
+    /// A match is not a complete scope lease: only migrated writers are covered.
+    pub fn find_similar_presentation_revision(&self) -> Option<u64> {
+        self.find_similar_presentation_revision
+    }
+
+    fn note_find_similar_presentation_mutation(&mut self) {
+        self.find_similar_presentation_revision = self.find_similar_presentation_revision.and_then(|previous| previous.checked_add(1));
+    }
+
     fn note_host_scope_mutation(&mut self) {
         self.host_scope_mutation_revision = self.host_scope_mutation_revision.and_then(|previous| previous.checked_add(1));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1059,6 +1073,19 @@ impl Session {
     /// canonicalize, query, relink, or reinterpret its physical IDs.
     pub fn host_replace_selection(&mut self, selection: Selection) {
         self.note_host_scope_mutation();
+        self.note_find_similar_presentation_mutation();
+        self.selection = selection;
+    }
+
+    /// A background import batch temporarily selects its arrivals, then
+    /// restores the exact saved selection in the same UI tick. Compare the
+    /// visible selection before the batch, not the temporary import selection.
+    /// The older host diagnostic still records each restore as before.
+    pub fn host_restore_import_selection(&mut self, selection: Selection, before_batch: &Selection) {
+        self.note_host_scope_mutation();
+        if &selection != before_batch {
+            self.note_find_similar_presentation_mutation();
+        }
         self.selection = selection;
     }
 
@@ -1066,6 +1093,7 @@ impl Session {
     pub fn host_set_active(&mut self, active: Option<PhotoId>) {
         if self.selection.active != active {
             self.note_host_scope_mutation();
+            self.note_find_similar_presentation_mutation();
             self.selection.active = active;
         }
     }
@@ -1084,6 +1112,7 @@ impl Session {
     /// keeps its existing active-selection and worker lifecycle.
     pub fn host_begin_browse_folder(&mut self, browse: Browse) {
         self.note_host_scope_mutation();
+        self.note_find_similar_presentation_mutation();
         self.browse = Some(browse);
         self.source = LibrarySource::Folder;
     }
@@ -1093,6 +1122,7 @@ impl Session {
     pub fn host_resolve_browse_path(&mut self, path: String) -> bool {
         if self.browse.as_ref().is_some_and(|b| b.path != path) {
             self.note_host_scope_mutation();
+            self.note_find_similar_presentation_mutation();
             if let Some(browse) = &mut self.browse {
                 browse.path = path;
                 return true;
@@ -1112,6 +1142,7 @@ impl Session {
     pub fn host_set_narrow(&mut self, narrow: Option<lightcraft_catalog::RuleSet>) {
         if self.narrow != narrow {
             self.note_host_scope_mutation();
+            self.note_find_similar_presentation_mutation();
             self.narrow = narrow;
         }
     }
@@ -1129,6 +1160,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             host_scope_mutation_revision: Some(0),
+            find_similar_presentation_revision: Some(0),
             grouped_relink_plan: None,
             grouped_relink_serial: 0,
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
@@ -1388,7 +1420,32 @@ impl Session {
         } else {
             params
         };
-        self.run_command(id, (journal && spec.journal).then_some(params), |s| (spec.run)(s, params)).map_err(|e| match e {
+        self.run_command(id, (journal && spec.journal).then_some(params), |s| {
+            let result = (spec.run)(s, params);
+            // Record admitted explicit scope writes, including same-value
+            // intent and ABA between frames. Passive reads, rejected commands
+            // and execute_fn catalog batches are not presentation commands.
+            if result.is_ok()
+                && matches!(
+                    id,
+                    "library.source"
+                        | "library.browse"
+                        | "library.filter"
+                        | "library.clearFilter"
+                        | "filter.applyPreset"
+                        | "library.refresh"
+                        | "library.select"
+                        | "library.selectAll"
+                        | "library.invertSelection"
+                        | "library.selectBy"
+                        | "library.selectNone"
+                )
+            {
+                s.note_find_similar_presentation_mutation();
+            }
+            result
+        })
+        .map_err(|e| match e {
             // a shared parameter check ([`Session::targets`]) names the command it ran for
             EngineError::BadParams { cmd, msg } if cmd.is_empty() => EngineError::BadParams { cmd: id.to_string(), msg },
             e => e,

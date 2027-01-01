@@ -30,12 +30,13 @@ enum End {
     Failed(String),
 }
 
-/// Negative retirement evidence only. Neither diagnostic is a complete
-/// host lease; the wrapping workstation counter additionally records Archive
-/// coverage and cross-workstation commands that preserve the local route.
+/// Negative retirement evidence only, not a complete host or view lease.
+/// The wrapping workstation counter additionally records Archive coverage
+/// and cross-workstation commands that preserve the local route.
 #[derive(Clone, Copy)]
 struct Presentation {
     route: Option<u64>,
+    scope: Option<u64>,
     workstation_revision: u64,
     view: crate::state::ViewMode,
     workstation: crate::state::Workstation,
@@ -45,6 +46,7 @@ impl Presentation {
     fn capture(app: &LightcraftApp) -> Self {
         Self {
             route: app.host_route_mutation_revision(),
+            scope: app.session.find_similar_presentation_revision(),
             workstation_revision: app.ui.workstation_revision,
             view: app.ui.view,
             workstation: app.ui.workstation(),
@@ -53,7 +55,9 @@ impl Presentation {
 
     fn retired(self, app: &LightcraftApp) -> bool {
         self.route.is_none()
+            || self.scope.is_none()
             || app.host_route_mutation_revision() != self.route
+            || app.session.find_similar_presentation_revision() != self.scope
             || app.ui.workstation_revision != self.workstation_revision
             || app.ui.view != self.view
             || app.ui.workstation() != self.workstation
