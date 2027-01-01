@@ -96,7 +96,11 @@ fn text(account: &Account) -> String {
     let _ = writeln!(out, "  added: {}", t.added);
     let _ = writeln!(out, "  already here: {} (of them copies of other photos: {}, changed since: {})", t.here, t.copies, t.changed);
     let _ = writeln!(out, "  not added: {}", t.refused);
-    let _ = writeln!(out, "Not photos: {} videos, {} sidecars, {} hidden files, {} other files", t.videos, t.sidecars, t.hidden, t.other);
+    let _ = writeln!(
+        out,
+        "Not photos (not added as photos; left in place by this import): {} videos, {} sidecars, {} hidden files, {} other files",
+        t.videos, t.sidecars, t.hidden, t.other
+    );
     let _ = writeln!(out, "Left out: {}; folders that could not be read: {}", t.left_out, t.unreadable_folders);
     for (title, kind) in
         [("Not added", "not added"), ("Folders that could not be read", "folder"), ("Copies", "copy"), ("Changed since they were added", "changed")]

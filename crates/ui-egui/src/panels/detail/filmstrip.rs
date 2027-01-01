@@ -133,8 +133,13 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     child.style_mut().always_scroll_the_only_direction = true;
     // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
     // `grid::follow_active`
-    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
-        != crate::panels::grid::Follow::Stay;
+    let follow_key = egui::Id::unique("film-follow-active");
+    let seen = crate::panels::grid::Seen::strip(app);
+    let previous_seen: Option<(crate::panels::grid::Seen, u64)> = child.ctx().data(|d| d.get_temp(follow_key));
+    let follow_kind = crate::panels::grid::follow_active(child.ctx(), follow_key, seen);
+    let follow = follow_kind != crate::panels::grid::Follow::Stay;
+    let fresh_same_arrangement = follow_kind == crate::panels::grid::Follow::Active
+        && previous_seen.is_none_or(|(old, _)| old.library == seen.library && old.source == seen.source && old.order == seen.order);
     // a wheel notch scrolls a third of its width; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
@@ -359,15 +364,34 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     let mut area = egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).scroll_source(crate::panels::grid::WHEEL_OFF);
     // Small collections retain the original scroll area's touch and accessibility behaviour.
     let last_cells = egui::Id::unique(("film-cell-w", app.session.library_generation()));
-    if let Some((was_w, left, width)) = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(last_cells))
-        && was_w != cell_w
+    let previous = ui.ctx().data(|d| d.get_temp::<OrdinaryViewport>(last_cells));
+    if let Some(old) = &previous
+        && old.cell_w != cell_w
     {
-        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * was_w);
-        let anchor = active_x.filter(|x| (left..=left + width).contains(x)).unwrap_or(left + width / 2.0);
-        area = area.horizontal_scroll_offset((anchor * cell_w / was_w - (anchor - left)).max(0.0));
+        let active_x = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)).map(|i| (i as f32 + 0.5) * old.cell_w);
+        let anchor = active_x.filter(|x| (old.left..=old.left + old.width).contains(x)).unwrap_or(old.left + old.width / 2.0);
+        area = area.horizontal_scroll_offset((anchor * cell_w / old.cell_w - (anchor - old.left)).max(0.0));
+    }
+    // Disjoint automatic Loupe destinations should never request a moving
+    // window of thumbnails on the way to the selected exposure.
+    if let Some(offset) = ordinary_disjoint_follow(
+        app,
+        &child,
+        OrdinaryFollow {
+            ids: &ids,
+            visible_gen,
+            active,
+            fresh_same_arrangement,
+            first_appearance: previous_seen.is_none(),
+            cell_w,
+            previous: previous.as_ref(),
+            wheel,
+            resizing,
+        },
+    ) {
+        area = area.horizontal_scroll_offset(offset);
     }
     area.show_viewport(&mut child, |ui, vp| {
-        ui.ctx().data_mut(|d| d.insert_temp(last_cells, (cell_w, vp.left(), vp.width())));
         if wheel != egui::Vec2::ZERO {
             ui.scroll_with_delta_animation(wheel, egui::style::ScrollAnimation::none());
         }
@@ -381,7 +405,114 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         }
         let screen = Rect::from_min_size(pos2(area.left() + vp.left(), area.top()), vec2(vp.width(), area.height()));
         paint_cells(app, ui, screen, f64::from(vp.left()));
+        // The existing viewport geometry also carries the exact borrowed
+        // publication that was painted. No old list is kept alive by it.
+        let publication = ordinary_viewport_live(app, ui).then(|| (visible_gen, std::sync::Arc::downgrade(&ids)));
+        ui.ctx().data_mut(|d| d.insert_temp(last_cells, OrdinaryViewport { cell_w, left: vp.left(), width: vp.width(), publication }));
     });
+}
+
+#[derive(Clone)]
+struct OrdinaryViewport {
+    cell_w: f32,
+    left: f32,
+    width: f32,
+    publication: Option<(u64, std::sync::Weak<[PhotoId]>)>,
+}
+
+impl OrdinaryViewport {
+    fn same_publication(&self, generation: u64, ids: &std::sync::Arc<[PhotoId]>) -> bool {
+        self.publication
+            .as_ref()
+            .is_some_and(|(old_gen, old)| *old_gen == generation && old.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, ids)))
+    }
+}
+
+fn ordinary_viewport_live(app: &LightcraftApp, ui: &egui::Ui) -> bool {
+    app.ui.view == crate::state::ViewMode::Detail
+        && !app.ui.fullscreen
+        && host::live(ui)
+        && !ui.ctx().will_discard()
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && ui.ctx().input(|i| i.viewport().visible() != Some(false))
+        && crate::contact_sheet::unobstructed(app)
+        && !crate::shortcuts::popup_open(app, ui.ctx())
+}
+
+/// Only a fresh same-source automatic Loupe follow with disjoint viewports
+/// may bypass the ordinary animation. All other routes retain their policy.
+struct OrdinaryFollow<'a> {
+    ids: &'a std::sync::Arc<[PhotoId]>,
+    visible_gen: u64,
+    active: Option<PhotoId>,
+    fresh_same_arrangement: bool,
+    first_appearance: bool,
+    cell_w: f32,
+    previous: Option<&'a OrdinaryViewport>,
+    wheel: egui::Vec2,
+    resizing: bool,
+}
+
+fn ordinary_disjoint_follow(app: &mut LightcraftApp, child: &egui::Ui, input: OrdinaryFollow<'_>) -> Option<f32> {
+    // A held press may have begun in this strip and ended outside of it.
+    // Abstain conservatively for any held/pressed/released pointer frame.
+    let manual_pointer = child.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if !input.fresh_same_arrangement
+        || !ordinary_viewport_live(app, child)
+        || input.resizing
+        || input.wheel != egui::Vec2::ZERO
+        || manual_pointer
+        || app.ui.dragging_photos.is_some()
+        || app.session.view_updating()
+    {
+        return None;
+    }
+    let width = child.available_width();
+    if child.max_rect().intersect(child.clip_rect()).width() + 1.0 < width {
+        return None;
+    }
+    match input.previous {
+        Some(old) if old.cell_w == input.cell_w && (old.width - width).abs() <= 1.0 && old.same_publication(input.visible_gen, input.ids) => {}
+        // A previous Seen with no ordinary viewport may have been painted
+        // in the sectioned filmstrip. Only a truly fresh appearance can
+        // use an offset without a previous ordinary publication witness.
+        None if input.first_appearance => {}
+        _ => return None,
+    }
+    let id = input.active?;
+    let rank = app.look_ahead.position(input.ids, input.visible_gen, id)?;
+    let (generation, current) = app.session.visible_shared();
+    if generation != input.visible_gen
+        || !std::sync::Arc::ptr_eq(&current, input.ids)
+        || input.ids.get(rank) != Some(&id)
+        || app.session.selection.active.map(|id| app.session.catalog.shown_for(id)) != Some(id)
+        || app.session.view_updating()
+    {
+        return None;
+    }
+    let state = egui::scroll_area::State::load(child.ctx(), child.make_persistent_id(egui::IdSalt::new("filmstrip"))).unwrap_or_default();
+    if state.velocity() != egui::Vec2::ZERO || state.overscroll() != egui::Vec2::ZERO {
+        return None;
+    }
+    disjoint_follow_offset(state.clamped_offset().x, width, input.cell_w, input.ids.len(), rank)
+}
+
+fn disjoint_follow_offset(offset: f32, width: f32, cell: f32, count: usize, rank: usize) -> Option<f32> {
+    if rank >= count || !offset.is_finite() || !width.is_finite() || !cell.is_finite() || cell <= 0.0 || width < cell {
+        return None;
+    }
+    let total = count as f32 * cell;
+    if !total.is_finite() {
+        return None;
+    }
+    let limit = (total - width).max(0.0);
+    let old = offset.clamp(0.0, limit);
+    let left = rank as f32 * cell;
+    if left >= old && left + cell <= old + width {
+        return None;
+    }
+    let desired = (left + (cell - width) * 0.5).clamp(0.0, limit);
+    (desired + width <= old || desired >= old + width).then_some(desired)
 }
 
 /// Gap between a filmstrip picture and its selection ring (points).
@@ -492,7 +623,35 @@ pub(crate) fn film_spoken(name: &str, failed: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::film_spoken;
+    use super::{OrdinaryViewport, disjoint_follow_offset, film_spoken};
+
+    #[test]
+    fn viewport_publication_requires_the_exact_painted_arc_and_generation() {
+        use lightcraft_catalog::PhotoId;
+        use std::sync::Arc;
+
+        let ids: Arc<[PhotoId]> = vec![PhotoId(1), PhotoId(2)].into();
+        let lookalike: Arc<[PhotoId]> = ids.to_vec().into();
+        let mut old = OrdinaryViewport { cell_w: 120.0, left: 0.0, width: 600.0, publication: Some((7, Arc::downgrade(&ids))) };
+        assert!(old.same_publication(7, &ids));
+        assert!(!old.same_publication(8, &ids));
+        assert!(!old.same_publication(7, &lookalike));
+        old.publication = None;
+        assert!(!old.same_publication(7, &ids));
+    }
+
+    #[test]
+    fn only_disjoint_centered_loupe_viewports_are_snapped() {
+        let snap = disjoint_follow_offset;
+        assert_eq!(snap(0.0, 600.0, 120.0, 30, 2), None);
+        assert_eq!(snap(0.0, 600.0, 120.0, 30, 5), None, "near animation retained");
+        assert_eq!(snap(0.0, 600.0, 120.0, 30, 20), Some(2160.0));
+        assert_eq!(snap(0.0, 600.0, 120.0, 30, 29), Some(3000.0));
+        assert_eq!(snap(3000.0, 600.0, 120.0, 30, 0), Some(0.0));
+        assert_eq!(snap(0.0, 600.0, 120.0, 30, 30), None);
+        assert_eq!(snap(0.0, 60.0, 120.0, 30, 20), None);
+        assert_eq!(snap(f32::NAN, 600.0, 120.0, 30, 20), None);
+    }
 
     #[test]
     fn a_failed_thumbnail_says_why_it_has_no_picture_after_its_name_or_alone() {

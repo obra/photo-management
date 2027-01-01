@@ -136,6 +136,139 @@ fn a_search_from_the_menu_reads_off_the_ui_thread_and_the_window_goes_on() {
     assert!(toast.starts_with(&format!("{shown} similar photos")), "{toast}");
 }
 
+fn app_with_held_and_native_loaders(guard: Duration) -> (Headless, Drive) {
+    let (mut h, drive) = app_on_a_slow_drive(guard);
+    let held_loader = h.app.session.media.file_loader.take().expect("held reader");
+    let (fs_loader, fs_probe) = lightcraft_engine::files::fs_hooks();
+    h.app.session.media.file_probe = Some(fs_probe);
+    h.app.session.media.file_loader =
+        Some(Arc::new(
+            move |path, max_edge, with| {
+                if path.starts_with("/drive/") { held_loader(path, max_edge, with) } else { fs_loader(path, max_edge, with) }
+            },
+        ));
+    (h, drive)
+}
+
+fn start_held_search_and_await_watch_arrival(
+    h: &mut Headless,
+    drive: &Drive,
+    query: PhotoId,
+    path: &str,
+    size: u64,
+    original_keys: &std::collections::HashSet<String>,
+) -> (PhotoId, String) {
+    assert_eq!(h.app.run("library.findSimilar", json!({"id":query.0})).unwrap(), json!({"background":true,"count":PHOTOS}));
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    // Only the actual scheduled UI scans can add the seen entry. The first
+    // pass observes size but mustn't import; the second stable pass starts
+    // the actual asynchronous ImportTask. No fabricated listing or result.
+    assert!(h.step_until(T, |h| h.app.session.auto_import_seen.get(path) == Some(&size)), "first real watch pass");
+    assert_eq!(h.app.session.catalog.photos().count(), PHOTOS as usize);
+    assert!(
+        h.step_until(T, |h| h.app.session.catalog.photos().count() == PHOTOS as usize + 1 && h.app.import.is_none()),
+        "real import didn't finish"
+    );
+    assert_eq!(h.app.session.auto_import_seen.get(path), Some(&u64::MAX));
+    let new = h.app.session.catalog.photos().find(|p| p.file_name == "arrival.png").expect("actual Watch photo");
+    let new_id = new.id;
+    let new_key = lightcraft_engine::media::content_key(new);
+    assert!(new.in_library());
+    assert!(!original_keys.contains(&new_key));
+    assert_eq!((new.flag, new.rating, new.label, new.deleted), (lightcraft_catalog::Flag::None, 0, None, false));
+    assert_eq!(h.app.session.catalog.albums().find(|a| a.name == "Arrivals").expect("actual import album").photos, vec![new_id]);
+    (new_id, new_key)
+}
+
+fn assert_frozen_signature_coverage(h: &Headless, original_keys: &std::collections::HashSet<String>, new_key: &str, query: PhotoId, new_id: PhotoId) {
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert!(original_keys.iter().all(|key| h.app.session.signatures.contains_key(key)));
+    assert!(!h.app.session.signatures.contains_key(new_key), "the new file wasn't in the frozen read plan");
+    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2);
+    assert!(h.app.session.filter.only.contains(&query));
+    assert!(!h.app.session.filter.only.contains(&new_id));
+}
+
+/// A real watched-folder arrival is not a newer user presentation. The two automatic
+/// listing passes and UI ImportTask commit+restore run while the signature reader is held.
+/// The old search still answers, but coverage refers to the enlarged current catalog.
+#[test]
+fn real_auto_import_arrival_preserves_held_menu_find_similar() {
+    let root = tempfile::tempdir().unwrap();
+    let watch = root.path().join("Watch");
+    std::fs::create_dir(&watch).unwrap();
+    let arrival = watch.join("arrival.png");
+    let (w, hgt) = (48usize, 32usize);
+    let image =
+        lightcraft_raster::Rgba8 { width: w, height: hgt, data: (0..w * hgt).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, 173, 255]).collect() };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(&arrival, &bytes).unwrap();
+    let path = arrival.to_string_lossy().into_owned();
+    let size = bytes.len() as u64;
+
+    // Use the existing held-read fixture for the original twelve contents, but
+    // native filesystem decode/probe for the actual new file. Unlike a fake
+    // import report, the real PNG must pass the real import job and album addition.
+    // Leave room for two scheduled listing passes; the guard is checked before
+    // any release so a timed-out read cannot masquerade as a held worker.
+    let guard = Duration::from_secs(90);
+    let started = Instant::now();
+    let (mut h, drive) = app_with_held_and_native_loaders(guard);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    h.app.run("library.select", json!({"ids":[query.0],"mode":"replace"})).unwrap();
+    let selection = h.app.session.selection.clone();
+    assert_eq!(selection.active, Some(query));
+    assert_eq!(selection.ids.as_slice(), &[query]);
+    let source = h.app.session.source;
+    let filter = h.app.session.filter.clone();
+    let original_keys = h.app.session.catalog.photos().map(|p| lightcraft_engine::media::content_key(p)).collect::<std::collections::HashSet<_>>();
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let originals = physical(&h);
+    assert_eq!(originals.len(), PHOTOS as usize);
+    assert_eq!(original_keys.len(), PHOTOS as usize);
+    assert!(h.app.session.signatures.is_empty());
+
+    // A named auto-import album exercises import_batch_done's real temporary
+    // selection of the imported photo for album.addPhotos, before UI restore.
+    h.app.run("library.autoImport", json!({"folder":watch,"copy":false,"album":"Arrivals"})).unwrap();
+    let route = h.app.host_route_mutation_revision();
+    assert!(route.is_some());
+    let workstation = h.app.ui.workstation_revision;
+    let host = h.app.session.host_scope_mutation_revision().unwrap();
+    let scope = h.app.session.find_similar_presentation_revision();
+    let (new_id, new_key) = start_held_search_and_await_watch_arrival(&mut h, &drive, query, &path, size, &original_keys);
+    assert!(h.app.session.host_scope_mutation_revision().unwrap() > host, "real auto-import restore ran");
+    assert_eq!(h.app.session.find_similar_presentation_revision(), scope, "same visible presentation was preserved");
+    assert_eq!(h.app.session.selection, selection, "automatic import restored the exact logical selection");
+    assert_eq!(h.app.session.selection.ids.generation(), selection.ids.generation(), "actual saved selection restored, not rebuilt");
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_eq!(h.app.ui.workstation_revision, workstation);
+    let after_arrival = physical(&h);
+    assert_eq!(after_arrival.iter().copied().filter(|r| r.0 != new_id).collect::<Vec<_>>(), originals);
+    assert!(h.app.session.signatures.is_empty(), "held search hasn't published any signatures");
+    assert_eq!(rows(&h).len(), 1);
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < guard, "the held read's hang guard must not have expired");
+
+    drive.open.store(true, Ordering::SeqCst);
+    assert!(h.step_until(T, |h| rows(h).is_empty()), "search didn't finish");
+    assert_frozen_signature_coverage(&h, &original_keys, &new_key, query, new_id);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(physical(&h), after_arrival);
+    assert!(h.app.session.cull_run.is_none());
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert_eq!(toast, "6 matched · 12/13 catalog items compared");
+}
+
 /// One search at a time: the menu row is off while one runs and on again after it, and a second
 /// request is refused without touching the first.
 #[test]
@@ -365,6 +498,306 @@ fn migrated_route_aba_retires_a_held_menu_find_similar() {
     assert_eq!(fresh["count"], 0, "fresh explicit search reuses the cache");
     until_done(&mut h);
     assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+}
+
+/// A held real signature worker no longer owns the filter after a newer
+/// explicit filter and selection, even while the same Grid route stays open.
+#[test]
+fn same_route_manual_filter_retires_held_menu_find_similar() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let fixture = |name: &str| h.app.session.catalog.photos().find(|p| p.file_name == name).expect("authored fixture").id;
+    // The existing loader produces horizontal gradients for even filenames,
+    // vertical for odd. The target of the newer filter is not a match.
+    let query = fixture("IMG_0000.arw");
+    let newer = fixture("IMG_0001.arw");
+    let route = h.app.host_route_mutation_revision();
+    assert!(route.is_some(), "same-route retirement witness must be available");
+    let workstation = h.app.ui.workstation_revision;
+    let library = h.app.session.library_generation();
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks_before = physical(&h);
+
+    h.app.run("library.findSimilar", json!({"id": query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    assert_eq!(rows(&h).len(), 1);
+
+    // Real command path, not writes to public Session fields or fake result IDs.
+    // This filter obtains independent ownership of the visible cohort.
+    h.app.run("library.filter", json!({"only": [newer.0], "wait": true})).unwrap();
+    h.app.run("library.select", json!({"ids": [newer.0], "active": newer.0})).unwrap();
+    let filter = h.app.session.filter.clone();
+    assert_eq!(filter.only, vec![newer]);
+    assert_eq!(h.app.session.visible_cloned(), vec![newer]);
+    assert_eq!(h.app.session.active(), Some(newer));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[newer]);
+    assert_eq!(h.app.host_route_mutation_revision(), route, "must exercise same-route supersession");
+    assert_eq!(h.app.ui.workstation_revision, workstation);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.library_generation(), library);
+
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1, "manual commands completed while real worker remained held");
+    assert!(started.elapsed() < GUARD, "held worker guard expired before releasing the drive");
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize, "same-library successful reads remain useful");
+    assert!(rows(&h).is_empty());
+    assert_eq!(h.app.session.filter, filter, "retired worker must not replace the newer visible filter");
+    assert_eq!(h.app.session.visible_cloned(), vec![newer]);
+    assert_eq!(h.app.session.active(), Some(newer));
+    assert_eq!(h.app.session.selection.ids.as_slice(), &[newer]);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(physical(&h), marks_before, "supersession must not change physical marks");
+    assert!(
+        !h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("similar photo") || t.0.contains("catalog items compared")),
+        "retired result must not announce itself"
+    );
+}
+
+// Same-route supersession is independent of old route cancellation.
+// The controlled fixture still executes the real signature worker and
+// derives ids from its authored catalog, never a fabricated result.
+fn held_menu_scope_case(setup: impl FnOnce(&mut Headless, PhotoId, PhotoId), supersede: impl FnOnce(&mut Headless, PhotoId, PhotoId)) {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    let newer = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0001.arw").unwrap().id;
+    h.app.run("library.select", json!({"ids":[query.0],"active":query.0})).unwrap();
+    setup(&mut h, query, newer);
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks = physical(&h);
+    assert!(h.app.session.cull_run.is_none(), "this is a Library fixture, not a live Cull receipt test");
+    let route = h.app.host_route_mutation_revision();
+    let workstation = h.app.ui.workstation_revision;
+    let library = h.app.session.library_generation();
+    assert!(route.is_some());
+    h.app.run("library.findSimilar", json!({"id":query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1), "held search never started");
+    assert_eq!(rows(&h).len(), 1);
+
+    supersede(&mut h, query, newer);
+    let filter = h.app.session.filter.clone();
+    let source = h.app.session.source;
+    let selection = h.app.session.selection.clone();
+    let visible = h.app.session.visible_cloned();
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_eq!(h.app.ui.workstation_revision, workstation);
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert_eq!(h.app.session.library_generation(), library);
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD, "invalid setup: worker guard elapsed");
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize, "retirement must retain genuine same-library reads");
+    assert!(rows(&h).is_empty());
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.visible_cloned(), visible);
+    assert_eq!(physical(&h), marks);
+    assert!(h.app.session.cull_run.is_none());
+    assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
+    assert!(!h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("similar photo") || t.0.contains("catalog items compared")));
+}
+
+#[test]
+fn same_route_filter_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |h, _, newer| {
+            // Explicit even query is independent of the already selected odd
+            // photo; filter ABA cannot be mistaken for selection retirement.
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+        },
+        |h, _, newer| {
+            let initial = h.app.session.filter.clone();
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(newer));
+            assert_eq!(selected.ids.as_slice(), &[newer]);
+            h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+            assert_ne!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected, "filter alone changed");
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            assert_eq!(h.app.session.filter, initial, "ABA occurred between paints");
+            assert_eq!(h.app.session.selection, selected, "no selection-only retirement explanation");
+        },
+    );
+}
+
+#[test]
+fn same_route_preset_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |h, _, newer| {
+            // Save and apply a real filter preset, not a forged in-memory spec.
+            // This fixture's Session has no disk library; save_prefs is a no-op.
+            h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+            h.app.run("filter.savePreset", json!({"name":"Different visible cohort"})).unwrap();
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+        },
+        |h, _, newer| {
+            let initial = h.app.session.filter.clone();
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(newer));
+            assert_eq!(selected.ids.as_slice(), &[newer]);
+            h.app.run("filter.applyPreset", json!({"name":"Different visible cohort"})).unwrap();
+            assert_ne!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected);
+            h.app.run("library.clearFilter", json!({})).unwrap();
+            assert_eq!(h.app.session.filter, initial);
+            assert_eq!(h.app.session.selection, selected);
+        },
+    );
+}
+
+#[test]
+fn same_route_source_aba_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let initial = h.app.session.source;
+            let selected = h.app.session.selection.clone();
+            h.app.run("library.source", json!({"kind":"recentlyAdded","wait":true})).unwrap();
+            assert_ne!(h.app.session.source, initial);
+            h.app.run("library.source", json!({"kind":"all","wait":true})).unwrap();
+            assert_eq!(h.app.session.source, initial);
+            assert_eq!(h.app.session.selection, selected, "source-only ABA must not rely on a changed selection");
+        },
+    );
+}
+
+#[test]
+fn same_value_explicit_filter_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let initial = h.app.session.filter.clone();
+            h.app.run("library.filter", json!({"only":[],"wait":true})).unwrap();
+            assert_eq!(h.app.session.filter, initial, "explicit Filter intent, unchanged value");
+        },
+    );
+}
+
+#[test]
+fn same_selection_host_restore_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, _| {
+            let selection = h.app.session.selection.clone();
+            let revision = h.app.session.host_scope_mutation_revision().unwrap();
+            h.app.session.host_replace_selection(selection.clone());
+            assert_eq!(h.app.session.selection, selection);
+            assert!(h.app.session.host_scope_mutation_revision().unwrap() > revision);
+        },
+    );
+}
+
+#[test]
+fn same_route_new_selection_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, _, newer| {
+            h.app.run("library.select", json!({"ids":[newer.0],"active":newer.0})).unwrap();
+            assert_eq!(h.app.session.active(), Some(newer));
+        },
+    );
+}
+
+#[test]
+fn explicit_same_target_select_retires_held_menu_search() {
+    held_menu_scope_case(
+        |_, _, _| {},
+        |h, query, _| {
+            let selected = h.app.session.selection.clone();
+            assert_eq!(selected.active, Some(query));
+            assert_eq!(selected.ids.as_slice(), &[query]);
+            // A deliberate reselect owns this presentation despite logically
+            // identical membership. Policy is explicit intent, not generation equality.
+            h.app.run("library.select", json!({"ids":[query.0],"active":query.0,"mode":"replace"})).unwrap();
+            assert_eq!(h.app.session.selection, selected);
+        },
+    );
+}
+
+#[test]
+fn same_route_passive_view_queries_and_host_noop_keep_held_search_current() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    h.app.run("library.select", json!({"ids":[query.0],"active":query.0})).unwrap();
+    assert_eq!(h.app.session.active(), Some(query));
+    let route = h.app.host_route_mutation_revision();
+    h.app.run("library.findSimilar", json!({"id":query.0})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    let before = h.app.session.filter.clone();
+    let selected = h.app.session.selection.clone();
+    let host = h.app.session.host_scope_mutation_revision();
+    let active = h.app.session.selection.active;
+    assert_eq!(active, Some(query));
+    h.app.session.host_set_active(active);
+    assert_eq!(h.app.session.host_scope_mutation_revision(), host);
+    h.app.run("library.viewState", json!({})).unwrap();
+    h.app.run("library.waitView", json!({})).unwrap();
+    assert!(h.app.run("library.filter", json!({"notAFilter":true})).is_err(), "invalid filter never took ownership");
+    assert_eq!(h.app.session.filter, before);
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(h.app.host_route_mutation_revision(), route);
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD);
+    drive.open.store(true, Ordering::SeqCst);
+    until_done(&mut h);
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2, "legitimate no-op must not discard useful answer");
+    assert!(h.app.session.filter.only.contains(&query));
+}
+
+#[test]
+fn same_route_filter_change_does_not_retire_read_only_control_answer() {
+    let started = Instant::now();
+    let (mut h, drive) = app_on_a_slow_drive(GUARD);
+    h.app.present_route(ViewMode::PhotoGrid);
+    let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
+    let newer = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0001.arw").unwrap().id;
+    let rx = h.send("engine.execute", json!({"command":"library.findSimilar","params":{"id":query.0,"filter":false}})).unwrap();
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    h.app.run("library.filter", json!({"only":[newer.0],"wait":true})).unwrap();
+    let filter = h.app.session.filter.clone();
+    assert_eq!(filter.only, vec![newer]);
+    let source = h.app.session.source;
+    let selection = h.app.session.selection.clone();
+    let visible = h.app.session.visible_cloned();
+    let physical = |h: &Headless| {
+        let mut rows = h.app.session.catalog.photos().map(|p| (p.id, p.flag, p.rating, p.label, p.deleted)).collect::<Vec<_>>();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    let marks = physical(&h);
+    assert!(h.app.session.cull_run.is_none());
+    assert_eq!(drive.reads.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < GUARD);
+    drive.open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["photos"].as_array().unwrap().len(), PHOTOS as usize / 2);
+    assert_eq!(reply["result"]["coverage"], json!({"scope":"library","unit":"catalogItem","eligible":PHOTOS,"compared":PHOTOS,"unavailable":0}));
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert_eq!(h.app.session.filter, filter);
+    assert_eq!(h.app.session.source, source);
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.visible_cloned(), visible);
+    assert_eq!(physical(&h), marks);
+    assert!(h.app.session.cull_run.is_none());
     assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
 }
 
