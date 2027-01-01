@@ -84,6 +84,7 @@ struct Item {
     lane: u64,
     at: i64,
     clock_untrusted: bool,
+    recorded_offset_seconds: Option<i32>,
     /// `u32::MAX` when the name has no number: after those that have.
     number: u32,
     /// The counter started over just before this one.
@@ -99,6 +100,7 @@ impl Item {
             lane,
             at: moment(shot),
             clock_untrusted: shot.clock_untrusted,
+            recorded_offset_seconds: shot.recorded_offset_seconds,
             number: shot.number.unwrap_or(u32::MAX),
             turned: false,
             hint: shot.hint,
@@ -124,6 +126,32 @@ impl Item {
     /// only their folder in common.
     fn reaches(&self, later: &Item, rules: &Rules) -> bool {
         if dated(self.at) { dated(later.at) && later.at.saturating_sub(self.at) <= reach(rules) } else { self.at == later.at }
+    }
+}
+
+/// Positive evidence carried by an inferred component, not a new camera identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockBasis {
+    Unknown,
+    Known(i32),
+    Mixed,
+}
+
+impl ClockBasis {
+    fn of(item: &Item) -> Self {
+        item.recorded_offset_seconds.map_or(Self::Unknown, Self::Known)
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, basis) | (basis, Self::Unknown) => basis,
+            (Self::Known(a), Self::Known(b)) if a == b => Self::Known(a),
+            _ => Self::Mixed,
+        }
+    }
+
+    fn with_items(self, items: &[Item]) -> Self {
+        items.iter().fold(self, |basis, item| basis.union(Self::of(item)))
     }
 }
 
@@ -243,10 +271,18 @@ impl Splitter<'_> {
         let (count, mut start) = (self.items.len(), 0);
         while start < count {
             let mut end = start + 1;
-            while end < count
-                && let Some(tie) = self.tie(start, end)
-            {
+            let mut basis = ClockBasis::of(&self.items[start]);
+            while end < count {
+                let combined = basis.union(ClockBasis::of(&self.items[end]));
+                if combined == ClockBasis::Mixed {
+                    // A known clock disagreement ends every automatic tie,
+                    // even through intervening unknowns or an earlier bracket.
+                    self.bracket_until = 0;
+                    break;
+                }
+                let Some(tie) = self.tie(start, end, basis) else { break };
                 self.ties[end] = tie;
+                basis = combined;
                 end += 1;
             }
             self.close(start, end);
@@ -255,7 +291,7 @@ impl Splitter<'_> {
     }
 
     /// What ties item `i` to the one before it, in a stack that began at `start`.
-    fn tie(&mut self, start: usize, i: usize) -> Option<Tie> {
+    fn tie(&mut self, start: usize, i: usize, basis: ClockBasis) -> Option<Tie> {
         let (before, item) = (self.items[i - 1], self.items[i]);
         if self.begins(&item) || !self.in_reach(i) || before.clock_untrusted || item.clock_untrusted {
             return None;
@@ -269,7 +305,7 @@ impl Splitter<'_> {
         let free = i > self.bracket_until;
         if stepped
             && free
-            && let Some(frames) = self.bracket(i - 1)
+            && let Some(frames) = self.bracket(i - 1, basis)
         {
             self.bracket_until = i - 1 + frames;
         }
@@ -324,12 +360,16 @@ impl Splitter<'_> {
 
     /// How many photos from item `from` on are one bracket: three or more, each at another exposure, in even steps. Taken
     /// slowly they must be at least two thirds of a stop apart, because light that fades moves the exposure by single ones.
-    fn bracket(&self, from: usize) -> Option<usize> {
+    fn bracket(&self, from: usize, basis: ClockBasis) -> Option<usize> {
         [9usize, 7, 5, 3].into_iter().find(|frames| {
             let Some(shots) = self.items.get(from..from + frames) else { return false };
             let pauses = || shots.windows(2).map(|pair| pair[1].at.saturating_sub(pair[0].at));
             let one_go = shots.windows(2).all(|pair| pair[0].lane == pair[1].lane && !self.begins(&pair[1]));
-            if !one_go || shots.iter().any(|shot| shot.clock_untrusted) || pauses().any(|pause| pause > slow_bracket(self.rules)) {
+            if !one_go
+                || basis.with_items(shots) == ClockBasis::Mixed
+                || shots.iter().any(|shot| shot.clock_untrusted)
+                || pauses().any(|pause| pause > slow_bracket(self.rules))
+            {
                 return false;
             }
             let mut biases = [0i32; 9];
@@ -352,7 +392,7 @@ impl Splitter<'_> {
     fn is_all_brackets(&self, from: usize, to: usize) -> bool {
         let mut at = from;
         while at < to {
-            match self.bracket(at) {
+            match self.bracket(at, ClockBasis::Unknown) {
                 Some(frames) if at + frames <= to => at += frames,
                 _ => return false,
             }
@@ -410,6 +450,7 @@ struct Group {
     since: i64,
     /// The last item of the last piece that ran on into it.
     last: u32,
+    basis: ClockBasis,
 }
 
 /// Puts the pieces in the order of the walk and makes the last ties. The second list is of pieces that were added to a
@@ -424,7 +465,13 @@ fn group(items: &[Item], pieces: &[Piece], known: &Known, rules: &Rules) -> (Vec
     for (_, at) in walk {
         let piece = &pieces[at as usize];
         let first = &items[piece.from as usize];
-        let group = Group { piece: at, frames: piece.to - piece.from, since: first.at, last: piece.to - 1 };
+        let group = Group {
+            piece: at,
+            frames: piece.to - piece.from,
+            since: first.at,
+            last: piece.to - 1,
+            basis: ClockBasis::Unknown.with_items(piece.items(items)),
+        };
         if piece.set {
             groups.push(group);
             continue;
@@ -432,7 +479,11 @@ fn group(items: &[Item], pieces: &[Piece], known: &Known, rules: &Rules) -> (Vec
         if first.hint == Hint::Join && !groups.is_empty() {
             let made = known.into_made.get(&first.key);
             let made = made.and_then(|made| groups.iter().rposition(|group| items[pieces[group.piece as usize].from as usize].key == *made));
-            added.push((made.unwrap_or(groups.len() - 1) as u32, at));
+            let number = made.unwrap_or(groups.len() - 1);
+            // Explicit Join retains its existing authority, but any later
+            // automatic continuation must see all the joined clock evidence.
+            groups[number].basis = groups[number].basis.union(group.basis);
+            added.push((number as u32, at));
             continue;
         }
         let open = latest.get(&first.body()).and_then(|open| Some((*open, groups.get_mut(*open as usize)?)));
@@ -444,6 +495,7 @@ fn group(items: &[Item], pieces: &[Piece], known: &Known, rules: &Rules) -> (Vec
             added.push((number, at));
             open.frames += group.frames;
             open.last = group.last;
+            open.basis = open.basis.union(group.basis);
             continue;
         }
         latest.insert(first.body(), groups.len() as u32);
@@ -461,6 +513,7 @@ fn runs_on(items: &[Item], group: &Group, next: &Group, rules: &Rules) -> bool {
     let first = &items[(next.last + 1 - next.frames) as usize];
     let numbers = first.number == last.number.saturating_add(1) || (last.number == LAST_NUMBER && first.number <= 1);
     first.lane != last.lane
+        && group.basis.union(next.basis) != ClockBasis::Mixed
         && !first.clock_untrusted
         && !last.clock_untrusted
         && first.hint == Hint::None

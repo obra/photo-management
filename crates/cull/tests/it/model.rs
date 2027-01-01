@@ -242,6 +242,7 @@ impl Model {
             single: self.stops[stop].len() == 1,
             exposure_variation: false,
             exposure_protection_uncertain: false,
+            clock_protection: None,
             protection_ticket: None,
         })
     }

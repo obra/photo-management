@@ -1528,7 +1528,7 @@ impl Session {
             self.survey.stage_display.blocked = true;
             return;
         };
-        let Ok(serial) = STAGE_DISPLAY_SERIAL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
+        let Ok(serial) = STAGE_DISPLAY_SERIAL.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
             self.survey.stage_display.blocked = true;
             return;
         };
@@ -1977,7 +1977,7 @@ mod tests {
         fixture_size(&a_path, 7, (1728, 1152));
         fixture_size(&b_path, 31, (1152, 1728));
         let mut s = Session::new().with_fs();
-        s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.open_library(dir.join("library"), false).map_err(|e| e.to_string())?;
         s.survey_pause(true);
         s.execute("library.import", &json!({"paths":[a_path,b_path],"mode":"add"})).map_err(|e| e.to_string())?;
         let a = s.catalog.photos().find(|p| p.width > p.height).ok_or("landscape fixture")?.id;
@@ -2082,7 +2082,7 @@ mod tests {
             let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
         });
         let mut s = Session::new().with_fs();
-        s.open_library(&dir.join("first"), false).map_err(|e| e.to_string())?;
+        s.open_library(dir.join("first"), false).map_err(|e| e.to_string())?;
         s.survey_pause(true);
         s.execute("library.import", &json!({"paths":[first],"mode":"add"})).map_err(|e| e.to_string())?;
         let a = s.catalog.photos().next().ok_or("first real member")?.id;
@@ -2101,7 +2101,7 @@ mod tests {
         s.close_library().map_err(|e| e.to_string())?;
         assert!(old_retired.load(Ordering::Acquire) && old_cancel.load(Ordering::Acquire));
         assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
-        s.open_library(&dir.join("second"), false).map_err(|e| e.to_string())?;
+        s.open_library(dir.join("second"), false).map_err(|e| e.to_string())?;
         s.survey_pause(true);
         s.execute("library.import", &json!({"paths":[second],"mode":"add"})).map_err(|e| e.to_string())?;
         let b = s.catalog.photos().next().ok_or("second real member")?.id;
@@ -2139,7 +2139,7 @@ mod tests {
         fixture_size(&a_path, 7, (1728, 1152));
         fixture_size(&c_path, 31, (1152, 1728));
         let mut s = Session::new().with_fs();
-        s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.open_library(dir.join("library"), false).map_err(|e| e.to_string())?;
         s.survey_pause(true);
         s.execute("library.import", &json!({"paths":[a_path,c_path],"mode":"add"})).map_err(|e| e.to_string())?;
         let a = s.catalog.photos().find(|p| p.width > p.height).ok_or("Stage fixture")?.id;

@@ -22,9 +22,9 @@ impl fmt::Debug for Library {
 }
 
 fn line(shot: &Shot) -> String {
-    let Shot { key, at_ms, clock_untrusted, body, folder, number, bias_thirds, hint, hand } = shot;
+    let Shot { key, at_ms, clock_untrusted, recorded_offset_seconds, body, folder, number, bias_thirds, hint, hand } = shot;
     format!(
-        "#{key} at {at_ms:?} untrusted {clock_untrusted} body {body} folder {folder} number {number:?} bias {bias_thirds:?} {hint:?} hand {hand:?}"
+        "#{key} at {at_ms:?} untrusted {clock_untrusted} offset {recorded_offset_seconds:?} body {body} folder {folder} number {number:?} bias {bias_thirds:?} {hint:?} hand {hand:?}"
     )
 }
 
@@ -95,11 +95,13 @@ fn shot(keys: u64) -> impl Strategy<Value = Shot> {
     let bias = prop_oneof![6 => Just(None), 2 => Just(Some(0)), 1 => Just(Some(-6)), 1 => Just(Some(6))];
     let hint = prop_oneof![16 => Just(Hint::None), 1 => Just(Hint::Break), 1 => Just(Hint::Join)];
     let hand = prop_oneof![14 => Just(None), 1 => (0..3u32).prop_map(Some)];
-    (0..keys, time(), 0..2u32, 0..2u32, number, bias, hint, hand, prop_oneof![8 => Just(false), 1 => Just(true)]).prop_map(
-        |(key, at_ms, body, folder, number, bias_thirds, hint, hand, clock_untrusted)| Shot {
+    let offset = prop_oneof![8 => Just(None), 1 => Just(Some(0)), 1 => Just(Some(-7 * 3600)), 1 => Just(Some(-8 * 3600))];
+    (0..keys, time(), 0..2u32, 0..2u32, number, bias, hint, hand, prop_oneof![8 => Just(false), 1 => Just(true)], offset).prop_map(
+        |(key, at_ms, body, folder, number, bias_thirds, hint, hand, clock_untrusted, offset)| Shot {
             key,
             at_ms,
             clock_untrusted: clock_untrusted && at_ms.is_some(),
+            recorded_offset_seconds: if clock_untrusted || at_ms.is_none() { None } else { offset },
             body,
             folder,
             number: number.map(|n| if n > 9_999 { n - 10_000 } else { n }),
