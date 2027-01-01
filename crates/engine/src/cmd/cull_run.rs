@@ -565,8 +565,8 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcra
                     if cull.exposure_protection_uncertain(catalog,stop){value["exposureProtectionUncertain"]=json!(true);}
                 }
                 if let Some(clock)=clock{value["clockProtection"]=json!(clock);}
-                if cull.scope_ticket_required(catalog,stop) {
-                    if let Some(ticket)=cull.decision_scope_ticket(catalog,stop){value["protectionTicket"]=json!(ticket);}
+                if cull.scope_ticket_required(catalog,stop) && let Some(ticket)=cull.decision_scope_ticket(catalog,stop) {
+                    value["protectionTicket"]=json!(ticket);
                 }
                 value
             }

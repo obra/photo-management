@@ -172,24 +172,21 @@ impl<'de> serde::de::Visitor<'de> for Probe {
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         use serde::de::IgnoredAny;
-        match self {
-            Self::Keys => {
-                let mut keys = Vec::new();
-                while keys.len() < LATCH_LIMIT {
-                    match seq.next_element_seed(Self::Number)? {
-                        None => return Ok(Some(ProbeValue::Keys(keys))),
-                        Some(Some(ProbeValue::Number(key))) => keys.push(key),
-                        Some(_) => {
-                            while seq.next_element::<IgnoredAny>()?.is_some() {}
-                            return Ok(None);
-                        }
+        if let Self::Keys = self {
+            let mut keys = Vec::new();
+            while keys.len() < LATCH_LIMIT {
+                match seq.next_element_seed(Self::Number)? {
+                    None => return Ok(Some(ProbeValue::Keys(keys))),
+                    Some(Some(ProbeValue::Number(key))) => keys.push(key),
+                    Some(_) => {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        return Ok(None);
                     }
                 }
-                if seq.next_element::<IgnoredAny>()?.is_none() {
-                    return Ok(Some(ProbeValue::Keys(keys)));
-                }
             }
-            _ => {}
+            if seq.next_element::<IgnoredAny>()?.is_none() {
+                return Ok(Some(ProbeValue::Keys(keys)));
+            }
         }
         // Wrong shape or first excess element; consume the rest without
         // retaining anything, so the enclosing saved checkpoint is intact.

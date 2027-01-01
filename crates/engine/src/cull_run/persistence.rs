@@ -133,7 +133,7 @@ pub(super) struct GuardUpdate {
 #[derive(Debug)]
 enum Message {
     Update {
-        position: Saved,
+        position: Box<Saved>,
         plain: bool,
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
@@ -170,7 +170,7 @@ impl Writer {
         taste: lightcraft_cull::taste::Taste,
         guard: GuardUpdate,
     ) {
-        if self.tx.send(Message::Update { position, plain, states, pace, taste: Box::new(taste), guard }).is_err() {
+        if self.tx.send(Message::Update { position: Box::new(position), plain, states, pace, taste: Box::new(taste), guard }).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -295,7 +295,7 @@ impl Worker {
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
                     }
-                    self.update(position, plain, states, pace, *taste, guard);
+                    self.update(*position, plain, states, pace, *taste, guard);
                 }
                 Ok(Message::Repartition(partition, epoch)) => {
                     self.membership.partition = partition;
@@ -376,7 +376,7 @@ mod tests {
             taste: Default::default(),
             catalog_sequence: Some(12),
             exposure_guards: None,
-            clock_guards: super::clock_basis::SavedEnvelope::Absent,
+            clock_guards: super::super::clock_basis::SavedEnvelope::Absent,
         };
         assert!(!checkpoint.recover_catalog(12));
         assert_eq!(checkpoint.position, saved);
@@ -403,7 +403,7 @@ mod tests {
             taste: Default::default(),
             catalog_sequence: Some(17),
             exposure_guards: None,
-            clock_guards: super::clock_basis::SavedEnvelope::Absent,
+            clock_guards: super::super::clock_basis::SavedEnvelope::Absent,
         };
         let mut value = serde_json::to_value(&checkpoint).unwrap();
         let good = json!({"version":1,"partition_epoch":2,"trios":[[1,2,3]],"uncertain":false,"legacy_reauth":false});
