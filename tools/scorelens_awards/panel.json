@@ -1,0 +1,1177 @@
+[
+  {
+    "key": "P003",
+    "title": "Fratercula arctica in flight, Borgarfjörður eystri, Iceland, 20240717 1136 1678.jpg",
+    "pair": "P24-bird",
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2024/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/46/Fratercula_arctica_in_flight%2C_Borgarfj%C3%B6r%C3%B0ur_eystri%2C_Iceland%2C_20240717_1136_1678.jpg/960px-Fratercula_arctica_in_flight%2C_Borgarfj%C3%B6r%C3%B0ur_eystri%2C_Iceland%2C_20240717_1136_1678.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Fratercula_arctica_in_flight,_Borgarfj%C3%B6r%C3%B0ur_eystri,_Iceland,_20240717_1136_1678.jpg",
+    "license": "CC BY 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/4.0",
+    "author": "Jakub Hałun",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      1317
+    ],
+    "analysisDimensions": [
+      583,
+      800
+    ],
+    "id": 1,
+    "matched": true,
+    "nimaScore": 6.2
+  },
+  {
+    "key": "P004",
+    "title": "Common kingfisher in flight.jpg",
+    "pair": "P24-bird",
+    "label": "lower_finalist",
+    "rank": 39,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2024/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/29/Common_kingfisher_in_flight.jpg/960px-Common_kingfisher_in_flight.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Common_kingfisher_in_flight.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Prasan Shrestha",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 2,
+    "matched": true,
+    "nimaScore": 5.8
+  },
+  {
+    "key": "P005",
+    "title": "Serra do Papagaio - Acauã Cabral (01).jpg",
+    "pair": "P24-land",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2024/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/47/Serra_do_Papagaio_-_Acau%C3%A3_Cabral_%2801%29.jpg/960px-Serra_do_Papagaio_-_Acau%C3%A3_Cabral_%2801%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Serra_do_Papagaio_-_Acau%C3%A3_Cabral_(01).jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Acauã Heuruel Cabral",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      1440
+    ],
+    "analysisDimensions": [
+      533,
+      800
+    ],
+    "id": 3,
+    "matched": true,
+    "nimaScore": 6.2
+  },
+  {
+    "key": "P006",
+    "title": "Sunset view of Everest.jpg",
+    "pair": "P24-land",
+    "label": "lower_finalist",
+    "rank": 41,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2024/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/72/Sunset_view_of_Everest.jpg/960px-Sunset_view_of_Everest.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Sunset_view_of_Everest.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Nir B. Gurung",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 4,
+    "matched": true,
+    "nimaScore": 6.1
+  },
+  {
+    "key": "P007",
+    "title": "Incense in Vietnam.jpg",
+    "pair": "P23-culture",
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2023/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/21/Incense_in_Vietnam.jpg/960px-Incense_in_Vietnam.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Incense_in_Vietnam.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Trantuanviet",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 5,
+    "matched": false,
+    "nimaScore": 5.5
+  },
+  {
+    "key": "P011",
+    "title": "Hunter baby chameleon.jpg",
+    "pair": "P23-macro",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2023/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/42/Hunter_baby_chameleon.jpg/960px-Hunter_baby_chameleon.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Hunter_baby_chameleon.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Mkrc85",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      629
+    ],
+    "analysisDimensions": [
+      800,
+      524
+    ],
+    "id": 6,
+    "matched": true,
+    "nimaScore": 5.6
+  },
+  {
+    "key": "P012",
+    "title": "Protaetic cuprea ignicollis 2023-03-22 IZE-066.jpg",
+    "pair": "P23-macro",
+    "label": "lower_finalist",
+    "rank": 53,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2023/Results/All",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a9/Protaetic_cuprea_ignicollis_2023-03-22_IZE-066.jpg/960px-Protaetic_cuprea_ignicollis_2023-03-22_IZE-066.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Protaetic_cuprea_ignicollis_2023-03-22_IZE-066.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Dr. Zachi Evenor צחי אבנור",
+    "credit": "https://www.flickr.com/photos/zachievenor/52764611549/",
+    "downloadedDimensions": [
+      960,
+      711
+    ],
+    "analysisDimensions": [
+      800,
+      593
+    ],
+    "id": 7,
+    "matched": true,
+    "nimaScore": 5.5
+  },
+  {
+    "key": "P013",
+    "title": "Mud Cow Racing - Pacu Jawi - West Sumatra, Indonesia.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2019/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/37/Mud_Cow_Racing_-_Pacu_Jawi_-_West_Sumatra%2C_Indonesia.jpg/960px-Mud_Cow_Racing_-_Pacu_Jawi_-_West_Sumatra%2C_Indonesia.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Mud_Cow_Racing_-_Pacu_Jawi_-_West_Sumatra,_Indonesia.jpg",
+    "license": "CC BY 2.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/2.0",
+    "author": "Rodney Ee",
+    "credit": "Pacu Jawi Final-45",
+    "downloadedDimensions": [
+      960,
+      641
+    ],
+    "analysisDimensions": [
+      800,
+      534
+    ],
+    "id": 8,
+    "matched": false,
+    "nimaScore": 5.8
+  },
+  {
+    "key": "P014",
+    "title": "Flèche en feu - Spire on Fire.jpeg",
+    "pair": "P19-arch",
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2019/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/12/Fl%C3%A8che_en_feu_-_Spire_on_Fire.jpeg/960px-Fl%C3%A8che_en_feu_-_Spire_on_Fire.jpeg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Fl%C3%A8che_en_feu_-_Spire_on_Fire.jpeg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "LEVRIER Guillaume",
+    "credit": "Flèche en feu - Spire on Fire.png , converted into JPEG by Habitator terrae",
+    "downloadedDimensions": [
+      960,
+      1347
+    ],
+    "analysisDimensions": [
+      570,
+      800
+    ],
+    "id": 9,
+    "matched": true,
+    "nimaScore": 5.3
+  },
+  {
+    "key": "P015",
+    "title": "Looking upward at the Yick Cheong Building, 13 June 2019.jpg",
+    "pair": "P19-arch",
+    "label": "lower_finalist",
+    "rank": 5,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2019/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/c7/Looking_upward_at_the_Yick_Cheong_Building%2C_13_June_2019.jpg/960px-Looking_upward_at_the_Yick_Cheong_Building%2C_13_June_2019.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Looking_upward_at_the_Yick_Cheong_Building,_13_June_2019.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Benh LIEU SONG ( Flickr )",
+    "credit": "Monster Building Quarry Bay Hong Kong",
+    "downloadedDimensions": [
+      960,
+      1438
+    ],
+    "analysisDimensions": [
+      534,
+      800
+    ],
+    "id": 10,
+    "matched": true,
+    "nimaScore": 6.3
+  },
+  {
+    "key": "P017",
+    "title": "FCAB EMD GT22CU-3 San Pedro - Ascotan.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2018/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/e/ea/FCAB_EMD_GT22CU-3_San_Pedro_-_Ascotan.jpg/960px-FCAB_EMD_GT22CU-3_San_Pedro_-_Ascotan.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:FCAB_EMD_GT22CU-3_San_Pedro_-_Ascotan.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Kabelleger / David Gubler",
+    "credit": "Own work , also available at https://bahnbilder.ch/picture/13135",
+    "downloadedDimensions": [
+      960,
+      593
+    ],
+    "analysisDimensions": [
+      800,
+      494
+    ],
+    "id": 11,
+    "matched": false,
+    "nimaScore": 6.0
+  },
+  {
+    "key": "P018",
+    "title": "Frostedbubble2.jpg",
+    "pair": "P18-still",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2018/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/16/Frostedbubble2.jpg/960px-Frostedbubble2.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Frostedbubble2.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Daniela Rapavá",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      645
+    ],
+    "analysisDimensions": [
+      800,
+      538
+    ],
+    "id": 12,
+    "matched": true,
+    "nimaScore": 5.4
+  },
+  {
+    "key": "P019",
+    "title": "Snowflake macro photography 1.jpg",
+    "pair": "P18-still",
+    "label": "lower_finalist",
+    "rank": 8,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/2018/Results",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d7/Snowflake_macro_photography_1.jpg/960px-Snowflake_macro_photography_1.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Snowflake_macro_photography_1.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Alexey Kljatov",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      720
+    ],
+    "analysisDimensions": [
+      800,
+      600
+    ],
+    "id": 13,
+    "matched": true,
+    "nimaScore": 5.6
+  },
+  {
+    "key": "P020",
+    "title": "Holy SURP Hovhannes Church.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/84/Holy_SURP_Hovhannes_Church.jpg/960px-Holy_SURP_Hovhannes_Church.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Holy_SURP_Hovhannes_Church.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Farzin Izaddoust dar",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 14,
+    "matched": false,
+    "nimaScore": 5.6
+  },
+  {
+    "key": "P021",
+    "title": "The Bug Peek.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b1/The_Bug_Peek.jpg/960px-The_Bug_Peek.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:The_Bug_Peek.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Mildeep",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      639
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 15,
+    "matched": false,
+    "nimaScore": 5.4
+  },
+  {
+    "key": "P022",
+    "title": "Firefighter, Ashton Bay, March 2017.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/7/7b/Firefighter%2C_Ashton_Bay%2C_March_2017.jpg/960px-Firefighter%2C_Ashton_Bay%2C_March_2017.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Firefighter,_Ashton_Bay,_March_2017.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "StevenTerblanche",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      670
+    ],
+    "analysisDimensions": [
+      800,
+      558
+    ],
+    "id": 16,
+    "matched": false,
+    "nimaScore": 6.5
+  },
+  {
+    "key": "P023",
+    "title": "Glühwendel brennt durch.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bc/Gl%C3%BChwendel_brennt_durch.jpg/960px-Gl%C3%BChwendel_brennt_durch.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Gl%C3%BChwendel_brennt_durch.jpg",
+    "license": "FAL",
+    "licenseUrl": "http://artlibre.org/licence/lal/en",
+    "author": "Stefan Krause, Germany",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      1442
+    ],
+    "analysisDimensions": [
+      533,
+      800
+    ],
+    "id": 17,
+    "matched": false,
+    "nimaScore": 6.1
+  },
+  {
+    "key": "P024",
+    "title": "Ніжний ранковий світло.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/2d/%D0%9D%D1%96%D0%B6%D0%BD%D0%B8%D0%B9_%D1%80%D0%B0%D0%BD%D0%BA%D0%BE%D0%B2%D0%B8%D0%B9_%D1%81%D0%B2%D1%96%D1%82%D0%BB%D0%BE.jpg/960px-%D0%9D%D1%96%D0%B6%D0%BD%D0%B8%D0%B9_%D1%80%D0%B0%D0%BD%D0%BA%D0%BE%D0%B2%D0%B8%D0%B9_%D1%81%D0%B2%D1%96%D1%82%D0%BB%D0%BE.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:%D0%9D%D1%96%D0%B6%D0%BD%D0%B8%D0%B9_%D1%80%D0%B0%D0%BD%D0%BA%D0%BE%D0%B2%D0%B8%D0%B9_%D1%81%D0%B2%D1%96%D1%82%D0%BB%D0%BE.jpg",
+    "license": "CC BY-SA 3.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
+    "author": "Balkhovitin",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 18,
+    "matched": false,
+    "nimaScore": 6.2
+  },
+  {
+    "key": "P025",
+    "title": "Swallow flying drinking.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/51/Swallow_flying_drinking.jpg/960px-Swallow_flying_drinking.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Swallow_flying_drinking.jpg",
+    "license": "CC BY-SA 3.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0",
+    "author": "sanchezn",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      584
+    ],
+    "analysisDimensions": [
+      800,
+      487
+    ],
+    "id": 19,
+    "matched": false,
+    "nimaScore": 5.9
+  },
+  {
+    "key": "P026",
+    "title": "Biandintz eta zaldiak - modified2.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a2/Biandintz_eta_zaldiak_-_modified2.jpg/960px-Biandintz_eta_zaldiak_-_modified2.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Biandintz_eta_zaldiak_-_modified2.jpg",
+    "license": "CC BY-SA 2.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/2.0",
+    "author": "Mikel Ortega from Errenteria, Basque Country, Spain, with a retouche by Richard Bartz . See the original file here.",
+    "credit": "bianditz This is a retouched picture , which means that it has been digitally altered from its original version. Modifications: improved in many ways . The original can be viewed here: Biandintz eta zaldiak.jpg : . Modifications made by Richard Bartz .",
+    "downloadedDimensions": [
+      960,
+      665
+    ],
+    "analysisDimensions": [
+      800,
+      554
+    ],
+    "id": 20,
+    "matched": false,
+    "nimaScore": 6.3
+  },
+  {
+    "key": "P027",
+    "title": "Fire breathing 2 Luc Viatour.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/02/Fire_breathing_2_Luc_Viatour.jpg/960px-Fire_breathing_2_Luc_Viatour.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Fire_breathing_2_Luc_Viatour.jpg",
+    "license": "CC BY-SA 3.0",
+    "licenseUrl": "http://creativecommons.org/licenses/by-sa/3.0/",
+    "author": "Luc Viatour",
+    "credit": "Own work www.lucnix.be Nikon case D300 optical Nikon 50mm F1,4",
+    "downloadedDimensions": [
+      960,
+      705
+    ],
+    "analysisDimensions": [
+      800,
+      588
+    ],
+    "id": 21,
+    "matched": false,
+    "nimaScore": 5.7
+  },
+  {
+    "key": "P028",
+    "title": "Locomotives-Roundhouse2.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Picture_of_the_Year/en",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/34/Locomotives-Roundhouse2.jpg/960px-Locomotives-Roundhouse2.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Locomotives-Roundhouse2.jpg",
+    "license": "Public domain",
+    "licenseUrl": "",
+    "author": "Jack Delano",
+    "credit": "This image is available from the United States Library of Congress 's Prints and Photographs division under the digital ID fsac.1a34655 . This tag does not indicate the copyright status of the attached work. A normal copyright tag is still required. See Commons:Licensing .",
+    "downloadedDimensions": [
+      960,
+      745
+    ],
+    "analysisDimensions": [
+      800,
+      621
+    ],
+    "id": 22,
+    "matched": false,
+    "nimaScore": 5.6
+  },
+  {
+    "key": "P029",
+    "title": "Son kanat çırpış.jpg",
+    "pair": "WLE24-land-1",
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d1/Son_kanat_%C3%A7%C4%B1rp%C4%B1%C5%9F.jpg/960px-Son_kanat_%C3%A7%C4%B1rp%C4%B1%C5%9F.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Son_kanat_%C3%A7%C4%B1rp%C4%B1%C5%9F.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Rotadefterim",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      636
+    ],
+    "analysisDimensions": [
+      800,
+      530
+    ],
+    "id": 23,
+    "matched": true,
+    "nimaScore": 5.5
+  },
+  {
+    "key": "P030",
+    "title": "Марсианский пейзаж впадины Карынжарык. Вдали Три Батыра.jpg",
+    "pair": "WLE24-land-2",
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b1/%D0%9C%D0%B0%D1%80%D1%81%D0%B8%D0%B0%D0%BD%D1%81%D0%BA%D0%B8%D0%B9_%D0%BF%D0%B5%D0%B9%D0%B7%D0%B0%D0%B6_%D0%B2%D0%BF%D0%B0%D0%B4%D0%B8%D0%BD%D1%8B_%D0%9A%D0%B0%D1%80%D1%8B%D0%BD%D0%B6%D0%B0%D1%80%D1%8B%D0%BA._%D0%92%D0%B4%D0%B0%D0%BB%D0%B8_%D0%A2%D1%80%D0%B8_%D0%91%D0%B0%D1%82%D1%8B%D1%80%D0%B0.jpg/960px-%D0%9C%D0%B0%D1%80%D1%81%D0%B8%D0%B0%D0%BD%D1%81%D0%BA%D0%B8%D0%B9_%D0%BF%D0%B5%D0%B9%D0%B7%D0%B0%D0%B6_%D0%B2%D0%BF%D0%B0%D0%B4%D0%B8%D0%BD%D1%8B_%D0%9A%D0%B0%D1%80%D1%8B%D0%BD%D0%B6%D0%B0%D1%80%D1%8B%D0%BA._%D0%92%D0%B4%D0%B0%D0%BB%D0%B8_%D0%A2%D1%80%D0%B8_%D0%91%D0%B0%D1%82%D1%8B%D1%80%D0%B0.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:%D0%9C%D0%B0%D1%80%D1%81%D0%B8%D0%B0%D0%BD%D1%81%D0%BA%D0%B8%D0%B9_%D0%BF%D0%B5%D0%B9%D0%B7%D0%B0%D0%B6_%D0%B2%D0%BF%D0%B0%D0%B4%D0%B8%D0%BD%D1%8B_%D0%9A%D0%B0%D1%80%D1%8B%D0%BD%D0%B6%D0%B0%D1%80%D1%8B%D0%BA._%D0%92%D0%B4%D0%B0%D0%BB%D0%B8_%D0%A2%D1%80%D0%B8_%D0%91%D0%B0%D1%82%D1%8B%D1%80%D0%B0.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Максат79",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      540
+    ],
+    "analysisDimensions": [
+      800,
+      450
+    ],
+    "id": 24,
+    "matched": true,
+    "nimaScore": 6.3
+  },
+  {
+    "key": "P031",
+    "title": "Kaçkar Dağları ve Artvin.jpg",
+    "pair": "WLE24-land-3",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/3f/Ka%C3%A7kar_Da%C4%9Flar%C4%B1_ve_Artvin.jpg/960px-Ka%C3%A7kar_Da%C4%9Flar%C4%B1_ve_Artvin.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Ka%C3%A7kar_Da%C4%9Flar%C4%B1_ve_Artvin.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Ismailtasgeldi",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      642
+    ],
+    "analysisDimensions": [
+      800,
+      535
+    ],
+    "id": 25,
+    "matched": true,
+    "nimaScore": 5.9
+  },
+  {
+    "key": "P032",
+    "title": "Şavşatta Sonbahar.jpg",
+    "pair": "WLE24-land-1",
+    "label": "lower_finalist",
+    "rank": 8,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1f/%C5%9Eav%C5%9Fatta_Sonbahar.jpg/960px-%C5%9Eav%C5%9Fatta_Sonbahar.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:%C5%9Eav%C5%9Fatta_Sonbahar.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Turreis10700",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      625
+    ],
+    "analysisDimensions": [
+      800,
+      521
+    ],
+    "id": 26,
+    "matched": true,
+    "nimaScore": 6.0
+  },
+  {
+    "key": "P033",
+    "title": "Un pecheur rentre au port au lever du jour à kerkennah - vue large - tunisie.jpg",
+    "pair": "WLE24-land-2",
+    "label": "lower_finalist",
+    "rank": 9,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0d/Un_pecheur_rentre_au_port_au_lever_du_jour_%C3%A0_kerkennah_-_vue_large_-_tunisie.jpg/960px-Un_pecheur_rentre_au_port_au_lever_du_jour_%C3%A0_kerkennah_-_vue_large_-_tunisie.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Un_pecheur_rentre_au_port_au_lever_du_jour_%C3%A0_kerkennah_-_vue_large_-_tunisie.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Skander zarrad",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 27,
+    "matched": true,
+    "nimaScore": 5.5
+  },
+  {
+    "key": "P034",
+    "title": "Yedigöller Ormanlari.jpg",
+    "pair": "WLE24-land-3",
+    "label": "lower_finalist",
+    "rank": 10,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/93/Yedig%C3%B6ller_Ormanlari.jpg/960px-Yedig%C3%B6ller_Ormanlari.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Yedig%C3%B6ller_Ormanlari.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Kecags",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      720
+    ],
+    "analysisDimensions": [
+      800,
+      600
+    ],
+    "id": 28,
+    "matched": true,
+    "nimaScore": 5.2
+  },
+  {
+    "key": "P035",
+    "title": "A deer in the mist.jpg",
+    "pair": "WLE24-macro-1",
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f3/A_deer_in_the_mist.jpg/960px-A_deer_in_the_mist.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:A_deer_in_the_mist.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "MicheleIlluzzi",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 29,
+    "matched": true,
+    "nimaScore": 6.1
+  },
+  {
+    "key": "P036",
+    "title": "Dudek chocholatý při krmení mláďat.jpg",
+    "pair": "WLE24-macro-2",
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/3f/Dudek_chocholat%C3%BD_p%C5%99i_krmen%C3%AD_ml%C3%A1%C4%8Fat.jpg/960px-Dudek_chocholat%C3%BD_p%C5%99i_krmen%C3%AD_ml%C3%A1%C4%8Fat.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Dudek_chocholat%C3%BD_p%C5%99i_krmen%C3%AD_ml%C3%A1%C4%8Fat.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Luckhy86",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      653
+    ],
+    "analysisDimensions": [
+      800,
+      544
+    ],
+    "id": 30,
+    "matched": true,
+    "nimaScore": 5.2
+  },
+  {
+    "key": "P037",
+    "title": "Empusa Pennata.jpg",
+    "pair": "WLE24-macro-3",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1e/Empusa_Pennata.jpg/960px-Empusa_Pennata.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Empusa_Pennata.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Mkrc85",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      631
+    ],
+    "analysisDimensions": [
+      800,
+      526
+    ],
+    "id": 31,
+    "matched": true,
+    "nimaScore": 5.4
+  },
+  {
+    "key": "P038",
+    "title": "Spotted deer 2081.jpg",
+    "pair": "WLE24-macro-1",
+    "label": "lower_finalist",
+    "rank": 8,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/23/Spotted_deer_2081.jpg/960px-Spotted_deer_2081.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Spotted_deer_2081.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Dasrath Shrestha Beejukchhen",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 32,
+    "matched": true,
+    "nimaScore": 5.7
+  },
+  {
+    "key": "P039",
+    "title": "Lineated barbet as caring parent.jpg",
+    "pair": "WLE24-macro-2",
+    "label": "lower_finalist",
+    "rank": 9,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/bd/Lineated_barbet_as_caring_parent.jpg/960px-Lineated_barbet_as_caring_parent.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Lineated_barbet_as_caring_parent.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Asker Ibne Firoz",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      720
+    ],
+    "analysisDimensions": [
+      800,
+      600
+    ],
+    "id": 33,
+    "matched": true,
+    "nimaScore": 5.4
+  },
+  {
+    "key": "P040",
+    "title": "Baby mediterrenian chameleon.jpg",
+    "pair": "WLE24-macro-3",
+    "label": "lower_finalist",
+    "rank": 7,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Earth_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0e/Baby_mediterrenian_chameleon.jpg/960px-Baby_mediterrenian_chameleon.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Baby_mediterrenian_chameleon.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Mkrc85",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      1375
+    ],
+    "analysisDimensions": [
+      559,
+      800
+    ],
+    "id": 34,
+    "matched": true,
+    "nimaScore": 6.3
+  },
+  {
+    "key": "P041",
+    "title": "Redentor Over Clouds 1.jpg",
+    "pair": "WLM24-arch-1",
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1b/Redentor_Over_Clouds_1.jpg/960px-Redentor_Over_Clouds_1.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Redentor_Over_Clouds_1.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Donatas Dabravolskas",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 35,
+    "matched": true,
+    "nimaScore": 6.5
+  },
+  {
+    "key": "P042",
+    "title": "Червоний корпус на заході сонця.jpg",
+    "pair": "WLM24-arch-2",
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a4/%D0%A7%D0%B5%D1%80%D0%B2%D0%BE%D0%BD%D0%B8%D0%B9_%D0%BA%D0%BE%D1%80%D0%BF%D1%83%D1%81_%D0%BD%D0%B0_%D0%B7%D0%B0%D1%85%D0%BE%D0%B4%D1%96_%D1%81%D0%BE%D0%BD%D1%86%D1%8F.jpg/960px-%D0%A7%D0%B5%D1%80%D0%B2%D0%BE%D0%BD%D0%B8%D0%B9_%D0%BA%D0%BE%D1%80%D0%BF%D1%83%D1%81_%D0%BD%D0%B0_%D0%B7%D0%B0%D1%85%D0%BE%D0%B4%D1%96_%D1%81%D0%BE%D0%BD%D1%86%D1%8F.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:%D0%A7%D0%B5%D1%80%D0%B2%D0%BE%D0%BD%D0%B8%D0%B9_%D0%BA%D0%BE%D1%80%D0%BF%D1%83%D1%81_%D0%BD%D0%B0_%D0%B7%D0%B0%D1%85%D0%BE%D0%B4%D1%96_%D1%81%D0%BE%D0%BD%D1%86%D1%8F.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Ryzhkov Oleksandr",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      717
+    ],
+    "analysisDimensions": [
+      800,
+      598
+    ],
+    "id": 36,
+    "matched": true,
+    "nimaScore": 6.0
+  },
+  {
+    "key": "P043",
+    "title": "DSC 0548 meteora monastery 2.jpg",
+    "pair": "WLM24-arch-3",
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/97/DSC_0548_meteora_monastery_2.jpg/960px-DSC_0548_meteora_monastery_2.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:DSC_0548_meteora_monastery_2.jpg",
+    "license": "CC BY 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/4.0",
+    "author": "Jolovema",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 37,
+    "matched": true,
+    "nimaScore": 5.9
+  },
+  {
+    "key": "P044",
+    "title": "Jutro iznad Avale.jpg",
+    "pair": "WLM24-arch-1",
+    "label": "lower_finalist",
+    "rank": 8,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/37/Jutro_iznad_Avale.jpg/960px-Jutro_iznad_Avale.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Jutro_iznad_Avale.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Ivanbuki",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 38,
+    "matched": true,
+    "nimaScore": 6.2
+  },
+  {
+    "key": "P045",
+    "title": "Hadi Dehghanpour-23.jpg",
+    "pair": "WLM24-arch-2",
+    "label": "lower_finalist",
+    "rank": 9,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/29/Hadi_Dehghanpour-23.jpg/960px-Hadi_Dehghanpour-23.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Hadi_Dehghanpour-23.jpg",
+    "license": "CC BY 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by/4.0",
+    "author": "Dehghanpourpix",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 39,
+    "matched": true,
+    "nimaScore": 5.3
+  },
+  {
+    "key": "P046",
+    "title": "La basilica al tramonto.jpg",
+    "pair": "WLM24-arch-3",
+    "label": "lower_finalist",
+    "rank": 10,
+    "awardPage": "https://commons.wikimedia.org/wiki/Wiki_Loves_Monuments_2024_winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6e/La_basilica_al_tramonto.jpg/960px-La_basilica_al_tramonto.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:La_basilica_al_tramonto.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Domeian",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 40,
+    "matched": true,
+    "nimaScore": 6.1
+  },
+  {
+    "key": "P047",
+    "title": "Auyo village flood 06.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2023/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/14/Auyo_village_flood_06.jpg/960px-Auyo_village_flood_06.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Auyo_village_flood_06.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "SMMIMAGES",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      641
+    ],
+    "analysisDimensions": [
+      800,
+      534
+    ],
+    "id": 41,
+    "matched": false,
+    "nimaScore": 5.2
+  },
+  {
+    "key": "P048",
+    "title": "Stormy day in somalia.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2023/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/d/d7/Stormy_day_in_somalia.jpg/960px-Stormy_day_in_somalia.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Stormy_day_in_somalia.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Negonasr",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 42,
+    "matched": false,
+    "nimaScore": 5.8
+  },
+  {
+    "key": "P049",
+    "title": "Kids and the river.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2023/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/66/Kids_and_the_river.jpg/960px-Kids_and_the_river.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Kids_and_the_river.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "MOHAMEDOSMAN27",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      649
+    ],
+    "analysisDimensions": [
+      800,
+      541
+    ],
+    "id": 43,
+    "matched": false,
+    "nimaScore": 6.1
+  },
+  {
+    "key": "P050",
+    "title": "L'artisan graveur.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 1,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/fb/L%27artisan_graveur.jpg/960px-L%27artisan_graveur.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:L%27artisan_graveur.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Fawzi Demmane",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      638
+    ],
+    "analysisDimensions": [
+      800,
+      532
+    ],
+    "id": 44,
+    "matched": false,
+    "nimaScore": 5.7
+  },
+  {
+    "key": "P051",
+    "title": "تجفيف زهور عباد القمر.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/69/%D8%AA%D8%AC%D9%81%D9%8A%D9%81_%D8%B2%D9%87%D9%88%D8%B1_%D8%B9%D8%A8%D8%A7%D8%AF_%D8%A7%D9%84%D9%82%D9%85%D8%B1.jpg/960px-%D8%AA%D8%AC%D9%81%D9%8A%D9%81_%D8%B2%D9%87%D9%88%D8%B1_%D8%B9%D8%A8%D8%A7%D8%AF_%D8%A7%D9%84%D9%82%D9%85%D8%B1.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:%D8%AA%D8%AC%D9%81%D9%8A%D9%81_%D8%B2%D9%87%D9%88%D8%B1_%D8%B9%D8%A8%D8%A7%D8%AF_%D8%A7%D9%84%D9%82%D9%85%D8%B1.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Doaa Adel2023",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      641
+    ],
+    "analysisDimensions": [
+      800,
+      534
+    ],
+    "id": 45,
+    "matched": false,
+    "nimaScore": 5.6
+  },
+  {
+    "key": "P052",
+    "title": "Gusarura Icyayi.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 2,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/5/54/Gusarura_Icyayi.jpg/960px-Gusarura_Icyayi.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:Gusarura_Icyayi.jpg",
+    "license": "CC0",
+    "licenseUrl": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+    "author": "Germain92",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 46,
+    "matched": false,
+    "nimaScore": 5.3
+  },
+  {
+    "key": "P053",
+    "title": "MN004.jpg",
+    "pair": null,
+    "label": "podium",
+    "rank": 3,
+    "awardPage": "https://commons.wikimedia.org/wiki/Commons:Wiki_Loves_Africa_2024/Winners",
+    "sourceUrl": "https://thumb.wikimedia.org/wikipedia/commons/thumb/2/21/MN004.jpg/960px-MN004.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "filePage": "https://commons.wikimedia.org/wiki/File:MN004.jpg",
+    "license": "CC BY-SA 4.0",
+    "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
+    "author": "Negonasr",
+    "credit": "Own work",
+    "downloadedDimensions": [
+      960,
+      640
+    ],
+    "analysisDimensions": [
+      800,
+      533
+    ],
+    "id": 47,
+    "matched": false,
+    "nimaScore": 5.6
+  }
+]
