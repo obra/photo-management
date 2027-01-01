@@ -2570,6 +2570,239 @@ fn persistent_reimport_keeps_copy_and_collection_ids_and_capture_time() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A deliberately offline master and virtual copy. The expanded catalog adds a real JPEG
+/// and a new virtual copy of the original master, with its own independent marks.
+fn marking_reimport_catalog(path: &Path, originals: &Path, expanded: bool) {
+    use crate::lightroom_fixture::{self as fixture, Field::Integer as I, Table, text};
+    let mut tables = fixture::one_photo(originals, "");
+    let files = tables.iter_mut().find(|t| t.name == "AgLibraryFile").unwrap();
+    if expanded {
+        files.rows.push(vec![I(2), text("marks-file-2"), text("new"), text("JPG"), I(1), text("new.JPG")]);
+    }
+    let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+    images.columns =
+        "id_local INTEGER PRIMARY KEY, id_global, fileFormat, fileHeight, fileWidth, masterImage, pick, rating, rootFile, copyName, colorLabels";
+    images.rows = vec![
+        vec![I(101), text("marks-master"), text("RAW"), I(240), I(320), I(0), I(1), I(5), I(1), text(""), text("Blue")],
+        vec![I(102), text("marks-copy"), text("RAW"), I(240), I(320), I(101), I(-1), I(2), I(1), text("Local proof copy"), text("Red")],
+    ];
+    if expanded {
+        images.rows.extend([
+            vec![I(103), text("marks-new-master"), text("JPEG"), I(240), I(320), I(0), I(-1), I(3), I(2), text(""), text("Red")],
+            vec![I(104), text("marks-new-copy"), text("RAW"), I(240), I(320), I(101), I(1), I(1), I(1), text("New proof copy"), text("Blue")],
+        ]);
+    }
+    let develops = tables.iter_mut().find(|t| t.name == "Adobe_imageDevelopSettings").unwrap();
+    develops.rows = vec![vec![I(1), I(101), text("s = { Exposure2012 = 1.25 }")], vec![I(2), I(102), text("s = { Exposure2012 = -0.5 }")]];
+    tables.push(Table {
+        name: "Adobe_variablesTable",
+        columns: "id_local INTEGER PRIMARY KEY, name, value",
+        rows: vec![vec![I(1), text("Adobe_storeProviderID"), text("19D89C09-6AC0-4667-89B0-8F08F2154BC9")]],
+    });
+    fixture::write(path, &tables);
+}
+
+fn reimport_marking_id(report: &Value, source: &str) -> PhotoId {
+    PhotoId(report["mapping"][source].as_u64().unwrap())
+}
+
+fn reimport_marking_witness(s: &crate::Session, ids: [PhotoId; 2]) -> Value {
+    json!(ids.map(|id| {
+        let p = s.catalog.photo(id).unwrap();
+        json!([p.flag, p.rating, p.label, p.copy_of, p.copy_name, p.deleted])
+    }))
+}
+
+fn reimport_marking_exposure(s: &crate::Session, ids: [PhotoId; 2]) -> [f64; 2] {
+    ids.map(|id| s.catalog.photo(id).unwrap().develop.light.exposure)
+}
+
+struct MarkingReimportFixture {
+    dir: PathBuf,
+    catalog: PathBuf,
+    originals: PathBuf,
+    library: PathBuf,
+}
+
+impl MarkingReimportFixture {
+    fn new(tag: &str) -> Self {
+        let dir = std::fs::canonicalize(crate::lightroom_fixture::dir(tag)).unwrap();
+        let catalog = dir.join("authored.lrcat");
+        let originals = dir.join("originals");
+        std::fs::create_dir_all(originals.join("Photos")).unwrap();
+        marking_reimport_catalog(&catalog, &originals, false);
+        let library = dir.join("library");
+        Self { dir, catalog, originals, library }
+    }
+
+    fn import(&self, s: &mut crate::Session, update_existing: bool) -> Value {
+        let report = s.execute("library.importLightroom", &json!({"path":self.catalog,"updateExisting":update_existing})).unwrap();
+        assert_eq!(report["failed"], json!([]));
+        assert_eq!(report["skipped"], json!([]));
+        assert_eq!(report["missing"], json!([self.originals.join("Photos/test.ARW")]));
+        report
+    }
+
+    fn initial(&self) -> (crate::Session, [PhotoId; 2], Value) {
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(&self.library, false).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+        let first = self.import(&mut s, false);
+        assert_eq!(first["imported"], 2);
+        assert_eq!(s.catalog.len(), 2);
+        let ids = [reimport_marking_id(&first, "101"), reimport_marking_id(&first, "102")];
+        let [master, copy] = ids.map(|id| s.catalog.photo(id).unwrap());
+        let blue = s.catalog.label_from_name("Blue").unwrap();
+        let red = s.catalog.label_from_name("Red").unwrap();
+        assert_ne!(blue, red);
+        assert_eq!((master.flag, master.rating, master.label, master.copy_of), (Flag::Pick, 5, Some(blue), None));
+        assert_eq!((copy.flag, copy.rating, copy.label, copy.copy_of), (Flag::Reject, 2, Some(red), Some(ids[0])));
+        assert_eq!(copy.copy_name.as_deref(), Some("Local proof copy"));
+        assert_eq!(reimport_marking_exposure(&s, ids), [1.25, -0.5]);
+        assert!(!self.originals.join("Photos/test.ARW").exists());
+        (s, ids, first["mapping"].clone())
+    }
+
+    fn local_decisions(&self, s: &mut crate::Session, ids: [PhotoId; 2]) -> Value {
+        let [master, copy] = ids;
+        let blue = s.catalog.label_from_name("Blue").unwrap();
+        // Deliberate neutral values are choices too, not missing data.
+        s.commit(
+            "Independent local marks",
+            Op::Batch {
+                ops: vec![
+                    Op::SetFlag { id: master, flag: Flag::None },
+                    Op::SetRating { id: master, rating: 0 },
+                    Op::SetLabel { id: master, label: None },
+                    Op::SetFlag { id: copy, flag: Flag::Pick },
+                    Op::SetRating { id: copy, rating: 4 },
+                    Op::SetLabel { id: copy, label: Some(blue) },
+                ],
+            },
+        )
+        .unwrap();
+        let [m, c] = ids.map(|id| s.catalog.photo(id).unwrap());
+        assert_eq!((m.flag, m.rating, m.label), (Flag::None, 0, None));
+        assert_eq!((c.flag, c.rating, c.label), (Flag::Pick, 4, Some(blue)));
+        for (id, exposure) in [(master, 0.75), (copy, -1.0)] {
+            let mut local = (*s.catalog.photo(id).unwrap().develop).clone();
+            local.light.exposure = exposure;
+            s.set_develop(id, local, "Independent local Develop edit").unwrap();
+        }
+        let expected = reimport_marking_witness(s, ids);
+        s.close_library().unwrap();
+        s.open_library(&self.library, false).unwrap();
+        assert_eq!(reimport_marking_witness(s, ids), expected);
+        assert_eq!(reimport_marking_exposure(s, ids), [0.75, -1.0]);
+        expected
+    }
+
+    fn expand(&self) {
+        let image = lightcraft_raster::Rgba8 { width: 320, height: 240, data: vec![[40, 90, 130, 255]; 320 * 240] };
+        std::fs::write(self.originals.join("Photos/new.JPG"), lightcraft_preview::encode_jpeg(&image).unwrap()).unwrap();
+        marking_reimport_catalog(&self.catalog, &self.originals, true);
+    }
+}
+
+impl Drop for MarkingReimportFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn cold_reimport_preserves_marks_independent_of_develop(update_existing: bool, tag: &str) {
+    let fixture = MarkingReimportFixture::new(tag);
+    let (mut s, ids, mapping) = fixture.initial();
+    let expected = fixture.local_decisions(&mut s, ids);
+    let repeat = fixture.import(&mut s, update_existing);
+    assert_eq!(repeat["imported"], 0);
+    assert_eq!(repeat["mapping"], mapping);
+    assert_eq!(s.catalog.len(), 2);
+    let observed = reimport_marking_witness(&s, ids);
+    let expected_exposure = if update_existing { [1.25, -0.5] } else { [0.75, -1.0] };
+    assert_eq!(reimport_marking_exposure(&s, ids), expected_exposure);
+    s.close_library().unwrap();
+    s.open_library(&fixture.library, false).unwrap();
+    assert_eq!(reimport_marking_witness(&s, ids), observed, "observe the persisted result first, even if wrong");
+    assert_eq!(reimport_marking_exposure(&s, ids), expected_exposure);
+    s.close_library().unwrap();
+    assert_eq!(observed, expected, "new default: preserve independently chosen marks, regardless of updateExisting Develop policy");
+}
+
+#[test]
+fn cold_lightroom_reimport_preserves_local_marks_with_develop_preservation() {
+    cold_reimport_preserves_marks_independent_of_develop(false, "marks-preserve-develop");
+}
+
+#[test]
+fn cold_lightroom_reimport_preserves_local_marks_with_develop_replacement() {
+    cold_reimport_preserves_marks_independent_of_develop(true, "marks-replace-develop");
+}
+
+fn assert_new_marking_records(s: &crate::Session, fixture: &MarkingReimportFixture, report: &Value, old_ids: [PhotoId; 2]) -> [PhotoId; 2] {
+    let new_ids = [reimport_marking_id(report, "103"), reimport_marking_id(report, "104")];
+    assert_ne!(old_ids[0], old_ids[1]);
+    assert_ne!(new_ids[0], new_ids[1]);
+    assert!(new_ids.iter().all(|id| !old_ids.contains(id)));
+    let [new_master, new_copy] = new_ids.map(|id| s.catalog.photo(id).unwrap());
+    let red = s.catalog.label_from_name("Red").unwrap();
+    let blue = s.catalog.label_from_name("Blue").unwrap();
+    assert_ne!(red, blue);
+    assert_eq!((new_master.flag, new_master.rating, new_master.label, new_master.copy_of), (Flag::Reject, 3, Some(red), None));
+    assert_eq!((new_copy.flag, new_copy.rating, new_copy.label, new_copy.copy_of), (Flag::Pick, 1, Some(blue), Some(old_ids[0])));
+    assert_eq!(new_copy.copy_name.as_deref(), Some("New proof copy"));
+    assert_eq!(source_path(new_master), fixture.originals.join("Photos/new.JPG").to_str());
+    assert_eq!(source_path(new_copy), fixture.originals.join("Photos/test.ARW").to_str());
+    assert!(!new_master.deleted && !new_copy.deleted);
+    new_ids
+}
+
+#[test]
+fn fresh_expanded_lightroom_import_keeps_source_marks_of_new_master_and_copy() {
+    let fixture = MarkingReimportFixture::new("marks-fresh-expanded-control");
+    fixture.expand();
+    let mut s = crate::Session::new().with_fs();
+    s.open_library(&fixture.library, false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let report = fixture.import(&mut s, false);
+    assert_eq!(report["imported"], 4);
+    assert_eq!(s.catalog.len(), 4);
+    let ids = [reimport_marking_id(&report, "101"), reimport_marking_id(&report, "102")];
+    assert_new_marking_records(&s, &fixture, &report, ids);
+    s.close_library().unwrap();
+}
+
+#[test]
+fn expanded_lightroom_reimport_preserves_old_marks_imports_own_new_marks_and_undoes_once() {
+    let fixture = MarkingReimportFixture::new("marks-new-records-and-undo");
+    let (mut s, ids, _) = fixture.initial();
+    let expected = fixture.local_decisions(&mut s, ids);
+    fixture.expand();
+    let undo0 = s.undo.len();
+    let report = fixture.import(&mut s, false);
+    assert_eq!(report["imported"], 2);
+    assert_eq!(s.catalog.len(), 4);
+    assert_eq!([reimport_marking_id(&report, "101"), reimport_marking_id(&report, "102")], ids);
+    let new_ids = assert_new_marking_records(&s, &fixture, &report, ids);
+    assert_eq!(reimport_marking_exposure(&s, ids), [0.75, -1.0]);
+    let observed = reimport_marking_witness(&s, ids);
+    // This one owner operation must be one undo, even when a file step made a new record.
+    assert_eq!(s.undo.len(), undo0 + 1);
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.len(), 2);
+    assert!(new_ids.into_iter().all(|id| s.catalog.photo(id).is_none()));
+    assert_eq!(reimport_marking_witness(&s, ids), expected);
+    assert_eq!(reimport_marking_exposure(&s, ids), [0.75, -1.0]);
+    s.close_library().unwrap();
+    s.open_library(&fixture.library, false).unwrap();
+    assert_eq!(s.catalog.len(), 2);
+    assert_eq!(reimport_marking_witness(&s, ids), expected);
+    assert!(fixture.originals.join("Photos/new.JPG").is_file());
+    assert!(!fixture.originals.join("Photos/new.xmp").exists());
+    s.close_library().unwrap();
+    assert_eq!(observed, expected, "new default: importing new photos and copies cannot replace old marks");
+}
+
 /// Issue #3114: a library on exFAT (no hard links) aborted every import when saving the archive.
 #[test]
 fn imports_into_a_library_on_a_volume_without_hard_links() {
