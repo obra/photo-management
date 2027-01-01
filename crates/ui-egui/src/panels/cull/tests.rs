@@ -2162,6 +2162,152 @@ fn compact_recorded_clock_disagreement_discloses_guard_without_more_dock_height(
     assert_eq!(physical(&h), marks);
 }
 
+// The adaptive bottom rail may hide direct commands behind More, but it
+// must not give two real controls the same piece of pointer territory.
+fn stage_dock_overlaps(h: &Headless) -> Vec<String> {
+    let mut controls = Vec::new();
+    for name in ["cull:keep", "cull:skip", "cull:more", "cull:undo"] {
+        controls.push((name, dock_control_rect(h, name)));
+    }
+    for name in ["cull:pick", "cull:reject", "cull:clear", "cull:compare", "cull:zoom"] {
+        // Roomy desktop controls remain direct. At a smaller width their
+        // deliberate absence is fine; the actual More menu replaces them.
+        if h.size.x >= 1025.0 || crate::control::widget_hit(&h.app, name).is_some() {
+            controls.push((name, dock_control_rect(h, name)));
+        }
+    }
+    for name in ["cull:reads-toggle", "cull:hints"] {
+        if crate::control::widget_hit(&h.app, name).is_some() {
+            controls.push((name, dock_control_rect(h, name)));
+        }
+    }
+    let mut overlaps = Vec::new();
+    for (i, &(a, a_rect)) in controls.iter().enumerate() {
+        for &(b, b_rect) in &controls[i + 1..] {
+            let shared = a_rect.intersect(b_rect);
+            let hit_rect = |name| {
+                let hit = crate::control::widget_hit(&h.app, name).unwrap();
+                h.view.ctx.layer_transform_to_global(hit.layer_id).map_or(hit.interact_rect, |transform| transform * hit.interact_rect)
+            };
+            let shared_hit = hit_rect(a).intersect(hit_rect(b));
+            if (shared.width() > 0.5 && shared.height() > 0.5) || (shared_hit.width() > 0.5 && shared_hit.height() > 0.5) {
+                overlaps.push(format!("{}×{}: {a} {a_rect:?} / {b} {b_rect:?}; shared {shared:?}, hit {shared_hit:?}", h.size.x, h.size.y));
+            }
+        }
+    }
+    overlaps
+}
+
+fn stage_dock_ready_geometry(h: &mut Headless, target: super::Target, width: f32) -> (egui::Rect, egui::Rect) {
+    h.size = egui::vec2(width, 700.0);
+    h.step();
+    assert!(
+        h.step_until(TIMEOUT, |h| {
+            h.app.cull_view.mode == Mode::Stage
+                && h.app.cull_view.displayed_ready
+                && h.app.cull_view.displayed == Some(target)
+                && h.app.session.cull_seen_decision(lightcraft_catalog::PhotoId(target.photo))
+        }),
+        "the selected frame must really paint at {width}"
+    );
+    assert!(h.settle(TIMEOUT));
+    assert_eq!(super::snapshot(&h.app).unwrap().target, target);
+    assert!(h.app.cull_view.displayed_ready && h.app.cull_view.displayed == Some(target));
+    assert_eq!(h.app.loupe_shown, Some((lightcraft_catalog::PhotoId(target.photo), "Cull")));
+    let stage = h.app.canvas_rect.expect("actual reserved Stage");
+    let image = h.app.image_rect.expect("actual ready photograph");
+    assert!(stage.is_positive() && image.is_positive() && stage.expand(1.0).contains_rect(image), "{width}: {stage:?}, {image:?}");
+    (stage, image)
+}
+
+fn assert_stage_dock_keeps_plan(h: &Headless, ids: &[lightcraft_catalog::PhotoId], protected: bool) {
+    let run = h.app.session.cull_run.as_ref().unwrap();
+    let plan = run.plan(&h.app.session.catalog).unwrap();
+    assert_eq!(plan.keep, ids[1].0);
+    if protected {
+        assert_undo_restored_protected_trio(h, ids);
+    } else {
+        assert!(!plan.exposure_variation && !plan.exposure_protection_uncertain);
+        assert_eq!(plan.reject, vec![ids[0].0, ids[2].0]);
+    }
+    for id in ids {
+        let p = h.app.session.catalog.photo(*id).unwrap();
+        assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::None, 0, None, false));
+    }
+}
+
+fn assert_stage_dock_width_sweep(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId], protected: bool) {
+    let target = super::snapshot(&h.app).unwrap().target;
+    assert_eq!(target.photo, ids[1].0);
+    let before_undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    // 640pt is an intentionally overflowed positive control. 800 and
+    // 400 catch different overlap shapes; don't stop at the first pair.
+    let compact = stage_dock_ready_geometry(h, target, 640.0);
+    let mut overlaps = stage_dock_overlaps(h);
+    assert_stage_dock_keeps_plan(h, ids, protected);
+    for width in [1280.0, 1025.0, 800.0, 400.0, 640.0] {
+        stage_dock_ready_geometry(h, target, width);
+        overlaps.extend(stage_dock_overlaps(h));
+        assert_stage_dock_keeps_plan(h, ids, protected);
+    }
+    assert!(overlaps.is_empty(), "Stage dock controls overlap: {overlaps:#?}");
+    // A round trip through the narrow and desktop layouts cannot add a
+    // row or shift this photograph when returning to the same viewport.
+    assert_eq!((h.app.canvas_rect.unwrap(), h.app.image_rect.unwrap()), compact);
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), before_undo);
+    assert!(!egui::Popup::is_any_open(&h.view.ctx));
+    let more = h.request("ui.clickWidget", json!({"id":"cull:more"}), TIMEOUT);
+    assert_eq!(more["ok"], true, "{more}");
+    h.step();
+    assert!(egui::Popup::is_any_open(&h.view.ctx), "the registered More click really opens its popup");
+    // These are actual menu galleys, including the entries which have no
+    // automation IDs; this does not claim an individual item was clicked.
+    let painted = h.painted_text();
+    for (text, id) in [
+        ("Pick", "cullView.pick"),
+        ("Reject", "cullView.reject"),
+        ("Clear flag", "cullView.clear"),
+        ("Compare", "cullView.compare"),
+        ("Toggle zoom", "cullView.zoom"),
+        ("Key hints", "cullView.hints"),
+    ] {
+        let label = super::keyed(&h.app, text, id);
+        assert!(painted.iter().any(|s| s == &label), "More is missing {label}");
+    }
+    assert_eq!((h.app.canvas_rect.unwrap(), h.app.image_rect.unwrap()), compact, "opening More must not resize the Stage");
+    assert_eq!(super::snapshot(&h.app).unwrap().target, target);
+    assert_stage_dock_keeps_plan(h, ids, protected);
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), before_undo);
+}
+
+#[test]
+fn ready_ordinary_stage_dock_keeps_more_and_undo_disjoint_at_overflow_widths() {
+    let (_lib, mut app, ids) = nearby_photos("cull-ready-dock-overflow", 3);
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    capture_compact_inferred_dock_baseline(&mut h, &ids);
+    assert_stage_dock_width_sweep(&mut h, &ids, false);
+}
+
+#[test]
+fn ready_protected_stage_dock_keeps_more_and_undo_disjoint_at_overflow_widths() {
+    let (_lib, mut app, ids) = nearby_photos("cull-protected-dock-overflow", 3);
+    app.ui.settings.gpu = false;
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    let baseline = capture_compact_inferred_dock_baseline(&mut h, &ids);
+    split_ready_inferred_trio(&mut h, &ids);
+    undo_ready_inferred_trio(&mut h, &ids, baseline.target);
+    assert_stage_dock_width_sweep(&mut h, &ids, true);
+}
+
 #[test]
 fn inferred_cull_discloses_actual_reject_scope_at_desktop_widths() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
