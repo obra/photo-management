@@ -1,0 +1,252 @@
+name: One-shot macOS 15 ARM64 build-concurrency pilot (no publication)
+
+# Temporary validation-only PR. Never merge this file, mark ready or label it.
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - .github/workflows/validation-macos-two-job-pilot.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-macos-two-job-pilot-46f795d
+  cancel-in-progress: false
+
+jobs:
+  macos-two-job:
+    if: >-
+      github.repository == 'obra/photo-management' &&
+      github.repository_id == '1510560201' &&
+      github.repository_owner == 'obra' &&
+      github.repository_owner_id == '45416' &&
+      github.event.repository.id == 1510560201 &&
+      toJSON(github.event.repository.private) == 'false' &&
+      github.actor == 'obra' &&
+      github.actor_id == '45416' &&
+      github.triggering_actor == 'obra' &&
+      github.event.sender.login == 'obra' &&
+      github.event.sender.id == 45416 &&
+      github.event_name == 'pull_request' &&
+      github.event.action == 'opened' &&
+      github.run_attempt == '1' &&
+      github.event.pull_request.state == 'open' &&
+      toJSON(github.event.pull_request.draft) == 'true' &&
+      github.event.pull_request.user.login == 'obra' &&
+      github.event.pull_request.user.id == 45416 &&
+      github.event.pull_request.head.repo.full_name == 'obra/photo-management' &&
+      github.event.pull_request.head.repo.id == 1510560201 &&
+      github.event.pull_request.head.ref == 'dot/macos-two-job-pilot-46f795d' &&
+      github.event.pull_request.base.repo.full_name == 'obra/photo-management' &&
+      github.event.pull_request.base.repo.id == 1510560201 &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == '46f795daae7dfa6e891f60e0fcf27ecdcb9b65e5'
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: "1.101.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      LIGHTCRAFT_BUILD_SHA: "46f795daae7dfa6e891f60e0fcf27ecdcb9b65e5"
+      LIGHTCRAFT_BUILD_CHANNEL: stable
+
+    steps:
+      # Never check out PR code. Use exactly the earlier one-job baseline source.
+      - uses: actions/checkout@v4
+        with:
+          ref: 46f795daae7dfa6e891f60e0fcf27ecdcb9b65e5
+          persist-credentials: false
+      - name: Exact source and Apple Silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LIGHTCRAFT_BUILD_SHA"
+          test "$(uname -m)" = arm64
+          test ! -e target/aarch64-apple-darwin/release
+      - name: Exact Rust compiler and native target
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          rustup target add --toolchain 1.101.0 aarch64-apple-darwin
+          rustc -Vv
+          cargo -V
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Free workspace disk before build
+        run: python -c "import shutil; print(shutil.disk_usage('.'))"
+      - name: Staging contract tests
+        run: |
+          python -m unittest discover -s tools -p test_autobuild.py
+          python -m unittest discover -s tools -p test_macos_native_gui_smoke.py
+      - name: Build desktop and CLI with bounded numeric sampling
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          def command(args):
+              try:
+                  return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        text=True, check=True, timeout=5).stdout
+              except (OSError, subprocess.SubprocessError):
+                  return ""
+
+          def number(args):
+              value = command(args).strip()
+              return int(value) if value.isdecimal() else None
+
+          print("PILOT_MACHINE " + json.dumps({
+              "memory_bytes": number(["sysctl", "-n", "hw.memsize"]),
+              "logical_cpus": number(["sysctl", "-n", "hw.logicalcpu"]),
+              "physical_cpus": number(["sysctl", "-n", "hw.physicalcpu"]),
+          }), flush=True)
+          # XNU exposes dispatch NOTE_MEMORYSTATUS_PRESSURE_* flags 1/2/4.
+          def pressure_level():
+              level = number(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+              return level if level in (1, 2, 4) else None
+
+          preflight_pressure = pressure_level()
+          print("PILOT_PRESSURE_PREFLIGHT " + json.dumps({"level": preflight_pressure}), flush=True)
+          if preflight_pressure is None:
+              print("PILOT_STOP pressure_level_unavailable", flush=True)
+              sys.exit(2)
+
+          minimum_disk = 10 * 1024**3
+          if shutil.disk_usage(".").free < minimum_disk:
+              print("PILOT_STOP insufficient_workspace_disk", flush=True)
+              sys.exit(2)
+
+          args = ["cargo", "build", "--locked", "--release", "--target",
+                  "aarch64-apple-darwin", "-p", "lightcraft", "-p", "lightcraft-cli"]
+          start = time.monotonic()
+          proc = subprocess.Popen(args, start_new_session=True)
+          max_rss_kib = 0
+          max_processes = 0
+          min_disk = shutil.disk_usage(".").free
+          sampled = 0
+          critical_streak = 0
+
+          def sample():
+              global max_rss_kib, max_processes, min_disk, sampled
+              elapsed = round(time.monotonic() - start, 2)
+              pressure = pressure_level()
+              free = shutil.disk_usage(".").free
+              min_disk = min(min_disk, free)
+              vm_out = command(["vm_stat"])
+              vm = {}
+              page = re.search(r"page size of (\d+) bytes", vm_out)
+              if page:
+                  vm["page_bytes"] = int(page.group(1))
+              keys = ("Pages free", "Pages active", "Pages inactive", "Pages wired down",
+                      "Pages occupied by compressor", "Pageouts", "Swapins", "Swapouts")
+              for key in keys:
+                  match = re.search(r"^" + re.escape(key) + r":\s+(\d+)\.", vm_out, re.M)
+                  if match:
+                      vm[key] = int(match.group(1))
+              swap_out = command(["sysctl", "-n", "vm.swapusage"])
+              swap_used = re.search(r"used\s*=\s*([\d.]+)([KMGTP])", swap_out)
+              swap_mib = None
+              if swap_used:
+                  factor = {"K": 1/1024, "M": 1, "G": 1024, "T": 1024**2, "P": 1024**3}
+                  swap_mib = round(float(swap_used.group(1)) * factor[swap_used.group(2)], 2)
+              ps_out = command(["ps", "-axo", "pgid=,rss="])
+              count = rss_kib = None
+              if ps_out:
+                  rss = []
+                  for line in ps_out.splitlines():
+                      fields = line.split()
+                      if len(fields) == 2 and all(field.isdecimal() for field in fields):
+                          if int(fields[0]) == proc.pid:
+                              rss.append(int(fields[1]))
+                  count, rss_kib = len(rss), sum(rss)
+                  max_processes = max(max_processes, count)
+                  max_rss_kib = max(max_rss_kib, rss_kib)
+              sampled += 1
+              print("PILOT_SAMPLE " + json.dumps({
+                  "elapsed_seconds": elapsed, "disk_free_bytes": free,
+                  "cargo_process_group_count": count, "cargo_group_sum_rss_kib": rss_kib,
+                  "swap_used_mib": swap_mib, "vm_pages": vm,
+                  "memorystatus_vm_pressure_level": pressure,
+              }, sort_keys=True), flush=True)
+              return free, pressure
+
+          def stop_group():
+              try:
+                  os.killpg(proc.pid, signal.SIGTERM)
+              except ProcessLookupError:
+                  pass
+              try:
+                  proc.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              try:
+                  os.killpg(proc.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              proc.wait(timeout=10)
+
+          # Job hard timeout: 75min including setup. Stop build ourselves at 70min.
+          deadline = start + 70 * 60
+          next_sample = start
+          try:
+              while proc.poll() is None:
+                  now = time.monotonic()
+                  if now >= deadline:
+                      print("PILOT_STOP build_deadline", flush=True)
+                      stop_group()
+                      sys.exit(2)
+                  if now >= next_sample:
+                      free, pressure = sample()
+                      if pressure is None:
+                          print("PILOT_STOP pressure_level_unavailable", flush=True)
+                          stop_group()
+                          sys.exit(2)
+                      critical_streak = critical_streak + 1 if pressure == 4 else 0
+                      if critical_streak >= 2:
+                          print("PILOT_STOP sustained_critical_memory_pressure", flush=True)
+                          stop_group()
+                          sys.exit(2)
+                      if free < minimum_disk:
+                          print("PILOT_STOP insufficient_workspace_disk", flush=True)
+                          stop_group()
+                          sys.exit(2)
+                      # No catch-up samples: observations must be at least 60s apart.
+                      next_sample = time.monotonic() + 60
+                  try:
+                      proc.wait(timeout=max(0.1, min(next_sample, deadline) - time.monotonic()))
+                  except subprocess.TimeoutExpired:
+                      pass
+              elapsed = round(time.monotonic() - start, 2)
+              _, final_pressure = sample()
+              print("PILOT_RESULT " + json.dumps({
+                  "build_wall_seconds": elapsed, "cargo_exit": proc.returncode,
+                  "max_sampled_group_sum_rss_kib": max_rss_kib,
+                  "max_sampled_group_processes": max_processes,
+                  "min_sampled_disk_free_bytes": min_disk, "samples": sampled,
+              }, sort_keys=True), flush=True)
+              if proc.returncode != 0:
+                  sys.exit(proc.returncode if proc.returncode > 0 else 128 - proc.returncode)
+              if final_pressure is None:
+                  print("PILOT_STOP pressure_level_unavailable_at_completion", flush=True)
+                  sys.exit(2)
+              if min_disk < minimum_disk:
+                  sys.exit(2)
+          finally:
+              if proc.poll() is None:
+                  stop_group()
+          PY
+      - name: Free workspace disk after build attempt
+        if: always()
+        run: python -c "import shutil; print(shutil.disk_usage('.'))"
+      # Deliberately no native staging, package, upload, release, cache, or model.
