@@ -995,9 +995,22 @@ impl Session {
         Ok(())
     }
 
+    /// Trusted host only: this isolated picture never creates generic survey
+    /// presentation or Board/Compare texture authority.
+    pub fn stage_display_presented(&mut self, owner: &crate::survey::StageDisplayOwner, serial: u64) -> bool {
+        self.sync_cull();
+        let Some(id) = self.stage_display_accept(owner, serial) else { return false };
+        let Some(run) = &mut self.cull_run else { return false };
+        if !run.run.is_seen(id.0) {
+            run.run.acknowledge(id.0);
+            self.queue_cull();
+        }
+        true
+    }
+
     /// A renderer acknowledgment is not a flag; edits/reloads invalidate it even after the picture leaves RAM.
     pub fn cull_seen_decision(&self, id: PhotoId) -> bool {
-        self.cull_seen_stamp(id).is_some()
+        self.cull_seen_stamp(id).is_some() || self.stage_display_seen(id)
     }
 
     /// The stamp of a still-current observed image, even after the survey's
@@ -1111,8 +1124,16 @@ impl Session {
         {
             return None;
         }
+        // Stage-only pixels authorize an explicitly observed decision, not
+        // a technical/Taste comparison or a lesson from a missing keeper.
+        if std::iter::once(plan.keep)
+            .chain(plan.also_kept.iter().copied())
+            .any(|id| self.stage_display_seen(PhotoId(id)) && self.cull_seen_stamp(PhotoId(id)).is_none())
+        {
+            return None;
+        }
         let shown: Vec<usize> =
-            input.frames.iter().enumerate().filter(|(_, id)| run.shows(id.0) && self.cull_seen_decision(**id)).map(|(i, _)| i).collect();
+            input.frames.iter().enumerate().filter(|(_, id)| run.shows(id.0) && self.cull_seen_stamp(**id).is_some()).map(|(i, _)| i).collect();
         // An intentionally protected physical rendition is not a negative
         // preference example. Abstain rather than teaching from incomplete
         // exposure decisions even when its lead was genuinely displayed.

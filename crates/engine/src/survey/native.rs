@@ -280,12 +280,128 @@ impl Drop for DisplayPermit {
     }
 }
 
+// One selected Stage request, independent of survey Products and its LRU.
+// Retiring a request does not free physically occupied worker capacity.
+#[derive(Default)]
+struct StageDisplay {
+    wanted: Option<super::StageDisplayOwner>,
+    flight: Option<StageFlight>,
+    answer: Option<super::StageDisplayPicture>,
+    seen: Option<u64>,
+    blocked: bool,
+    #[cfg(test)]
+    before_publish: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+struct StageFlight {
+    owner: super::StageDisplayOwner,
+    cancelled: Arc<AtomicBool>,
+    rx: Receiver<Option<super::StageDisplayPicture>>,
+}
+impl StageDisplay {
+    fn retire(&mut self) {
+        self.wanted = None;
+        self.answer = None;
+        self.seen = None;
+        self.blocked = false;
+        if let Some(flight) = &self.flight {
+            flight.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+static STAGE_DISPLAY_BUSY: AtomicBool = AtomicBool::new(false);
+static STAGE_DISPLAY_SERIAL: AtomicU64 = AtomicU64::new(1);
+struct StagePermit;
+impl StagePermit {
+    fn take() -> Option<Self> {
+        STAGE_DISPLAY_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
+    }
+}
+impl Drop for StagePermit {
+    fn drop(&mut self) {
+        STAGE_DISPLAY_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn stage_eligible(s: &Session, id: PhotoId) -> bool {
+    // This first bounded lane is for original import-look pixels; prepared
+    // model corrections/edited recipes stay with the established render lane.
+    // Never substitute a different look, Preview, Smart or online-only source.
+    s.catalog.photo(id).is_some_and(|p| {
+        p.in_library()
+            && !p.is_video()
+            && p.copy_of.is_none()
+            && crate::import::has_import_look(p)
+            && p.library_file().is_some_and(|path| !s.media.availability.is_gone(path))
+    })
+}
+
+fn stage_owner_current(s: &Session, owner: &super::StageDisplayOwner) -> bool {
+    s.stage_display_owner(owner.host.clone()).as_ref() == Some(owner)
+}
+
+fn collect_stage(s: &mut Session) {
+    let Some(flight) = s.survey.stage_display.flight.take() else { return };
+    match flight.rx.try_recv() {
+        Ok(answer) => {
+            if !flight.cancelled.load(Ordering::Acquire)
+                && s.survey.stage_display.wanted.as_ref() == Some(&flight.owner)
+                && stage_owner_current(s, &flight.owner)
+            {
+                s.survey.stage_display.blocked = answer.is_none();
+                s.survey.stage_display.answer = answer;
+            }
+        }
+        Err(mpsc::TryRecvError::Empty) => s.survey.stage_display.flight = Some(flight),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            if s.survey.stage_display.wanted.as_ref() == Some(&flight.owner) {
+                s.survey.stage_display.blocked = true;
+            }
+        }
+    }
+}
+
+fn make_stage_job(s: &mut Session, owner: &super::StageDisplayOwner, cancelled: Arc<AtomicBool>) -> Option<super::worker::StageDisplayJob> {
+    let p = s.catalog.photo(owner.member)?.clone();
+    let Origin::File { path } = &p.source else { return None };
+    let jpeg = p.kind == MediaKind::Image && matches!(p.format.to_ascii_lowercase().as_str(), "jpg" | "jpeg");
+    let mut render = if jpeg { None } else { s.render_job(owner.member, CULL_EDGE, CULL_EDGE, false, true) };
+    if let Some(j) = &mut render {
+        j.cache = None;
+        j.view_cache = None;
+        j.stages = None;
+        // No proxy read or new AI correction in this isolated display lane.
+        use crate::media::SourceRef;
+        match &mut j.source {
+            SourceRef::File { fallback, denoise, camera_profile, .. } if denoise.is_none() && camera_profile.is_none() => *fallback = None,
+            _ => return None,
+        }
+        if j.ai_defringe.is_some() {
+            return None;
+        }
+    }
+    if !jpeg && render.is_none() {
+        return None;
+    }
+    Some(super::worker::StageDisplayJob {
+        retired: s.survey.retired.clone(),
+        cancelled,
+        path: path.clone(),
+        expected_size: p.file_size,
+        modified: p.modified,
+        original_edge: p.width.max(p.height) as usize,
+        jpeg,
+        render,
+    })
+}
+
 pub struct Survey {
     retired: Arc<AtomicBool>,
     library: Option<Arc<()>>,
     opening: Option<Receiver<Resources>>,
     resources: Option<Resources>,
     keeper_display: KeeperDisplay,
+    stage_display: StageDisplay,
     pending: VecDeque<Want>,
     queued: HashSet<PhotoId>,
     flight: HashMap<PhotoId, Flight>,
@@ -345,6 +461,7 @@ impl Default for Survey {
             opening: None,
             resources: None,
             keeper_display: KeeperDisplay::default(),
+            stage_display: StageDisplay::default(),
             pending: VecDeque::new(),
             queued: HashSet::new(),
             flight: HashMap::new(),
@@ -388,6 +505,7 @@ impl Default for Survey {
 impl Drop for Survey {
     fn drop(&mut self) {
         self.retired.store(true, Ordering::Release);
+        self.stage_display.retire();
         if let Some(flight) = &self.analyze_flight {
             flight.cancelled.store(true, Ordering::Release);
         }
@@ -677,6 +795,11 @@ fn make_job(s: &mut Session, w: Want) -> Option<Job> {
 }
 
 fn dispatch(s: &mut Session) {
+    // A just-unpaused or closed Stage worker must physically leave before
+    // ordinary dispatch refills all four slots (including across openings).
+    if STAGE_DISPLAY_BUSY.load(Ordering::Acquire) {
+        return;
+    }
     let mut inspected = 0;
     while s.survey.flight.len() < MAX_IN_FLIGHT && inspected < s.survey.pending.len() {
         let Some(w) = s.survey.pending.pop_front() else { break };
@@ -905,6 +1028,7 @@ impl Session {
         let Some(context) = self.survey.analyze_context.filter(|c| c.member == member) else { return false };
         if current_analyze_context(self, member, context.detail) != Some(context)
             || self.survey.analyze_flight.is_some()
+            || STAGE_DISPLAY_BUSY.load(Ordering::Acquire)
             || self.survey.analyze_failed.len() >= 512
             || self.survey.analyze_failed.contains(&(member, context.recipe))
             || !self.semantic_survey_idle()
@@ -1014,6 +1138,7 @@ impl Session {
             && self.survey.flight.is_empty()
             && self.survey.scan.is_none()
             && self.survey.verdict_job.is_none()
+            && !STAGE_DISPLAY_BUSY.load(Ordering::Acquire)
     }
 
     /// Owner-side no-I/O observation. Only the current exposed physical lead's
@@ -1093,7 +1218,8 @@ impl Session {
     }
 
     pub(crate) fn survey_people_should_wait(&self, id: PhotoId) -> bool {
-        self.survey.flight.contains_key(&id) && self.catalog.photo(id).is_some_and(|p| shareable(p))
+        (self.survey.flight.contains_key(&id) && self.catalog.photo(id).is_some_and(|p| shareable(p)))
+            || self.survey.stage_display.flight.as_ref().is_some_and(|f| f.owner.member == id)
     }
 
     pub(crate) fn survey_share_people_faces(&mut self, id: PhotoId, faces: Vec<Face>) {
@@ -1118,7 +1244,7 @@ impl Session {
         if self.survey.resources.is_none() {
             return;
         }
-        if !warm.is_empty() {
+        if !warm.is_empty() && !self.survey.paused {
             detector(self);
         }
         self.survey.warm = warm.iter().copied().take(MAX_QUEUED).collect();
@@ -1146,6 +1272,10 @@ impl Session {
         follow(self);
         collect(self);
         collect_verdict(self);
+        collect_stage(self);
+        if !self.survey.paused {
+            self.survey.stage_display.retire();
+        }
         let aesthetic = self.aesthetic_pump();
         if self.survey.resources.is_none() {
             return self.survey.opening.is_some() || aesthetic;
@@ -1337,6 +1467,137 @@ impl Session {
             self.survey.keeper_display.cancel = Some(cancel);
         }
         None
+    }
+
+    /// Capture the exact current engine target without starting a decode.
+    /// The opaque host Arc is replaced on each route retirement.
+    pub fn stage_display_owner(&self, host: Arc<()>) -> Option<super::StageDisplayOwner> {
+        if !self.survey.paused
+            || self.survey.retired.load(Ordering::Acquire)
+            || !self.survey.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.library_identity))
+        {
+            return None;
+        }
+        let run = self.cull_run.as_ref()?;
+        let member = PhotoId(run.staged()?);
+        if !run.run().shows(member.0) || !run.pair_scope_matches(&self.catalog) || !stage_eligible(self, member) {
+            return None;
+        }
+        Some(super::StageDisplayOwner {
+            host,
+            generation: self.library_generation(),
+            run: run.serial,
+            navigation: run.run().navigation_witness()?,
+            member,
+            recipe: key(self.catalog.photo(member)?),
+            revision: self.catalog.revision,
+        })
+    }
+
+    /// Only completed visible Stage host presentation grants an intent.
+    /// None retires it, even if an old decoder cannot yet stop.
+    pub fn stage_display_request(&mut self, requested: Option<super::StageDisplayOwner>) {
+        let requested = requested.filter(|owner| stage_owner_current(self, owner));
+        if self.survey.stage_display.wanted != requested {
+            self.survey.stage_display.retire();
+            self.survey.stage_display.wanted = requested.clone();
+        }
+        collect_stage(self);
+        let Some(owner) = requested else { return };
+        if self.survey.stage_display.blocked
+            || self.survey.stage_display.answer.is_some()
+            || self.survey.stage_display.flight.is_some()
+            || self.survey.flight.len() >= MAX_IN_FLIGHT
+            || self.survey.flight.contains_key(&owner.member)
+            || self.faces.in_flight.contains(&owner.member)
+        {
+            return;
+        }
+        let Some(photo) = self.catalog.photo(owner.member) else { return };
+        let vol = volume(&photo.source);
+        if self.survey.flight.values().filter(|f| f.volume == vol).count() >= MAX_PER_VOLUME {
+            return;
+        }
+        let Some(permit) = StagePermit::take() else { return };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let prior = self.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut self.media.availability, prior);
+        let made = make_stage_job(self, &owner, cancelled.clone());
+        self.media.availability = visible;
+        let Some(job) = made else {
+            self.survey.stage_display.blocked = true;
+            return;
+        };
+        let Ok(serial) = STAGE_DISPLAY_SERIAL.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
+            self.survey.stage_display.blocked = true;
+            return;
+        };
+        let worker_cancel = cancelled.clone();
+        let retired = self.survey.retired.clone();
+        let activity = self.activity.clone();
+        #[cfg(test)]
+        let before_publish = self.survey.stage_display.before_publish.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("stage-display".into())
+            .spawn(move || {
+                let picture = crate::guard::catch("rendering selected Stage picture", || super::worker::stage_display(job)).ok().flatten();
+                #[cfg(test)]
+                if let Some(hook) = before_publish {
+                    hook(picture.is_some());
+                }
+                let answer = picture.filter(|_| !retired.load(Ordering::Acquire) && !worker_cancel.load(Ordering::Acquire)).map(|mut picture| {
+                    // Not an ordinary survey recipe receipt; only the opaque Stage owner plus serial can acknowledge this image.
+                    picture.stamp = Hash128(u128::from(serial));
+                    super::StageDisplayPicture { picture, serial }
+                });
+                let _ = tx.send(answer);
+                drop(permit);
+                activity.wake();
+            })
+            .is_ok()
+        {
+            self.survey.stage_display.flight = Some(StageFlight { owner, cancelled, rx });
+        } else {
+            self.survey.stage_display.blocked = true;
+        }
+    }
+
+    /// Poll/read only. A speculative drawing pass can never admit a job.
+    pub fn stage_display_picture(&mut self, owner: &super::StageDisplayOwner) -> Option<super::StageDisplayPicture> {
+        collect_stage(self);
+        if self.survey.stage_display.wanted.as_ref() != Some(owner) || !stage_owner_current(self, owner) {
+            return None;
+        }
+        self.survey.stage_display.answer.clone()
+    }
+
+    pub fn stage_display_waiting(&self) -> bool {
+        self.survey.stage_display.wanted.as_ref().is_some_and(|owner| stage_owner_current(self, owner))
+            && !self.survey.stage_display.blocked
+            && self.survey.stage_display.answer.is_none()
+    }
+
+    pub(crate) fn stage_display_accept(&mut self, owner: &super::StageDisplayOwner, serial: u64) -> Option<PhotoId> {
+        let picture = self.stage_display_picture(owner)?;
+        if picture.serial != serial || picture.picture.quality == Quality::StandIn {
+            return None;
+        }
+        self.survey.stage_display.seen = Some(serial);
+        Some(owner.member)
+    }
+
+    pub(crate) fn stage_display_seen(&self, id: PhotoId) -> bool {
+        self.survey.stage_display.wanted.as_ref().is_some_and(|owner| {
+            owner.member == id
+                && stage_owner_current(self, owner)
+                && self
+                    .survey
+                    .stage_display
+                    .answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.picture.quality != Quality::StandIn && self.survey.stage_display.seen == Some(answer.serial))
+        })
     }
 
     pub fn cull_picture(&mut self, id: PhotoId, target: usize) -> Option<CullPicture> {
@@ -1536,11 +1797,17 @@ impl Session {
     pub(crate) fn survey_pause(&mut self, on: bool) {
         follow(self);
         self.survey.paused = on;
+        if !on {
+            self.survey.stage_display.retire();
+        }
     }
     pub(crate) fn survey_forget(&mut self, id: PhotoId) -> crate::Result<()> {
         follow(self);
         if self.catalog.photo(id).is_none() {
             return Err(crate::EngineError::Other("unknown photo".into()));
+        }
+        if self.survey.stage_display.wanted.as_ref().is_some_and(|owner| owner.member == id) {
+            self.survey.stage_display.retire();
         }
         self.semantic_withdraw();
         if self.survey.analyze_flight.as_ref().is_some_and(|f| f.context.member == id) {
@@ -1634,6 +1901,327 @@ mod tests {
         let image = lightcraft_raster::Rgba8 { width, height, data };
         std::fs::write(path, lightcraft_preview::encode_jpeg(&image).unwrap()).unwrap();
     }
+    static PAUSED_STAGE_RACE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn assert_isolated_stage(s: &mut Session, ids: &[PhotoId]) -> Result<(), String> {
+        let state = s.execute("reads.state", &json!({})).map_err(|e| e.to_string())?;
+        assert_eq!(state["paused"], true, "{state}");
+        for field in ["known", "done", "decoded", "examined", "running", "unavailable", "rememberedUnavailable", "cacheBytes"] {
+            assert_eq!(state[field], 0, "{field}: {state}");
+        }
+        assert_eq!(state["faceModel"], "notChecked", "{state}");
+        for &id in ids {
+            let reading = s.execute("reads.of", &json!({"id":id.0})).map_err(|e| e.to_string())?;
+            assert_eq!(reading["status"], "notAnalyzed", "{reading}");
+            assert!(s.cull_picture(id, CULL_EDGE).is_none());
+            assert!(s.survey_decision_stamp(id).is_none());
+            assert!(!s.cull_seen_decision(id));
+            let photo = s.catalog.photo(id).ok_or("authored fixture member")?;
+            assert_eq!((photo.flag, photo.rating, photo.label, photo.deleted), (Flag::None, 0, None, false));
+        }
+        Ok(())
+    }
+
+    fn wait_stage_gate(s: &mut Session, owner: &crate::survey::StageDisplayOwner, entered_rx: &mpsc::Receiver<bool>) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            s.survey_pump(false);
+            s.stage_display_request(Some(owner.clone()));
+            assert!(s.stage_display_picture(owner).is_none(), "no picture before this real worker releases");
+            match entered_rx.try_recv() {
+                Ok(qualified) => {
+                    assert!(qualified, "real decoder must produce a qualified picture");
+                    return Ok(());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            assert!(start.elapsed().as_secs() < 10, "actual Stage render did not enter its publish gate");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    fn wait_stage_picture(s: &mut Session, owner: &crate::survey::StageDisplayOwner) -> Result<crate::survey::StageDisplayPicture, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(picture) = s.stage_display_picture(owner) {
+                return Ok(picture);
+            }
+            assert!(start.elapsed().as_secs() < 10, "current Stage picture did not arrive");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn assert_stage_recipe_retires(
+        s: &mut Session,
+        owner: &crate::survey::StageDisplayOwner,
+        serial: u64,
+        a: PhotoId,
+        ids: &[PhotoId],
+    ) -> Result<(), String> {
+        // A real Develop edit changes the source recipe, not just its host.
+        assert!(crate::import::has_import_look(s.catalog.photo(a).ok_or("authored Stage member")?));
+        s.execute("develop.set", &json!({"ids":[a.0],"control":"light.exposure","value":0.4})).map_err(|e| e.to_string())?;
+        assert!(!crate::import::has_import_look(s.catalog.photo(a).ok_or("edited Stage member")?));
+        assert!(s.stage_display_picture(owner).is_none());
+        assert!(!s.stage_display_presented(owner, serial));
+        assert_isolated_stage(s, ids)?;
+        Ok(())
+    }
+
+    #[test]
+    fn paused_stage_worker_retires_real_decoded_aba_and_route_results() -> Result<(), String> {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("paused-stage-real-aba");
+        let a_path = dir.join("landscape.jpg");
+        let b_path = dir.join("portrait.jpg");
+        fixture_size(&a_path, 7, (1728, 1152));
+        fixture_size(&b_path, 31, (1152, 1728));
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.survey_pause(true);
+        s.execute("library.import", &json!({"paths":[a_path,b_path],"mode":"add"})).map_err(|e| e.to_string())?;
+        let a = s.catalog.photos().find(|p| p.width > p.height).ok_or("landscape fixture")?.id;
+        let b = s.catalog.photos().find(|p| p.height > p.width).ok_or("portrait fixture")?.id;
+        let ids = [a, b];
+        assert_eq!(s.catalog.len(), 2);
+        let start = s.execute("cull.start", &json!({"ids":ids.map(|id|id.0),"observedOnly":true})).map_err(|e| e.to_string())?;
+        s.execute("cull.go", &json!({"photo":a.0})).map_err(|e| e.to_string())?;
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        s.survey.stage_display.before_publish = Some(Arc::new(move |qualified| {
+            let _ = entered.send(qualified);
+            // All gates hold real completed renders, bounded even on failure.
+            let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let host = Arc::new(());
+        let old = s.stage_display_owner(host.clone()).ok_or("first Stage owner")?;
+        wait_stage_gate(&mut s, &old, &entered_rx)?;
+        let old_cancel = s.survey.stage_display.flight.as_ref().ok_or("real held first worker")?.cancelled.clone();
+        assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
+        assert!(!old_cancel.load(Ordering::Acquire));
+        assert_isolated_stage(&mut s, &ids)?;
+        // Same host route, real navigation A -> B -> A. B is the intermediate
+        // latest intent but cannot admit a second physical worker.
+        s.execute("cull.go", &json!({"photo":b.0})).map_err(|e| e.to_string())?;
+        let middle = s.stage_display_owner(host.clone()).ok_or("middle Stage owner")?;
+        s.stage_display_request(Some(middle.clone()));
+        assert!(s.stage_display_picture(&middle).is_none());
+        s.execute("cull.go", &json!({"photo":a.0})).map_err(|e| e.to_string())?;
+        let current = s.stage_display_owner(host).ok_or("second A owner")?;
+        assert!(old != current && middle != current, "same host/physical key has a new navigation owner");
+        s.stage_display_request(Some(current.clone()));
+        assert!(s.stage_display_picture(&old).is_none());
+        assert!(s.stage_display_picture(&middle).is_none());
+        assert!(s.stage_display_picture(&current).is_none());
+        let held = s.survey.stage_display.flight.as_ref().ok_or("retired physical worker still holds the lane")?;
+        assert!(held.owner == old && Arc::ptr_eq(&held.cancelled, &old_cancel));
+        assert!(old_cancel.load(Ordering::Acquire));
+        assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
+        assert!(matches!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).map_err(|e| e.to_string())?;
+        // The next real decoded A must still be separately held. A1's
+        // successful decode was retired and cannot create an accepted picture.
+        wait_stage_gate(&mut s, &current, &entered_rx)?;
+        assert_isolated_stage(&mut s, &ids)?;
+        release.send(()).map_err(|e| e.to_string())?;
+        let accepted = wait_stage_picture(&mut s, &current)?;
+        assert_eq!((accepted.picture.image.width, accepted.picture.image.height), (1728, 1152));
+        assert_ne!(accepted.picture.quality, Quality::StandIn);
+        assert!(!s.stage_display_presented(&old, accepted.serial), "real same-key serial cannot reauthorize old NavigationWitness");
+        assert!(!s.stage_display_presented(&middle, accepted.serial));
+        assert!(s.cull_presented(start["run"].as_u64().unwrap(), s.library_generation(), a, accepted.picture.stamp).is_err());
+        assert_isolated_stage(&mut s, &ids)?;
+        assert!(
+            s.execute(
+                "cull.commit",
+                &json!({"photo":a.0,"run":start["run"],"libraryGeneration":start["libraryGeneration"],
+            "requireDecisionQuality":true})
+            )
+            .is_err()
+        );
+        assert_isolated_stage(&mut s, &ids)?;
+
+        // Leaving Stage retires even an accepted unpainted product. A new
+        // host route with the same numeric member and render recipe needs its own work.
+        s.stage_display_request(None);
+        assert!(s.stage_display_picture(&current).is_none());
+        assert!(!s.stage_display_presented(&current, accepted.serial));
+        let reentered = s.stage_display_owner(Arc::new(())).ok_or("new same-member Stage route")?;
+        wait_stage_gate(&mut s, &reentered, &entered_rx)?;
+        assert_isolated_stage(&mut s, &ids)?;
+        release.send(()).map_err(|e| e.to_string())?;
+        let reentered_picture = wait_stage_picture(&mut s, &reentered)?;
+        assert_ne!(reentered_picture.serial, accepted.serial);
+        assert_eq!((reentered_picture.picture.image.width, reentered_picture.picture.image.height), (1728, 1152));
+        assert!(!s.stage_display_presented(&current, reentered_picture.serial));
+        assert_isolated_stage(&mut s, &ids)?;
+        assert_stage_recipe_retires(&mut s, &reentered, reentered_picture.serial, a, &ids)?;
+        // No fake successful paint: the separate UI regression exercises
+        // actual texture painting/acknowledgment and the explicit Pick gesture.
+        s.stage_display_request(None);
+        s.close_library().map_err(|e| e.to_string())?;
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[test]
+    fn paused_stage_worker_close_holds_real_permit_across_colliding_members() -> Result<(), String> {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("paused-stage-close-real");
+        let first = dir.join("landscape.jpg");
+        let second = dir.join("portrait.jpg");
+        fixture_size(&first, 7, (1728, 1152));
+        fixture_size(&second, 31, (1152, 1728));
+
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let gate: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |qualified| {
+            let _ = entered.send(qualified);
+            let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+        });
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir.join("first"), false).map_err(|e| e.to_string())?;
+        s.survey_pause(true);
+        s.execute("library.import", &json!({"paths":[first],"mode":"add"})).map_err(|e| e.to_string())?;
+        let a = s.catalog.photos().next().ok_or("first real member")?.id;
+        s.execute("cull.start", &json!({"ids":[a.0],"observedOnly":true})).map_err(|e| e.to_string())?;
+        s.survey.stage_display.before_publish = Some(gate.clone());
+        let host = Arc::new(());
+        let old = s.stage_display_owner(host.clone()).ok_or("first library owner")?;
+        wait_stage_gate(&mut s, &old, &entered_rx)?;
+        let old_cancel = s.survey.stage_display.flight.as_ref().ok_or("real held closing worker")?.cancelled.clone();
+        let old_retired = s.survey.retired.clone();
+        assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
+        assert_isolated_stage(&mut s, &[a])?;
+
+        // Close does not return the physical permit while a retired decoder
+        // still holds it. Real library identity, not ID or host alone, decides.
+        s.close_library().map_err(|e| e.to_string())?;
+        assert!(old_retired.load(Ordering::Acquire) && old_cancel.load(Ordering::Acquire));
+        assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
+        s.open_library(&dir.join("second"), false).map_err(|e| e.to_string())?;
+        s.survey_pause(true);
+        s.execute("library.import", &json!({"paths":[second],"mode":"add"})).map_err(|e| e.to_string())?;
+        let b = s.catalog.photos().next().ok_or("second real member")?.id;
+        assert_eq!(a, b, "independent catalogs reuse their numeric member IDs");
+        s.execute("cull.start", &json!({"ids":[b.0],"observedOnly":true})).map_err(|e| e.to_string())?;
+        s.survey.stage_display.before_publish = Some(gate);
+        let current = s.stage_display_owner(host).ok_or("second library owner")?;
+        s.stage_display_request(Some(current.clone()));
+        assert!(s.stage_display_picture(&current).is_none());
+        assert!(s.survey.stage_display.flight.is_none(), "old physical worker still owns the global admission permit");
+        assert!(STAGE_DISPLAY_BUSY.load(Ordering::Acquire));
+        assert!(matches!(entered_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).map_err(|e| e.to_string())?;
+        wait_stage_gate(&mut s, &current, &entered_rx)?;
+        assert_isolated_stage(&mut s, &[b])?;
+        release.send(()).map_err(|e| e.to_string())?;
+        let actual = wait_stage_picture(&mut s, &current)?;
+        assert_eq!((actual.picture.image.width, actual.picture.image.height), (1152, 1728));
+        assert_ne!(actual.picture.quality, Quality::StandIn);
+        assert!(!s.stage_display_presented(&old, actual.serial));
+        assert_isolated_stage(&mut s, &[b])?;
+        s.stage_display_request(None);
+        s.close_library().map_err(|e| e.to_string())?;
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn paused_stage_does_not_discard_already_enrolled_ordinary_worker_receipt() -> Result<(), String> {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().map_err(|e| e.to_string())?;
+        let dir = crate::tests_xmp::temp_dir("paused-stage-ordinary-flight");
+        let a_path = dir.join("stage.jpg");
+        let c_path = dir.join("ordinary.jpg");
+        fixture_size(&a_path, 7, (1728, 1152));
+        fixture_size(&c_path, 31, (1152, 1728));
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir.join("library"), false).map_err(|e| e.to_string())?;
+        s.survey_pause(true);
+        s.execute("library.import", &json!({"paths":[a_path,c_path],"mode":"add"})).map_err(|e| e.to_string())?;
+        let a = s.catalog.photos().find(|p| p.width > p.height).ok_or("Stage fixture")?.id;
+        let c = s.catalog.photos().find(|p| p.height > p.width).ok_or("ordinary fixture")?.id;
+        let start = Instant::now();
+        while s.survey.resources.is_none() {
+            s.survey_pump(false);
+            assert!(start.elapsed().as_secs() < 10, "actual survey resources did not open");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Real ordinary dispatch while unpaused; no collect has occurred
+        // before pausing, even if the decoder has already finished.
+        let start = Instant::now();
+        while STAGE_DISPLAY_BUSY.load(Ordering::Acquire) {
+            assert!(start.elapsed().as_secs() < 10, "earlier Stage worker did not physically exit");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        s.survey_pause(false);
+        queue(&mut s, Want { id: c, edge: CULL_EDGE, class: Class::Run, priority: 5 }, true);
+        dispatch(&mut s);
+        assert_eq!(s.survey.flight.len(), 1);
+        assert!(s.survey.flight.contains_key(&c));
+        s.survey_pause(true);
+        s.execute("cull.start", &json!({"ids":[a.0],"observedOnly":true})).map_err(|e| e.to_string())?;
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        s.survey.stage_display.before_publish = Some(Arc::new(move |qualified| {
+            let _ = entered.send(qualified);
+            let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+        }));
+        let owner = s.stage_display_owner(Arc::new(())).ok_or("selected Stage owner")?;
+        let start = Instant::now();
+        loop {
+            // Deliberately no ordinary pump: its real enrolled receipt has
+            // not been applied yet. Only the isolated Stage polls here.
+            s.stage_display_request(Some(owner.clone()));
+            assert!(s.stage_display_picture(&owner).is_none());
+            match entered_rx.try_recv() {
+                Ok(qualified) => {
+                    assert!(qualified);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            assert!(start.elapsed().as_secs() < 10, "real Stage worker did not reach gate");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.survey.flight.contains_key(&c));
+        let start = Instant::now();
+        while s.survey.flight.contains_key(&c) {
+            s.survey_pump(false);
+            assert!(start.elapsed().as_secs() < 10, "already enrolled ordinary worker not collected while paused");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let state = s.execute("reads.state", &json!({})).map_err(|e| e.to_string())?;
+        assert_eq!(state["paused"], true);
+        assert_eq!(state["known"], 1, "{state}");
+        assert_eq!(state["done"], 1, "{state}");
+        assert_eq!(state["decoded"], 1, "{state}");
+        assert_eq!(state["running"], 0, "{state}");
+        assert_eq!(s.execute("reads.of", &json!({"id":c.0})).map_err(|e| e.to_string())?["status"], "measured");
+        assert_eq!(s.execute("reads.of", &json!({"id":a.0})).map_err(|e| e.to_string())?["status"], "notAnalyzed");
+        assert!(s.cull_picture(c, CULL_EDGE).is_some_and(|p| p.quality != Quality::StandIn));
+        assert!(s.cull_picture(a, CULL_EDGE).is_none());
+        assert!(s.survey_decision_stamp(a).is_none());
+        assert!(!s.cull_seen_decision(a));
+        for id in [a, c] {
+            let p = s.catalog.photo(id).ok_or("authored fixture member")?;
+            assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::None, 0, None, false));
+        }
+        // The foreground's actual decoded result is still held. Retire it
+        // without giving it any ordinary or presentation authority.
+        s.stage_display_request(None);
+        release.send(()).map_err(|e| e.to_string())?;
+        s.close_library().map_err(|e| e.to_string())?;
+        drop(s);
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn finish(s: &mut Session) {
         let start = Instant::now();
         while s.survey_pump(false) {

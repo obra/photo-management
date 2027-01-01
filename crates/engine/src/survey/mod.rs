@@ -31,6 +31,39 @@ pub struct CullPicture {
     pub stamp: lightcraft_preview::Hash128,
 }
 
+/// Opaque authority for one accepted visible Stage route, not a generic Cull
+/// picture or a persisted mark. The holder must present this exact live owner.
+#[derive(Clone, Debug)]
+pub struct StageDisplayOwner {
+    host: Arc<()>,
+    generation: u64,
+    run: u64,
+    navigation: lightcraft_cull::run::NavigationWitness,
+    member: lightcraft_catalog::PhotoId,
+    recipe: lightcraft_preview::Hash128,
+    revision: u64,
+}
+impl PartialEq for StageDisplayOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.host, &other.host)
+            && self.generation == other.generation
+            && self.run == other.run
+            && self.navigation == other.navigation
+            && self.member == other.member
+            && self.recipe == other.recipe
+            && self.revision == other.revision
+    }
+}
+impl Eq for StageDisplayOwner {}
+
+/// A freshly decoded, process-local Stage-only picture. The serial cannot
+/// be echoed through cull.presented, which accepts ordinary survey pixels.
+#[derive(Clone)]
+pub struct StageDisplayPicture {
+    pub picture: CullPicture,
+    pub serial: u64,
+}
+
 /// Historical cached catalog rendition. This deliberately carries no original,
 /// analysis, Cull decision, semantic, or render-source authority.
 pub struct OfflineKeeperDisplay(Arc<Rgba8>);
@@ -108,6 +141,22 @@ impl crate::Session {
         None
     }
     pub fn cull_picture(&mut self, _id: PhotoId, _target: usize) -> Option<CullPicture> {
+        None
+    }
+    pub fn stage_display_owner(&self, _host: Arc<()>) -> Option<StageDisplayOwner> {
+        None
+    }
+    pub fn stage_display_request(&mut self, _requested: Option<StageDisplayOwner>) {}
+    pub fn stage_display_picture(&mut self, _owner: &StageDisplayOwner) -> Option<StageDisplayPicture> {
+        None
+    }
+    pub fn stage_display_waiting(&self) -> bool {
+        false
+    }
+    pub(crate) fn stage_display_seen(&self, _id: PhotoId) -> bool {
+        false
+    }
+    pub(crate) fn stage_display_accept(&mut self, _owner: &StageDisplayOwner, _serial: u64) -> Option<PhotoId> {
         None
     }
     pub(crate) fn survey_stamp(&self, _id: PhotoId) -> Option<lightcraft_preview::Hash128> {

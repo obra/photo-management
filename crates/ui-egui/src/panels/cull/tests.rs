@@ -3332,6 +3332,11 @@ mod paused_selected_stage {
         no_reads(&mut h, &ids);
 
         // A display-only picture must not suppress the real deferred background products.
+        resume_reads_and_assert_products(&mut h, &ids, selected);
+        h.app.session.close_library().unwrap();
+    }
+
+    fn resume_reads_and_assert_products(h: &mut Headless, ids: &[PhotoId], selected: PhotoId) {
         h.app.run("reads.pause", json!({"on":false})).unwrap();
         let start = std::time::Instant::now();
         loop {
@@ -3345,7 +3350,7 @@ mod paused_selected_stage {
             }
             assert!(start.elapsed() < TIMEOUT, "ordinary Reads did not resume for all fixture files: {state}");
         }
-        for id in &ids {
+        for id in ids {
             let reading = h.app.session.execute("reads.of", &json!({"id":id.0})).unwrap();
             assert_eq!(reading["status"], "measured", "{reading}");
             let picture = h.app.session.cull_picture(*id, 2048).expect("ordinary Class::Run picture after resume");
@@ -3354,6 +3359,80 @@ mod paused_selected_stage {
             assert_eq!(p.flag, if *id == selected { Flag::Pick } else { Flag::None });
             assert_eq!((p.rating, p.label, p.deleted), (0, None, false));
         }
+    }
+
+    fn ready_paused_fit_owner(h: &mut Headless, selected: PhotoId, run: u64) -> (lightcraft_engine::survey::StageDisplayOwner, u64) {
+        assert!(h.step_until(TIMEOUT, |h| {
+            h.app.ui.view == ViewMode::Cull
+                && h.app.cull_view.mode == Mode::Stage
+                && !h.app.cull_view.zoom
+                && h.app.cull_view.displayed_ready
+                && super::super::snapshot(&h.app)
+                    .is_some_and(|s| s.target.photo == selected.0 && s.target.run == run && h.app.cull_view.displayed == Some(s.target))
+                && h.app.loupe_shown == Some((selected, "Cull"))
+                && h.app.image_rect.is_some_and(|r| r.is_positive() && h.app.canvas_rect.is_some_and(|canvas| canvas.expand(0.5).contains_rect(r)))
+                && h.app.session.cull_seen_decision(selected)
+        }));
+        let owner = super::super::stage_display_owner(&h.app).expect("real accepted fit Stage owner");
+        let pic = h.app.session.stage_display_picture(&owner).expect("the real accepted isolated picture");
+        assert_ne!(pic.picture.quality, Quality::StandIn);
+        assert!(pic.serial > 0);
+        assert!(h.app.session.cull_seen_stamp(selected).is_none(), "isolated Stage does not mint an ordinary stamp");
+        (owner, pic.serial)
+    }
+
+    #[test]
+    fn actual_paused_fit_stage_zoom_aba_retires_real_receipt_before_another_paint() {
+        let (_lib, mut h, ids, selected, run) = open("paused-stage-zoom-aba");
+        enter_saved_stage(&mut h, selected, run);
+        let (old_owner, old_receipt) = ready_paused_fit_owner(&mut h, selected, run);
+        no_reads(&mut h, &ids);
+        no_marks(&h, &ids);
+
+        // These are the real command routes with no Headless step between
+        // them. The old painted frame still exists in the host's registry.
+        h.app.run("cullView.zoom", json!({})).unwrap();
+        assert!(h.app.cull_view.zoom);
+        assert!(!h.app.cull_view.displayed_ready && !h.app.session.cull_seen_decision(selected));
+        assert!(h.app.session.stage_display_picture(&old_owner).is_none());
+        h.app.run("cullView.pick", json!({})).unwrap();
+        no_marks(&h, &ids);
+
+        h.app.run("cullView.zoom", json!({})).unwrap();
+        assert!(!h.app.cull_view.zoom);
+        let current = super::super::stage_display_owner(&h.app).expect("same fit route, new host owner");
+        assert_ne!(current, old_owner);
+        assert!(!h.app.cull_view.displayed_ready && !h.app.session.cull_seen_decision(selected));
+        assert!(h.app.session.stage_display_picture(&current).is_none());
+        // Replay only the prior real accepted owner's exact serial at the
+        // normal receipt endpoint: a delayed old completion cannot revive it.
+        assert!(!h.app.session.stage_display_presented(&old_owner, old_receipt));
+        assert!(!h.app.session.cull_seen_decision(selected));
+        h.app.run("cullView.pick", json!({})).unwrap();
+        no_marks(&h, &ids);
+        no_reads(&mut h, &ids);
+
+        // A new accepted actual fit render is required even though the
+        // persisted run and selected photo did not change.
+        let (fresh_owner, fresh_receipt) = ready_paused_fit_owner(&mut h, selected, run);
+        assert_ne!(fresh_owner, old_owner);
+        assert_ne!(fresh_receipt, old_receipt);
+        assert!(!h.app.session.stage_display_presented(&old_owner, old_receipt));
+        assert!(h.app.session.cull_seen_decision(selected));
+        assert!(ids.iter().all(|id| *id == selected || !h.app.session.cull_seen_decision(*id)));
+        for id in &ids {
+            assert!(h.app.session.cull_picture(*id, 2048).is_none());
+        }
+        no_marks(&h, &ids);
+        no_reads(&mut h, &ids);
+        key(&mut h, "P");
+        assert!(h.step_until(TIMEOUT, |h| h.app.session.catalog.photo(selected).unwrap().flag == Flag::Pick));
+        for id in &ids {
+            let p = h.app.session.catalog.photo(*id).unwrap();
+            assert_eq!(p.flag, if *id == selected { Flag::Pick } else { Flag::None });
+            assert_eq!((p.rating, p.label, p.deleted), (0, None, false));
+        }
+        no_reads(&mut h, &ids);
         h.app.session.close_library().unwrap();
     }
 }
