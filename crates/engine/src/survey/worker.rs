@@ -318,6 +318,66 @@ fn prepare_aesthetic(job: &mut Job, cull: &Rgba8, source: Source, quality: Quali
     Some(interest.prepare(cull, source, canonical_quality, evidence))
 }
 
+/// Fresh original pixels for an accepted, paused Stage only. This type has
+/// no Store, PackStore, detector, aesthetic interest, or publication path.
+pub(super) struct StageDisplayJob {
+    pub retired: Arc<AtomicBool>,
+    pub cancelled: Arc<AtomicBool>,
+    pub path: String,
+    pub expected_size: u64,
+    pub modified: Option<i64>,
+    pub original_edge: usize,
+    pub jpeg: bool,
+    pub render: Option<RenderJob>,
+}
+
+pub(super) fn stage_display(job: StageDisplayJob) -> Option<CullPicture> {
+    crate::memory::in_background(|| {
+        let current = || !job.retired.load(Ordering::Acquire) && !job.cancelled.load(Ordering::Acquire);
+        if !current() || crate::cloud_files::path_is_placeholder(Path::new(&job.path)) {
+            return None;
+        }
+        let before = file_stamp(&job.path)?;
+        if (job.expected_size > 0 && before.0 != job.expected_size) || (job.modified.is_some() && before.1 != job.modified) {
+            return None;
+        }
+        let direct = job.jpeg.then(|| decode_file(&job.path, CULL_EDGE)).flatten().map(|image| (image, Source::File));
+        let (image, source) = if let Some(direct) = direct {
+            direct
+        } else {
+            if !current() {
+                return None;
+            }
+            render_for_survey(job.render?).ok()?
+        };
+        if !current()
+            || file_stamp(&job.path) != Some(before)
+            || crate::cloud_files::path_is_placeholder(Path::new(&job.path))
+            || !matches!(source, Source::File | Source::Render)
+            || image.width == 0
+            || image.height == 0
+            || image.width.max(image.height) > CULL_EDGE
+            || image.data.is_empty()
+        {
+            return None;
+        }
+        let quality = picture_quality(image.width.max(image.height), job.original_edge, source);
+        if quality == Quality::StandIn {
+            return None;
+        }
+        // Same in-memory canonical round trip as ordinary first Cull pixels,
+        // but no derived store, cache or technical product is published.
+        let work = crate::memory::work_gate();
+        let _permit = work.acquire(image.data.len().saturating_mul(28).saturating_add(96 << 20));
+        let bytes = encode_jpeg(&image)?;
+        let canonical = decode_jpeg(&bytes)?;
+        if (canonical.width, canonical.height) != (image.width, image.height) || !current() {
+            return None;
+        }
+        Some(CullPicture { image: Arc::new(canonical), quality, source, stamp: Hash128(0) })
+    })
+}
+
 pub(super) fn run(mut job: Job) -> Result<Product, String> {
     crate::memory::in_background(|| {
         if job.retired.load(Ordering::Acquire) {

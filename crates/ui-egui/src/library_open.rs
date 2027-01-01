@@ -42,6 +42,8 @@ pub fn later(app: &mut LightcraftApp, id: &str, params: &Value) -> Option<Result
     let path = params.get("path").and_then(Value::as_str).filter(|_| id == "app.openLibrary")?;
     let name = crate::panels::settings::library_name(std::path::Path::new(path));
     let message = crate::i18n::tr_format!("Opening library “{name}”…", name = name);
+    // The open message owns the host immediately, before any subsequent paint.
+    crate::panels::cull::retire_stage_display(app);
     app.opening_library = Some(Pending { params: params.clone(), message, painted: 0, last_frame: None, opened: false });
     Some(Ok(Value::Null))
 }

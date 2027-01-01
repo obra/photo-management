@@ -17,6 +17,7 @@ struct Key {
     width: usize,
     height: usize,
     quality: u8,
+    stage_serial: Option<u64>,
 }
 #[derive(Default)]
 pub(super) struct Cache {
@@ -41,12 +42,17 @@ impl Cache {
         self.textures.retain(|key, _| self.used.contains(key));
     }
     fn get(&mut self, ctx: &egui::Context, id: PhotoId, pic: &CullPicture) -> Option<Painted> {
+        self.get_for(ctx, id, pic, None)
+    }
+
+    fn get_for(&mut self, ctx: &egui::Context, id: PhotoId, pic: &CullPicture, stage_serial: Option<u64>) -> Option<Painted> {
         let image = &pic.image;
         let key = Key {
             id,
             stamp: pic.stamp,
             width: image.width,
             height: image.height,
+            stage_serial,
             quality: match pic.quality {
                 Quality::StandIn => 0,
                 Quality::Decision => 1,
@@ -80,7 +86,7 @@ impl Cache {
         let (&key, tex) = self
             .textures
             .iter()
-            .filter(|(key, _)| key.id == id && key.stamp == stamp && key.quality > 0)
+            .filter(|(key, _)| key.id == id && key.stamp == stamp && key.quality > 0 && key.stage_serial.is_none())
             .max_by_key(|(key, _)| (key.quality, key.width.max(key.height)))?;
         self.used.insert(key);
         Some(Painted { key, tex: tex.clone() })
@@ -110,12 +116,30 @@ fn current(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, target: us
     let stamp = app.session.cull_seen_stamp(id)?;
     app.cull_view.textures.observed(id, stamp)
 }
+// A speculative Stage texture lookup only polls an already-owned display
+// request. Generic picture/Compare/rail lookups never call this method.
+fn current_stage(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId, target: usize, zoom: bool) -> Option<Painted> {
+    let ordinary = current(app, ctx, id, target);
+    if zoom || ordinary.as_ref().is_some_and(Painted::decision_ready) {
+        return ordinary;
+    }
+    if let Some(owner) = super::stage_display_owner(app)
+        && super::target(app).is_some_and(|t| t.photo == id.0)
+        && let Some(stage) = app.session.stage_display_picture(&owner)
+        && let Some(painted) = app.cull_view.textures.get_for(ctx, id, &stage.picture, Some(stage.serial))
+    {
+        return Some(painted);
+    }
+    ordinary
+}
+
 fn edge(app: &LightcraftApp, id: PhotoId, zoom: bool) -> usize {
     if zoom { app.session.catalog.photo(id).map_or(2048, |p| p.width.max(p.height).min(8192) as usize).max(2048) } else { 2048 }
 }
 pub(super) fn warm_stage_texture(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<Painted> {
-    let want = edge(app, id, app.cull_view.zoom);
-    current(app, ctx, id, want)
+    let zoom = app.cull_view.zoom;
+    let want = edge(app, id, zoom);
+    if app.cull_view.mode == Mode::Stage { current_stage(app, ctx, id, want, zoom) } else { current(app, ctx, id, want) }
 }
 impl Painted {
     pub(super) fn fitted(&self, area: Rect) -> Rect {
@@ -319,7 +343,16 @@ fn shown(app: &mut LightcraftApp, id: PhotoId, pic: &Painted) -> bool {
     if pic.key.quality == 0 {
         return false;
     }
-    if !app.session.cull_seen_decision(id) {
+    if let Some(serial) = pic.key.stage_serial {
+        let Some(owner) = super::stage_display_owner(app) else { return false };
+        if !super::target(app).is_some_and(|t| t.photo == id.0) {
+            return false;
+        }
+        app.cull_view.presentation.stage_display_receipt = Some((owner, serial));
+        return true;
+    }
+    // Ordinary paint must use ordinary receipt, not a Stage-only acknowledgment.
+    if app.session.cull_seen_stamp(id).is_none() {
         app.cull_view.presentation.shown.push((id, pic.key.stamp));
     }
     true
@@ -338,7 +371,10 @@ fn finish_tile(app: &mut LightcraftApp, ui: &Ui, id: u64, area: Rect, zoom: bool
         label(ui, area.left_bottom() - vec2(-85.0, 14.0), tr("Loading full detail…"));
     }
     // A clipped or discarded pass is not a board observation.
-    ready && ui.clip_rect().contains_rect(area) && !ui.ctx().will_discard() && pic.as_ref().is_some_and(|p| shown(app, PhotoId(id), p))
+    ready
+        && ui.clip_rect().contains_rect(area)
+        && !ui.ctx().will_discard()
+        && pic.as_ref().is_some_and(|p| (p.key.stage_serial.is_none() || area.is_positive()) && shown(app, PhotoId(id), p))
 }
 /// Exact rendered A/B pixels, not a placeholder or fabricated "100%".
 /// Both panes are prepared before calculating the common normalized window,
@@ -500,13 +536,13 @@ fn stage_body(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, paint: StagePa
         crate::widgets::register(ui, "cull:stage", area);
         if response.double_clicked() {
             app.cull_view.armed = None;
-            app.cull_view.zoom = !zoom;
+            super::set_stage_zoom(app, !zoom);
         }
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.5 {
                 app.cull_view.armed = None;
-                app.cull_view.zoom = scroll > 0.0;
+                super::set_stage_zoom(app, scroll > 0.0);
                 if let Some(p) = response.hover_pos() {
                     app.cull_view.center =
                         pos2(((p.x - hit.left()) / hit.width()).clamp(0.0, 1.0), ((p.y - hit.top()) / hit.height()).clamp(0.0, 1.0));
@@ -525,8 +561,24 @@ fn stage_body(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, paint: StagePa
             let pic = draw_picture(app, ui, plan, picture);
             finish_tile(app, ui, s.target.photo, area, zoom, pic)
         } else {
-            tile(app, ui, s.target.photo, area, zoom)
+            let id = PhotoId(s.target.photo);
+            let target_px = edge(app, id, zoom);
+            let pic = current_stage(app, ui.ctx(), id, target_px, zoom);
+            let pic = draw_picture(app, ui, DrawPlan { id, area, target_px, zoom, square: false }, pic);
+            finish_tile(app, ui, s.target.photo, area, zoom, pic)
         };
+        // Only the accepted, fully visible Stage body may ask the engine to
+        // load missing decision pixels. A clip/discard/zoom confers no intent.
+        if mode == Mode::Stage
+            && !zoom
+            && !app.cull_view.zoom
+            && area.is_positive()
+            && ui.clip_rect().contains_rect(area)
+            && !ui.ctx().will_discard()
+            && (!active_ready || app.cull_view.presentation.stage_display_receipt.is_some())
+        {
+            app.cull_view.presentation.stage_display_request = super::stage_display_owner(app);
+        }
         if app.cull_view.details
             && let Some(p) = app.session.catalog.photo(PhotoId(s.target.photo))
         {
