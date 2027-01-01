@@ -156,17 +156,31 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     // The page drawn is the one that was open when the frame began: a tab clicked now opens on
     // the next frame, so a text box on the page being left is drawn once more and saves what was
     // typed in it (the click took the focus from it).
-    if tab == "models"
-        && controls::live(ui)
-        && ui.is_enabled()
-        && !ui.ctx().will_discard()
-        && let Some(group) = app.ai_models_ui.focus.take()
-    {
-        ui.ctx().data_mut(|d| {
-            d.remove::<Filter>(egui::Id::unique("settings-filter"));
-            d.insert_temp(egui::Id::unique(GOTO), ("models", group.to_owned()));
-        });
-        models::clear_review(ui.ctx());
+    // The landing is a one-host-frame opportunity, not a follow request.
+    // Retire expired view-only owners even on sizing passes. Creating a
+    // request or clearing selection still requires the original live gate.
+    face_landing_begin(ui.ctx(), app.ai_models_settings_epoch, tab == "models");
+    if controls::live(ui) && ui.is_enabled() && !ui.ctx().will_discard() {
+        // The explicit face setup route owns its own one-shot landing. The
+        // shared filter-result GOTO below is still consumed by its existing
+        // page-draw contract; we do not change other Settings sections.
+        if tab == "models"
+            && let Some(group) = app.ai_models_ui.focus.take()
+        {
+            ui.ctx().data_mut(|d| {
+                d.remove::<Filter>(egui::Id::unique("settings-filter"));
+                if group == "Face readings" {
+                    d.remove::<(&'static str, String)>(egui::Id::unique(GOTO));
+                } else {
+                    d.remove::<FaceLanding>(face_landing_id());
+                    d.insert_temp(egui::Id::unique(GOTO), ("models", group.to_owned()));
+                }
+            });
+            if group == "Face readings" {
+                face_landing_start(ui.ctx(), app.ai_models_settings_epoch);
+            }
+            models::clear_review(ui.ctx());
+        }
     }
     let shown = tab.clone();
     // The filter, above the tabs it looks through. What is typed is kept from one frame of the
@@ -241,6 +255,8 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     // With something typed, the page gives way to the sections found, of whatever tab.
     let words = filter.text.trim().to_lowercase();
     if !words.is_empty() && controls::live(ui) && !ui.ctx().will_discard() {
+        // A new user filter owns the page instead of the explicit landing.
+        ui.ctx().data_mut(|d| d.remove::<FaceLanding>(face_landing_id()));
         models::retire_local_if_pending(app);
         models::clear_review(ui.ctx());
     }
@@ -342,7 +358,84 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
         // (the page it was for has been drawn: its heading has had its chance)
         ui.data_mut(|d| d.remove::<(&'static str, String)>(goto_id));
     }
+    if controls::live(ui)
+        && ui.is_enabled()
+        && (*tab != shown || face_landing_epoch(ui.ctx()).is_some_and(|epoch| epoch != app.ai_models_settings_epoch))
+    {
+        // A same-frame Settings tab/detail/epoch replacement retires an old
+        // explicit face landing before any next matching page.
+        ui.ctx().data_mut(|d| d.remove::<FaceLanding>(face_landing_id()));
+    }
     ui.data_mut(|d| d.insert_temp(filter_id, filter));
+}
+
+/// View-only explicit face-landing opportunity. The actual live request may
+/// be replayed in discarded layout passes belonging to this host frame, but
+/// never in a later frame (including after an absent row, hidden body or a
+/// skipped Settings frame). No view-follow or polling state.
+#[derive(Clone, Copy)]
+struct FaceLanding {
+    epoch: u64,
+    frame: u64,
+}
+
+fn face_landing_id() -> egui::Id {
+    egui::Id::unique("settings-face-model-landing")
+}
+
+fn face_landing_motion_id() -> egui::Id {
+    egui::Id::unique("settings-face-model-motion")
+}
+
+fn face_landing_start(ctx: &egui::Context, epoch: u64) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if d.get_temp::<(u64, u64)>(face_landing_motion_id()) != Some((epoch, frame)) {
+            d.insert_temp(face_landing_id(), FaceLanding { epoch, frame });
+        }
+    });
+}
+
+fn face_landing_epoch(ctx: &egui::Context) -> Option<u64> {
+    ctx.data(|d| d.get_temp::<FaceLanding>(face_landing_id())).map(|owner| owner.epoch)
+}
+
+fn face_landing_begin(ctx: &egui::Context, epoch: u64, models_page: bool) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let id = face_landing_id();
+        if d.get_temp::<FaceLanding>(id).is_some_and(|owner| !models_page || owner.epoch != epoch || owner.frame != frame) {
+            d.remove::<FaceLanding>(id);
+        }
+        if !models_page || d.get_temp::<(u64, u64)>(face_landing_motion_id()).is_some_and(|stamp| stamp != (epoch, frame)) {
+            d.remove::<(u64, u64)>(face_landing_motion_id());
+        }
+    });
+}
+
+fn face_landing_pending(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<FaceLanding>(face_landing_id())).is_some_and(|owner| owner.frame == frame)
+}
+
+fn face_landing_note_motion(ctx: &egui::Context, epoch: u64) {
+    // Caller is the actual Models scroll body, using its current layer and
+    // clip to witness that this wheel event belongs to that body. No generic
+    // pointer press inference: a CTA release might still be on the backdrop.
+    let manual = ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(event,
+                egui::Event::MouseWheel { delta, .. } if delta.length_sq() > 0.0
+            )
+        })
+    });
+    if manual {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            d.insert_temp(face_landing_motion_id(), (epoch, frame));
+            d.remove::<FaceLanding>(face_landing_id());
+        });
+    }
 }
 
 /// Where the section to scroll to is kept between the click on a result and its page being drawn.
@@ -575,5 +668,119 @@ mod tests {
     fn escape_empties_the_filter_only_while_the_dialog_owns_the_keys() {
         assert_eq!(text_after_escape(true), "", "Escape empties what was typed");
         assert_eq!(text_after_escape(false), "sidecar", "behind a prompt or the library window it is not the dialog's");
+    }
+}
+
+#[cfg(test)]
+mod face_landing_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_face_landing_owner_retires_on_replacement_route() {
+        use crate::{Services, headless::Headless};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(20);
+        let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services::default()), [1025.0, 700.0], 1.0);
+        assert!(h.settle(timeout));
+        h.app.run("app.settings", json!({"tab":"models","model":"yunet-2023mar"})).unwrap();
+        let epoch = h.app.ai_models_settings_epoch;
+        // Observe the actual owner stored by the explicit route at the end
+        // of its one opportunity frame; it is already logically expired.
+        let mut observed = false;
+        for _ in 0..8 {
+            h.step();
+            if face_landing_epoch(&h.view.ctx) == Some(epoch) {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "real explicit model focus produced its view-only landing owner");
+        assert!(!face_landing_pending(&h.view.ctx), "no late model or skipped host frame can revive the landing");
+        h.app.run("app.settings", json!({"tab":"general"})).unwrap();
+        assert!(h.settle(timeout));
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!face_landing_pending(&h.view.ctx));
+        h.app.run("app.settings", json!({"tab":"models"})).unwrap();
+        assert!(h.settle(timeout));
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!face_landing_pending(&h.view.ctx), "ordinary Models open must not revive replaced face focus");
+        assert_eq!(h.app.session.ai_models_snapshot()["batch"]["state"], "idle");
+    }
+
+    // A bare context still emits texture updates (including its font
+    // atlas). Apply each frame's real delta as HeadlessView does; dropping
+    // FullOutput with pending updates violates epaint's host contract.
+    fn face_test_frame(ctx: &egui::Context, textures: &mut crate::softpaint::TextureStore, raw: egui::RawInput, draw: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(raw, draw);
+        textures.apply(std::mem::take(&mut output.textures_delta));
+    }
+
+    #[test]
+    fn face_landing_expires_with_no_row_and_manual_motion_wins() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::softpaint::TextureStore::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut passes = 0;
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if passes == 0 {
+                let frame = ctx.cumulative_frame_nr();
+                ctx.data_mut(|d| d.insert_temp(face_landing_id(), FaceLanding { epoch: 7, frame }));
+                ctx.request_discard("test missing detector row: second pass in same frame");
+            }
+            passes += 1;
+            face_landing_begin(ctx, 7, true);
+            assert!(face_landing_pending(ctx), "matching discarded retry has same host frame");
+            // Deliberately draw no detector row: there is no scroll request.
+        });
+        assert_eq!(passes, 2);
+        assert!(!face_landing_pending(&ctx));
+        // Skip Settings entirely for one host frame; a later model status
+        // publication cannot resurrect the stale owner.
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |_| {});
+        face_test_frame(&ctx, &mut textures, egui::RawInput::default(), |ui| {
+            face_landing_begin(ui.ctx(), 7, true);
+            assert!(face_landing_epoch(ui.ctx()).is_none());
+        });
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)));
+        face_test_frame(&ctx, &mut textures, egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.allocate_space(ui.available_size());
+            });
+        });
+        let mut wheel = egui::RawInput { screen_rect, ..Default::default() };
+        wheel.events.push(egui::Event::PointerMoved(egui::pos2(100.0, 100.0)));
+        wheel.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut wheel_passes = 0;
+        face_test_frame(&ctx, &mut textures, wheel, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let ctx = ui.ctx();
+                // Wheel is only witnessed on discard pass zero before the
+                // live owner creation. A same-frame retry cannot revive it.
+                if wheel_passes == 0 {
+                    assert!(ui.rect_contains_pointer(ui.clip_rect()), "body owns input pointer");
+                    face_landing_note_motion(ctx, 8);
+                    ctx.request_discard("test real wheel before face owner creation");
+                } else {
+                    face_landing_start(ctx, 8);
+                    assert!(!face_landing_pending(ctx), "real wheel input preempts same-frame landing");
+                }
+                let frame = ctx.cumulative_frame_nr();
+                assert_eq!(ctx.data(|d| d.get_temp::<(u64, u64)>(face_landing_motion_id())), Some((8, frame)));
+                wheel_passes += 1;
+                ui.allocate_space(ui.available_size());
+            });
+        });
+        assert_eq!(wheel_passes, 2);
     }
 }

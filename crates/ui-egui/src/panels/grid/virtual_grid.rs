@@ -184,7 +184,6 @@ impl VirtualGrid {
             self.sections = Some(sections);
             return;
         }
-        let active = super::grid_follow_photo(app);
         crate::widgets::register(ui, "grid:scroll", area);
         let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), area, area.height(), false);
         // The ordinary selection-follow still records Seen on every pass.
@@ -207,6 +206,9 @@ impl VirtualGrid {
             crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred => Follow::Stay,
             crate::contact_sheet::Restore::None => follow,
         };
+        let may_build_rank =
+            follow != Follow::Stay && wheel.y == 0.0 && pages.is_empty() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let active = super::grid_follow_photo(app, generation, &ids, may_build_rank);
         if pin.is_none() {
             self.follow_scroll(app, &mut sections, &ids, (rebuild, follow, active, h));
         }
@@ -789,6 +791,311 @@ mod tests {
                 assert_rank_refuses_other_publication(&mut h, &ids, raw);
             }
         }
+    }
+
+    #[test]
+    fn fresh_manual_stack_member_selection_reveals_exact_representative() {
+        use lightcraft_catalog::{Flag, Stack, StackId};
+        // First Library presentation, small and sectioned. Retain the
+        // physical nonlead exactly, rather than pretending the top is selected.
+        for n in [30_u64, 5000] {
+            let mut s = lightcraft_engine::Session::new();
+            let lead = PhotoId(n - 3);
+            let active = PhotoId(n - 1);
+            let ops = (1..=n)
+                .map(|i| {
+                    let name = format!("IMG_{i:07}.jpg");
+                    let mut p = Photo::new(
+                        PhotoId(i),
+                        Source::File { path: format!("/teststrip-manual-follow/{name}") },
+                        &name,
+                        "JPEG",
+                        1200,
+                        800,
+                        "2026-01-01T10:00:00",
+                    );
+                    p.captured = Some("2026-01-01T10:00:00".into());
+                    if i == lead.0 {
+                        p.flag = Flag::Reject;
+                        p.rating = 4;
+                    }
+                    if i == active.0 {
+                        p.flag = Flag::Pick;
+                        p.rating = 3;
+                    }
+                    Op::AddPhoto { photo: Box::new(p) }
+                })
+                .collect();
+            s.commit("Synthetic manual stack follow", Op::Batch { ops }).unwrap();
+            s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: (n - 3..=n).map(PhotoId).collect(), collapsed: true } }).unwrap();
+            s.execute("library.sort", &json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+            s.selection = lightcraft_engine::Selection::single(active);
+            let selection = s.selection.clone();
+            let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+            crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+            app.ui.settings.gpu = false;
+            app.ui.thumb_size = 220.0;
+            let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+            let t = Duration::from_secs(30);
+            assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == "grid:scroll")));
+            assert!(h.settle(Duration::from_secs(60)));
+            for _ in 0..5 {
+                h.step();
+            }
+            let (_, ids) = h.app.session.visible_layout_shared();
+            assert!(ids.contains(&lead) && !ids.contains(&active));
+            assert_eq!(ids.len(), n as usize - 3);
+            assert!(cell(&h, lead).is_some_and(|r| review_grid_clip(&h).contains(r.center())), "representative not presented");
+            assert!(cell(&h, active).is_none());
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(h.app.session.stack_collapsed(StackId(1)), Some(true));
+            assert_eq!(h.app.session.catalog.photo(lead).unwrap().flag, Flag::Reject);
+            assert_eq!(h.app.session.catalog.photo(lead).unwrap().rating, 4);
+            assert_eq!(h.app.session.catalog.photo(active).unwrap().flag, Flag::Pick);
+            assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 3);
+            let before = review_marks(&h);
+            let p = review_grid_clip(&h).center();
+            assert_eq!(h.request("ui.move", json!({"x":p.x,"y":p.y}), t)["ok"], true);
+            assert_eq!(h.request("ui.scroll", json!({"dy":5000.0,"source":"trackpad","unit":"point"}), t)["ok"], true);
+            assert!(h.settle(t));
+            assert!(
+                !cell(&h, lead).is_some_and(|r| review_grid_clip(&h).contains(r.center())),
+                "idle must not refollow an offscreen selected representative"
+            );
+            assert_eq!(h.app.session.selection, selection);
+            assert_eq!(review_marks(&h), before);
+        }
+    }
+
+    #[test]
+    fn collapsed_manual_stack_follow_refuses_hidden_active_stale_lists_and_idle_build() {
+        use lightcraft_catalog::{Stack, StackId};
+        let lib = crate::tests_fixtures::SyntheticLibrary::with_photos("manual-follow-authority", 5);
+        let mut app = lib.app();
+        let ordered = app.session.visible_cloned();
+        let [top, alternate, active, _]: [PhotoId; 4] = ordered[..4].try_into().unwrap();
+        app.session.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: ordered[..4].to_vec(), collapsed: true } }).unwrap();
+        let (generation, ids) = app.session.visible_layout_shared();
+        assert!(app.session.cached_visible_positions_for(&ids).is_none());
+        app.session.selection = lightcraft_engine::Selection::single(top);
+        assert_eq!(super::super::grid_follow_photo(&mut app, generation, &ids, true), Some(top));
+        assert!(app.session.cached_visible_positions_for(&ids).is_none(), "known top does not allocate rank");
+        app.session.selection = lightcraft_engine::Selection::single(active);
+        assert_eq!(super::super::grid_follow_photo(&mut app, generation, &ids, false), Some(active));
+        assert!(app.session.cached_visible_positions_for(&ids).is_none(), "idle does not construct membership index");
+        assert_eq!(super::super::grid_follow_photo(&mut app, generation, &ids, true), Some(top));
+        assert!(app.session.cached_visible_positions_for(&ids).is_some());
+        assert_eq!(super::super::grid_follow_photo(&mut app, generation, &ids, false), Some(top));
+        // A stricter filter may display the first qualifying stack member,
+        // not necessarily its saved top. The exact shown rank wins.
+        app.run("photo.rate", json!({"ids":[alternate,active],"rating":1})).unwrap();
+        app.run("library.filter", json!({"rating":1,"wait":true})).unwrap();
+        app.session.selection = lightcraft_engine::Selection::single(active);
+        let (new_generation, new_ids) = app.session.visible_layout_shared();
+        assert!(new_ids.contains(&alternate) && !new_ids.contains(&top) && !new_ids.contains(&active));
+        assert_eq!(
+            super::super::grid_follow_photo(&mut app, generation, &ids, true),
+            Some(active),
+            "old publication cannot borrow a current representative"
+        );
+        assert_eq!(super::super::grid_follow_photo(&mut app, new_generation, &new_ids, true), Some(alternate));
+        // A hidden/nonmatching active physical member must not select or
+        // reveal an unrelated matching stack card.
+        app.run("photo.rate", json!({"ids":[top],"rating":2})).unwrap();
+        app.run("library.filter", json!({"rating":2,"wait":true})).unwrap();
+        app.session.selection = lightcraft_engine::Selection::single(active);
+        let (hidden_generation, visible) = app.session.visible_layout_shared();
+        assert!(visible.contains(&top) && !app.session.view_matches(active));
+        assert_eq!(super::super::grid_follow_photo(&mut app, hidden_generation, &visible, true), Some(active));
+        assert_eq!(app.session.selection.active, Some(active));
+    }
+
+    #[test]
+    fn collapsed_manual_stack_follow_budget_admits_512_not_513() {
+        use lightcraft_catalog::{Stack, StackId};
+        for n in [512_u64, 513] {
+            let mut s = lightcraft_engine::Session::new();
+            let ops = (1..=n)
+                .map(|i| {
+                    let name = format!("budget-{i:04}.jpg");
+                    Op::AddPhoto {
+                        photo: Box::new(Photo::new(
+                            PhotoId(i),
+                            Source::File { path: format!("/teststrip-manual-budget/{name}") },
+                            &name,
+                            "JPEG",
+                            64,
+                            48,
+                            "2026-01-01T00:00:00",
+                        )),
+                    }
+                })
+                .collect();
+            s.commit("manual stack budget fixture", Op::Batch { ops }).unwrap();
+            s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: (1..=n).map(PhotoId).collect(), collapsed: true } }).unwrap();
+            let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+            let (g, ids) = app.session.visible_layout_shared();
+            assert_eq!(ids.as_ref(), &[PhotoId(1)]);
+            app.session.selection = lightcraft_engine::Selection::single(PhotoId(n));
+            assert!(app.session.cached_visible_positions_for(&ids).is_none());
+            assert_eq!(super::super::grid_follow_photo(&mut app, g, &ids, true), Some(if n == 512 { PhotoId(1) } else { PhotoId(n) }));
+            if n == 513 {
+                assert!(app.session.cached_visible_positions_for(&ids).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn actual_cold_album_manual_stack_member_selection_and_pointer_expand() {
+        use lightcraft_catalog::Flag;
+        let lib = crate::tests_fixtures::SyntheticLibrary::with_photos("manual-stack-cold", 20);
+        let path = lib.paths()[0].parent().unwrap().join("lib");
+        let mut app = lib.on_disk_app();
+        app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+        let ids = app.session.visible_cloned();
+        assert_eq!(ids.len(), 20, "real cold fixture imported all ordinary photos");
+        let group = ids[ids.len() - 4..].to_vec();
+        let lead = group[0];
+        let active = group[2];
+        let album = app.run("album.create", json!({"name":"Contact studies","ids":ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("library.source", json!({"kind":"album","id":album,"wait":true})).unwrap();
+        app.run("stack.group", json!({"ids":group,"top":lead,"collapsed":true})).unwrap();
+        let stack = app.session.catalog.stack_of(lead).unwrap().id;
+        assert_eq!(app.session.catalog.stack(stack).unwrap().photos, group, "exact fixture membership");
+        app.run("photo.rate", json!({"ids":group,"rating":1})).unwrap();
+        app.run("photo.flag", json!({"ids":[lead],"flag":"reject"})).unwrap();
+        app.run("photo.flag", json!({"ids":[active],"flag":"pick"})).unwrap();
+        // Selecting a physical member while the transient view is expanded
+        // is a legitimate saved Library selection with a collapsed default.
+        app.run("stack.toggle", json!({"ids":[lead],"collapsed":false})).unwrap();
+        app.run("library.filter", json!({"rating":1,"wait":true})).unwrap();
+        app.run("library.select", json!({"ids":[active],"active":active})).unwrap();
+        assert_eq!(app.session.selection.active, Some(active));
+        assert_eq!(app.session.stack_collapsed(stack), Some(false));
+        app.session.close_library().unwrap();
+        drop(app);
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.open_library(path, false).unwrap();
+        assert_eq!(s.selection.active, Some(active));
+        assert_eq!(s.source, lightcraft_engine::LibrarySource::Album(lightcraft_catalog::AlbumId(album)));
+        assert_eq!(s.filter, Default::default(), "transient filter is intentionally not restored");
+        assert_eq!(s.stack_collapsed(stack), Some(true));
+        let selection = s.selection.clone();
+        let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        app.ui.settings.gpu = false;
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        let t = Duration::from_secs(30);
+        assert!(h.settle(t));
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(h.app.session.selection, selection);
+        assert!(h.app.grid_scroll.unwrap_or_default() > 0.0, "cold contact sheet must scroll beyond its initial top");
+        assert!(cell(&h, lead).is_some_and(|r| review_grid_clip(&h).contains(r.center())));
+        assert!(cell(&h, active).is_none());
+        assert_eq!(h.app.session.catalog.photo(lead).unwrap().flag, Flag::Reject);
+        assert_eq!(h.app.session.catalog.photo(active).unwrap().flag, Flag::Pick);
+        let marks = review_marks(&h);
+        let badge = format!("stack:{}", lead.0);
+        let hit = crate::control::widget_hit(&h.app, &badge).expect("real manual stack badge");
+        assert!(hit.enabled && review_grid_clip(&h).contains(hit.interact_rect.center()));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":badge}), t)["ok"], true);
+        assert!(h.settle(t));
+        assert_eq!(h.app.session.stack_collapsed(stack), Some(false));
+        assert!(h.app.session.catalog.stack(stack).unwrap().collapsed);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(review_marks(&h), marks);
+    }
+
+    #[test]
+    fn manual_stack_scroll_geometry_abstains_at_paired_endpoints_and_special_sources() {
+        for link_actions in [false, true] {
+            assert_manual_stack_scroll_geometry_abstains_at_paired_endpoints(link_actions);
+        }
+    }
+
+    fn assert_manual_stack_scroll_geometry_abstains_at_paired_endpoints(link_actions: bool) {
+        use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind, Stack, StackId};
+        let mut s = lightcraft_engine::Session::new();
+        let raw = PhotoId(1);
+        let jpg = PhotoId(2);
+        let loose = PhotoId(3);
+        let mut ops = Vec::new();
+        for (id, name, format, kind) in
+            [(raw, "pair.DNG", "DNG", MediaKind::Raw), (jpg, "pair.JPG", "JPEG", MediaKind::Image), (loose, "loose.JPG", "JPEG", MediaKind::Image)]
+        {
+            let time = "2026-01-01T11:00:00.123";
+            let mut p = Photo::new(id, Source::File { path: format!("/teststrip-manual-pair/{name}") }, name, format, 1200, 800, time);
+            p.kind = kind;
+            p.captured = Some(time.into());
+            p.capture_provenance = CaptureProvenance::RecordedMetadata;
+            if id == raw {
+                p.flag = Flag::Reject;
+            }
+            if id == jpg {
+                p.flag = Flag::Pick;
+            }
+            ops.push(Op::AddPhoto { photo: Box::new(p) });
+        }
+        s.commit("paired endpoint fixture", Op::Batch { ops }).unwrap();
+        s.execute("library.pairs", &json!({"on":link_actions})).unwrap();
+        assert_eq!(s.catalog.settings().pairs, link_actions);
+        assert_eq!(s.catalog.companion_of(jpg), Some(raw));
+        assert_eq!(s.catalog.companions(raw), &[jpg]);
+        s.catalog.apply(Op::AddStack { stack: Stack { id: StackId(1), photos: vec![raw, loose], collapsed: true } }).unwrap();
+        let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        let (g, ids) = app.session.visible_layout_shared();
+        assert!(ids.contains(&raw) && !ids.contains(&loose));
+        app.session.selection = lightcraft_engine::Selection::single(loose);
+        assert_eq!(
+            super::super::grid_follow_photo(&mut app, g, &ids, true),
+            Some(loose),
+            "paired RAW displayed lead cannot substitute for an ordinary physical member"
+        );
+        app.session.selection = lightcraft_engine::Selection::single(jpg);
+        assert_eq!(super::super::grid_follow_photo(&mut app, g, &ids, true), Some(raw), "existing JPEG→RAW scroll mapping unchanged");
+        // Now a collapsed ordinary lead with a paired RAW active; do not
+        // acquire a new manual geometry proxy for that RAW.
+        app.session.catalog.apply(Op::RemoveStack { id: StackId(1) }).unwrap();
+        app.session.catalog.apply(Op::AddStack { stack: Stack { id: StackId(2), photos: vec![loose, raw], collapsed: true } }).unwrap();
+        let (g, ids) = app.session.visible_layout_shared();
+        assert!(ids.contains(&loose) && !ids.contains(&raw), "paired active is actually hidden behind the ordinary representative");
+        app.session.selection = lightcraft_engine::Selection::single(raw);
+        assert_eq!(super::super::grid_follow_photo(&mut app, g, &ids, true), Some(raw));
+        assert_eq!(app.session.selection.active, Some(raw));
+        assert_eq!(app.session.catalog.photo(raw).unwrap().flag, Flag::Reject);
+        assert_eq!(app.session.catalog.photo(jpg).unwrap().flag, Flag::Pick);
+        for source in [
+            lightcraft_engine::LibrarySource::Picks,
+            lightcraft_engine::LibrarySource::RecentlyDeleted,
+            lightcraft_engine::LibrarySource::Missing,
+            lightcraft_engine::LibrarySource::Folder,
+        ] {
+            app.session.source = source;
+            assert!(!super::super::ordinary_manual_follow_scope(&app.session));
+        }
+
+        for (index, kind) in ["normal", "smart", "folder", "quick"].into_iter().enumerate() {
+            use lightcraft_catalog::{Album, AlbumId};
+            let id = AlbumId(100 + index as u64);
+            let mut album = Album::new(id, kind);
+            match kind {
+                "smart" => album.smart = Some(Box::default()),
+                "folder" => album.folder = true,
+                "quick" => album.quick = true,
+                _ => {}
+            }
+            app.session.catalog.apply(Op::AddAlbum { album }).unwrap();
+            app.session.source = lightcraft_engine::LibrarySource::Album(id);
+            assert_eq!(super::super::ordinary_manual_follow_scope(&app.session), kind == "normal");
+        }
+        // The helper is not an automatic-stop classifier. With no manual
+        // stack, no member receives newly inferred scroll geometry.
+        app.session.catalog.apply(Op::RemoveStack { id: StackId(2) }).unwrap();
+        app.session.source = lightcraft_engine::LibrarySource::All;
+        assert!(app.session.catalog.stack_of(loose).is_none());
+        assert!(super::super::eligible_manual_follow_stack(&app.session, loose).is_none());
     }
 
     fn assert_rank_refuses_other_publication(h: &mut Headless, ids: &[PhotoId], raw: PhotoId) {

@@ -60,18 +60,14 @@ impl LightcraftApp {
         self.ui.was_focused = focused;
     }
 
-    /// Apply settings that act outside the UI state: GPU rendering and window full screen.
-    pub(super) fn apply_settings(&mut self, ctx: &egui::Context) {
-        use lightcraft_engine::gpu;
+    fn apply_gpu_preference(&mut self) {
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            gpu::set_enabled(self.ui.settings.gpu);
+            lightcraft_engine::gpu::set_enabled(self.ui.settings.gpu);
         }
-        // Apply the preference even in an empty window. Warm up off the UI thread once a library
-        // has photos to render, including photos added after startup.
-        if !self.session.catalog.is_empty() && !gpu::ready() {
-            gpu::warm_up();
-        }
+    }
+
+    fn apply_memory_preference(&mut self) {
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
@@ -79,12 +75,44 @@ impl LightcraftApp {
             let _ = self.session.execute("app.memoryBudget", &serde_json::json!({"mb": mb}));
         }
         self.memory_applied = Some(mb);
+    }
+
+    fn apply_hot_pixel_preference(&mut self) {
         let limit = self.ui.settings.hot_pixel_limit;
         if self.hot_pixels_applied != Some(limit) {
             self.hot_pixels_applied = Some(limit);
             // (a value the engine refuses, from a hand-edited file, leaves its limit as it was)
             let _ = self.session.execute("app.hotPixelLimit", &serde_json::json!({"percent": limit}));
         }
+    }
+
+    /// Establish the initial compute preferences before the first control
+    /// request can set those same engine values. This is not a general
+    /// readiness or model lease; an attempted setting may still be refused.
+    /// No GPU warm-up, renderer/profile or per-frame effects are run here.
+    pub(super) fn initialize_compute_preferences(&mut self) {
+        if self.gpu_applied.is_none() {
+            self.apply_gpu_preference();
+        }
+        if self.memory_applied.is_none() {
+            self.apply_memory_preference();
+        }
+        if self.hot_pixels_applied.is_none() {
+            self.apply_hot_pixel_preference();
+        }
+    }
+
+    /// Apply settings that act outside the UI state: GPU rendering and window full screen.
+    pub(super) fn apply_settings(&mut self, ctx: &egui::Context) {
+        use lightcraft_engine::gpu;
+        self.apply_gpu_preference();
+        // Apply the preference even in an empty window. Warm up off the UI thread once a library
+        // has photos to render, including photos added after startup.
+        if !self.session.catalog.is_empty() && !gpu::ready() {
+            gpu::warm_up();
+        }
+        self.apply_memory_preference();
+        self.apply_hot_pixel_preference();
         // the monitor profile (Settings ▸ Display): previews follow it from the next frame
         if self.display_applied.as_ref() != Some(&self.ui.settings.display_profile) {
             let path = self.ui.settings.display_profile.clone();
@@ -160,5 +188,91 @@ impl LightcraftApp {
         });
         self.renderer.set_display(display);
         self.screen_profile = icc;
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod startup_preference_tests {
+    use super::*;
+    use crate::headless::Headless;
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    fn command(h: &mut Headless, id: &str, params: Value) -> Value {
+        let reply = h.request("engine.execute", json!({"command": id, "params": params}), Duration::from_secs(10));
+        assert_eq!(reply["ok"], true, "{reply}");
+        reply["result"].clone()
+    }
+
+    fn host(gpu: bool, memory_mb: u32) -> Headless {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+        app.ui.settings.gpu = gpu;
+        app.ui.settings.memory_mb = memory_mb;
+        app.ui.settings.hot_pixel_limit = 0.2;
+        Headless::new(app, [900., 560.], 1.)
+    }
+
+    fn near(value: &Value, expected: f64) {
+        assert!(value.as_f64().is_some_and(|v| (v - expected).abs() < 1e-6), "{value}, expected {expected}");
+    }
+
+    /// Engine preferences are process-wide. Exercise genuine first-frame
+    /// control requests in a fresh child, never changing parallel tests'
+    /// GPUs, cache budget or render keys. No catalog or image work is needed.
+    #[test]
+    fn first_control_is_not_overwritten_by_initial_compute_preferences() {
+        const CHILD: &str = "TESTSTRIP_TEST_FIRST_CONTROL_PREFS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::prefs::startup_preference_tests::first_control_is_not_overwritten_by_initial_compute_preferences",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LIGHTCRAFT_GPU", "1")
+                .env_remove("LIGHTCRAFT_GPU_BACKEND")
+                .env_remove("WGPU_BACKEND")
+                .output()
+                .unwrap();
+            let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success() && out.contains("1 passed"), "{out}\n{err}");
+            return;
+        }
+
+        {
+            let mut h = host(false, 0);
+            assert!(h.app.hot_pixels_applied.is_none());
+            near(&command(&mut h, "app.hotPixelLimit", json!({"percent": 1.5}))["percent"], 1.5);
+            near(&command(&mut h, "app.hotPixelLimit", json!({}))["percent"], 1.5);
+            near(&command(&mut h, "app.hotPixelLimit", json!({"percent": 1.5}))["percent"], 1.5);
+            near(&command(&mut h, "app.hotPixelLimit", json!({}))["percent"], 1.5);
+            assert_eq!(h.app.hot_pixels_applied, Some(0.2));
+            // The startup baseline being initialized is not permission to
+            // ignore a later genuine UI setting change.
+            h.app.ui.settings.hot_pixel_limit = 0.4;
+            h.step();
+            near(&command(&mut h, "app.hotPixelLimit", json!({}))["percent"], 0.4);
+            assert_eq!(h.app.hot_pixels_applied, Some(0.4));
+        }
+        {
+            let mut h = host(false, 128);
+            assert!(h.app.memory_applied.is_none());
+            assert_eq!(command(&mut h, "app.memoryBudget", json!({"mb": 256}))["budget"], 256 * 1024 * 1024);
+            assert_eq!(command(&mut h, "app.memoryBudget", json!({}))["budget"], 256 * 1024 * 1024);
+            assert_eq!(h.app.memory_applied, Some(128));
+            h.app.ui.settings.memory_mb = 192;
+            h.step();
+            assert_eq!(command(&mut h, "app.memoryBudget", json!({}))["budget"], 192 * 1024 * 1024);
+        }
+        {
+            let mut h = host(true, 0);
+            assert!(h.app.gpu_applied.is_none());
+            assert_eq!(command(&mut h, "app.gpu", json!({"enabled": false, "wait": false}))["enabled"], false);
+            // Check policy directly; a status query with a mistakenly
+            // enabled GPU could start a driver even in this empty fixture.
+            assert!(!lightcraft_engine::gpu::enabled());
+            assert_eq!(h.app.gpu_applied, Some(true));
+            assert!(h.app.session.catalog.is_empty());
+        }
     }
 }

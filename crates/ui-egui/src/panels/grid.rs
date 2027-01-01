@@ -655,7 +655,6 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     };
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
     let total_h = lay.height + 12.0;
-    let active = grid_follow_photo(app);
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; a new order (sort, reshuffle, grouping) keeps it in view if it was, else
     // starts at the top; otherwise the scroll position is the user's
@@ -702,6 +701,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     } else {
         follow
     };
+    let may_build_rank =
+        follow != Follow::Stay && wheel == egui::Vec2::ZERO && pages.is_empty() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let active = grid_follow_photo(app, generation, &ids, may_build_rank);
     let active_cell = match follow {
         Follow::Stay => None,
         Follow::Active | Follow::NewOrder => active.and_then(|a| ids.iter().position(|x| *x == a)).and_then(|i| lay.cells.get(i).copied()),
@@ -847,8 +849,97 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
 /// only the scroll geometry to that card, not the selection, ring, marks or
 /// any gesture target. The existing membership/rank lookup still refuses a
 /// representative outside this view.
-fn grid_follow_photo(app: &LightcraftApp) -> Option<PhotoId> {
-    app.session.selection.active.map(|id| app.session.catalog.shown_for(id))
+fn grid_follow_photo(app: &mut LightcraftApp, generation: u64, ids: &Arc<[PhotoId]>, may_build_rank: bool) -> Option<PhotoId> {
+    let physical = app.session.selection.active?;
+    let shown = app.session.catalog.shown_for(physical);
+    // RAW/JPEG physical companion behavior is the existing first authority.
+    if shown != physical {
+        return Some(shown);
+    }
+    Some(collapsed_manual_follow(app, generation, ids, physical, may_build_rank).unwrap_or(shown))
+}
+
+const MAX_MANUAL_FOLLOW_MEMBERS: usize = 512;
+
+/// The narrow normal Library scopes where an exact manual representative
+/// can make hidden *selection geometry* meaningful. No new selection or
+/// gesture authority, automatic stops, Local/special/smart/nested pair.
+fn ordinary_manual_follow_scope(session: &lightcraft_engine::Session) -> bool {
+    match session.source {
+        lightcraft_engine::LibrarySource::All => true,
+        lightcraft_engine::LibrarySource::Album(id) => session.catalog.album(id).is_some_and(|a| !a.folder && a.smart.is_none() && !a.quick),
+        _ => false,
+    }
+}
+
+fn standalone_follow_endpoint(cat: &Catalog, id: PhotoId) -> bool {
+    // Exposure pairing is display identity, independent of linked file actions.
+    cat.photo(id).is_some_and(|p| p.in_library()) && cat.companion_of(id).is_none() && cat.companions(id).is_empty()
+}
+
+fn eligible_manual_follow_stack(session: &lightcraft_engine::Session, physical: PhotoId) -> Option<StackId> {
+    if !ordinary_manual_follow_scope(session) || session.view_updating() || !standalone_follow_endpoint(&session.catalog, physical) {
+        return None;
+    }
+    let stack = session.catalog.stack_of(physical)?;
+    // A known top is already the normal follow. Do not build a rank map
+    // merely to discover that the active top has its own cell.
+    if stack.photos.len() < 2
+        || stack.photos.len() > MAX_MANUAL_FOLLOW_MEMBERS
+        || stack.top() == physical
+        || !stack.photos.contains(&physical)
+        || session.stack_collapsed(stack.id) != Some(true)
+        || !session.view_matches(physical)
+    {
+        return None;
+    }
+    Some(stack.id)
+}
+
+fn current_follow_publication(session: &mut lightcraft_engine::Session, generation: u64, ids: &Arc<[PhotoId]>) -> bool {
+    let (current_generation, current_ids) = session.visible_layout_shared();
+    current_generation == generation && Arc::ptr_eq(&current_ids, ids) && !session.view_updating()
+}
+
+fn collapsed_manual_follow(
+    app: &mut LightcraftApp,
+    generation: u64,
+    ids: &Arc<[PhotoId]>,
+    physical: PhotoId,
+    may_build_rank: bool,
+) -> Option<PhotoId> {
+    // No idle or wheel-only rank construction (and no eligibility scan if
+    // there is no existing membership index to consult).
+    let cached = app.session.cached_visible_positions_for(ids);
+    if cached.is_none() && !may_build_rank {
+        return None;
+    }
+    let stack = eligible_manual_follow_stack(&app.session, physical)?;
+    if !current_follow_publication(&mut app.session, generation, ids) {
+        return None;
+    }
+    // Idle paints and explicit user scrolling may read an existing exact
+    // publication's rank; they never allocate a new large rank index.
+    let ranks = cached.or_else(|| may_build_rank.then(|| app.session.visible_positions()))?;
+    // visible_positions can call visible() again. A stale membership or
+    // layout may never borrow the representative of another publication.
+    if !current_follow_publication(&mut app.session, generation, ids) {
+        return None;
+    }
+    let stack = app.session.catalog.stack(stack)?;
+    let mut representative = None;
+    for &member in &stack.photos {
+        if let Some(&at) = ranks.get(&member)
+            && (ids.get(at) != Some(&member) || representative.replace(member).is_some())
+        {
+            return None;
+        }
+    }
+    let shown = representative?;
+    if !standalone_follow_endpoint(&app.session.catalog, shown) || !app.session.view_matches(shown) {
+        return None;
+    }
+    Some(shown)
 }
 
 /// How long a scroll to the active photo may glide (egui's scroll animation lasts a fraction of a second):

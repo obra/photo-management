@@ -567,7 +567,19 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
     }
     {
         let body_focus_key = egui::Id::unique(("models-body-focus", s.epoch, s.opening));
-        let mut body = |ui: &mut egui::Ui| {
+        let mut body = |ui: &mut egui::Ui, scroll_spacing: f32| {
+            // The original CTA pointer may now be underneath the modal.
+            // Only a wheel event owned by the actual scroll-body layer and
+            // clip preempts a pending face reveal. Observe it before row
+            // drawing, even if this real pass will later be discarded.
+            if controls::live(ui)
+                && ui.is_enabled()
+                && !super::reading_for_filter(ui.ctx())
+                && (super::face_landing_pending(ui.ctx()) || app.ai_models_ui.focus == Some("Face readings"))
+                && ui.rect_contains_pointer(ui.clip_rect())
+            {
+                super::face_landing_note_motion(ui.ctx(), epoch);
+            }
             if pinned_height.is_some() {
                 intro(ui, t, snap, batch);
             }
@@ -581,8 +593,18 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
             {
                 action = Some(next);
             }
-            if let Some(next) = draw_rows(ui, t, snap, offers, &mut s, !running && !pending, crate::menus::ui_enabled(app, "app.openSamModelFolder"))
-            {
+            if let Some(next) = draw_rows(
+                ui,
+                t,
+                snap,
+                offers,
+                &mut s,
+                ModelRowOptions {
+                    selectable: !running && !pending,
+                    sam_folder: crate::menus::ui_enabled(app, "app.openSamModelFolder"),
+                    scroll_spacing,
+                },
+            ) {
                 action = Some(next);
             }
         };
@@ -611,15 +633,35 @@ fn draw_impl(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, pinned_height: 
                         .then(|| ui.data_mut(|d| d.get_temp_mut_or_default::<crate::widgets::Registry>(egui::Id::unique("lc-registry")).hits.len()));
                     // Keep trailing controls and sizes clear of the scrollbar.
                     // The fixed approval bar and footer keep their original room.
-                    egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 }).show(ui, &mut body);
+                    let scroll_spacing = ui.spacing().item_spacing.y;
+                    egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 }).show(ui, |ui| body(ui, scroll_spacing));
                     if let Some(start) = first_body_hit {
                         reveal_model_body_focus(ui, start, body_focus_key);
                     }
                     crate::widgets::register(ui, "settings:page", ui.min_rect());
                 });
             crate::widgets::register(ui, "settings:pageRoom", area.inner_rect);
+            // The app drains the per-pass registry before egui's end-pass
+            // hooks. A test of a late discard needs a same-pass witness
+            // from the real detector row and actual scroll body, not that
+            // now-empty registry or a response from the preceding pass.
+            #[cfg(test)]
+            if live(ui)
+                && super::face_landing_pending(ui.ctx())
+                && super::face_landing_epoch(ui.ctx()) == Some(epoch)
+                && ui.ctx().data(|d| {
+                    d.get_temp::<crate::widgets::Registry>(egui::Id::unique("lc-registry")).is_some_and(|r| {
+                        r.rects.iter().any(|(id, _)| id == "models:row:yunet-2023mar") && r.rects.iter().any(|(id, _)| id == "settings:pageRoom")
+                    })
+                })
+            {
+                let ctx = ui.ctx();
+                let drawn = (epoch, ctx.cumulative_frame_nr(), ctx.current_pass_index());
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("test-face-model-row-room-drawn"), drawn));
+            }
         } else {
-            body(ui);
+            let scroll_spacing = ui.spacing().item_spacing.y;
+            body(ui, scroll_spacing);
         }
     }
     s.items = canonical(offers, &s.items);
@@ -1033,7 +1075,15 @@ fn offer_terms(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: &Value, s: &Co
     }
     action
 }
-fn model_row(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: Option<&Value>, snap: &Value, s: &mut Consent, selectable: bool) -> Option<Action> {
+fn model_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    row: &Value,
+    entry: Option<&Value>,
+    snap: &Value,
+    s: &mut Consent,
+    selectable: bool,
+) -> (Option<Action>, egui::Rect) {
     let id = row["id"].as_str().unwrap_or("");
     let mut action = None;
     let version = entry.and_then(|e| e["offer"]["version"].as_str()).unwrap_or("");
@@ -1087,9 +1137,15 @@ fn model_row(ui: &mut egui::Ui, t: &Tokens, row: &Value, entry: Option<&Value>, 
     if live(ui) {
         crate::widgets::register(ui, format!("models:row:{id}"), content.inner.response.rect);
     }
-    action
+    (action, content.inner.response.rect)
 }
-fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &mut Consent, selectable: bool, sam_folder: bool) -> Option<Action> {
+struct ModelRowOptions {
+    selectable: bool,
+    sam_folder: bool,
+    scroll_spacing: f32,
+}
+fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &mut Consent, options: ModelRowOptions) -> Option<Action> {
+    let ModelRowOptions { selectable, sam_folder, scroll_spacing } = options;
     let mut action = None;
     let rows = snap["models"].as_array();
     for (index, (name, ids, detail)) in GROUPS.iter().enumerate() {
@@ -1099,7 +1155,7 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
         // Keep the original registered section and the direct feature
         // route, but place Settings beside the heading instead of under a
         // long stack of technical text.
-        ui.horizontal_wrapped(|ui| {
+        let header = ui.horizontal_wrapped(|ui| {
             heading(ui, t, name);
             if let Some(detail) = detail
                 && *detail != "sam"
@@ -1113,12 +1169,48 @@ fn draw_rows(ui: &mut egui::Ui, t: &Tokens, snap: &Value, offers: &[Value], s: &
                 });
             }
         });
+        let mut detector_bounds = None;
         for id in *ids {
-            if let Some(row) = rows.into_iter().flatten().find(|m| m["id"].as_str() == Some(*id))
-                && let Some(next) = model_row(ui, t, row, offers.iter().find(|e| offer_id(e) == Some(*id)), snap, s, selectable)
-            {
-                action = Some(next);
+            if let Some(row) = rows.into_iter().flatten().find(|m| m["id"].as_str() == Some(*id)) {
+                let (next, bounds) = model_row(ui, t, row, offers.iter().find(|e| offer_id(e) == Some(*id)), snap, s, selectable);
+                if *id == "yunet-2023mar" {
+                    detector_bounds = Some(bounds);
+                }
+                if next.is_some() {
+                    action = next;
+                }
             }
+        }
+        // The explicit face route is separate from generic filter GOTO. Only
+        // an actual detector row in a real pass can request its landing.
+        // Same host-frame layout retries remain eligible; no later follow.
+        if index == 0
+            && live(ui)
+            && super::face_landing_pending(ui.ctx())
+            && let Some(detector) = detector_bounds.filter(|r| r.is_finite() && r.is_positive())
+            && header.response.rect.is_finite()
+            && header.response.rect.is_positive()
+        {
+            let bounds = header.response.rect.union(detector);
+            let clip = ui.clip_rect();
+            let fits = clip.is_finite()
+                && clip.is_positive()
+                && scroll_spacing.is_finite()
+                && scroll_spacing >= 0.0
+                && bounds.left() >= clip.left()
+                && bounds.right() <= clip.right()
+                && bounds.height() + 2.0 * scroll_spacing <= clip.height();
+            let (target, align) = if fits {
+                (bounds, None)
+            } else {
+                // The old top-aligned heading is the conservative fallback
+                // when the complete translated section will not fit.
+                (header.response.rect, Some(egui::Align::TOP))
+            };
+            ui.scroll_to_rect_animation(target, align, egui::style::ScrollAnimation::none());
+            // If the current section already fits, still offer the next
+            // host frame a chance to retire this ephemeral owner.
+            ui.ctx().request_repaint();
         }
         if *detail == Some("sam")
             && let Some(next) = draw_sam_prereq(ui, snap, selectable, sam_folder)

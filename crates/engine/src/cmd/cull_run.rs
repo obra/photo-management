@@ -530,12 +530,15 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcra
         .rows()
         .iter()
         .map(|r| {
+            // An explanatory fact from this same frozen row publication.
+            // It is not a new decision or camera-trigger authority.
+            let why = cull.run.stops().why(r.stop as usize);
             if let Some(n) = r.oversized {
                 // Hidden is deliberately unknown: not every member was scanned.
-                json!({"stop":r.stop,"oversized":n,"frames":[],"hidden":null,"proposed":null,"keep":[],"chosen":false,"onScreen":false})
+                json!({"stop":r.stop,"why":why,"oversized":n,"frames":[],"hidden":null,"proposed":null,"keep":[],"chosen":false,"onScreen":false})
             } else {
                 let protected=cull.exposure_variation(catalog,r.stop as usize);
-                let mut value=json!({"stop":r.stop,"frames":r.frames,"hidden":r.hidden,"proposed":if protected {None}else{r.proposed},"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen});
+                let mut value=json!({"stop":r.stop,"why":why,"frames":r.frames,"hidden":r.hidden,"proposed":if protected {None}else{r.proposed},"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen});
                 if protected {
                     value["exposureVariation"]=json!(true);
                     if cull.exposure_protection_uncertain(catalog,r.stop as usize){value["exposureProtectionUncertain"]=json!(true);}

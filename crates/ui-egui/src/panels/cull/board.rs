@@ -671,9 +671,55 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut Ui) {
     }
 }
 
+/// Use the label's actual font/style/language and the current available
+/// width, including the inherited subclip. No allocated widget or new hit.
+fn one_line_title_fits(ui: &Ui, text: &RichText) -> bool {
+    let at = ui.next_widget_position();
+    let clip = ui.clip_rect();
+    let room = ui.available_width().min(clip.right() - at.x);
+    if !room.is_finite() || room <= 0.0 || at.x < clip.left() {
+        return false;
+    }
+    let galley = egui::WidgetText::from(text.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), room, egui::FontSelection::Default);
+    !galley.elided
+        && galley.rows.len() == 1
+        && galley.mesh_bounds.is_positive()
+        && at.x + galley.mesh_bounds.left() >= clip.left()
+        && galley.size().x.max(galley.mesh_bounds.right()).ceil() <= room.floor()
+}
+
+/// Explain only the provenance delivered with this exact frozen Board row.
+/// Missing/unknown reason and all other groups retain the ordinary title.
+fn row_title(ui: &mut Ui, row: &Value, stop: u64, size: f32) {
+    row_title_with_word(ui, row, stop, size, tr("Time group"));
+}
+
+/// Passing the localized word also permits the pure painter test to exercise
+/// a long translation without changing the app's global language.
+fn row_title_with_word(ui: &mut Ui, row: &Value, stop: u64, size: f32, time_word: &str) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let generic = format!("{} {:02}", tr("Stack"), stop + 1);
+    if row["why"] != "burst" {
+        return ui.label(RichText::new(&generic).size(size).strong().color(t.text));
+    }
+    let title = format!("{time_word} {:02}", stop + 1);
+    let rich = RichText::new(&title).size(size).strong().color(t.text);
+    let (shown, response) = if one_line_title_fits(ui, &rich) {
+        (title, ui.add(egui::Label::new(rich).extend()))
+    } else {
+        // Identical generic layout, including its normal wrapping. Never
+        // elide the inferred title or change the row-completion geometry.
+        let response = ui.label(RichText::new(&generic).size(size).strong().color(t.text));
+        (generic, response)
+    };
+    let detail = tr("Inferred time group: grouped by capture timing, not a verified shutter burst");
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, &format!("{shown} · {detail}"));
+    response.on_hover_text(detail)
+}
+
 /// This is explicitly a navigation card, not a partial contact sheet.
 /// Neither its count nor opening Stage acts as a Board frame selection.
-fn oversized_row(app: &mut LightcraftApp, ui: &mut Ui, stop: u64, total: u64, row_index: usize, position: &str) {
+fn oversized_row(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, stop: u64, total: u64, row_index: usize, position: &str) {
     let t = Tokens::get(ui.ctx());
     let active = app.cull_view.board_cursor.0 == row_index;
     let available = ui.max_rect().shrink2(vec2(8.0, 6.0));
@@ -681,7 +727,7 @@ fn oversized_row(app: &mut LightcraftApp, ui: &mut Ui, stop: u64, total: u64, ro
     let strip = Rect::from_min_size(egui::pos2(available.center().x - width * 0.5, available.top()), vec2(width, available.height()));
     let mut body = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id().with("large-stack-summary")).max_rect(strip));
     body.set_clip_rect(ui.clip_rect().intersect(strip));
-    body.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(16.0).strong().color(t.text));
+    row_title(&mut body, row, stop, 16.0);
     body.label(RichText::new(format!("{total} {}", tr("frames in frozen stack"))).color(t.text_dim));
     let tip = "Inspect the entire stack (G)";
     if control_named(&mut body, &format!("cull:board:open:{stop}"), "Open stack", tip, true, false, &format!("{position} · {}", tr(tip))) {
@@ -700,7 +746,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
         return;
     };
     if let Some(total) = row["oversized"].as_u64() {
-        oversized_row(app, ui, stop, total, row_index, position);
+        oversized_row(app, ui, row, stop, total, row_index, position);
         return;
     }
     let ids = ids(row);
@@ -729,7 +775,7 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
     let wide = layout.wide;
     let strip = Rect::from_min_size(interior.left_top() + vec2(layout.left, 0.0), vec2(layout.content_width, interior.height()));
     let mut info = |app: &mut LightcraftApp, ui: &mut Ui| {
-        ui.label(RichText::new(format!("{} {:02}", tr("Stack"), stop + 1)).size(15.0).strong().color(t.text));
+        row_title(ui, row, stop, 15.0);
         if let (Some(first), Some(last)) = (names.first(), names.last()) {
             let name = if first == last { first.clone() } else { format!("{first} – {last}") };
             ui.add(egui::Label::new(RichText::new(&name).size(12.0).color(t.text_label)).truncate())
@@ -1091,6 +1137,90 @@ fn compact_sitting_card(app: &mut LightcraftApp, ui: &mut Ui, data: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_and_non_inferred_board_titles_remain_generic() {
+        use crate::headless::HeadlessView;
+        // Pure decoration test only; these values never enter Board state,
+        // the command protocol, or any decision-capable row.
+        for row in [
+            json!({}),
+            json!({"why":"unknown"}),
+            json!({"why":"byHand"}),
+            json!({"why":"bracket"}),
+            json!({"why":"lookAlike"}),
+            json!({"why":"single"}),
+        ] {
+            let mut view = HeadlessView::new();
+            view.ctx.enable_accesskit();
+            let mut generic = false;
+            for frame in 0..3 {
+                view.run(HeadlessView::raw_input(vec2(170.0, 80.0), 1.0, frame as f64 / 60.0, vec![]), |ui| row_title(ui, &row, 0, 15.0));
+                if let Some(update) = &view.accesskit {
+                    generic |= update.nodes.iter().any(|(_, node)| node.label().or(node.value()) == Some("Stack 01"));
+                    assert!(!update.nodes.iter().any(|(_, node)| node.label().or(node.value()).is_some_and(|text| text.contains("Time group"))));
+                }
+            }
+            assert!(generic, "unknown/non-time provenance must preserve the ordinary title");
+        }
+    }
+
+    #[test]
+    fn inferred_title_nonfit_keeps_generic_label_geometry_and_inferred_accessibility() {
+        use crate::headless::HeadlessView;
+
+        fn painted_lines(shape: &egui::Shape, title: &str) -> Option<usize> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == title => Some(t.galley.rows.len()),
+                egui::Shape::Vec(parts) => parts.iter().find_map(|p| painted_lines(p, title)),
+                egui::Shape::PaintChunk(parts) => parts.iter().find_map(|p| painted_lines(&p.shape, title)),
+                _ => None,
+            }
+        }
+
+        let paint = |row: Value, width: f32, time_word: &str, expected: &str| {
+            let mut view = HeadlessView::new();
+            view.ctx.enable_accesskit();
+            let mut geometry = None;
+            let mut spoken = false;
+            let mut inferred = false;
+            for frame in 0..3 {
+                view.run(HeadlessView::raw_input(vec2(260.0, 140.0), 1.0, frame as f64 / 60.0, vec![]), |ui| {
+                    ui.set_width(width);
+                    let start = ui.next_widget_position();
+                    // Match the real strip's left paint pad without giving
+                    // the text any additional right-side layout room.
+                    let room = egui::Rect::from_min_size(start - vec2(STRIP_PAINT_PAD, 0.0), vec2(width + STRIP_PAINT_PAD, 120.0));
+                    ui.set_clip_rect(ui.clip_rect().intersect(room));
+                    let response = row_title_with_word(ui, &row, 0, 15.0, time_word);
+                    geometry = Some((response.rect, ui.min_rect(), ui.next_widget_position()));
+                });
+                if let Some(update) = &view.accesskit {
+                    for (_, node) in &update.nodes {
+                        if let Some(label) = node.label().or(node.value()) {
+                            spoken |= label.starts_with(expected);
+                            inferred |= label.contains("grouped by capture timing, not a verified shutter burst");
+                        }
+                    }
+                }
+            }
+            assert!(spoken, "visible title retains an accessible name");
+            let lines = view.shapes.iter().find_map(|part| painted_lines(&part.shape, expected)).expect("actual title paint");
+            let other = if expected == "Stack 01" { format!("{time_word} 01") } else { "Stack 01".to_owned() };
+            assert!(!view.shapes.iter().any(|part| painted_lines(&part.shape, &other).is_some()), "one title only");
+            assert_eq!(inferred, row["why"] == "burst");
+            (geometry.expect("actual label layout"), lines)
+        };
+
+        // Width and deliberately long word are independent non-fit cases.
+        for (width, word) in [(44.0, "Time group"), (170.0, "A much longer localized title about capture time inference")] {
+            let generic = paint(json!({"why":"byHand"}), width, word, "Stack 01");
+            let fallback = paint(json!({"why":"burst"}), width, word, "Stack 01");
+            assert_eq!(generic, fallback, "fallback must leave actual label rect, metadata min_rect and cursor unchanged");
+        }
+        let (_, lines) = paint(json!({"why":"burst"}), 170.0, "Time group", "Time group 01");
+        assert_eq!(lines, 1);
+    }
 
     #[test]
     fn actual_board_apply_paints_the_same_qualified_teal_primary_and_preserves_its_accessible_hit() {
