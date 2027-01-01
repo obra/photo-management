@@ -2037,7 +2037,7 @@ fn undo_ready_inferred_trio(h: &mut Headless, ids: &[lightcraft_catalog::PhotoId
     assert!(h.app.cull_view.armed.is_none() && !post.bracket);
 }
 
-fn assert_restored_inferred_dock_geometry(h: &Headless, ids: &[lightcraft_catalog::PhotoId], baseline: CompactInferredDockBaseline) {
+fn assert_restored_inferred_dock_geometry(h: &Headless, ids: &[lightcraft_catalog::PhotoId], baseline: CompactInferredDockBaseline, reason: &str) {
     let CompactInferredDockBaseline { stage, image, keep, siblings, .. } = baseline;
     // The old full provenance stays visible. A new passive protection
     // label occupies only spare existing left matte, never a new row
@@ -2057,9 +2057,9 @@ fn assert_restored_inferred_dock_geometry(h: &Headless, ids: &[lightcraft_catalo
     assert!(h.painted_text().iter().any(|t| t == "Keep" || t == "Keep  ↵"));
     assert!(!h.painted_text().iter().any(|t| t.contains("Keep + reject")));
     assert_eq!(h.painted_text().iter().filter(|t| t.as_str() == "No bulk rejects").count(), 1);
-    access_text(h, "No bulk rejects. Exposure evidence uncertain; other decisions stay unchanged.");
+    access_text(h, &format!("No bulk rejects. {reason}"));
     let (_, keep_node) = access_node(h, "cull:keep");
-    assert!(keep_node.label().unwrap().contains("Exposure evidence uncertain; other decisions stay unchanged."));
+    assert!(keep_node.label().unwrap().contains(reason));
     assert!(keep_node.supports_action(egui::accesskit::Action::Click) && keep_node.supports_action(egui::accesskit::Action::Focus));
 }
 
@@ -2103,10 +2103,62 @@ fn compact_restored_inferred_group_discloses_guard_without_more_dock_height() {
     assert_eq!(physical(&h), marks);
     assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), mark_undo);
 
-    assert_restored_inferred_dock_geometry(&h, &ids, baseline);
+    assert_restored_inferred_dock_geometry(&h, &ids, baseline, "Exposure evidence uncertain; other decisions stay unchanged.");
     assert_eq!(physical(&h), marks);
 
     assert_narrow_restored_inferred_dock(&mut h, &ids);
+    assert_eq!(physical(&h), marks);
+}
+
+#[test]
+fn compact_recorded_clock_disagreement_discloses_guard_without_more_dock_height() {
+    use lightcraft_catalog::{CaptureProvenance::RecordedMetadata, Op};
+    use lightcraft_cull::run::ClockProtection;
+    let (_lib, mut app, ids) = nearby_photos("cull-compact-clock-protection-disclosure", 3);
+    app.ui.settings.gpu = false;
+    for (i, &id) in ids.iter().enumerate() {
+        app.session
+            .catalog
+            .apply(Op::capture_with_provenance(id, Some(format!("2026-11-01T01:30:00.{:03}-07:00", i * 100)), RecordedMetadata))
+            .unwrap();
+    }
+    let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let physical = |h: &Headless| {
+        ids.iter()
+            .map(|id| {
+                let p = h.app.session.catalog.photo(*id).unwrap();
+                (p.id, p.flag, p.rating, p.label, p.deleted)
+            })
+            .collect::<Vec<_>>()
+    };
+    let marks = physical(&h);
+    h.app.run("view.cull", json!({"ids":ids})).unwrap();
+    key(&mut h, "Enter");
+    super::action(&mut h.app, "cull.go", json!({"photo":ids[1]}));
+    let baseline = capture_compact_inferred_dock_baseline(&mut h, &ids);
+    let mark_undo = h.app.run("cull.undoLastInfo", json!({})).unwrap();
+    h.app.session.catalog.apply(Op::capture_with_provenance(ids[2], Some("2026-11-01T01:30:00.200-08:00".into()), RecordedMetadata)).unwrap();
+    assert!(h.step_until(TIMEOUT, |h| {
+        h.app.cull_view.displayed_ready
+            && h.app.session.cull_seen_decision(ids[1])
+            && h.app
+                .session
+                .cull_run
+                .as_ref()
+                .and_then(|r| r.plan(&h.app.session.catalog))
+                .is_some_and(|p| p.clock_protection == Some(ClockProtection::Disagreement))
+    }));
+    assert!(h.settle(TIMEOUT));
+    let post = super::snapshot(&h.app).unwrap();
+    assert_eq!(post.target, baseline.target);
+    assert_eq!(post.why, lightcraft_cull::stops::Why::Burst);
+    let plan = h.app.session.cull_run.as_ref().unwrap().plan(&h.app.session.catalog).unwrap();
+    assert!(plan.reject.is_empty() && !plan.exposure_variation);
+    assert_eq!(plan.clock_protection, Some(ClockProtection::Disagreement));
+    assert_eq!(physical(&h), marks);
+    assert_eq!(h.app.run("cull.undoLastInfo", json!({})).unwrap(), mark_undo);
+    assert_restored_inferred_dock_geometry(&h, &ids, baseline, "Recorded capture clocks disagree; other decisions stay unchanged.");
     assert_eq!(physical(&h), marks);
 }
 

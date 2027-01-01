@@ -514,6 +514,7 @@ struct Snapshot {
     bracket: bool,
     why: Why,
     keep_scope: Option<KeepScope>,
+    implicit_protection: bool,
     board_summary_only: bool,
     save_problem: Option<String>,
     stack_updates_ready: bool,
@@ -529,6 +530,7 @@ struct KeepScope {
     left_out: usize,
     exposure_variation: bool,
     exposure_protection_uncertain: bool,
+    clock_protection: Option<lightcraft_cull::run::ClockProtection>,
 }
 #[derive(Clone)]
 struct Frame {
@@ -547,12 +549,13 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
     let pos = run.position();
     let stop = run.place().stop;
     let all = run.stops().frames(stop as usize);
-    let best = run.best(stop).filter(|_| !cull.exposure_variation(&app.session.catalog, stop as usize));
     // The Board header doesn't need the old staged stack's frame list or
     // rejection plan. A giant stage anchor must not defeat the Board's
     // bounded materialization just by remaining the current run place.
     let board_summary_only = app.cull_view.mode == Mode::Board
         && all.len().saturating_add(run.stops().left_out_count(stop as usize)) > lightcraft_cull::board::MAX_WINDOW_STACK_FRAMES;
+    let implicit_protection = !board_summary_only && cull.implicit_protection(&app.session.catalog, stop as usize);
+    let best = run.best(stop).filter(|_| !implicit_protection);
     let frames = all
         .iter()
         .take(if board_summary_only { 0 } else { all.len() })
@@ -587,6 +590,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
             left_out: plan.left_out.len(),
             exposure_variation: plan.exposure_variation,
             exposure_protection_uncertain: plan.exposure_protection_uncertain,
+            clock_protection: plan.clock_protection,
         })
     };
     Some(Snapshot {
@@ -605,6 +609,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         bracket: why == Why::Bracket,
         why,
         keep_scope,
+        implicit_protection,
         board_summary_only,
         save_problem: cull.save_problem(),
         stack_updates_ready: cull.stack_updates_ready(),
@@ -1374,7 +1379,9 @@ fn compact_protected_scope(app: &LightcraftApp, s: &Snapshot, ready: bool) -> bo
         || app.cull_view.armed.is_some()
         || s.why != Why::Burst
         || s.bracket
-        || !s.keep_scope.is_some_and(|p| p.exposure_variation && p.exposure_protection_uncertain && p.rejects == 0 && p.left_out > 0)
+        || !s.keep_scope.is_some_and(|p| {
+            p.rejects == 0 && p.left_out > 0 && ((p.exposure_variation && p.exposure_protection_uncertain) || p.clock_protection.is_some())
+        })
         || target(app) != Some(s.target)
         || requires_original_choice(app, s.target.photo)
         || !app.session.cull_seen_decision(PhotoId(s.target.photo))
@@ -2263,15 +2270,15 @@ fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overfl
     }
     if overflow {
         scope.label(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label));
-    } else if protected_scope {
-        paint_compact_protection(&mut scope);
+    } else if protected_scope && let Some(plan) = s.keep_scope {
+        paint_compact_protection(&mut scope, plan);
     }
 }
 
 // Count and group provenance own their existing matte first. Use only the
 // remaining real, clipped space for this passive optional safety disclosure.
 // No extra dock reservation, truncated translation or new action.
-fn paint_compact_protection(ui: &mut Ui) {
+fn paint_compact_protection(ui: &mut Ui, plan: KeepScope) {
     let text = tr("No bulk rejects");
     let tokens = Tokens::get(ui.ctx());
     let galley = egui::WidgetText::from(RichText::new(text).small().color(tokens.text_label)).into_galley(
@@ -2292,7 +2299,20 @@ fn paint_compact_protection(ui: &mut Ui) {
     {
         return;
     }
-    let detail = format!("{text}. {}", tr("Exposure evidence uncertain; other decisions stay unchanged."));
+    let mut detail = format!("{text}. ");
+    if let Some(reason) = plan.clock_protection {
+        detail.push_str(tr(clock_protection_detail(reason)));
+    }
+    if plan.exposure_variation {
+        if plan.clock_protection.is_some() {
+            detail.push(' ');
+        }
+        detail.push_str(tr(if plan.exposure_protection_uncertain {
+            "Exposure evidence uncertain; other decisions stay unchanged."
+        } else {
+            "Exposure variation; other decisions stay unchanged."
+        }));
+    }
     let response = ui.add(egui::Label::new(galley)).on_hover_text(&detail);
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &detail);
 }
@@ -2396,9 +2416,18 @@ fn actions_menu_items(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             ui.close();
         }
     }
-    if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready())
-        && release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
+    if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready()) {
+        if release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
             .clicked()
+        {
+            action(app, "cull.refreshStacks", json!({}));
+            ui.close();
+        }
+    } else if app.session.cull_run.as_ref().is_some_and(|run| run.clock_refresh_available())
+        && release_pointer_focus(
+            &ui.button(tr("Re-evaluate grouping")).on_hover_text(tr("Review retained clock protection; keep decisions and your place")),
+        )
+        .clicked()
     {
         action(app, "cull.refreshStacks", json!({}));
         ui.close();
@@ -2460,6 +2489,24 @@ fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
         .then(|| companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
 }
 
+fn clock_protection_detail(reason: lightcraft_cull::run::ClockProtection) -> &'static str {
+    use lightcraft_cull::run::ClockProtection::*;
+    match reason {
+        Disagreement => "Recorded capture clocks disagree; other decisions stay unchanged.",
+        PreviouslyDisagreed => "Prior clock evidence protected this group; other decisions stay unchanged.",
+        UncertainScope => "Clock evidence unavailable; other decisions stay unchanged.",
+    }
+}
+
+fn clock_protection_context(reason: lightcraft_cull::run::ClockProtection) -> &'static str {
+    use lightcraft_cull::run::ClockProtection::*;
+    match reason {
+        Disagreement => "Capture clocks disagree · no bulk rejects",
+        PreviouslyDisagreed => "Prior clock evidence · no bulk rejects",
+        UncertainScope => "Clock evidence uncertain · no bulk rejects",
+    }
+}
+
 fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     if requires_original_choice(app, s.target.photo) {
         let label = tr("Keep blocked");
@@ -2498,13 +2545,19 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
         ));
     }
     name.push_str(". ");
+    if let Some(reason) = scope.clock_protection {
+        name.push_str(tr(clock_protection_detail(reason)));
+        if scope.exposure_variation {
+            name.push(' ');
+        }
+    }
     if scope.exposure_variation {
         name.push_str(tr(if scope.exposure_protection_uncertain {
             "Exposure evidence uncertain; other decisions stay unchanged."
         } else {
             "Exposure variation; other decisions stay unchanged."
         }));
-    } else {
+    } else if scope.clock_protection.is_none() {
         name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
     }
     name.push(' ');

@@ -319,7 +319,7 @@ pub(super) fn right_context(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, 
         .cull_view
         .verdict
         .as_ref()
-        .filter(|v| !v.early && !s.bracket && !s.keep_scope.is_some_and(|p| p.exposure_variation))
+        .filter(|v| !v.early && !s.bracket && !s.implicit_protection)
         .and_then(super::reads::clear_best)
         .and_then(|i| s.frames.iter().find(|f| f.index == i))
         .map(|f| format!("{} {}", tr("Recommended frame"), f.index + 1));
@@ -392,7 +392,9 @@ fn keep_context(ui: &mut Ui, s: &Snapshot, rect: Rect, side: bool) {
     let mut context = wide_child(ui, "review-keep-context", rect, egui::Layout::top_down(egui::Align::Min));
     context.spacing_mut().item_spacing.y = 3.0;
     if let Some(plan) = s.keep_scope {
-        let label = if plan.exposure_variation {
+        let label = if let Some(reason) = plan.clock_protection {
+            Some(tr(if plan.exposure_variation { "No bulk rejects" } else { super::clock_protection_context(reason) }).to_owned())
+        } else if plan.exposure_variation {
             Some(
                 tr(if plan.exposure_protection_uncertain {
                     "Exposure evidence uncertain · no bulk rejects"
@@ -410,7 +412,21 @@ fn keep_context(ui: &mut Ui, s: &Snapshot, rect: Rect, side: bool) {
             }
         };
         if let Some(label) = label {
-            context.add(egui::Label::new(RichText::new(&label).size(12.0).strong().color(p.text)).truncate()).on_hover_text(&label);
+            let detail = match plan.clock_protection {
+                Some(reason) if plan.exposure_variation => format!(
+                    "{} {}",
+                    tr(super::clock_protection_detail(reason)),
+                    tr(if plan.exposure_protection_uncertain {
+                        "Exposure evidence uncertain; other decisions stay unchanged."
+                    } else {
+                        "Exposure variation; other decisions stay unchanged."
+                    })
+                ),
+                Some(reason) => tr(super::clock_protection_detail(reason)).to_owned(),
+                None => label.clone(),
+            };
+            let response = context.add(egui::Label::new(RichText::new(&label).size(12.0).strong().color(p.text)).truncate()).on_hover_text(&detail);
+            crate::widgets::screen_reader_name(context.ctx(), response.id, &detail);
         }
     }
     let words = tr("Reversible · no files moved or deleted");

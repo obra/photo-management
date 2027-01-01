@@ -7,6 +7,8 @@ use crate::{CaptureProvenance, MediaKind, Photo, StopHint};
 
 /// No number: the photo doesn't say.
 pub(crate) const NONE: u32 = u32::MAX;
+/// A complete recorded offset only has whole minutes in RFC3339; this is not one.
+const NO_OFFSET: i16 = i16::MIN;
 
 /// What [`Facts::bits`] says.
 pub(crate) mod bit {
@@ -38,10 +40,13 @@ pub(crate) struct Facts {
     pub(crate) shutter: u32,
     /// The import that brought it in.
     pub(crate) ingest: u32,
+    /// Recorded UTC offset in minutes, or NO_OFFSET.
+    recorded_offset_minutes: i16,
 }
 
 impl Facts {
-    pub(crate) const NONE: Facts = Facts { bits: 0, iso: NONE, aperture: NONE, focal: NONE, shutter: NONE, ingest: NONE };
+    pub(crate) const NONE: Facts =
+        Facts { bits: 0, iso: NONE, aperture: NONE, focal: NONE, shutter: NONE, ingest: NONE, recorded_offset_minutes: NO_OFFSET };
 
     pub(crate) fn of(p: &Photo) -> Facts {
         let m = &p.meta;
@@ -73,6 +78,7 @@ impl Facts {
             focal: number(m.focal_mm),
             shutter: number(m.shutter_seconds().map(|s| s as f32)),
             ingest: p.ingest.unwrap_or(NONE),
+            recorded_offset_minutes: p.recorded_capture_offset_seconds().and_then(|seconds| i16::try_from(seconds / 60).ok()).unwrap_or(NO_OFFSET),
         }
     }
 }
@@ -124,12 +130,21 @@ pub(crate) struct Columns {
     pub(crate) focal: Vec<u32>,
     pub(crate) shutter: Vec<u32>,
     pub(crate) ingest: Vec<u32>,
+    recorded_offset_minutes: Vec<i16>,
 }
 
 impl Columns {
     pub(crate) fn with_capacity(n: usize) -> Columns {
         let column = || Vec::with_capacity(n);
-        Columns { bits: column(), iso: column(), aperture: column(), focal: column(), shutter: column(), ingest: column() }
+        Columns {
+            bits: column(),
+            iso: column(),
+            aperture: column(),
+            focal: column(),
+            shutter: column(),
+            ingest: column(),
+            recorded_offset_minutes: Vec::with_capacity(n),
+        }
     }
 
     pub(crate) fn at(&self, i: usize) -> Option<Facts> {
@@ -140,7 +155,13 @@ impl Columns {
             focal: *self.focal.get(i)?,
             shutter: *self.shutter.get(i)?,
             ingest: *self.ingest.get(i)?,
+            recorded_offset_minutes: *self.recorded_offset_minutes.get(i)?,
         })
+    }
+
+    pub(crate) fn recorded_offset_seconds(&self, i: usize) -> Option<i32> {
+        let minutes = *self.recorded_offset_minutes.get(i)?;
+        (minutes != NO_OFFSET).then_some(i32::from(minutes) * 60)
     }
 
     pub(crate) fn set(&mut self, i: usize, f: Facts) {
@@ -150,6 +171,7 @@ impl Columns {
         put(&mut self.focal, i, f.focal);
         put(&mut self.shutter, i, f.shutter);
         put(&mut self.ingest, i, f.ingest);
+        put(&mut self.recorded_offset_minutes, i, f.recorded_offset_minutes);
     }
 
     pub(crate) fn push(&mut self, f: Facts) {
@@ -159,5 +181,6 @@ impl Columns {
         self.focal.push(f.focal);
         self.shutter.push(f.shutter);
         self.ingest.push(f.ingest);
+        self.recorded_offset_minutes.push(f.recorded_offset_minutes);
     }
 }

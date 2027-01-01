@@ -30,6 +30,43 @@ fn at_ms(p: &Photo) -> Option<(i64, bool)> {
     Some((time.and_utc().timestamp_millis() + ms, parts.len() == 6))
 }
 
+/// Independently decode the explicit recorded offset from text; the scalar
+/// stops oracle does not call the production Photo method or derived columns.
+fn scalar_recorded_offset(p: &Photo) -> Option<i32> {
+    if p.capture_provenance != CaptureProvenance::RecordedMetadata {
+        return None;
+    }
+    let stamp = p.captured.as_deref()?.trim_ascii();
+    let (local, offset) = if let Some(local) = stamp.strip_suffix('Z') {
+        (local, 0)
+    } else {
+        let split = stamp.len().checked_sub(6)?;
+        let local = stamp.get(..split)?;
+        let zone = stamp.get(split..)?;
+        let [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] = zone.as_bytes() else { return None };
+        if zone == "-00:00" || ![h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let number = |a: u8, b: u8| i32::from(a - b'0') * 10 + i32::from(b - b'0');
+        let (hours, minutes) = (number(*h1, *h2), number(*m1, *m2));
+        if hours >= 24 || minutes >= 60 {
+            return None;
+        }
+        (local, (hours * 3600 + minutes * 60) * if *sign == b'-' { -1 } else { 1 })
+    };
+    let main = local.get(..19)?;
+    if !main.bytes().zip(b"0000-00-00T00:00:00").all(|(ch, pattern)| if *pattern == b'0' { ch.is_ascii_digit() } else { ch == *pattern }) {
+        return None;
+    }
+    let fraction = local.get(19..)?;
+    if !fraction.is_empty() && !fraction.strip_prefix('.').is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(main.get(0..4)?.parse().ok()?, main.get(5..7)?.parse().ok()?, main.get(8..10)?.parse().ok()?)?;
+    date.and_hms_opt(main.get(11..13)?.parse().ok()?, main.get(14..16)?.parse().ok()?, main.get(17..19)?.parse().ok()?)?;
+    Some(offset)
+}
+
 /// The number `kept` for `text`, which no other text has.
 fn numbered(numbers: &mut HashMap<String, u32>, texts: &mut HashMap<u32, String>, text: String, kept: u32) -> u32 {
     assert_eq!(texts.entry(kept).or_insert_with(|| text.clone()), &text);
@@ -62,6 +99,7 @@ fn shots(c: &Catalog) -> Vec<Shot> {
             key: p.id.0,
             at_ms: time.map(|(at, _)| at),
             clock_untrusted: p.capture_provenance == crate::CaptureProvenance::FileModified,
+            recorded_offset_seconds: scalar_recorded_offset(p),
             body: numbered(&mut bodies.0, &mut bodies.1, format!("{:?} {body}", p.kind == MediaKind::Video), row.body),
             folder: numbered(&mut folders.0, &mut folders.1, folder, columns.folders.first(row.folder)),
             number: digits.map(|run| run[run.len().saturating_sub(9)..].parse().unwrap()),
@@ -961,4 +999,187 @@ fn file_clock_never_enters_compatible_make_veto_halo() {
         c.apply(undo).unwrap();
         assert_camera_groups(&c, &[vec![1, 2, 3], vec![4]]);
     }
+}
+
+// Actual released 46ec: a 3600.450s gap in explicit recorded instants
+// appears as 450ms on the local camera clock during the autumn fold. The
+// local clock remains the browsing order, but cannot tie an automatic stop
+// across contradictory explicit recorded clock bases.
+fn recorded_clock_photo(id: u64, folder: &str, captured: &str, bias: Option<f32>) -> Photo {
+    let name = format!("IMG_{id:04}.JPG");
+    let mut p = camera_lane_shot(id, &name, folder, "AUTHORED-DST-01", 0, false);
+    p.captured = Some(captured.into());
+    p.capture_provenance = CaptureProvenance::RecordedMetadata;
+    p.meta.exposure_bias = bias;
+    p
+}
+
+fn clock_catalog(offsets: [&str; 4], cross_folder: bool) -> Catalog {
+    let mut c = Catalog::new();
+    for (i, (ms, offset)) in [100, 200, 650, 750].into_iter().zip(offsets).enumerate() {
+        let folder = if cross_folder && i >= 2 { "authored/DCIM101" } else { "authored/DCIM100" };
+        let captured = format!("2026-11-01T01:30:00.{ms:03}{offset}");
+        c.apply(Op::AddPhoto { photo: Box::new(recorded_clock_photo(i as u64 + 1, folder, &captured, None)) }).unwrap();
+    }
+    c
+}
+
+fn clock_local_order(c: &Catalog) -> Vec<PhotoId> {
+    c.query(&Filter::default(), &Sort { ascending: true, ..Default::default() }).to_vec()
+}
+
+#[test]
+fn recorded_dst_fold_splits_inferred_burst_without_utc_resorting_the_timeline() {
+    let mut c = clock_catalog(["-07:00", "-07:00", "-08:00", "-08:00"], false);
+    // This later *local* timestamp is actually earlier than the second trigger.
+    let later_wall = recorded_clock_photo(5, "authored/DCIM100", "2026-11-01T01:31:00.100-07:00", None);
+    c.apply(Op::AddPhoto { photo: Box::new(later_wall) }).unwrap();
+    assert_eq!(clock_local_order(&c), (1..=5).map(PhotoId).collect::<Vec<_>>());
+    assert_camera_groups(&c, &[vec![1, 2], vec![3, 4], vec![5]]);
+    assert_eq!(frames(&c.stops()), vec![vec![1, 2], vec![3, 4], vec![5]]);
+    assert_eq!(frames(&Catalog::from_snapshot(&c.to_snapshot()).unwrap().stops()), frames(&c.stops()));
+}
+
+#[test]
+fn unknown_clock_basis_cannot_bridge_different_explicit_offsets_in_one_folder() {
+    for offsets in [["-07:00", "", "", "-07:00"], ["", "", "", ""]] {
+        let c = clock_catalog(offsets, false);
+        assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    }
+    let c = clock_catalog(["-07:00", "", "", "-08:00"], false);
+    // The split's exact assignment of the two unidentified photos need not
+    // be guessed. No automatic component may contain both known offsets.
+    let loaded = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    for cat in [&c, &loaded] {
+        assert_eq!(cat.stops().photos(), 4);
+        let first = cat.stop_of(PhotoId(1)).expect("first recorded endpoint remains in a stop");
+        let last = cat.stop_of(PhotoId(4)).expect("last recorded endpoint remains in a stop");
+        assert_ne!(first, last);
+    }
+    assert_eq!(frames(&c.stops()), frames(&loaded.stops()));
+}
+
+#[test]
+fn cross_folder_counter_continuation_cannot_bridge_conflicting_recorded_clock_bases() {
+    // Identical local timing and consecutive counters really do tie across
+    // camera folders. Missing offset alone must not split this positive control.
+    let control = clock_catalog(["-07:00", "", "", "-07:00"], true);
+    assert_camera_groups(&control, &[vec![1, 2, 3, 4]]);
+    // The conflicting offsets are at the interior of each piece, not the seam.
+    // A mere last/first offset comparison at runs_on would miss the conflict.
+    let disputed = clock_catalog(["-07:00", "", "", "-08:00"], true);
+    assert_camera_groups(&disputed, &[vec![1, 2], vec![3, 4]]);
+}
+
+fn recorded_bracket_clock_catalog(offset: &str) -> Catalog {
+    let mut c = Catalog::new();
+    // The five biases are even when sorted, but the last three alone are
+    // not: [-1, 1, 2] has 2EV and 1EV steps. A new same-basis B bracket
+    // cannot independently justify the distant fifth frame after a split.
+    for (i, (local, bias)) in [("00.100", -2.), ("00.200", 0.), ("00.650", -1.), ("00.750", 2.), ("20.000", 1.)].into_iter().enumerate() {
+        let offset = if i < 2 { "-07:00" } else { offset };
+        let captured = format!("2026-11-01T01:30:{local}{offset}");
+        c.apply(Op::AddPhoto { photo: Box::new(recorded_clock_photo(i as u64 + 1, "authored/DCIM100", &captured, Some(bias))) }).unwrap();
+    }
+    c
+}
+
+#[test]
+fn bracket_lookahead_cannot_leak_pace_past_recorded_clock_barrier() {
+    use lightcraft_cull::stops::Why;
+    // A five-frame bracket spanning a slow gap is legitimate on one clock.
+    let control = recorded_bracket_clock_catalog("-07:00");
+    assert_camera_groups(&control, &[vec![1, 2, 3, 4, 5]]);
+    assert_eq!(control.stops().why(0), Why::Bracket);
+    // The two known clock bases cannot form a single bracket. In particular,
+    // after a cut before frame 3 the invalid five-frame bracket must not
+    // leave a stale bracket_until joining frame 5's otherwise too-long pause.
+    let disputed = recorded_bracket_clock_catalog("-08:00");
+    assert_camera_groups(&disputed, &[vec![1, 2], vec![3, 4], vec![5]]);
+    let stops = disputed.stops();
+    assert_eq!(stops.why(0), Why::Burst);
+    assert_eq!(stops.why(1), Why::Burst);
+    assert_eq!(stops.why(2), Why::Single);
+}
+
+#[test]
+fn offset_only_catalog_edit_recomputes_the_partition_like_fresh_load_and_undo() {
+    let mut c = clock_catalog(["-07:00"; 4], false);
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    let before = c.stops_generation();
+    let prior_order = clock_local_order(&c);
+    let op = |id, time: &str| Op::capture_with_provenance(PhotoId(id), Some(time.into()), CaptureProvenance::RecordedMetadata);
+    let undo = c.apply(Op::Batch { ops: vec![op(3, "2026-11-01T01:30:00.650-08:00"), op(4, "2026-11-01T01:30:00.750-08:00")] }).unwrap();
+    assert_eq!(clock_local_order(&c), prior_order);
+    assert_camera_groups(&c, &[vec![1, 2], vec![3, 4]]);
+    assert!(c.stops_generation() > before);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    assert_eq!(clock_local_order(&c), prior_order);
+}
+
+#[test]
+fn explicit_stop_join_across_a_recorded_clock_disagreement_remains_user_authority() {
+    let mut c = clock_catalog(["-07:00", "-07:00", "-08:00", "-08:00"], false);
+    // Set before asking for any derived partition so this remains a manual
+    // positive control both before and after fresh-grouping safety changes.
+    c.apply(Op::SetStopHint { id: PhotoId(3), hint: StopHint::Join }).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    assert_eq!(clock_local_order(&c), (1..=4).map(PhotoId).collect::<Vec<_>>());
+}
+
+#[test]
+fn recorded_capture_offsets_require_complete_valid_explicit_metadata() {
+    let cases = [
+        ("2026-11-01T01:30:00.000-07:00", Some(-7 * 3600)),
+        ("2026-11-01T01:30:00-08:00", Some(-8 * 3600)),
+        ("2024-02-29T23:59:59.1234567+05:30", Some(19800)),
+        ("2026-11-01T01:30:00Z", Some(0)),
+        ("2026-11-01T01:30:00+00:00", Some(0)),
+        ("2026-11-01T01:30:00-00:00", None),
+        ("2026-11-01T01:30:00", None),
+        ("2026-11-01T01:30:00.750", None),
+        ("2026-11-01T01:30-07:00", None),
+        ("2026-02-30T01:30:00-08:00", None),
+        ("2026-11-01T24:30:00-08:00", None),
+        ("2026-11-01T01:30:60-08:00", None),
+        ("2026-11-01T01:30:00-24:00", None),
+        ("2026-11-01T01:30:00+01:60", None),
+        ("2026-11-01T01:30:00.-07:00", None),
+        ("2026-11-01T01:30:00-0700", None),
+    ];
+    for (captured, expected) in cases {
+        let p = recorded_clock_photo(1, "authored", captured, None);
+        assert_eq!(p.recorded_capture_offset_seconds(), expected, "{captured}");
+        assert_eq!(scalar_recorded_offset(&p), expected, "independent oracle: {captured}");
+    }
+    for provenance in [CaptureProvenance::Unknown, CaptureProvenance::FileModified, CaptureProvenance::UserDeclared] {
+        let mut p = recorded_clock_photo(1, "authored", "2026-11-01T01:30:00.750-08:00", None);
+        p.capture_provenance = provenance;
+        assert_eq!(p.recorded_capture_offset_seconds(), None);
+        assert_eq!(scalar_recorded_offset(&p), None);
+    }
+}
+
+#[test]
+fn missing_to_explicit_clock_updates_incrementally_and_can_be_undone() {
+    let mut c = clock_catalog(["-07:00", "", "", ""], false);
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    let before = c.stops_generation();
+    let prior_order = clock_local_order(&c);
+    let undo =
+        c.apply(Op::capture_with_provenance(PhotoId(4), Some("2026-11-01T01:30:00.750-08:00".into()), CaptureProvenance::RecordedMetadata)).unwrap();
+    let loaded = Catalog::from_snapshot(&c.to_snapshot()).unwrap();
+    for cat in [&c, &loaded] {
+        assert_eq!(cat.stops().photos(), 4);
+        let first = cat.stop_of(PhotoId(1)).unwrap();
+        let last = cat.stop_of(PhotoId(4)).unwrap();
+        assert_ne!(first, last);
+    }
+    assert_eq!(frames(&c.stops()), frames(&loaded.stops()));
+    assert!(c.stops_generation() > before);
+    assert_eq!(clock_local_order(&c), prior_order);
+    c.apply(undo).unwrap();
+    assert_camera_groups(&c, &[vec![1, 2, 3, 4]]);
+    assert_eq!(clock_local_order(&c), prior_order);
 }

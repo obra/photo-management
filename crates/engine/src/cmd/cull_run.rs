@@ -123,15 +123,16 @@ fn state_after_stack_check(s: &mut Session, p: &Value, stack_check_done: bool) -
         if plan.exposure_variation {
             value["exposureVariation"]=json!(true);
             if plan.exposure_protection_uncertain{value["exposureProtectionUncertain"]=json!(true);}
-            if let Some(ticket)=&plan.protection_ticket{value["protectionTicket"]=json!(ticket);}
         }
+        if let Some(clock)=plan.clock_protection{value["clockProtection"]=json!(clock);}
+        if let Some(ticket)=&plan.protection_ticket{value["protectionTicket"]=json!(ticket);}
         value
     });
     let mut value = json!({"active":true,"run":cull.serial,"libraryGeneration":s.library_generation(),"name":cull.name,"photo":cull.staged(),"decisionSeen":cull.staged().is_some_and(|id|s.cull_seen_decision(PhotoId(id))),"place":pos,"position":run.position(),
       "counts":run.counts(),"scope":run.scope(),"shown":run.shown(),"hidden":run.counts().photos.saturating_sub(run.shown()),
       "autoAdvance":run.auto_advance(),"landOnBest":run.land_on_best(),"plain":cull.plain,"observedOnly":run.observed_only(),
       "frames":frames,"why":run.stops().why(pos.stop as usize),"plan":plan,
-      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none() || cull.exposure_variation(&s.catalog,pos.stop as usize){None}else{run.best(pos.stop)} });
+      "saveProblem":cull.save_problem(),"stackUpdatesReady":cull.stack_updates_ready(),"verdict":verdict,"comparing":s.survey_comparing(),"recommended":if cull.plain || verdict.is_none() || cull.implicit_protection(&s.catalog,pos.stop as usize){None}else{run.best(pos.stop)} });
     if cull.staged().is_some_and(|key| cull.requires_original_choice(&s.catalog, key)) {
         value["requiresOriginalChoice"] = json!(true);
     }
@@ -200,7 +201,7 @@ fn require_original_choice_resolved(s: &Session, key: u64, cmd: &str) -> Result<
     Ok(())
 }
 fn require_exact_plan(p: &Value, plan: &lightcraft_cull::run::Commit, cmd: &str) -> Result<()> {
-    if p.get("expectedPlan").is_some() && plan.exposure_variation && plan.protection_ticket.is_none() {
+    if p.get("expectedPlan").is_some() && (plan.exposure_variation || plan.clock_protection.is_some()) && plan.protection_ticket.is_none() {
         return Err(bad(cmd, "protected comparison needs a current opening ticket"));
     }
     if let Some(expected) = p.get("expectedPlan")
@@ -223,6 +224,12 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = s.cull_run.as_ref().and_then(|r| r.plan(&s.catalog)).ok_or_else(|| bad(C, "nothing to commit"))?;
     // An explicit comparison receipt is rechecked after ending interaction
     // and pumping the recommendation state, immediately before any flags.
+    if s.cull_run.as_ref().is_some_and(|c| c.clock_scope_ticket_required(&s.catalog, plan.stop as usize))
+        && (observed || plan.clock_protection.is_none())
+        && (p.get("expectedPlan").is_none() || plan.protection_ticket.is_none())
+    {
+        return Err(bad(C, "clock-protected Keep needs a current displayed plan"));
+    }
     require_exact_plan(p, &plan, C)?;
     let cursor = s.cull_cursor();
     let lesson = s.cull_lesson(&plan, observed);
@@ -247,6 +254,9 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
             r["exposureProtectionUncertain"] = json!(true);
         }
     }
+    if let Some(clock) = plan.clock_protection {
+        r["clockProtection"] = json!(clock);
+    }
     Ok(r)
 }
 fn keep(s: &mut Session, p: &Value) -> Result<Value> {
@@ -270,10 +280,18 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "chosen frame is not in the shown stack"));
     }
     require_original_choice_resolved(s, key, C)?;
-    require_picture(s, p, key, C)?;
-    if p.get("expectedPlan").is_some() {
+    let observed = require_picture(s, p, key, C)?;
+    let clock_scope_required =
+        s.cull_run.as_ref().is_some_and(|c| c.run.stops().stop_of(key).is_some_and(|stop| c.clock_scope_ticket_required(&s.catalog, stop)));
+    if clock_scope_required || p.get("expectedPlan").is_some() {
         let plan =
             s.cull_run.as_ref().and_then(|r| r.plan_for(&s.catalog, key)).ok_or_else(|| bad(C, "the exact comparison group plan is unavailable"))?;
+        if clock_scope_required
+            && (observed || plan.clock_protection.is_none())
+            && (p.get("expectedPlan").is_none() || plan.protection_ticket.is_none())
+        {
+            return Err(bad(C, "clock-protected comparison needs a current displayed plan"));
+        }
         require_exact_plan(p, &plan, C)?;
     }
     if let Some(cull) = &mut s.cull_run {
@@ -512,7 +530,7 @@ fn protect_board_recommendations(cull: &mut cull_run::CullRun, catalog: &lightcr
         .as_ref()
         .into_iter()
         .flat_map(|b| b.rows())
-        .filter_map(|row| (row.oversized.is_none() && cull.exposure_variation(catalog, row.stop as usize)).then_some(row.stop))
+        .filter_map(|row| (row.oversized.is_none() && cull.implicit_protection(catalog, row.stop as usize)).then_some(row.stop))
         .collect();
     for stop in protected {
         cull.run.set_best(stop, None);
@@ -537,12 +555,18 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcra
                 // Hidden is deliberately unknown: not every member was scanned.
                 json!({"stop":r.stop,"why":why,"oversized":n,"frames":[],"hidden":null,"proposed":null,"keep":[],"chosen":false,"onScreen":false})
             } else {
-                let protected=cull.exposure_variation(catalog,r.stop as usize);
+                let stop=r.stop as usize;
+                let exposure=cull.exposure_variation(catalog,stop);
+                let clock=cull.clock_protection(catalog,stop);
+                let protected=exposure||clock.is_some();
                 let mut value=json!({"stop":r.stop,"why":why,"frames":r.frames,"hidden":r.hidden,"proposed":if protected {None}else{r.proposed},"keep":r.keep,"chosen":r.chosen,"onScreen":r.on_screen});
-                if protected {
+                if exposure {
                     value["exposureVariation"]=json!(true);
-                    if cull.exposure_protection_uncertain(catalog,r.stop as usize){value["exposureProtectionUncertain"]=json!(true);}
-                    if let Some(ticket)=cull.exposure_protection_ticket(){value["protectionTicket"]=json!(ticket);}
+                    if cull.exposure_protection_uncertain(catalog,stop){value["exposureProtectionUncertain"]=json!(true);}
+                }
+                if let Some(clock)=clock{value["clockProtection"]=json!(clock);}
+                if cull.scope_ticket_required(catalog,stop) && let Some(ticket)=cull.decision_scope_ticket(catalog,stop) {
+                    value["protectionTicket"]=json!(ticket);
                 }
                 value
             }
@@ -551,11 +575,11 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcra
     Ok(if let Some(token) = token {
         json!({"run":cull.serial,"libraryGeneration":generation,"firstRow":board.window_start(),"totalRows":board.stacks(),"window":token,"rows":rows})
     } else {
-        let reauth = board.rows().iter().any(|row| cull.legacy_exposure_reauth(row.stop as usize));
+        let reauth = board.rows().iter().any(|row| row.oversized.is_none() && cull.legacy_scope_reauth(catalog, row.stop as usize));
         let mut value = json!({"run":cull.serial,"page":board.page(),"pages":board.pages(),"rows":rows});
         if reauth {
             value["legacyPresentationRequired"] = json!(true);
-            if let Some(ticket) = cull.exposure_protection_ticket() {
+            if let Some(ticket) = cull.legacy_scope_ticket(catalog) {
                 value["legacyPresentationTicket"] = json!(ticket);
             }
         }
@@ -563,9 +587,15 @@ fn board_state(cull: &mut cull_run::CullRun, generation: u64, catalog: &lightcra
     })
 }
 
-fn require_legacy_exposure_ticket(cull: &cull_run::CullRun, stop: u32, p: &Value, command: &str) -> Result<()> {
-    if cull.legacy_exposure_reauth(stop as usize) {
-        let ticket = cull.exposure_protection_ticket();
+fn require_legacy_exposure_ticket(
+    cull: &cull_run::CullRun,
+    catalog: &lightcraft_catalog::Catalog,
+    stop: u32,
+    p: &Value,
+    command: &str,
+) -> Result<()> {
+    if cull.legacy_scope_reauth(catalog, stop as usize) {
+        let ticket = cull.legacy_scope_ticket(catalog);
         if ticket.is_none() || p.get("legacyPresentationTicket").and_then(Value::as_str) != ticket.as_deref() {
             return Err(bad(command, "the re-evaluated row needs a current legacy presentation ticket; reopen the board"));
         }
@@ -613,8 +643,13 @@ fn board_choose(s: &mut Session, p: &Value, only: bool) -> Result<Value> {
     require_picture(s, p, id, command)?;
     let generation = s.library_generation();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad(command, "no cull run is open"))?;
-    if !continuous && let Some(stop) = cull.run.stops().stop_of(id) {
-        require_legacy_exposure_ticket(cull, stop as u32, p, command)?;
+    if !continuous {
+        let row = cull
+            .board
+            .as_ref()
+            .and_then(|board| board.rows().iter().find(|row| row.oversized.is_none() && row.frames.contains(&id)))
+            .ok_or_else(|| bad(command, "the photo is not on this board view"))?;
+        require_legacy_exposure_ticket(cull, &s.catalog, row.stop, p, command)?;
     }
     let board = cull.board.as_mut().ok_or_else(|| bad(command, "no review board is open"))?;
     if !board.point_at(id) {
@@ -631,10 +666,6 @@ fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.boardSeen";
     let continuous = board_context(s, p, C)?;
     let stop = p.get("stop").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad(C, "invalid stop"))?;
-    if !continuous {
-        let cull = s.cull_run.as_ref().ok_or_else(|| bad(C, "no cull run is open"))?;
-        require_legacy_exposure_ticket(cull, stop, p, C)?;
-    }
     let frames: Vec<u64> =
         serde_json::from_value(p.get("frames").cloned().unwrap_or(Value::Null)).map_err(|_| bad(C, "supply the fully displayed frames"))?;
     let row_is_current = s
@@ -644,6 +675,10 @@ fn board_seen(s: &mut Session, p: &Value) -> Result<Value> {
         .is_some_and(|board| board.rows().iter().any(|r| r.oversized.is_none() && r.stop == stop && r.frames == frames));
     if !row_is_current {
         return Err(bad(C, "board row has changed"));
+    }
+    if !continuous {
+        let cull = s.cull_run.as_ref().ok_or_else(|| bad(C, "no cull run is open"))?;
+        require_legacy_exposure_ticket(cull, &s.catalog, stop, p, C)?;
     }
     let quality = quality_required(s, p, C)?;
     if quality && frames.len() > 2048 {
@@ -677,7 +712,7 @@ fn protect_board_companions(catalog: &lightcraft_catalog::Catalog, cull: &cull_r
     // Board choices may include proposals and bracket defaults. Keep mixed
     // files independent here; a deliberately staged decision can unify them.
     for row in &mut commit.rows {
-        if cull.exposure_variation(catalog, row.stop as usize) {
+        if cull.implicit_protection(catalog, row.stop as usize) {
             row.left_out.append(&mut row.reject);
         }
         row.pick.retain(|key| {
@@ -718,8 +753,13 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
         stop: u32,
         keep: Vec<u64>,
     }
-    let rows: Vec<RowChoice> = serde_json::from_value(p.get("rows").cloned().unwrap_or(Value::Null))
-        .map_err(|_| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
+    let supplied = p.get("rows").and_then(Value::as_array).ok_or_else(|| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
+    let materialized = s.cull_run.as_ref().and_then(|c| c.board.as_ref()).map_or(0, |b| b.rows().len());
+    if supplied.len() > materialized {
+        return Err(bad("cull.boardCommit", "rows exceed the current review board"));
+    }
+    let rows: Vec<RowChoice> =
+        serde_json::from_value(Value::Array(supplied.clone())).map_err(|_| bad("cull.boardCommit", "rows must list stop and keep IDs"))?;
     s.sync_cull();
     if p.get("window").is_some() || s.cull_run.as_ref().is_some_and(cull_run::CullRun::window_board) {
         return Err(bad("cull.boardCommit", "continuous boards apply one current row; use cull.boardCommitRow"));
@@ -741,13 +781,14 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
     let cursor = s.cull_cursor();
     let cull = s.cull_run.as_mut().ok_or_else(|| bad("cull.boardCommit", "no cull run is open"))?;
     protect_board_recommendations(cull, &s.catalog);
-    for row in &rows {
-        require_legacy_exposure_ticket(cull, row.stop, p, "cull.boardCommit")?;
+    cull.board.as_mut().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?.refresh(&cull.run);
+    let board = cull.board.as_ref().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?;
+    if rows.len() > board.rows().len() {
+        return Err(bad("cull.boardCommit", "rows exceed the current review board"));
     }
-    let board = cull.board.as_mut().ok_or_else(|| bad("cull.boardCommit", "board is not open"))?;
-    board.refresh(&cull.run);
     let mut choices = Vec::new();
     let mut used = std::collections::BTreeSet::new();
+    let mut reauth_stop = None;
     for row in rows {
         if !used.insert(row.stop) {
             return Err(bad("cull.boardCommit", "duplicate stop"));
@@ -763,7 +804,16 @@ fn board_commit(s: &mut Session, p: &Value) -> Result<Value> {
         if row.keep.iter().any(|key| !seen.frames.contains(key)) {
             return Err(bad("cull.boardCommit", "a keep is not in the displayed row"));
         }
+        if cull.clock_scope_ticket_required(&s.catalog, row.stop as usize) && (!seen.chosen || seen.keep != row.keep) {
+            return Err(bad("cull.boardCommit", "clock-protected rows need the current explicit keep choice"));
+        }
+        if reauth_stop.is_none() && cull.legacy_scope_reauth(&s.catalog, row.stop as usize) {
+            reauth_stop = Some(row.stop);
+        }
         choices.push(Choice { stop: row.stop, keep: row.keep });
+    }
+    if let Some(stop) = reauth_stop {
+        require_legacy_exposure_ticket(cull, &s.catalog, stop, p, "cull.boardCommit")?;
     }
     let mut commit = plan(&cull.run, &choices);
     protect_board_companions(&s.catalog, cull, &mut commit);
@@ -810,9 +860,11 @@ fn board_row_plan(s: &mut Session, p: &Value) -> Result<lightcraft_cull::board::
         return Err(bad(C, "a row frame is stale or was not presented in this window at decision quality"));
     }
     let protected = cull.exposure_variation(&s.catalog, stop as usize);
-    let ticket = protected.then(|| cull.exposure_protection_ticket()).flatten();
-    if protected && (ticket.is_none() || p.get("protectionTicket").and_then(Value::as_str) != ticket.as_deref())
-        || !protected && p.get("protectionTicket").is_some_and(|v| !v.is_null())
+    let clock = cull.clock_protection(&s.catalog, stop as usize);
+    let required = cull.scope_ticket_required(&s.catalog, stop as usize);
+    let ticket = required.then(|| cull.decision_scope_ticket(&s.catalog, stop as usize)).flatten();
+    if required && (ticket.is_none() || p.get("protectionTicket").and_then(Value::as_str) != ticket.as_deref())
+        || !required && p.get("protectionTicket").is_some_and(|v| !v.is_null())
     {
         return Err(bad(C, "the protected row belongs to a different presentation"));
     }
@@ -825,6 +877,11 @@ fn board_row_plan(s: &mut Session, p: &Value) -> Result<lightcraft_cull::board::
         && expected.as_bool() != Some(protected)
     {
         return Err(bad(C, "the displayed exposure variation protection changed"));
+    }
+    if let Some(expected) = p.get("clockProtection")
+        && expected != &json!(clock)
+    {
+        return Err(bad(C, "the displayed clock protection changed"));
     }
     board.plan_visible_row(&cull.run, stop).ok_or_else(|| bad(C, "nothing in this visible row can be committed"))
 }

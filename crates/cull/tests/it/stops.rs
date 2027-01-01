@@ -93,6 +93,8 @@ proptest! {
                 continue;
             }
             prop_assert!(shots.iter().all(|shot| shot.body == shots[0].body));
+            let offsets: BTreeSet<_> = shots.iter().filter_map(|shot| shot.recorded_offset_seconds).collect();
+            prop_assert!(offsets.len() <= 1, "an inferred group mixed explicit clock bases: {offsets:?}");
             prop_assert!(shots.len() <= rules.max_frames);
             if let (Some(first), Some(last)) = (shots[0].at_ms, shots[shots.len() - 1].at_ms) {
                 prop_assert!(last - first <= rules.max_span_ms);
@@ -465,4 +467,43 @@ fn fallback_rows_do_not_count_against_a_real_camera_seconds_tie() {
     let partition = split(&shots, &Rules { max_at_once: 2, ..Default::default() }, &|_, _| None);
     assert_eq!(partition.frames(0), &[1, 2], "only two photos actually have capture timing evidence");
     assert_eq!(partition.len(), 5);
+}
+
+#[test]
+fn recorded_offset_barrier_applies_even_to_lookalike_ties() {
+    let a = Shot { recorded_offset_seconds: Some(-7 * 3600), ..shot(1, 0) };
+    let b = Shot { recorded_offset_seconds: Some(-8 * 3600), ..shot(2, 5_000) };
+    let alike = |_, _| Some(true);
+    let same = Shot { recorded_offset_seconds: a.recorded_offset_seconds, ..b };
+    assert_eq!(groups(&split(&[a, same], &Rules::default(), &alike)), [vec![1, 2]]);
+    assert_eq!(groups(&split(&[a, b], &Rules::default(), &alike)), [vec![1], vec![2]]);
+}
+
+#[test]
+fn manually_joined_clock_bases_do_not_authorize_automatic_folder_continuation() {
+    let a = Shot { folder: 1, recorded_offset_seconds: Some(-7 * 3600), ..shot(1, 100) };
+    let b = Shot { folder: 1, hint: Hint::Join, recorded_offset_seconds: Some(-8 * 3600), ..shot(2, 200) };
+    let c = Shot { folder: 2, recorded_offset_seconds: b.recorded_offset_seconds, ..shot(3, 300) };
+    let stops = plain(&[a, b, c]);
+    assert_eq!(groups(&stops), [vec![1, 2], vec![3]]);
+    assert_eq!(stops.why(0), Why::ByHand);
+    let same = Shot { recorded_offset_seconds: a.recorded_offset_seconds, ..b };
+    let continued = Shot { recorded_offset_seconds: a.recorded_offset_seconds, ..c };
+    assert_eq!(groups(&plain(&[a, same, continued])), [vec![1, 2, 3]]);
+}
+
+#[test]
+fn recorded_offset_barrier_allows_a_valid_new_bracket_on_same_basis() {
+    let shots: Vec<_> = [(100, -6), (200, -3), (650, 0), (750, 3), (20_000, 6)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (at, bias))| Shot {
+            recorded_offset_seconds: Some(if i < 2 { -7 * 3600 } else { -8 * 3600 }),
+            bias_thirds: Some(bias),
+            ..shot(i as u64 + 1, at)
+        })
+        .collect();
+    let stops = plain(&shots);
+    assert_eq!(groups(&stops), [vec![1, 2], vec![3, 4, 5]]);
+    assert_eq!((stops.why(0), stops.why(1)), (Why::Burst, Why::Bracket));
 }

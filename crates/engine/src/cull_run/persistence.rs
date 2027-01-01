@@ -25,6 +25,9 @@ pub(super) struct Membership {
     /// restarted rather than guessing which originals they contained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_scope: Option<super::PairScope>,
+    /// Only an absent marker can denote a coherent pre-clock-protection sitting.
+    #[serde(default, deserialize_with = "super::clock_basis::deserialize_marker", skip_serializing_if = "super::clock_basis::Marker::is_absent")]
+    pub clock_guard_version: super::clock_basis::Marker,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -37,6 +40,12 @@ pub(super) struct Checkpoint {
     pub catalog_sequence: Option<u64>,
     #[serde(default, deserialize_with = "super::exposure_variation::deserialize_envelope", skip_serializing_if = "Option::is_none")]
     pub exposure_guards: Option<super::exposure_variation::Envelope>,
+    #[serde(
+        default,
+        deserialize_with = "super::clock_basis::deserialize_envelope",
+        skip_serializing_if = "super::clock_basis::SavedEnvelope::is_absent"
+    )]
+    pub clock_guards: super::clock_basis::SavedEnvelope,
     pub position: Saved,
     pub plain: bool,
     #[serde(default)]
@@ -118,12 +127,13 @@ pub(super) fn load(dir: &Path) -> io::Result<Option<(Membership, Checkpoint)>> {
 pub(super) struct GuardUpdate {
     pub catalog_sequence: Option<u64>,
     pub exposure_guards: super::exposure_variation::Envelope,
+    pub clock_guards: super::clock_basis::Envelope,
 }
 
 #[derive(Debug)]
 enum Message {
     Update {
-        position: Saved,
+        position: Box<Saved>,
         plain: bool,
         states: Vec<StateChange>,
         pace: lightcraft_cull::backlog::Pace,
@@ -160,7 +170,7 @@ impl Writer {
         taste: lightcraft_cull::taste::Taste,
         guard: GuardUpdate,
     ) {
-        if self.tx.send(Message::Update { position, plain, states, pace, taste: Box::new(taste), guard }).is_err() {
+        if self.tx.send(Message::Update { position: Box::new(position), plain, states, pace, taste: Box::new(taste), guard }).is_err() {
             *self.problem.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some("cull run writer stopped".into());
         }
     }
@@ -246,6 +256,13 @@ impl Worker {
     ) {
         self.checkpoint.catalog_sequence = guard.catalog_sequence;
         self.checkpoint.exposure_guards = Some(guard.exposure_guards);
+        // On coherent legacy uptake write the membership marker first. If
+        // the process stops before its matching state, restore fails closed.
+        if self.membership.clock_guard_version != super::clock_basis::Marker::Version(super::clock_basis::VERSION) {
+            self.membership.clock_guard_version = super::clock_basis::Marker::Version(super::clock_basis::VERSION);
+            self.repartitioned = true;
+        }
+        self.checkpoint.clock_guards = super::clock_basis::SavedEnvelope::Valid(guard.clock_guards);
         self.checkpoint.pace = pace;
         self.checkpoint.taste = taste;
         self.checkpoint.position = position;
@@ -278,13 +295,14 @@ impl Worker {
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
                     }
-                    self.update(position, plain, states, pace, *taste, guard);
+                    self.update(*position, plain, states, pace, *taste, guard);
                 }
                 Ok(Message::Repartition(partition, epoch)) => {
                     self.membership.partition = partition;
                     self.membership.partition_epoch = epoch;
                     self.checkpoint.partition_epoch = epoch;
                     self.checkpoint.exposure_guards = None; // no authority until matching update arrives
+                    self.checkpoint.clock_guards = super::clock_basis::SavedEnvelope::Invalid;
                     self.repartitioned = true;
                     if !self.dirty {
                         due = Instant::now() + DEBOUNCE;
@@ -358,6 +376,7 @@ mod tests {
             taste: Default::default(),
             catalog_sequence: Some(12),
             exposure_guards: None,
+            clock_guards: super::super::clock_basis::SavedEnvelope::Absent,
         };
         assert!(!checkpoint.recover_catalog(12));
         assert_eq!(checkpoint.position, saved);
@@ -384,6 +403,7 @@ mod tests {
             taste: Default::default(),
             catalog_sequence: Some(17),
             exposure_guards: None,
+            clock_guards: super::super::clock_basis::SavedEnvelope::Absent,
         };
         let mut value = serde_json::to_value(&checkpoint).unwrap();
         let good = json!({"version":1,"partition_epoch":2,"trios":[[1,2,3]],"uncertain":false,"legacy_reauth":false});

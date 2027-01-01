@@ -436,6 +436,7 @@ struct PlanSalt<'a> {
     single: bool,
     exposure_variation: bool,
     exposure_protection_uncertain: bool,
+    clock_protection: Option<lightcraft_cull::run::ClockProtection>,
     protection_ticket: Option<&'a str>,
 }
 
@@ -451,6 +452,7 @@ fn plan_identity(plan: Option<&Commit>) -> Option<PlanSalt<'_>> {
         single: p.single,
         exposure_variation: p.exposure_variation,
         exposure_protection_uncertain: p.exposure_protection_uncertain,
+        clock_protection: p.clock_protection,
         protection_ticket: p.protection_ticket.as_deref(),
     })
 }

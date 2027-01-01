@@ -216,7 +216,7 @@ fn ready(app: &LightcraftApp, row: &Value) -> bool {
         frames.iter().any(|id| match run.run().mark(*id) {
             Some(Mark::Pick) | None => false,
             Some(Mark::Reject) => keeps.contains(id),
-            Some(Mark::None) => row["exposureVariation"] != true || keeps.contains(id),
+            Some(Mark::None) => (row["exposureVariation"] != true && row["clockProtection"].is_null()) || keeps.contains(id),
         })
     });
     row["oversized"].is_null()
@@ -490,6 +490,7 @@ fn apply_row(app: &mut LightcraftApp, row: &Value) {
             "window":app.cull_view.board["window"],"requireDecisionQuality":true,
             "exposureVariation":row["exposureVariation"].as_bool().unwrap_or(false),
             "exposureProtectionUncertain":row["exposureProtectionUncertain"].as_bool().unwrap_or(false),
+            "clockProtection":row["clockProtection"],
             "protectionTicket":row["protectionTicket"]
         }),
     );
@@ -793,7 +794,36 @@ fn row_show(app: &mut LightcraftApp, ui: &mut Ui, row: &Value, row_index: usize,
         }
         let mut buttons = |ui: &mut Ui| {
             let protected = row["exposureVariation"] == true;
-            let (label, tip) = if protected {
+            let (label, tip) = if let Some(clock) = row["clockProtection"].as_str() {
+                (
+                    "Keep selected",
+                    match (clock, protected, row["exposureProtectionUncertain"] == true) {
+                        ("disagreement", true, true) => {
+                            "Recorded capture clocks disagree; exposure evidence is uncertain. Other decisions stay unchanged. Return applies the focused row."
+                        }
+                        ("disagreement", true, false) => {
+                            "Recorded capture clocks disagree; exposure variation is protected. Other decisions stay unchanged. Return applies the focused row."
+                        }
+                        ("previouslyDisagreed", true, true) => {
+                            "Prior clock evidence protected this group; exposure evidence is uncertain. Other decisions stay unchanged. Return applies the focused row."
+                        }
+                        ("previouslyDisagreed", true, false) => {
+                            "Prior clock evidence protected this group; exposure variation is protected. Other decisions stay unchanged. Return applies the focused row."
+                        }
+                        (_, true, true) => "Clock and exposure evidence uncertain; other decisions stay unchanged. Return applies the focused row.",
+                        (_, true, false) => {
+                            "Clock evidence uncertain; exposure variation is protected. Other decisions stay unchanged. Return applies the focused row."
+                        }
+                        ("disagreement", false, _) => {
+                            "Recorded capture clocks disagree; other decisions stay unchanged. Return applies the focused row."
+                        }
+                        ("previouslyDisagreed", false, _) => {
+                            "Prior clock evidence protected this group; other decisions stay unchanged. Return applies the focused row."
+                        }
+                        _ => "Clock evidence uncertain; other decisions stay unchanged. Return applies the focused row.",
+                    },
+                )
+            } else if protected {
                 (
                     "Keep selected",
                     if row["exposureProtectionUncertain"] == true {

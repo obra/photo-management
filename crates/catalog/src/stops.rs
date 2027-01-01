@@ -516,6 +516,7 @@ impl Columns {
             key: chunk.ids.get(i)?.0,
             at_ms: time.map(|(at, _)| at),
             clock_untrusted: bits & bit::CLOCK_UNTRUSTED != 0,
+            recorded_offset_seconds: chunk.facts.recorded_offset_seconds(i),
             body: *chunk.body.get(i)?,
             folder: self.folders.first(*chunk.folder.get(i)?),
             number: columns::parts(chunk.text_of(i)).next().and_then(file_number),
