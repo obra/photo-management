@@ -384,6 +384,37 @@ fn saved_history_fixture_sizes(libraries: &[SyntheticLibrary; 4]) -> Vec<(std::p
     file_sizes
 }
 
+fn reveal_oldest_history_row(h: &mut Headless, oldest: u64, deadline: Duration) -> (String, String) {
+    import_click(h, "importShell:history", deadline);
+    assert!(h.step_until(deadline, |h| h.app.import_shell.history_job.is_none() && h.app.import_shell.history.len() == 4));
+    assert!(h.settle(deadline));
+    let old_widget = format!("importShell:receipt:{oldest}");
+    assert!(h.app.import_shell.receipt.is_none());
+    assert!(import_hit(h, &old_widget).is_none());
+    import_click(h, "importShell:historyDisclosure", deadline);
+    assert!(h.settle(deadline));
+    let disclosure = import_hit(h, "importShell:historyDisclosure");
+    assert!(disclosure.is_some());
+    let disclosure = disclosure.unwrap_or(egui::Rect::NOTHING);
+    let old_title = format!("Import {oldest}: finished");
+    assert!(visible_receipt_text(h, &old_title, 0.0).is_none(), "older row must start outside the visible window");
+
+    import_scroll(h, -440.0, deadline);
+    import_scroll(h, -440.0, deadline);
+    let post = import_hit(h, "importShell:historyDisclosure");
+    assert!(post.is_none_or(|rect| disclosure.top() - rect.top() >= 24.0), "actual prior scroll must move disclosure");
+    assert!(full_import_hit(h, &old_widget), "older button not fully reachable");
+    let title = visible_receipt_text(h, &old_title, 0.0);
+    assert!(title.is_some(), "oldest saved row must actually paint after scrolling");
+    let title = title.unwrap_or(egui::Rect::NOTHING);
+    assert!(
+        visible_receipt_text(h, "2 videos not added; left in place by this import", title.bottom() - 1.0).is_some(),
+        "old row scope must actually paint"
+    );
+
+    (old_widget, old_title)
+}
+
 #[test]
 fn selecting_scrolled_saved_motion_receipt_reveals_once_and_preserves_manual_scroll() {
     // Four actual imports, oldest with scope and newest without; never inject
@@ -413,32 +444,7 @@ fn selecting_scrolled_saved_motion_receipt_reveals_once_and_preserves_manual_scr
     let before = import_physical_marks(&h);
     assert_eq!(before.len(), 4);
     assert!(before.iter().all(|p| (p.2, p.3, p.4, p.5) == (lightcraft_catalog::Flag::None, 0, None, false)));
-    import_click(&mut h, "importShell:history", deadline);
-    assert!(h.step_until(deadline, |h| h.app.import_shell.history_job.is_none() && h.app.import_shell.history.len() == 4));
-    assert!(h.settle(deadline));
-    let old_widget = format!("importShell:receipt:{oldest}");
-    assert!(h.app.import_shell.receipt.is_none());
-    assert!(import_hit(&h, &old_widget).is_none());
-    import_click(&mut h, "importShell:historyDisclosure", deadline);
-    assert!(h.settle(deadline));
-    let disclosure = import_hit(&h, "importShell:historyDisclosure");
-    assert!(disclosure.is_some());
-    let disclosure = disclosure.unwrap_or(egui::Rect::NOTHING);
-    let old_title = format!("Import {oldest}: finished");
-    assert!(visible_receipt_text(&h, &old_title, 0.0).is_none(), "older row must start outside the visible window");
-
-    import_scroll(&mut h, -440.0, deadline);
-    import_scroll(&mut h, -440.0, deadline);
-    let post = import_hit(&h, "importShell:historyDisclosure");
-    assert!(post.is_none_or(|rect| disclosure.top() - rect.top() >= 24.0), "actual prior scroll must move disclosure");
-    assert!(full_import_hit(&h, &old_widget), "older button not fully reachable");
-    let title = visible_receipt_text(&h, &old_title, 0.0);
-    assert!(title.is_some(), "oldest saved row must actually paint after scrolling");
-    let title = title.unwrap_or(egui::Rect::NOTHING);
-    assert!(
-        visible_receipt_text(&h, "2 videos not added; left in place by this import", title.bottom() - 1.0).is_some(),
-        "old row scope must actually paint"
-    );
+    let (old_widget, old_title) = reveal_oldest_history_row(&mut h, oldest, deadline);
 
     import_click(&mut h, &old_widget, deadline);
     assert!(h.step_until(deadline, |h| h.app.import_shell.receipt.as_ref().is_some_and(|r| r["id"].as_u64() == Some(oldest))
