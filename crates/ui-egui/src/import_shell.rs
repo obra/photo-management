@@ -603,7 +603,29 @@ fn draw_legacy(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, actio
     }
 }
 
-fn draw_history(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, action: &mut Option<Action>) {
+fn draw_receipt(ui: &mut egui::Ui, receipt: &Value, t: &crate::theme::Tokens) {
+    ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
+    summary(ui, receipt);
+    for key in ["refusedFiles", "unreadable"] {
+        if let Some(items) = receipt[key].as_array() {
+            for item in items.iter().take(200) {
+                ui.colored_label(
+                    t.caution,
+                    tr_format!(
+                        "{path}: {why}",
+                        path = item["path"].as_str().unwrap_or(""),
+                        why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
+                    ),
+                );
+            }
+            if items.len() > 200 {
+                ui.label(tr_format!("{n} more entries in the engine receipt", n = items.len() - 200));
+            }
+        }
+    }
+}
+
+fn draw_history(ui: &mut egui::Ui, state: &State, action: &mut Option<Action>) {
     ui.heading(tr("Import history"));
     #[cfg(not(target_arch = "wasm32"))]
     if state.history_job.is_some() {
@@ -640,27 +662,6 @@ fn draw_history(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, acti
                 }
             });
         register_disclosure(ui, "historyDisclosure", &disclosure.header_response);
-    }
-    if let Some(receipt) = &state.receipt {
-        ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
-        summary(ui, receipt);
-        for key in ["refusedFiles", "unreadable"] {
-            if let Some(items) = receipt[key].as_array() {
-                for item in items.iter().take(200) {
-                    ui.colored_label(
-                        t.caution,
-                        tr_format!(
-                            "{path}: {why}",
-                            path = item["path"].as_str().unwrap_or(""),
-                            why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
-                        ),
-                    );
-                }
-                if items.len() > 200 {
-                    ui.label(tr_format!("{n} more entries in the engine receipt", n = items.len() - 200));
-                }
-            }
-        }
     }
 }
 
@@ -725,9 +726,15 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 ui.label(tr_format!("{n} imports queued", n = queued.len()));
             }
             ui.separator();
+            // Keep an explicitly opened receipt ahead of unrelated history
+            // controls in the retained, possibly short activity window.
+            if let Some(receipt) = &state.receipt {
+                draw_receipt(ui, receipt, &t);
+                ui.separator();
+            }
             draw_legacy(ui, state, &t, &mut action);
             ui.separator();
-            draw_history(ui, state, &t, &mut action);
+            draw_history(ui, state, &mut action);
         });
     app.import_shell.open = open;
     if !open {

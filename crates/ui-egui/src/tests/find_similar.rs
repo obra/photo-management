@@ -136,6 +136,59 @@ fn a_search_from_the_menu_reads_off_the_ui_thread_and_the_window_goes_on() {
     assert!(toast.starts_with(&format!("{shown} similar photos")), "{toast}");
 }
 
+fn app_with_held_and_native_loaders(guard: Duration) -> (Headless, Drive) {
+    let (mut h, drive) = app_on_a_slow_drive(guard);
+    let held_loader = h.app.session.media.file_loader.take().expect("held reader");
+    let (fs_loader, fs_probe) = lightcraft_engine::files::fs_hooks();
+    h.app.session.media.file_probe = Some(fs_probe);
+    h.app.session.media.file_loader =
+        Some(Arc::new(
+            move |path, max_edge, with| {
+                if path.starts_with("/drive/") { held_loader(path, max_edge, with) } else { fs_loader(path, max_edge, with) }
+            },
+        ));
+    (h, drive)
+}
+
+fn start_held_search_and_await_watch_arrival(
+    h: &mut Headless,
+    drive: &Drive,
+    query: PhotoId,
+    path: &str,
+    size: u64,
+    original_keys: &std::collections::HashSet<String>,
+) -> (PhotoId, String) {
+    assert_eq!(h.app.run("library.findSimilar", json!({"id":query.0})).unwrap(), json!({"background":true,"count":PHOTOS}));
+    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
+    // Only the actual scheduled UI scans can add the seen entry. The first
+    // pass observes size but mustn't import; the second stable pass starts
+    // the actual asynchronous ImportTask. No fabricated listing or result.
+    assert!(h.step_until(T, |h| h.app.session.auto_import_seen.get(path) == Some(&size)), "first real watch pass");
+    assert_eq!(h.app.session.catalog.photos().count(), PHOTOS as usize);
+    assert!(
+        h.step_until(T, |h| h.app.session.catalog.photos().count() == PHOTOS as usize + 1 && h.app.import.is_none()),
+        "real import didn't finish"
+    );
+    assert_eq!(h.app.session.auto_import_seen.get(path), Some(&u64::MAX));
+    let new = h.app.session.catalog.photos().find(|p| p.file_name == "arrival.png").expect("actual Watch photo");
+    let new_id = new.id;
+    let new_key = lightcraft_engine::media::content_key(new);
+    assert!(new.in_library());
+    assert!(!original_keys.contains(&new_key));
+    assert_eq!((new.flag, new.rating, new.label, new.deleted), (lightcraft_catalog::Flag::None, 0, None, false));
+    assert_eq!(h.app.session.catalog.albums().find(|a| a.name == "Arrivals").expect("actual import album").photos, vec![new_id]);
+    (new_id, new_key)
+}
+
+fn assert_frozen_signature_coverage(h: &Headless, original_keys: &std::collections::HashSet<String>, new_key: &str, query: PhotoId, new_id: PhotoId) {
+    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
+    assert!(original_keys.iter().all(|key| h.app.session.signatures.contains_key(key)));
+    assert!(!h.app.session.signatures.contains_key(new_key), "the new file wasn't in the frozen read plan");
+    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2);
+    assert!(h.app.session.filter.only.contains(&query));
+    assert!(!h.app.session.filter.only.contains(&new_id));
+}
+
 /// A real watched-folder arrival is not a newer user presentation. The two automatic
 /// listing passes and UI ImportTask commit+restore run while the signature reader is held.
 /// The old search still answers, but coverage refers to the enlarged current catalog.
@@ -160,16 +213,7 @@ fn real_auto_import_arrival_preserves_held_menu_find_similar() {
     // any release so a timed-out read cannot masquerade as a held worker.
     let guard = Duration::from_secs(90);
     let started = Instant::now();
-    let (mut h, drive) = app_on_a_slow_drive(guard);
-    let held_loader = h.app.session.media.file_loader.take().expect("held reader");
-    let (fs_loader, fs_probe) = lightcraft_engine::files::fs_hooks();
-    h.app.session.media.file_probe = Some(fs_probe);
-    h.app.session.media.file_loader =
-        Some(Arc::new(
-            move |path, max_edge, with| {
-                if path.starts_with("/drive/") { held_loader(path, max_edge, with) } else { fs_loader(path, max_edge, with) }
-            },
-        ));
+    let (mut h, drive) = app_with_held_and_native_loaders(guard);
     h.app.present_route(ViewMode::PhotoGrid);
     let query = h.app.session.catalog.photos().find(|p| p.file_name == "IMG_0000.arw").unwrap().id;
     h.app.run("library.select", json!({"ids":[query.0],"mode":"replace"})).unwrap();
@@ -197,25 +241,7 @@ fn real_auto_import_arrival_preserves_held_menu_find_similar() {
     let workstation = h.app.ui.workstation_revision;
     let host = h.app.session.host_scope_mutation_revision().unwrap();
     let scope = h.app.session.find_similar_presentation_revision();
-    assert_eq!(h.app.run("library.findSimilar", json!({"id":query.0})).unwrap(), json!({"background":true,"count":PHOTOS}));
-    assert!(h.step_until(T, |_| drive.reads.load(Ordering::SeqCst) == 1));
-    // Only the actual scheduled UI scans can add the seen entry. The first
-    // pass observes size but mustn't import; the second stable pass starts
-    // the actual asynchronous ImportTask. No fabricated listing or result.
-    assert!(h.step_until(T, |h| h.app.session.auto_import_seen.get(&path) == Some(&size)), "first real watch pass");
-    assert_eq!(h.app.session.catalog.photos().count(), PHOTOS as usize);
-    assert!(
-        h.step_until(T, |h| h.app.session.catalog.photos().count() == PHOTOS as usize + 1 && h.app.import.is_none()),
-        "real import didn't finish"
-    );
-    assert_eq!(h.app.session.auto_import_seen.get(&path), Some(&u64::MAX));
-    let new = h.app.session.catalog.photos().find(|p| p.file_name == "arrival.png").expect("actual Watch photo");
-    let new_id = new.id;
-    let new_key = lightcraft_engine::media::content_key(new);
-    assert!(new.in_library());
-    assert!(!original_keys.contains(&new_key));
-    assert_eq!((new.flag, new.rating, new.label, new.deleted), (lightcraft_catalog::Flag::None, 0, None, false));
-    assert_eq!(h.app.session.catalog.albums().find(|a| a.name == "Arrivals").expect("actual import album").photos, vec![new_id]);
+    let (new_id, new_key) = start_held_search_and_await_watch_arrival(&mut h, &drive, query, &path, size, &original_keys);
     assert!(h.app.session.host_scope_mutation_revision().unwrap() > host, "real auto-import restore ran");
     assert_eq!(h.app.session.find_similar_presentation_revision(), scope, "same visible presentation was preserved");
     assert_eq!(h.app.session.selection, selection, "automatic import restored the exact logical selection");
@@ -233,12 +259,7 @@ fn real_auto_import_arrival_preserves_held_menu_find_similar() {
 
     drive.open.store(true, Ordering::SeqCst);
     assert!(h.step_until(T, |h| rows(h).is_empty()), "search didn't finish");
-    assert_eq!(h.app.session.signatures.len(), PHOTOS as usize);
-    assert!(original_keys.iter().all(|key| h.app.session.signatures.contains_key(key)));
-    assert!(!h.app.session.signatures.contains_key(&new_key), "the new file wasn't in the frozen read plan");
-    assert_eq!(h.app.session.filter.only.len(), PHOTOS as usize / 2);
-    assert!(h.app.session.filter.only.contains(&query));
-    assert!(!h.app.session.filter.only.contains(&new_id));
+    assert_frozen_signature_coverage(&h, &original_keys, &new_key, query, new_id);
     assert_eq!(h.app.session.selection, selection);
     assert_eq!(h.app.session.source, source);
     assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
