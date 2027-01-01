@@ -491,7 +491,7 @@ fn ordinary_disjoint_follow(app: &mut LightcraftApp, child: &egui::Ui, input: Or
         return None;
     }
     let state = egui::scroll_area::State::load(child.ctx(), child.make_persistent_id(egui::IdSalt::new("filmstrip"))).unwrap_or_default();
-    if state.velocity() != egui::Vec2::ZERO || state.overscroll != egui::Vec2::ZERO {
+    if state.velocity() != egui::Vec2::ZERO || state.overscroll() != egui::Vec2::ZERO {
         return None;
     }
     disjoint_follow_offset(state.clamped_offset().x, width, input.cell_w, input.ids.len(), rank)
