@@ -99,6 +99,16 @@ pub enum Moved {
     Finished,
 }
 
+/// Why automatic sibling decisions are withheld in an inferred group with
+/// incompatible recorded capture clocks. This is not exposure/HDR evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClockProtection {
+    Disagreement,
+    PreviouslyDisagreed,
+    UncertainScope,
+}
+
 /// What Return does to the stop: keep the photo on the stage, reject what is undecided beside it. The exposures of a bracket
 /// are one picture, not tries at one: they are kept together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -125,7 +135,10 @@ pub struct Commit {
     /// current positive exposure diagnosis is asserted.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub exposure_protection_uncertain: bool,
-    /// The exact protected decision belongs to this open review partition.
+    /// Independent recorded-clock protection; ordinary and HDR-only plans omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_protection: Option<ClockProtection>,
+    /// The exact protected or reauthorized decision belongs to this open review partition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protection_ticket: Option<String>,
 }
@@ -661,6 +674,7 @@ impl Run {
             single: range.len() == 1,
             exposure_variation: false,
             exposure_protection_uncertain: false,
+            clock_protection: None,
             protection_ticket: None,
         };
         let (shown, is_bracket) = (self.shown_classes(), self.stops.why(stop) == Why::Bracket);

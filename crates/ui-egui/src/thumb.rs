@@ -718,7 +718,11 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
             p.rect_filled(br, 4.0, if resp.hovered() { t.shade(220) } else { t.shade(165) });
             p.galley(br.center() - galley.size() / 2.0, galley, t.photo_mark);
             if resp.clicked() && !resp.double_clicked() {
-                crate::panels::grid::toggle_stack(app, ui.ctx(), id);
+                if th.surface == Surface::Grid {
+                    crate::panels::grid::toggle_grid_manual_badge(app, ui, id);
+                } else {
+                    crate::panels::grid::toggle_stack(app, ui.ctx(), id);
+                }
             }
             return Some((br, resp));
         }
@@ -750,7 +754,11 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
     }
     // a double-click (Lightroom's way) toggles once: its second click would undo the first
     if resp.clicked() && !resp.double_clicked() {
-        crate::panels::grid::toggle_stack(app, ui.ctx(), id);
+        if th.surface == Surface::Grid {
+            crate::panels::grid::toggle_grid_manual_badge(app, ui, id);
+        } else {
+            crate::panels::grid::toggle_stack(app, ui.ctx(), id);
+        }
     }
     Some((br, resp))
 }

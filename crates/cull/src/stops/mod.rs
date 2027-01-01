@@ -24,6 +24,9 @@ pub struct Shot {
     pub at_ms: Option<i64>,
     /// The stated time places this shot in the walk, but is not capture-clock evidence.
     pub clock_untrusted: bool,
+    /// Explicit validated offset of a recorded capture clock, in seconds.
+    /// Unknown is not evidence that two clocks disagree.
+    pub recorded_offset_seconds: Option<i32>,
     /// Which camera: one number for each serial, or make and model where there is no serial.
     pub body: u32,
     pub folder: u32,

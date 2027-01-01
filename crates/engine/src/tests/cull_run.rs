@@ -3452,6 +3452,7 @@ fn manual_stack_can_keep_explicit_group_authority_despite_conflicting_offsets() 
     let mut s = Session::new();
     let ids = frozen_clock_fixture(&mut s);
     contradict_frozen_clock(&mut s, ids);
+    call(&mut s, "library.select", json!({"ids":ids.map(|id|id.0),"active":ids[0].0}));
     call(&mut s, "stack.group", json!({"ids":ids.map(|id|id.0),"top":ids[0].0,"collapsed":false}));
     let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
     assert_eq!(state["why"], "byHand");
@@ -3730,6 +3731,10 @@ fn ordinary_stage_and_ab_receipts_cannot_reauthorize_same_tuple_after_clock_prot
     assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &ids.map(|id| id.0));
     forbid(&mut s, "cull.keep", &ab_old);
     forbid(&mut s, "cull.commit", &stage_old);
+    // Metadata-only routes must not bypass fresh reauthorization by simply
+    // omitting the now-required receipt; neither may navigate or mark.
+    forbid(&mut s, "cull.commit", &json!({"photo":ids[2].0}));
+    forbid(&mut s, "cull.keep", &json!({"left":ids[1].0}));
     assert_clock_marks(&s, ids, [Flag::None; 4]);
     assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], ids[2].0);
     let fresh = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[2].0).unwrap());
@@ -3744,6 +3749,12 @@ fn ordinary_stage_and_ab_receipts_cannot_reauthorize_same_tuple_after_clock_prot
     call(&mut s, "edit.undo", json!({}));
     assert_clock_marks(&s, ids, [Flag::None; 4]);
     assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], ids[2].0);
+    let stage_fresh = json!(s.cull_run.as_ref().unwrap().plan(&s.catalog).unwrap());
+    assert!(stage_fresh["protectionTicket"].is_string());
+    call(&mut s, "cull.commit", json!({"photo":ids[2].0,"expectedPlan":stage_fresh}));
+    assert_clock_marks(&s, ids, [Flag::Reject, Flag::Reject, Flag::Pick, Flag::Reject]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
 }
 
 // Prospective reuse of the existing legacyPresentationTicket: a prior
@@ -3784,4 +3795,149 @@ fn ordinary_legacy_board_receipt_cannot_reauthorize_same_tuple_after_clock_prote
     call(&mut s, "edit.undo", json!({}));
     assert_clock_marks(&s, ids, [Flag::None; 4]);
     assert_eq!(call(&mut s, "cull.state", json!({}))["photo"], original["photo"]);
+}
+
+#[test]
+fn protected_clock_same_tuple_metadata_aba_retires_stage_and_ab_ticket() {
+    use lightcraft_catalog::CaptureProvenance::RecordedMetadata;
+    let mut s = Session::new();
+    let ids = frozen_clock_fixture(&mut s);
+    let start = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    contradict_frozen_clock(&mut s, ids);
+    let before = call(&mut s, "cull.state", json!({}));
+    assert_clock_keep_only(&before, ids[0]);
+    let old = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap());
+    clock_capture(&mut s, ids[3], "2026-11-01T01:30:00.750-09:00", RecordedMetadata);
+    clock_capture(&mut s, ids[3], "2026-11-01T01:30:00.750-08:00", RecordedMetadata);
+    let current = call(&mut s, "cull.state", json!({}));
+    assert_clock_keep_only(&current, ids[0]);
+    assert_eq!(current["run"], start["run"]);
+    assert_eq!(current["plan"]["clockProtection"], before["plan"]["clockProtection"]);
+    let fresh = json!(s.cull_run.as_ref().unwrap().plan_for(&s.catalog, ids[0].0).unwrap());
+    assert_ne!(fresh["protectionTicket"], old["protectionTicket"]);
+    forbid(&mut s, "cull.keep", &json!({"left":ids[0].0,"expectedPlan":old}));
+    forbid(&mut s, "cull.commit", &json!({"photo":ids[0].0,"expectedPlan":old}));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+    call(&mut s, "cull.keep", json!({"left":ids[0].0,"expectedPlan":fresh}));
+    assert_clock_marks(&s, ids, [Flag::Pick, Flag::None, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+}
+
+#[test]
+fn protected_clock_legacy_requires_current_exact_explicit_choice() {
+    let mut s = Session::new();
+    let ids = frozen_clock_fixture(&mut s);
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    contradict_frozen_clock(&mut s, ids);
+    let view = call(&mut s, "cull.board", json!({"rows":2}));
+    let ticket = view["legacyPresentationTicket"].clone();
+    assert!(ticket.is_string());
+    call(&mut s, "cull.boardSeen", json!({"stop":0,"frames":ids.map(|id|id.0),"legacyPresentationTicket":ticket}));
+    let chosen_only = |id: PhotoId| json!({"rows":[{"stop":0,"keep":[id.0]}],"legacyPresentationTicket":ticket});
+    forbid(&mut s, "cull.boardCommit", &chosen_only(ids[0]));
+    let (_, fresh) = clock_legacy_choice_and_seen(&mut s, ids, &view);
+    forbid(&mut s, "cull.boardCommit", &chosen_only(ids[1]));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+    call(&mut s, "cull.boardCommit", fresh);
+    assert_clock_marks(&s, ids, [Flag::Pick, Flag::None, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn clock_ancillary_missing_legacy_and_present_invalid_are_distinct_across_reopen() {
+    for mode in ["legacy", "invalid_marker", "invalid_envelope"] {
+        let dir = super::TestDir::new("clock-guard-format");
+        let (ids, serial);
+        {
+            let mut s = Session::new().with_fs();
+            s.open_library(&*dir, false).unwrap();
+            ids = frozen_clock_fixture(&mut s);
+            s.persist().unwrap();
+            let state = call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+            serial = state["run"].as_u64().unwrap();
+            call(&mut s, "cull.go", json!({"photo":ids[2].0}));
+            s.close_library().unwrap();
+        }
+        let members = dir.join("cull-runs").join(format!("run-{serial}.members.json"));
+        let checkpoint = dir.join("cull-runs").join(format!("run-{serial}.state.json"));
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&members).unwrap()).unwrap();
+        let mut c: Value = serde_json::from_slice(&std::fs::read(&checkpoint).unwrap()).unwrap();
+        if mode == "invalid_marker" {
+            m["clock_guard_version"] = json!("invalid");
+        } else {
+            m.as_object_mut().unwrap().remove("clock_guard_version");
+        }
+        if mode == "invalid_envelope" {
+            c["clock_guards"] = json!(null);
+        } else {
+            c.as_object_mut().unwrap().remove("clock_guards");
+        }
+        std::fs::write(&members, serde_json::to_vec(&m).unwrap()).unwrap();
+        std::fs::write(&checkpoint, serde_json::to_vec(&c).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&*dir, false).unwrap();
+        let state = call(&mut s, "cull.state", json!({}));
+        assert_eq!(state["run"], serial);
+        assert_eq!(state["photo"], ids[2].0);
+        assert_eq!(s.cull_run.as_ref().unwrap().run().stops().frames(0), &ids.map(|id| id.0));
+        if mode == "legacy" {
+            assert_eq!(state["plan"]["rejected"], json!([ids[0].0, ids[1].0, ids[3].0]));
+            assert!(state["plan"].get("clockProtection").is_none());
+        } else {
+            assert_clock_keep_only(&state, ids[2]);
+            assert_eq!(state["plan"]["clockProtection"], "uncertainScope");
+        }
+        assert_clock_marks(&s, ids, [Flag::None; 4]);
+        s.close_library().unwrap();
+    }
+}
+
+#[test]
+fn clock_refresh_reauthorizes_affected_rows_not_unrelated_ordinary_group() {
+    let mut s = Session::new();
+    let ids = frozen_clock_fixture(&mut s);
+    let later = [add(&mut s, 5, "2026-11-01T01:35:00"), add(&mut s, 6, "2026-11-01T01:35:01")];
+    let all: Vec<_> = ids.into_iter().chain(later).map(|id| id.0).collect();
+    call(&mut s, "cull.start", json!({"ids":all}));
+    contradict_frozen_clock(&mut s, ids);
+    assert_clock_keep_only(&call(&mut s, "cull.state", json!({})), ids[0]);
+    restore_same_clock_basis(&mut s, ids);
+    assert_clock_keep_only(&call(&mut s, "cull.state", json!({})), ids[0]);
+    let refreshed = call(&mut s, "cull.refreshStacks", json!({}));
+    assert!(refreshed["plan"]["protectionTicket"].is_string());
+    let ordinary = call(&mut s, "cull.go", json!({"photo":later[0].0}));
+    assert_eq!(ordinary["plan"]["rejected"], json!([later[1].0]));
+    assert!(ordinary["plan"].get("protectionTicket").is_none());
+    assert!(ordinary["plan"].get("clockProtection").is_none());
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+    assert_eq!(later.map(|id| flag(&s, id)), [Flag::None; 2]);
+}
+
+#[test]
+fn protected_clock_legacy_same_tuple_metadata_aba_retires_page_presentation() {
+    use lightcraft_catalog::CaptureProvenance::RecordedMetadata;
+    let mut s = Session::new();
+    let ids = frozen_clock_fixture(&mut s);
+    call(&mut s, "cull.start", json!({"ids":ids.map(|id|id.0)}));
+    contradict_frozen_clock(&mut s, ids);
+    let old = call(&mut s, "cull.board", json!({"rows":2}));
+    let (old_seen, old_commit) = clock_legacy_choice_and_seen(&mut s, ids, &old);
+    clock_capture(&mut s, ids[3], "2026-11-01T01:30:00.750-09:00", RecordedMetadata);
+    clock_capture(&mut s, ids[3], "2026-11-01T01:30:00.750-08:00", RecordedMetadata);
+    let fresh = call(&mut s, "cull.board", json!({"rows":2}));
+    assert_eq!(fresh["rows"][0]["frames"], old["rows"][0]["frames"]);
+    assert_eq!(fresh["rows"][0]["clockProtection"], old["rows"][0]["clockProtection"]);
+    assert_ne!(fresh["legacyPresentationTicket"], old["legacyPresentationTicket"]);
+    forbid(&mut s, "cull.boardSeen", &old_seen);
+    forbid(&mut s, "cull.boardCommit", &old_commit);
+    let (_, commit) = clock_legacy_choice_and_seen(&mut s, ids, &fresh);
+    forbid(&mut s, "cull.boardCommit", &old_commit);
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
+    call(&mut s, "cull.boardCommit", commit);
+    assert_clock_marks(&s, ids, [Flag::Pick, Flag::None, Flag::None, Flag::None]);
+    call(&mut s, "edit.undo", json!({}));
+    assert_clock_marks(&s, ids, [Flag::None; 4]);
 }

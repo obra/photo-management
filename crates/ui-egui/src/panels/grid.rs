@@ -401,10 +401,18 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
 
 /// Resolve the pending visible-card return against the ordinary grid's measured
 /// layout. A user input wins over it and cancels any stale active-follow glide.
-fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], limit: f32, user_input: bool) -> (Option<f32>, bool) {
-    match crate::contact_sheet::restore(app, user_input) {
+fn restore_contact_sheet(
+    app: &mut LightcraftApp,
+    ids: &[PhotoId],
+    cells: &[Rect],
+    limit: f32,
+    restore: crate::contact_sheet::Restore,
+) -> (Option<f32>, bool) {
+    match restore {
         crate::contact_sheet::Restore::None => (None, false),
-        crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred => (None, true),
+        crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred | crate::contact_sheet::Restore::ExpandedAnchor(_) => {
+            (None, true)
+        }
         crate::contact_sheet::Restore::Anchor(anchor) => {
             // A rank hint alone may point at a different photo. This ordinary
             // layout has at most 4096 cells; resolve only an exact visible ID.
@@ -419,6 +427,44 @@ fn restore_contact_sheet(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect
             (offset, false)
         }
     }
+}
+
+/// Resolve only the exact expanded member in this ordinary layout; an
+/// unavailable cell releases the one-use destination to normal follow.
+fn expanded_member_cell(app: &mut LightcraftApp, ids: &[PhotoId], cells: &[Rect], restore: &mut crate::contact_sheet::Restore) -> Option<Rect> {
+    let crate::contact_sheet::Restore::ExpandedAnchor(anchor) = &*restore else { return None };
+    let cell = (ids.get(anchor.rank) == Some(&anchor.id)).then(|| cells.get(anchor.rank).copied()).flatten();
+    if cell.is_none() {
+        crate::contact_sheet::anchor_unavailable(app);
+        *restore = crate::contact_sheet::Restore::None;
+    }
+    cell
+}
+
+/// Only the live ordinary ScrollArea's exact viewport and inherited clip
+/// can attest that an expanded member already fits. Do not shift a fully
+/// visible card; otherwise move only as far as needed (top-align too tall).
+fn expanded_member_scroll_delta(cell: Rect, clip: Rect, offset: f32, limit: f32) -> f32 {
+    if !cell.is_finite()
+        || !cell.is_positive()
+        || !clip.is_finite()
+        || !clip.is_positive()
+        || !offset.is_finite()
+        || !limit.is_finite()
+        || limit < 0.0
+        || cell.left() < clip.left()
+        || cell.right() > clip.right()
+    {
+        return 0.0;
+    }
+    let correction = if cell.height() > clip.height() || cell.top() < clip.top() {
+        cell.top() - clip.top()
+    } else if cell.bottom() > clip.bottom() {
+        cell.bottom() - clip.bottom()
+    } else {
+        return 0.0;
+    };
+    offset - (offset + correction).clamp(0.0, limit)
 }
 
 /// The local y-position shared by painted sticky headers and automatic
@@ -670,7 +716,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
     let limit = (total_h - scroll_rect.height()).max(0.0);
-    let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, wheel != egui::Vec2::ZERO || !pages.is_empty());
+    let mut restore = crate::contact_sheet::restore_grid(app, ui, generation, &ids, wheel != egui::Vec2::ZERO || !pages.is_empty());
+    let expanded_cell = expanded_member_cell(app, &ids, &lay.cells, &mut restore);
+    let (restore_offset, user_won) = restore_contact_sheet(app, &ids, &lay.cells, limit, restore);
     let returned = restore_offset.is_some() || user_won;
     // A small grid's column count can change while the numeric scroll offset
     // stays put, sending the previously visible selection far out of view.
@@ -760,7 +808,13 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, ribbon_jump: bool) {
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
-        if let Some(r) = scroll_to {
+        if let Some(r) = expanded_cell {
+            let clip = ui.clip_rect().intersect(viewport.translate(origin.to_vec2())).translate(-origin.to_vec2());
+            let delta = expanded_member_scroll_delta(r, clip, viewport.top(), limit);
+            if delta != 0.0 {
+                ui.scroll_with_delta_animation(vec2(0.0, delta), egui::style::ScrollAnimation::none());
+            }
+        } else if let Some(r) = scroll_to {
             let target = r.translate(origin.to_vec2());
             let clip = ui.clip_rect().intersect(viewport.translate(origin.to_vec2())).translate(-origin.to_vec2());
             let correction =
@@ -894,6 +948,29 @@ fn eligible_manual_follow_stack(session: &lightcraft_engine::Session, physical: 
         return None;
     }
     Some(stack.id)
+}
+
+/// Shared exact member admission for the new explicit expansion receipt.
+/// Both endpoints must still be ordinary standalone physical exposures.
+pub(crate) fn expanded_manual_endpoints(session: &lightcraft_engine::Session, stack: StackId, representative: PhotoId, member: PhotoId) -> bool {
+    if !ordinary_manual_follow_scope(session)
+        || session.view_updating()
+        || member == representative
+        || !standalone_follow_endpoint(&session.catalog, member)
+        || !standalone_follow_endpoint(&session.catalog, representative)
+    {
+        return false;
+    }
+    let Some(st) = session.catalog.stack_of(member) else { return false };
+    st.id == stack
+        && st.photos.len() >= 2
+        && st.photos.len() <= MAX_MANUAL_FOLLOW_MEMBERS
+        && st.top() != member
+        && st.photos.contains(&member)
+        && st.photos.contains(&representative)
+        && session.stack_collapsed(stack) == Some(false)
+        && session.view_matches(member)
+        && session.view_matches(representative)
 }
 
 fn current_follow_publication(session: &mut lightcraft_engine::Session, generation: u64, ids: &Arc<[PhotoId]>) -> bool {
@@ -3043,6 +3120,84 @@ pub fn label_items(app: &mut LightcraftApp, ui: &mut egui::Ui, current: Option<C
 /// A label as the `label` parameter of `photo.label` / `folder.label` names it.
 pub fn label_param(l: Option<ColorLabel>) -> String {
     l.map_or_else(|| "none".to_string(), |l| format!("{l:?}").to_lowercase())
+}
+
+struct ExplicitGridExpansion {
+    scope: crate::contact_sheet::Scope,
+    view: ViewMode,
+    revision: u64,
+    stack: StackId,
+    member: PhotoId,
+}
+
+fn explicit_grid_expansion(app: &mut LightcraftApp, ui: &egui::Ui, badge: PhotoId) -> Option<ExplicitGridExpansion> {
+    if !host::live(ui)
+        || ui.ctx().will_discard()
+        || ui.ctx().viewport_id() != egui::ViewportId::ROOT
+        || ui.ctx().input(|i| i.viewport().visible() == Some(false))
+        || !app.ui.view.is_grid()
+        || app.ui.fullscreen
+        || !crate::contact_sheet::unobstructed(app)
+        || app.session.sort.group != GroupBy::None
+    {
+        return None;
+    }
+    let member = app.session.selection.active?;
+    let stack = eligible_manual_follow_stack(&app.session, member)?;
+    let (generation, ids) = app.session.visible_layout_shared();
+    if ids.len() > 4096
+        || !crate::contact_sheet::grid_badge_can_reveal(app, generation, &ids)
+        || collapsed_manual_follow(app, generation, &ids, member, true) != Some(badge)
+        || !crate::contact_sheet::grid_badge_can_reveal(app, generation, &ids)
+        || app.session.selection.active != Some(member)
+    {
+        return None;
+    }
+    Some(ExplicitGridExpansion {
+        scope: crate::contact_sheet::Scope::new(&app.session),
+        view: app.ui.view,
+        revision: app.ui.workstation_revision,
+        stack,
+        member,
+    })
+}
+
+/// An actual gallery badge on the selected physical member's own collapsed
+/// manual representative may reveal that member after a successful expand.
+/// All other badges/routes keep the ordinary toggle, with no new follow.
+pub(crate) fn toggle_grid_manual_badge(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId) {
+    let Some(reveal) = explicit_grid_expansion(app, ui, id) else {
+        toggle_stack(app, ui.ctx(), id);
+        return;
+    };
+    // Same existing command, same exact file/stack authority. Only success
+    // and the new actual publication can own the subsequent geometry.
+    if let Err(e) = app.run("stack.toggle", json!({"ids":[id.0]})) {
+        app.toast(ui.ctx(), e);
+        return;
+    }
+    if reveal.view != app.ui.view
+        || reveal.revision != app.ui.workstation_revision
+        || !reveal.scope.matches(&app.session)
+        || app.session.stack_collapsed(reveal.stack) != Some(false)
+        || app.session.view_updating()
+    {
+        return;
+    }
+    let (generation, ids) = app.session.visible_layout_shared();
+    if ids.len() > 4096 {
+        return;
+    }
+    let positions = app.session.visible_positions();
+    let Some(&rank) = positions.get(&reveal.member) else { return };
+    if !current_follow_publication(&mut app.session, generation, &ids) || ids.get(rank) != Some(&reveal.member) || !reveal.scope.matches(&app.session)
+    {
+        return;
+    }
+    // Date/sticky grouping and sectioned layouts are deliberately excluded;
+    // the ordinary gallery will use its actual viewport and inherited clip.
+    let anchor = crate::contact_sheet::Anchor { id: reveal.member, rank, y: 0.0 };
+    let _ = crate::contact_sheet::queue_expanded_member(app, ui.ctx(), generation, ids, reveal.stack, id, anchor);
 }
 
 /// A click on a stack badge (grid or filmstrip): expand / collapse that photo's stack, selected or

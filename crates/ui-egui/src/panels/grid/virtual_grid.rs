@@ -190,7 +190,8 @@ impl VirtualGrid {
         // Override it only for this exact Review return, or when fresh input
         // has canceled that return and should own the retained viewport.
         let mut pin = None;
-        let follow = match crate::contact_sheet::restore(app, wheel.y != 0.0 || !pages.is_empty()) {
+        let restore = crate::contact_sheet::restore_grid(app, ui, generation, &ids, wheel.y != 0.0 || !pages.is_empty());
+        let follow = match restore {
             crate::contact_sheet::Restore::Anchor(anchor) => {
                 pin = Self::return_pin(app, &mut sections, &ids, anchor);
                 if let Some(p) = pin {
@@ -204,6 +205,10 @@ impl VirtualGrid {
                 }
             }
             crate::contact_sheet::Restore::UserInput | crate::contact_sheet::Restore::Deferred => Follow::Stay,
+            crate::contact_sheet::Restore::ExpandedAnchor(_) => {
+                crate::contact_sheet::cancel_restore(app);
+                follow
+            }
             crate::contact_sheet::Restore::None => follow,
         };
         let may_build_rank =
@@ -1006,6 +1011,567 @@ mod tests {
         assert!(h.app.session.catalog.stack(stack).unwrap().collapsed);
         assert_eq!(h.app.session.selection, selection);
         assert_eq!(review_marks(&h), marks);
+    }
+
+    // Next-slice RED witness: same 3:2 geometry as the actual 24-photo
+    // cold-album capture, with tiny authored PNGs to keep native tests cheap.
+    // Keep this separate from the existing passing cold representative test.
+    struct OwnStackExpansionFixture {
+        h: Headless,
+        _library: crate::tests_fixtures::SyntheticLibrary,
+        lead: PhotoId,
+        active: PhotoId,
+        stack: lightcraft_catalog::StackId,
+        unrelated: Option<(PhotoId, lightcraft_catalog::StackId)>,
+    }
+
+    fn own_stack_expansion_fixture(tag: &str, unrelated: bool) -> OwnStackExpansionFixture {
+        use lightcraft_catalog::{AlbumId, Flag};
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions(tag, 24, [96, 64]);
+        let path = library.paths()[0].parent().unwrap().join("lib");
+        let mut app = library.on_disk_app();
+        app.run("library.sort", json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+        let ids = app.session.visible_cloned();
+        assert_eq!(ids.len(), 24);
+        let album_ids = &ids[..20];
+        let group = &album_ids[16..20];
+        let lead = group[0];
+        let active = group[2];
+        let album = app.run("album.create", json!({"name":"Contact studies","ids":album_ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("library.source", json!({"kind":"album","id":album,"wait":true})).unwrap();
+        if unrelated {
+            app.run("stack.group", json!({"ids":&album_ids[1..3],"top":album_ids[1],"collapsed":true})).unwrap();
+        }
+        let other = unrelated.then(|| (album_ids[1], app.session.catalog.stack_of(album_ids[1]).unwrap().id));
+        app.run("stack.group", json!({"ids":group,"top":lead,"collapsed":true})).unwrap();
+        let stack = app.session.catalog.stack_of(lead).unwrap().id;
+        assert_eq!(app.session.catalog.stack(stack).unwrap().photos, group);
+        app.run("photo.rate", json!({"ids":group,"rating":1})).unwrap();
+        app.run("photo.flag", json!({"ids":[lead],"flag":"reject"})).unwrap();
+        app.run("photo.flag", json!({"ids":[active],"flag":"pick"})).unwrap();
+        app.run("stack.toggle", json!({"ids":[lead],"collapsed":false})).unwrap();
+        app.run("library.filter", json!({"rating":1,"wait":true})).unwrap();
+        app.run("library.select", json!({"ids":[active],"active":active})).unwrap();
+        assert_eq!(app.session.selection.active, Some(active));
+        assert_eq!(app.session.stack_collapsed(stack), Some(false));
+        app.session.close_library().unwrap();
+        drop(app);
+        let mut s = lightcraft_engine::Session::new().with_fs();
+        s.open_library(path, false).unwrap();
+        assert_eq!(s.source, lightcraft_engine::LibrarySource::Album(AlbumId(album)));
+        assert_eq!(s.selection.active, Some(active));
+        assert_eq!(s.filter, Default::default());
+        assert_eq!(s.stack_collapsed(stack), Some(true));
+        assert_eq!(s.catalog.photo(lead).unwrap().flag, Flag::Reject);
+        assert_eq!(s.catalog.photo(active).unwrap().flag, Flag::Pick);
+        let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        app.ui.settings.gpu = false;
+        app.ui.thumb_size = 220.0;
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        settle_ordinary_expansion_grid(&mut h);
+        let (_, ids) = h.app.session.visible_layout_shared();
+        assert_eq!(ids.len(), if unrelated { 16 } else { 17 });
+        assert!(h.app.grid_scroll.unwrap_or_default() > 0.0);
+        assert!(full_expansion_card_visible(&h, lead), "cold representative needs real fully visible card before the badge click");
+        assert!(cell(&h, active).is_none(), "physical active is hidden by actual collapsed view");
+        OwnStackExpansionFixture { h, _library: library, lead, active, stack, unrelated: other }
+    }
+
+    fn settle_ordinary_expansion_grid(h: &mut Headless) {
+        let t = Duration::from_secs(30);
+        assert!(h.step_until(t, |h| h.app.ui.view == ViewMode::PhotoGrid && h.app.widgets.iter().any(|(id, _)| id == "grid:scroll")));
+        assert!(h.settle(t));
+        for _ in 0..5 {
+            h.step();
+        }
+    }
+
+    fn full_expansion_card_visible(h: &Headless, id: PhotoId) -> bool {
+        let Some(r) = cell(h, id) else { return false };
+        let clip = review_grid_clip(h);
+        let Some(hit) = crate::control::widget_hit(&h.app, &format!("thumb:{}", id.0)) else { return false };
+        // Fixture uses no date header. Card geometry must fully fit the actual
+        // viewport, and its enabled clipped interaction must own a live point.
+        r.is_positive()
+            && clip.expand(0.5).contains_rect(r)
+            && hit.enabled
+            && hit.interact_rect.intersect(clip).contains(r.center())
+            && crate::control::widget_target_visible(&h.view.ctx, Some(hit), r.center())
+    }
+
+    fn click_expansion_badge(h: &mut Headless, id: PhotoId) {
+        let badge = format!("stack:{}", id.0);
+        let hit = crate::control::widget_hit(&h.app, &badge).expect("actual visible manual badge");
+        assert!(hit.enabled && review_grid_clip(h).contains(hit.interact_rect.center()));
+        assert!(crate::control::widget_target_visible(&h.view.ctx, Some(hit), hit.interact_rect.center()));
+        assert_eq!(h.request("ui.clickWidget", json!({"id":badge}), Duration::from_secs(30))["ok"], true);
+        settle_ordinary_expansion_grid(h);
+    }
+
+    fn scroll_expansion_grid_to_top(h: &mut Headless) {
+        let t = Duration::from_secs(30);
+        let p = review_grid_clip(h).center();
+        assert_eq!(h.request("ui.move", json!({"x":p.x,"y":p.y}), t)["ok"], true);
+        assert_eq!(h.request("ui.scroll", json!({"dy":5000.0,"source":"trackpad","unit":"point"}), t)["ok"], true);
+        settle_ordinary_expansion_grid(h);
+        assert!(h.app.grid_scroll.unwrap_or_default() < 1.0, "actual user wheel scrolls all the way to the top");
+    }
+
+    #[test]
+    fn own_manual_stack_badge_expansion_reveals_cold_selected_physical_member() {
+        let mut f = own_stack_expansion_fixture("own-manual-member-expanded-card", false);
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        let before = f.h.app.run("library.state", json!({})).unwrap();
+        click_expansion_badge(&mut f.h, f.lead);
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(false));
+        assert!(f.h.app.session.catalog.stack(f.stack).unwrap().collapsed, "no saved-default fold change");
+        assert_eq!(f.h.app.session.visible_layout_shared().1.len(), 20);
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        let after = f.h.app.run("library.state", json!({})).unwrap();
+        for key in ["source", "filter", "sort", "selection", "undo", "redo"] {
+            assert_eq!(before[key], after[key], "explicit expansion changed {key}");
+        }
+        let clip = review_grid_clip(&f.h);
+        let r = cell(&f.h, f.active).expect("actual expanded member registered");
+        assert!(r.height() < clip.height(), "fixture target must fit the gallery");
+        assert!(full_expansion_card_visible(&f.h, f.active), "actual expanded selected member is not fully visible: card {r:?}, gallery {clip:?}");
+        // Once the explicit destination is fulfilled, the user's next scroll
+        // owns the contact sheet. It is not a continuing selection follower.
+        scroll_expansion_grid_to_top(&mut f.h);
+        assert!(!review_grid_contains(&f.h, f.active));
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(false));
+    }
+
+    #[test]
+    fn expanding_unrelated_manual_badge_preserves_offscreen_selection_and_user_scroll() {
+        let mut f = own_stack_expansion_fixture("unrelated-manual-member-badge", true);
+        let (other, other_stack) = f.unrelated.unwrap();
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        scroll_expansion_grid_to_top(&mut f.h);
+        assert!(!review_grid_contains(&f.h, f.lead) && !review_grid_contains(&f.h, f.active));
+        let before = f.h.app.grid_scroll.unwrap_or_default();
+        click_expansion_badge(&mut f.h, other);
+        assert_eq!(f.h.app.session.stack_collapsed(other_stack), Some(false));
+        assert!(f.h.app.session.catalog.stack(other_stack).unwrap().collapsed);
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(true), "own group remains folded");
+        assert_eq!(f.h.app.session.visible_layout_shared().1.len(), 17);
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        assert!((f.h.app.grid_scroll.unwrap_or_default() - before).abs() < 1.0, "unrelated expansion must not acquire the viewport");
+        assert!(!review_grid_contains(&f.h, f.lead) && !review_grid_contains(&f.h, f.active));
+    }
+
+    #[test]
+    fn command_origin_own_stack_expansion_does_not_override_manual_browsing() {
+        let mut f = own_stack_expansion_fixture("non-badge-own-member-expand", false);
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        scroll_expansion_grid_to_top(&mut f.h);
+        assert!(!review_grid_contains(&f.h, f.lead) && !review_grid_contains(&f.h, f.active));
+        let before = f.h.app.grid_scroll.unwrap_or_default();
+        // This is deliberately not a Grid badge click. Another command,
+        // external route or filmstrip must not acquire the new narrow policy.
+        f.h.app.run("stack.toggle", json!({"ids":[f.lead],"collapsed":false})).unwrap();
+        settle_ordinary_expansion_grid(&mut f.h);
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(false));
+        assert!(f.h.app.session.catalog.stack(f.stack).unwrap().collapsed);
+        assert_eq!(f.h.app.session.visible_layout_shared().1.len(), 20);
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        assert!((f.h.app.grid_scroll.unwrap_or_default() - before).abs() < 1.0, "non-badge route must not acquire the viewport");
+        assert!(!review_grid_contains(&f.h, f.active));
+    }
+
+    #[test]
+    fn ordinary_own_manual_badge_expansion_keeps_already_visible_selected_card_in_place() {
+        let mut f = own_stack_expansion_fixture("own-manual-member-already-visible", false);
+        // Leave a complete ordinary row before the second manual group.
+        // At the explicit warm density below, its fourth member should fit
+        // away from the top at scroll 0, whereas top alignment would move it.
+        let ids = f.h.app.session.visible_cloned();
+        let group = &ids[4..8];
+        let lead = group[0];
+        let active = group[3];
+        f.h.app.run("stack.group", json!({"ids":group,"top":lead,"collapsed":true})).unwrap();
+        let stack = f.h.app.session.catalog.stack_of(lead).unwrap().id;
+        // Explicit collapse intentionally moves a hidden active member to
+        // its representative. Select the exact catalog member only after
+        // all organization, leaving the group genuinely collapsed.
+        assert_eq!(f.h.app.session.stack_collapsed(stack), Some(true));
+        assert!(!f.h.app.session.visible_cloned().contains(&active));
+        f.h.app.run("library.select", json!({"ids":[active],"active":active})).unwrap();
+        assert_eq!(f.h.app.session.selection.active, Some(active));
+        f.h.app.ui.thumb_size = 160.0;
+        settle_ordinary_expansion_grid(&mut f.h);
+        scroll_expansion_grid_to_top(&mut f.h);
+        assert_eq!(f.h.app.session.selection.active, Some(active));
+        assert_eq!(f.h.app.session.stack_collapsed(stack), Some(true));
+        assert!(full_expansion_card_visible(&f.h, lead));
+        assert!(cell(&f.h, active).is_none());
+        let before = f.h.app.grid_scroll.unwrap();
+        let marks = review_marks(&f.h);
+        let selection = f.h.app.session.selection.clone();
+        click_expansion_badge(&mut f.h, lead);
+        assert_eq!(f.h.app.session.stack_collapsed(stack), Some(false));
+        assert!(f.h.app.session.catalog.stack(stack).unwrap().collapsed);
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        assert!(full_expansion_card_visible(&f.h, active));
+        assert!(cell(&f.h, active).unwrap().top() > review_grid_clip(&f.h).top() + 40.0, "target already fits away from top alignment");
+        assert!((f.h.app.grid_scroll.unwrap() - before).abs() < 1.0, "already-full selected member must not move the viewport");
+    }
+
+    #[test]
+    fn ordinary_expansion_uses_full_live_clip_without_unnecessary_motion() {
+        let clip = Rect::from_min_max(pos2(16.0, 100.0), pos2(700.0, 500.0));
+        let visible = Rect::from_min_max(pos2(242.0, 250.0), pos2(572.0, 470.0));
+        let clipped = visible.translate(vec2(0.0, 200.0));
+        let above = visible.translate(vec2(0.0, -180.0));
+        assert_eq!(super::super::expanded_member_scroll_delta(visible, clip, 100.0, 1000.0), 0.0);
+        assert_eq!(super::super::expanded_member_scroll_delta(clipped, clip, 100.0, 1000.0), -170.0);
+        assert_eq!(super::super::expanded_member_scroll_delta(above, clip, 100.0, 1000.0), 30.0);
+        assert_eq!(super::super::expanded_member_scroll_delta(visible.translate(vec2(600.0, 0.0)), clip, 100.0, 1000.0), 0.0);
+    }
+
+    #[test]
+    fn sectioned_manual_stack_badge_preserves_already_visible_expanded_member() {
+        use lightcraft_catalog::{Flag, Stack, StackId};
+        // Metadata-only authored large list: this tests sectioned gallery
+        // scrolling and actual badge hit ownership, not photo decoding.
+        let n = 5000_u64;
+        let lead = PhotoId(n - 3);
+        let active = PhotoId(n - 1);
+        let stack = StackId(1);
+        let mut s = lightcraft_engine::Session::new();
+        let ops = (1..=n)
+            .map(|i| {
+                let name = format!("IMG_{i:07}.jpg");
+                let mut p = Photo::new(
+                    PhotoId(i),
+                    Source::File { path: format!("/teststrip-sectioned-own-expand/{name}") },
+                    &name,
+                    "JPEG",
+                    1200,
+                    800,
+                    "2026-01-01T10:00:00",
+                );
+                p.captured = Some("2026-01-01T10:00:00".into());
+                if i == lead.0 {
+                    p.flag = Flag::Reject;
+                    p.rating = 4;
+                }
+                if i == active.0 {
+                    p.flag = Flag::Pick;
+                    p.rating = 3;
+                }
+                Op::AddPhoto { photo: Box::new(p) }
+            })
+            .collect();
+        s.commit("sectioned manual expansion fixture", Op::Batch { ops }).unwrap();
+        s.catalog.apply(Op::AddStack { stack: Stack { id: stack, photos: (n - 3..=n).map(PhotoId).collect(), collapsed: true } }).unwrap();
+        s.execute("library.sort", &json!({"key":"fileName","ascending":true,"group":"none"})).unwrap();
+        s.selection = lightcraft_engine::Selection::single(active);
+        let selection = s.selection.clone();
+        let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        crate::panels::empty_library::open_fresh_library_workspace(&mut app);
+        app.ui.settings.gpu = false;
+        app.ui.thumb_size = 220.0;
+        let mut h = Headless::new(app, [1025.0, 700.0], 1.0);
+        settle_review_grid(&mut h, Duration::from_secs(30), ViewMode::PhotoGrid);
+        assert_eq!(h.app.session.visible_layout_shared().1.len(), n as usize - 3);
+        assert!(full_expansion_card_visible(&h, lead));
+        assert!(cell(&h, active).is_none());
+        let marks = review_marks(&h);
+        let before_scroll = h.app.caches.grid.large.as_ref().unwrap().scroll;
+        click_expansion_badge(&mut h, lead);
+        assert_eq!(h.app.session.stack_collapsed(stack), Some(false));
+        assert!(h.app.session.catalog.stack(stack).unwrap().collapsed);
+        assert_eq!(h.app.session.visible_layout_shared().1.len(), n as usize);
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(review_marks(&h), marks);
+        assert!(full_expansion_card_visible(&h, active), "sectioned baseline already presents the expanded selected cell");
+        let after_scroll = h.app.caches.grid.large.as_ref().unwrap().scroll;
+        assert!((after_scroll - before_scroll).abs() < 1.0, "sectioned baseline already fits; no new expansion follow may move it");
+    }
+
+    fn queue_expanded_member_from_top(f: &mut OwnStackExpansionFixture) {
+        scroll_expansion_grid_to_top(&mut f.h);
+        f.h.app.run("stack.toggle", json!({"ids":[f.lead],"collapsed":false})).unwrap();
+        settle_ordinary_expansion_grid(&mut f.h);
+        assert!(!review_grid_contains(&f.h, f.active));
+        let (generation, ids) = f.h.app.session.visible_layout_shared();
+        let rank = ids.iter().position(|id| *id == f.active).unwrap();
+        // Test seam for the geometry receipt after the actual badge path is
+        // covered independently above. Deliver real wheel input before its
+        // first attempted paint, rather than assuming a clickWidget reply
+        // leaves that pending window open.
+        let anchor = crate::contact_sheet::Anchor { id: f.active, rank, y: 0.0 };
+        let lookalike: Arc<[PhotoId]> = Arc::from(ids.to_vec());
+        assert!(
+            !crate::contact_sheet::queue_expanded_member(&mut f.h.app, &f.h.view.ctx, generation, lookalike, f.stack, f.lead, anchor),
+            "same members but different publication cannot own geometry"
+        );
+        assert!(
+            !crate::contact_sheet::queue_expanded_member(
+                &mut f.h.app,
+                &f.h.view.ctx,
+                generation.wrapping_add(1),
+                ids.clone(),
+                f.stack,
+                f.lead,
+                anchor
+            ),
+            "stale generation cannot own geometry"
+        );
+        assert!(
+            crate::contact_sheet::queue_expanded_member(&mut f.h.app, &f.h.view.ctx, generation, ids, f.stack, f.lead, anchor),
+            "exact expanded-member receipt must actually be queued"
+        );
+    }
+
+    #[test]
+    fn queued_expanded_member_destination_yields_to_real_wheel_before_paint() {
+        let mut f = own_stack_expansion_fixture("queued-own-member-wheel-suppression", false);
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        queue_expanded_member_from_top(&mut f);
+        // The construction frame cannot scroll even when it is a
+        // completed pass. Competing input arrives on the following frame.
+        f.h.step();
+        assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
+        let p = review_grid_clip(&f.h).center();
+        f.h.events.extend([
+            egui::Event::PointerMoved(p),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        f.h.step();
+        settle_ordinary_expansion_grid(&mut f.h);
+        assert!(f.h.app.grid_scroll.unwrap_or_default() > 40.0, "real wheel must move the viewport");
+        assert!(f.h.app.grid_scroll.unwrap_or_default() < 300.0, "pending destination must not replace manual scroll");
+        assert!(!review_grid_contains(&f.h, f.active));
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+    }
+
+    #[test]
+    fn own_manual_badge_late_discard_defers_until_after_release_host_frame() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+        let mut f = own_stack_expansion_fixture("late-discard-own-grid-badge", false);
+        let old = f.h.app.grid_scroll.unwrap();
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        let hit = crate::control::widget_hit(&f.h.app, &format!("stack:{}", f.lead.0)).unwrap();
+        let p = hit.interact_rect.center();
+        assert!(crate::control::widget_target_visible(&f.h.view.ctx, Some(hit), p));
+        let armed = Arc::new(AtomicBool::new(false));
+        let requested = armed.clone();
+        let discarded_frame = Arc::new(AtomicU64::new(0));
+        let witness = discarded_frame.clone();
+        let replayed = Arc::new(AtomicBool::new(false));
+        let its_replay = replayed.clone();
+        f.h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+        f.h.view.ctx.on_end_pass(
+            "own grid badge late discard",
+            Arc::new(move |ui| {
+                let ctx = ui.ctx();
+                let frame = ctx.cumulative_frame_nr() + 1;
+                if witness.load(Ordering::SeqCst) == frame {
+                    its_replay.store(true, Ordering::SeqCst);
+                }
+                if ctx.input(|i| i.pointer.any_released())
+                    && !ctx.will_discard()
+                    && ctx.current_pass_index() + 1 < ctx.options(|o| o.max_passes.get())
+                    && requested.swap(false, Ordering::SeqCst)
+                {
+                    witness.store(frame, Ordering::SeqCst);
+                    ctx.request_discard("actual Grid badge release late discard");
+                }
+            }),
+        );
+        let pointer =
+            |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        f.h.events.extend([egui::Event::PointerMoved(p), pointer(true)]);
+        f.h.step();
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(true), "press alone cannot expand");
+        armed.store(true, Ordering::SeqCst);
+        f.h.events.extend([egui::Event::PointerMoved(p), pointer(false)]);
+        f.h.step();
+        assert!(!armed.load(Ordering::SeqCst) && replayed.load(Ordering::SeqCst), "genuine release and same-frame discarded retry must execute");
+        assert_eq!(f.h.app.session.stack_collapsed(f.stack), Some(false), "actual badge release expanded");
+        assert!((f.h.app.grid_scroll.unwrap() - old).abs() < 1.0, "originating release host frame must not scroll, even on replacement pass");
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+        // Next host frame now owns the one-use destination, if no input.
+        settle_ordinary_expansion_grid(&mut f.h);
+        assert!(full_expansion_card_visible(&f.h, f.active), "later accepted frame must reveal the actual selected member");
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+    }
+
+    #[test]
+    fn expanded_member_known_discard_wheel_is_not_lost_before_retry() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut f = own_stack_expansion_fixture("discarded-own-member-wheel", false);
+        let selection = f.h.app.session.selection.clone();
+        let marks = review_marks(&f.h);
+        queue_expanded_member_from_top(&mut f);
+        f.h.step(); // creation frame: Deferred
+        assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
+        let armed = Arc::new(AtomicBool::new(true));
+        let force = armed.clone();
+        f.h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+        f.h.view.ctx.on_begin_pass(
+            "own expansion wheel discarded",
+            Arc::new(move |ui| {
+                if ui.ctx().current_pass_index() == 0 && force.swap(false, Ordering::SeqCst) {
+                    ui.ctx().request_discard("actual later wheel input on first discarded pass");
+                }
+            }),
+        );
+        let p = review_grid_clip(&f.h).center();
+        f.h.events.extend([
+            egui::Event::PointerMoved(p),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        f.h.step();
+        assert!(!armed.load(Ordering::SeqCst));
+        settle_ordinary_expansion_grid(&mut f.h);
+        // A discarded pass may apply the wheel's own movement differently
+        // from a completed pass; it must never revive the distant reveal.
+        assert!(f.h.app.grid_scroll.unwrap_or_default() < 300.0);
+        assert!(!review_grid_contains(&f.h, f.active));
+        assert_eq!(f.h.app.session.selection, selection);
+        assert_eq!(review_marks(&f.h), marks);
+    }
+
+    type ExpansionPointerPass = (u64, usize, [bool; 5]);
+
+    fn observe_expansion_pointer_frames(h: &Headless, first: u64, aggregate: bool) -> Arc<std::sync::Mutex<Vec<ExpansionPointerPass>>> {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let witness = observed.clone();
+        h.view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
+        h.view.ctx.on_begin_pass(
+            "expanded member later secondary press or release",
+            Arc::new(move |ui| {
+                let ctx = ui.ctx();
+                let frame = ctx.cumulative_frame_nr();
+                if ctx.viewport_id() != egui::ViewportId::ROOT || !(frame == first || (aggregate && frame == first + 1)) {
+                    return;
+                }
+                let pass = ctx.current_pass_index();
+                let bits = ui.input(|i| {
+                    [
+                        i.pointer.any_pressed(),
+                        i.pointer.button_pressed(egui::PointerButton::Secondary),
+                        i.pointer.any_released(),
+                        i.pointer.button_released(egui::PointerButton::Secondary),
+                        i.pointer.any_down(),
+                    ]
+                });
+                witness.lock().unwrap().push((frame, pass, bits));
+                if pass == 0 {
+                    ctx.request_discard("actual later pointer input on first discarded pass");
+                }
+            }),
+        );
+        observed
+    }
+
+    fn assert_expansion_pointer_host(
+        h: &mut Headless,
+        observed: &std::sync::Mutex<Vec<ExpansionPointerPass>>,
+        frame: u64,
+        pressed: bool,
+        released: bool,
+        held: bool,
+    ) {
+        assert_eq!(h.view.ctx.cumulative_frame_nr(), frame);
+        h.step();
+        assert_eq!(h.view.ctx.cumulative_frame_nr(), frame + 1, "one later host frame completed");
+        let passes: Vec<_> = observed.lock().unwrap().iter().filter(|(found, _, _)| *found == frame).copied().collect();
+        assert!(passes.len() >= 2, "genuine input-owning pass and its discarded retry must both execute: {passes:?}");
+        assert_eq!(passes[0], (frame, 0, [pressed, pressed, released, released, held]), "actual first-pass Secondary and any-button input");
+        assert_eq!(passes[1].1, 1, "the next observation is the same host's retry");
+        for &(_, _, bits) in &passes[1..] {
+            assert_eq!(bits, [false, false, false, false, held], "retry must not replay pointer events or the carried release");
+        }
+        assert_eq!(h.view.ctx.input(|i| i.pointer.any_down()), held, "actual final held state");
+        assert_eq!(crate::contact_sheet::pending_expanded_member_for_test(&h.app), None, "later competing input consumes the exact pending reveal");
+    }
+
+    #[test]
+    fn expanded_member_later_release_or_aggregate_press_release_yields_viewport() {
+        for aggregate in [false, true] {
+            let tag = if aggregate { "aggregate-own-expansion-pointer" } else { "release-own-expansion-pointer" };
+            let mut f = own_stack_expansion_fixture(tag, false);
+            let selection = f.h.app.session.selection.clone();
+            let marks = review_marks(&f.h);
+            let preserve = |f: &OwnStackExpansionFixture| {
+                assert!(f.h.app.grid_scroll.unwrap_or_default() < 1.0);
+                assert!(!review_grid_contains(&f.h, f.active));
+                assert_eq!(f.h.app.session.selection, selection);
+                assert_eq!(review_marks(&f.h), marks);
+            };
+            queue_expanded_member_from_top(&mut f);
+            // An outside held input is deliberately harmless to the catalog,
+            // but the conservative viewport guard still respects it.
+            let p = egui::pos2(-30.0, -30.0);
+            let pointer =
+                |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE };
+            if !aggregate {
+                f.h.events.extend([egui::Event::PointerMoved(p), pointer(true)]);
+            }
+            f.h.step(); // construction frame: no restore
+            preserve(&f);
+            assert_eq!(crate::contact_sheet::pending_expanded_member_for_test(&f.h.app), Some(f.active), "the same exact reveal remains pending");
+            assert_eq!(f.h.view.ctx.input(|i| i.pointer.any_down()), !aggregate, "actual held press only in release-only construction");
+
+            // The host really supplies the aggregate pair in one RawInput.
+            // Craft's H0 hook ends that input at the first press and carries
+            // the release into the next host frame, never a discard retry.
+            let later_frame = f.h.view.ctx.cumulative_frame_nr();
+            let observed = observe_expansion_pointer_frames(&f.h, later_frame, aggregate);
+            f.h.events.push(egui::Event::PointerMoved(p));
+            if aggregate {
+                f.h.events.push(pointer(true));
+            }
+            f.h.events.push(pointer(false));
+            assert_expansion_pointer_host(&mut f.h, &observed, later_frame, aggregate, !aggregate, aggregate);
+            preserve(&f);
+            if aggregate {
+                // No test-injected release: only the framework's carried
+                // input may clear the actual held button on this host frame.
+                assert!(f.h.events.is_empty());
+                assert_expansion_pointer_host(&mut f.h, &observed, later_frame + 1, false, true, false);
+                preserve(&f);
+            }
+            settle_ordinary_expansion_grid(&mut f.h);
+            preserve(&f);
+        }
     }
 
     #[test]

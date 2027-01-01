@@ -514,6 +514,7 @@ struct Snapshot {
     bracket: bool,
     why: Why,
     keep_scope: Option<KeepScope>,
+    implicit_protection: bool,
     board_summary_only: bool,
     save_problem: Option<String>,
     stack_updates_ready: bool,
@@ -529,6 +530,7 @@ struct KeepScope {
     left_out: usize,
     exposure_variation: bool,
     exposure_protection_uncertain: bool,
+    clock_protection: Option<lightcraft_cull::run::ClockProtection>,
 }
 #[derive(Clone)]
 struct Frame {
@@ -547,12 +549,13 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
     let pos = run.position();
     let stop = run.place().stop;
     let all = run.stops().frames(stop as usize);
-    let best = run.best(stop).filter(|_| !cull.exposure_variation(&app.session.catalog, stop as usize));
     // The Board header doesn't need the old staged stack's frame list or
     // rejection plan. A giant stage anchor must not defeat the Board's
     // bounded materialization just by remaining the current run place.
     let board_summary_only = app.cull_view.mode == Mode::Board
         && all.len().saturating_add(run.stops().left_out_count(stop as usize)) > lightcraft_cull::board::MAX_WINDOW_STACK_FRAMES;
+    let implicit_protection = !board_summary_only && cull.implicit_protection(&app.session.catalog, stop as usize);
+    let best = run.best(stop).filter(|_| !implicit_protection);
     let frames = all
         .iter()
         .take(if board_summary_only { 0 } else { all.len() })
@@ -587,6 +590,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
             left_out: plan.left_out.len(),
             exposure_variation: plan.exposure_variation,
             exposure_protection_uncertain: plan.exposure_protection_uncertain,
+            clock_protection: plan.clock_protection,
         })
     };
     Some(Snapshot {
@@ -605,6 +609,7 @@ fn snapshot(app: &LightcraftApp) -> Option<Snapshot> {
         bracket: why == Why::Bracket,
         why,
         keep_scope,
+        implicit_protection,
         board_summary_only,
         save_problem: cull.save_problem(),
         stack_updates_ready: cull.stack_updates_ready(),
@@ -1204,7 +1209,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut Ui) {
         // frame imageRect or catalog dimensions.
         // Freeze the compact notice's actual wrapped text and footprint
         // before allocating the dock or handling a decision control.
-        let dock = stage_dock_layout(app, ui, &s, grouped, wide, frame);
+        let mut dock = stage_dock_layout(app, ui, &s, grouped, wide, frame);
+        dock.prepared_decision_ready = picture.as_ref().is_some_and(pictures::Painted::decision_ready);
         let content = ui.available_rect_before_wrap();
         let stage = egui::Rect::from_min_max(content.min, content.max - vec2(0.0, dock.height));
         let side = wide && wide_side_room(stage, picture.as_ref(), app.cull_view.zoom);
@@ -1300,6 +1306,7 @@ struct StageDockLayout {
     height: f32,
     notice: CompactDockNotice,
     companion_fold: Option<CompactCompanionFold>,
+    prepared_decision_ready: bool,
 }
 
 // Freeze the actual sibling geometry and one full status galley before
@@ -1361,6 +1368,33 @@ fn compact_companion_fold(app: &LightcraftApp, ui: &Ui, s: &Snapshot, frame: egu
     Some(CompactCompanionFold { strip, mixed, galley, context })
 }
 
+// A compact inferred group may lose its multiple-reject plan after a
+// structural edit/Undo while retaining the same actual ready photograph.
+// Project the existing current protection, never a new decision authority.
+fn compact_protected_scope(app: &LightcraftApp, s: &Snapshot, ready: bool) -> bool {
+    if !ready
+        || app.ui.view != ViewMode::Cull
+        || app.cull_view.mode != Mode::Stage
+        || app.cull_view.presentation.context != Some(s.target)
+        || app.cull_view.armed.is_some()
+        || s.why != Why::Burst
+        || s.bracket
+        || !s.keep_scope.is_some_and(|p| {
+            p.rejects == 0 && p.left_out > 0 && ((p.exposure_variation && p.exposure_protection_uncertain) || p.clock_protection.is_some())
+        })
+        || target(app) != Some(s.target)
+        || requires_original_choice(app, s.target.photo)
+        || !app.session.cull_seen_decision(PhotoId(s.target.photo))
+    {
+        return false;
+    }
+    // Header commands can have changed the frozen plan without changing the
+    // selected file. Never paint the old snapshot's status on the new plan.
+    let Some(painted) = app.cull_view.presentation.keep_authority.as_ref() else { return false };
+    keep_authority(app).as_ref() == Some(painted)
+        && app.session.cull_run.as_ref().is_some_and(|c| c.run().stops().why(c.run().place().stop as usize) == Why::Burst)
+}
+
 fn stage_dock_layout(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, wide: bool, frame: egui::Frame) -> StageDockLayout {
     let notice = if wide { CompactDockNotice::default() } else { compact_dock_notice(app, ui, grouped, frame) };
     let base_dock = if grouped {
@@ -1386,7 +1420,7 @@ fn stage_dock_layout(app: &LightcraftApp, ui: &Ui, s: &Snapshot, grouped: bool, 
     // With one total stop, the compact navigator lives in the progress
     // row. No second thumbnail of the already staged exposure is needed.
     let stop_row = if !grouped && s.pos.stops == 1 { 49.0 } else { 0.0 };
-    StageDockLayout { height: base_dock + companion_row - stop_row, notice, companion_fold }
+    StageDockLayout { height: base_dock + companion_row - stop_row, notice, companion_fold, prepared_decision_ready: false }
 }
 
 fn stage_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, dock: &StageDockLayout, frame: egui::Frame) {
@@ -2147,7 +2181,15 @@ fn sibling_strip_layout(s: &Snapshot, width: f32, wide: bool) -> SiblingStripLay
 /// Scope is independent from frame count. Paint only actual shown exposure
 /// IDs and retain one real hit/AX node per visible card. Horizontal scroll is
 /// a continuous contact strip, not a second collection of run stops.
-fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool, side: bool, companion: Option<&CompactCompanionFold>) {
+fn sibling_strip(
+    app: &mut LightcraftApp,
+    ui: &mut Ui,
+    s: &Snapshot,
+    wide: bool,
+    side: bool,
+    companion: Option<&CompactCompanionFold>,
+    prepared_decision_ready: bool,
+) {
     let width = ui.available_width();
     let layout = companion.map_or_else(|| sibling_strip_layout(s, width, wide), |fold| fold.strip);
     let SiblingStripLayout { height, cell_width, gap, hidden_card, content_width, compact_full_row, scope_width, fit_width, overflow, .. } = layout;
@@ -2159,7 +2201,10 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
         wide_progress(app, ui, s, scope_rect, overflow, side);
         wide_group_navigation(app, ui, s, egui::Rect::from_min_size(row.right_top() - vec2(scope_width, 0.0), vec2(scope_width, height)));
     } else if !compact_full_row {
-        compact_strip_scope(ui, s, scope_rect, overflow);
+        // Do not reserialize a large protected plan for a scrolling strip
+        // whose scope matte must retain its existing overflow hint.
+        let protected_scope = !overflow && compact_protected_scope(app, s, prepared_decision_ready);
+        compact_strip_scope(ui, s, scope_rect, overflow, protected_scope);
     }
     let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("grouped-siblings").max_rect(strip_rect));
     strip.shrink_clip_rect(strip_rect);
@@ -2209,7 +2254,7 @@ fn sibling_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide: bool,
         paint_folded_companion(app, ui, s, fold, row);
     }
 }
-fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overflow: bool) {
+fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overflow: bool, protected_scope: bool) {
     let t = Tokens::get(ui.ctx());
     let mut scope = ui.new_child(egui::UiBuilder::new().id_salt("grouped-scope").max_rect(scope_rect));
     scope.shrink_clip_rect(scope_rect);
@@ -2225,7 +2270,51 @@ fn compact_strip_scope(ui: &mut Ui, s: &Snapshot, scope_rect: egui::Rect, overfl
     }
     if overflow {
         scope.label(RichText::new(format!("{} {} {}", tr("Scroll for all"), s.frames.len(), tr("frames"))).small().color(t.text_label));
+    } else if protected_scope && let Some(plan) = s.keep_scope {
+        paint_compact_protection(&mut scope, plan);
     }
+}
+
+// Count and group provenance own their existing matte first. Use only the
+// remaining real, clipped space for this passive optional safety disclosure.
+// No extra dock reservation, truncated translation or new action.
+fn paint_compact_protection(ui: &mut Ui, plan: KeepScope) {
+    let text = tr("No bulk rejects");
+    let tokens = Tokens::get(ui.ctx());
+    let galley = egui::WidgetText::from(RichText::new(text).small().color(tokens.text_label)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    let room = ui.available_rect_before_wrap();
+    let clip = room.intersect(ui.clip_rect());
+    let origin = room.min.to_vec2();
+    let bounds = egui::Rect::from_min_size(room.min, vec2(galley.size().x.ceil() + 1.0, galley.size().y.ceil() + 1.0));
+    if !clip.is_positive()
+        || galley.elided
+        || galley.rows.len() != 1
+        || !clip.contains_rect(bounds)
+        || !clip.contains_rect(galley.mesh_bounds.translate(origin))
+    {
+        return;
+    }
+    let mut detail = format!("{text}. ");
+    if let Some(reason) = plan.clock_protection {
+        detail.push_str(tr(clock_protection_detail(reason)));
+    }
+    if plan.exposure_variation {
+        if plan.clock_protection.is_some() {
+            detail.push(' ');
+        }
+        detail.push_str(tr(if plan.exposure_protection_uncertain {
+            "Exposure evidence uncertain; other decisions stay unchanged."
+        } else {
+            "Exposure variation; other decisions stay unchanged."
+        }));
+    }
+    let response = ui.add(egui::Label::new(galley)).on_hover_text(&detail);
+    crate::widgets::screen_reader_name(ui.ctx(), response.id, &detail);
 }
 fn stop_strip(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
     let current = s.pos.stop.saturating_sub(1);
@@ -2327,9 +2416,18 @@ fn actions_menu_items(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot) {
             ui.close();
         }
     }
-    if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready())
-        && release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
+    if app.session.cull_run.as_ref().is_some_and(|run| run.stack_updates_ready()) {
+        if release_pointer_focus(&ui.button(tr("Refresh stacks")).on_hover_text(tr("Update discovered stacks, keeping decisions and your place")))
             .clicked()
+        {
+            action(app, "cull.refreshStacks", json!({}));
+            ui.close();
+        }
+    } else if app.session.cull_run.as_ref().is_some_and(|run| run.clock_refresh_available())
+        && release_pointer_focus(
+            &ui.button(tr("Re-evaluate grouping")).on_hover_text(tr("Review retained clock protection; keep decisions and your place")),
+        )
+        .clicked()
     {
         action(app, "cull.refreshStacks", json!({}));
         ui.close();
@@ -2391,6 +2489,24 @@ fn companion_decisions(app: &LightcraftApp, id: PhotoId) -> Option<bool> {
         .then(|| companions.iter().filter_map(|id| catalog.photo(*id)).any(|p| (p.flag, p.rating, p.label) != (raw.flag, raw.rating, raw.label)))
 }
 
+fn clock_protection_detail(reason: lightcraft_cull::run::ClockProtection) -> &'static str {
+    use lightcraft_cull::run::ClockProtection::*;
+    match reason {
+        Disagreement => "Recorded capture clocks disagree; other decisions stay unchanged.",
+        PreviouslyDisagreed => "Prior clock evidence protected this group; other decisions stay unchanged.",
+        UncertainScope => "Clock evidence unavailable; other decisions stay unchanged.",
+    }
+}
+
+fn clock_protection_context(reason: lightcraft_cull::run::ClockProtection) -> &'static str {
+    use lightcraft_cull::run::ClockProtection::*;
+    match reason {
+        Disagreement => "Capture clocks disagree · no bulk rejects",
+        PreviouslyDisagreed => "Prior clock evidence · no bulk rejects",
+        UncertainScope => "Clock evidence uncertain · no bulk rejects",
+    }
+}
+
 fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
     if requires_original_choice(app, s.target.photo) {
         let label = tr("Keep blocked");
@@ -2429,13 +2545,19 @@ fn keep_words(app: &LightcraftApp, s: &Snapshot) -> (String, String) {
         ));
     }
     name.push_str(". ");
+    if let Some(reason) = scope.clock_protection {
+        name.push_str(tr(clock_protection_detail(reason)));
+        if scope.exposure_variation {
+            name.push(' ');
+        }
+    }
     if scope.exposure_variation {
         name.push_str(tr(if scope.exposure_protection_uncertain {
             "Exposure evidence uncertain; other decisions stay unchanged."
         } else {
             "Exposure variation; other decisions stay unchanged."
         }));
-    } else {
+    } else if scope.clock_protection.is_none() {
         name.push_str(tr("Other existing decisions and hidden or protected exposures are left alone."));
     }
     name.push(' ');
@@ -2478,7 +2600,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLa
     let one_stop = s.pos.stops == 1;
     let solitary = solitary_stage(app, s);
     if grouped {
-        sibling_strip(app, ui, s, false, false, companion);
+        sibling_strip(app, ui, s, false, false, companion, dock.prepared_decision_ready);
     } else if !one_stop {
         stop_strip(app, ui, s);
     }
@@ -2759,7 +2881,7 @@ fn wide_grouped_bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, side:
         }
     }
     let mut strip = wide_child(ui, "wide-contact", contact, egui::Layout::top_down(egui::Align::Min));
-    sibling_strip(app, &mut strip, s, true, side, None);
+    sibling_strip(app, &mut strip, s, true, side, None, false);
     let p = crate::theme::ShellPalette::current(ui.ctx());
     let divider = area.bottom() - 75.0;
     ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), divider), area.right_bottom()), 0.0, p.chrome);

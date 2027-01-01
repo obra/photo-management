@@ -676,6 +676,38 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
+    /// A complete recorded camera timestamp's explicit UTC offset, in seconds.
+    /// No offset, an unknown `-00:00` basis, invalid date/time, or non-recorded
+    /// provenance gives no evidence. The displayed capture time stays local.
+    pub fn recorded_capture_offset_seconds(&self) -> Option<i32> {
+        if self.capture_provenance != CaptureProvenance::RecordedMetadata {
+            return None;
+        }
+        let time = self.captured.as_deref()?.trim_ascii();
+        if crate::columns::plain_time(time) != Some(19) {
+            return None;
+        }
+        let suffix = time.get(19..)?;
+        let zone = if let Some(fraction) = suffix.strip_prefix('.') {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            fraction.get(digits..)?
+        } else {
+            suffix
+        };
+        // Chrono normalizes -00:00 to zero, but RFC3339 reserves it for an
+        // unknown local offset. Accept only a full explicitly written zone.
+        let explicit = zone == "Z"
+            || matches!(zone.as_bytes(), [b'+' | b'-', h1, h2, b':', m1, m2]
+                if [h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit));
+        if !explicit || zone == "-00:00" {
+            return None;
+        }
+        chrono::DateTime::parse_from_rfc3339(time).ok().map(|clock| clock.offset().local_minus_utc())
+    }
+
     /// An alias for finding the converted photo. Restore must still verify the DNG itself.
     pub fn imported_raw_hash(&self) -> Option<&str> {
         let (raw, output) = self.dng_origin.as_deref()?;

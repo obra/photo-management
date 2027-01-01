@@ -2,9 +2,9 @@
 //! selection or the frozen Review cursor. Only a completed main-window grid can
 //! witness a place; neither overscan nor an abandoned measuring pass can enter it.
 use crate::{LightcraftApp, state::ViewMode};
-use lightcraft_catalog::{Filter, PhotoId, RuleSet, Sort};
+use lightcraft_catalog::{Filter, PhotoId, RuleSet, Sort, StackId};
 use lightcraft_engine::{Browse, LibrarySource, Session};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Anchor {
@@ -68,6 +68,12 @@ impl Scope {
 }
 
 #[derive(Clone)]
+enum ExactDestination {
+    Date,
+    ExpandedMember { stack: StackId, representative: PhotoId, ids: Arc<[PhotoId]>, frame: u64, motion_frame: Option<u64> },
+}
+
+#[derive(Clone)]
 pub(crate) struct Presentation {
     scope: Arc<Scope>,
     view: ViewMode,
@@ -78,9 +84,13 @@ pub(crate) struct Presentation {
     anchor: Option<Anchor>,
     visible_active: bool,
     attempted: bool,
-    /// A deliberate date destination may not follow a different layout the
-    /// way an ordinary Review return can resolve its previous visible ID.
-    exact_destination: bool,
+    /// Exact destinations may not follow a replacement publication the
+    /// way an ordinary Review return resolves its previous visible ID.
+    exact_destination: Option<ExactDestination>,
+    /// Only this live grid pass may witness a badge click without competing input.
+    manual_input: bool,
+    /// Weak witness of the exact borrowed gallery publication for this paint.
+    painted_ids: Option<Weak<[PhotoId]>>,
     attempts: u8,
 }
 
@@ -101,6 +111,7 @@ pub(crate) enum Restore {
     /// to the active photo before applying that input.
     UserInput,
     Anchor(Anchor),
+    ExpandedAnchor(Anchor),
 }
 
 pub(crate) fn unobstructed(app: &LightcraftApp) -> bool {
@@ -145,7 +156,9 @@ pub(crate) fn begin_grid(app: &mut LightcraftApp, ui: &egui::Ui, generation: u64
         anchor: None,
         visible_active: false,
         attempted: false,
-        exact_destination: false,
+        exact_destination: None,
+        manual_input: false,
+        painted_ids: Some(Arc::downgrade(ids)),
         attempts: 0,
     });
 }
@@ -194,11 +207,9 @@ pub(crate) fn complete(app: &mut LightcraftApp, ctx: &egui::Context, mut paint: 
     p.visible_active &= p.scope.active.is_some_and(visible);
     p.anchor = p.anchor.filter(|anchor| visible(anchor.id));
     if p.attempted {
-        let date_not_visible = app
-            .contact_sheet
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.exact_destination && pending.anchor.is_some_and(|anchor| !visible(anchor.id)));
+        let date_not_visible = app.contact_sheet.pending.as_ref().is_some_and(|pending| {
+            matches!(pending.exact_destination.as_ref(), Some(ExactDestination::Date)) && pending.anchor.is_some_and(|anchor| !visible(anchor.id))
+        });
         if date_not_visible {
             // The closing popup can still obscure its destination for one
             // accepted pass. Retry only a bounded number of real paints.
@@ -306,15 +317,156 @@ pub(crate) fn queue_destination(app: &mut LightcraftApp, generation: u64, anchor
         anchor: Some(anchor),
         visible_active: false,
         attempted: false,
-        exact_destination: true,
+        exact_destination: Some(ExactDestination::Date),
+        manual_input: false,
+        painted_ids: None,
         attempts: 0,
     });
     true
 }
 
+/// A badge request must originate in the current exact gallery paint, not
+/// in an unrelated command, filmstrip, previous scope or user-scroll pass.
+pub(crate) fn grid_badge_can_reveal(app: &LightcraftApp, generation: u64, ids: &Arc<[PhotoId]>) -> bool {
+    app.contact_sheet.pending.is_none()
+        && app.contact_sheet.pass.as_ref().is_some_and(|pass| {
+            !pass.manual_input
+                && pass.view == app.ui.view
+                && pass.revision == app.ui.workstation_revision
+                && pass.generation == generation
+                && pass.painted_ids.as_ref().and_then(Weak::upgrade).is_some_and(|painted| Arc::ptr_eq(&painted, ids))
+                && pass.scope.matches(&app.session)
+        })
+}
+
+/// Queue the exact already-expanded physical cell. The ordinary date and
+/// Review destinations keep separate semantics; no selection/fold changes.
+pub(crate) fn queue_expanded_member(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    generation: u64,
+    ids: Arc<[PhotoId]>,
+    stack: StackId,
+    representative: PhotoId,
+    anchor: Anchor,
+) -> bool {
+    if app.contact_sheet.pending.is_some()
+        || !app.ui.view.is_grid()
+        || app.ui.fullscreen
+        || !unobstructed(app)
+        || app.session.view_updating()
+        || ids.len() > 4096
+        || anchor.y != 0.0
+        || !expanded_member_current(&app.session, stack, representative, anchor.id)
+    {
+        return false;
+    }
+    let (now, current) = app.session.visible_layout_shared();
+    if now != generation || !Arc::ptr_eq(&ids, &current) || ids.get(anchor.rank) != Some(&anchor.id) || app.session.view_updating() {
+        return false;
+    }
+    app.contact_sheet.pending = Some(Presentation {
+        scope: Arc::new(Scope::new(&app.session)),
+        view: app.ui.view,
+        revision: app.ui.workstation_revision,
+        generation,
+        thumb_size: app.ui.thumb_size,
+        anchor: Some(anchor),
+        visible_active: false,
+        attempted: false,
+        exact_destination: Some(ExactDestination::ExpandedMember {
+            stack,
+            representative,
+            ids,
+            frame: ctx.cumulative_frame_nr(),
+            motion_frame: None,
+        }),
+        manual_input: false,
+        painted_ids: None,
+        attempts: 0,
+    });
+    ctx.request_repaint();
+    true
+}
+
+fn expanded_member_current(s: &Session, stack: StackId, representative: PhotoId, member: PhotoId) -> bool {
+    s.selection.active == Some(member)
+        && s.sort.group == lightcraft_catalog::GroupBy::None
+        && crate::panels::grid::expanded_manual_endpoints(s, stack, representative, member)
+}
+
+/// The same completed-grid machinery owns the one-use expansion destination.
+/// No other pending destination gains new held-pointer cancellation semantics.
+pub(crate) fn restore_grid(app: &mut LightcraftApp, ui: &egui::Ui, generation: u64, ids: &Arc<[PhotoId]>, user_input: bool) -> Restore {
+    // An originating badge release is not competing input. Record only
+    // actual wheel/page/held input in this pass for the click preflight.
+    let held = ui.input(|i| i.pointer.any_down());
+    if let Some(pass) = &mut app.contact_sheet.pass {
+        pass.manual_input |= user_input || held;
+    }
+    let Some(pending) = app.contact_sheet.pending.as_ref() else { return restore(app, user_input) };
+    let Some(ExactDestination::ExpandedMember { stack, representative, ids: expected, frame, motion_frame }) = pending.exact_destination.as_ref()
+    else {
+        return restore(app, user_input);
+    };
+    // One next host frame (including its discarded layout retries). Stale,
+    // hidden, asynchronously replaced or nonmatching destination fails shut.
+    let now = ui.ctx().cumulative_frame_nr();
+    let (published_gen, published) = app.session.visible_layout_shared();
+    let valid = now >= *frame
+        && now - *frame <= 1
+        && pending.generation == generation
+        && published_gen == generation
+        && Arc::ptr_eq(expected, ids)
+        && Arc::ptr_eq(&published, ids)
+        && !app.session.view_updating()
+        && pending.view == app.ui.view
+        && pending.revision == app.ui.workstation_revision
+        && pending.scope.matches(&app.session)
+        && !app.ui.fullscreen
+        && unobstructed(app)
+        && pending.anchor.is_some_and(|a| ids.get(a.rank) == Some(&a.id) && expanded_member_current(&app.session, *stack, *representative, a.id));
+    if !valid {
+        app.contact_sheet.pending = None;
+        return restore(app, user_input);
+    }
+    // Do not attempt the destination in the originating badge-release host
+    // frame, or in an abandoned/measurement pass. Only a later live frame
+    // can own the viewport; a same-frame discard/retry owes no scroll.
+    if now == *frame
+        || ui.is_sizing_pass()
+        || craft::ui::runtime::measure::active(ui.ctx())
+        || ui.ctx().viewport_id() != egui::ViewportId::ROOT
+        || ui.ctx().input(|i| i.viewport().visible() == Some(false))
+        || !app.contact_sheet.pass.as_ref().is_some_and(|pass| {
+            pass.generation == generation && pass.painted_ids.as_ref().and_then(Weak::upgrade).is_some_and(|painted| Arc::ptr_eq(&painted, ids))
+        })
+    {
+        return Restore::Deferred;
+    }
+    // A later actual input-owning pass can be discarded after consuming
+    // its wheel/page/pointer events. Retain only that host-frame motion
+    // witness; do not attempt or consume the destination on that pass.
+    let manual = user_input || ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if ui.ctx().will_discard() {
+        if manual
+            && let Some(pending) = &mut app.contact_sheet.pending
+            && let Some(ExactDestination::ExpandedMember { motion_frame, .. }) = &mut pending.exact_destination
+        {
+            *motion_frame = Some(now);
+        }
+        return Restore::Deferred;
+    }
+    let manual = manual || *motion_frame == Some(now);
+    match restore(app, manual) {
+        Restore::Anchor(anchor) => Restore::ExpandedAnchor(anchor),
+        other => other,
+    }
+}
+
 pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
     let Some(p) = app.contact_sheet.pending.as_ref() else { return Restore::None };
-    if p.view != app.ui.view || !p.scope.matches(&app.session) || (p.exact_destination && p.revision != app.ui.workstation_revision) {
+    if p.view != app.ui.view || !p.scope.matches(&app.session) || (p.exact_destination.is_some() && p.revision != app.ui.workstation_revision) {
         app.contact_sheet.pending = None;
         return Restore::None;
     }
@@ -325,7 +477,7 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
     if let Some(pass) = &mut app.contact_sheet.pass
         && let Some(anchor) = p.anchor
     {
-        if p.exact_destination && pass.generation != p.generation {
+        if p.exact_destination.is_some() && pass.generation != p.generation {
             app.contact_sheet.pending = None;
             return Restore::UserInput;
         }
@@ -333,6 +485,16 @@ pub(crate) fn restore(app: &mut LightcraftApp, user_input: bool) -> Restore {
         return Restore::Anchor(anchor);
     }
     Restore::Deferred
+}
+
+#[cfg(test)]
+pub(crate) fn pending_expanded_member_for_test(app: &LightcraftApp) -> Option<PhotoId> {
+    let pending = app.contact_sheet.pending.as_ref()?;
+    if matches!(pending.exact_destination.as_ref(), Some(ExactDestination::ExpandedMember { .. })) {
+        pending.anchor.map(|anchor| anchor.id)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn cancel_restore(app: &mut LightcraftApp) {
@@ -345,9 +507,12 @@ pub(crate) fn cancel_restore(app: &mut LightcraftApp) {
 /// The photo no longer belongs to this exact visible source. Fall back to
 /// normal navigation rather than revealing a missing/hidden member.
 pub(crate) fn anchor_unavailable(app: &mut LightcraftApp) {
-    let date = app.contact_sheet.pending.as_ref().is_some_and(|p| p.exact_destination);
+    let destination = app.contact_sheet.pending.as_ref().and_then(|p| p.exact_destination.as_ref());
+    let date = matches!(destination, Some(ExactDestination::Date));
+    let expansion = matches!(destination, Some(ExactDestination::ExpandedMember { .. }));
     cancel_restore(app);
-    if let Some(ctx) = app.tasks.repaint.clone() {
+    // A failed geometry-only expansion is quiet, never a date or Review error.
+    if !expansion && let Some(ctx) = app.tasks.repaint.clone() {
         app.toast(
             &ctx,
             crate::i18n::tr(if date {
@@ -366,7 +531,10 @@ pub(crate) fn reconcile(app: &mut LightcraftApp) {
     app.caches.grid.reconcile_date_jump(&app.session, app.ui.view, app.ui.workstation_revision, blocked);
     app.caches.grid.reconcile_keyboard_reveal(&app.session, app.ui.view, app.ui.workstation_revision, blocked || app.ui.fullscreen);
     let state = &mut app.contact_sheet;
-    if state.pending.as_ref().is_some_and(|p| p.exact_destination && (p.view != app.ui.view || p.revision != app.ui.workstation_revision)) {
+    if state.pending.as_ref().is_some_and(|p| {
+        (p.exact_destination.is_some() && (p.view != app.ui.view || p.revision != app.ui.workstation_revision))
+            || (matches!(p.exact_destination.as_ref(), Some(ExactDestination::ExpandedMember { .. })) && (blocked || app.ui.fullscreen))
+    }) {
         state.pending = None;
     }
     for place in [&mut state.pass, &mut state.accepted, &mut state.excursion, &mut state.pending] {
@@ -403,7 +571,9 @@ mod tests {
             anchor: Some(Anchor { id: PhotoId(1), rank: 0, y: 20.0 }),
             visible_active: false,
             attempted: false,
-            exact_destination: false,
+            exact_destination: None,
+            manual_input: false,
+            painted_ids: None,
             attempts: 0,
         };
         // The return was queued, but the new view is waiting for its first

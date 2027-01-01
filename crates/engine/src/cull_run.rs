@@ -2,7 +2,7 @@
 //! the run retains membership, navigation and what the user has seen.
 
 use lightcraft_catalog::{Aspects, Catalog, Flag, Op, PhotoId};
-use lightcraft_cull::run::{Commit, Mark, Moved, Run};
+use lightcraft_cull::run::{ClockProtection, Commit, Mark, Moved, Run};
 use lightcraft_cull::stops::Stops;
 use lightcraft_cull::taste::{Lesson, Trait, Traits};
 use lightcraft_preview::Hash128;
@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::{Result, Session};
 
 pub const DIR: &str = "cull-runs";
+mod clock_basis;
 mod exposure_variation;
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
@@ -39,6 +40,7 @@ pub struct CullRun {
     // after a metadata edit within this open sitting. Exact member IDs only;
     // an explicitly refreshed partition or new sitting resets the protection.
     exposure_guards: RefCell<exposure_variation::Guards>,
+    clock_guards: RefCell<clock_basis::Guards>,
     exposure_authority_revision: Option<u64>,
     stack_updates_waiting_looks: Option<u64>,
     pub(crate) revision: u64,
@@ -324,6 +326,68 @@ impl CullRun {
     fn exposure_protection(&self, catalog: &Catalog, stop: usize) -> exposure_variation::Protection {
         self.exposure_guards.borrow_mut().check(catalog, self.run.stops(), stop, &self.frozen)
     }
+    /// Independent restriction on bulk-reject authority for a frozen
+    /// inferred group. Never reports an exposure variation.
+    pub fn clock_protection(&self, catalog: &Catalog, stop: usize) -> Option<ClockProtection> {
+        self.clock_guards.borrow_mut().check(catalog, self.run.stops(), stop, &self.frozen)
+    }
+
+    pub fn implicit_protection(&self, catalog: &Catalog, stop: usize) -> bool {
+        // Evaluate both so clock evidence is latched even if an independent
+        // exposure guard already withholds rejection.
+        let exposure = self.exposure_variation(catalog, stop);
+        let clock = self.clock_protection(catalog, stop).is_some();
+        exposure || clock
+    }
+
+    fn clock_reauth(&self, stop: usize) -> bool {
+        self.clock_guards.borrow().reauth_for(self.run.stops(), stop, &self.frozen)
+    }
+
+    pub(crate) fn clock_scope_ticket_required(&self, catalog: &Catalog, stop: usize) -> bool {
+        self.clock_protection(catalog, stop).is_some() || self.clock_reauth(stop)
+    }
+
+    pub(crate) fn scope_ticket_required(&self, catalog: &Catalog, stop: usize) -> bool {
+        self.implicit_protection(catalog, stop) || self.clock_reauth(stop)
+    }
+
+    pub(crate) fn legacy_scope_reauth(&self, catalog: &Catalog, stop: usize) -> bool {
+        self.legacy_exposure_reauth(stop) || self.clock_protection(catalog, stop).is_some() || self.clock_reauth(stop)
+    }
+
+    /// Re-evaluate a formerly protected grouping even if its catalog
+    /// partition happens to be identical. Use the existing refresh command.
+    pub fn clock_refresh_available(&self) -> bool {
+        self.clock_guards.borrow().has_protection() && self.refresh_stacks_problem().is_none()
+    }
+
+    pub(crate) fn decision_scope_ticket(&self, catalog: &Catalog, stop: usize) -> Option<String> {
+        let base = self.exposure_protection_ticket()?;
+        if self.clock_scope_ticket_required(catalog, stop) {
+            let serial = self.clock_guards.borrow_mut().ticket_serial(catalog, self.run.stops(), stop, &self.frozen)?;
+            Some(format!("{base}:c:{serial}"))
+        } else {
+            Some(base)
+        }
+    }
+
+    /// Legacy pages expose one presentation ticket. Bind any affected
+    /// materialized clock rows to it, leaving ordinary unprotected rows
+    /// ungated; changing a row elsewhere does not revoke this page.
+    pub(crate) fn legacy_scope_ticket(&self, catalog: &Catalog) -> Option<String> {
+        let mut ticket = self.exposure_protection_ticket()?;
+        for row in self.board.as_ref()?.rows().iter().filter(|row| row.oversized.is_none()) {
+            let stop = row.stop as usize;
+            if self.clock_scope_ticket_required(catalog, stop) {
+                use std::fmt::Write as _;
+                let serial = self.clock_guards.borrow_mut().ticket_serial(catalog, self.run.stops(), stop, &self.frozen)?;
+                write!(ticket, ":c:{}={serial}", row.stop).ok()?;
+            }
+        }
+        Some(ticket)
+    }
+
     pub(crate) fn exposure_protection_ticket(&self) -> Option<String> {
         let revision = self.exposure_authority_revision?;
         self.receipt_nonce.as_ref().map(|nonce| format!("{nonce}:{}:{revision}", self.partition_epoch))
@@ -357,12 +421,22 @@ impl CullRun {
     }
 
     fn protect_plan(&self, catalog: &Catalog, mut plan: Commit) -> Commit {
-        let protection = self.exposure_protection(catalog, plan.stop as usize);
+        let stop = plan.stop as usize;
+        let protection = self.exposure_protection(catalog, stop);
+        plan.clock_protection = self.clock_protection(catalog, stop);
         if protection != exposure_variation::Protection::None {
             plan.exposure_variation = true;
             plan.exposure_protection_uncertain = protection == exposure_variation::Protection::Uncertain;
-            plan.protection_ticket = self.exposure_protection_ticket();
+        }
+        if plan.exposure_variation || plan.clock_protection.is_some() {
             plan.left_out.append(&mut plan.reject);
+        }
+        if plan.exposure_variation || plan.clock_protection.is_some() || self.clock_reauth(stop) {
+            plan.protection_ticket = self.decision_scope_ticket(catalog, stop);
+            if self.clock_reauth(stop) && plan.protection_ticket.is_none() && plan.clock_protection.is_none() {
+                plan.clock_protection = Some(ClockProtection::UncertainScope);
+                plan.left_out.append(&mut plan.reject);
+            }
         }
         // The staged keep is explicit. Every other automatic pick/reject
         // leaves independent conflicting companion marks unchanged.
@@ -458,6 +532,8 @@ impl CullRun {
         self.run.drop_photos(&|key| !catalog.photo(PhotoId(key)).is_some_and(|p| p.in_library()));
         self.frozen = stops;
         self.exposure_guards.get_mut().reset_for_partition();
+        // Structural edits/Undo do not erase previously known clock disagreement.
+        self.clock_guards.get_mut().clear_partition_cache();
         self.exposure_authority_revision = self.exposure_authority_revision.and_then(|r| r.checked_add(1));
         self.stack_updates = None;
         self.stack_updates_checked = None;
@@ -718,6 +794,7 @@ impl Session {
             pair_scope,
             pair_scope_checked: Cell::new(None),
             exposure_guards: RefCell::new(Default::default()),
+            clock_guards: RefCell::new(Default::default()),
             exposure_authority_revision: Some(0),
             stack_updates_waiting_looks: None,
             run: Run::new_observed(stops, |key| mark(&self.catalog, key), observed_only.unwrap_or(false)),
@@ -742,6 +819,7 @@ impl Session {
                 partition: run.run.stops().freeze(),
                 partition_epoch: run.partition_epoch,
                 pair_scope: run.pair_scope.clone(),
+                clock_guard_version: clock_basis::Marker::Version(clock_basis::VERSION),
             };
             let mut position = run.run.save_position();
             position.seen = run.run.staged().filter(|id| run.run.is_seen(*id)).into_iter().collect();
@@ -754,6 +832,7 @@ impl Session {
                 taste: self.cull_taste.clone(),
                 catalog_sequence: Some(lib.journal().seq().saturating_add(self.pending_log.len() as u64)),
                 exposure_guards: Some(run.exposure_guards.borrow().envelope(run.partition_epoch)),
+                clock_guards: clock_basis::SavedEnvelope::Valid(run.clock_guards.borrow().envelope(run.partition_epoch)),
             };
             run.writer = Some(
                 persistence::Writer::start(&lib.dir, membership, checkpoint, true)
@@ -821,6 +900,13 @@ impl Session {
         let frozen = Arc::new(stops.clone());
         let exposure_guards =
             exposure_variation::Guards::restore(checkpoint.exposure_guards.as_ref(), membership.partition_epoch, guard_coherent, &frozen);
+        let clock_guards = clock_basis::Guards::restore(
+            &checkpoint.clock_guards,
+            membership.clock_guard_version,
+            membership.partition_epoch,
+            guard_coherent,
+            &frozen,
+        );
         let mut run = Run::restore(stops, &checkpoint.position, |key| mark(&self.catalog, key));
         run.drop_photos(&|key| !self.catalog.photo(PhotoId(key)).is_some_and(|photo| photo.in_library()));
         let serial = membership.serial;
@@ -852,6 +938,7 @@ impl Session {
             pair_scope,
             pair_scope_checked: Cell::new(None),
             exposure_guards: RefCell::new(exposure_guards),
+            clock_guards: RefCell::new(clock_guards),
             exposure_authority_revision: Some(0),
             stack_updates_waiting_looks: None,
             revision: self.catalog.revision,
@@ -871,6 +958,7 @@ impl Session {
             if let Some(cull) = &mut self.cull_run {
                 cull.recovery_open = false;
                 cull.exposure_guards.get_mut().fail_closed();
+                cull.clock_guards.get_mut().fail_closed();
             }
             if let Err(e) = self.retire_cull_marks() {
                 log::warn!("stale Cull receipt not retired: {e}");
@@ -897,7 +985,11 @@ impl Session {
                 states,
                 self.cull_pace.clone(),
                 self.cull_taste.clone(),
-                persistence::GuardUpdate { catalog_sequence, exposure_guards: cull.exposure_guards.borrow().envelope(cull.partition_epoch) },
+                persistence::GuardUpdate {
+                    catalog_sequence,
+                    exposure_guards: cull.exposure_guards.borrow().envelope(cull.partition_epoch),
+                    clock_guards: cull.clock_guards.borrow().envelope(cull.partition_epoch),
+                },
             );
         }
         #[cfg(target_arch = "wasm32")]
@@ -931,7 +1023,7 @@ impl Session {
             && cull.run.stops().first(stop) == Some(first.0)
         {
             let best = best
-                .filter(|id| !cull.exposure_variation(&self.catalog, stop) && cull.run.shows(id.0) && cull.run.stops().frames(stop).contains(&id.0));
+                .filter(|id| !cull.implicit_protection(&self.catalog, stop) && cull.run.shows(id.0) && cull.run.stops().frames(stop).contains(&id.0));
             cull.run.set_best(stop as u32, best.map(|id| id.0));
         }
     }
@@ -945,7 +1037,7 @@ impl Session {
             || frames.len() != traits.len()
             || cull.run.stops().frames(stop).iter().copied().ne(frames.iter().map(|id| id.0))
             || cull.run.stops().why(stop) == lightcraft_cull::stops::Why::Bracket
-            || cull.exposure_variation(&self.catalog, stop)
+            || cull.implicit_protection(&self.catalog, stop)
             || tied.is_empty()
             || tied.iter().any(|i| *i >= frames.len())
         {
@@ -1037,7 +1129,7 @@ impl Session {
                     return None;
                 }
                 let bracket = cull.run.stops().why(stop) == lightcraft_cull::stops::Why::Bracket;
-                let variation = cull.exposure_variation(&self.catalog, stop);
+                let variation = cull.implicit_protection(&self.catalog, stop);
                 Some((stop, frames.iter().copied().map(PhotoId).collect::<Vec<_>>(), bracket, variation))
             })
             .collect::<Vec<_>>();
@@ -1106,6 +1198,7 @@ impl Session {
         let input = cull.taste_input.as_ref()?;
         let run = cull.run();
         if plan.exposure_variation
+            || plan.clock_protection.is_some()
             || run.stops().why(plan.stop as usize) == lightcraft_cull::stops::Why::Bracket
             || run.stops().frames(plan.stop as usize).iter().copied().ne(input.frames.iter().map(|id| id.0))
         {
@@ -1172,8 +1265,9 @@ impl Session {
         // never reauthorize a Board row painted under the old guard. The
         // existing partition reset keeps per-photo marks, cursor and scope,
         // retires actual Board/presentation state, and advances the ticket.
-        let reset_protection = cull.exposure_guards.get_mut().has_protection();
+        let reset_protection = cull.exposure_guards.get_mut().has_protection() || cull.clock_guards.get_mut().has_protection();
         if repartition || reset_protection {
+            cull.clock_guards.get_mut().reset_for_explicit_refresh();
             cull.set_partition(Arc::new(after), &self.catalog);
         }
         cull.stack_updates = Some((self.catalog.stops_generation(), false));
