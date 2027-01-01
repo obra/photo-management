@@ -2386,7 +2386,7 @@ fn cull_receipt_migration_and_replay_exact() {
     assert!(c.last_cull_receipt().is_some());
     j.snapshot_with_unlogged(&c, 1).unwrap();
     drop(j);
-    assert_eq!(snapshot_version(&files), 1006);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
     let (mut j, mut c, _) = Journal::open(Box::new(files.clone())).unwrap();
     assert_eq!(c.last_cull_receipt().unwrap().decision_sequence, j.seq());
     assert_eq!(c.photo(id).unwrap().flag, Flag::Pick);

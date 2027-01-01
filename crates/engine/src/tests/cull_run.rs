@@ -1970,12 +1970,15 @@ fn durable_cull_successful_close_revokes_only_this_open_ticket() {
     let info = call(&mut s, "cull.undoLastInfo", json!({}));
     assert_eq!(info["available"], true);
     let old = info["ticket"].clone();
+    assert!(s.cull_persistence_attached());
     s.close_library().unwrap();
+    assert!(!s.cull_persistence_attached());
     // close_library flushes-for-quit but deliberately still retains the
     // Session object, run, lock and numeric generation. It must not retain
     // this opening's recovery authority if the caller continues using it.
     assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["available"], false);
     assert!(s.execute("cull.undoLast", &old).is_err());
+    assert!(!s.cull_persistence_attached(), "stale ticket must not restart the flushed checkpoint writer");
     assert!(s.catalog.last_cull_receipt().is_some(), "close is not a durable receipt cancellation");
     assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
     drop(s);
@@ -1987,6 +1990,40 @@ fn durable_cull_successful_close_revokes_only_this_open_ticket() {
     assert_ne!(old["nonce"], info["ticket"]["nonce"]);
     assert!(s.execute("cull.undoLast", &old).is_err());
     call(&mut s, "cull.undoLast", info["ticket"].clone());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn durable_cull_failed_close_retains_writer_and_open_ticket() {
+    let dir = crate::tests::TestDir::new("cull-recovery-failed-close");
+    let (mut s, a, b) = durable_cull_pair(&dir);
+    call(&mut s, "cull.commit", json!({"photo":a.0}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&*dir, false).unwrap();
+    let info = call(&mut s, "cull.undoLastInfo", json!({}));
+    assert_eq!(info["available"], true);
+    let old = info["ticket"].clone();
+    assert!(s.cull_persistence_attached());
+    // A blocked ancillary directory makes the close's checkpoint flush fail.
+    // The successful-close retirement must not run in that case.
+    let runs = dir.join("cull-runs");
+    let held = dir.join("held-cull-runs");
+    std::fs::rename(&runs, &held).unwrap();
+    std::fs::write(&runs, b"blocked").unwrap();
+    assert!(s.close_library().is_err());
+    assert!(s.cull_persistence_attached());
+    assert!(s.catalog.last_cull_receipt().is_some());
+    assert_eq!([flag(&s, a), flag(&s, b)], [Flag::Pick, Flag::Reject]);
+    std::fs::remove_file(&runs).unwrap();
+    std::fs::rename(&held, &runs).unwrap();
+    s.flush_cull().unwrap();
+    assert_eq!(call(&mut s, "cull.undoLastInfo", json!({}))["ticket"], old);
+    call(&mut s, "cull.undoLast", old);
     assert_eq!([flag(&s, a), flag(&s, b)], [Flag::None, Flag::None]);
     s.close_library().unwrap();
 }

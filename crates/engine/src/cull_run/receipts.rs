@@ -213,7 +213,19 @@ impl Session {
         if let Some(run) = &mut self.cull_run {
             run.recovery_open = false;
             run.receipt_nonce = None;
+            // A successful close already flushed the checkpoint. Retire
+            // the writer too: a rejected stale ticket must not queue a
+            // detached rewrite that races a new opening of this library.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                run.writer = None;
+            }
         }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn cull_persistence_attached(&self) -> bool {
+        self.cull_run.as_ref().is_some_and(|run| run.writer.is_some())
     }
 
     /// Exact eligible stage/compare action, never board/multirow or learned

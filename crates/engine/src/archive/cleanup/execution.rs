@@ -806,6 +806,10 @@ mod tests {
     use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
 
     fn fixture() -> (crate::trash::Scratch, Session, PathBuf) {
+        fixture_with_pair(false)
+    }
+
+    fn fixture_with_pair(paired: bool) -> (crate::trash::Scratch, Session, PathBuf) {
         let tmp = crate::trash::Scratch::claim("archive-cleanup");
         let root = std::fs::canonicalize(&tmp.0).unwrap().join("library");
         let mut s = Session::new().with_fs();
@@ -821,7 +825,29 @@ mod tests {
         // This test-only fixture directly seeds a publication observation for the
         // descriptor/receipt tests. Production imports must use the CopyOutput's stamp.
         p.managed_copy = Some(Box::new(observe_copy_publication(&s, path.to_str().unwrap()).expect("qualified test fixture")));
-        s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let op = if paired {
+            // Descriptor tests author publication observations rather than decode
+            // these disposable bytes. Author the *pair* evidence too: both records
+            // must have the same recorded camera/time/shape and reciprocal exact
+            // destination authority, not merely matching managed filenames.
+            let raw_path = path.with_extension("dng");
+            std::fs::write(&raw_path, b"synthetic raw").unwrap();
+            let mut raw = fixture_photo(&s, 2, &raw_path, "DNG", Flag::Reject);
+            assert!(raw.managed_copy.is_some());
+            for photo in [&mut p, &mut raw] {
+                photo.captured = Some("2026-05-01T10:00:00".into());
+                photo.capture_provenance = lightcraft_catalog::CaptureProvenance::RecordedMetadata;
+                photo.meta.camera = "Fixture camera".into();
+            }
+            p.transfer_exposure =
+                Some(Box::new(lightcraft_catalog::TransferExposure { path: path.to_string_lossy().into_owned(), peer: Some(raw.id) }));
+            raw.transfer_exposure =
+                Some(Box::new(lightcraft_catalog::TransferExposure { path: raw_path.to_string_lossy().into_owned(), peer: Some(p.id) }));
+            Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(p) }, Op::AddPhoto { photo: Box::new(raw) }] }
+        } else {
+            Op::AddPhoto { photo: Box::new(p) }
+        };
+        s.commit("fixture", op).unwrap();
         s.persist_if_dirty();
         s.flush_log().unwrap();
         (tmp, s, path)
@@ -831,7 +857,7 @@ mod tests {
         prepare(s, preview["plan"].as_str().unwrap()).unwrap()["plan"].as_str().unwrap().to_owned()
     }
 
-    fn add(s: &mut Session, id: u64, path: &Path, format: &str, flag: Flag) {
+    fn fixture_photo(s: &Session, id: u64, path: &Path, format: &str, flag: Flag) -> Photo {
         let m = std::fs::metadata(path).unwrap();
         let mut p = Photo::new(
             PhotoId(id),
@@ -850,6 +876,11 @@ mod tests {
         p.modified = i64::try_from(m.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()).ok();
         // For regular managed fixture paths only; an alias remains unqualified.
         p.managed_copy = observe_copy_publication(s, path.to_str().unwrap()).ok().map(Box::new);
+        p
+    }
+
+    fn add(s: &mut Session, id: u64, path: &Path, format: &str, flag: Flag) {
+        let p = fixture_photo(s, id, path, format, flag);
         s.commit("fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s.persist_if_dirty();
         s.flush_log().unwrap();
@@ -1087,10 +1118,8 @@ mod tests {
 
     #[test]
     fn plan_refuses_changed_reject_and_unselected_companion() {
-        let (_tmp, mut s, path) = fixture();
+        let (_tmp, mut s, path) = fixture_with_pair(true);
         let raw = path.with_extension("dng");
-        std::fs::write(&raw, b"synthetic raw").unwrap();
-        add(&mut s, 2, &raw, "DNG", Flag::Reject);
         s.commit("pairs", Op::SetLibrarySettings { settings: lightcraft_catalog::LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
         s.persist_if_dirty();
         s.flush_log().unwrap();
@@ -1104,6 +1133,22 @@ mod tests {
         assert!(execute(&mut s, &key).is_err());
         assert!(path.exists());
         assert!(raw.exists());
+    }
+
+    #[test]
+    fn unproven_legacy_managed_files_stay_unpaired() {
+        let (_tmp, mut s, path) = fixture();
+        let raw = path.with_extension("dng");
+        std::fs::write(&raw, b"synthetic raw").unwrap();
+        add(&mut s, 2, &raw, "DNG", Flag::Reject);
+        s.commit("pairs", Op::SetLibrarySettings { settings: lightcraft_catalog::LibrarySettings { pairs: true, ..Default::default() } }).unwrap();
+        for id in [PhotoId(1), PhotoId(2)] {
+            let photo = s.catalog.photo(id).unwrap();
+            assert!(photo.managed_copy.is_some());
+            assert!(photo.transfer_exposure.is_none());
+        }
+        assert_eq!(s.catalog.companion_of(PhotoId(1)), None);
+        assert!(s.catalog.companions(PhotoId(2)).is_empty());
     }
 
     #[test]

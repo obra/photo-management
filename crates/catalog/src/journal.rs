@@ -192,7 +192,10 @@ pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 // Durable intent to mend, spanning the repaired snapshot publication and replay.
 const TRANSFER_RECOVERY_FENCE: &str = "catalog.transfer-exposure-recovery-v1007";
-const TRANSFER_RECOVERY_MARKER: &[u8] = b"teststrip transfer-exposure recovery v1007\n";
+// The marker is its format-specific reserved name. Empty content means an
+// interrupted exclusive create can only leave the recognized sentinel, not
+// an unrecognizable prefix. Nonempty or non-regular entries still refuse.
+const TRANSFER_RECOVERY_MARKER: &[u8] = b"";
 pub(crate) const FORMAT: &str = "lightcraft-catalog";
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
@@ -1392,19 +1395,21 @@ impl Journal {
         existing_only: bool,
     ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport { lost, ..Default::default() };
-        let mut transfer_recovery = transfer_recovery_pending(store.as_mut())?;
+        let transfer_recovery = transfer_recovery_pending(store.as_mut())?;
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
-        if transfer_recovery && report.created {
-            return Err(CatalogError::Corrupt("Transfer exposure recovery has no catalog to recover".into()));
-        }
         if existing_only && report.created {
             return Err(CatalogError::Invalid("The remembered catalog is no longer present; no new library was created.".into()));
         }
         report.kept_files = store.keeps_replaced_formats();
         let has_snapshot = snap.is_some();
         let (mut catalog, snapshot_version, mut j) = Self::at_snapshot(store, snap, log.as_deref(), progress, &mut report)?;
+        // at_snapshot first refuses a lost snapshot with retained points as
+        // damaged, rather than confusing interrupted mend with an orphan fence.
+        if transfer_recovery && report.created {
+            return Err(CatalogError::Corrupt("Transfer exposure recovery has no catalog to recover".into()));
+        }
         // A damaged replay can remove every positive reference in memory while
         // the older durable snapshot still has one. Remember whether it could
         // revive before any truncation or replacement of the log.
@@ -1519,31 +1524,14 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
-        // A gap, failed replay or lost snapshot segment may have concealed a revocation.
-        // Retire only positive claims (retaining the no-heuristic marker). Do this AFTER
-        // replay so later surviving AddPhoto records cannot bring that authority back.
-        let sound_transfer_history = !transfer_recovery
-            && report.lost.is_empty()
-            && report.failed == 0
-            && report.torn_fragments == 0
-            && damaged_at.is_none()
-            && good_end == log.len();
-        let retired_transfer = catalog.retire_invalid_transfer_pairs(sound_transfer_history);
-        // Before truncating damaged bytes or replacing the log/snapshot, make
-        // the conservative downgrade itself recoverable across a process or
-        // directory-sync failure. Ordinary clean opens need no extra writes.
-        if transfer_recovery || retired_transfer != 0 || (!sound_transfer_history && snapshot_had_transfer_authority) {
-            ensure_transfer_recovery(j.store.as_mut())?;
-            transfer_recovery = true;
-        }
-        if retired_transfer != 0 {
-            report.repaired.push(format!("{retired_transfer} transfer exposure claims retired"));
-            // Keep the damaged bytes until the downgrade is durable, rather than truncating
-            // the only evidence of the recovery before publishing the safe snapshot.
-            if good_end < log.len() {
-                damaged_at = Some(damaged_at.unwrap_or(good_end));
-            }
-        }
+        let (transfer_recovery, retired_transfer) = j.retire_replayed_transfer_authority(
+            &mut catalog,
+            &mut report,
+            transfer_recovery,
+            snapshot_had_transfer_authority,
+            &mut damaged_at,
+            (good_end, log.len()),
+        )?;
 
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
@@ -1626,27 +1614,70 @@ impl Journal {
                 j.behind_at = (j.seq, j.log_bytes);
             }
         }
-        // With no damaged tail, a failed replay, a resumed mend, or invalid reciprocal
-        // proof still needs a durable downgrade before the library can accept new edits.
-        if (retired_transfer != 0 || transfer_recovery) && report.damaged.is_none() && report.upgraded_from.is_none() {
-            j.snapshot(&catalog)?;
-        }
-        if transfer_recovery {
-            // Store::write_atomic may only best-effort sync the directory on
-            // native filesystems. Do not remove the fence until the recovery's
-            // snapshot and log namespace are confirmed durable.
-            j.store.sync().map_err(io)?;
-            if !transfer_recovery_pending(j.store.as_mut())? {
-                return Err(CatalogError::Corrupt("Transfer exposure recovery marker disappeared".into()));
-            }
-            j.store.remove(TRANSFER_RECOVERY_FENCE).map_err(io)?;
-            j.store.sync().map_err(io)?;
-        }
+        j.finish_transfer_recovery(&catalog, &report, transfer_recovery, retired_transfer)?;
         if let Some(saved) = &j.saved {
             j.changed = saved.changed(&catalog);
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
+    }
+
+    fn retire_replayed_transfer_authority(
+        &mut self,
+        catalog: &mut Catalog,
+        report: &mut LoadReport,
+        mut transfer_recovery: bool,
+        snapshot_had_transfer_authority: bool,
+        damaged_at: &mut Option<usize>,
+        bounds: (usize, usize),
+    ) -> Result<(bool, usize)> {
+        let (good_end, log_len) = bounds;
+        // A gap, failed replay or lost snapshot segment may have concealed a revocation.
+        // Retire only positive claims (retaining the no-heuristic marker). Do this AFTER
+        // replay so later surviving AddPhoto records cannot bring that authority back.
+        let sound_transfer_history = !transfer_recovery
+            && report.lost.is_empty()
+            && report.failed == 0
+            && report.torn_fragments == 0
+            && damaged_at.is_none()
+            && good_end == log_len;
+        let retired_transfer = catalog.retire_invalid_transfer_pairs(sound_transfer_history);
+        // Before truncating damaged bytes or replacing the log/snapshot, make
+        // the conservative downgrade itself recoverable across a process or
+        // directory-sync failure. Ordinary clean opens need no extra writes.
+        if transfer_recovery || retired_transfer != 0 || (!sound_transfer_history && snapshot_had_transfer_authority) {
+            ensure_transfer_recovery(self.store.as_mut())?;
+            transfer_recovery = true;
+        }
+        if retired_transfer != 0 {
+            report.repaired.push(format!("{retired_transfer} transfer exposure claims retired"));
+            // Keep the damaged bytes until the downgrade is durable, rather than truncating
+            // the only evidence of the recovery before publishing the safe snapshot.
+            if good_end < log_len {
+                *damaged_at = Some(damaged_at.unwrap_or(good_end));
+            }
+        }
+        Ok((transfer_recovery, retired_transfer))
+    }
+
+    fn finish_transfer_recovery(&mut self, catalog: &Catalog, report: &LoadReport, transfer_recovery: bool, retired_transfer: usize) -> Result<()> {
+        // With no damaged tail, a failed replay, a resumed mend, or invalid reciprocal
+        // proof still needs a durable downgrade before the library can accept new edits.
+        if (retired_transfer != 0 || transfer_recovery) && report.damaged.is_none() && report.upgraded_from.is_none() {
+            self.snapshot(catalog)?;
+        }
+        if transfer_recovery {
+            // Store::write_atomic may only best-effort sync the directory on
+            // native filesystems. Do not remove the fence until the recovery's
+            // snapshot and log namespace are confirmed durable.
+            self.store.sync().map_err(io)?;
+            if !transfer_recovery_pending(self.store.as_mut())? {
+                return Err(CatalogError::Corrupt("Transfer exposure recovery marker disappeared".into()));
+            }
+            self.store.remove(TRANSFER_RECOVERY_FENCE).map_err(io)?;
+            self.store.sync().map_err(io)?;
+        }
+        Ok(())
     }
 
     /// The state `snap`, the bytes of `catalog.snap`, holds, with its format: what the log is replayed on.
@@ -2639,23 +2670,35 @@ mod transfer_recovery_tests {
         assert!(matches!(Journal::open(Box::new(mem)), Err(CatalogError::Corrupt(_))));
     }
 
-    // Refuse the repaired snapshot after the recovery fence has been created.
-    // The original log must remain recoverable without trusting the old pair.
-    struct RefuseSnapshot(MemStore);
+    // Fail either before the recovery marker's create is acknowledged or
+    // before the repaired snapshot. The old pair must not regain authority.
+    #[derive(Clone, Copy)]
+    enum RecoveryFailure {
+        FenceAck,
+        Snapshot,
+    }
 
-    impl Store for RefuseSnapshot {
+    struct RefuseRecoveryWrite(MemStore, RecoveryFailure);
+
+    impl Store for RefuseRecoveryWrite {
         fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
             self.0.read(name)
         }
 
         fn write_atomic(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-            if name == SNAPSHOT {
+            if name == SNAPSHOT && matches!(self.1, RecoveryFailure::Snapshot) {
                 return Err(std::io::Error::other("authored failure before recovery snapshot"));
             }
             self.0.write_atomic(name, bytes)
         }
 
         fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+            if name == TRANSFER_RECOVERY_FENCE && matches!(self.1, RecoveryFailure::FenceAck) {
+                // A drive can leave a named empty file before any content or
+                // acknowledgement makes it back to the caller.
+                self.0.write_new_with(name, &mut |_| Ok(()))?;
+                return Err(std::io::Error::other("authored failure after creating the empty recovery marker"));
+            }
             self.0.write_new_with(name, fill)
         }
 
@@ -2681,8 +2724,24 @@ mod transfer_recovery_tests {
         let mem = MemStore::default();
         seed(&mem, VERSION, &pair());
         mem.set(LOG, b"torn transfer recovery".to_vec());
-        assert!(Journal::open(Box::new(RefuseSnapshot(mem.clone()))).is_err());
+        assert!(Journal::open(Box::new(RefuseRecoveryWrite(mem.clone(), RecoveryFailure::Snapshot))).is_err());
         assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(TRANSFER_RECOVERY_MARKER));
+        assert!(mem.get(LOG).is_some());
+        let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
+        assert_claims(&catalog, false);
+        assert!(mem.get(TRANSFER_RECOVERY_FENCE).is_none());
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(mem)).unwrap();
+        assert_claims(&catalog, false);
+    }
+
+    #[test]
+    fn interrupted_marker_create_is_recognized_and_downgrade_recovers() {
+        let mem = MemStore::default();
+        seed(&mem, VERSION, &pair());
+        mem.set(LOG, b"torn transfer recovery".to_vec());
+        assert!(Journal::open(Box::new(RefuseRecoveryWrite(mem.clone(), RecoveryFailure::FenceAck))).is_err());
+        assert_eq!(mem.get(TRANSFER_RECOVERY_FENCE).as_deref(), Some(b"".as_slice()));
         assert!(mem.get(LOG).is_some());
         let (journal, catalog, _) = Journal::open(Box::new(mem.clone())).unwrap();
         assert_claims(&catalog, false);
