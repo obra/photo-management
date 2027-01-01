@@ -19,12 +19,19 @@ pub(crate) struct State {
     history: Vec<Value>,
     history_loaded: bool,
     receipt: Option<Value>,
+    /// Reveal only the next completed, explicitly selected saved receipt.
+    receipt_reveal: Option<u32>,
     message: Option<String>,
     legacy: Option<Legacy>,
     #[cfg(not(target_arch = "wasm32"))]
     legacy_job: Option<LegacyJob>,
     #[cfg(not(target_arch = "wasm32"))]
-    history_job: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
+    history_job: Option<HistoryJob>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct HistoryJob {
+    rx: std::sync::mpsc::Receiver<Result<Value, String>>,
+    reveal: Option<u32>,
 }
 #[derive(Clone)]
 struct Legacy {
@@ -48,6 +55,20 @@ impl Drop for LegacyJob {
     }
 }
 impl State {
+    fn cancel_receipt_reveal(&mut self) {
+        self.receipt_reveal = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(job) = &mut self.history_job {
+            job.reveal = None;
+        }
+    }
+
+    fn consume_receipt_reveal(&mut self, ctx: &egui::Context, consumed: bool) {
+        if consumed && !ctx.will_discard() {
+            self.receipt_reveal = None;
+        }
+    }
+
     pub(crate) fn legacy_running(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -87,7 +108,7 @@ pub(crate) fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         sync_generation(app);
         app.import_shell.open = true;
         app.import_shell.explicit_in_cull = app.ui.view == crate::state::ViewMode::Cull;
-        refresh_history(app, None);
+        refresh_history(app, None, false);
         return Some(Ok(json!({"open":true})));
     }
     sync_generation(app);
@@ -174,7 +195,7 @@ fn start_legacy(_: &mut LightcraftApp, _: String, _: bool, _: Option<Value>) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_history(app: &mut LightcraftApp, id: Option<u32>) {
+fn refresh_history(app: &mut LightcraftApp, id: Option<u32>, reveal: bool) {
     if app.import_shell.history_job.is_some() {
         return;
     }
@@ -202,10 +223,10 @@ fn refresh_history(app: &mut LightcraftApp, id: Option<u32>) {
         error(app, e.to_string());
         return;
     }
-    app.import_shell.history_job = Some(rx);
+    app.import_shell.history_job = Some(HistoryJob { rx, reveal: id.filter(|_| reveal) });
 }
 #[cfg(target_arch = "wasm32")]
-fn refresh_history(_: &mut LightcraftApp, _: Option<u32>) {}
+fn refresh_history(_: &mut LightcraftApp, _: Option<u32>, _: bool) {}
 
 fn sync_generation(app: &mut LightcraftApp) {
     let generation = app.session.library_generation();
@@ -249,7 +270,7 @@ pub(crate) fn observe(app: &mut LightcraftApp, ctx: &egui::Context, state: Value
         if app.import_shell.last_notified.as_ref() != Some(&key) {
             app.import_shell.last_notified = Some(key);
             if app.import_shell.history_loaded {
-                refresh_history(app, None);
+                refresh_history(app, None, false);
             }
             let mut message = tr_format!(
                 "Import {status}: {added} added, {refused} refused",
@@ -310,15 +331,16 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => error(app, "Catalog preview stopped unexpectedly".into()),
         }
     }
-    if let Some(rx) = app.import_shell.history_job.take() {
-        match rx.try_recv() {
+    if let Some(job) = app.import_shell.history_job.take() {
+        match job.rx.try_recv() {
             Ok(Ok(v)) => {
                 if let Some(s) = v["sessions"].as_array() {
                     app.import_shell.history = s.clone();
                     app.import_shell.history_loaded = true;
                 }
-                if v.get("receipt").is_some() {
-                    app.import_shell.receipt = Some(v["receipt"].clone());
+                if let Some(receipt) = v.get("receipt") {
+                    app.import_shell.receipt_reveal = job.reveal.filter(|id| receipt["id"].as_u64() == Some(u64::from(*id)));
+                    app.import_shell.receipt = Some(receipt.clone());
                 }
             }
             Ok(Err(e)) => {
@@ -326,7 +348,7 @@ fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 error(app, e);
             }
             Err(TryRecvError::Empty) => {
-                app.import_shell.history_job = Some(rx);
+                app.import_shell.history_job = Some(job);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             Err(TryRecvError::Disconnected) => {
@@ -367,28 +389,32 @@ fn video_scope_notice(v: &Value) -> Option<String> {
     }
 }
 
-fn summary(ui: &mut egui::Ui, v: &Value) {
-    ui.label(tr_format!(
-        "{found} found  •  {added} added  •  {here} already here  •  {refused} refused",
-        found = count(v, "found"),
-        added = count(v, "added"),
-        here = count(v, "here"),
-        refused = count(v, "refused")
-    ));
+fn summary(ui: &mut egui::Ui, v: &Value) -> egui::Rect {
+    let mut rect = ui
+        .label(tr_format!(
+            "{found} found  •  {added} added  •  {here} already here  •  {refused} refused",
+            found = count(v, "found"),
+            added = count(v, "added"),
+            here = count(v, "here"),
+            refused = count(v, "refused")
+        ))
+        .rect;
     if let Some(notice) = video_scope_notice(v) {
-        ui.label(notice);
+        rect = rect.union(ui.label(notice).rect);
     }
     if count(v, "waiting") > 0 {
-        ui.label(tr_format!("{waiting} waiting", waiting = count(v, "waiting")));
+        rect = rect.union(ui.label(tr_format!("{waiting} waiting", waiting = count(v, "waiting"))).rect);
     }
     if count(v, "unreadableFolders") > 0 {
-        ui.label(tr_format!("{n} folders could not be read", n = count(v, "unreadableFolders")));
+        rect = rect.union(ui.label(tr_format!("{n} folders could not be read", n = count(v, "unreadableFolders"))).rect);
     }
+    rect
 }
 enum Action {
     Command(&'static str, Value),
     ActiveControl(&'static str, u64),
     History(Option<u32>),
+    SavedReceipt(Option<u32>),
     Legacy(String, bool, Option<Value>),
     CancelLegacy,
 }
@@ -603,9 +629,18 @@ fn draw_legacy(ui: &mut egui::Ui, state: &State, t: &crate::theme::Tokens, actio
     }
 }
 
-fn draw_receipt(ui: &mut egui::Ui, receipt: &Value, t: &crate::theme::Tokens) {
-    ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id")));
-    summary(ui, receipt);
+fn draw_receipt(ui: &mut egui::Ui, receipt: &Value, t: &crate::theme::Tokens, reveal: bool) -> bool {
+    let heading = ui.heading(tr_format!("Receipt {id}", id = count(receipt, "id"))).rect;
+    let rect = heading.union(summary(ui, receipt));
+    // Reveal the small summary, not the potentially long list of refused paths.
+    // A visible summary does not need to move; later manual scrolling is free.
+    let consume_reveal = reveal && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    if consume_reveal {
+        let clip = ui.clip_rect();
+        if rect.min.y < clip.min.y || rect.max.y > clip.max.y {
+            ui.scroll_to_rect_animation(rect, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+        }
+    }
     for key in ["refusedFiles", "unreadable"] {
         if let Some(items) = receipt[key].as_array() {
             for item in items.iter().take(200) {
@@ -623,6 +658,7 @@ fn draw_receipt(ui: &mut egui::Ui, receipt: &Value, t: &crate::theme::Tokens) {
             }
         }
     }
+    consume_reveal
 }
 
 fn draw_history(ui: &mut egui::Ui, state: &State, action: &mut Option<Action>) {
@@ -655,7 +691,7 @@ fn draw_history(ui: &mut egui::Ui, state: &State, action: &mut Option<Action>) {
                                 *action = Some(Action::Command("ingest.retry", json!({"id":id})));
                             }
                             if button(ui, &format!("receipt:{id}"), "View receipt", "Open the saved report with refusals and reasons") {
-                                *action = Some(Action::History(u32::try_from(id).ok()));
+                                *action = Some(Action::SavedReceipt(u32::try_from(id).ok()));
                             }
                         });
                     });
@@ -680,10 +716,12 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         || crate::panels::library_problem::blocks_dialog_input(app)
         || app.ui.dialog.is_some()
     {
+        app.import_shell.cancel_receipt_reveal();
         return;
     }
     let mut action = None;
     let mut open = true;
+    let mut consumed_reveal = false;
     let state = &app.import_shell;
     let t = crate::theme::Tokens::get(ctx);
     egui::Window::new(tr("Import activity"))
@@ -729,7 +767,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Keep an explicitly opened receipt ahead of unrelated history
             // controls in the retained, possibly short activity window.
             if let Some(receipt) = &state.receipt {
-                draw_receipt(ui, receipt, &t);
+                let reveal = state.receipt_reveal.is_some_and(|id| receipt["id"].as_u64() == Some(u64::from(id)));
+                consumed_reveal = draw_receipt(ui, receipt, &t, reveal);
                 ui.separator();
             }
             draw_legacy(ui, state, &t, &mut action);
@@ -737,8 +776,10 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             draw_history(ui, state, &mut action);
         });
     app.import_shell.open = open;
+    app.import_shell.consume_receipt_reveal(ctx, consumed_reveal);
     if !open {
         app.import_shell.explicit_in_cull = false;
+        app.import_shell.cancel_receipt_reveal();
     }
     match action {
         Some(Action::Command(id, p)) if !crate::shell_nav::navigation_blocked(app, id) => match app.run(id, p) {
@@ -761,7 +802,8 @@ pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 error(app, tr("The running import changed. Review its current status before controlling it.").into());
             }
         },
-        Some(Action::History(id)) => refresh_history(app, id),
+        Some(Action::History(id)) => refresh_history(app, id, false),
+        Some(Action::SavedReceipt(id)) => refresh_history(app, id, open),
         Some(Action::Legacy(path, update, expected)) => {
             if let Err(e) = start_legacy(app, path, update, expected) {
                 error(app, e);
@@ -797,7 +839,7 @@ pub(crate) fn source_ids(app: &LightcraftApp) -> Vec<u32> {
 }
 pub(crate) fn request_source_history(app: &mut LightcraftApp) {
     if !app.import_shell.history_loaded {
-        refresh_history(app, None);
+        refresh_history(app, None, false);
     }
 }
 

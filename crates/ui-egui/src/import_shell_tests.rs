@@ -199,9 +199,12 @@ fn assert_motion_history_collapsed(h: &Headless, id: u64) {
 
 fn assert_selected_receipt_body_visible(h: &Headless, id: u64) {
     assert_motion_history_collapsed(h, id);
-    let heading = visible_receipt_text(h, &format!("Receipt {id}"), 0.0).expect("actual selected receipt heading must be visible");
-    let counts = visible_receipt_text(h, "1 found  •  1 added  •  0 already here  •  0 refused", heading.bottom() - 1.0)
-        .unwrap_or_else(|| panic!("selected receipt count body clipped at {:?}; heading {heading:?}", h.size));
+    let heading = visible_receipt_text(h, &format!("Receipt {id}"), 0.0);
+    assert!(heading.is_some(), "actual selected receipt heading must be visible");
+    let heading = heading.unwrap_or(egui::Rect::NOTHING);
+    let counts = visible_receipt_text(h, "1 found  •  1 added  •  0 already here  •  0 refused", heading.bottom() - 1.0);
+    assert!(counts.is_some(), "selected receipt count body clipped at {:?}; heading {heading:?}", h.size);
+    let counts = counts.unwrap_or(egui::Rect::NOTHING);
     assert!(
         visible_receipt_text(h, "2 videos not added; left in place by this import", counts.bottom() - 1.0).is_some(),
         "selected receipt movie scope (not the earlier Last import row) must be fully visible at {:?}",
@@ -211,7 +214,9 @@ fn assert_selected_receipt_body_visible(h: &Headless, id: u64) {
 
 fn assert_open_last_motion_summary(h: &Headless) -> (u64, Vec<ImportPhysicalMark>) {
     let last = &h.app.import_shell.state["last"];
-    let id = last["id"].as_u64().unwrap();
+    let id = last["id"].as_u64();
+    assert!(id.is_some(), "finished import must have its actual receipt id");
+    let id = id.unwrap_or_default();
     assert_eq!(last["found"], 1);
     assert_eq!(last["added"], 1);
     assert_eq!(last["refused"], 0);
@@ -233,7 +238,10 @@ fn open_last_motion_receipt(h: &mut Headless, id: u64, deadline: Duration) -> se
     assert!(h.step_until(deadline, |h| h.app.import_shell.receipt.as_ref().is_some_and(|r| r["id"].as_u64() == Some(id))
         && h.app.import_shell.history_job.is_none()));
     assert!(h.settle(deadline));
-    let receipt = h.app.import_shell.receipt.as_ref().unwrap();
+    let receipt = h.app.import_shell.receipt.as_ref();
+    assert!(receipt.is_some(), "selected receipt must remain available after settling");
+    let absent = serde_json::Value::Null;
+    let receipt = receipt.unwrap_or(&absent);
     assert_eq!(receipt["videos"], 2);
     assert_eq!(receipt["other"], 1);
     assert_eq!(receipt["refusedFiles"], json!([]));
@@ -281,5 +289,182 @@ fn selecting_motion_receipt_shows_body_in_normal_and_compact_import_activity() {
     assert_eq!(import_physical_marks(&h), before);
     for (path, size) in sizes {
         assert_eq!(path.metadata().unwrap().len(), size);
+    }
+}
+
+fn import_click(h: &mut Headless, id: &str, deadline: Duration) {
+    let reply = h.request("ui.clickWidget", json!({"id":id}), deadline);
+    assert_eq!(reply["ok"], true, "{reply}");
+}
+
+fn import_scroll(h: &mut Headless, dy: f32, deadline: Duration) {
+    let reply = h.request("ui.move", json!({"x":200.0,"y":300.0}), deadline);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let reply = h.request("ui.scroll", json!({"dy":dy,"source":"trackpad","unit":"point"}), deadline);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(h.settle(deadline));
+}
+
+fn import_hit(h: &Headless, id: &str) -> Option<egui::Rect> {
+    h.app.widget_hits.iter().find_map(|(name, hit)| (name == id && hit.enabled && hit.interact_rect.is_positive()).then_some(hit.interact_rect))
+}
+
+fn full_import_hit(h: &Headless, id: &str) -> bool {
+    let raw = h.app.widgets.iter().find_map(|(name, rect)| (name == id).then_some(*rect));
+    let clipped = import_hit(h, id);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
+    raw.is_some_and(|rect| rect.is_positive() && screen.contains_rect(rect) && clipped.is_some_and(|hit| hit.expand(0.5).contains_rect(rect)))
+}
+
+fn assert_history_receipt_summary_visible(h: &Headless, id: u64) {
+    // The saved history remains expanded. Require the exact selected heading
+    // and adjacent summary, not identical labels painted in a distant row.
+    let heading = visible_receipt_text(h, &format!("Receipt {id}"), 0.0);
+    assert!(heading.is_some(), "actual selected saved receipt heading clipped at {:?}", h.size);
+    let heading = heading.unwrap_or(egui::Rect::NOTHING);
+    let count = visible_receipt_text(h, "1 found  •  1 added  •  0 already here  •  0 refused", heading.bottom() - 1.0);
+    assert!(count.is_some_and(|rect| rect.top() - heading.bottom() <= 25.0), "adjacent selected count clipped at {:?}", h.size);
+    let count = count.unwrap_or(egui::Rect::NOTHING);
+    let scope = visible_receipt_text(h, "2 videos not added; left in place by this import", count.bottom() - 1.0);
+    assert!(scope.is_some_and(|rect| rect.top() - count.bottom() <= 25.0), "adjacent selected motion scope clipped at {:?}", h.size);
+}
+
+fn add_saved_history_folder(h: &mut Headless, files: &SyntheticLibrary, expected_count: usize, videos: u64, deadline: Duration) -> u64 {
+    let folder = files.paths().first().and_then(|p| p.parent());
+    assert!(folder.is_some());
+    let path = folder.and_then(|p| p.to_str()).unwrap_or_default();
+    assert!(!path.is_empty());
+    let result = h.app.run("file.addInPlaceFolder", json!({"path":path}));
+    assert!(result.is_ok(), "{result:?}");
+    assert!(h.step_until(deadline, |h| h.app.import_shell.state["last"]["status"] == "finished" && h.app.session.catalog.len() == expected_count));
+    assert!(h.step_until(deadline, |h| h.app.import_shell.history_job.is_none()));
+    assert!(h.settle(deadline));
+    let last = &h.app.import_shell.state["last"];
+    let id = last["id"].as_u64();
+    assert!(id.is_some());
+    assert_eq!(last["added"], 1);
+    assert_eq!(last["found"], 1);
+    assert_eq!(last["refused"], 0);
+    assert_eq!(last["videos"], videos);
+    assert_eq!(last["other"], 1);
+    id.unwrap_or_default()
+}
+
+fn assert_all_saved_history_originals(h: &Headless, before: &[ImportPhysicalMark], last: u64) {
+    assert_eq!(import_physical_marks(h), before);
+    assert_eq!(h.app.import_shell.state["last"]["id"].as_u64(), Some(last));
+    assert_eq!(h.app.import_shell.state["last"]["videos"], 0);
+}
+
+fn saved_history_fixture_sizes(libraries: &[SyntheticLibrary; 4]) -> Vec<(std::path::PathBuf, u64)> {
+    let mut file_sizes = Vec::new();
+    for (i, files) in libraries.iter().enumerate() {
+        let first = files.paths().first();
+        assert!(first.is_some());
+        let still = first.cloned().unwrap_or_default();
+        let folder = still.parent();
+        assert!(folder.is_some(), "authored fixture parent");
+        let folder = folder.unwrap_or(std::path::Path::new(""));
+        let notes = folder.join("notes.txt");
+        assert!(std::fs::write(&notes, b"other file").is_ok());
+        let mut paths = vec![still.clone(), notes];
+        if i == 0 {
+            let related = still.with_extension("MOV");
+            let unrelated = folder.join("unrelated.mov");
+            assert!(std::fs::write(&related, b"motion extension fixture").is_ok());
+            assert!(std::fs::write(&unrelated, b"unrelated motion extension fixture").is_ok());
+            paths.extend([related, unrelated]);
+        }
+        for path in paths {
+            let size = path.metadata();
+            assert!(size.is_ok());
+            file_sizes.push((path, size.map_or(0, |m| m.len())));
+        }
+    }
+    file_sizes
+}
+
+#[test]
+fn selecting_scrolled_saved_motion_receipt_reveals_once_and_preserves_manual_scroll() {
+    // Four actual imports, oldest with scope and newest without; never inject
+    // a fake receipt or an egui scroll offset. Keep all physical marks.
+    let libraries = [
+        SyntheticLibrary::with_photos("shell-saved-motion-first", 1),
+        SyntheticLibrary::with_dimensions("shell-saved-motion-second", 1, [65, 49]),
+        SyntheticLibrary::with_dimensions("shell-saved-motion-third", 1, [66, 49]),
+        SyntheticLibrary::with_dimensions("shell-saved-motion-fourth", 1, [67, 49]),
+    ];
+    let file_sizes = saved_history_fixture_sizes(&libraries);
+    let deadline = Duration::from_secs(30);
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Services::default()), [1400.0, 900.0], 1.0);
+    let opened = h.app.run("view.importActivity", json!({}));
+    assert!(opened.is_ok(), "{opened:?}");
+    assert!(h.step_until(deadline, |h| h.app.import_shell.history_loaded && h.app.import_shell.history_job.is_none()));
+    assert!(h.settle(deadline));
+    let ids = libraries
+        .iter()
+        .enumerate()
+        .map(|(i, files)| add_saved_history_folder(&mut h, files, i + 1, if i == 0 { 2 } else { 0 }, deadline))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 4);
+    assert!(ids.windows(2).all(|p| p[0] < p[1]));
+    let oldest = ids[0];
+    let latest = ids[3];
+    let before = import_physical_marks(&h);
+    assert_eq!(before.len(), 4);
+    assert!(before.iter().all(|p| (p.2, p.3, p.4, p.5) == (lightcraft_catalog::Flag::None, 0, None, false)));
+    import_click(&mut h, "importShell:history", deadline);
+    assert!(h.step_until(deadline, |h| h.app.import_shell.history_job.is_none() && h.app.import_shell.history.len() == 4));
+    assert!(h.settle(deadline));
+    let old_widget = format!("importShell:receipt:{oldest}");
+    assert!(h.app.import_shell.receipt.is_none());
+    assert!(import_hit(&h, &old_widget).is_none());
+    import_click(&mut h, "importShell:historyDisclosure", deadline);
+    assert!(h.settle(deadline));
+    let disclosure = import_hit(&h, "importShell:historyDisclosure");
+    assert!(disclosure.is_some());
+    let disclosure = disclosure.unwrap_or(egui::Rect::NOTHING);
+    let old_title = format!("Import {oldest}: finished");
+    assert!(visible_receipt_text(&h, &old_title, 0.0).is_none(), "older row must start outside the visible window");
+
+    import_scroll(&mut h, -440.0, deadline);
+    import_scroll(&mut h, -440.0, deadline);
+    let post = import_hit(&h, "importShell:historyDisclosure");
+    assert!(post.is_none_or(|rect| disclosure.top() - rect.top() >= 24.0), "actual prior scroll must move disclosure");
+    assert!(full_import_hit(&h, &old_widget), "older button not fully reachable");
+    let title = visible_receipt_text(&h, &old_title, 0.0);
+    assert!(title.is_some(), "oldest saved row must actually paint after scrolling");
+    let title = title.unwrap_or(egui::Rect::NOTHING);
+    assert!(
+        visible_receipt_text(&h, "2 videos not added; left in place by this import", title.bottom() - 1.0).is_some(),
+        "old row scope must actually paint"
+    );
+
+    import_click(&mut h, &old_widget, deadline);
+    assert!(h.step_until(deadline, |h| h.app.import_shell.receipt.as_ref().is_some_and(|r| r["id"].as_u64() == Some(oldest))
+        && h.app.import_shell.history_job.is_none()));
+    assert!(h.settle(deadline));
+    assert_history_receipt_summary_visible(&h, oldest);
+    h.size = egui::vec2(900.0, 560.0);
+    assert!(h.settle(deadline));
+    assert_history_receipt_summary_visible(&h, oldest);
+    assert_all_saved_history_originals(&h, &before, latest);
+
+    // After the reveal, real manual scrolling may leave the selected summary.
+    // Repainting and polling must not repeatedly snap back to Receipt.
+    import_scroll(&mut h, -440.0, deadline);
+    import_scroll(&mut h, -440.0, deadline);
+    let selected_title = format!("Receipt {oldest}");
+    assert!(visible_receipt_text(&h, &selected_title, 0.0).is_none(), "manual scroll must not be overridden by a persistent receipt reveal");
+    assert!(h.settle(deadline));
+    h.step();
+    assert!(visible_receipt_text(&h, &selected_title, 0.0).is_none());
+    assert!(h.app.import_shell.open, "manual scroll must leave the dialog open");
+    assert!(full_import_hit(&h, &old_widget), "older history row must be reachable after manually scrolling away");
+    assert!(visible_receipt_text(&h, &old_title, 0.0).is_some(), "older history row must actually paint after manually scrolling away");
+    assert!(h.app.import_shell.receipt.as_ref().is_some_and(|r| r["id"].as_u64() == Some(oldest)));
+    assert_all_saved_history_originals(&h, &before, latest);
+    for (path, size) in file_sizes {
+        assert_eq!(path.metadata().map(|m| m.len()).ok(), Some(size));
     }
 }
