@@ -29,6 +29,40 @@ fn positive_probe_pair(a: (&str, &ProbeInfo), b: (&str, &ProbeInfo)) -> bool {
     photo(a, 1).zip(photo(b, 2)).is_some_and(|(a, b)| lightcraft_catalog::transfer_pair_compatible(&a, &b))
 }
 
+/// Admit a pre-metadata source pair only for the bounded ordinary Copy route.
+fn admitted_transfer_candidates(
+    mode: ImportMode,
+    opts: &ImportOptions,
+    todo: &[String],
+    probed: &[Result<ProbeInfo, String>],
+    asked: &[&str],
+    found: &[Option<PathBuf>],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> HashMap<String, String> {
+    if mode == ImportMode::Copy
+        && opts.watch.is_none()
+        && !opts.convert_dng
+        && opts.rename.as_deref().is_none_or(|t| t.trim().is_empty())
+        && found.len() == asked.len()
+        && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let mut candidates = source_transfer_candidates(todo, probed);
+        // This bounded positive route admits no external sidecar association,
+        // including an associated packet that would later be unreadable.
+        // Remove both directions before the first file can be published.
+        for (path, sidecar) in asked.iter().zip(found) {
+            if sidecar.is_some()
+                && let Some(peer) = candidates.remove(*path)
+            {
+                candidates.remove(&peer);
+            }
+        }
+        candidates
+    } else {
+        HashMap::new()
+    }
+}
+
 /// For the first bounded slice, only a single raw and a single camera JPEG/HEIF in
 /// the same source directory in this batch qualify. A directory listing failure,
 /// extra candidate, or a source symlink makes the transfer unproven.
@@ -1411,25 +1445,7 @@ impl ImportJob {
         // collected and run on several threads (issue #367), then their outcomes take their places.
         let mut plan = Plan::default();
         let mut pair_names = CopyNames::default();
-        if mode == ImportMode::Copy
-            && opts.watch.is_none()
-            && !opts.convert_dng
-            && opts.rename.as_deref().is_none_or(|t| t.trim().is_empty())
-            && found.len() == asked.len()
-            && !cancel.load(Relaxed)
-        {
-            out.transfer_candidates = source_transfer_candidates(&todo, &probed);
-            // This bounded positive route admits no external sidecar association,
-            // including an associated packet that would later be unreadable.
-            // Remove both directions before the first file can be published.
-            for (path, sidecar) in asked.iter().zip(&found) {
-                if sidecar.is_some()
-                    && let Some(peer) = out.transfer_candidates.remove(*path)
-                {
-                    out.transfer_candidates.remove(&peer);
-                }
-            }
-        }
+        out.transfer_candidates = admitted_transfer_candidates(mode, &opts, &todo, &probed, &asked, &found, cancel);
         let mut found = found.into_iter();
         for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {

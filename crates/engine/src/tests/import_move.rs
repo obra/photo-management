@@ -897,6 +897,50 @@ fn flat_copy_of_unpaired_raw_never_folds_with_independently_added_foreign_jpeg()
     exercise_unpaired_copy_foreign_jpeg(true);
 }
 
+fn later_foreign_add_records(
+    s: &Session,
+    ids: [lightcraft_catalog::PhotoId; 2],
+    sizes: [u64; 2],
+    folders: [&Path; 2],
+    jpg: &Path,
+) -> [CopyPairRecord; 2] {
+    use lightcraft_catalog::{CaptureProvenance, MediaKind};
+    assert_eq!(s.catalog.len(), 2);
+    let rows: [CopyPairRecord; 2] = std::array::from_fn(|i| {
+        let p = s.catalog.photo(ids[i]).unwrap();
+        assert_eq!(p.kind, if i == 0 { MediaKind::Image } else { MediaKind::Raw });
+        assert_eq!(p.format, if i == 0 { "JPEG" } else { "DNG" });
+        assert_eq!(p.captured.as_deref(), Some(SAME_PAIR_DATE));
+        assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+        assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+        assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
+        assert_eq!(p.file_size, sizes[i]);
+        assert!(!p.deleted && p.copy_of.is_none());
+        let path = PathBuf::from(p.library_file().unwrap());
+        assert_eq!(path.parent(), Some(folders[i]));
+        assert_eq!(p.file_name, path.file_name().unwrap().to_str().unwrap());
+        let m = std::fs::symlink_metadata(&path).unwrap();
+        assert!(m.is_file());
+        assert_eq!(m.len(), p.file_size);
+        CopyPairRecord { id: p.id, path }
+    });
+    assert_eq!(rows[0].path.as_path(), jpg);
+    assert_ne!(rows[0].path, rows[1].path);
+    rows
+}
+
+fn assert_later_foreign_add_paths(folders: [&Path; 3], expected: &[(String, u64)], jpg: &Path, jpg_name: &str, sizes: [u64; 2], same_folder: bool) {
+    let [dest, source, foreign] = folders;
+    let [jpg_size, raw_size] = sizes;
+    assert_eq!(copy_pair_inventory(dest).as_slice(), expected);
+    assert_eq!(copy_pair_inventory(source), [(String::from("IMG_0001.DNG"), raw_size)]);
+    assert_eq!(std::fs::symlink_metadata(jpg).unwrap().len(), jpg_size);
+    assert!(std::fs::symlink_metadata(jpg).unwrap().is_file());
+    if !same_folder {
+        assert_eq!(copy_pair_inventory(foreign), [(jpg_name.to_owned(), jpg_size)]);
+    }
+}
+
 /// A foreign JPEG that appears only after a lone Copy cannot gain source-family
 /// identity from a previously published RAW, even with identical metadata.
 fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
@@ -994,30 +1038,7 @@ fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
     let jpg_id = single_id(&added);
     assert_ne!(jpg_id, raw_id);
     let ids = [jpg_id, raw_id];
-    let records = |s: &Session| {
-        assert_eq!(s.catalog.len(), 2);
-        let rows: [CopyPairRecord; 2] = std::array::from_fn(|i| {
-            let p = s.catalog.photo(ids[i]).unwrap();
-            assert_eq!(p.kind, if i == 0 { MediaKind::Image } else { MediaKind::Raw });
-            assert_eq!(p.format, if i == 0 { "JPEG" } else { "DNG" });
-            assert_eq!(p.captured.as_deref(), Some(SAME_PAIR_DATE));
-            assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
-            assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
-            assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
-            assert_eq!(p.file_size, [jpg_size, raw_size][i]);
-            assert!(!p.deleted && p.copy_of.is_none());
-            let path = PathBuf::from(p.library_file().unwrap());
-            assert_eq!(path.parent(), Some(if i == 0 { foreign.as_path() } else { dest.as_path() }));
-            assert_eq!(p.file_name, path.file_name().unwrap().to_str().unwrap());
-            let m = std::fs::symlink_metadata(&path).unwrap();
-            assert!(m.is_file());
-            assert_eq!(m.len(), p.file_size);
-            CopyPairRecord { id: p.id, path }
-        });
-        assert_eq!(rows[0].path, jpg);
-        assert_ne!(rows[0].path, rows[1].path);
-        rows
-    };
+    let records = |s: &Session| later_foreign_add_records(s, ids, [jpg_size, raw_size], [&foreign, &dest], &jpg);
     let account = |s: &mut Session| {
         let a = s.execute("library.account", &json!({})).unwrap();
         assert_eq!(a["originalFiles"], 2);
@@ -1044,15 +1065,7 @@ fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
     let warm = account(&mut s);
     let warm_parents = ids.map(|id| s.catalog.companion_of(id));
     let warm_members = ids.map(|id| s.catalog.companions(id).to_vec());
-    let assert_paths = || {
-        assert_eq!(copy_pair_inventory(&dest), expected);
-        assert_eq!(copy_pair_inventory(&source), [(String::from("IMG_0001.DNG"), raw_size)]);
-        assert_eq!(std::fs::symlink_metadata(&jpg).unwrap().len(), jpg_size);
-        assert!(std::fs::symlink_metadata(&jpg).unwrap().is_file());
-        if !same_folder {
-            assert_eq!(copy_pair_inventory(&foreign), [(jpg_name.clone(), jpg_size)]);
-        }
-    };
+    let assert_paths = || assert_later_foreign_add_paths([&dest, &source, &foreign], &expected, &jpg, &jpg_name, [jpg_size, raw_size], same_folder);
     assert_paths();
     s.close_library().unwrap();
     drop(s);
