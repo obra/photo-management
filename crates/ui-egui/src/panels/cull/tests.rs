@@ -1903,6 +1903,22 @@ fn split_inferred_board_membership_and_refuse_stale(h: &mut Headless, ids: &[lig
     assert!(error.contains("presentation changed") || error.contains("row has changed"), "{error}");
 }
 
+fn assert_undo_restored_protected_trio(h: &Headless, ids: &[lightcraft_catalog::PhotoId]) {
+    let cull = h.app.session.cull_run.as_ref().unwrap();
+    assert_eq!(cull.run().counts().stops, 1);
+    assert_eq!(cull.run().stops().frames(0), &[ids[0].0, ids[1].0, ids[2].0]);
+    assert_eq!(cull.run().stops().why(0), lightcraft_cull::stops::Why::Burst);
+    assert_eq!(cull.staged(), Some(ids[1].0));
+    let plan = cull.plan(&h.app.session.catalog).unwrap();
+    assert_eq!(plan.keep, ids[1].0);
+    // Structural Undo restores membership/cursor but not the old exposure
+    // guard envelope. Therefore an automatic trio must fail closed.
+    assert!(plan.exposure_variation);
+    assert!(plan.exposure_protection_uncertain);
+    assert!(plan.reject.is_empty());
+    assert_eq!(plan.left_out, vec![ids[0].0, ids[2].0]);
+}
+
 #[test]
 fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
     use lightcraft_cull::stops::Why;
@@ -1956,9 +1972,7 @@ fn inferred_board_rows_show_current_time_provenance_without_new_decisions() {
             key(&mut h, "Escape");
             assert!(h.step_until(TIMEOUT, |h| h.app.cull_view.mode == Mode::Stage));
             key(&mut h, "Backspace");
-            let cull = h.app.session.cull_run.as_ref().unwrap();
-            assert_eq!(cull.run().counts().stops, 1);
-            assert_eq!(cull.plan(&h.app.session.catalog).unwrap().reject.len(), 2);
+            assert_undo_restored_protected_trio(&h, &ids);
             assert_eq!(physical(&h), marks);
         }
     }
