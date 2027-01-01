@@ -144,6 +144,10 @@ pub struct RenderResult {
     pub slide_photo: Option<[usize; 2]>,
 }
 
+/// A rendered export resolves its box after loading the exact source it will develop.
+pub(crate) type ExportSizing<'a> =
+    dyn FnMut(&Rgb32f, &DecodedSource, &SourceInfo, &DevelopSettings, SourceLevel) -> Result<Option<(usize, usize)>, String> + 'a;
+
 impl RenderJob {
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
     pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
@@ -338,7 +342,7 @@ impl RenderJob {
     /// for it is told, instead of waiting forever on a worker that died (the pool doesn't replace
     /// it, so a few such panics used to stop every render).
     pub fn run(self) -> RenderResult {
-        self.run_checked(false, None)
+        self.run_checked(false, None, None)
     }
 
     /// [`Self::run`] for a staged export: `before_develop` runs once the source is loaded (decoded,
@@ -347,18 +351,23 @@ impl RenderJob {
     /// `false` renders on the CPU, whatever the GPU's state when the render starts. Its error is
     /// this job's failure, and so is the app closing while it ran. It does not run when the job
     /// ends before developing.
-    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<bool, String>) -> RenderResult {
-        self.run_checked(false, Some(before_develop))
+    pub(crate) fn run_staged(self, before_develop: &mut dyn FnMut() -> Result<bool, String>, sizing: Option<&mut ExportSizing<'_>>) -> RenderResult {
+        self.run_checked(false, Some(before_develop), sizing)
     }
 
     /// A preview build treats a thumbnail cache write failure as a render error.
     pub(crate) fn run_for_preview_build(self) -> RenderResult {
-        self.run_checked(true, None)
+        self.run_checked(true, None, None)
     }
 
-    fn run_checked(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_checked(
+        self,
+        require_thumbnail: bool,
+        before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>,
+        sizing: Option<&mut ExportSizing<'_>>,
+    ) -> RenderResult {
         let failed = self.failed(String::new());
-        crate::guard::catch("the render", || self.run_unguarded(require_thumbnail, before_develop))
+        crate::guard::catch("the render", || self.run_unguarded(require_thumbnail, before_develop, sizing))
             .unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
     }
 
@@ -392,9 +401,14 @@ impl RenderJob {
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self, require_thumbnail: bool, before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_unguarded(
+        self,
+        require_thumbnail: bool,
+        before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>,
+        sizing: Option<&mut ExportSizing<'_>>,
+    ) -> RenderResult {
         let slide = self.slide.clone();
-        let mut r = self.run_photo(require_thumbnail, before_develop);
+        let mut r = self.run_photo(require_thumbnail, before_develop, sizing);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
             r.slide_photo = Some([rendered.image.width, rendered.image.height]);
             rendered.image = slide.compose(&rendered.image);
@@ -433,7 +447,12 @@ impl RenderJob {
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>) -> RenderResult {
+    fn run_photo(
+        self,
+        require_thumbnail: bool,
+        mut before_develop: Option<&mut dyn FnMut() -> Result<bool, String>>,
+        sizing: Option<&mut ExportSizing<'_>>,
+    ) -> RenderResult {
         let keep_thumbnail = |cache: &PreviewCache, key, image| {
             if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
                 log::warn!("building previews: the grid thumbnail could not be kept");
@@ -556,6 +575,7 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
+                let sizing_failure = self.failed(String::new());
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
@@ -585,7 +605,20 @@ impl RenderJob {
                 // classifies hues from them. Converting from sRGB below keeps the range consistent
                 // across displays, but clips colours outside sRGB for the duration of the preview.
                 let srgb_view = self.request.overlay.works_in_srgb();
-                let request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                let mut request = if srgb_view { RenderRequest { display: None, ..self.request } } else { self.request };
+                // Export-only: the accepted, denoised/defringed source and its pinned lens are
+                // now known. Resolve the box before any output planes or GPU slot are allocated.
+                if let Some(size) = sizing {
+                    match size(src, &source, &info, &self.settings, self.level) {
+                        Ok(Some((w, h))) => {
+                            request.max_w = w;
+                            request.max_h = h;
+                            request.exact_size = true;
+                        }
+                        Ok(None) => {}
+                        Err(e) => return RenderResult { rendered: Err(e), ..sizing_failure },
+                    }
+                }
                 if let Err(e) = lightcraft_pipeline::check_brush_budget(src, &info, &self.settings, &request) {
                     return RenderResult {
                         request_id: self.request_id,

@@ -433,6 +433,22 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
     frame
 }
 
+/// Corrected cropped footprint in native (uncropped, EXIF-oriented) pixels. An export
+/// may decode a smaller source, but must size Full and Don't Enlarge against native
+/// geometry, not against that rounded buffer or an uncorrected catalog rectangle.
+/// Estimate automatic CA from the same accepted pixels as the render.
+pub fn native_export_size(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, native: (usize, usize)) -> (f64, f64) {
+    if native == (src.width, src.height) {
+        return frame_for(src, info, s, true).native_size();
+    }
+    let mut frame = geometry::Frame::with_lens(native.0, native.1, s, true, info.lens.as_ref());
+    if s.optics.remove_ca && s.section_enabled("optics") {
+        frame.add_lateral_ca(optics::estimate_lateral_ca(src));
+        frame.constrain_to_image(s.geometry.constrain_crop);
+    }
+    frame.native_size()
+}
+
 /// Intermediate results of recent renders of one view, reused by [`render_cached`].
 ///
 /// Each stage is keyed by exactly the inputs it depends on: the resampled source by the source

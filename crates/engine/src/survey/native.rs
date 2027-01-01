@@ -1794,6 +1794,11 @@ impl Session {
         Ok(self.survey_state())
     }
 
+    /// The current library's effective pause, without following a new identity or dispatching work.
+    pub(crate) fn survey_paused_for_current_library(&self) -> bool {
+        self.survey.paused && self.survey.library.as_ref().is_some_and(|library| Arc::ptr_eq(library, &self.library_identity))
+    }
+
     pub(crate) fn survey_pause(&mut self, on: bool) {
         follow(self);
         self.survey.paused = on;
