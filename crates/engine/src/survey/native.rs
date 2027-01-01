@@ -1903,6 +1903,205 @@ mod tests {
     }
     static PAUSED_STAGE_RACE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    // The current destination's Reads pause is session authority, not backup data.
+    // A fresh session must not inherit the source's or restored target's pause.
+    struct RestorePauseFixture {
+        dir: std::path::PathBuf,
+        source_photo: std::path::PathBuf,
+        target_photo: std::path::PathBuf,
+        backup: std::path::PathBuf,
+        point: String,
+    }
+
+    impl RestorePauseFixture {
+        fn new(tag: &str) -> Self {
+            let dir = crate::tests_xmp::temp_dir(tag);
+            let source_photo = dir.join("source.jpg");
+            let target_photo = dir.join("target.jpg");
+            fixture_size(&source_photo, 7, (320, 240));
+            fixture_size(&target_photo, 31, (240, 360));
+            let source_photo = std::fs::canonicalize(source_photo).unwrap();
+            let target_photo = std::fs::canonicalize(target_photo).unwrap();
+            let backup = dir.join("backup");
+            let mut source = Session::new().with_fs();
+            source.open_library(dir.join("source-library"), false).unwrap();
+            seed_restore_photo(&mut source, &source_photo, "pick", 4);
+            // A source-session pause must not become a persisted preference or authority.
+            source.execute("reads.pause", &json!({"on":true})).unwrap();
+            let receipt = source.execute("library.backupNow", &json!({"directory":backup})).unwrap();
+            assert_eq!(receipt["catalogOnly"], true);
+            assert_eq!(receipt["backup"]["photos"], 1);
+            let point = receipt["backup"]["point"].as_str().unwrap().to_owned();
+            source.close_library().unwrap();
+            Self { dir, source_photo, target_photo, backup, point }
+        }
+
+        fn target(&self) -> Session {
+            let mut s = Session::new().with_fs();
+            s.open_library(self.dir.join("target-library"), false).unwrap();
+            seed_restore_photo(&mut s, &self.target_photo, "reject", 1);
+            s
+        }
+
+        fn restore_external(&self, s: &mut Session) {
+            let receipt = s.execute("library.restoreBackup", &json!({"directory":self.backup,"point":self.point,"confirm":true})).unwrap();
+            assert_eq!(receipt["catalogOnly"], true);
+            assert_eq!(receipt["point"], self.point.as_str());
+            assert_eq!(receipt["photos"], 1);
+            assert_eq!(receipt["retiredPendingXmpFromPoint"], 0);
+            assert!(s.has_open(&self.dir.join("target-library")));
+            assert_restore_photo(s, &self.source_photo, Flag::Pick, 4);
+        }
+    }
+
+    impl Drop for RestorePauseFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn seed_restore_photo(s: &mut Session, path: &Path, flag: &str, rating: u8) {
+        s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+        let imported = s.execute("library.import", &json!({"paths":[path],"mode":"add"})).unwrap();
+        assert_eq!(imported["imported"], json!([1]));
+        assert_eq!(s.catalog.len(), 1);
+        s.execute("photo.flag", &json!({"ids":[1],"flag":flag})).unwrap();
+        s.execute("photo.rate", &json!({"ids":[1],"rating":rating})).unwrap();
+    }
+
+    fn assert_restore_photo(s: &Session, path: &Path, flag: Flag, rating: u8) {
+        assert_eq!(s.catalog.len(), 1);
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert_eq!(p.library_file(), path.to_str());
+        assert_eq!((p.flag, p.rating, p.label, p.deleted), (flag, rating, None, false));
+    }
+
+    fn assert_survey_still_paused(s: &mut Session) {
+        let state = s.execute("reads.state", &json!({})).unwrap();
+        assert_eq!(state["paused"], true, "same-session restore lost an effective pause: {state}");
+        for field in ["total", "examined", "done", "decoded", "running"] {
+            assert_eq!(state[field], 0, "unexpected ordinary survey progress: {field}: {state}");
+        }
+        assert!(s.survey.scan.is_none());
+        assert!(s.survey.flight.is_empty());
+        assert!(!s.activity.list().iter().any(|task| task.kind == "survey"));
+    }
+
+    fn assert_paused_after_restore_pump(s: &mut Session) {
+        // The first assertion is before any normal pump. Follow can open resources,
+        // and active may be true while opening; never require active=false or a
+        // particular pending queue length.
+        assert_survey_still_paused(s);
+        let started = Instant::now();
+        loop {
+            s.execute("reads.pump", &json!({"pace":"normal"})).unwrap();
+            assert_survey_still_paused(s);
+            if s.survey.resources.is_some() {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 30, "restored survey resources did not open");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Two normal owner turns after opening prove the ordinary path got a
+        // dispatch opportunity. No faux time, worker result or queue injection.
+        for _ in 0..2 {
+            s.execute("reads.pump", &json!({"pace":"normal"})).unwrap();
+            assert_survey_still_paused(s);
+        }
+        let reading = s.execute("reads.of", &json!({"id":1})).unwrap();
+        assert_eq!(reading["status"], "notAnalyzed", "{reading}");
+    }
+
+    fn explicitly_resume_restore_survey(s: &mut Session) {
+        let resumed = s.execute("reads.pause", &json!({"on":false})).unwrap();
+        assert_eq!(resumed["paused"], false);
+        let started = Instant::now();
+        loop {
+            s.execute("reads.pump", &json!({"pace":"normal"})).unwrap();
+            let state = s.execute("reads.state", &json!({})).unwrap();
+            let reading = s.execute("reads.of", &json!({"id":1})).unwrap();
+            if state["examined"].as_u64().unwrap_or(0) > 0
+                && state["decoded"].as_u64().unwrap_or(0) > 0
+                && state["done"].as_u64().unwrap_or(0) > 0
+                && reading["status"] == "measured"
+            {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 30, "explicit Resume did not read the fixture: {state}, {reading}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn external_catalog_restore_keeps_the_target_effective_survey_pause() {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = RestorePauseFixture::new("restore-external-survey-pause");
+        let mut s = fixture.target();
+        let paused = s.execute("reads.pause", &json!({"on":true})).unwrap();
+        assert_eq!(paused["paused"], true);
+        let generation = s.library_generation();
+        let old = Arc::clone(&s.survey.retired);
+        // An unconfirmed external restore refuses without adopting or resuming.
+        assert!(s.execute("library.restoreBackup", &json!({"directory":fixture.backup,"point":fixture.point})).is_err());
+        assert_eq!(s.library_generation(), generation);
+        assert_restore_photo(&s, &fixture.target_photo, Flag::Reject, 1);
+        assert_survey_still_paused(&mut s);
+        fixture.restore_external(&mut s);
+        assert_ne!(s.library_generation(), generation);
+        assert!(old.load(Ordering::Acquire));
+        // Deliberately no second reads.pause call here.
+        assert_paused_after_restore_pump(&mut s);
+        explicitly_resume_restore_survey(&mut s);
+        assert_restore_photo(&s, &fixture.source_photo, Flag::Pick, 4);
+    }
+
+    #[test]
+    fn local_catalog_point_restore_keeps_the_target_effective_survey_pause() {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = RestorePauseFixture::new("restore-local-survey-pause");
+        let mut s = fixture.target();
+        // The external restore keeps the target's preceding local point.
+        // Do this setup unpaused, without a pump that could measure either record.
+        fixture.restore_external(&mut s);
+        let points = s.execute("library.backupPoints", &json!({})).unwrap();
+        let kept = points.as_array().unwrap().iter().find(|p| p["kept"] == true).unwrap()["name"].as_str().unwrap().to_owned();
+        assert_eq!(s.execute("reads.pause", &json!({"on":true})).unwrap()["paused"], true);
+        let generation = s.library_generation();
+        let old = Arc::clone(&s.survey.retired);
+        assert!(s.execute("library.restorePoint", &json!({"point":kept})).is_err());
+        assert_eq!(s.library_generation(), generation);
+        assert_restore_photo(&s, &fixture.source_photo, Flag::Pick, 4);
+        assert_survey_still_paused(&mut s);
+        let receipt = s.execute("library.restorePoint", &json!({"point":kept,"confirm":true})).unwrap();
+        assert_eq!(receipt["photos"], 1);
+        assert_ne!(s.library_generation(), generation);
+        assert!(old.load(Ordering::Acquire));
+        assert!(s.has_open(&fixture.dir.join("target-library")));
+        assert_restore_photo(&s, &fixture.target_photo, Flag::Reject, 1);
+        assert_paused_after_restore_pump(&mut s);
+        explicitly_resume_restore_survey(&mut s);
+        assert_restore_photo(&s, &fixture.target_photo, Flag::Reject, 1);
+    }
+
+    #[test]
+    fn catalog_restore_does_not_import_source_pause_or_persist_session_pause() {
+        let _guard = PAUSED_STAGE_RACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = RestorePauseFixture::new("restore-survey-pause-scope-controls");
+        let mut s = fixture.target();
+        assert_eq!(s.execute("reads.state", &json!({})).unwrap()["paused"], false);
+        // Backup source was paused; current target wasn't. Don't adopt source pause.
+        fixture.restore_external(&mut s);
+        assert_eq!(s.execute("reads.state", &json!({})).unwrap()["paused"], false);
+        assert_eq!(s.execute("reads.pause", &json!({"on":true})).unwrap()["paused"], true);
+        s.close_library().unwrap();
+        drop(s);
+        let mut cold = Session::new().with_fs();
+        cold.open_library(fixture.dir.join("target-library"), false).unwrap();
+        // A new process/session remains outside the scoped restore behavior.
+        assert_eq!(cold.execute("reads.state", &json!({})).unwrap()["paused"], false);
+        assert_restore_photo(&cold, &fixture.source_photo, Flag::Pick, 4);
+    }
+
     fn assert_isolated_stage(s: &mut Session, ids: &[PhotoId]) -> Result<(), String> {
         let state = s.execute("reads.state", &json!({})).map_err(|e| e.to_string())?;
         assert_eq!(state["paused"], true, "{state}");
