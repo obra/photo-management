@@ -8123,6 +8123,123 @@ fn copy_dng_output_names(destination: &Path) -> Vec<std::ffi::OsString> {
     files
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn independent_photo_cannot_relink_to_anothers_path_but_shared_master_can() {
+    let dir = super::TestDir::new("physical-owner-relink");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let alternate = dir.join("alternate.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&alternate, 30);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id":copy.0,"path":alternate})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), alternate.to_str());
+    s.execute("photo.relink", &json!({"id":copy.0,"path":a})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), b.to_str());
+
+    let refused = s.execute("photo.relink", &json!({"id":copy.0,"path":b}));
+    let path_after = s.catalog.photo(copy).unwrap().library_file().unwrap().to_owned();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), b.to_str());
+    assert!(a.is_file() && b.is_file() && alternate.is_file());
+    assert!(refused.is_err() && Some(path_after.as_str()) == a.to_str(), "unrelated virtual relink: {refused:?}; path {path_after}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_independent_same_path_can_relink_to_an_unclaimed_repair_but_not_reaffirm_alias() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = super::TestDir::new("physical-owner-relink-legacy-repair");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let repair = dir.join("repair.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&repair, 40);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+
+    // Seed an old ambiguous record exactly as a legacy catalog could have
+    // retained it; do not tell the code which independent original is right.
+    s.catalog
+        .apply(Op::Relink {
+            id: other,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+
+    let refused = s.execute("photo.relink", &json!({"id":other.0,"path":a}));
+    let after_reaffirm = s.catalog.photo(other).unwrap().library_file().unwrap().to_owned();
+    // Observe a real constructive repair even when old code accepted the
+    // reaffirmation above: the desired refusal is asserted only afterward.
+    s.execute("photo.relink", &json!({"id":other.0,"path":repair})).unwrap();
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), repair.to_str());
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+    assert!(a.is_file() && b.is_file() && repair.is_file());
+    assert!(refused.is_err() && Some(after_reaffirm.as_str()) == a.to_str(), "legacy alias reaffirmation: {refused:?}; path {after_reaffirm}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_independent_same_path_refuses_physical_rename_before_moving() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = super::TestDir::new("physical-owner-rename");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.catalog
+        .apply(Op::Relink {
+            id: other,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), a.to_str());
+    let plans = s.plan_rename(&[original], "renamed", 1);
+    let plan = plans.iter().find(|p| p.from_path.as_deref() == a.to_str() && p.to_path != p.from_path).expect("real physical rename plan");
+    let target = Path::new(plan.to_path.as_deref().unwrap());
+    assert!(!target.exists());
+    let refused = s.apply_rename(&plans);
+    let original_path = s.catalog.photo(original).unwrap().library_file().unwrap();
+    let other_path = s.catalog.photo(other).unwrap().library_file().unwrap();
+    assert!(b.is_file(), "unrelated authored fixture remains");
+    assert!(
+        refused.is_err() && a.is_file() && !target.exists() && Some(original_path) == a.to_str() && Some(other_path) == a.to_str(),
+        "ambiguous rename: {refused:?}; selected path {original_path}, other path {other_path}, old exists {}, target exists {}",
+        a.is_file(),
+        target.exists()
+    );
+}
+
 #[test]
 fn relink_updates_source_classification_and_keeps_offline_undo_redo() {
     use crate::media::SourceLevel;
