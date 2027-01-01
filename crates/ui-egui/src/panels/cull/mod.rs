@@ -2483,12 +2483,6 @@ fn current_stop_control(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, wide
     }
 }
 
-fn key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, primary: bool) {
-    let label = keyed(app, text, id);
-    if control(ui, id.trim_start_matches("cullView."), &label, text, primary) {
-        let _ = keys::run(app, id);
-    }
-}
 fn can_split_before_frame(s: &Snapshot) -> bool {
     // The inferred temporal group is an editable review stop, not a
     // shutter event. Only offer a boundary after an earlier shown frame.
@@ -2691,6 +2685,64 @@ fn solitary_status(ui: &mut Ui, frame: &Frame) {
     crate::widgets::screen_reader_name(ui.ctx(), response.id, &spoken);
 }
 
+// Resolve the same Button styles that the real UI paints. Reserve the
+// maximum across interaction states so overflow never moves merely on hover.
+fn dock_button_styles(ui: &Ui, framed: bool) -> [egui::widget_style::AtomLayoutStyle; 4] {
+    use egui::class::HasClasses as _;
+    use egui::widget_style::{ButtonStyle, StyleArgs, WidgetState};
+
+    let mut button = egui::Button::new("");
+    if framed {
+        // fill/stroke in named_control_size both force the frame class.
+        button = button.frame(true);
+    }
+    // Query the provider directly: no sizing widgets, phantom hit IDs or
+    // previous-frame response dependency.
+    [WidgetState::Inactive, WidgetState::Hovered, WidgetState::Active, WidgetState::Noninteractive].map(|state| {
+        let ButtonStyle { atom_layout } =
+            ui.ctx().get_widget_style(&StyleArgs { classes: button.classes(), state, stack: ui.stack(), style: ui.style(), ctx: ui.ctx() });
+        atom_layout
+    })
+}
+
+// Measure the same one-text-atom button, including its resolved frame
+// margins and explicit stroke override rather than guessing from characters.
+fn dock_button_width(ui: &Ui, styles: &[egui::widget_style::AtomLayoutStyle], text: &str, min_width: f32, stroke_width: Option<f32>) -> f32 {
+    let words = if stroke_width.is_some() { egui::WidgetText::from(RichText::new(text).size(13.0).strong()) } else { egui::WidgetText::from(text) };
+    let mut width = min_width;
+    for atom_layout in styles {
+        let frame = if let Some(stroke) = stroke_width {
+            atom_layout.frame.stroke(egui::Stroke::new(stroke, egui::Color32::TRANSPARENT))
+        } else {
+            atom_layout.frame
+        };
+        let galley = words.clone().into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, atom_layout.text_style.font_id.clone());
+        width = width.max(atom_layout.min_size.x).max(galley.size().x + frame.total_margin().sum().x);
+    }
+    // Budget conservatively for subpixel allocation rounding.
+    width.ceil()
+}
+
+fn dock_separator_width(ui: &Ui) -> f32 {
+    use egui::widget_style::{SeparatorStyle, StyleArgs, WidgetState};
+    let SeparatorStyle { spacing, .. } = ui.ctx().get_widget_style(&StyleArgs {
+        classes: &egui::class::Classes::default(),
+        state: WidgetState::Noninteractive,
+        stack: ui.stack(),
+        style: ui.style(),
+        ctx: ui.ctx(),
+    });
+    spacing.ceil()
+}
+
+fn dock_key_control(app: &mut LightcraftApp, ui: &mut Ui, id: &str, text: &str, label: &str, compact: bool) {
+    let full = compact.then(|| keyed(app, text, id));
+    let tip = full.as_deref().unwrap_or(text);
+    if named_control(ui, id.trim_start_matches("cullView."), label, tip, false, full.as_deref()) {
+        let _ = keys::run(app, id);
+    }
+}
+
 fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLayout) {
     let notice = &dock.notice;
     let companion = dock.companion_fold.as_ref();
@@ -2708,10 +2760,72 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLa
         companion_line(app, ui, s);
     }
     ui.horizontal(|ui| {
-        let (label, name) = keep_words(app, s);
+        let (mut label, name) = keep_words(app, s);
         // A blocked gesture remains an enabled refusal, but it is not a
         // positive decision. Keep its existing dock footprint and real hit.
         let blocked = requires_original_choice(app, s.target.photo);
+        let mut skip = keyed(app, "Skip", "cullView.skip");
+        let mut undo = keyed(app, "Undo", "cullView.undo");
+        let reads = keyed(app, "Reads", "cullView.reads");
+        let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
+        let direct = [
+            ("cullView.pick", "Pick"),
+            ("cullView.reject", "Reject"),
+            ("cullView.clear", "Clear"),
+            ("cullView.compare", "Compare"),
+            ("cullView.zoom", zoom),
+        ];
+        let direct_labels = direct.map(|(id, text)| keyed(app, text, id));
+        let gap = ui.spacing().item_spacing.x;
+        let available = ui.available_width();
+        let named_styles = dock_button_styles(ui, true);
+        let more_width = dock_button_width(ui, &dock_button_styles(ui, false), tr("More"), 0.0, None);
+        let named_width = |text: &str| dock_button_width(ui, &named_styles, text, 36.0, Some(1.0));
+        let mandatory_width = |keep: &str, skip: &str, undo: &str| {
+            dock_button_width(ui, &named_styles, keep, 122.0, Some(if blocked { 1.0 } else { 0.0 }))
+                + named_width(skip)
+                + more_width
+                + named_width(undo)
+                + 3.0 * gap
+        };
+        let compact = mandatory_width(&label, &skip, &undo) > available;
+        if compact {
+            // Long key bindings/translated labels may need the space of the
+            // visible shortcut suffixes. Keep every decision scope word and
+            // retain the full names, tooltips and actual keyboard routes.
+            let key = shortcut(app, "cullView.start");
+            if !key.is_empty()
+                && let Some(short) = label.strip_suffix(format!("  {key}").as_str())
+            {
+                label = short.to_owned();
+            }
+            skip = tr("Skip").to_owned();
+            undo = tr("Undo").to_owned();
+        }
+        let mut spare = available - mandatory_width(&label, &skip, &undo);
+        // Prefer the single inspector toggle before the coherent group of
+        // five direct decisions/navigation controls. More already exposes
+        // every one of these routes if they cannot fit.
+        let reads_width = named_width(&reads) + gap;
+        let show_reads = (grouped || multi_compare_reads(app, s)) && reads_width <= spare;
+        if show_reads {
+            spare -= reads_width;
+        }
+        if solitary {
+            let frame = &s.frames[0];
+            let decision = tr(frame_decision(frame));
+            let words = if frame.stars == 0 { decision.to_owned() } else { format!("{decision} · {}★", frame.stars) };
+            let galley = egui::WidgetText::from(RichText::new(words).size(12.0).strong()).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+            spare -= galley.size().x.ceil() + gap;
+        }
+        let direct_width = direct_labels.iter().map(|text| named_width(text)).sum::<f32>() + dock_separator_width(ui) + 6.0 * gap;
+        let show_direct = direct_width <= spare;
+
         if ui
             .push_id(keep_widget_key(app), |ui| {
                 named_control_size(ui, "keep", &label, &name, !blocked, Some(&name), vec2(122.0, if grouped { 40.0 } else { 30.0 }))
@@ -2720,29 +2834,22 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLa
         {
             commit_return(app);
         }
-        key_control(app, ui, "cullView.skip", "Skip", false);
-        if ui.available_width() > 430.0 {
+        dock_key_control(app, ui, "cullView.skip", "Skip", &skip, compact);
+        if show_direct {
             ui.separator();
-            key_control(app, ui, "cullView.pick", "Pick", false);
-            key_control(app, ui, "cullView.reject", "Reject", false);
-            key_control(app, ui, "cullView.clear", "Clear", false);
-            key_control(app, ui, "cullView.compare", "Compare", false);
-            let zoom = if app.cull_view.zoom { "Fit" } else { "100%" };
-            key_control(app, ui, "cullView.zoom", zoom, false);
+            for ((id, text), label) in direct.into_iter().zip(&direct_labels) {
+                dock_key_control(app, ui, id, text, label, false);
+            }
         }
-        // Compare has room for the same true evidence toggle at the
-        // compact/normal desktop widths. Below that, keep the existing More
-        // route instead of squeezing out More or Undo.
-        if grouped || (multi_compare_reads(app, s) && ui.available_width() >= 200.0) {
-            let label = keyed(app, "Reads", "cullView.reads");
+        if show_reads {
             let name = format!("{} · {}", tr("Technical reads"), tr(if app.cull_view.reads { "Open" } else { "Closed" }));
-            if named_control(ui, "reads-toggle", &label, &name, false, Some(&name)) {
+            if named_control(ui, "reads-toggle", &reads, &name, false, Some(&name)) {
                 let _ = keys::run(app, "cullView.reads");
             }
         }
         actions_menu(app, ui, s);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            key_control(app, ui, "cullView.undo", "Undo", false);
+            dock_key_control(app, ui, "cullView.undo", "Undo", &undo, compact);
             if solitary {
                 solitary_status(ui, &s.frames[0]);
             }
@@ -2795,6 +2902,7 @@ fn bottom(app: &mut LightcraftApp, ui: &mut Ui, s: &Snapshot, dock: &StageDockLa
         ui.ctx().request_repaint();
     }
 }
+
 fn companion_words(ui: &Ui, mixed: bool) -> RichText {
     let t = Tokens::get(ui.ctx());
     let message = if mixed { "RAW+JPEG/HEIF · Mixed decisions" } else { "RAW+JPEG/HEIF · One exposure" };
