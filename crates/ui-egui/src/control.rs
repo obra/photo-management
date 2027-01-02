@@ -596,6 +596,43 @@ fn cancel_dialog(app: &mut LightcraftApp) -> Outcome {
     ok(Value::Null)
 }
 
+/// Render a photo, admitting any output publication before rendering or writing.
+fn render_request(app: &mut LightcraftApp, p: &Value) -> Outcome {
+    let s = |k: &str| p.get(k).and_then(Value::as_str);
+    let id = match p.get("id").filter(|v| !v.is_null()) {
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(lightcraft_catalog::PhotoId(n)),
+            None => return err("`id` must be a photo id (a whole number)"),
+        },
+        None => app.session.active(),
+    };
+    let Some(id) = id else { return err("no photo") };
+    let _publication = match s("path") {
+        Some(_) => match app.session.begin_output_publication() {
+            Ok(token) => Some(token),
+            Err(e) => return err(e),
+        },
+        None => None,
+    };
+    if let Some(Err(e)) = s("path").map(|path| app.session.check_write_target(path)) {
+        return err(e);
+    }
+    let size = p.get("size").and_then(Value::as_u64).unwrap_or(1600) as usize;
+    match app.session.render_now(id, size, size) {
+        Ok(r) => match (s("path"), app.services.png.as_ref()) {
+            (Some(path), Some(png)) => {
+                let bytes = png(&r.image);
+                match app.services.write.as_mut() {
+                    Some(w) => wrap(w(path, &bytes).map(|_| json!({"path": path, "width": r.image.width, "height": r.image.height}))),
+                    None => err("no writer"),
+                }
+            }
+            _ => ok(json!({"width": r.image.width, "height": r.image.height, "histogram": r.histogram})),
+        },
+        Err(e) => err(e),
+    }
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -850,40 +887,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             ctx.request_repaint();
             Outcome::Screenshot { target, headless: p.get("headless").and_then(Value::as_bool).unwrap_or(false) }
         }
-        "ui.render" => {
-            let id = match p.get("id").filter(|v| !v.is_null()) {
-                Some(v) => match v.as_u64() {
-                    Some(n) => Some(lightcraft_catalog::PhotoId(n)),
-                    None => return err("`id` must be a photo id (a whole number)"),
-                },
-                None => app.session.active(),
-            };
-            let Some(id) = id else { return err("no photo") };
-            let _publication = match s("path") {
-                Some(_) => match app.session.begin_output_publication() {
-                    Ok(token) => Some(token),
-                    Err(e) => return err(e),
-                },
-                None => None,
-            };
-            if let Some(Err(e)) = s("path").map(|path| app.session.check_write_target(path)) {
-                return err(e);
-            }
-            let size = p.get("size").and_then(Value::as_u64).unwrap_or(1600) as usize;
-            match app.session.render_now(id, size, size) {
-                Ok(r) => match (s("path"), app.services.png.as_ref()) {
-                    (Some(path), Some(png)) => {
-                        let bytes = png(&r.image);
-                        match app.services.write.as_mut() {
-                            Some(w) => wrap(w(path, &bytes).map(|_| json!({"path": path, "width": r.image.width, "height": r.image.height}))),
-                            None => err("no writer"),
-                        }
-                    }
-                    _ => ok(json!({"width": r.image.width, "height": r.image.height, "histogram": r.histogram})),
-                },
-                Err(e) => err(e),
-            }
-        }
+        "ui.render" => render_request(app, p),
         "app.quit" => {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ok(Value::Null)
