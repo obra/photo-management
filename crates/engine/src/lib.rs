@@ -2867,15 +2867,7 @@ impl Session {
         if let Some(folder) = entry.folder.as_ref().filter(|f| f.on_disk) {
             cmd::browse::check_folder_move_custody(self, &folder.from, &folder.to).map_err(EngineError::Other)?;
         }
-        for (id, to, _) in rename::file_sources(&entry.op) {
-            let Some(photo) = self.catalog.photo(id) else { continue };
-            if let lightcraft_catalog::Source::File { path: from } = &photo.source
-                && std::path::Path::new(from) != std::path::Path::new(&to)
-            {
-                self.check_physical_source_id(id).map_err(EngineError::Other)?;
-                self.check_physical_destination(id, std::path::Path::new(&to)).map_err(EngineError::Other)?;
-            }
-        }
+        self.check_history_file_custody(&entry.op, entry.folder.is_none() && entry.trash.is_none()).map_err(EngineError::Other)?;
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.

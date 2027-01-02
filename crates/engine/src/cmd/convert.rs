@@ -664,13 +664,39 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         },
     };
     // The edit copy becomes a library photo. Publish it durably even under Unique.
-    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
+    // A catalogued but missing path is not a free name for another edit copy.
+    let native = crate::export::Disk::native();
+    let reserved = s.original_guard();
+    let skipped_reserved = std::cell::Cell::new(false);
+    let taken = |path: &str| {
+        if (native.exists)(path) {
+            true
+        } else if reserved.check(Path::new(path)).is_err() {
+            skipped_reserved.set(true);
+            true
+        } else {
+            false
+        }
+    };
+    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), exists: &taken, ..native };
     let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
     let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
-    let r = s.execute("library.import", &json!({"paths": [out]}))?;
+    // An Edit In render is not authority to restore an independently recorded original.
+    let params = if skipped_reserved.get() { json!({"paths": [out], "onDeleted": "skip"}) } else { json!({"paths": [out]}) };
+    let r = s
+        .execute("library.import", &params)
+        .map_err(|e| if skipped_reserved.get() { bad(C, format!("Edit copy was written to {out}; {e}")) } else { e })?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
+        if skipped_reserved.get() {
+            return Err(bad(
+                C,
+                format!(
+                    "Edit copy was written to {out} but could not be added without reusing a reserved library record. The file was kept; locate the correct missing original, then import the new copy."
+                ),
+            ));
+        }
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
         // restored a trashed copy by relinking it to this very file

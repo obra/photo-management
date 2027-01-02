@@ -7561,7 +7561,8 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
         assert_eq!(inventory(), [Path::new(restored_path).file_name().unwrap()], "a pending Restore keeps only its live replacement");
         assert_eq!(std::fs::read(&padded_path).unwrap(), padded);
     }
-    // Another transfer may fill the missing name with different pixels before commit.
+    // An unrelated capture must not occupy the retained missing original's name,
+    // even when the matching Restore later supplies a different verified DNG.
     let Source::File { path: old } = s.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
     std::fs::remove_file(&old).unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -7578,7 +7579,14 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
     let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("file photo") };
     assert_ne!(path, &old, "Restore follows the matching content, not a reused name");
     assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert_ne!(std::fs::read(old).unwrap(), bytes);
+    assert!(!Path::new(&old).exists(), "the retained missing name must not be filled by an independent import");
+    let independent = PhotoId(restored.imported[0]);
+    assert_ne!(independent, id);
+    let Source::File { path: independent_path } = &s.catalog.photo(independent).unwrap().source else { panic!("file photo") };
+    assert_ne!(independent_path, &old);
+    assert_ne!(independent_path, path);
+    assert_eq!(Path::new(independent_path).extension().unwrap(), "dng");
+    assert_ne!(std::fs::read(independent_path).unwrap(), bytes);
 }
 
 /// The verification handle prevents changes that Unix has to detect at commit,
@@ -7624,7 +7632,9 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
 
         if *case != 0 {
-            // A new job sees the deleted record and verifies that its old DNG is still intact.
+            // End the previous publication owner. A new job sees the deleted record
+            // and verifies that its old DNG is still intact.
+            drop(job);
             job = ImportJob::new(&mut session, opts.clone()).unwrap();
         } else {
             // The original job must not mistake a previous batch's input alias for a catalog hash.

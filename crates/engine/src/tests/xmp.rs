@@ -2875,10 +2875,10 @@ fn external_edit_again_on_an_unchanged_copy_still_works() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
-/// restores that photo by pointing it at the file just rendered, so that file must be kept.
+/// A trashed edit copy's absent name is still reserved. Without durable edit provenance,
+/// keep the new render separately and report the path rather than restoring the record.
 #[test]
-fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_copy_uses() {
+fn external_edit_again_after_trashed_copy_keeps_output_without_restoring_record() {
     let dir = temp_dir("extedit-trashed");
     let src = dir.join("beach.png");
     write_png(&src, 9);
@@ -2887,26 +2887,25 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let orig = s.active().unwrap();
     let first = s.execute("photo.editExternal", &json!({})).unwrap();
     let copy = first["id"].as_u64().unwrap();
+    let first_path = first["path"].as_str().unwrap();
     s.execute("photo.delete", &json!({"ids": [copy]})).unwrap();
-    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    std::fs::remove_file(first_path).unwrap();
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
-    let path = again["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).exists(), "the copy handed to the editor has its file: {again}");
-    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
-    let photo = s.catalog.photo(id).expect("in the library");
-    assert!(!photo.deleted, "restored from Recently Deleted");
-    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: path.to_string() }, "and its file is there");
-    // it left the stack when it was deleted: it is stacked on the original again
-    let st = s.catalog.stack_of(id).expect("restacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    let path = dir.join("beach-Edit-2.tif");
+    let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+    assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{err}");
+    assert!(std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0));
+    assert!(!Path::new(first_path).exists());
+    let photo = s.catalog.photo(lightcraft_catalog::PhotoId(copy)).unwrap();
+    assert!(photo.deleted);
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #6158: the trashed copy's record names its file by another spelling of the path. The render lands on that file,
-/// import restores the copy without relinking it, and the render must not be removed as an orphan.
+/// A foreign record can reserve the absent render path using another spelling. A newly
+/// rendered suffix must not restore or relink that record without explicit authority.
 #[test]
-fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spelling() {
+fn external_edit_again_reserves_missing_copy_path_under_other_spellings() {
     for (name, detour) in [("dot", "."), ("dotdot", "sub/..")] {
         let dir = temp_dir(&format!("extedit-spelling-{name}"));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2917,7 +2916,6 @@ fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spellin
         let orig = s.active().unwrap();
         let first = s.execute("photo.editExternal", &json!({})).unwrap();
         let first_path = first["path"].as_str().unwrap().to_string();
-        // the copy's record is dropped (its file stays) and the file is imported again under another spelling
         s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
         let respelled = dir.join(detour).join(Path::new(&first_path).file_name().unwrap()).to_string_lossy().to_string();
         let imported = s.execute("library.import", &json!({"paths": [respelled]})).unwrap();
@@ -2927,11 +2925,13 @@ fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spellin
         s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
         std::fs::remove_file(&first_path).unwrap();
         s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-        let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
-        assert_eq!(again["id"].as_u64(), Some(copy.0), "{name}: the trashed copy is restored: {again}");
+        let path = dir.join("beach-Edit-2.tif");
+        let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{name}: {err}");
         let photo = s.catalog.photo(copy).unwrap();
-        assert!(!photo.deleted && photo.source == source, "{name}: restored under the path it had: {again}");
-        assert!(Path::new(again["path"].as_str().unwrap()).is_file(), "{name}: the copy handed to the editor has its file: {again}");
+        assert!(photo.deleted && photo.source == source, "{name}: original independent record kept");
+        assert!(!Path::new(&first_path).exists());
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2988,10 +2988,10 @@ fn external_edit_again_does_not_reuse_an_unrelated_photo_with_the_same_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review of #3628: the catalog still has the copy but its file was removed outside the app. The editor is handed a file
-/// that exists (import adds the new render as a copy), never a path to the missing one, and nothing is orphaned.
+/// If an active edit-copy record is missing, retain a newly rendered suffix but do not
+/// claim the editor can open a catalogued copy until the person's missing file is located.
 #[test]
-fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone() {
+fn external_edit_again_keeps_output_when_active_copys_file_is_missing() {
     let dir = temp_dir("extedit-gone");
     let src = dir.join("beach.png");
     write_png(&src, 9);
@@ -2999,15 +2999,64 @@ fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let orig = s.active().unwrap();
     let first = s.execute("photo.editExternal", &json!({})).unwrap();
-    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    let copy = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+    let first_path = first["path"].as_str().unwrap();
+    std::fs::remove_file(first_path).unwrap();
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
     let files = || std::fs::read_dir(&dir).unwrap().count();
     let before = files();
-    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works when the copy's file is gone");
-    let path = again["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).is_file(), "the editor gets a file that exists: {again}");
-    assert_eq!(files(), before + 1, "one new copy, nothing orphaned");
+    let path = dir.join("beach-Edit-2.tif");
+    let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+    assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{err}");
+    assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+    assert!(!Path::new(first_path).exists());
+    let photo = s.catalog.photo(copy).unwrap();
+    assert!(!photo.deleted);
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
+    assert_eq!(files(), before + 1, "one retained output, old path untouched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A different render can be added under a free suffix without resurrecting or taking the
+/// original pathname of an independent missing or trashed record.
+#[test]
+fn external_edit_distinct_render_uses_free_suffix_without_taking_reserved_path() {
+    for deleted in [false, true] {
+        let dir = temp_dir(if deleted { "extedit-reserved-trash" } else { "extedit-reserved-active" });
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap();
+        // It is now an independently imported record, not an edit-copy provenance receipt.
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let imported = s.execute("library.import", &json!({"paths": [first_path]})).unwrap();
+        let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().unwrap());
+        if deleted {
+            s.execute("photo.delete", &json!({"ids": [other.0]})).unwrap();
+        }
+        std::fs::remove_file(first_path).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+        let again = s.execute("photo.editExternal", &json!({})).unwrap();
+        let path = dir.join("beach-Edit-2.tif");
+        assert_eq!(again["path"].as_str(), path.to_str());
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+        let new = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+        assert_ne!(new, other);
+        let photo = s.catalog.photo(other).unwrap();
+        assert_eq!(photo.deleted, deleted);
+        assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
+        assert!(!Path::new(first_path).exists());
+        assert!(s.catalog.stack_of(other).is_none());
+        let stack = s.catalog.stack_of(new).expect("new output stacked");
+        assert_eq!((stack.top(), stack.photos.contains(&orig)), (new, true));
+        assert_eq!(s.active(), Some(new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Issue #920: with several photos selected, each gets its own `-Edit` copy stacked on its

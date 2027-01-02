@@ -94,6 +94,31 @@ struct AttemptedPaths {
     dirs: HashSet<PathBuf>,
 }
 
+/// A previous-copy candidate's speculative lexical claim. No bytes have been
+/// reused or published at this point. Dropping an unretained token releases
+/// only the exact file claim this token acquired; directory claims stay.
+pub(crate) struct SpeculativeClaim<'a> {
+    claims: &'a DestinationClaims,
+    key: Option<PathBuf>,
+}
+
+impl SpeculativeClaim<'_> {
+    /// The candidate passed its existing path checks and is about to be
+    /// verified as a possible previous copy. Its claim must now stay.
+    pub(crate) fn retain(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for SpeculativeClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut attempted = self.claims.attempted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            attempted.files.remove(&key);
+        }
+    }
+}
+
 impl DestinationClaims {
     pub(crate) fn new(cwd: PathBuf) -> Self {
         Self { cwd, catalog_paths: Default::default(), catalog_dirs: Default::default(), stems: Default::default(), attempted: Default::default() }
@@ -171,6 +196,16 @@ impl DestinationClaims {
     /// Called before each exclusive create or previous-copy reuse.
     pub(crate) fn claim(&self, path: &Path) -> bool {
         self.claim_group(std::iter::once(path))
+    }
+
+    /// Reserve an exact previous-copy candidate before its existing path
+    /// checks, but do not keep a claim for a candidate that was never used.
+    pub(crate) fn speculative_claim(&self, path: &Path) -> Option<SpeculativeClaim<'_>> {
+        let key = self.key(path)?;
+        if !self.claim(path) {
+            return None;
+        }
+        Some(SpeculativeClaim { claims: self, key: Some(key) })
     }
 
     /// One all-or-nothing reservation of a primary plus every sidecar. A
@@ -268,6 +303,20 @@ mod tests {
         assert!(claims.reserve_directory(&directory));
         assert!(!claims.claim(&directory));
         assert!(claims.claim(&directory.join("child.JPG")));
+        // Speculative previous-copy probes release only their own unused file
+        // claim, never another claimant or a retained/published claim.
+        let retry_dir = base.join("watch-retry");
+        let retry = retry_dir.join("arrival.png");
+        let speculative = claims.speculative_claim(&retry).unwrap();
+        assert!(claims.speculative_claim(&retry).is_none());
+        assert!(!claims.claim(&retry), "a refused speculative claim cannot release the live owner");
+        drop(speculative);
+        assert!(!claims.claim(&retry_dir), "directory reservations remain");
+        assert!(claims.claim(&retry), "an unused previous-copy claim can retry the same name");
+        let used = retry_dir.join("used.png");
+        claims.speculative_claim(&used).unwrap().retain();
+        assert!(!claims.claim(&used), "a retained claim remains permanent");
+        assert!(claims.speculative_claim(&old).is_none(), "retained originals are never speculative claims");
         let leaf = base.join("leaf.jpg");
         assert!(claims.claim(&leaf));
         assert!(!claims.directory_allowed(&leaf.join("child")));

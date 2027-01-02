@@ -1196,6 +1196,31 @@ fn check_destination_ownership(s: &Session, opts: &ImportOptions, prepared: &Pre
     ))
 }
 
+/// Reject a missing conversion result or a known ambiguous existing owner before restoring
+/// or acknowledging a duplicate. Newly allocated IDs without a catalog row are not old owners.
+fn duplicate_commit_refusal(s: &Session, opts: &ImportOptions, existing: Option<PhotoId>, reason: &str) -> Option<String> {
+    if existing.is_none() && reason == "content" && opts.convert_dng {
+        return Some("the matching conversion was not imported".into());
+    }
+    if let Some(id) = existing.filter(|id| s.catalog.photo(*id).is_some())
+        && let Err(error) = s.check_physical_source_id(id)
+    {
+        return Some(error);
+    }
+    None
+}
+
+/// Persist precisely this batch under the existing destination owner, when present.
+fn commit_batch_ops(s: &mut Session, label: &str, ops: Vec<Op>, path_lease: Option<&std::sync::Arc<ImportPathLease>>) -> crate::Result<()> {
+    if ops.is_empty() {
+        Ok(())
+    } else if let Some(lease) = path_lease {
+        s.commit_import_ops(label, Op::Batch { ops }, lease.clone())
+    } else {
+        s.commit(label, Op::Batch { ops })
+    }
+}
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
 /// [`ImportCleanup::job`] after the last batch.
 pub fn commit_batch(
@@ -1271,13 +1296,7 @@ pub fn commit_batch(
                         index.get(h).copied()
                     })
                 });
-                if existing.is_none() && reason == "content" && opts.convert_dng {
-                    report.failed.push((path, "the matching conversion was not imported".into()));
-                    continue;
-                }
-                if let Some(id) = existing.filter(|id| s.catalog.photo(*id).is_some())
-                    && let Err(error) = s.check_physical_source_id(id)
-                {
+                if let Some(error) = duplicate_commit_refusal(s, opts, existing, reason) {
                     report.failed.push((path, error));
                     continue;
                 }
@@ -1395,35 +1414,7 @@ pub fn commit_batch(
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
                 let mut preset_auto = PresetAutos::after_defaults(s, &p, sidecar_wb, sidecar_auto);
-                if let Some(preset) = &opts.preset {
-                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
-                    let (d, preset_kept) =
-                        crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
-                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);
-                    let d = std::sync::Arc::new(d);
-                    preset_auto.after_preset(preset, &d);
-                    let label = format!("Preset: {}", preset.name);
-                    p.develop = d.clone();
-                    p.edited = Some(now.clone());
-                    preset_auto.note_step(&p);
-                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d, start: false });
-                }
-                // the batch-edit recipe goes on top of everything above (sidecar, camera default,
-                // preset): only the controls it names change, through the same specs the sliders use
-                if !opts.recipe.is_empty() {
-                    let mut d = (*p.develop).clone();
-                    for (id, v) in &opts.recipe {
-                        // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
-                        lightcraft_develop::controls::set(&mut d, id, *v);
-                        preset_auto.develop &= !id.starts_with("wb.");
-                    }
-                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, false);
-                    let d = std::sync::Arc::new(d);
-                    p.develop = d.clone();
-                    p.edited = Some(now.clone());
-                    preset_auto.note_step(&p);
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
-                }
+                kept_own_profile = preset_auto.apply_import_adjustments(s, opts, &mut p, &now, kept_own_profile);
                 report.imported.push(id.0);
                 report.kept_own_profile += usize::from(kept_own_profile);
                 if kept_own_profile {
@@ -1458,13 +1449,7 @@ pub fn commit_batch(
         ("Add", report.imported.len().max(1))
     };
     let label = format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" });
-    let committed = if ops.is_empty() {
-        Ok(())
-    } else if let Some(lease) = &path_lease {
-        s.commit_import_ops(&label, Op::Batch { ops }, lease.clone())
-    } else {
-        s.commit(&label, Op::Batch { ops })
-    };
+    let committed = commit_batch_ops(s, &label, ops, path_lease.as_ref());
     if let Err(e) = committed {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
@@ -1525,6 +1510,40 @@ impl PresetAutos {
         } else if crate::presets::preset_names_wb(preset) {
             self.develop = false;
         }
+    }
+
+    /// Apply the selected preset and recipe in their existing order, keeping camera-profile
+    /// and per-step Auto-white-balance bookkeeping with the settings they affect.
+    fn apply_import_adjustments(&mut self, s: &Session, opts: &ImportOptions, p: &mut Photo, now: &str, mut kept_own_profile: bool) -> bool {
+        if let Some(preset) = &opts.preset {
+            let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+            let (d, preset_kept) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(p), &fits);
+            kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);
+            let d = std::sync::Arc::new(d);
+            self.after_preset(preset, &d);
+            let label = format!("Preset: {}", preset.name);
+            p.develop = d.clone();
+            p.edited = Some(now.to_string());
+            self.note_step(p);
+            p.history.push(lightcraft_catalog::HistoryStep { label, settings: d, start: false });
+        }
+        // the batch-edit recipe goes on top of everything above (sidecar, camera default,
+        // preset): only the controls it names change, through the same specs the sliders use
+        if !opts.recipe.is_empty() {
+            let mut d = (*p.develop).clone();
+            for (id, v) in &opts.recipe {
+                // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
+                lightcraft_develop::controls::set(&mut d, id, *v);
+                self.develop &= !id.starts_with("wb.");
+            }
+            kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, false);
+            let d = std::sync::Arc::new(d);
+            p.develop = d.clone();
+            p.edited = Some(now.to_string());
+            self.note_step(p);
+            p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
+        }
+        kept_own_profile
     }
 
     /// The History step the photo's settings are about to be pushed as carries their white balance.

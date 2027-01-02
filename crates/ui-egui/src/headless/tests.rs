@@ -2975,6 +2975,19 @@ fn print_and_contact_sheet_do_not_jump_an_export_waiting_for_apple_photos() {
     assert!(h.step_until(Duration::from_secs(60), |h| h.app.export.is_none()));
 }
 
+/// Release the first writer and await its real reply, but leave the owner
+/// poll (which starts the next queued export) for after the catalog change.
+fn finish_first_export_without_dispatch(h: &mut Headless, gate: &std::sync::atomic::AtomicBool, first_dir: &str) {
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (files, photos, cancelled) = h.app.export.as_mut().unwrap().wait_for_worker_reply_before_poll(Duration::from_secs(60)).unwrap();
+    assert!(!cancelled);
+    assert!(photos.is_none());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0]["path"].as_str().is_some_and(|p| p.starts_with(first_dir)), "{files:?}");
+    assert!(h.app.export.is_some(), "the real first receipt still awaits normal UI polling");
+    assert_eq!(h.app.export_queue.len(), 1, "the second export is still only queued");
+}
+
 /// Issue #2965: a file catalogued while an export waits is protected when it starts. A waiting export aimed, with
 /// Overwrite, at a file that became an original meanwhile writes nothing over it and says why.
 #[test]
@@ -2999,10 +3012,20 @@ fn a_waiting_export_does_not_overwrite_a_file_catalogued_while_it_waited() {
     let target = later.to_string_lossy().to_string();
     let queued = h.app.run("app.export", json!({"ids": [id], "path": target, "conflict": "overwrite", "background": true, "longEdge": 16})).unwrap();
     assert_eq!(queued["queued"], 1, "{queued}");
-    // b.jpg becomes an original while the export waits
+    // A detached writer is still active: its custody blocks another catalog
+    // path claim even though the second export is merely waiting.
+    let refused = h.app.session.execute("library.import", &json!({"paths": [target]}));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("output files are being written")), "{refused:?}");
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_eq!(h.app.export_queue.len(), 1);
+    assert!(written.lock().unwrap().is_empty());
+    finish_first_export_without_dispatch(&mut h, &gate, "/lc-grow-a/");
+    assert!(written.lock().unwrap().iter().any(|p| p.starts_with("/lc-grow-a/")));
+    // Only now, after the writer's actual receipt and before the waiting
+    // export dispatches, b.jpg becomes an original.
     h.app.session.execute("library.import", &json!({"paths": [target]})).unwrap();
     assert_eq!(h.app.session.catalog.photos().count(), 2);
-    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.app.export_queue.len(), 1);
     assert!(h.step_until(Duration::from_secs(60), |h| !h.exporting()), "both ended");
     let w = written.lock().unwrap().clone();
     assert!(w.iter().any(|p| p.starts_with("/lc-grow-a/")), "the first export wrote: {w:?}");
@@ -3036,9 +3059,26 @@ fn a_waiting_export_keeps_its_library_s_originals_after_a_library_switch() {
         .run("app.export", json!({"ids": [id], "path": original.to_string_lossy(), "conflict": "overwrite", "background": true, "longEdge": 16}))
         .unwrap();
     assert_eq!(queued["queued"], 1, "{queued}");
-    h.app.run("app.openLibrary", json!({"path": dir.join("other").to_string_lossy()})).unwrap();
+    let other = dir.join("other");
+    let generation = h.app.session.library_generation();
+    let old_path = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().library_file().unwrap().to_owned();
+    let refused = h.app.run("app.openLibrary", json!({"path": other.to_string_lossy()}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("output files are being written")), "{refused:?}");
+    assert_eq!(h.app.session.catalog.photos().count(), 1);
+    assert_eq!(h.app.session.library_generation(), generation);
+    assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().library_file(), Some(old_path.as_str()));
+    assert_eq!(h.app.export_queue.len(), 1);
+    assert!(written.lock().unwrap().is_empty());
+    finish_first_export_without_dispatch(&mut h, &gate, "/lc-switch-a/");
+    assert!(written.lock().unwrap().iter().any(|p| p.starts_with("/lc-switch-a/")));
+    // The actual writer ended, but the waiting request retains its frozen
+    // old-library guard until normal UI polling starts it.
+    let opened = h.app.run("app.openLibrary", json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(std::path::Path::new(opened["path"].as_str().unwrap()).file_name(), other.file_name());
+    assert_eq!(opened["photos"], 0, "{opened}");
+    assert_ne!(h.app.session.library_generation(), generation);
+    assert_eq!(h.app.session.catalog.photos().count(), 0);
     assert_eq!(h.app.export_queue.len(), 1, "the waiting export outlives the switch");
-    gate.store(true, std::sync::atomic::Ordering::SeqCst);
     h.step_until(Duration::from_secs(60), |h| !h.exporting());
     assert!(!h.exporting(), "both ended");
     let w = written.lock().unwrap().clone();

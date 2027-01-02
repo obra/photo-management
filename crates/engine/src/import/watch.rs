@@ -130,12 +130,13 @@ pub(super) fn copy(
         let file = Path::new(&old.stored);
         let current = Path::new(source);
         if file.starts_with(root)
-            && claims.claim(file)
+            && let Some(claim) = claims.speculative_claim(file)
             && independent(file)
             && (file.parent().is_some_and(|parent| numeric_folders(root, parent))
                 || root.canonicalize().is_ok_and(|base| file.canonicalize().is_ok_and(|p| p.starts_with(base))))
             && crate::import_move::compare_key(current) != crate::import_move::compare_key(file)
         {
+            claim.retain();
             let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
             let error = |e| format!("Cannot verify the previous Auto Import copy {}: {e}", file.display());
             if (old.hash.is_none() || expect.is_none() || old.hash == expect)

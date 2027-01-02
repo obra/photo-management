@@ -237,6 +237,9 @@ pub struct ImportJob {
     /// [`ImportOptions::backup`], when the import copies or moves.
     backup_root: Option<PathBuf>,
     path_lease: Option<std::sync::Arc<ImportPathLease>>,
+    // The first worker lookup snapshots this exclusively owned table before
+    // publishing it to transfers or Prepared batches.
+    pending_claims: Option<Box<DestinationClaims>>,
     claims: Option<std::sync::Arc<DestinationClaims>>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
@@ -1231,7 +1234,7 @@ impl ImportJob {
         if let Some(e) = backup_refusal(s, &opts) {
             return Err(crate::cmd::bad("library.import", e));
         }
-        let (path_lease, claims) = if matches!(mode, ImportMode::Copy | ImportMode::Move) {
+        let (path_lease, pending_claims) = if matches!(mode, ImportMode::Copy | ImportMode::Move) {
             let cwd = std::env::current_dir().map_err(|e| crate::cmd::bad("library.import", format!("destination base is unavailable: {e}")))?;
             for root in [&mut copy_root, &mut backup_root].into_iter().filter_map(Option::as_mut) {
                 if !root.is_absolute() {
@@ -1241,7 +1244,7 @@ impl ImportJob {
                     return Err(crate::cmd::bad("library.import", "choose an absolute destination folder"));
                 }
             }
-            (Some(ImportPathLease::take(s)?), Some(std::sync::Arc::new(DestinationClaims::new(cwd))))
+            (Some(ImportPathLease::take(s)?), Some(Box::new(DestinationClaims::new(cwd))))
         } else {
             (None, None)
         };
@@ -1256,7 +1259,8 @@ impl ImportJob {
             copy_root,
             backup_root,
             path_lease,
-            claims,
+            pending_claims,
+            claims: None,
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
             by_path: HashMap::new(),
@@ -1342,10 +1346,11 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
-        if let Some(claims) = &mut self.claims {
-            // Only the first preparation has the snapshot; no Transfer or
-            // Prepared owns these claims until lookup has completed.
-            std::sync::Arc::get_mut(claims).expect("unpublished name claims").snapshot(&library);
+        if let Some(mut claims) = self.pending_claims.take() {
+            // Only the first preparation has the snapshot. Construct the
+            // shared owner after the complete catalog claims are populated.
+            claims.snapshot(&library);
+            self.claims = Some(std::sync::Arc::from(claims));
         }
         let mut trashed = std::collections::HashSet::new();
         let mut path_owners = HashMap::new();

@@ -44,6 +44,19 @@ impl ExportTask {
         let (done, current) = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
         json!({"total": self.total, "done": done, "current": current})
     }
+
+    /// A queue test may wait for the real worker receipt without letting a
+    /// UI poll start the next export. Keep that exact receipt for normal
+    /// polling afterwards; the worker releases its own output guard.
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker_reply_before_poll(&mut self, timeout: std::time::Duration) -> Result<(Vec<Value>, Option<Value>, bool), String> {
+        let reply = self.rx.recv_timeout(timeout).map_err(|e| e.to_string())?;
+        let observed = reply.clone();
+        let (tx, rx) = channel();
+        tx.send(reply).map_err(|e| e.to_string())?;
+        self.rx = rx;
+        observed
+    }
 }
 
 /// An image export asked for while another runs (issue #2965): it waits its turn instead of being

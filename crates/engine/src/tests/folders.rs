@@ -650,11 +650,26 @@ fn photos_move_to_another_folder_with_their_sidecars_and_back_on_undo() {
     let a = add_file(&mut s, &dir.path("in/a.jpg"), "A");
     std::fs::write(dir.path("in/a.xmp"), "<x/>").unwrap();
     let b = add_file(&mut s, &dir.path("in/b.jpg"), "B");
-    // a virtual copy shares its master's file and goes along
+    // An independent row sharing a pathname is not a virtual copy.
     let vc = s.catalog.alloc_photo_id();
-    let p = Photo::new(vc, Source::File { path: dir.path("in/a.jpg") }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    let mut p = Photo::new(vc, Source::File { path: dir.path("in/a.jpg") }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+    let moved = json!({"ids": [a.0, b.0], "folder": dir.path("out")});
+    let commits = s.commits();
+    assert!(s.execute("photo.moveToFolder", &moved).unwrap_err().to_string().contains("independent photo records"));
+    assert_eq!(s.commits(), commits);
+    assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
+    assert_eq!(file_of(&s, b), dir.path("in/b.jpg"));
+    assert_eq!(file_of(&s, vc), dir.path("in/a.jpg"));
+    assert!(dir.0.join("in/a.jpg").is_file() && dir.0.join("in/b.jpg").is_file() && dir.0.join("in/a.xmp").is_file());
+    assert_eq!(std::fs::read_dir(dir.path("out")).unwrap().count(), 0);
+
+    // Correct the synthetic record: an actual virtual copy shares the
+    // master's family (and therefore its original and sidecar).
+    s.catalog.apply(Op::RemovePhoto { id: vc }).unwrap();
+    p.copy_of = Some(a);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    let r = s.execute("photo.moveToFolder", &json!({"ids": [a.0, b.0], "folder": dir.path("out")})).unwrap();
+    let r = s.execute("photo.moveToFolder", &moved).unwrap();
     assert_eq!(r["moved"], 2);
     assert_eq!(std::fs::read_to_string(dir.path("out/a.jpg")).unwrap(), "A");
     assert!(dir.0.join("out/a.xmp").is_file(), "the sidecar goes along");

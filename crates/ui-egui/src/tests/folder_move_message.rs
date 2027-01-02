@@ -74,22 +74,54 @@ fn the_count_is_of_library_photos_not_of_local_deleted_or_virtual_copies() {
     use lightcraft_catalog::{Op, Photo, Source};
     let (root, trip, archive) = folders("kinds");
     let mut h = app(&trip, true);
-    let path = trip.join("beach.png").to_string_lossy().to_string();
     let original = h.app.session.catalog.photos().next().unwrap().id;
-    let mut photos = Vec::new();
-    for kind in ["local", "deleted", "copy"] {
-        let id = h.app.session.catalog.alloc_photo_id();
-        let mut p = Photo::new(id, Source::File { path: path.clone() }, "beach.png", "PNG", 8, 8, "2026-01-01T10:00:00");
-        match kind {
-            "local" => p.local = true,
-            "deleted" => p.deleted = true,
-            _ => p.copy_of = Some(original),
-        }
-        photos.push(Op::AddPhoto { photo: Box::new(p) });
+    for (name, color) in [("local.png", [30, 80, 140, 255]), ("deleted.png", [160, 90, 60, 255])] {
+        let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![color; 64] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(trip.join(name), png).unwrap();
     }
+    let make_photo = |id, name: &str| {
+        Photo::new(id, Source::File { path: trip.join(name).to_string_lossy().into_owned() }, name, "PNG", 8, 8, "2026-01-01T10:00:00")
+    };
+    let local = h.app.session.catalog.alloc_photo_id();
+    let deleted = h.app.session.catalog.alloc_photo_id();
+    let copy = h.app.session.catalog.alloc_photo_id();
+    let mut local_row = make_photo(local, "beach.png");
+    local_row.local = true;
+    let mut deleted_row = make_photo(deleted, "deleted.png");
+    deleted_row.deleted = true;
+    let mut copy_row = make_photo(copy, "beach.png");
+    copy_row.copy_of = Some(original);
+    let photos = [local_row, deleted_row, copy_row].into_iter().map(|p| Op::AddPhoto { photo: Box::new(p) }).collect();
     h.app.session.catalog.apply(Op::Batch { ops: photos }).unwrap();
+
+    // An independent Local row is not entitled to the master's original.
+    let path_of = |h: &Headless, id| match &h.app.session.catalog.photo(id).unwrap().source {
+        Source::File { path } => path.clone(),
+        _ => panic!("file photo"),
+    };
+    let commits = h.app.session.commits();
+    let refused = move_into(&mut h, &trip, &archive);
+    assert!(refused.contains("claimed by independent photo records") && !refused.contains("Moved"), "{refused}");
+    assert_eq!(h.app.session.commits(), commits);
+    for (id, name) in [(original, "beach.png"), (local, "beach.png"), (deleted, "deleted.png"), (copy, "beach.png")] {
+        assert_eq!(path_of(&h, id), trip.join(name).to_string_lossy());
+    }
+    assert!(trip.join("beach.png").is_file() && trip.join("local.png").is_file() && trip.join("deleted.png").is_file());
+    assert!(!archive.join("trip").exists());
+
+    // Correct the fixture to two distinct excluded files and one genuine
+    // virtual copy sharing the library master's file.
+    let source = Source::File { path: trip.join("local.png").to_string_lossy().into_owned() };
+    h.app.session.catalog.apply(Op::SetFile { id: local, file_name: "local.png".into(), source }).unwrap();
     let text = move_into(&mut h, &trip, &archive);
     assert_eq!(text, "Moved “trip” into “archive”. Photos: 1. Edit → Undo moves it back.");
+    let moved = archive.join("trip");
+    for (id, name) in [(original, "beach.png"), (local, "local.png"), (deleted, "deleted.png"), (copy, "beach.png")] {
+        assert_eq!(path_of(&h, id), moved.join(name).to_string_lossy());
+        assert!(moved.join(name).is_file());
+    }
+    assert!(!trip.exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 

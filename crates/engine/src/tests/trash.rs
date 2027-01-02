@@ -162,6 +162,17 @@ fn add(s: &mut Session, path: &str) -> u64 {
     id.0
 }
 
+/// A deliberately authored virtual copy of a known master. Unlike `add`,
+/// this shares the master's physical family, even through a path spelling.
+fn add_family_copy(s: &mut Session, master: u64, path: &str) -> u64 {
+    let id = s.catalog.alloc_photo_id();
+    let name = Path::new(path).file_name().unwrap().to_string_lossy().to_string();
+    let mut p = Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.copy_of = Some(PhotoId(master));
+    s.commit("Add virtual copy", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id.0
+}
+
 fn exists(path: &str) -> bool {
     Path::new(path).exists()
 }
@@ -284,7 +295,8 @@ fn a_file_two_photos_share_stays_until_the_last_of_them_goes() {
     let dir = Scratch::new("shared");
     let a = dir.file("a.jpg", "A");
     let mut s = session(&dir);
-    let (one, two) = (add(&mut s, &a), add(&mut s, &a));
+    let one = add(&mut s, &a);
+    let two = add_family_copy(&mut s, one, &a);
     let r = trash(&mut s, &[one]);
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(0), Some(1)), "{r}");
     assert!(!has(&s, one) && has(&s, two) && exists(&a), "the other photo still uses the file");
@@ -518,9 +530,23 @@ fn a_file_a_browsed_photo_or_another_spelling_of_its_path_still_uses_stays() {
     let a = dir.file("a.jpg", "A");
     let mut s = session(&dir);
     let lib = add(&mut s, &a);
-    // the same file again, browsed in Local, and named in the same call
+    // An independent Local record at the same pathname is a legacy alias,
+    // not a virtual copy or authority to choose which record owns the file.
     let local = s.catalog.alloc_photo_id();
     let mut p = Photo::new(local, Source::File { path: a.clone() }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    p.local = true;
+    s.commit("Browse", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let refused = try_trash(&mut s, &[lib, local.0, local.0]).unwrap_err();
+    assert!(refused.to_string().contains("independent photo records"), "{refused}");
+    assert!(exists(&a) && has(&s, local.0) && has(&s, lib));
+    assert!(in_bin(&dir).is_empty());
+    // Repair only the authored fixture: a real family member keeps A while
+    // an unrelated browsed-in-Local record is skipped once, even if named twice.
+    s.commit("Remove conflicting fixture record", Op::RemovePhoto { id: local }).unwrap();
+    let keeper = add_family_copy(&mut s, lib, &a);
+    let local_path = dir.file("local.jpg", "Local");
+    let local = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(local, Source::File { path: local_path.clone() }, "local.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
     p.local = true;
     s.commit("Browse", Op::AddPhoto { photo: Box::new(p) }).unwrap();
     let r = trash(&mut s, &[lib, local.0, local.0]);
@@ -529,17 +555,26 @@ fn a_file_a_browsed_photo_or_another_spelling_of_its_path_still_uses_stays() {
         (Some(1), Some(0), Some(1), Some(1)),
         "{r}"
     );
-    assert!(exists(&a) && has(&s, local.0) && !has(&s, lib));
-    // a photo recorded through a link to its folder is trashed while a photo of the same file at
-    // its real path stays: one file, whatever the two paths say.
+    assert!(exists(&a) && exists(&local_path) && has(&s, keeper) && has(&s, local.0) && !has(&s, lib));
+    // A photo recorded through a link to its folder is one physical file.
+    // Independent family claims are refused; a known same-family spelling
+    // may leave the library while the real-path family member stays.
     #[cfg(unix)]
     {
         let b = dir.file("real/b.jpg", "B");
         std::os::unix::fs::symlink(dir.0.join("photos/real"), dir.0.join("photos/link")).unwrap();
-        let (_stays, through_link) = (add(&mut s, &b), add(&mut s, &dir.at("link/b.jpg")));
+        let stays = add(&mut s, &b);
+        let link = dir.at("link/b.jpg");
+        let through_link = add(&mut s, &link);
+        let refused = try_trash(&mut s, &[through_link]).unwrap_err();
+        assert!(refused.to_string().contains("independent photo records"), "{refused}");
+        assert!(exists(&b) && has(&s, stays) && has(&s, through_link));
+        assert!(in_bin(&dir).is_empty());
+        s.commit("Remove conflicting fixture record", Op::RemovePhoto { id: PhotoId(through_link) }).unwrap();
+        let through_link = add_family_copy(&mut s, stays, &link);
         let r = trash(&mut s, &[through_link]);
         assert_eq!((r["trashed"].as_u64(), r["shared"].as_u64()), (Some(0), Some(1)), "{r}");
-        assert!(exists(&b) && !has(&s, through_link));
+        assert!(exists(&b) && has(&s, stays) && !has(&s, through_link));
     }
 }
 
@@ -621,7 +656,20 @@ fn erasing_checks_photos_of_the_same_name_reached_through_a_link() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[gone], "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
-    let stays = add(&mut s, &dir.at("elsewhere/link/b.jpg"));
+    let link = dir.at("elsewhere/link/b.jpg");
+    let stays = add(&mut s, &link);
+    // A late independent alias blocks the previously surveyed erasure.
+    let refused = plan.work(&s, survey, &HashSet::from([gone]), &cancel, None);
+    let reason = refused.err().expect("late independent alias must refuse the surveyed work");
+    assert!(reason.to_string().contains("independent photo records"), "{reason}");
+    assert!(exists(&b) && has(&s, gone.0) && has(&s, stays));
+    assert!(in_bin(&dir).is_empty());
+    // Repeat the same late-owner survey with an explicitly known family,
+    // keeping the original linked-folder spelling and erasure eligibility.
+    s.commit("Remove conflicting fixture record", Op::RemovePhoto { id: PhotoId(stays) }).unwrap();
+    let plan = TrashPlan::new(&s, &[gone], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let stays = add_family_copy(&mut s, gone.0, &link);
     let r = plan.work(&s, survey, &HashSet::from([gone]), &cancel, None).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["erased"].as_u64(), r["shared"].as_u64()), (Some(1), Some(0), Some(1)), "{r}");
     assert!(exists(&b) && has(&s, stays), "the photo that stays still has its file");
@@ -637,6 +685,23 @@ fn work_keeps_an_original_and_a_sidecar_for_owners_added_after_the_survey() {
     let plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
     let (original_owner, sidecar_owner) = (add(&mut s, &a), add(&mut s, &dir.at("b.dng")));
+    // A late independent alias refuses all work before either file or sidecar moves.
+    let refused = plan.work(&s, survey, &HashSet::new(), &cancel, None);
+    let reason = refused.err().expect("late independent alias must refuse the surveyed work");
+    assert!(reason.to_string().contains("independent photo records"), "{reason}");
+    assert!(exists(&a) && exists(&b) && exists(&sidecar));
+    assert!(has(&s, ids[0].0) && has(&s, ids[1].0) && has(&s, original_owner) && has(&s, sidecar_owner));
+    assert!(in_bin(&dir).is_empty());
+    // Repeat the late-arrival scenario with a genuine same-family owner of A
+    // and a different file's independent claim to B's shared stem sidecar.
+    s.commit(
+        "Remove conflicting fixture records",
+        Op::Batch { ops: vec![Op::RemovePhoto { id: PhotoId(original_owner) }, Op::RemovePhoto { id: PhotoId(sidecar_owner) }] },
+    )
+    .unwrap();
+    let plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
+    let survey = plan.survey(&cancel, None);
+    let (original_owner, sidecar_owner) = (add_family_copy(&mut s, ids[0].0, &a), add(&mut s, &dir.at("b.dng")));
     let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!(r["shared"], 1, "{r}");
     assert_eq!(r["sidecarsLeft"], 1, "{r}");
@@ -1543,7 +1608,8 @@ fn a_file_another_photo_that_may_not_be_erased_uses_is_not_erased() {
         let dir = Scratch::new(if allowed_first { "erase-one-a" } else { "erase-one-b" });
         let file = dir.file("nas/a.jpg", "A");
         let mut s = session(&dir);
-        let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+        let one = add(&mut s, &file);
+        let two = add_family_copy(&mut s, one, &file);
         let (allowed, other) = if allowed_first { (one, two) } else { (two, one) };
         let r = job(&mut s, &[one, two], &[allowed], &RealFs).unwrap();
         assert_eq!((r["removed"].as_u64(), r["shared"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
@@ -1558,7 +1624,8 @@ fn a_file_all_the_photos_that_use_it_may_erase_is_erased_once() {
     let dir = Scratch::new("erase-both");
     let file = dir.file("nas/a.jpg", "A");
     let mut s = session(&dir);
-    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let one = add(&mut s, &file);
+    let two = add_family_copy(&mut s, one, &file);
     let r = job(&mut s, &[one, two], &[one, two], &RealFs).unwrap();
     assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(2), Some(1)), "{r}");
     assert!(!exists(&file) && !has(&s, one) && !has(&s, two));
@@ -1592,7 +1659,8 @@ fn a_stop_after_a_file_was_erased_lets_the_other_photos_of_that_file_leave() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut s = Session::new();
     s.trash = Arc::new(CancelOnErase { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
-    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let one = add(&mut s, &file);
+    let two = add_family_copy(&mut s, one, &file);
     let ids = [PhotoId(one), PhotoId(two)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
@@ -1660,7 +1728,8 @@ fn a_file_that_stayed_with_its_photo_is_not_erased_for_another_photo_of_it() {
     let file = dir.file("nas/a.jpg", "A");
     let mut s = Session::new();
     s.trash = Arc::new(EraseFailsOnce { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, asked: AtomicBool::new(false) });
-    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let one = add(&mut s, &file);
+    let two = add_family_copy(&mut s, one, &file);
     let r = job(&mut s, &[one, two], &[one, two], &RealFs).unwrap();
     assert_eq!(r["failed"][0]["id"], one, "{r}");
     assert!(has(&s, one) && !has(&s, two) && exists(&file), "the photo that stayed still has its file: {r}");
@@ -1789,7 +1858,8 @@ fn undo_refreshes_only_selected_aliases_that_still_lead_to_the_restored_entry() 
     let mut s = session(&dir);
     s.media.availability.run_in_background(Arc::new(|| {}));
     let paths = [original, kept, retargeted];
-    let ids = paths.each_ref().map(|p| add(&mut s, p));
+    let master = add(&mut s, &paths[0]);
+    let ids = [master, add_family_copy(&mut s, master, &paths[1]), add_family_copy(&mut s, master, &paths[2])];
     let r = trash(&mut s, &ids);
     assert_eq!(r["trashed"], 1, "{r}");
     s.media.availability.sweep(paths.to_vec());
@@ -1818,7 +1888,8 @@ fn undo_restores_a_dangling_symlink_without_saying_its_original_or_alias_is_pres
     std::os::unix::fs::symlink(dir.at("real"), dir.at("alias")).unwrap();
     let mut s = session(&dir);
     s.media.availability.run_in_background(Arc::new(|| {}));
-    let ids = paths.each_ref().map(|p| add(&mut s, p));
+    let master = add(&mut s, &paths[0]);
+    let ids = [master, add_family_copy(&mut s, master, &paths[1])];
     assert_eq!(trash(&mut s, &ids)["trashed"], 1);
     std::fs::remove_file(&target).unwrap();
     assert!(s.media.availability.sweep(paths.to_vec()));
@@ -1900,7 +1971,8 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut s = Session::new();
     s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
-    let (one, two) = (add(&mut s, &real), add(&mut s, &dir.at("link/b.jpg")));
+    let one = add(&mut s, &real);
+    let two = add_family_copy(&mut s, one, &dir.at("link/b.jpg"));
     let ids = [PhotoId(one), PhotoId(two)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
@@ -1974,7 +2046,8 @@ fn a_file_that_could_not_go_to_the_trash_stays_with_its_photo_and_not_for_anothe
     let file = dir.file("a.jpg", "A");
     let mut s = Session::new();
     s.trash = Arc::new(TrashFailsOnce { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, asked: AtomicBool::new(false) });
-    let (one, two) = (add(&mut s, &file), add(&mut s, &file));
+    let one = add(&mut s, &file);
+    let two = add_family_copy(&mut s, one, &file);
     let r = trash(&mut s, &[one, two]);
     assert_eq!(r["failed"][0]["id"], one, "{r}");
     assert_eq!((r["removed"].as_u64(), r["shared"].as_u64(), r["trashed"].as_u64()), (Some(1), Some(1), Some(0)), "{r}");
@@ -2281,19 +2354,23 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     assert!(has(&s, ib) && exists(&b) && exists(&a) && in_bin(&dir).is_empty());
     // two photos of one file, the first relinked: the second takes the file along
     let shared = dir.file("s.jpg", "S");
-    let (one, two) = (add(&mut s, &shared), add(&mut s, &shared));
+    let new_shared = dir.file("n2.jpg", "N2");
+    let one = add(&mut s, &shared);
+    let two = add_family_copy(&mut s, one, &shared);
     let ids = [PhotoId(one), PhotoId(two)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
     let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None).unwrap();
     s.commit(
         "Relink",
-        Op::Relink { id: PhotoId(one), file_name: "n.jpg".into(), source: Source::File { path: new.clone() }, format: None, kind: None },
+        Op::Relink { id: PhotoId(one), file_name: "n2.jpg".into(), source: Source::File { path: new_shared.clone() }, format: None, kind: None },
     )
     .unwrap();
     let r = work.finish(&mut s, C).result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64()), (Some(1), Some(1)), "{r}");
     assert!(has(&s, one) && !has(&s, two) && !exists(&shared), "the file stays in the Trash with the photo that left");
+    assert!(exists(&new_shared));
+    assert_eq!(s.catalog.photo(PhotoId(one)).unwrap().library_file(), Some(new_shared.as_str()));
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(has(&s, two) && exists(&shared));
 }
@@ -2489,7 +2566,8 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
         let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
         let (b, shared) = (dir.file("b.jpg", "B"), dir.file("shared.jpg", "S"));
         let mut s = session(&dir);
-        let [ia, ib, first, second] = [&a, &b, &shared, &shared].map(|p| PhotoId(add(&mut s, p)));
+        let [ia, ib, first] = [&a, &b, &shared].map(|p| PhotoId(add(&mut s, p)));
+        let second = PhotoId(add_family_copy(&mut s, first.0, &shared));
         let cancel = AtomicBool::new(false);
         let plan = TrashPlan::new(&s, &[ia, ib, first, second], C).unwrap();
         let survey = plan.survey(&cancel, None);
@@ -2803,7 +2881,7 @@ fn photos_on_a_disk_without_a_trash_whose_files_would_not_be_erased_leave_withou
     s.trash = nas_bin.clone();
     let (ithere, igone, ikept) = (add(&mut s, &there), add(&mut s, &gone), add(&mut s, &kept));
     // another photo that stays uses the file of `kept`
-    let stays = add(&mut s, &kept);
+    let stays = add_family_copy(&mut s, ikept, &kept);
     let ids = [PhotoId(ithere), PhotoId(igone), PhotoId(ikept)];
     // the question is about the one file that would be erased
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
@@ -2873,7 +2951,14 @@ fn both_trash_commands_invalidate_cached_originals_and_their_aliases() {
         let kept = dir.file("locked.jpg", "L");
         let paths = [&moved, &aliases[0], &aliases[1], &erased, &kept];
         let mut s = session(&dir);
-        let ids: Vec<_> = paths.iter().map(|path| add(&mut s, path)).collect();
+        let master = add(&mut s, &moved);
+        let ids = [
+            master,
+            add_family_copy(&mut s, master, &aliases[0]),
+            add_family_copy(&mut s, master, &aliases[1]),
+            add(&mut s, &erased),
+            add(&mut s, &kept),
+        ];
         s.media.availability.run_in_background(Arc::new(|| {}));
         s.files_found(&paths.map(|path| PathBuf::from(path.as_str())));
         assert!(paths.iter().all(|path| s.media.availability.exists(path) == Some(true)));
