@@ -2837,6 +2837,84 @@ fn restore_migration_family_ids(s: &crate::Session) -> [u64; 2] {
     [set.id.0, album.id.0]
 }
 
+fn assert_restore_migration_other_index(restored_dir: &Path, copy_b: PhotoId, album_ids_b: [u64; 2]) {
+    // The old implementation persists these exact B bindings only in its sidecar. This
+    // setup witness reads its typed entries if that optional convenience cache still exists;
+    // the fix need not retain that file nor read it to match restored records.
+    let index_path = restored_dir.join("Interop/lightroom-index.json");
+    if index_path.is_file() {
+        let index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        assert_eq!(index["photos"]["restore-other-copy-102"], copy_b.0);
+        for (local, expected) in [(201, album_ids_b[0]), (202, album_ids_b[1])] {
+            let key = format!("lrcat:19D89C09-6AC0-4667-89B0-8F08F2154BC9:{local}");
+            assert_eq!(index["collections"][key.as_str()], expected);
+            assert_eq!(index["collection_owners"][key.as_str()], "19D89C09-6AC0-4667-89B0-8F08F2154BC9");
+        }
+    }
+}
+
+fn restore_migration_reimport_other(
+    destination: &mut crate::Session,
+    restored_dir: &Path,
+    params_b: &Value,
+    original: &Path,
+) -> (Value, Value, [PhotoId; 2]) {
+    // Directly reimport B into restored A, without first refreshing any A sidecar.
+    // Deliberately observe the result and repeat cold before asserting the semantic RED.
+    let again = destination.execute("library.importLightroom", params_b).unwrap();
+    assert_eq!(again["photos"], 2);
+    assert_eq!(again["collections"], 2);
+    assert_eq!(again["failed"], json!([]));
+    assert_eq!(again["skipped"], json!([]));
+    assert_eq!(again["missing"], json!([original]));
+    let [returned_master, returned_copy] = ["101", "102"].map(|k| PhotoId(again["mapping"][k].as_u64().unwrap()));
+    let observed = migration_restore_witness(destination);
+    destination.close_library().unwrap();
+    destination.open_library(restored_dir, false).unwrap();
+    assert_eq!(migration_restore_witness(destination), observed, "observe the persisted result first, even if wrong");
+    let cold_repeat = destination.execute("library.importLightroom", params_b).unwrap();
+    assert_eq!(cold_repeat["imported"], 0);
+    assert_eq!(cold_repeat["mapping"], again["mapping"]);
+    assert_eq!(migration_restore_witness(destination), observed, "same B source must remain idempotent even if the first match was wrong");
+
+    (again, observed, [returned_master, returned_copy])
+}
+
+fn restore_migration_independent_other_family(
+    destination: &crate::Session,
+    album_ids_a: [u64; 2],
+    master_a: PhotoId,
+    returned_copy: PhotoId,
+) -> bool {
+    let b_families: Vec<_> = destination.catalog.albums().filter(|a| !album_ids_a.contains(&a.id.0)).collect();
+    b_families.len() == 2
+        && b_families.iter().any(|set| {
+            set.folder
+                && set.name == "Authored migration set"
+                && set.parent.is_none()
+                && b_families.iter().any(|album| {
+                    !album.folder
+                        && album.name == "Authored migration album"
+                        && album.parent == Some(set.id)
+                        && album.photos == vec![master_a, returned_copy]
+                })
+        })
+}
+
+fn restore_migration_into_other(destination: &mut crate::Session, restored_dir: &Path, backup_dir: &Path, point: &str, retained_a: &Value) {
+    let generation = destination.library_generation();
+    let restored = destination.execute("library.restoreBackup", &json!({"directory":backup_dir,"point":point,"confirm":true})).unwrap();
+    assert_eq!(restored["point"], point);
+    assert_eq!(restored["photos"], 2);
+    assert_eq!(restored["catalogOnly"], true);
+    assert_ne!(destination.library_generation(), generation);
+    assert!(destination.has_open(restored_dir));
+    assert_eq!(&migration_restore_witness(destination), retained_a);
+    destination.close_library().unwrap();
+    destination.open_library(restored_dir, false).unwrap();
+    assert_eq!(&migration_restore_witness(destination), retained_a);
+}
+
 /// Regression: the destination's former Interop mapping must not acquire authority over
 /// numerically reused records from an unrelated catalog-only restore. Existing physical master
 /// resolution by exact same original path is permitted; virtual copies and collections remain
@@ -2927,48 +3005,10 @@ fn catalog_restore_reimport_ignores_stale_destination_lightroom_copy_and_collect
     assert_eq!(repeat_b["mapping"], first_b["mapping"]);
     assert_eq!(migration_restore_witness(&destination), prior_b);
 
-    // The old implementation persists these exact B bindings only in its sidecar. This
-    // setup witness reads its typed entries if that optional convenience cache still exists;
-    // the fix need not retain that file nor read it to match restored records.
-    let index_path = restored_dir.join("Interop/lightroom-index.json");
-    if index_path.is_file() {
-        let index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
-        assert_eq!(index["photos"]["restore-other-copy-102"], copy_b.0);
-        for (local, expected) in [(201, album_ids_b[0]), (202, album_ids_b[1])] {
-            let key = format!("lrcat:19D89C09-6AC0-4667-89B0-8F08F2154BC9:{local}");
-            assert_eq!(index["collections"][key.as_str()], expected);
-            assert_eq!(index["collection_owners"][key.as_str()], "19D89C09-6AC0-4667-89B0-8F08F2154BC9");
-        }
-    }
-    let generation = destination.library_generation();
-    let restored = destination.execute("library.restoreBackup", &json!({"directory":backup_dir,"point":point,"confirm":true})).unwrap();
-    assert_eq!(restored["point"], point);
-    assert_eq!(restored["photos"], 2);
-    assert_eq!(restored["catalogOnly"], true);
-    assert_ne!(destination.library_generation(), generation);
-    assert!(destination.has_open(&restored_dir));
-    assert_eq!(migration_restore_witness(&destination), retained_a);
-    destination.close_library().unwrap();
-    destination.open_library(&restored_dir, false).unwrap();
-    assert_eq!(migration_restore_witness(&destination), retained_a);
+    assert_restore_migration_other_index(&restored_dir, copy_b, album_ids_b);
+    restore_migration_into_other(&mut destination, &restored_dir, &backup_dir, point, &retained_a);
 
-    // Directly reimport B into restored A, without first refreshing any A sidecar.
-    // Deliberately observe the result and repeat cold before asserting the semantic RED.
-    let again = destination.execute("library.importLightroom", &params_b).unwrap();
-    assert_eq!(again["photos"], 2);
-    assert_eq!(again["collections"], 2);
-    assert_eq!(again["failed"], json!([]));
-    assert_eq!(again["skipped"], json!([]));
-    assert_eq!(again["missing"], json!([original]));
-    let [returned_master, returned_copy] = ["101", "102"].map(|k| PhotoId(again["mapping"][k].as_u64().unwrap()));
-    let observed = migration_restore_witness(&destination);
-    destination.close_library().unwrap();
-    destination.open_library(&restored_dir, false).unwrap();
-    assert_eq!(migration_restore_witness(&destination), observed, "observe the persisted result first, even if wrong");
-    let cold_repeat = destination.execute("library.importLightroom", &params_b).unwrap();
-    assert_eq!(cold_repeat["imported"], 0);
-    assert_eq!(cold_repeat["mapping"], again["mapping"]);
-    assert_eq!(migration_restore_witness(&destination), observed, "same B source must remain idempotent even if the first match was wrong");
+    let (again, observed, [returned_master, returned_copy]) = restore_migration_reimport_other(&mut destination, &restored_dir, &params_b, &original);
 
     let a_photos_unchanged = retained_a["photos"].as_object().unwrap().iter().all(|(id, row)| observed["photos"].get(id.as_str()) == Some(row));
     let a_albums_unchanged = retained_a["albums"].as_object().unwrap().iter().all(|(id, row)| observed["albums"].get(id.as_str()) == Some(row));
@@ -2980,19 +3020,7 @@ fn catalog_restore_reimport_ignores_stale_destination_lightroom_copy_and_collect
         && observed_b_copy.copy_name.as_deref() == Some("Other proof copy")
         && (observed_b_copy.flag, observed_b_copy.rating, observed_b_copy.label) == (Flag::Reject, 3, Some(blue))
         && !observed_b_copy.deleted;
-    let b_families: Vec<_> = destination.catalog.albums().filter(|a| !album_ids_a.contains(&a.id.0)).collect();
-    let independent_family = b_families.len() == 2
-        && b_families.iter().any(|set| {
-            set.folder
-                && set.name == "Authored migration set"
-                && set.parent.is_none()
-                && b_families.iter().any(|album| {
-                    !album.folder
-                        && album.name == "Authored migration album"
-                        && album.parent == Some(set.id)
-                        && album.photos == vec![master_a, returned_copy]
-                })
-        });
+    let independent_family = restore_migration_independent_other_family(&destination, album_ids_a, master_a, returned_copy);
     let observed_counts = (destination.catalog.len(), destination.catalog.albums().count());
     destination.close_library().unwrap();
     assert!(!original.exists());

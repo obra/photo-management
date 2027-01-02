@@ -40,10 +40,10 @@ use std::path::PathBuf;
 
 const RDF_OPEN: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:lc="http://ns.lightcraft.app/lc/1.0/" xmlns:ts="https://teststrip.app/xmp/1.0/">"#;
 const RDF_CLOSE: &str = "</rdf:RDF></x:xmpmeta>";
-const DM: &str = "http://ns.adobe.com/xap/1.0/DynamicMedia/";
-const FIRST: &str = r#"<rdf:Description rdf:about="" xmlns:dm="http://ns.adobe.com/xap/1.0/DynamicMedia/" xmp:Rating="4" lc:flag="pick" ts:Pick="pick"><dm:pick>-1</dm:pick></rdf:Description>"#;
+const DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+const FIRST: &str = r#"<rdf:Description rdf:about="" xmlns:dm="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmp:Rating="4" lc:flag="pick" ts:Pick="pick"><dm:pick>-1</dm:pick></rdf:Description>"#;
 const LATE: &str =
-    r#"<rdf:Description rdf:about="" xmlns:second="http://ns.adobe.com/xap/1.0/DynamicMedia/"><second:pick>1</second:pick></rdf:Description>"#;
+    r#"<rdf:Description rdf:about="" xmlns:second="http://ns.adobe.com/xmp/1.0/DynamicMedia/"><second:pick>1</second:pick></rdf:Description>"#;
 
 fn rdf_packet(body: &str) -> String {
     format!("{RDF_OPEN}{body}{RDF_CLOSE}")
