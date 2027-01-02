@@ -2331,14 +2331,7 @@ pub(crate) fn apply_prepared(
         by_path.entry(key(&src.path)).or_insert(photo_id);
     }
     let album_count = stage_collections(s, &data, index, &ids, &mut ops, &mut warnings)?;
-    // Publish the alias's new known owner only after all old-owner matching
-    // has completed; a different stable catalog must never match its predecessor.
-    if !ids.is_empty() {
-        if let Some(owner) = stable_catalog_id(&data) {
-            index.set_photo_owner(catalog_path_owner_key(&data), owner.to_string())?;
-        }
-    }
-    let mirror = finish_identity(s, index, &mut ops)?;
+    let mirror = finish_identity(s, index, &data, !ids.is_empty(), &mut ops)?;
     if !ops.is_empty() {
         // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
         s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
@@ -2367,7 +2360,18 @@ fn stage_photo_identity(index: &mut dyn MigrationIndex, data: &CatalogImport, sr
     index.set_mirror_photo(keys.mirror, p.id.0)
 }
 
-fn finish_identity(s: &crate::Session, index: &mut dyn MigrationIndex, ops: &mut Vec<Op>) -> crate::Result<Option<Vec<u8>>> {
+fn finish_identity(
+    s: &crate::Session,
+    index: &mut dyn MigrationIndex,
+    data: &CatalogImport,
+    has_photos: bool,
+    ops: &mut Vec<Op>,
+) -> crate::Result<Option<Vec<u8>>> {
+    // Publish the alias's new known owner only after all old-owner matching
+    // has completed; a different stable catalog must never match its predecessor.
+    if has_photos && let Some(owner) = stable_catalog_id(data) {
+        index.set_photo_owner(catalog_path_owner_key(data), owner.to_string())?;
+    }
     let finished = index.finish(s.library.as_ref().is_some_and(|l| l.on_disk))?;
     if let Some(delta) = finished.delta {
         ops.push(Op::LightroomIdentityDelta { delta, reverse: false });
