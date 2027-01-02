@@ -3068,6 +3068,10 @@ fn lightroom_uncertain_positive_gap_has_durable_fence_before_recovery_snapshot_f
     let future = Op::SetFlag { id, flag: Flag::Reject };
     files.set(LOG, format!("{}\n", encode_record(j.seq() + 2, &future)).into_bytes());
     drop(j);
+    let refusing = Refusing { files: files.clone(), refuse: |name| name.starts_with("catalog.log.damaged-") };
+    let err = Journal::open(Box::new(refusing)).err().expect("cannot keep the damaged log");
+    assert!(err.to_string().contains("disk full"));
+    assert!(files.get(FENCE).is_none(), "no new fence before the damaged copy can be kept");
     let refusing = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
     assert!(Journal::open(Box::new(refusing)).is_err());
     assert!(files.get(FENCE).is_some(), "durable recovery fence must precede replacement");
@@ -3102,6 +3106,104 @@ fn log_only_older_owner_keeps_ordinary_edit_access_if_upgrade_is_deferred() {
     assert_eq!(report.upgraded_from, Some(0));
     assert_eq!(reopened.photo(id).unwrap().rating, 4);
     assert!(matches!(reopened.lightroom_identity(), LightroomIdentity::Unavailable));
+}
+
+#[test]
+fn empty_lightroom_authority_survives_rejected_atomic_import_frame_without_partial_domain_state() {
+    use crate::lightroom_identity::LightroomStage;
+
+    fn import(catalog: &mut Catalog, master: PhotoId) -> (Op, PhotoId, AlbumId) {
+        let mut copy = (**catalog.photo(master).unwrap()).clone();
+        let copy_id = catalog.alloc_photo_id();
+        copy.id = copy_id;
+        copy.copy_of = Some(master);
+        copy.copy_name = Some("Authored copy".into());
+        let album_id = catalog.alloc_album_id();
+        let mut album = Album::new(album_id, "Authored collection");
+        album.photos = vec![copy_id];
+        let mut stage = LightroomStage::new(catalog.lightroom_identity(), 0).unwrap();
+        assert_eq!(stage.photo("authored-copy"), None);
+        assert_eq!(stage.collection("authored-collection"), None);
+        stage.set_photo("authored-copy".into(), copy_id.0).unwrap();
+        stage.set_collection("authored-collection".into(), album_id.0).unwrap();
+        let delta = stage.finish(false).unwrap().delta.unwrap();
+        let batch = Op::Batch {
+            ops: vec![Op::AddPhoto { photo: Box::new(copy) }, Op::AddAlbum { album }, Op::LightroomIdentityDelta { delta, reverse: false }],
+        };
+        (batch, copy_id, album_id)
+    }
+
+    // Check both a final bad frame (ordinary torn-tail recovery) and a bad middle
+    // frame followed by a CRC-valid ordinary record (ordinary damaged-log recovery).
+    for middle in [false, true] {
+        let files = MemStore::new();
+        let (mut j, mut catalog, _) = Journal::open(Box::new(files.clone())).unwrap();
+        let add = photo(&mut catalog);
+        let master = match &add {
+            Op::AddPhoto { photo } => photo.id,
+            _ => panic!("photo fixture"),
+        };
+        catalog.apply_new(add.clone()).unwrap();
+        j.append(&[add]).unwrap();
+        j.snapshot(&catalog).unwrap();
+        let empty = catalog.lightroom_identity().clone();
+        assert!(!empty.has_positive_bindings());
+        let pick = Op::SetFlag { id: master, flag: Flag::Pick };
+        catalog.apply_new(pick.clone()).unwrap();
+        j.append(&[pick]).unwrap();
+
+        let (batch, rejected_copy, rejected_album) = import(&mut catalog, master);
+        // Prove the rejected body is a valid, complete domain+identity batch.
+        catalog.apply_new(batch.clone()).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.album(rejected_album).unwrap().photos, vec![rejected_copy]);
+        assert!(catalog.lightroom_identity().has_positive_bindings());
+        let seq = j.seq() + 1;
+        let mut bad = encode_record(seq, &batch);
+        assert_eq!(journal::decode_record(&bad), Some((seq, batch)));
+        // Change only the stored CRC, with no independently computed checksum.
+        let start = bad.find("\"crc\":").unwrap() + "\"crc\":".len();
+        let end = start + bad[start..].find(',').unwrap();
+        let crc: u32 = bad[start..end].parse().unwrap();
+        bad.replace_range(start..end, &(crc ^ 1).to_string());
+        assert!(journal::decode_record(&bad).is_none());
+        let mut log = files.get(LOG).unwrap();
+        log.extend_from_slice(format!("{bad}\n").as_bytes());
+        if middle {
+            let after = Op::SetFlag { id: master, flag: Flag::Reject };
+            log.extend_from_slice(format!("{}\n", encode_record(seq + 1, &after)).as_bytes());
+        }
+        files.set(LOG, log);
+        drop(j);
+
+        let (mut j, mut recovered, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(j.seq(), seq - 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.damaged.is_some(), middle);
+        assert_eq!(report.torn_bytes > 0, !middle);
+        assert_eq!(recovered.photo(master).unwrap().flag, Flag::Pick);
+        assert_eq!(recovered.len(), 1);
+        assert!(recovered.photo(rejected_copy).is_none());
+        assert_eq!(recovered.albums().count(), 0);
+        assert!(recovered.album(rejected_album).is_none());
+        assert_eq!(recovered.lightroom_identity(), &empty);
+
+        // The accepted prefix had no Lightroom bindings, and no part of the
+        // rejected frame applied. A fresh canonical transaction may now commit.
+        let (fresh, copy_id, album_id) = import(&mut recovered, master);
+        recovered.apply_new(fresh.clone()).unwrap();
+        j.append(&[fresh]).unwrap();
+        drop(j);
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened.albums().count(), 1);
+        assert_eq!(reopened.photo(copy_id).unwrap().copy_of, Some(master));
+        assert_eq!(reopened.album(album_id).unwrap().photos, vec![copy_id]);
+        assert_eq!(reopened.photo(master).unwrap().flag, Flag::Pick);
+        let stage = LightroomStage::new(reopened.lightroom_identity(), 0).unwrap();
+        assert_eq!(stage.photo("authored-copy"), Some(copy_id.0));
+        assert_eq!(stage.collection("authored-collection"), Some(album_id.0));
+    }
 }
 
 #[test]

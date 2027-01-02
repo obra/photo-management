@@ -1434,6 +1434,7 @@ impl Catalog {
         let marks = self.changes.marks;
         let before = self.revision;
         let mut revoke = self.transfer_revocations(&op);
+        let had_lightroom_authority = self.lightroom_identity.has_positive_bindings() || has_lightroom_identity_op(&op);
         let mut inv = match self.apply_inner(op) {
             Ok(inv) => inv,
             Err(cause) => {
@@ -1462,8 +1463,10 @@ impl Catalog {
                 self.revision = made;
                 self.index.keywords_changed();
                 self.retire_cull_receipt();
-                self.retire_lightroom_identity();
-                left.iter_mut().for_each(strip_lightroom_inverse);
+                if had_lightroom_authority || self.lightroom_identity.has_positive_bindings() {
+                    self.retire_lightroom_identity();
+                    left.iter_mut().for_each(strip_lightroom_inverse);
+                }
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
@@ -2107,20 +2110,8 @@ impl Catalog {
             // applies; catalog authority is installed only after full success.
             Op::SetCullReceipt { receipt: Some(r) } if r.matches_marks(self, true) => Op::Batch { ops: Vec::new() },
             Op::SetCullReceipt { .. } => return Err(CatalogError::Invalid("Invalid Cull decision poststate".into())),
-            Op::AdoptEmptyLightroomIndex => {
-                // A recovered owner is monotonic: replay must not revive it.
-                if !matches!(self.lightroom_identity, lightroom_identity::LightroomIdentity::Unavailable) {
-                    self.initialize_empty_lightroom_identity()?;
-                }
-                Op::Batch { ops: Vec::new() }
-            }
-            Op::LightroomIdentityDelta { delta, reverse } => {
-                if self.lightroom_identity.apply_delta(&delta, reverse)? {
-                    Op::LightroomIdentityDelta { delta, reverse: !reverse }
-                } else {
-                    Op::Batch { ops: Vec::new() }
-                }
-            }
+            Op::AdoptEmptyLightroomIndex => self.apply_empty_lightroom_index_adoption()?,
+            Op::LightroomIdentityDelta { delta, reverse } => self.apply_lightroom_identity_delta(delta, reverse)?,
             Op::SetXmpIntent { id, expected, value } => {
                 let actual = self.xmp_intents.get(&id).copied();
                 if actual == expected {
@@ -2167,6 +2158,22 @@ impl Catalog {
                 inverses.reverse();
                 Op::Batch { ops: inverses }
             }
+        })
+    }
+
+    fn apply_empty_lightroom_index_adoption(&mut self) -> Result<Op> {
+        // A recovered owner is monotonic: replay must not revive it.
+        if !matches!(self.lightroom_identity, lightroom_identity::LightroomIdentity::Unavailable) {
+            self.initialize_empty_lightroom_identity()?;
+        }
+        Ok(Op::Batch { ops: Vec::new() })
+    }
+
+    fn apply_lightroom_identity_delta(&mut self, delta: Arc<lightroom_identity::LightroomDelta>, reverse: bool) -> Result<Op> {
+        Ok(if self.lightroom_identity.apply_delta(&delta, reverse)? {
+            Op::LightroomIdentityDelta { delta, reverse: !reverse }
+        } else {
+            Op::Batch { ops: Vec::new() }
         })
     }
 

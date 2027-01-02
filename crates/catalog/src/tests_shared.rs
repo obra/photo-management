@@ -74,6 +74,20 @@ fn reloaded(c: &Catalog) -> Vec<(&'static str, Catalog)> {
     out
 }
 
+/// A log-only owner lacks source provenance. Only this expected authority
+/// field differs from the input; compare the entire ordinary snapshot exactly.
+fn assert_reloaded_snapshot(how: &str, back: &Catalog, original: &Catalog) {
+    if how == "the log" {
+        assert!(original.lightroom_identity().is_legacy(), "the fixture starts without migration authority");
+        assert!(matches!(back.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable));
+        let mut expected = original.clone();
+        expected.retire_lightroom_identity();
+        assert_eq!(back.to_snapshot(), expected.to_snapshot(), "{how}");
+    } else {
+        assert_eq!(back.to_snapshot(), original.to_snapshot(), "{how}");
+    }
+}
+
 /// Given photos nobody edited, when they are added to a catalog or a saved library is opened,
 /// then they all hold the same settings value.
 #[test]
@@ -84,7 +98,7 @@ fn unedited_photos_share_the_default_settings() {
     for (how, back) in reloaded(&c) {
         assert_eq!(back.len(), 20, "{how}");
         assert_eq!(distinct(&back), 1, "{how}");
-        assert_eq!(back.to_snapshot(), c.to_snapshot(), "{how}");
+        assert_reloaded_snapshot(how, &back, &c);
     }
 }
 
@@ -97,7 +111,7 @@ fn photos_with_equal_settings_share_them() {
     assert_eq!(distinct(&c), 1);
     for (how, back) in reloaded(&c) {
         assert_eq!(distinct(&back), 1, "{how}");
-        assert_eq!(back.to_snapshot(), c.to_snapshot(), "{how}");
+        assert_reloaded_snapshot(how, &back, &c);
     }
     // settings set by a change are shared like those a photo arrives with
     let mut c = catalog_of((1..=4).map(photo));
@@ -160,7 +174,7 @@ fn a_photos_history_shares_with_its_settings() {
         assert!(Arc::ptr_eq(&p.history[0].settings, &p.versions[0].settings), "{how}");
         assert!(Arc::ptr_eq(&p.history[0].settings, p.import_look.as_ref().unwrap()), "{how}");
         assert!(Arc::ptr_eq(&p.history[1].settings, settings_of(&back, 2)), "{how}: the defaults");
-        assert_eq!(back.to_snapshot(), c.to_snapshot(), "{how}");
+        assert_reloaded_snapshot(how, &back, &c);
     }
 }
 
@@ -179,7 +193,7 @@ fn a_long_history_ends_with_the_photos_settings() {
     for (how, back) in reloaded(&c).into_iter().chain([("as added", c.clone())]) {
         let p = back.photo(PhotoId(1)).unwrap();
         assert!(Arc::ptr_eq(&p.develop, &p.history[39].settings), "{how}");
-        assert_eq!(back.to_snapshot(), c.to_snapshot(), "{how}");
+        assert_reloaded_snapshot(how, &back, &c);
         // the next photo's settings are its own
         assert_eq!(**settings_of(&back, 2), DevelopSettings::default(), "{how}");
     }
@@ -237,7 +251,7 @@ fn a_negative_zero_twin_is_never_what_others_share() {
             assert!(!Arc::ptr_eq(&both.history[0].settings, &both.history[1].settings), "{how}");
             assert_eq!((a.hash64(), b.hash64()), (twin(first).hash64(), twin(second).hash64()), "{how}");
             assert_ne!(a.hash64(), b.hash64());
-            assert_eq!(back.to_snapshot(), c.to_snapshot(), "{how}");
+            assert_reloaded_snapshot(how, &back, &c);
         }
     }
 }

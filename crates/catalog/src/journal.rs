@@ -1184,10 +1184,14 @@ fn ensure_lightroom_recovery(store: &mut dyn Store) -> Result<()> {
     Ok(())
 }
 
+fn ensure_lightroom_recovery_if(store: &mut dyn Store, needed: bool) -> Result<()> {
+    if needed { ensure_lightroom_recovery(store) } else { Ok(()) }
+}
+
 #[derive(Clone, Copy)]
 struct LightroomReplay {
     unavailable_at_replay_start: bool,
-    saw_positive: bool,
+    saw_authority: bool,
     must_retire: bool,
 }
 
@@ -1195,8 +1199,11 @@ fn prepare_lightroom_replay(catalog: &mut Catalog, report: &LoadReport, marker: 
     if marker && report.created {
         return Err(CatalogError::Corrupt("Lightroom identity recovery has no catalog to recover".into()));
     }
-    let saw_positive = catalog.lightroom_identity().has_positive_bindings();
-    let must_retire = marker || !report.lost.is_empty() || !report.repaired.is_empty();
+    let saw_authority = catalog.lightroom_identity().has_positive_bindings();
+    // Repair unrelated ordinary tables without introducing Lightroom recovery writes
+    // when there is no migration authority. Lost/mended owners and an existing
+    // fence are distinct: their provenance cannot safely be readopted.
+    let must_retire = marker || !report.lost.is_empty() || (saw_authority && !report.repaired.is_empty());
     // A clean old log-only owner has no durable source provenance. Setting
     // Unavailable here is safe even if its best-effort normal format upgrade
     // fails: without a snapshot it must be unavailable again on every open.
@@ -1205,7 +1212,7 @@ fn prepare_lightroom_replay(catalog: &mut Catalog, report: &LoadReport, marker: 
         catalog.retire_lightroom_identity();
     }
     let unavailable_at_replay_start = matches!(catalog.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable);
-    Ok(LightroomReplay { unavailable_at_replay_start, saw_positive, must_retire })
+    Ok(LightroomReplay { unavailable_at_replay_start, saw_authority, must_retire })
 }
 
 fn has_transfer_evidence(op: &Op) -> bool {
@@ -1558,6 +1565,9 @@ impl Journal {
                 return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know")));
             }
             let gap = record.as_ref().is_some_and(|(seq, _)| *seq > j.seq.saturating_add(1));
+            // A complete identity-bearing record is evidence even if the
+            // operation fails, installs then clears bindings, or follows a gap.
+            lightroom_replay.saw_authority |= record.as_ref().is_some_and(|(seq, op)| *seq > j.seq && has_lightroom_identity(op));
             match record {
                 Some((seq, op)) if seq <= j.seq => {
                     // already in the snapshot
@@ -1582,7 +1592,7 @@ impl Journal {
                     } else {
                         report.replayed += 1;
                     }
-                    lightroom_replay.saw_positive |= catalog.lightroom_identity().has_positive_bindings();
+                    lightroom_replay.saw_authority |= catalog.lightroom_identity().has_positive_bindings();
                     j.seq = seq;
                 }
                 _ => {
@@ -1595,7 +1605,10 @@ impl Journal {
                     let mut rest_has_good = false;
                     for l in log[next..].split(|b| *b == b'\n') {
                         match std::str::from_utf8(l).map(|l| decode_line(l.trim_end_matches('\r'))) {
-                            Ok(Line::Record(..)) => rest_has_good = true,
+                            Ok(Line::Record(seq, op)) => {
+                                rest_has_good = true;
+                                lightroom_replay.saw_authority |= seq > j.seq && has_lightroom_identity(&op);
+                            }
                             // refused before anything is modified
                             Ok(Line::Newer(seq)) => return Err(newer(format!("{LOG} record {seq} holds a change this version doesn't know"))),
                             Ok(Line::Bad) | Err(_) => {}
@@ -1614,14 +1627,14 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
-        let lightroom_recovery = j.retire_replayed_lightroom_identity(
+        let lightroom_recovery = Self::retire_replayed_lightroom_identity(
             &mut catalog,
             &mut report,
             lightroom_replay,
             &mut damaged_at,
             (good_end, log.len()),
             uncertain_terminal,
-        )?;
+        );
         let (transfer_recovery, retired_transfer) = j.retire_replayed_transfer_authority(
             &mut catalog,
             &mut report,
@@ -1646,6 +1659,9 @@ impl Journal {
             // authorize reversal of an earlier subjective decision.
             catalog.retire_cull_receipt();
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
+            // Preserve the damaged log first: a refusal to keep its copy must
+            // leave the active files untouched, without creating a new fence.
+            ensure_lightroom_recovery_if(j.store.as_mut(), lightroom_recovery)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
             match older {
                 // (its log goes either way: the snapshot it was is kept like any other upgrade's)
@@ -1657,6 +1673,8 @@ impl Journal {
             }
             report.damaged = Some(name);
         } else {
+            // The fence still precedes truncation or any recovery snapshot.
+            ensure_lightroom_recovery_if(j.store.as_mut(), lightroom_recovery)?;
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
                 log::warn!("catalog log: dropped a torn final record ({} bytes)", report.torn_bytes);
@@ -1727,14 +1745,13 @@ impl Journal {
     }
 
     fn retire_replayed_lightroom_identity(
-        &mut self,
         catalog: &mut Catalog,
         report: &mut LoadReport,
         replay: LightroomReplay,
         damaged_at: &mut Option<usize>,
         bounds: (usize, usize),
         uncertain_terminal: bool,
-    ) -> Result<bool> {
+    ) -> bool {
         let (good_end, log_len) = bounds;
         let became_unavailable =
             !replay.unavailable_at_replay_start && matches!(catalog.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Unavailable);
@@ -1743,24 +1760,29 @@ impl Journal {
         // fragment existed. A full corrupt terminal line or valid future gap
         // is genuine uncertainty, as are lost segments, failed operations,
         // partial rollback and existing recovery markers.
-        let unsound = replay.must_retire || became_unavailable || report.failed != 0 || damaged_at.is_some() || uncertain_terminal;
-        if !unsound {
-            return Ok(false);
+        let saw_authority = replay.saw_authority || catalog.lightroom_identity().has_positive_bindings();
+        let unsound = replay.must_retire
+            || became_unavailable
+            || report.failed != 0
+            || !report.repaired.is_empty()
+            || damaged_at.is_some()
+            || uncertain_terminal;
+        if !unsound || !(saw_authority || replay.must_retire || became_unavailable) {
+            // An ordinary catalog with no positive map or identity-bearing
+            // record has no migration authority to revive. Preserve the usual
+            // damaged-copy/torn-tail behavior; a log-only owner is already
+            // Unavailable, and a persisted Unavailable state stays so.
+            return false;
         }
-        // The fence precedes any truncation, replacement, or kept-record publication.
-        // The next interrupted open repeats retirement, no matter which snapshot was durable.
-        // If a prior or replayed authoritative map could have been concealed by bad bytes,
-        // preserve the damaged tail until the safe snapshot is published. A never-adopted
-        // legacy owner has no map to revive; keep its ordinary torn-tail report, with the
-        // synced fence still making the unavailable provenance durable across truncation.
-        let retain_tail = replay.saw_positive || catalog.lightroom_identity().has_positive_bindings();
-        ensure_lightroom_recovery(self.store.as_mut())?;
         catalog.retire_lightroom_identity();
         report.repaired.push("Lightroom migration identity retired during uncertain recovery".into());
-        if good_end < log_len && retain_tail {
+        if good_end < log_len && saw_authority {
+            // Retain the questionable tail as evidence when migration authority
+            // could have been concealed. The caller keeps/syncs its copy before
+            // creating the fence, and fences before changing any active files.
             *damaged_at = Some(damaged_at.unwrap_or(good_end));
         }
-        Ok(true)
+        true
     }
 
     fn retire_replayed_transfer_authority(
