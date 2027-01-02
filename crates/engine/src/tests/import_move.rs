@@ -941,10 +941,39 @@ fn assert_later_foreign_add_paths(folders: [&Path; 3], expected: &[(String, u64)
     }
 }
 
-/// A foreign JPEG that appears only after a lone Copy cannot gain source-family
-/// identity from a previously published RAW, even with identical metadata.
-fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
-    use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind, PhotoId};
+struct LaterForeignFixture {
+    base: PathBuf,
+    lib: PathBuf,
+    source: PathBuf,
+    dest: PathBuf,
+    foreign: PathBuf,
+    raw: PathBuf,
+    raw_size: u64,
+    same_folder: bool,
+}
+
+struct LaterForeignCopy {
+    raw_id: lightcraft_catalog::PhotoId,
+    copied_path: PathBuf,
+    jpg: PathBuf,
+    jpg_name: String,
+    dest_before: Vec<(String, u64)>,
+}
+
+struct LaterForeignPublication {
+    jpg_size: u64,
+    expected: Vec<(String, u64)>,
+}
+
+struct LaterForeignWarm {
+    ids: [lightcraft_catalog::PhotoId; 2],
+    first: [CopyPairRecord; 2],
+    account: Value,
+    parents: [Option<lightcraft_catalog::PhotoId>; 2],
+    members: [Vec<lightcraft_catalog::PhotoId>; 2],
+}
+
+fn later_foreign_fixture(same_folder: bool) -> LaterForeignFixture {
     let base = std::fs::canonicalize(temp_dir(if same_folder { "lone-copy-then-foreign-add" } else { "lone-copy-then-separate-add" })).unwrap();
     let lib = base.join("library");
     let source = base.join("source");
@@ -961,28 +990,61 @@ fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
     assert!(raw_size > 0 && raw_size < 1_000_000);
     assert!(copy_pair_inventory(&dest).is_empty());
     assert!(copy_pair_inventory(&foreign).is_empty());
+    LaterForeignFixture { base, lib, source, dest, foreign, raw, raw_size, same_folder }
+}
 
-    let single_id = |r: &Value| {
-        assert_eq!(len(r, "imported"), 1, "{r}");
-        assert_eq!(len(r, "failed"), 0, "{r}");
-        assert_eq!(len(r, "duplicates"), 0, "{r}");
-        PhotoId(r["imported"][0].as_u64().unwrap())
-    };
-    let mark = |s: &mut Session, id: PhotoId, flag: &str, rating: u8, label: &str| {
-        s.execute("photo.flag", &json!({"id":id.0,"flag":flag})).unwrap();
-        s.execute("photo.rate", &json!({"id":id.0,"rating":rating})).unwrap();
-        s.execute("photo.label", &json!({"ids":[id.0],"label":label})).unwrap();
-    };
-    let assert_raw_mark = |s: &Session, id: PhotoId| {
-        let p = s.catalog.photo(id).unwrap();
-        let green = s.catalog.label_from_name("Green");
-        assert!(green.is_some());
-        assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Pick, 5, green, false));
-    };
-    let mut s = copy_pair_session(&lib);
+fn later_foreign_single_id(r: &Value) -> lightcraft_catalog::PhotoId {
+    assert_eq!(len(r, "imported"), 1, "{r}");
+    assert_eq!(len(r, "failed"), 0, "{r}");
+    assert_eq!(len(r, "duplicates"), 0, "{r}");
+    lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
+}
+
+fn later_foreign_mark(s: &mut Session, id: lightcraft_catalog::PhotoId, flag: &str, rating: u8, label: &str) {
+    s.execute("photo.flag", &json!({"id":id.0,"flag":flag})).unwrap();
+    s.execute("photo.rate", &json!({"id":id.0,"rating":rating})).unwrap();
+    s.execute("photo.label", &json!({"ids":[id.0],"label":label})).unwrap();
+}
+
+fn later_foreign_assert_raw_mark(s: &Session, id: lightcraft_catalog::PhotoId) {
+    use lightcraft_catalog::Flag;
+    let p = s.catalog.photo(id).unwrap();
+    let green = s.catalog.label_from_name("Green");
+    assert!(green.is_some());
+    assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Pick, 5, green, false));
+}
+
+fn later_foreign_assert_both_marks(s: &Session, ids: [lightcraft_catalog::PhotoId; 2]) {
+    use lightcraft_catalog::Flag;
+    let [jpg_id, raw_id] = ids;
+    later_foreign_assert_raw_mark(s, raw_id);
+    let p = s.catalog.photo(jpg_id).unwrap();
+    let red = s.catalog.label_from_name("Red");
+    assert!(red.is_some());
+    assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Reject, 1, red, false));
+}
+
+fn later_foreign_assert_single_account(s: &mut Session) {
+    let account = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(account["originalFiles"], 1);
+    assert_eq!(account["photos"], 1);
+    assert_eq!(account["companionsFolded"], 0);
+}
+
+fn later_foreign_account(s: &mut Session) -> Value {
+    let a = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(a["originalFiles"], 2);
+    assert_eq!(a["hiddenByFilters"], 0);
+    assert_eq!(a["photos"].as_u64().unwrap() + a["companionsFolded"].as_u64().unwrap(), 2);
+    a
+}
+
+fn later_foreign_initial_copy(f: &LaterForeignFixture) -> LaterForeignCopy {
+    use lightcraft_catalog::{CaptureProvenance, MediaKind};
+    let mut s = copy_pair_session(&f.lib);
     s.execute("library.pairs", &json!({"on":false})).unwrap();
-    let copied = copy_pair_import(&mut s, std::slice::from_ref(&raw), &dest);
-    let raw_id = single_id(&copied);
+    let copied = copy_pair_import(&mut s, std::slice::from_ref(&f.raw), &f.dest);
+    let raw_id = later_foreign_single_id(&copied);
     let p = s.catalog.photo(raw_id).unwrap();
     assert_eq!(s.catalog.len(), 1);
     assert_eq!(p.kind, MediaKind::Raw);
@@ -990,111 +1052,138 @@ fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
     assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
     assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
     assert_eq!((p.width as usize, p.height as usize), SAME_PAIR_DIM);
-    assert_eq!(p.file_size, raw_size);
+    assert_eq!(p.file_size, f.raw_size);
     let copied_path = PathBuf::from(p.library_file().unwrap());
-    assert_eq!(copied_path.parent(), Some(dest.as_path()));
+    assert_eq!(copied_path.parent(), Some(f.dest.as_path()));
     let copied_name = copied_path.file_name().unwrap().to_str().unwrap().to_string();
     // Name the later foreign JPEG after the actual published RAW stem, not
     // after a predicted allocator choice. Even renaming every Copy cannot
     // prevent this separately created file from being admitted later.
-    let jpg = foreign.join(&copied_name).with_extension("JPG");
+    let jpg = f.foreign.join(&copied_name).with_extension("JPG");
     let jpg_name = jpg.file_name().unwrap().to_str().unwrap().to_string();
-    let account = s.execute("library.account", &json!({})).unwrap();
-    assert_eq!(account["originalFiles"], 1);
-    assert_eq!(account["photos"], 1);
-    assert_eq!(account["companionsFolded"], 0);
-    mark(&mut s, raw_id, "pick", 5, "green");
-    assert_raw_mark(&s, raw_id);
-    let dest_before = copy_pair_inventory(&dest);
-    assert_eq!(dest_before, [(copied_name, raw_size)]);
+    later_foreign_assert_single_account(&mut s);
+    later_foreign_mark(&mut s, raw_id, "pick", 5, "green");
+    later_foreign_assert_raw_mark(&s, raw_id);
+    let dest_before = copy_pair_inventory(&f.dest);
+    assert_eq!(dest_before, [(copied_name, f.raw_size)]);
     assert!(!jpg.exists());
     s.close_library().unwrap();
     drop(s);
+    LaterForeignCopy { raw_id, copied_path, jpg, jpg_name, dest_before }
+}
 
+fn later_foreign_publish(f: &LaterForeignFixture, copied: &LaterForeignCopy) -> LaterForeignPublication {
     // A different authoring/publication occurs only after the original Copy
     // has finished and its catalog owner has been closed. No allocator at
     // Copy time could have seen this later file.
-    assert!(!jpg.exists());
-    write_copy_pair_jpeg(&jpg, SAME_PAIR_DIM, 39, SAME_PAIR_DATE);
-    let jpg_size = std::fs::metadata(&jpg).unwrap().len();
-    assert!(jpg_size > 0 && raw_size + jpg_size < 1_000_000);
-    let mut expected = dest_before;
-    if same_folder {
-        expected.push((jpg_name.clone(), jpg_size));
+    assert!(!copied.jpg.exists());
+    write_copy_pair_jpeg(&copied.jpg, SAME_PAIR_DIM, 39, SAME_PAIR_DATE);
+    let jpg_size = std::fs::metadata(&copied.jpg).unwrap().len();
+    assert!(jpg_size > 0 && f.raw_size + jpg_size < 1_000_000);
+    let mut expected = copied.dest_before.clone();
+    if f.same_folder {
+        expected.push((copied.jpg_name.clone(), jpg_size));
     }
     expected.sort();
-    assert_eq!(copy_pair_inventory(&dest), expected);
-    let mut s = copy_pair_session(&lib);
+    assert_eq!(copy_pair_inventory(&f.dest), expected);
+    LaterForeignPublication { jpg_size, expected }
+}
+
+fn later_foreign_reopen_and_add(f: &LaterForeignFixture, copied: &LaterForeignCopy) -> (Session, [lightcraft_catalog::PhotoId; 2]) {
+    let mut s = copy_pair_session(&f.lib);
     assert_eq!(s.catalog.len(), 1);
-    assert_raw_mark(&s, raw_id);
-    let p = s.catalog.photo(raw_id).unwrap();
-    assert_eq!(Path::new(p.library_file().unwrap()), copied_path);
-    let before_add = s.execute("library.account", &json!({})).unwrap();
-    assert_eq!(before_add["originalFiles"], 1);
-    assert_eq!(before_add["photos"], 1);
-    assert_eq!(before_add["companionsFolded"], 0);
+    later_foreign_assert_raw_mark(&s, copied.raw_id);
+    let p = s.catalog.photo(copied.raw_id).unwrap();
+    assert_eq!(Path::new(p.library_file().unwrap()), copied.copied_path);
+    later_foreign_assert_single_account(&mut s);
     s.execute("library.pairs", &json!({"on":false})).unwrap();
-    let added = s.execute("library.import", &json!({"paths":[&jpg],"mode":"add"})).unwrap();
-    let jpg_id = single_id(&added);
-    assert_ne!(jpg_id, raw_id);
-    let ids = [jpg_id, raw_id];
-    let records = |s: &Session| later_foreign_add_records(s, ids, [jpg_size, raw_size], [&foreign, &dest], &jpg);
-    let account = |s: &mut Session| {
-        let a = s.execute("library.account", &json!({})).unwrap();
-        assert_eq!(a["originalFiles"], 2);
-        assert_eq!(a["hiddenByFilters"], 0);
-        assert_eq!(a["photos"].as_u64().unwrap() + a["companionsFolded"].as_u64().unwrap(), 2);
-        a
-    };
-    let assert_marks = |s: &Session| {
-        assert_raw_mark(s, raw_id);
-        let p = s.catalog.photo(jpg_id).unwrap();
-        let red = s.catalog.label_from_name("Red");
-        assert!(red.is_some());
-        assert_eq!((p.flag, p.rating, p.label, p.deleted), (Flag::Reject, 1, red, false));
-    };
-    let first = records(&s);
-    assert_eq!(first[1].path, copied_path);
+    let added = s.execute("library.import", &json!({"paths":[&copied.jpg],"mode":"add"})).unwrap();
+    let jpg_id = later_foreign_single_id(&added);
+    assert_ne!(jpg_id, copied.raw_id);
+    (s, [jpg_id, copied.raw_id])
+}
+
+fn later_foreign_records_of(
+    s: &Session,
+    f: &LaterForeignFixture,
+    copied: &LaterForeignCopy,
+    published: &LaterForeignPublication,
+    ids: [lightcraft_catalog::PhotoId; 2],
+) -> [CopyPairRecord; 2] {
+    later_foreign_add_records(s, ids, [published.jpg_size, f.raw_size], [&f.foreign, &f.dest], &copied.jpg)
+}
+
+fn later_foreign_assert_paths(f: &LaterForeignFixture, copied: &LaterForeignCopy, published: &LaterForeignPublication) {
+    assert_later_foreign_add_paths(
+        [&f.dest, &f.source, &f.foreign],
+        &published.expected,
+        &copied.jpg,
+        &copied.jpg_name,
+        [published.jpg_size, f.raw_size],
+        f.same_folder,
+    );
+}
+
+fn later_foreign_mark_warm(f: &LaterForeignFixture, copied: &LaterForeignCopy, published: &LaterForeignPublication) -> LaterForeignWarm {
+    use lightcraft_catalog::Flag;
+    let (mut s, ids) = later_foreign_reopen_and_add(f, copied);
+    let jpg_id = ids[0];
+    let first = later_foreign_records_of(&s, f, copied, published, ids);
+    assert_eq!(first[1].path, copied.copied_path);
     let before_mark = s.catalog.photo(jpg_id).unwrap();
     assert_eq!((before_mark.flag, before_mark.rating, before_mark.label), (Flag::None, 0, None));
-    mark(&mut s, jpg_id, "reject", 1, "red");
-    assert_marks(&s);
+    later_foreign_mark(&mut s, jpg_id, "reject", 1, "red");
+    later_foreign_assert_both_marks(&s, ids);
     s.execute("library.pairs", &json!({"on":true})).unwrap();
     assert!(s.catalog.settings().pairs);
-    assert_marks(&s);
-    let warm = account(&mut s);
-    let warm_parents = ids.map(|id| s.catalog.companion_of(id));
-    let warm_members = ids.map(|id| s.catalog.companions(id).to_vec());
-    let assert_paths = || assert_later_foreign_add_paths([&dest, &source, &foreign], &expected, &jpg, &jpg_name, [jpg_size, raw_size], same_folder);
-    assert_paths();
+    later_foreign_assert_both_marks(&s, ids);
+    let account = later_foreign_account(&mut s);
+    let parents = ids.map(|id| s.catalog.companion_of(id));
+    let members = ids.map(|id| s.catalog.companions(id).to_vec());
+    later_foreign_assert_paths(f, copied, published);
     s.close_library().unwrap();
     drop(s);
+    LaterForeignWarm { ids, first, account, parents, members }
+}
 
-    let mut cold = copy_pair_session(&lib);
+fn later_foreign_assert_cold(f: &LaterForeignFixture, copied: &LaterForeignCopy, published: &LaterForeignPublication, warm: &LaterForeignWarm) {
+    let mut cold = copy_pair_session(&f.lib);
     assert!(cold.catalog.settings().pairs);
-    assert_eq!(records(&cold), first);
-    assert_marks(&cold);
-    assert_paths();
-    let after = account(&mut cold);
-    let cold_parents = ids.map(|id| cold.catalog.companion_of(id));
-    let cold_members = ids.map(|id| cold.catalog.companions(id).to_vec());
+    assert_eq!(later_foreign_records_of(&cold, f, copied, published, warm.ids), warm.first);
+    later_foreign_assert_both_marks(&cold, warm.ids);
+    later_foreign_assert_paths(f, copied, published);
+    let after = later_foreign_account(&mut cold);
+    let cold_parents = warm.ids.map(|id| cold.catalog.companion_of(id));
+    let cold_members = warm.ids.map(|id| cold.catalog.companions(id).to_vec());
     for key in ["photos", "companionsFolded", "originalFiles", "picked", "rejected", "undecided"] {
-        assert_eq!(warm[key], after[key], "{key}");
+        assert_eq!(warm.account[key], after[key], "{key}");
     }
-    assert_eq!(warm_parents, cold_parents);
-    assert_eq!(warm_members, cold_members);
+    assert_eq!(warm.parents, cold_parents);
+    assert_eq!(warm.members, cold_members);
+    let [jpg_id, raw_id] = warm.ids;
+    let same_folder = f.same_folder;
     eprintln!(
         "lone Copy={raw_id:?} later foreign Add={jpg_id:?} same folder={same_folder}: parents={cold_parents:?}, members={cold_members:?}, account={after}"
     );
     // Late desired guard. The physically separate control must pass first.
     // In the old same-folder lane the picked RAW acquires the rejected JPEG.
     // No linked action is exercised on the wrong group.
-    assert_eq!(cold_parents, [None, None], "later unrelated Add must not become a prior Copy's companion; {first:?}");
+    assert_eq!(cold_parents, [None, None], "later unrelated Add must not become a prior Copy's companion; {:?}", warm.first);
     assert!(cold_members.iter().all(Vec::is_empty));
     assert_eq!(after["photos"], 2);
     assert_eq!(after["companionsFolded"], 0);
     cold.close_library().unwrap();
-    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A foreign JPEG that appears only after a lone Copy cannot gain source-family
+/// identity from a previously published RAW, even with identical metadata.
+fn exercise_later_foreign_add_after_lone_copy(same_folder: bool) {
+    let f = later_foreign_fixture(same_folder);
+    let copied = later_foreign_initial_copy(&f);
+    let published = later_foreign_publish(&f, &copied);
+    let warm = later_foreign_mark_warm(&f, &copied, &published);
+    later_foreign_assert_cold(&f, &copied, &published, &warm);
+    let _ = std::fs::remove_dir_all(&f.base);
 }
 
 #[test]

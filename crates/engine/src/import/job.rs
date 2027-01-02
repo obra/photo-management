@@ -1391,6 +1391,50 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Choose the transfer route after any earlier pending name-family transfer has completed.
+    /// The symbolic-link Keep receipt must precede its Copy transfer slot.
+    fn planned_transfer_how(
+        &self,
+        opts: &ImportOptions,
+        path: &str,
+        name: Option<String>,
+        own: String,
+        stems: &crate::sidecar::ImportStems,
+        plan: &mut Plan,
+    ) -> How {
+        if let Some(watch) = &opts.watch {
+            // The earlier copy can also have been added manually.
+            let previous = watch.previous(path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+            let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+            How::Watched { previous, calendar }
+        } else if self.mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(path)) {
+            How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(path) }
+        } else {
+            if self.mode == ImportMode::Move {
+                let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.to_string(), reason: reason.into() })));
+            }
+            How::Copy { name }
+        }
+    }
+
+    /// Retain a completed restore check and its proven intact original, if any.
+    fn remember_restore_check(
+        out: &mut Prepared,
+        originals: &mut HashMap<String, (PhotoId, String)>,
+        path: &str,
+        id: PhotoId,
+        hash: &str,
+        check: Option<RestoreCheck>,
+    ) {
+        if let Some(check) = check {
+            if check.stamp.is_some() && check.content_matches == Some(true) {
+                originals.insert(path.to_string(), (id, hash.to_string()));
+            }
+            out.restore_checks.insert(id, check);
+        }
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1523,12 +1567,7 @@ impl ImportJob {
                         continue;
                     }
                 };
-                if let Some(check) = check {
-                    if check.stamp.is_some() && check.content_matches == Some(true) {
-                        originals.insert(path.clone(), (*id, hash.clone()));
-                    }
-                    out.restore_checks.insert(*id, check);
-                }
+                Self::remember_restore_check(&mut out, &mut originals, &path, *id, hash, check);
                 if regenerate {
                     out.regenerate.insert(hash.clone(), *id);
                     duplicate_of = None;
@@ -1619,20 +1658,7 @@ impl ImportJob {
                     if mode == ImportMode::Copy && name.is_none() && opts.watch.is_none() && !opts.convert_dng {
                         name = common_copy_name(&path, &dir, &mut pair_names);
                     }
-                    let how = if let Some(watch) = &opts.watch {
-                        // The earlier copy can also have been added manually.
-                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
-                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
-                        How::Watched { previous, calendar }
-                    } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
-                    } else {
-                        if mode == ImportMode::Move {
-                            let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                        }
-                        How::Copy { name }
-                    };
+                    let how = self.planned_transfer_how(&opts, &path, name, own, &stems, &mut plan);
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
                     plan.slots.push(Slot::Transfer);
