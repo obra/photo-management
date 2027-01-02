@@ -18,6 +18,9 @@
 //! The Text rules' text follows every op that changes a photo's fields, and the photo moving to another place in memory.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::columns::{push_lowercase, tag};
@@ -38,6 +41,9 @@ pub(crate) struct Indexes {
     /// File name, lower-cased ([`file_name_index_key`]) → the photos whose file has it (same
     /// states as `folders`).
     names: OnceLock<HashMap<String, HashSet<PhotoId>>>,
+    /// Path-only source custody, including missing, deleted, Local and virtual File rows.
+    #[cfg(unix)]
+    source_admission: OnceLock<SourceAdmissionPaths>,
     /// Sidecar stem key, matching the engine's naming policy.
     stems: OnceLock<HashMap<String, Vec<PhotoId>>>,
     /// The library's keywords, and the photos that have them.
@@ -153,6 +159,15 @@ impl Indexes {
         if let Some(m) = self.names.get_mut() {
             rekey(m, id, old.and_then(file_name_index_key), new.and_then(file_name_index_key));
         }
+        #[cfg(unix)]
+        if let Some(index) = self.source_admission.get_mut() {
+            if let Some(path) = old {
+                index.remove(id, path);
+            }
+            if let Some(path) = new {
+                index.insert(id, path);
+            }
+        }
         if let Some(index) = self.stems.get_mut() {
             if let Some(key) = old.map(sidecar_stem_key)
                 && let Some(ids) = index.get_mut(&key)
@@ -178,6 +193,142 @@ impl Indexes {
     #[cfg(test)]
     pub(crate) fn keywords_built(&self) -> bool {
         self.keywords.get().is_some()
+    }
+}
+
+/// The catalog spelling of a source, without asking the filesystem to identify it.
+pub fn source_path_key(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(crate::query::folder_key(&path.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        // No symlink resolution: collapse only the recorded lexical spelling.
+        // This intentionally treats a potentially ambiguous parent traversal conservatively.
+        use std::path::Component;
+        let mut key = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::ParentDir if key.components().next_back().is_some_and(|p| matches!(p, Component::Normal(_))) => {
+                    key.pop();
+                }
+                Component::ParentDir if key.has_root() => {}
+                _ => key.push(part.as_os_str()),
+            }
+        }
+        // macOS commonly uses case-insensitive volumes; refuse known
+        // differing-case records conservatively even on case-sensitive Mac disks.
+        // This does not claim every filesystem's Unicode equivalence.
+        if cfg!(target_os = "macos") { PathBuf::from(key.to_string_lossy().to_lowercase()) } else { key }
+    }
+}
+
+/// The folder `path` is in (`.` for a bare file name).
+pub fn source_parent(path: &Path) -> &Path {
+    path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// Derived pathname facts for owner-side source admission, not physical file identity.
+/// All keys retain the existing cross-platform basename gate. Absolute lexical keys
+/// and raw physical parent spellings are separate: resolving `..` lexically must
+/// not alter the path passed to filesystem metadata. Relative records are checked
+/// against the current cwd by the caller rather than cached as absolute keys.
+#[cfg(unix)]
+#[derive(Default)]
+pub struct SourceAdmissionPaths {
+    lexical: BTreeMap<String, BTreeMap<PathBuf, Vec<PhotoId>>>,
+    relative: BTreeMap<String, Vec<PhotoId>>,
+    parents: BTreeMap<OsString, BTreeMap<String, Vec<PhotoId>>>,
+    by_name: BTreeMap<String, BTreeSet<OsString>>,
+}
+
+#[cfg(unix)]
+fn remove_admission_id<K: Ord + std::borrow::Borrow<Q>, Q: Ord + ?Sized>(map: &mut BTreeMap<K, Vec<PhotoId>>, key: &Q, id: PhotoId) -> bool {
+    let Some(ids) = map.get_mut(key) else { return false };
+    ids.retain(|p| *p != id);
+    if ids.is_empty() {
+        map.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(unix)]
+impl SourceAdmissionPaths {
+    fn insert(&mut self, id: PhotoId, path: &str) {
+        let Some(name) = file_name_index_key(path) else { return };
+        let raw = Path::new(path);
+        if !raw.is_absolute() {
+            self.relative.entry(name).or_default().push(id);
+            return;
+        }
+        self.lexical.entry(name.clone()).or_default().entry(source_path_key(raw)).or_default().push(id);
+        let parent = source_parent(raw).as_os_str().to_os_string();
+        let ids = self.parents.entry(parent.clone()).or_default().entry(name.clone()).or_default();
+        if ids.is_empty() {
+            self.by_name.entry(name).or_default().insert(parent);
+        }
+        ids.push(id);
+    }
+
+    fn remove(&mut self, id: PhotoId, path: &str) {
+        let Some(name) = file_name_index_key(path) else { return };
+        let raw = Path::new(path);
+        if !raw.is_absolute() {
+            remove_admission_id(&mut self.relative, &name, id);
+            return;
+        }
+        if let Some(paths) = self.lexical.get_mut(&name) {
+            remove_admission_id(paths, &source_path_key(raw), id);
+            if paths.is_empty() {
+                self.lexical.remove(&name);
+            }
+        }
+        self.remove_parent(id, &name, source_parent(raw).as_os_str());
+    }
+
+    fn remove_parent(&mut self, id: PhotoId, name: &str, parent: &OsStr) {
+        let Some(names) = self.parents.get_mut(parent) else { return };
+        let removed_last = remove_admission_id(names, name, id);
+        if names.is_empty() {
+            self.parents.remove(parent);
+        }
+        if removed_last && let Some(parents) = self.by_name.get_mut(name) {
+            parents.remove(parent);
+            if parents.is_empty() {
+                self.by_name.remove(name);
+            }
+        }
+    }
+
+    /// Absolute normalized pathname matches in the original basename bucket.
+    pub fn lexical_ids(&self, name: &str, key: &Path) -> &[PhotoId] {
+        self.lexical.get(name).and_then(|paths| paths.get(key)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Relative spelling candidates, resolved afresh by the caller.
+    pub fn relative_ids(&self, name: &str) -> &[PhotoId] {
+        self.relative.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The raw native parent paths containing this basename, irrespective of availability.
+    pub fn parents_for_name(&self, name: &str) -> Option<&BTreeSet<OsString>> {
+        self.by_name.get(name)
+    }
+
+    pub fn parent_ids(&self, parent: &OsStr, name: &str) -> &[PhotoId] {
+        self.parents.get(parent).and_then(|names| names.get(name)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn parents(&self) -> impl Iterator<Item = &OsString> {
+        self.parents.keys()
+    }
+
+    pub fn parent_count(&self) -> usize {
+        self.parents.len()
     }
 }
 
@@ -671,6 +822,21 @@ impl Catalog {
     /// about one set entry per photo.
     pub fn photos_named_any_case(&self, name_lower: &str) -> Vec<PhotoId> {
         sorted(self.index.names.get_or_init(|| self.file_index("name", file_name_index_key)).get(name_lower))
+    }
+
+    /// All File pathname claims, rebuilt on first use and maintained by file_changed
+    /// through the same op paths as the other derived file indexes.
+    #[cfg(unix)]
+    pub fn source_admission_paths(&self) -> &SourceAdmissionPaths {
+        self.index.source_admission.get_or_init(|| {
+            let mut index = SourceAdmissionPaths::default();
+            for photo in self.photos() {
+                if let Some(path) = file_path(&photo.source) {
+                    index.insert(photo.id, path);
+                }
+            }
+            index
+        })
     }
 
     /// Build once, then keep the sidecar stem index up to date as files move.

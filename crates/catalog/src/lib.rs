@@ -53,8 +53,10 @@ pub use album_photos::AlbumRun;
 pub use columns::{GearCounts, LibraryCounts, transfer_pair_compatible};
 pub use dates::{DateRun, GroupBy};
 pub use folders::{FolderNode, FolderRecord};
+#[cfg(unix)]
+pub use index::SourceAdmissionPaths;
 use index::file_path;
-pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key, sidecar_stem_key};
+pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key, sidecar_stem_key, source_parent, source_path_key};
 pub use journal::{Journal, LoadReport, PersistStats, PreparedBackup, SnapshotPolicy, SnapshotTiming};
 pub use keywords::KeywordNode;
 use lightcraft_develop::{DenoiseModelPin, DevelopSettings};
