@@ -4,7 +4,7 @@ use lightcraft_geom::CropGeometry;
 // running the real file step. Their imported IDs represent newly allocated
 // records. Real Session imports capture marks before that step instead.
 fn apply_prepared(s: &mut crate::Session, data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
-    let mut existing_marks = marks_before_import(s, &data, context.index);
+    let mut existing_marks = marks_before_import(s, &data, &*context.index)?;
     for &id in &context.files.imported {
         existing_marks.remove(&PhotoId(id));
     }
@@ -5503,4 +5503,440 @@ fn the_text_defaults_cover_everything_the_text_writes() {
     p.develop = Arc::new(start.merged(&partial).unwrap());
     assert_ne!(*p.develop, start);
     assert_eq!(at_text_defaults(&p, false).unwrap(), start);
+}
+
+// The old catalog format had no owner-bound Lightroom map in its snapshot.
+// Build a genuine old-format authored snapshot, rather than removing fields
+// from a live user's library or guessing its old migration authority.
+fn native_legacy_lightroom_owner(path: &Path, catalog: &lightcraft_catalog::Catalog) {
+    std::fs::create_dir_all(path).unwrap();
+    std::fs::write(
+        path.join("catalog.snap"),
+        serde_json::to_vec(&json!({"format":"lightcraft-catalog","version":1007,"seq":0,"catalog":catalog})).unwrap(),
+    ).unwrap();
+}
+
+fn legacy_lr_master(catalog: &mut lightcraft_catalog::Catalog, path: &Path) -> PhotoId {
+    let id = catalog.alloc_photo_id();
+    let mut p = Photo::new(
+        id,
+        Source::File { path: path.to_string_lossy().into_owned() },
+        "test.ARW",
+        "ARW",
+        20,
+        10,
+        "2026-01-01",
+    );
+    p.flag = Flag::Pick;
+    p.rating = 5;
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+#[test]
+fn lightroom_legacy_healthy_master_only_preserves_manual_album_and_local_marks() {
+    use crate::lightroom_fixture as fixture;
+    use lightcraft_catalog::lightroom_identity::LightroomIdentity;
+    let dir = fixture::dir("legacy-lightroom-master-only");
+    let originals = dir.join("originals");
+    let original = originals.join("Photos/test.ARW");
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let lrcat = dir.join("master-only.lrcat");
+    fixture::write(&lrcat, &fixture::one_photo(&originals, ""));
+    let library = dir.join("old-owner");
+    let mut old = lightcraft_catalog::Catalog::new();
+    let master = legacy_lr_master(&mut old, &original);
+    let album = old.alloc_album_id();
+    old.apply(Op::AddAlbum { album: Album::new(album, "Manual album") }).unwrap();
+    native_legacy_lightroom_owner(&library, &old);
+    std::fs::create_dir_all(library.join("Interop")).unwrap();
+    // If consulted as authority this is not even a readable map. It is a
+    // deliberately invalid authored fixture, not an existing user file.
+    std::fs::write(library.join("Interop/lightroom-index.json"), b"not a migration identity").unwrap();
+
+    let params = json!({"path":lrcat,"updateExisting":false});
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::LegacyUnadopted));
+    let first = s.execute("library.importLightroom", &params).unwrap();
+    assert_eq!(first["imported"], 0);
+    assert_eq!(first["mapping"]["1"], master.0);
+    assert_eq!(s.catalog.album(album).unwrap().name, "Manual album");
+    assert_eq!((s.catalog.photo(master).unwrap().flag, s.catalog.photo(master).unwrap().rating), (Flag::Pick, 5));
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::LegacyUnadopted));
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+    let second = s.execute("library.importLightroom", &params).unwrap();
+    assert_eq!(second["imported"], 0);
+    assert_eq!(second["mapping"], first["mapping"]);
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (1, 1));
+    assert_eq!((s.catalog.photo(master).unwrap().flag, s.catalog.photo(master).unwrap().rating), (Flag::Pick, 5));
+    s.close_library().unwrap();
+    assert!(!original.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_legacy_ambiguous_restored_owner_refuses_import_but_allows_ordinary_marks() {
+    use crate::lightroom_fixture as fixture;
+    use lightcraft_catalog::lightroom_identity::LightroomIdentity;
+    let dir = fixture::dir("legacy-lightroom-ambiguous-owner");
+    let originals = dir.join("originals");
+    let original = originals.join("Photos/test.ARW");
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let lrcat = dir.join("mixed.lrcat");
+    restore_migration_catalog(&lrcat, &originals);
+    let source_dir = dir.join("old-owner");
+    let restored_dir = dir.join("restored-owner");
+    let backup_dir = dir.join("backups");
+    let mut old = lightcraft_catalog::Catalog::new();
+    let master = legacy_lr_master(&mut old, &original);
+    let copy_id = old.alloc_photo_id();
+    let mut copy = old.photo(master).unwrap().as_ref().clone();
+    copy.id = copy_id;
+    copy.copy_of = Some(master);
+    copy.copy_name = Some("Unknown old proof copy".into());
+    copy.flag = Flag::Reject;
+    copy.rating = 2;
+    old.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    let album = old.alloc_album_id();
+    old.apply(Op::AddAlbum { album: Album::new(album, "Unknown old album") }).unwrap();
+    native_legacy_lightroom_owner(&source_dir, &old);
+    let params = json!({"path":lrcat,"updateExisting":false});
+
+    let mut source = crate::Session::new();
+    source.open_library(&source_dir, false).unwrap();
+    assert!(matches!(source.catalog.lightroom_identity(), LightroomIdentity::LegacyUnadopted));
+    let witness = migration_restore_witness(&source);
+    let refused = source.execute("library.importLightroom", &params).unwrap_err().to_string();
+    assert!(refused.contains("historical source"), "{refused}");
+    assert_eq!(migration_restore_witness(&source), witness);
+    // This backup is written by the current reader from an old-format
+    // catalog, so its stamp can be v1008 but the identity remains absent.
+    let backup = source.execute("library.backupNow", &json!({"directory":backup_dir})).unwrap();
+    let point = backup["backup"]["point"].as_str().unwrap();
+    source.close_library().unwrap();
+
+    let mut target = crate::Session::new();
+    target.open_library(&restored_dir, false).unwrap();
+    target.execute("library.restoreBackup", &json!({"directory":backup_dir,"point":point,"confirm":true})).unwrap();
+    assert!(matches!(target.catalog.lightroom_identity(), LightroomIdentity::Unavailable));
+    let refused = target.execute("library.importLightroom", &params).unwrap_err().to_string();
+    assert!(refused.contains("unavailable after catalog recovery"), "{refused}");
+    assert_eq!(migration_restore_witness(&target), witness);
+    target.commit("Ordinary mark still works", Op::SetFlag { id: master, flag: Flag::None }).unwrap();
+    assert_eq!(target.catalog.photo(master).unwrap().flag, Flag::None);
+    target.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(migration_restore_witness(&target), witness);
+    target.close_library().unwrap();
+    target.open_library(&restored_dir, false).unwrap();
+    assert!(matches!(target.catalog.lightroom_identity(), LightroomIdentity::Unavailable));
+    let refused = target.execute("library.importLightroom", &params).unwrap_err().to_string();
+    assert!(refused.contains("unavailable after catalog recovery"), "{refused}");
+    assert_eq!(migration_restore_witness(&target), witness);
+    target.close_library().unwrap();
+    assert!(!original.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_canonical_delta_undo_redo_and_cold_reimport_ignore_old_mirror() {
+    use crate::lightroom_fixture as fixture;
+    use lightcraft_catalog::lightroom_identity::LightroomIdentity;
+    let dir = fixture::dir("lightroom-canonical-delta-history");
+    let originals = dir.join("originals");
+    let original = originals.join("Photos/test.ARW");
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let a = dir.join("a.lrcat");
+    let b = dir.join("b.lrcat");
+    restore_migration_catalog(&a, &originals);
+    restore_migration_other_catalog(&b, &originals);
+    let library = dir.join("library");
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::Ready(_)));
+    s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+    let a_params = json!({"path":a,"updateExisting":false});
+    let b_params = json!({"path":b,"updateExisting":false});
+    let first = s.execute("library.importLightroom", &a_params).unwrap();
+    let am = PhotoId(first["mapping"]["101"].as_u64().unwrap());
+    let ac = PhotoId(first["mapping"]["102"].as_u64().unwrap());
+    let witness_a = migration_restore_witness(&s);
+    let undo_before_b = s.undo.len();
+    let second = s.execute("library.importLightroom", &b_params).unwrap();
+    let bc = PhotoId(second["mapping"]["102"].as_u64().unwrap());
+    assert_eq!(second["imported"], 1);
+    assert_eq!(second["mapping"]["101"], am.0);
+    assert_ne!(ac, bc);
+    assert_eq!(s.catalog.photo(bc).unwrap().copy_of, Some(am));
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (3, 4));
+    assert_eq!(s.undo.len(), undo_before_b + 1);
+    let witness_b = migration_restore_witness(&s);
+    let charge = s.lightroom_history_charge().unwrap();
+    assert!(charge > 0 && charge < 1024 * 1024, "authored small delta charge: {charge}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(migration_restore_witness(&s), witness_a);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(migration_restore_witness(&s), witness_b);
+    assert_eq!(s.lightroom_history_charge().unwrap(), charge);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(migration_restore_witness(&s), witness_a);
+    s.close_library().unwrap();
+
+    // The destination still has the previously published B mirror. Only the
+    // canonical A snapshot + undo journal may authorize matching on reopen.
+    s.open_library(&library, false).unwrap();
+    assert_eq!(migration_restore_witness(&s), witness_a);
+    let again_a = s.execute("library.importLightroom", &a_params).unwrap();
+    assert_eq!(again_a["imported"], 0);
+    assert_eq!(again_a["mapping"], first["mapping"]);
+    let again_b = s.execute("library.importLightroom", &b_params).unwrap();
+    let new_bc = PhotoId(again_b["mapping"]["102"].as_u64().unwrap());
+    assert_eq!(again_b["imported"], 1);
+    assert_ne!(new_bc, ac);
+    assert_eq!(s.catalog.photo(new_bc).unwrap().copy_of, Some(am));
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (3, 4));
+    s.close_library().unwrap();
+    assert!(!original.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_ambiguous_physical_path_refuses_before_metadata_mutation() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("lightroom-ambiguous-master-path");
+    let originals = dir.join("originals");
+    let original = originals.join("Photos/test.ARW");
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    let source = dir.join("source.lrcat");
+    fixture::write(&source, &fixture::one_photo(&originals, ""));
+    let library = dir.join("library");
+    let mut old = lightcraft_catalog::Catalog::new();
+    let a = legacy_lr_master(&mut old, &original);
+    let b = legacy_lr_master(&mut old, &original);
+    assert_ne!(a, b);
+    old.apply(Op::SetDeleted { id: b, deleted: true }).unwrap();
+    native_legacy_lightroom_owner(&library, &old);
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    let witness = migration_restore_witness(&s);
+    let refused = s.execute("library.importLightroom", &json!({"path":source,"updateExisting":false})).unwrap_err().to_string();
+    assert!(refused.contains("multiple physical original owners"), "{refused}");
+    assert_eq!(migration_restore_witness(&s), witness);
+    s.close_library().unwrap();
+    assert!(!original.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Two independent source catalogs can reuse the same catalog path, row UUID,
+// local IDs, and even the same physical original. Scope virtual copies by the
+// actual stable source and physical family rather than treating UUID as global
+// across unrelated catalogs. All paths are authored and offline.
+fn scoped_lr_catalog(path: &Path, originals: &Path, source_id: Option<&str>, copy_name: &str, pick: i64, rating: i64) {
+    scoped_lr_catalog_with_copy_uuid(path, originals, source_id, "same-copy-uuid", copy_name, (pick, rating));
+}
+
+fn scoped_lr_catalog_with_copy_uuid(path: &Path, originals: &Path, source_id: Option<&str>, copy_uuid: &str, copy_name: &str, marks: (i64, i64)) {
+    use crate::lightroom_fixture::{self as fixture, Field::Integer as I, Table, text};
+    let mut tables = fixture::one_photo(originals, "");
+    tables.retain(|table| table.name != "Adobe_imageDevelopSettings");
+    let images = tables.iter_mut().find(|t| t.name == "Adobe_images").unwrap();
+    images.columns = "id_local INTEGER PRIMARY KEY, id_global, fileFormat, fileHeight, fileWidth, masterImage, pick, rating, rootFile, copyName";
+    images.rows = vec![
+        vec![I(101), text("same-master-uuid"), text("RAW"), I(240), I(320), I(0), I(0), I(1), I(1), text("")],
+        vec![I(102), text(copy_uuid), text("RAW"), I(240), I(320), I(101), I(marks.0), I(marks.1), I(1), text(copy_name)],
+    ];
+    if let Some(source) = source_id {
+        tables.push(Table {
+            name: "Adobe_variablesTable",
+            columns: "id_local INTEGER PRIMARY KEY, name, value",
+            rows: vec![vec![I(1), text("Adobe_storeProviderID"), text(source)]],
+        });
+    }
+    fixture::write(path, &tables);
+}
+
+const SCOPED_A: &str = "AAAAAAAA-0000-0000-0000-000000000001";
+const SCOPED_B: &str = "BBBBBBBB-0000-0000-0000-000000000002";
+
+fn scoped_lr_ids(s: &mut crate::Session, path: &Path, added: u64) -> [PhotoId; 2] {
+    let report = s.execute("library.importLightroom", &json!({"path":path,"updateExisting":false})).unwrap();
+    assert_eq!(report["imported"], added);
+    assert_eq!(report["photos"], 2);
+    assert_eq!(report["failed"], json!([]));
+    ["101", "102"].map(|k| PhotoId(report["mapping"][k].as_u64().unwrap()))
+}
+
+#[test]
+fn lightroom_distinct_stable_catalogs_same_path_uuid_and_family_keep_independent_virtual_copies() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("lightroom-stable-source-scope");
+    let originals = dir.join("originals");
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    let at = dir.join("shared-source.lrcat");
+    let library = dir.join("library");
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "A copy", 1, 5);
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    let a = scoped_lr_ids(&mut s, &at, 2);
+    // A distinct authored catalog overwrites the disposable source fixture.
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_B), "B copy", -1, 2);
+    let b = scoped_lr_ids(&mut s, &at, 1);
+    assert_eq!(a[0], b[0], "exact same physical original remains one master");
+    assert_ne!(a[1], b[1], "known distinct stable catalog IDs cannot share a copy");
+    assert_eq!(s.catalog.photo(a[1]).unwrap().copy_of, Some(a[0]));
+    assert_eq!(s.catalog.photo(b[1]).unwrap().copy_of, Some(b[0]));
+    assert_eq!((s.catalog.photo(a[1]).unwrap().flag, s.catalog.photo(a[1]).unwrap().rating), (Flag::Pick, 5));
+    assert_eq!((s.catalog.photo(b[1]).unwrap().flag, s.catalog.photo(b[1]).unwrap().rating), (Flag::Reject, 2));
+    assert_eq!(s.catalog.len(), 3);
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), b);
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "A copy", 1, 5);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), a);
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_B), "B copy", -1, 2);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), b);
+    let before = migration_restore_witness(&s);
+    scoped_lr_catalog(&at, &originals, None, "Ambiguous copy", -1, 1);
+    let e = s.execute("library.importLightroom", &json!({"path":at,"updateExisting":false})).unwrap_err().to_string();
+    assert!(e.contains("no stable identity") && e.contains("virtual copies"), "{e}");
+    assert_eq!(migration_restore_witness(&s), before);
+    s.close_library().unwrap();
+    assert!(!originals.join("Photos/test.ARW").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_exact_unowned_path_alias_is_adopted_on_catalog_id_discovery() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("lightroom-path-alias-discovered-source");
+    let originals = dir.join("originals");
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    let at = dir.join("unowned-then-known.lrcat");
+    let library = dir.join("library");
+    scoped_lr_catalog(&at, &originals, None, "Source copy", 1, 4);
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    let original = scoped_lr_ids(&mut s, &at, 2);
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "Source copy", 1, 4);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), original);
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), original);
+    assert_eq!(s.catalog.len(), 2);
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_historical_moved_original_paths_keep_both_scoped_copy_bindings() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("lightroom-alternate-historical-path");
+    let historical = dir.join("old-originals");
+    let current = dir.join("new-originals");
+    for root in [&historical, &current] { std::fs::create_dir_all(root.join("Photos")).unwrap(); }
+    let at = dir.join("same-stable-source.lrcat");
+    let library = dir.join("library");
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    scoped_lr_catalog(&at, &historical, Some(SCOPED_A), "Historical copy", 1, 5);
+    let old = scoped_lr_ids(&mut s, &at, 2);
+    scoped_lr_catalog(&at, &current, Some(SCOPED_A), "Later moved copy", -1, 2);
+    let later = scoped_lr_ids(&mut s, &at, 2);
+    assert_ne!(old[0], later[0]);
+    assert_ne!(old[1], later[1]);
+    assert_eq!(s.catalog.photo(old[1]).unwrap().copy_of, Some(old[0]));
+    assert_eq!(s.catalog.photo(later[1]).unwrap().copy_of, Some(later[0]));
+    assert_eq!(s.catalog.len(), 4);
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+    scoped_lr_catalog(&at, &historical, Some(SCOPED_A), "Historical copy", 1, 5);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), old);
+    scoped_lr_catalog(&at, &current, Some(SCOPED_A), "Later moved copy", -1, 2);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), later);
+    assert_eq!(s.catalog.len(), 4);
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_legacy_empty_adoption_remains_durable_after_later_import_failure_without_user_undo() {
+    use crate::lightroom_fixture as fixture;
+    use lightcraft_catalog::lightroom_identity::LightroomIdentity;
+    let dir = fixture::dir("lightroom-empty-adoption-failure");
+    let original_root = dir.join("originals");
+    std::fs::create_dir_all(original_root.join("Photos")).unwrap();
+    let lrcat = dir.join("two-collections.lrcat");
+    restore_migration_catalog(&lrcat, &original_root);
+    let library = dir.join("old-owner");
+    std::fs::create_dir_all(&library).unwrap();
+    // An authored old owner without copies or albums, but an exhausted album
+    // counter: the first album can be allocated, the second staging allocation
+    // must fail without committing either album or any photo.
+    let mut old = serde_json::to_value(lightcraft_catalog::Catalog::new()).unwrap();
+    old["next_album"] = json!(u64::MAX);
+    std::fs::write(library.join("catalog.snap"), serde_json::to_vec(
+        &json!({"format":"lightcraft-catalog","version":1007,"seq":0,"catalog":old})
+    ).unwrap()).unwrap();
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::LegacyUnadopted));
+    assert!(s.undo.is_empty() && s.redo.is_empty());
+    let err = s.execute("library.importLightroom", &json!({"path":lrcat,"updateExisting":false})).unwrap_err().to_string();
+    assert!(err.contains("no unused album id") || err.contains("numbering is exhausted"), "{err}");
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::Ready(_)));
+    assert!(!s.catalog.lightroom_identity().has_positive_bindings());
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (0, 0));
+    assert!(s.undo.is_empty() && s.redo.is_empty());
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+    assert!(matches!(s.catalog.lightroom_identity(), LightroomIdentity::Ready(_)));
+    assert!(!s.catalog.lightroom_identity().has_positive_bindings());
+    assert_eq!((s.catalog.len(), s.catalog.albums().count()), (0, 0));
+    assert!(s.undo.is_empty() && s.redo.is_empty());
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lightroom_path_owner_change_does_not_relabel_older_untouched_row_aliases() {
+    use crate::lightroom_fixture as fixture;
+    let dir = fixture::dir("lightroom-staggered-source-uuid-collision");
+    let originals = dir.join("originals");
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    let at = dir.join("reused-source.lrcat");
+    let library = dir.join("library");
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "A old copy", 1, 5);
+    let mut s = crate::Session::new();
+    s.open_library(&library, false).unwrap();
+    let a = scoped_lr_ids(&mut s, &at, 2);
+    // B becomes the known source at this path, with a DIFFERENT row UUID.
+    // This must not relabel A's untouched exact path alias as B's.
+    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", -1, 2);
+    let b_old = scoped_lr_ids(&mut s, &at, 1);
+    assert_eq!(a[0], b_old[0]);
+    assert_ne!(a[1], b_old[1]);
+    s.close_library().unwrap();
+    s.open_library(&library, false).unwrap();
+
+    // B later contains the old A UUID at the same physical family/path.
+    // Its stable key is fresh and A's path alias still belongs to A.
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_B), "B new colliding copy", 0, 3);
+    let b_new = scoped_lr_ids(&mut s, &at, 1);
+    assert_eq!(a[0], b_new[0]);
+    assert_ne!(b_new[1], a[1]);
+    assert_ne!(b_new[1], b_old[1]);
+    assert_eq!(s.catalog.len(), 4);
+    assert_eq!((s.catalog.photo(a[1]).unwrap().flag, s.catalog.photo(a[1]).unwrap().rating), (Flag::Pick, 5));
+    assert_eq!((s.catalog.photo(b_old[1]).unwrap().flag, s.catalog.photo(b_old[1]).unwrap().rating), (Flag::Reject, 2));
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_A), "A old copy", 1, 5);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), a);
+    scoped_lr_catalog_with_copy_uuid(&at, &originals, Some(SCOPED_B), "b-only-copy-uuid", "B old copy", -1, 2);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), b_old);
+    scoped_lr_catalog(&at, &originals, Some(SCOPED_B), "B new colliding copy", 0, 3);
+    assert_eq!(scoped_lr_ids(&mut s, &at, 0), b_new);
+    assert_eq!(s.catalog.len(), 4);
+    s.close_library().unwrap();
+    assert!(!originals.join("Photos/test.ARW").exists());
+    std::fs::remove_dir_all(dir).unwrap();
 }

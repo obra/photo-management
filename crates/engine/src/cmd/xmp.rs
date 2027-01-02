@@ -37,12 +37,21 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
+    let mut observation_indices = std::collections::HashMap::new();
+    let mut observations = Vec::new();
     for id in s.targets(p)? {
-        match s.read_sidecar_op_with_warnings(id) {
-            Ok(Some((op, from, mut photo_warnings))) => {
-                ops.push(op);
-                read.push(json!({"id": id.0, "from": from.display().to_string()}));
-                warnings.append(&mut photo_warnings);
+        match s.read_sidecar_op_with_observation(id) {
+            Ok(Some(mut report)) => {
+                ops.push(report.op);
+                read.push(json!({"id": id.0, "from": report.from.display().to_string()}));
+                warnings.append(&mut report.warnings);
+                // Preserve the old occurrence receipts, while reporting each actual original once.
+                // The last successful read wins, including a successful read with no observation.
+                let index = *observation_indices.entry(id).or_insert_with(|| {
+                    observations.push(None);
+                    observations.len() - 1
+                });
+                observations[index] = report.observation;
             }
             Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
             Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -62,6 +71,10 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let mut result = json!({"read": read, "failed": failed});
     if !warnings.is_empty() {
         result["warnings"] = serde_json::to_value(warnings).unwrap_or_default();
+    }
+    let observations: Vec<_> = observations.into_iter().flatten().collect();
+    if !observations.is_empty() {
+        result["decisionObservations"] = serde_json::to_value(observations).unwrap_or_default();
     }
     Ok(result)
 }
@@ -126,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Read Metadata from File",
                 ["Photo", "Metadata"],
                 None,
-                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; a conservative contradiction witness may report one observation per original without changing precedence or storing a new decision → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}], decisionObservations?: [{kind, id, path, packetPath, rating, privateFlag, legacyFlag, standardFlag, effectiveSource, priorFlag, appliedFlag}]}",
                 has_selection,
                 read
             )

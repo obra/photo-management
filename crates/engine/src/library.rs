@@ -2651,6 +2651,10 @@ impl Session {
         self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
     }
 
+    pub(crate) fn prepare_lightroom_index_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_lightroom_index)
+    }
+
     fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
         if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
             return Ok(());

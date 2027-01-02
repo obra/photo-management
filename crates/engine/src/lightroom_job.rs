@@ -15,7 +15,7 @@ use std::sync::{
 use serde_json::Value;
 
 use crate::import::{ImportJob, ImportMode, ImportOptions, Prepared};
-use crate::lightroom_catalog::{self, CatalogImport, ImportIndex};
+use crate::lightroom_catalog::{self, CatalogImport};
 
 const COMMAND: &str = "library.importLightroom";
 const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
@@ -38,10 +38,9 @@ fn cancelled() -> crate::EngineError {
 fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate::Result<Option<PathBuf>> {
     use crate::lightroom_archive::{Kept, MAX_ARCHIVE_BYTES};
     let Some(dir) = archive_dir else { return Ok(None) };
-    // The import index, unlike the archive, is required, and it is written only after the photos
-    // are imported. Refuse here, before anything changes, a folder it can't be written to (a link
-    // would take it outside the library), rather than import and then fail, where a retry could
-    // duplicate virtual copies.
+    // Preserve the safe-folder preflight for the archive and optional diagnostic
+    // mirror before importing. The canonical identity is journaled with the records;
+    // a late mirror error cannot authorize a duplicate retry. Never follow a linked folder.
     require_index_folder(dir).map_err(|e| crate::EngineError::Other(format!("cannot import into this library: {e}")))?;
     let limit = MAX_ARCHIVE_BYTES >> 20;
     // the archive is saved: the report names it, and the leftover is a warning of its own
@@ -134,7 +133,6 @@ pub struct PreparedLightroom {
     excluded_images: usize,
     pub(crate) data: CatalogImport,
     pub(crate) normal: Prepared,
-    pub(crate) index: ImportIndex,
     pub(crate) archive_path: Option<PathBuf>,
     pub(crate) token: LightroomLibraryToken,
     pub(crate) missing_sources: HashSet<String>,
@@ -169,8 +167,8 @@ impl PreparedLightroom {
     }
 }
 
-/// Index write returned by owner commit.  `finish` is intended for a worker after the owner has
-/// returned, and performs the only archive-index filesystem operation in this pipeline.
+/// Optional diagnostic mirror write returned by owner commit. `finish` is intended for a
+/// worker after the owner has returned. It never becomes catalog identity authority.
 pub struct LightroomArchiveFinalization {
     path: Option<PathBuf>,
     bytes: Option<Vec<u8>>,
@@ -197,7 +195,7 @@ impl LightroomArchiveFinalization {
     }
 }
 
-/// Owner-thread catalog result.  The report is ready for the UI immediately; index finalization
+/// Owner-thread catalog result. The report is ready for the UI immediately; mirror finalization
 /// can remain on the worker while its task stays alive.
 pub struct LightroomCompletion {
     pub report: Value,
@@ -374,13 +372,10 @@ impl LightroomJob {
         // photos. Filtering it would consume a retention slot for every choice.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
         let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
-        let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
-        let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
             excluded_images,
             data,
             normal,
-            index,
             archive_path,
             token: self.token.clone(),
             missing_sources,
@@ -392,7 +387,8 @@ impl LightroomJob {
     }
 }
 
-/// Apply prepared data on the owner thread.  No source, archive or index filesystem work occurs.
+/// Apply prepared data on the owner thread. No source, archive or Interop file work occurs.
+/// A deferred catalog format upgrade is required before the first authoritative identity edit.
 pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) -> crate::Result<LightroomCompletion> {
     if prepared.cancelled {
         prepared.normal.rollback();
@@ -408,11 +404,10 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         s.skip_auto_write = true;
     }
 
+    let (mut index, existing_marks) = prepare_identity(s, &mut prepared)?;
     // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
     let before = s.before_step();
     let undo0 = s.undo.len();
-    prepared.normal.revalidate_add(s);
-    let existing_marks = lightroom_catalog::marks_before_import(s, &prepared.data, &prepared.index);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
     // A file step that fails may have committed a partly applied step: the history then stays as the command left it.
@@ -430,7 +425,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         lightroom_catalog::ApplyPrepared {
             update_existing: prepared.update_existing,
             files,
-            index: &mut prepared.index,
+            index: &mut index,
             archive_path: prepared.archive_path,
             missing_sources: &prepared.missing_sources,
             undo0,
@@ -462,9 +457,21 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         o.insert("excludedImages".into(), serde_json::json!(prepared.excluded_images));
         o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
     }
-    let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
-    let bytes = if path.is_some() { Some(serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?) } else { None };
+    let bytes = applied.mirror;
+    let path = bytes.as_ref().and_then(|_| prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json")));
     Ok(LightroomCompletion { report, finalization: LightroomArchiveFinalization { path, bytes } })
+}
+
+fn prepare_identity(s: &mut crate::Session, prepared: &mut PreparedLightroom) -> crate::Result<(lightroom_catalog::CanonicalIndex, lightroom_catalog::ExistingMarks)> {
+    prepared.normal.revalidate_add(s);
+    let result = lightroom_catalog::index_for_owner(s, &prepared.data).and_then(|index| {
+        let marks = lightroom_catalog::marks_before_import(s, &prepared.data, &index)?;
+        Ok((index, marks))
+    });
+    if result.is_err() {
+        prepared.normal.rollback();
+    }
+    result
 }
 
 /// The catalog's originals by what the import does with them.
@@ -536,7 +543,6 @@ mod tests {
         PreparedLightroom {
             data: empty_data(),
             normal: Prepared::default(),
-            index: ImportIndex::default(),
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
@@ -582,7 +588,6 @@ mod tests {
                 skipped: Vec::new(),
             },
             normal: Prepared::default(),
-            index: ImportIndex::default(),
             archive_path: None,
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
@@ -736,7 +741,6 @@ mod tests {
             let prepared = PreparedLightroom {
                 data,
                 normal: Prepared::default(),
-                index: ImportIndex::default(),
                 archive_path,
                 token,
                 missing_sources: HashSet::new(),

@@ -24,6 +24,7 @@ pub mod folders;
 mod index;
 pub mod journal;
 pub mod keywords;
+pub mod lightroom_identity;
 pub mod listing;
 pub mod local;
 pub mod lock;
@@ -395,6 +396,13 @@ pub enum Op {
     SetCullReceipt {
         receipt: Option<Box<cull_receipt::CullReceipt>>,
     },
+    /// A one-time system adoption on a proven clean prior-format owner. No user inverse.
+    AdoptEmptyLightroomIndex,
+    /// Exact migration identity delta, in the same batch as the imported catalog records.
+    LightroomIdentityDelta {
+        delta: Arc<lightroom_identity::LightroomDelta>,
+        reverse: bool,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
@@ -418,6 +426,8 @@ pub struct Catalog {
     xmp_intents: Arc<BTreeMap<PhotoId, XmpIntent>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_cull_receipt: Option<Box<cull_receipt::CullReceipt>>,
+    #[serde(default, skip_serializing_if = "lightroom_identity::LightroomIdentity::is_legacy")]
+    lightroom_identity: lightroom_identity::LightroomIdentity,
     next_album: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     stacks: BTreeMap<StackId, Stack>,
@@ -777,6 +787,36 @@ fn moved_members(old: &[PhotoId], new: &[PhotoId]) -> Vec<PhotoId> {
 impl Catalog {
     pub fn new() -> Catalog {
         Catalog { next_photo: 1, next_album: 1, next_stack: 1, ..Default::default() }
+    }
+
+    /// Only a genuinely new ephemeral session has an authoritative empty identity domain.
+    /// Deserialization and `new()` remain unadopted for log-only and historical owners.
+    pub fn new_ephemeral() -> Catalog {
+        Catalog { lightroom_identity: lightroom_identity::LightroomIdentity::ready_empty(), ..Self::new() }
+    }
+
+    pub fn lightroom_identity(&self) -> &lightroom_identity::LightroomIdentity {
+        &self.lightroom_identity
+    }
+
+    pub(crate) fn retire_lightroom_identity(&mut self) -> bool {
+        let changed = !matches!(self.lightroom_identity, lightroom_identity::LightroomIdentity::Unavailable);
+        self.lightroom_identity = lightroom_identity::LightroomIdentity::Unavailable;
+        changed
+    }
+
+    pub(crate) fn retire_lightroom_for_restore(&mut self) {
+        if !matches!(self.lightroom_identity, lightroom_identity::LightroomIdentity::Ready(_)) {
+            self.retire_lightroom_identity();
+        }
+    }
+
+    pub(crate) fn initialize_empty_lightroom_identity(&mut self) -> Result<()> {
+        if !self.lightroom_identity.is_legacy() || self.photos.values().any(|p| p.copy_of.is_some()) || !self.albums.is_empty() {
+            return Err(CatalogError::Invalid("Lightroom identity cannot be adopted for this catalog state".into()));
+        }
+        self.lightroom_identity = lightroom_identity::LightroomIdentity::ready_empty();
+        Ok(())
     }
 
     // ---- ids
@@ -1363,6 +1403,7 @@ impl Catalog {
     }
 
     fn apply_checked(&mut self, op: Op) -> Result<Op> {
+        validate_lightroom_adoption(&op)?;
         // Receipt metadata is not a generic inverse. Extract and validate at
         // the top-level boundary; inner rollback cannot restore authority.
         let receipt = cull_receipt::decision_in(&op)?;
@@ -1421,6 +1462,8 @@ impl Catalog {
                 self.revision = made;
                 self.index.keywords_changed();
                 self.retire_cull_receipt();
+                self.retire_lightroom_identity();
+                left.iter_mut().for_each(strip_lightroom_inverse);
                 return Err(CatalogError::PartlyApplied { cause: Box::new(cause), remaining: Box::new(Op::Batch { ops: left }) });
             }
         };
@@ -1467,6 +1510,9 @@ impl Catalog {
         }
         if cull_receipt::contains(&op) {
             return Err(CatalogError::Invalid("Cull receipts are system operations, not user undo history".into()));
+        }
+        if has_lightroom_adoption(&op) {
+            return Err(CatalogError::Invalid("Lightroom identity adoption is a system operation".into()));
         }
         if has_xmp_intent(&op) {
             return Err(CatalogError::Invalid("XMP intents are system operations, not user undo history".into()));
@@ -1585,7 +1631,9 @@ impl Catalog {
             | Op::SetDngOrigin { .. }
             | Op::SetSidecarReadProfile { .. }
             | Op::SetXmpIntent { .. }
-            | Op::SetCullReceipt { .. } => self.changes.now = Aspects::NONE,
+            | Op::SetCullReceipt { .. }
+            | Op::AdoptEmptyLightroomIndex
+            | Op::LightroomIdentityDelta { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -2059,6 +2107,20 @@ impl Catalog {
             // applies; catalog authority is installed only after full success.
             Op::SetCullReceipt { receipt: Some(r) } if r.matches_marks(self, true) => Op::Batch { ops: Vec::new() },
             Op::SetCullReceipt { .. } => return Err(CatalogError::Invalid("Invalid Cull decision poststate".into())),
+            Op::AdoptEmptyLightroomIndex => {
+                // A recovered owner is monotonic: replay must not revive it.
+                if !matches!(self.lightroom_identity, lightroom_identity::LightroomIdentity::Unavailable) {
+                    self.initialize_empty_lightroom_identity()?;
+                }
+                Op::Batch { ops: Vec::new() }
+            }
+            Op::LightroomIdentityDelta { delta, reverse } => {
+                if self.lightroom_identity.apply_delta(&delta, reverse)? {
+                    Op::LightroomIdentityDelta { delta, reverse: !reverse }
+                } else {
+                    Op::Batch { ops: Vec::new() }
+                }
+            }
             Op::SetXmpIntent { id, expected, value } => {
                 let actual = self.xmp_intents.get(&id).copied();
                 if actual == expected {
@@ -2164,7 +2226,8 @@ impl Catalog {
 
     pub fn from_snapshot(s: &str) -> Result<Catalog> {
         let mut c: Catalog = serde_json::from_str(s).map_err(|e| CatalogError::Corrupt(e.to_string()))?;
-        c.repair();
+        c.lightroom_identity.validate().map_err(|e| CatalogError::Corrupt(e.to_string()))?;
+        if !c.repair().is_empty() { c.retire_lightroom_identity(); }
         Ok(c)
     }
 
@@ -2424,6 +2487,9 @@ impl Catalog {
         if cull_receipt::contains(&op) {
             return Err(CatalogError::Invalid("Unnumbered log cannot install or clear Cull authority".into()));
         }
+        if has_lightroom_identity_op(&op) {
+            return Err(CatalogError::Invalid("Unnumbered log cannot install Lightroom migration identity".into()));
+        }
         match self.apply(op) {
             Ok(_) | Err(CatalogError::PartlyApplied { .. }) => Ok(()),
             Err(e) => Err(e),
@@ -2451,8 +2517,9 @@ impl Catalog {
     /// is made as far as it can be. Every op is attempted; the first error is reported even if later ops succeeded.
     pub(crate) fn replay_what_is_left(&mut self, op: Op) -> Result<()> {
         self.retire_cull_receipt();
+        self.retire_lightroom_identity();
         match op {
-            Op::SetCullReceipt { .. } => Ok(()),
+            Op::SetCullReceipt { .. } | Op::AdoptEmptyLightroomIndex | Op::LightroomIdentityDelta { .. } => Ok(()),
             Op::Batch { ops } => {
                 let mut done = Ok(());
                 for op in ops {
@@ -2534,7 +2601,42 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetFolderRecord { .. }
         | Op::SetXmpIntent { .. }
         | Op::SetCullReceipt { .. }
+        | Op::AdoptEmptyLightroomIndex
+        | Op::LightroomIdentityDelta { .. }
         | Op::SetLibrarySettings { .. } => false,
+    }
+}
+
+fn has_lightroom_identity_op(op: &Op) -> bool {
+    match op {
+        Op::AdoptEmptyLightroomIndex | Op::LightroomIdentityDelta { .. } => true,
+        Op::Batch { ops } => ops.iter().any(has_lightroom_identity_op),
+        _ => false,
+    }
+}
+
+fn validate_lightroom_adoption(op: &Op) -> Result<()> {
+    if !matches!(op, Op::AdoptEmptyLightroomIndex) && has_lightroom_adoption(op) {
+        return Err(CatalogError::Invalid("Lightroom identity adoption must be a separate system operation".into()));
+    }
+    Ok(())
+}
+
+fn has_lightroom_adoption(op: &Op) -> bool {
+    match op {
+        Op::AdoptEmptyLightroomIndex => true,
+        Op::Batch { ops } => ops.iter().any(has_lightroom_adoption),
+        _ => false,
+    }
+}
+
+/// A partial rollback retires authority permanently. Its remaining inverse may still
+/// restore the ordinary photo/album records, but cannot restore historical bindings.
+fn strip_lightroom_inverse(op: &mut Op) {
+    match op {
+        Op::AdoptEmptyLightroomIndex | Op::LightroomIdentityDelta { .. } => *op = Op::Batch { ops: Vec::new() },
+        Op::Batch { ops } => ops.iter_mut().for_each(strip_lightroom_inverse),
+        _ => {}
     }
 }
 

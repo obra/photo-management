@@ -1804,6 +1804,9 @@ fn a_batch_that_cannot_be_rolled_back_whole_hands_out_what_is_left_of_the_rollba
     let stack = c.alloc_stack_id();
     c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
     let before = c.to_snapshot();
+    let mut clean = c.clone();
+    let mut expected_retired = c.clone();
+    assert!(expected_retired.retire_lightroom_identity());
     let missing = PhotoId(9_999);
     // the photo goes, then its stack, then an op fails: putting the stack back needs the photo, which comes later
     let torn = |ops: Vec<Op>| Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }].into_iter().chain(ops).collect() };
@@ -1815,19 +1818,25 @@ fn a_batch_that_cannot_be_rolled_back_whole_hands_out_what_is_left_of_the_rollba
     assert_eq!(c.touched_since(revision), None, "and nothing is said of what changed");
     let CatalogError::PartlyApplied { cause, remaining } = e else { panic!("expected a partly applied batch, got {e:?}") };
     assert_eq!(*cause, CatalogError::NoPhoto(missing));
-    assert_ne!(c.to_snapshot(), before, "the rollback went only part of the way");
-    // what is left finishes the rollback
+    assert!(matches!(c.lightroom_identity(), lightroom_identity::LightroomIdentity::Unavailable));
+    assert_ne!(c.to_snapshot(), expected_retired.to_snapshot(), "the ordinary rollback went only part of the way");
+    // What is left finishes the ordinary rollback, not retired provenance.
     c.apply(*remaining).unwrap();
-    assert_eq!(c.to_snapshot(), before);
+    assert!(matches!(c.lightroom_identity(), lightroom_identity::LightroomIdentity::Unavailable));
+    assert_eq!(c.to_snapshot(), expected_retired.to_snapshot());
 
     // a batch in a batch: what the inner one could not take back is taken back by the outer one's rollback, when it can
     let nested = Op::Batch { ops: vec![Op::SetRating { id: ids[1], rating: 5 }, torn(vec![fail.clone()])] };
-    assert_eq!(c.apply(nested), Err(CatalogError::NoPhoto(missing)));
-    assert_eq!(c.to_snapshot(), before);
+    assert_eq!(c.apply(nested.clone()), Err(CatalogError::NoPhoto(missing)));
+    assert_eq!(c.to_snapshot(), expected_retired.to_snapshot());
+    assert_eq!(clean.apply(nested), Err(CatalogError::NoPhoto(missing)));
+    assert_eq!(clean.to_snapshot(), before, "a fully reversed batch does not retire provenance");
 
     // an op that fails plainly is not partly applied, and leaves nothing for the next op to hand out
-    assert_eq!(c.apply(fail), Err(CatalogError::NoPhoto(missing)));
-    assert_eq!(c.to_snapshot(), before);
+    assert_eq!(c.apply(fail.clone()), Err(CatalogError::NoPhoto(missing)));
+    assert_eq!(c.to_snapshot(), expected_retired.to_snapshot());
+    assert_eq!(clean.apply(fail), Err(CatalogError::NoPhoto(missing)));
+    assert_eq!(clean.to_snapshot(), before);
 }
 
 /// A batch that succeeded inside a batch that fails is taken back by its inverse, which is a batch too. When that inverse
@@ -1845,7 +1854,8 @@ fn the_inverse_of_a_nested_batch_is_taken_back_op_by_op() {
     }
     let stack = c.alloc_stack_id();
     c.apply(Op::AddStack { stack: Stack { id: stack, photos: ids.clone(), collapsed: false } }).unwrap();
-    let before = c.to_snapshot();
+    let mut expected_retired = c.clone();
+    assert!(expected_retired.retire_lightroom_identity());
     let missing = PhotoId(9_999);
     // the inner batch goes through (the photo goes, then its stack); the outer one fails after it
     let inner = Op::Batch { ops: vec![Op::RemovePhoto { id: ids[0] }, Op::RemoveStack { id: stack }] };
@@ -1856,9 +1866,11 @@ fn the_inverse_of_a_nested_batch_is_taken_back_op_by_op() {
     assert!(c.photo(ids[0]).is_some(), "the photo came back: only what could not yet be done is left");
     let Op::Batch { ops: left } = remaining.as_ref() else { panic!("a batch of what is left") };
     assert!(matches!(left.as_slice(), [Op::AddStack { .. }]), "just the stack, on its own: {left:?}");
-    // what is left finishes the rollback
+    assert!(matches!(c.lightroom_identity(), lightroom_identity::LightroomIdentity::Unavailable));
+    // What is left finishes the ordinary rollback, not retired provenance.
     c.apply(*remaining).unwrap();
-    assert_eq!(c.to_snapshot(), before);
+    assert!(matches!(c.lightroom_identity(), lightroom_identity::LightroomIdentity::Unavailable));
+    assert_eq!(c.to_snapshot(), expected_retired.to_snapshot());
 }
 
 /// A batch that was only partly taken back is logged as it was and leaves the same changes when the log is replayed: the

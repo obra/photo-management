@@ -231,7 +231,7 @@ pub(crate) fn contains(op: &Op) -> bool {
 }
 pub(crate) fn benign(op: &Op) -> bool {
     match op {
-        Op::SetAnalysis { .. } | Op::SetXmpIntent { .. } => true,
+        Op::SetAnalysis { .. } | Op::SetXmpIntent { .. } | Op::AdoptEmptyLightroomIndex | Op::LightroomIdentityDelta { .. } => true,
         Op::Batch { ops } => ops.iter().all(benign),
         _ => false,
     }

@@ -87,7 +87,9 @@ catalog changes; any saved recovery archives remain available. When the catalog'
 applied (for example collections it can't match safely, from a catalog with no identity at a
 path an earlier catalog had), the import stops with that error and adds no photos: the records it
 had already made for the catalog's originals are removed, and photos browsed in Local are Local
-again. The undo and redo history are as they were before the import.
+again. The undo and redo history are as they were before the import. A proven empty older
+identity domain can be durably adopted as separate system bookkeeping before import; if
+the subsequent import fails, the empty identity baseline remains, not a user Undo step.
 
 Records marked `VIDEO` in the source catalog appear in the **Videos** type filter, including
 offline originals. Reimport also repairs the classification of videos imported as images by
@@ -111,14 +113,24 @@ saved without them, with a warning, and skipped only when still too big. At most
 retained. Oldest managed archives are retired; legacy `.json` archives remain untouched. When an
 archive is saved but cleanup afterwards fails (a temporary file or an old archive that can't be
 removed), the report still names the archive and a separate warning names what was left behind.
-`Interop/lightroom-index.json` records imported identities. Unlike the archive it is required, and
-it is written after the photos are imported, so the importer checks its folder first: when
-`Interop` is a link or a file rather than a folder, or a folder in which a file can't be created
-(read-only, no permission), the import is refused before anything changes, with an error naming
-the folder. Nothing lands outside the library. The check can't catch everything: when the index
-write itself fails after the photos are imported (the disk fills up, or the index would exceed 16 MiB),
-the import reports the error, the photos stay, and a retry may import their virtual copies again,
-because the index doesn't list them. Source catalogs and originals are never overwritten.
+Imported identity is journaled with the catalog changes in format 1008, including the independent
+virtual-copy and collection bindings. Current whole and segmented catalog-only backups retain
+this identity at their selected revision. Undo and redo reverse and restore the same bindings.
+The compatibility mirror `Interop/lightroom-index.json` is written after owner commit when
+identity is authoritative. It presents raw image keys for the current imported source and
+collection mappings for diagnostics, but is never read as authority. A late mirror write or its
+failure cannot change which imported records a reimport finds. The 16 MiB index serialization
+limit and bounded changed-entry history are enforced before the catalog commit. The importer
+retains its existing safe archive-folder checks, and never writes source catalogs or originals.
+
+An earlier library or backup without catalog-owned identity cannot prove that a mutable
+destination mirror describes its historical virtual copies or collections. A clean older owner
+can import exact, individually-owned physical masters without adopting a legacy mirror; mixed
+copy/collection migration requires a demonstrably empty identity domain or a new library. A
+restored or uncertain recovered owner without source provenance refuses Lightroom reimport
+rather than guessing, while ordinary catalog use remains available. This does not automatically
+repair previous duplicate virtual copies, stale imported collection bindings, or ambiguous
+physical ownership.
 
 Native import reads referenced database pages on demand (at most 64 KiB per page), rather than
 loading the whole `.lrcat`. Database files are capped at 16 GiB and 16,777,216 pages; the WAL
@@ -271,9 +283,15 @@ Lightroom Catalog… take the zip directly (issue #2592, `crates/engine/src/ligh
   at the same path keep their own albums. A catalog without `Adobe_storeProviderID` (every Lightroom Classic
   catalog checked, from Lightroom 7 to Classic 13, has one; only a damaged or foreign file lacks it) is known by its
   path alone. If that path is already associated with a known catalog ID, the importer refuses the ambiguous
-  match rather than silently combining different catalogs. Unowned legacy path keys can still match. Photos are matched as
-  before, by Lightroom's image id and path: a backup whose photos were at another place (an older backup from
-  before a move) adds them as other records.
+  match rather than silently combining different catalogs. Unowned exact path keys can still match.
+  Physical masters match only an unambiguous exact original path. Virtual copies additionally match a
+  stable Lightroom source identity (or a currently unowned exact source catalog path), image UUID or
+  source-local image ID, exact original path, and physical master relation. Distinct known catalogs
+  at a reused path cannot share a virtual copy even when row UUIDs collide. A no-ID source at an
+  already-owned catalog path cannot establish virtual-copy identity. Discovery of a stable catalog
+  ID can adopt an unambiguous earlier path alias with the same row identity and live family. A backup
+  whose photos were at another place (an older backup from before a move) adds them as other records;
+  reimporting either location can find its own retained bindings.
 
 Checked on 2026-10-22 on a real catalog (2,740 photos, 96 collections) and its four backups from Lightroom 7
 (2018) to Classic 13 (2023), 88 MB zips holding 138 MB catalogs: each zip imports the same photos and collections
