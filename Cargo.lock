@@ -6087,6 +6087,7 @@ dependencies = [
  "lightcraft-geom",
  "lightcraft-product",
  "proptest",
+ "quick-xml 0.41.0",
  "serde",
  "serde_json",
 ]

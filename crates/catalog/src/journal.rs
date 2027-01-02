@@ -2391,7 +2391,7 @@ impl Journal {
         catalog.retire_xmp_for_restore(current);
         catalog.retire_cull_receipt();
         catalog.retire_invalid_transfer_pairs(false);
-        let now = self.set_aside(current)?;
+        let (now, _) = self.set_aside(current)?;
         self.put_back(&catalog, None, now)?;
         Ok(catalog)
     }
@@ -2402,6 +2402,11 @@ impl Journal {
     /// a month ([`Point::kept`]): going to that one takes this back. On an error the library is as it was (where the drive
     /// doesn't say what became of it, from the next change on).
     pub fn restore(&mut self, current: &Catalog, name: &str, progress: &Arc<LoadProgress>) -> Result<Catalog> {
+        self.restore_with_kept_point(current, name, progress).map(|(catalog, _)| catalog)
+    }
+
+    /// Restore an earlier point and return the exact name of the pre-restore catalog set aside by this operation.
+    pub fn restore_with_kept_point(&mut self, current: &Catalog, name: &str, progress: &Arc<LoadProgress>) -> Result<(Catalog, String)> {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
@@ -2411,18 +2416,18 @@ impl Journal {
         // A historical catalog is not proof that its old physical paths are still owned.
         catalog.retire_invalid_transfer_pairs(false);
         self.hold = name.to_string();
-        let restored = self.set_aside(current).and_then(|text| self.put_back(&catalog, saved, text));
+        let restored = self.set_aside(current).and_then(|(text, kept)| self.put_back(&catalog, saved, text).map(|()| kept));
         self.hold.clear();
-        restored.map(|()| catalog)
+        restored.map(|kept| (catalog, kept))
     }
 
-    /// Save the library as it is, and keep that as a point. Returns what `catalog.snap` holds now.
-    fn set_aside(&mut self, current: &Catalog) -> Result<Vec<u8>> {
+    /// Save the library as it is, and keep that as a point. Returns the current `catalog.snap` and the exact kept point name.
+    fn set_aside(&mut self, current: &Catalog) -> Result<(Vec<u8>, String)> {
         self.snapshot(current)?;
         let text = self.store.read(SNAPSHOT).map_err(io)?.unwrap_or_default();
         let whole = self.saved.is_none().then_some(current.photos.len() as u64);
-        segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
-        Ok(text)
+        let kept = segments::set_aside(self.store.as_mut(), &text, self.seq, whole, now()).map_err(io)?;
+        Ok((text, kept))
     }
 
     /// Make `catalog`, whose segments are `saved`, the library: as one more change, so that everything in the log is

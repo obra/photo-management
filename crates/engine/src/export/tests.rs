@@ -605,6 +605,37 @@ fn exported_keywords_follow_their_options() {
 }
 
 #[test]
+fn controlled_metadata_follows_render_and_fresh_companion_policies() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    let mining = "http://ns.useplus.org/ldf/vocab/DMI-PROHIBITED-AIMLTRAINING";
+    let source = "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia";
+    p.meta.data_mining = mining.into();
+    p.meta.digital_source_type = source.into();
+    p.meta.location = "Private place".into();
+    p.meta.gps = Some((43.0, -110.0));
+    let catalog = Catalog::new();
+    for (policy, wants) in [
+        (MetadataPolicy::All, (Some(mining), Some(source))),
+        (MetadataPolicy::AllExceptCamera, (Some(mining), Some(source))),
+        (MetadataPolicy::Copyright, (Some(mining), None)),
+        (MetadataPolicy::None, (None, None)),
+    ] {
+        let opts = ExportOptions { metadata: policy, remove_location: true, ..Default::default() };
+        let meta = export_metadata(&p, &catalog, &opts);
+        assert_eq!(meta.is_none(), policy == MetadataPolicy::None);
+        let jpeg = encode_with_metadata(&test_image(), &opts, meta.as_ref()).unwrap();
+        let rendered = lightcraft_meta::extract(&jpeg);
+        let companion = crate::sidecar::sidecar_packet_with(&p, &catalog, true, None, policy);
+        let fresh = lightcraft_meta::parse_xmp(&companion).unwrap().metadata;
+        for actual in [rendered, fresh] {
+            assert_eq!((actual.data_mining.as_deref(), actual.digital_source_type.as_deref()), wants);
+            assert!(actual.sublocation.is_none() && actual.gps.is_none(), "{policy:?}");
+        }
+    }
+}
+
+#[test]
 fn metadata_policies() {
     use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
     let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");

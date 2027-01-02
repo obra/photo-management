@@ -241,6 +241,12 @@ pub struct Meta {
     pub usage_terms: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub copyright_url: String,
+    /// An authored PLUS Data Mining controlled URI; blank is unknown, never permission.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub data_mining: String,
+    /// An authored IPTC Digital Source Type controlled URI.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub digital_source_type: String,
     #[serde(skip_serializing_if = "crate::shared::blank")]
     pub creator: String,
     /// What was shot on a film photo, as the photographer records it: the film stock, the camera that

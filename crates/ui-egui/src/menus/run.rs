@@ -2315,26 +2315,100 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             }
             crate::export_task::start_print(app, &params)
         }
-        "app.contactSheet" => {
-            if let Some(why) = crate::export_task::export_busy(app) {
-                return Some(Err(why.into()));
-            }
-            let mut params = p.clone();
-            if p.get("path").is_none() {
-                let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
-                let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
-                    Picked::Now(paths) => paths,
-                    Picked::Later => return Some(Ok(Value::Null)),
-                    Picked::Unavailable | Picked::Failed(_) => return Some(Err("no save dialog on this platform; supply path".into())),
-                };
-                let Some(path) = paths.first() else { return Some(Ok(Value::Null)) };
-                params["path"] = json!(path);
-            }
-            crate::export_task::start_contact_sheet(app, &params)
-        }
+        "app.contactSheet" => run_contact_sheet(app, id, p),
         _ => return None,
     };
     Some(r)
+}
+
+/// Resolve the exact requested order before opening Save; the answer may arrive after
+/// selection (or library) has changed. Keep the engine's strict contact-sheet parameter checks
+/// before normalizing explicit ID fields. No render or original-file access happens here.
+fn contact_sheet_picker_params(session: &lightcraft_engine::Session, p: &Value) -> Result<Value, String> {
+    let options = lightcraft_engine::contact_sheet::Options::parse(p)?;
+    if let Some(ids) = p.get("ids") {
+        let ids = ids.as_array().ok_or("ids must be an array of photo ids")?;
+        if ids.iter().any(|v| v.as_u64().is_none()) {
+            return Err("ids must contain only photo ids".into());
+        }
+    }
+    if p.get("id").is_some_and(|v| v.as_u64().is_none()) {
+        return Err("id must be a photo id".into());
+    }
+    let ids = session.targets(p).map_err(|e| e.to_string())?;
+    if ids.is_empty() || ids.len() > 1000 {
+        return Err("select between 1 and 1000 photos".into());
+    }
+    if ids.len().div_ceil(options.columns * options.rows) > 100 {
+        return Err("contact sheets are limited to 100 pages; increase the grid size or select fewer photos".into());
+    }
+    if ids.iter().any(|id| session.catalog.photo(*id).is_none()) {
+        return Err("no such photo".into());
+    }
+    let mut params = p.clone();
+    params["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+    Ok(params)
+}
+
+fn run_contact_sheet(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, String> {
+    if let Some(why) = crate::export_task::export_busy(app) {
+        return Err(why.into());
+    }
+    if p.get("path").is_some() {
+        return crate::export_task::start_contact_sheet(app, p);
+    }
+    let mut params = contact_sheet_picker_params(&app.session, p)?;
+    let req = PickRequest::save("Contact Sheet PDF", "PDF", &["pdf"], "Contact Sheet.pdf");
+    // Explicit ids also let the existing picker generation fence reject another library.
+    let paths = match crate::pick::ask(app, id, &params, "path", req, |_| None) {
+        Picked::Now(paths) => paths,
+        Picked::Later => return Ok(Value::Null),
+        Picked::Unavailable | Picked::Failed(_) => return Err("no save dialog on this platform; supply path".into()),
+    };
+    let Some(path) = paths.first() else { return Ok(Value::Null) };
+    params["path"] = json!(path);
+    crate::export_task::start_contact_sheet(app, &params)
+}
+
+#[cfg(test)]
+mod contact_sheet_picker_tests {
+    use super::{contact_sheet_picker_params, json};
+    use lightcraft_engine::Session;
+
+    #[test]
+    fn contact_sheet_picker_keeps_explicit_order_and_id_precedence() {
+        let mut session = Session::with_demo();
+        let ids: Vec<_> = session.catalog.photos().take(3).map(|p| p.id.0).collect();
+        session.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+        let single = contact_sheet_picker_params(&session, &json!({"id": ids[1], "columns": 2, "captions": false})).unwrap();
+        assert_eq!(single, json!({"id": ids[1], "ids": [ids[1]], "columns": 2, "captions": false}));
+        let order = [ids[2], ids[1], ids[2]];
+        let explicit = contact_sheet_picker_params(&session, &json!({"ids": order, "id": ids[0]})).unwrap();
+        assert_eq!(explicit, json!({"ids": order, "id": ids[0]}));
+        let implicit = contact_sheet_picker_params(&session, &json!({})).unwrap();
+        assert_eq!(implicit, json!({"ids": [ids[0]]}));
+    }
+
+    #[test]
+    fn contact_sheet_picker_rejects_invalid_scope_before_normalizing() {
+        let session = Session::with_demo();
+        let id = session.catalog.photos().next().unwrap().id.0;
+        for (params, reason) in [
+            (json!({"ids": null, "id": id}), "ids must be an array of photo ids"),
+            (json!({"ids": [id, "bad"]}), "ids must contain only photo ids"),
+            (json!({"id": null, "ids": [id]}), "id must be a photo id"),
+            (json!({"ids": []}), "select between 1 and 1000 photos"),
+            (json!({"ids": vec![id; 1001]}), "select between 1 and 1000 photos"),
+            (
+                json!({"ids": vec![id; 101], "columns": 1, "rows": 1}),
+                "contact sheets are limited to 100 pages; increase the grid size or select fewer photos",
+            ),
+            (json!({"ids": [id, u64::MAX]}), "no such photo"),
+            (json!({"id": id, "columns": 0}), "columns must be 1–8 and rows 1–10"),
+        ] {
+            assert_eq!(contact_sheet_picker_params(&session, &params).unwrap_err(), reason, "{params}");
+        }
+    }
 }
 
 fn previous_export_folder(prev: &Value) -> Option<&str> {

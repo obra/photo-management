@@ -138,9 +138,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.previewPoint", "Preview Library State", [], None, "{point} → {photos}", has_library, |s,p| {
             Ok(json!({"photos": s.preview_backup_point(string(p,"point","library.previewPoint")?)?}))
         }),
-        cmd!(query "library.restorePoint", "Restore Library State", [], None, "{point, confirm:true} → {photos}", native, |s,p| {
+        cmd!(query "library.restorePoint", "Restore Library State", [], None, "{point, confirm:true} → {photos, retainedPoint, catalogOnly}", native, |s,p| {
             confirm(p, "library.restorePoint")?;
-            Ok(json!({"photos": s.restore_backup_point(Some(string(p,"point","library.restorePoint")?), None)?}))
+            let (photos, retained_point) = s.restore_backup_point(Some(string(p,"point","library.restorePoint")?), None)?;
+            Ok(json!({"photos":photos, "retainedPoint":retained_point, "catalogOnly":true}))
         }),
         cmd!(query "library.openMended", "Open Damaged Library", [], None, "{path, confirm:true} → {lost, failed}", always, |s,p| {
             confirm(p,"library.openMended")?;

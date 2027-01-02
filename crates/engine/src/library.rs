@@ -1216,7 +1216,7 @@ impl Session {
     /// preflight steps. The new catalog is then installed through the normal library-switch
     /// path, clearing undo, view caches and photo-id workers from the previous state.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn restore_backup_point(&mut self, point: Option<&str>, external: Option<Catalog>) -> Result<usize> {
+    pub(crate) fn restore_backup_point(&mut self, point: Option<&str>, external: Option<Catalog>) -> Result<(usize, Option<String>)> {
         self.refuse_during_path_publication("library.restore")?;
         let dir = self
             .library
@@ -1233,6 +1233,7 @@ impl Session {
         }
         // Preserve only the effective pause belonging to this running destination session.
         let survey_paused = self.survey_paused_for_current_library();
+        let mut retained_point = None;
         let result = crate::guard::catch("catalog restore", || {
             self.save_before_switch()?;
             self.flush_log()?;
@@ -1243,7 +1244,11 @@ impl Session {
             self.adopt_prepared(false, &mut lock, Some(folder), |s| {
                 let lib = s.library.as_mut().ok_or_else(|| EngineError::Other("library closed while restoring".into()))?;
                 let catalog = match (point, external) {
-                    (Some(point), None) => lib.journal.restore(&s.catalog, point, &Arc::default())?,
+                    (Some(point), None) => {
+                        let (catalog, kept) = lib.journal.restore_with_kept_point(&s.catalog, point, &Arc::default())?;
+                        retained_point = Some(kept);
+                        catalog
+                    }
                     (None, Some(catalog)) => lib.journal.restore_catalog(&s.catalog, catalog)?,
                     _ => return Err(EngineError::Other("choose one earlier state".into())),
                 };
@@ -1293,7 +1298,7 @@ impl Session {
         if survey_paused {
             self.survey_pause(true);
         }
-        Ok(self.catalog.len())
+        Ok((self.catalog.len(), retained_point))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

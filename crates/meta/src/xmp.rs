@@ -6,6 +6,8 @@ pub use craft_metadata::{CRS_NS, XmpError, XmpNamespace, XmpValue, XmpWrite, par
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod controlled;
+
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
 
@@ -20,6 +22,7 @@ pub(crate) const LC_NAMESPACES: &[XmpNamespace<'static>] = &[
     XmpNamespace { prefix: "crd", uri: CRD_NS },
     XmpNamespace { prefix: "ts", uri: TS_NS },
     XmpNamespace { prefix: "xmpDM", uri: DM_NS },
+    XmpNamespace { prefix: "plus", uri: controlled::PLUS_NS },
 ];
 
 /// Result of [`parse_xmp`].
@@ -76,7 +79,13 @@ fn applied_to(regions: &XmpValue) -> Option<(f64, f64)> {
 }
 
 pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
-    parse_xmp_with(s, LC_NAMESPACES).map(xmp_from_craft)
+    let parsed = parse_xmp_with(s, LC_NAMESPACES)?;
+    let complete = !parsed.properties_truncated;
+    let mut data = xmp_from_craft(parsed);
+    if complete {
+        controlled::project(s, &mut data);
+    }
+    Ok(data)
 }
 
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
@@ -88,8 +97,9 @@ pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
 pub fn write_xmp_lc(meta: &Metadata, lc: &[(&str, &str)]) -> String {
     let film = meta.film.properties();
     let all: Vec<(&str, &str)> = lc.iter().copied().chain(film.into_iter().filter(|(name, _)| !lc.iter().any(|(k, _)| k == name))).collect();
-    write_xmp_with(
+    let packet = write_xmp_with(
         &to_craft(meta),
         &XmpWrite { toolkit: lightcraft_product::NAME, namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: &all },
-    )
+    );
+    controlled::write(packet, meta)
 }

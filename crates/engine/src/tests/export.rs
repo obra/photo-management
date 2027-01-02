@@ -2775,3 +2775,378 @@ fn rendered_export_uses_decoded_lens_footprint_before_sizing_warm_or_cold() {
         "full size and Don't Enlarge use the decoded corrected footprint, not the catalog raster size"
     );
 }
+
+const CONTROLLED_IPTC_PLUS_NS: &str = "http://ns.useplus.org/ldf/xmp/1.0/";
+const CONTROLLED_IPTC_EXT_NS: &str = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+const CONTROLLED_IPTC_MINING: &str = "http://ns.useplus.org/ldf/vocab/DMI-PROHIBITED-AIMLTRAINING";
+const CONTROLLED_IPTC_SOURCE: &str = "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia";
+const CONTROLLED_IPTC_OPAQUE: &str = "SyntheticOpaqueNeverExportThisProperty";
+
+struct ControlledIptcFixture {
+    _root: crate::tests::TestDir,
+    library: std::path::PathBuf,
+    out: std::path::PathBuf,
+    paths: [std::path::PathBuf; 2],
+}
+
+fn controlled_iptc_label(lane: usize) -> &'static str {
+    ["EMBED", "SIDE"][lane]
+}
+
+fn controlled_iptc_text(lane: usize, stage: &str, field: &str) -> String {
+    format!("{}-{stage}-{field}", controlled_iptc_label(lane))
+}
+
+fn controlled_iptc_rights_url(lane: usize, stage: &str) -> String {
+    format!("https://example.invalid/{stage}/{}", controlled_iptc_label(lane))
+}
+
+fn controlled_iptc_packet(lane: usize, stage: &str, with_controlled: bool) -> String {
+    let title = controlled_iptc_text(lane, stage, "Title");
+    let caption = controlled_iptc_text(lane, stage, "Caption");
+    let creator = controlled_iptc_text(lane, stage, "Creator");
+    let rights = controlled_iptc_text(lane, stage, "Rights");
+    let terms = controlled_iptc_text(lane, stage, "Terms");
+    let url = controlled_iptc_rights_url(lane, stage);
+    let city = controlled_iptc_text(lane, stage, "FictionalCity");
+    let location = controlled_iptc_text(lane, stage, "FictionalPlace");
+    let governed = if with_controlled {
+        format!(
+            r#"<plus:DataMining rdf:resource="{CONTROLLED_IPTC_MINING}"/><Iptc4xmpExt:DigitalSourceType rdf:resource="{CONTROLLED_IPTC_SOURCE}"/>"#
+        )
+    } else {
+        String::new()
+    };
+    // Literal authored packet, never synthesized through the metadata model under test.
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"
+xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
+xmlns:plus="{CONTROLLED_IPTC_PLUS_NS}" xmlns:Iptc4xmpExt="{CONTROLLED_IPTC_EXT_NS}" xmlns:fixture="https://example.invalid/private-fixture/">
+<dc:title><rdf:Alt><rdf:li xml:lang="x-default">{title}</rdf:li></rdf:Alt></dc:title>
+<dc:description><rdf:Alt><rdf:li xml:lang="x-default">{caption}</rdf:li></rdf:Alt></dc:description>
+<dc:creator><rdf:Seq><rdf:li>{creator}</rdf:li></rdf:Seq></dc:creator>
+<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{rights}</rdf:li></rdf:Alt></dc:rights>
+<xmpRights:Marked>True</xmpRights:Marked>
+<xmpRights:UsageTerms><rdf:Alt><rdf:li xml:lang="x-default">{terms}</rdf:li></rdf:Alt></xmpRights:UsageTerms>
+<xmpRights:WebStatement rdf:resource="{url}"/>
+<photoshop:City>{city}</photoshop:City><Iptc4xmpCore:Location>{location}</Iptc4xmpCore:Location>
+{governed}<fixture:PrivateScratch>{CONTROLLED_IPTC_OPAQUE}</fixture:PrivateScratch>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+fn controlled_iptc_write_jpeg(path: &std::path::Path, lane: usize, packet: Option<&str>) {
+    let (w, h) = [(64, 48), (80, 56)][lane];
+    let seed = [39, 193][lane];
+    let img = lightcraft_raster::Rgba8::from_fn(w, h, |x, y| [(x * 3) as u8, (y * 4) as u8, seed, 255]);
+    let bytes = lightcraft_codecs::encode_jpeg(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        90,
+        Default::default(),
+        &lightcraft_codecs::EncodeMeta { xmp: packet, ..Default::default() },
+    )
+    .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn controlled_iptc_fixture(tag: &str, stage: &str, with_controlled: bool) -> ControlledIptcFixture {
+    let root = crate::tests::TestDir::new(tag);
+    let base = std::fs::canonicalize(&*root).unwrap();
+    let input = base.join("input");
+    let out = base.join("out");
+    std::fs::create_dir_all(&input).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let paths = [input.join("embedded.jpg"), input.join("sidecar.jpg")];
+    controlled_iptc_write_jpeg(&paths[1], 1, None);
+    let f = ControlledIptcFixture { _root: root, library: base.join("library"), out, paths };
+    controlled_iptc_author_packets(&f, stage, with_controlled);
+    f
+}
+
+fn controlled_iptc_author_packets(f: &ControlledIptcFixture, stage: &str, with_controlled: bool) {
+    let embedded = controlled_iptc_packet(0, stage, with_controlled);
+    let sidecar = controlled_iptc_packet(1, stage, with_controlled);
+    controlled_iptc_write_jpeg(&f.paths[0], 0, Some(&embedded));
+    std::fs::write(f.paths[1].with_extension("xmp"), &sidecar).unwrap();
+    assert!(!f.paths[0].with_extension("xmp").exists());
+    let actual_embedded = controlled_iptc_embedded(&f.paths[0]).expect("authored JPEG APP1 XMP");
+    assert!(controlled_iptc_embedded(&f.paths[1]).is_none(), "the second lane is sidecar-only");
+    let actual_sidecar = std::fs::read_to_string(f.paths[1].with_extension("xmp")).unwrap();
+    for (lane, packet) in [actual_embedded, actual_sidecar].iter().enumerate() {
+        let data = lightcraft_meta::parse_xmp(packet).unwrap();
+        controlled_iptc_assert_ordinary_fields(&data, lane, stage, true, true);
+        assert_eq!(data.properties.get("fixture:PrivateScratch").and_then(|items| items.first()).map(String::as_str), Some(CONTROLLED_IPTC_OPAQUE));
+        if with_controlled {
+            controlled_iptc_assert_observations(&[controlled_iptc_observation(packet, format!("authored {}", controlled_iptc_label(lane)))]);
+        } else {
+            controlled_iptc_assert_absent(&data);
+        }
+    }
+}
+
+fn controlled_iptc_embedded(path: &std::path::Path) -> Option<String> {
+    lightcraft_meta::embedded(&std::fs::read(path).unwrap()).xmp
+}
+
+fn controlled_iptc_open(f: &ControlledIptcFixture) -> Session {
+    let mut s = Session::new().with_fs();
+    s.open_library(&f.library, false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    s.execute("reads.pause", &json!({"on":true})).unwrap();
+    s
+}
+
+fn controlled_iptc_import(s: &mut Session, f: &ControlledIptcFixture) -> [lightcraft_catalog::PhotoId; 2] {
+    let r = s.execute("library.import", &json!({"paths": f.paths, "mode":"add"})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(r["duplicates"], json!([]), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(s.catalog.len(), 2);
+    std::array::from_fn(|i| s.catalog.photos().find(|p| p.file_name == f.paths[i].file_name().unwrap().to_str().unwrap()).unwrap().id)
+}
+
+fn controlled_iptc_assert_catalog_ordinary(s: &Session, id: lightcraft_catalog::PhotoId, lane: usize, stage: &str) {
+    use lightcraft_catalog::CopyrightStatus;
+    let p = s.catalog.photo(id).unwrap();
+    let m = &p.meta;
+    assert_eq!(m.title, controlled_iptc_text(lane, stage, "Title"));
+    assert_eq!(m.caption, controlled_iptc_text(lane, stage, "Caption"));
+    assert_eq!(m.creator, controlled_iptc_text(lane, stage, "Creator"));
+    assert_eq!(m.copyright, controlled_iptc_text(lane, stage, "Rights"));
+    assert_eq!(m.copyright_status, CopyrightStatus::Copyrighted);
+    assert_eq!(m.usage_terms, controlled_iptc_text(lane, stage, "Terms"));
+    assert_eq!(m.copyright_url, controlled_iptc_rights_url(lane, stage));
+    assert_eq!(m.city, controlled_iptc_text(lane, stage, "FictionalCity"));
+    assert_eq!(m.location, controlled_iptc_text(lane, stage, "FictionalPlace"));
+    assert!(m.gps.is_none());
+}
+
+fn controlled_iptc_assert_property(data: &lightcraft_meta::XmpData, name: &str, wanted: &str) {
+    let got = data.properties.get(name).map(Vec::as_slice).unwrap_or_default();
+    assert_eq!(got, [wanted], "{name}: {data:?}");
+}
+
+fn controlled_iptc_assert_ordinary_fields(data: &lightcraft_meta::XmpData, lane: usize, stage: &str, descriptive: bool, location: bool) {
+    // Independent property inventory from parsed XML, not metadata structs or the new typed fields.
+    for (name, field) in [("dc:creator", "Creator"), ("dc:rights", "Rights"), ("xmpRights:UsageTerms", "Terms")] {
+        controlled_iptc_assert_property(data, name, &controlled_iptc_text(lane, stage, field));
+    }
+    controlled_iptc_assert_property(data, "xmpRights:Marked", "True");
+    controlled_iptc_assert_property(data, "xmpRights:WebStatement", &controlled_iptc_rights_url(lane, stage));
+    for (name, field) in [("dc:title", "Title"), ("dc:description", "Caption")] {
+        if descriptive {
+            controlled_iptc_assert_property(data, name, &controlled_iptc_text(lane, stage, field));
+        } else {
+            assert!(!data.properties.contains_key(name), "{name}: {data:?}");
+        }
+    }
+    for (name, field) in [("photoshop:City", "FictionalCity"), ("Iptc4xmpCore:Location", "FictionalPlace")] {
+        if location {
+            controlled_iptc_assert_property(data, name, &controlled_iptc_text(lane, stage, field));
+        } else {
+            assert!(!data.properties.contains_key(name), "{name}: {data:?}");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ControlledIptcObservation {
+    lane: String,
+    data_mining: Vec<String>,
+    digital_source: Vec<String>,
+    plus_namespace: bool,
+    iptc_namespace: bool,
+}
+
+fn controlled_iptc_observation(packet: &str, lane: String) -> ControlledIptcObservation {
+    let data = lightcraft_meta::parse_xmp(packet).unwrap();
+    ControlledIptcObservation {
+        lane,
+        data_mining: data.properties.get("plus:DataMining").cloned().unwrap_or_default(),
+        digital_source: data.properties.get("Iptc4xmpExt:DigitalSourceType").cloned().unwrap_or_default(),
+        plus_namespace: packet.contains(CONTROLLED_IPTC_PLUS_NS),
+        iptc_namespace: packet.contains(CONTROLLED_IPTC_EXT_NS),
+    }
+}
+
+fn controlled_iptc_assert_observations(observations: &[ControlledIptcObservation]) {
+    let bad: Vec<_> = observations
+        .iter()
+        .filter(|o| {
+            o.data_mining.as_slice() != [CONTROLLED_IPTC_MINING]
+                || o.digital_source.as_slice() != [CONTROLLED_IPTC_SOURCE]
+                || !o.plus_namespace
+                || !o.iptc_namespace
+        })
+        .map(|o| (&o.lane, &o.data_mining, &o.digital_source, o.plus_namespace, o.iptc_namespace))
+        .collect();
+    assert!(bad.is_empty(), "controlled IPTC rights/provenance missing or changed in native outputs: {bad:?}; all observations: {observations:?}");
+}
+
+fn controlled_iptc_assert_absent(data: &lightcraft_meta::XmpData) {
+    assert!(!data.properties.contains_key("plus:DataMining"), "no source instruction cannot become consent or prohibition: {data:?}");
+    assert!(!data.properties.contains_key("Iptc4xmpExt:DigitalSourceType"), "no source declaration cannot become invented provenance: {data:?}");
+}
+
+fn controlled_iptc_assert_generated(packet: &str, lane: usize, stage: &str, descriptive: bool, location: bool) {
+    let data = lightcraft_meta::parse_xmp(packet).unwrap();
+    controlled_iptc_assert_ordinary_fields(&data, lane, stage, descriptive, location);
+    assert!(!packet.contains(CONTROLLED_IPTC_OPAQUE), "generated output must not blindly copy the source packet");
+    if !location {
+        for field in ["FictionalCity", "FictionalPlace"] {
+            assert!(!packet.contains(&controlled_iptc_text(lane, stage, field)), "place canary leaked into generated packet");
+        }
+    }
+}
+
+fn controlled_iptc_export(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    f: &ControlledIptcFixture,
+    name: &str,
+    options: serde_json::Value,
+) -> std::path::PathBuf {
+    let target = f.out.join(format!("{name}.jpg"));
+    assert!(!target.exists());
+    let opts = ExportOptions::from_params(&options).unwrap();
+    let to = crate::export::Destination { dir: String::new(), exact: Some(target.to_string_lossy().into_owned()) };
+    let receipt = disk_batch(s, id, &opts, &to).unwrap();
+    assert_eq!(receipt.len(), 1, "{receipt:?}");
+    let path = std::path::Path::new(receipt[0]["path"].as_str().expect("a native exported file"));
+    assert_eq!(path.file_name(), target.file_name());
+    assert!(target.is_file());
+    if opts.format == ExportFormat::Original {
+        let sidecar = std::path::Path::new(receipt[0]["sidecars"][0].as_str().expect("a generated Original companion"));
+        assert_eq!(sidecar.file_name(), target.with_extension("xmp").file_name());
+        assert!(target.with_extension("xmp").is_file());
+    }
+    target
+}
+
+fn controlled_iptc_render_matrix(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    f: &ControlledIptcFixture,
+    lane: usize,
+    stage: &str,
+) -> Vec<ControlledIptcObservation> {
+    let label = controlled_iptc_label(lane);
+    let mut observations = Vec::new();
+    for (suffix, remove_location) in [("all", false), ("remove-location", true)] {
+        let name = format!("{stage}-{label}-{suffix}");
+        let path = controlled_iptc_export(s, id, f, &name, json!({"format":"jpeg","metadata":"all","removeLocation":remove_location}));
+        let packet = controlled_iptc_embedded(&path).expect("rendered JPEG has XMP");
+        controlled_iptc_assert_generated(&packet, lane, stage, true, !remove_location);
+        observations.push(controlled_iptc_observation(&packet, name));
+    }
+    // The existing Copyright policy is a positive ordinary-rights control.
+    // Whether it includes platform-controlled mining rights or source-type
+    // provenance is deliberately not specified by this test.
+    let copyright = controlled_iptc_export(s, id, f, &format!("{stage}-{label}-copyright"), json!({"format":"jpeg","metadata":"copyright"}));
+    controlled_iptc_assert_generated(&controlled_iptc_embedded(&copyright).expect("copyright packet"), lane, stage, false, false);
+    // Intentional omission under Metadata None is not loss of source authority.
+    let none = controlled_iptc_export(s, id, f, &format!("{stage}-{label}-none"), json!({"format":"jpeg","metadata":"none"}));
+    assert!(controlled_iptc_embedded(&none).is_none(), "Metadata None omits XMP");
+    observations
+}
+
+fn controlled_iptc_original_matrix(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    f: &ControlledIptcFixture,
+    lane: usize,
+    stage: &str,
+) -> Vec<ControlledIptcObservation> {
+    let label = controlled_iptc_label(lane);
+    let name = format!("{stage}-{label}-original");
+    let path = controlled_iptc_export(s, id, f, &name, json!({"format":"original","metadata":"all"}));
+    let packet = std::fs::read_to_string(path.with_extension("xmp")).unwrap();
+    controlled_iptc_assert_generated(&packet, lane, stage, true, true);
+    let mut observations = vec![controlled_iptc_observation(&packet, format!("{name}-companion"))];
+    if lane == 0 {
+        // An Original may contain arbitrary original metadata: its embedded
+        // packet is a positive pass-through control, not a generated packet.
+        let embedded = controlled_iptc_embedded(&path).expect("original embedded packet");
+        let data = lightcraft_meta::parse_xmp(&embedded).unwrap();
+        controlled_iptc_assert_ordinary_fields(&data, lane, stage, true, true);
+        controlled_iptc_assert_observations(&[controlled_iptc_observation(&embedded, format!("{name}-embedded-pass-through"))]);
+        let opts = ExportOptions::from_params(&json!({"format":"original","metadata":"all","removeLocation":true})).unwrap();
+        let refused = export_photo(s, id, &opts, 1).err().expect("Original with embedded place cannot remove location");
+        assert!(refused.contains("place names") && refused.contains("JPEG"), "{refused}");
+    } else {
+        assert!(controlled_iptc_embedded(&path).is_none(), "sidecar source Original remains without embedded XMP");
+        let name = format!("{stage}-{label}-original-remove-location");
+        let path = controlled_iptc_export(s, id, f, &name, json!({"format":"original","metadata":"all","removeLocation":true}));
+        assert!(controlled_iptc_embedded(&path).is_none());
+        let packet = std::fs::read_to_string(path.with_extension("xmp")).unwrap();
+        controlled_iptc_assert_generated(&packet, lane, stage, true, false);
+        observations.push(controlled_iptc_observation(&packet, format!("{name}-companion")));
+    }
+    observations
+}
+
+fn controlled_iptc_matrix(s: &mut Session, f: &ControlledIptcFixture, ids: [lightcraft_catalog::PhotoId; 2], stage: &str) {
+    let mut observations = Vec::new();
+    for (lane, id) in ids.into_iter().enumerate() {
+        controlled_iptc_assert_catalog_ordinary(s, id, lane, stage);
+        observations.extend(controlled_iptc_render_matrix(s, id, f, lane, stage));
+        observations.extend(controlled_iptc_original_matrix(s, id, f, lane, stage));
+    }
+    // Only after both sources, all ordinary-rights/Privacy controls and actual
+    // generated output files have been witnessed, demand the seven controlled
+    // output packets retain both values. This fails late on the old behavior.
+    assert_eq!(observations.len(), 7);
+    controlled_iptc_assert_observations(&observations);
+}
+
+#[test]
+fn controlled_iptc_rights_and_provenance_survive_native_add_and_exports() {
+    let f = controlled_iptc_fixture("iptc-controlled-add", "add", true);
+    let mut s = controlled_iptc_open(&f);
+    let ids = controlled_iptc_import(&mut s, &f);
+    controlled_iptc_matrix(&mut s, &f, ids, "add");
+    s.close_library().unwrap();
+}
+
+#[test]
+fn controlled_iptc_rights_and_provenance_survive_cold_read_metadata_and_exports() {
+    // These are exclusively disposable synthetic fixtures. The test's author
+    // introduces both governed properties after the original import has closed,
+    // so the explicit Read Metadata command cannot pass using stale import data.
+    let f = controlled_iptc_fixture("iptc-controlled-reread", "initial", false);
+    let mut s = controlled_iptc_open(&f);
+    let ids = controlled_iptc_import(&mut s, &f);
+    for (lane, id) in ids.into_iter().enumerate() {
+        controlled_iptc_assert_catalog_ordinary(&s, id, lane, "initial");
+        let path = controlled_iptc_export(
+            &mut s,
+            id,
+            &f,
+            &format!("initial-{}-all", controlled_iptc_label(lane)),
+            json!({"format":"jpeg","metadata":"all"}),
+        );
+        controlled_iptc_assert_absent(&lightcraft_meta::parse_xmp(&controlled_iptc_embedded(&path).expect("initial XMP")).unwrap());
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    // External metadata author changes the synthetic JPEG's embedded packet
+    // and its sibling's sidecar. No application-side save or user file writes.
+    controlled_iptc_author_packets(&f, "reread", true);
+    let mut s = controlled_iptc_open(&f);
+    for (lane, id) in ids.into_iter().enumerate() {
+        controlled_iptc_assert_catalog_ordinary(&s, id, lane, "initial");
+    }
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert_eq!(r["read"], json!([{"id":ids[0].0,"from":f.paths[0]}, {"id":ids[1].0,"from":f.paths[1].with_extension("xmp")}]), "{r}");
+    for (lane, id) in ids.into_iter().enumerate() {
+        controlled_iptc_assert_catalog_ordinary(&s, id, lane, "reread");
+    }
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = controlled_iptc_open(&f);
+    controlled_iptc_matrix(&mut s, &f, ids, "reread");
+    s.close_library().unwrap();
+}

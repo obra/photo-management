@@ -62,6 +62,8 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         copyright_marked: m.copyright_marked,
         usage_terms: m.usage_terms,
         copyright_url: m.copyright_url,
+        data_mining: None,
+        digital_source_type: None,
         title: m.title,
         caption: m.caption,
         alt_text: m.alt_text,

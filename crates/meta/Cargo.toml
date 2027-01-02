@@ -13,6 +13,7 @@ lightcraft-product = { workspace = true }
 craft-raw = { workspace = true }
 craft-tiff = { workspace = true }
 craft-metadata = { workspace = true }
+quick-xml = "=0.41.0"
 craft-psd = { workspace = true }
 craft-heif = { workspace = true, features = ["metadata"] }
 lightcraft-geom = { workspace = true }
