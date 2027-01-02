@@ -150,6 +150,8 @@ impl Photo {
             && m.copyright_status.is_unknown()
             && m.usage_terms.is_empty()
             && m.copyright_url.is_empty()
+            && m.data_mining.is_empty()
+            && m.digital_source_type.is_empty()
             && m.location.is_empty()
             && m.city.is_empty()
             && m.state.is_empty()

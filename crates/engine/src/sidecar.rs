@@ -172,6 +172,8 @@ pub struct SidecarData {
     pub copyright_marked: Option<bool>,
     pub usage_terms: Option<String>,
     pub copyright_url: Option<String>,
+    pub data_mining: Option<String>,
+    pub digital_source_type: Option<String>,
     pub creator: Option<String>,
     /// `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`: what was shot on a film photo.
     pub film_stock: Option<String>,
@@ -244,6 +246,8 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         copyright_marked: m.copyright_marked,
         usage_terms: m.usage_terms.clone(),
         copyright_url: m.copyright_url.clone(),
+        data_mining: m.data_mining.clone(),
+        digital_source_type: m.digital_source_type.clone(),
         creator: m.artist.clone(),
         film_stock: lc("filmStock"),
         film_camera: lc("filmCamera"),
@@ -450,6 +454,8 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         (&sc.copyright, &mut m.copyright),
         (&sc.usage_terms, &mut m.usage_terms),
         (&sc.copyright_url, &mut m.copyright_url),
+        (&sc.data_mining, &mut m.data_mining),
+        (&sc.digital_source_type, &mut m.digital_source_type),
         (&sc.creator, &mut m.creator),
         (&sc.film_stock, &mut m.film_stock),
         (&sc.film_camera, &mut m.film_camera),
@@ -659,6 +665,8 @@ impl SidecarData {
         if other.copyright_url.is_some() {
             self.copyright_url = other.copyright_url;
         }
+        self.data_mining = other.data_mining.or(self.data_mining.take());
+        self.digital_source_type = other.digital_source_type.or(self.digital_source_type.take());
         if other.creator.is_some() {
             self.creator = other.creator;
         }
@@ -1061,6 +1069,10 @@ pub fn sidecar_packet_with(
         copyright_marked: p.meta.copyright_status.marked(),
         usage_terms: nz(&p.meta.usage_terms),
         copyright_url: nz(&p.meta.copyright_url),
+        data_mining: (policy != MetadataPolicy::None).then(|| nz(&p.meta.data_mining)).flatten(),
+        digital_source_type: matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera)
+            .then(|| nz(&p.meta.digital_source_type))
+            .flatten(),
         artist: nz(&p.meta.creator),
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
@@ -2517,6 +2529,18 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read.expect("the read waits for a writer"), None);
+    }
+
+    #[test]
+    fn controlled_sidecar_values_override_only_when_stated() {
+        let mining = "http://ns.useplus.org/ldf/vocab/DMI-PROHIBITED-AIMLTRAINING";
+        let original_source = "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture";
+        let sidecar_source = "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia";
+        let mut base =
+            super::SidecarData { data_mining: Some(mining.into()), digital_source_type: Some(original_source.into()), ..Default::default() };
+        base.override_with(super::SidecarData { digital_source_type: Some(sidecar_source.into()), ..Default::default() });
+        assert_eq!(base.data_mining.as_deref(), Some(mining));
+        assert_eq!(base.digital_source_type.as_deref(), Some(sidecar_source));
     }
 
     /// Under the stored frame, replacing the regions replaces what describes them too: a packet with no size or

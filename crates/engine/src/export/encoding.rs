@@ -386,6 +386,7 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         copyright_marked: m.copyright_status.marked(),
         usage_terms: text(&m.usage_terms),
         copyright_url: text(&m.copyright_url),
+        data_mining: text(&m.data_mining),
         artist: text(&m.creator),
         software: Some(crate::product::NAME.into()),
         ..Default::default()
@@ -400,6 +401,7 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
     }
     // what was shot on film: the stock under both policies, the film camera and lens only where the camera is
     out.film.stock = text(&m.film_stock);
+    out.digital_source_type = text(&m.digital_source_type);
     out.title = text(&m.title);
     out.caption = text(&m.caption);
     out.alt_text = text(&m.alt_text);

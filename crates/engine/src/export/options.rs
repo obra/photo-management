@@ -295,7 +295,7 @@ pub enum MetadataPolicy {
     All,
     /// Everything except camera/lens make, model and capture settings.
     AllExceptCamera,
-    /// Copyright and creator only.
+    /// Copyright and creator, including rights terms and the authored data-mining restriction.
     Copyright,
     /// Nothing (the sRGB profile is still embedded).
     None,

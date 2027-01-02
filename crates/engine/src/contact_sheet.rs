@@ -1,6 +1,8 @@
 //! Paginated contact sheets, rendered with the normal export pipeline and packaged as PDF
 //! ([`crate::pdf`]).
-use crate::export::{Anchor, ExportFormat, ExportOptions, Watermark, draw_watermark, encode_image};
+#[cfg(test)]
+use crate::export::{Anchor, Watermark, draw_watermark};
+use crate::export::{ExportFormat, ExportOptions, encode_image};
 use crate::{Session, media::RenderJob};
 use lightcraft_pipeline::{OutputDepth, OutputSpace};
 use lightcraft_raster::Rgba8;
@@ -132,20 +134,7 @@ impl Prepared {
             blit(&mut page, &image, x + (l.cell_w - image.width) / 2, y + (l.cell_h - 40 - image.height) / 2)?;
             if self.options.captions {
                 let mut caption = Rgba8::filled(l.cell_w - 16, 28, [255; 4]);
-                draw_watermark(
-                    &mut caption,
-                    &Watermark {
-                        text: caption_text(&name, l.cell_w - 16),
-                        size: 0.5,
-                        opacity: 1.0,
-                        anchor: Anchor::Center,
-                        inset_x: 0.0,
-                        inset_y: 0.0,
-                        color: [32; 3],
-                        shadow: false,
-                        ..Default::default()
-                    },
-                );
+                draw_caption(&mut caption, &name, i + 1, photos);
                 blit(&mut page, &caption, x + 8, y + l.cell_h - 36)?;
             }
             if slot + 1 == capacity || i + 1 == photos {
@@ -164,18 +153,104 @@ impl Prepared {
     }
 }
 
-fn caption_text(name: &str, width: usize) -> String {
-    use unicode_segmentation::UnicodeSegmentation;
-    let clean: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let cells: Vec<_> = clean.graphemes(true).collect();
-    // A conservative one-em budget at 14 px also accommodates the optional CJK faces.
-    let limit = (width / 14).max(3);
+const CAPTION_PX: f32 = 14.0;
+const CAPTION_GAP: f32 = 8.0;
+const CAPTION_PAD: f32 = 2.0;
+
+fn clean_caption(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn middle_ellipsis(cells: &[&str], limit: usize) -> String {
     if cells.len() <= limit {
-        return clean;
+        return cells.concat();
     }
     let left = limit / 2;
     let right = limit - left - 1;
     format!("{}…{}", cells.iter().take(left).copied().collect::<String>(), cells.iter().skip(cells.len() - right).copied().collect::<String>())
+}
+
+#[cfg(test)]
+fn caption_text(name: &str, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let clean = clean_caption(name);
+    let cells: Vec<_> = clean.graphemes(true).collect();
+    middle_ellipsis(&cells, (width / 14).max(3))
+}
+
+/// Document-local one-based position, not a catalog ID. Never resets at a page boundary.
+fn caption_ordinal(number: usize, photos: usize) -> String {
+    let digits = photos.to_string().len().max(2);
+    format!("{number:0digits$}")
+}
+
+fn text_layout(text: &str, width: f32) -> Option<crate::text::TextLayout> {
+    let text = text.trim();
+    // The shared renderer truncates at MAX_CHARS; never let it cut our retained grapheme.
+    if text.chars().take(crate::text::MAX_CHARS + 1).count() > crate::text::MAX_CHARS {
+        return None;
+    }
+    crate::text::TextLayout::new(text, CAPTION_PX, false, crate::fonts::CRAFT_FONTS).filter(|layout| layout.width > 0.0 && layout.width <= width)
+}
+
+/// Prefer a complete name, then search a bounded middle-ellipsis budget using actual font metrics.
+/// Every accepted candidate fits; unsupported or enormous graphemes can fall back to the ordinal.
+fn fitted_caption_name(name: &str, width: f32) -> Option<crate::text::TextLayout> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let clean = clean_caption(name);
+    if let Some(layout) = text_layout(&clean, width) {
+        return Some(layout);
+    }
+    let cells: Vec<_> = clean.trim().graphemes(true).collect();
+    let mut lo = 3;
+    let mut hi = cells.len().saturating_sub(1).min(crate::text::MAX_CHARS);
+    let mut best = None;
+    while lo <= hi {
+        let limit = lo + (hi - lo) / 2;
+        let text = middle_ellipsis(&cells, limit);
+        if let Some(layout) = text_layout(&text, width) {
+            best = Some(layout);
+            lo = limit + 1;
+        } else {
+            hi = limit - 1;
+        }
+    }
+    best
+}
+
+fn paint_caption_text(caption: &mut Rgba8, layout: &crate::text::TextLayout, x: f32, from: usize, to: usize) {
+    let (w, h) = (caption.width, caption.height);
+    let y = (h as f32 - layout.height) / 2.0;
+    layout.draw_in(x, y, w as f32, h as f32, |gx, gy, coverage| {
+        let (Ok(gx), Ok(gy)) = (usize::try_from(gx), usize::try_from(gy)) else { return };
+        if gx >= w || gy >= h || gx < from || gx >= to {
+            return;
+        }
+        for channel in &mut caption.data[gy * w + gx][..3] {
+            *channel = (f32::from(*channel) + (32.0 - f32::from(*channel)) * coverage.clamp(0.0, 1.0)).round() as u8;
+        }
+    });
+}
+
+/// One centred, single-line caption. Its independent number remains legible even when two
+/// filenames are identical, ellipsized, or rendered as the same fallback glyphs.
+fn draw_caption(caption: &mut Rgba8, name: &str, number: usize, photos: usize) {
+    let width = caption.width;
+    let w = width as f32;
+    let ordinal = caption_ordinal(number, photos);
+    let Some(ordinal) = text_layout(&ordinal, w - 2.0 * CAPTION_PAD) else { return };
+    let prefix = ordinal.width.ceil() + CAPTION_GAP;
+    if let Some(label) = fitted_caption_name(name, w - prefix - 2.0 * CAPTION_PAD - 2.0) {
+        // Translate the old centred filename by whole pixels. Keep its fractional glyph origin,
+        // so ordinary short labels retain the established raster appearance.
+        let name_x = (w - label.width) / 2.0 + (prefix / 2.0).round();
+        let ordinal_x = name_x - prefix;
+        let split = (name_x - CAPTION_GAP / 2.0).floor().max(0.0) as usize;
+        paint_caption_text(caption, &ordinal, ordinal_x, 0, split);
+        paint_caption_text(caption, &label, name_x, split, width);
+    } else {
+        paint_caption_text(caption, &ordinal, (w - ordinal.width) / 2.0, 0, width);
+    }
 }
 
 fn blit(dst: &mut Rgba8, src: &Rgba8, x: usize, y: usize) -> Result<(), String> {
@@ -270,6 +345,32 @@ mod tests {
             },
         );
         assert_ne!(img, ascii);
+    }
+
+    #[test]
+    fn caption_ordinals_distinguish_duplicate_names_and_fit_dense_sheets() {
+        assert_eq!(caption_ordinal(1, 10), "01");
+        assert_eq!(caption_ordinal(10, 10), "10");
+        assert_eq!(caption_ordinal(81, 1000), "0081");
+        assert_eq!(caption_ordinal(1000, 1000), "1000");
+        let dense = Options { columns: 8, rows: 10, ..Default::default() }.layout().unwrap();
+        let w = dense.cell_w - 16;
+        assert_eq!(w, 124);
+        let render = |number, name: &str| {
+            let mut img = Rgba8::filled(w, 28, [255; 4]);
+            draw_caption(&mut img, name, number, 1000);
+            img
+        };
+        let first = render(999, "same.jpg");
+        let last = render(1000, "same.jpg");
+        let unavailable = render(1000, "\n\t");
+        for caption in [&first, &last, &unavailable] {
+            assert!(caption.data.iter().filter(|p| p[0] < 145).count() > 15);
+        }
+        assert_ne!(first, last, "duplicate filenames still get separate tile numbers");
+        let long = "e\u{301}—日本語—".repeat(20) + ".jpg";
+        let accented = render(1000, &long);
+        assert!(accented.data.iter().filter(|p| p[0] < 145).count() > 15);
     }
 
     #[test]

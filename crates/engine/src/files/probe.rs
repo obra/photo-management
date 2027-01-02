@@ -47,6 +47,8 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         copyright_status: lightcraft_catalog::CopyrightStatus::from_marked(m.copyright_marked),
         usage_terms: m.usage_terms.clone().unwrap_or_default(),
         copyright_url: m.copyright_url.clone().unwrap_or_default(),
+        data_mining: m.data_mining.clone().unwrap_or_default(),
+        digital_source_type: m.digital_source_type.clone().unwrap_or_default(),
         creator: m.artist.clone().unwrap_or_default(),
         // what was shot on film is not in a file's Exif: the photographer records it
         film_stock: String::new(),

@@ -763,7 +763,7 @@ mod native {
                 self.restore_receipt = None;
             }
             match app.run(id, params.clone()) {
-                Ok(result) if id == "library.restoreBackup" => {
+                Ok(result) if matches!(id, "library.restoreBackup" | "library.restorePoint") => {
                     // A successful restore opens a new library generation. Drop
                     // old reports, selected point and capabilities immediately,
                     // but bind this informational receipt to the new generation.
@@ -1398,6 +1398,9 @@ mod native {
             && let Some(receipt) = &state.restore_receipt
         {
             crate::widgets::announce_live(&ui.label(format!("{}: {}", tr("Restored catalog records"), number(receipt, "photos"))));
+            if let Some(point) = receipt["retainedPoint"].as_str().filter(|name| !name.is_empty()) {
+                crate::widgets::announce_live(&ui.label(format!("{}: {point}", tr("Previous catalog retained as"))));
+            }
             if let Some(count) = receipt["retiredPendingXmpFromPoint"].as_u64() {
                 crate::widgets::announce_live(&ui.label(format!("{}: {count}", tr("Retired pending automatic XMP requests from this point"))));
             }

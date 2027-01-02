@@ -274,7 +274,7 @@ pub(crate) fn restore(s: &mut Session, directory: &Path, point: Option<&str>) ->
     // these generations; neither older tombstones nor the destination's own
     // pre-switch XMP retry queue are part of this receipt.
     let pending_xmp = catalog.pending_xmp().count();
-    let photos = s.restore_backup_point(None, Some(catalog))?;
+    let (photos, _) = s.restore_backup_point(None, Some(catalog))?;
     Ok(json!({"point":point, "photos":photos, "catalogOnly":true, "retiredPendingXmpFromPoint":pending_xmp}))
 }
 
