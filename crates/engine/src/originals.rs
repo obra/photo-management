@@ -4,14 +4,21 @@
 //! that answers "would writing here replace one?" by file identity (the same file under another
 //! spelling, through `..`, a link or a case-insensitive volume counts), not by comparing strings.
 
+#[cfg(unix)]
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 #[cfg(not(any(unix, windows)))]
 use std::time::SystemTime;
 
 use crate::product::NAME;
+#[cfg(unix)]
+use lightcraft_catalog::SourceAdmissionPaths;
 use lightcraft_catalog::safe_file::{same_file, same_file_strict};
-use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
+pub(crate) use lightcraft_catalog::source_path_key;
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source, source_parent as folder_of};
 
 /// The directory entry a screenshot is about to write, pinned at request admission.
 ///
@@ -100,35 +107,6 @@ impl WriteTarget {
 /// A zero master ID is not evidence of common physical ownership.
 pub(crate) fn physical_family(photo: &Photo) -> PhotoId {
     photo.copy_of.filter(|id| id.0 != 0).unwrap_or(photo.id)
-}
-
-/// The catalog spelling of a source, without asking the filesystem to identify it.
-pub(crate) fn source_path_key(path: &Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(windows)]
-    {
-        PathBuf::from(lightcraft_catalog::query::folder_key(&path.to_string_lossy()))
-    }
-    #[cfg(not(windows))]
-    {
-        // No symlink resolution: collapse only the recorded lexical spelling.
-        // This intentionally treats a potentially ambiguous parent traversal conservatively.
-        use std::path::Component;
-        let mut key = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::ParentDir if key.components().next_back().is_some_and(|p| matches!(p, Component::Normal(_))) => {
-                    key.pop();
-                }
-                Component::ParentDir if key.has_root() => {}
-                _ => key.push(part.as_os_str()),
-            }
-        }
-        // macOS commonly uses case-insensitive volumes; refuse known
-        // differing-case records conservatively even on case-sensitive Mac disks.
-        // This does not claim every filesystem's Unicode equivalence.
-        if cfg!(target_os = "macos") { PathBuf::from(key.to_string_lossy().to_lowercase()) } else { key }
-    }
 }
 
 /// A new destination is conservatively reserved across case variants. This is
@@ -410,11 +388,6 @@ fn is_xmp(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
 }
 
-/// The folder `path` is in (`.` for a bare file name).
-fn folder_of(path: &Path) -> &Path {
-    path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
-}
-
 /// Call only in a matching case-folded filename bucket. First reserve the
 /// lexical path even when both directories are missing. Existing parent
 /// aliases can also be recognized by the same directory-identity check
@@ -430,6 +403,7 @@ fn reserved_destination(recorded: &Path, target: &Path, key: &str, parents: &mut
 pub(crate) struct SourceAdmissionWork {
     pub candidate_visits: u64,
     pub parent_identity_reads: u64,
+    pub parent_directory_visits: u64,
     pub queries: u64,
     pub nonempty_scopes: u64,
 }
@@ -437,7 +411,9 @@ pub(crate) struct SourceAdmissionWork {
 #[cfg(test)]
 thread_local! {
     static SOURCE_ADMISSION_WORK: std::cell::Cell<SourceAdmissionWork> = const {
-        std::cell::Cell::new(SourceAdmissionWork { candidate_visits: 0, parent_identity_reads: 0, queries: 0, nonempty_scopes: 0 })
+        std::cell::Cell::new(SourceAdmissionWork {
+            candidate_visits: 0, parent_identity_reads: 0, parent_directory_visits: 0, queries: 0, nonempty_scopes: 0
+        })
     };
 }
 
@@ -460,6 +436,17 @@ pub(crate) fn note_source_parent_identity_reads(reads: u64) {
     SOURCE_ADMISSION_WORK.with(|work| {
         let mut counts = work.get();
         counts.parent_identity_reads += reads;
+        work.set(counts);
+    });
+}
+
+/// Count directory enumeration as well as metadata, including a cached
+/// observation reached by a distinct sparse basename bucket.
+#[cfg(test)]
+fn note_source_parent_directory_visit() {
+    SOURCE_ADMISSION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts.parent_directory_visits += 1;
         work.set(counts);
     });
 }
@@ -510,9 +497,215 @@ fn source_matches(recorded: &Path, target: &Path, key: &Path, directory_aliases:
             && (cfg!(any(windows, target_os = "macos")) || recorded.file_name() == target.file_name())
             && *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| {
                 #[cfg(test)]
-                note_source_parent_identity_reads(2);
+                {
+                    note_source_parent_directory_visit();
+                    note_source_parent_identity_reads(2);
+                }
                 same_file(folder_of(recorded), folder_of(target))
             }))
+}
+
+/// A pathname's parent identity uses exactly the lenient Unix same_file
+/// semantics. Metadata is about the directory entry, not any photo bytes.
+#[cfg(unix)]
+type ParentIdentity = (u64, u64);
+
+#[cfg(unix)]
+fn source_parent_identity(path: &Path) -> Option<ParentIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    note_source_parent_identity_reads(1);
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// A transient directory observation table. Never retain it over a real
+/// owner yield, catalog mutation or commit. Sparse names touch only their
+/// own raw directories; a sufficiently large dense name pays once for the
+/// complete table. Sparse identity buckets never enumerate unrelated aliases.
+#[cfg(unix)]
+type AliasParents = BTreeMap<ParentIdentity, Vec<OsString>>;
+
+#[cfg(unix)]
+#[derive(Default)]
+struct SourceParentFacts {
+    by_path: BTreeMap<OsString, Option<ParentIdentity>>,
+    targets: BTreeMap<OsString, Option<ParentIdentity>>,
+    dense_aliases: Option<AliasParents>,
+    sparse_aliases: BTreeMap<String, AliasParents>,
+}
+
+#[cfg(unix)]
+impl SourceParentFacts {
+    fn observe(&mut self, parent: &OsStr) -> Option<ParentIdentity> {
+        #[cfg(test)]
+        note_source_parent_directory_visit();
+        if let Some(identity) = self.by_path.get(parent) {
+            return *identity;
+        }
+        let identity = source_parent_identity(Path::new(parent));
+        self.by_path.insert(parent.to_os_string(), identity);
+        identity
+    }
+
+    fn collect<'a>(&mut self, parents: impl Iterator<Item = &'a OsString>) -> AliasParents {
+        let mut aliases = AliasParents::new();
+        for parent in parents {
+            if let Some(identity) = self.observe(parent) {
+                aliases.entry(identity).or_default().push(parent.clone());
+            }
+        }
+        aliases
+    }
+
+    fn prepare(&mut self, paths: &SourceAdmissionPaths, name: &str) {
+        let Some(parents) = paths.parents_for_name(name) else { return };
+        if parents.len() >= 32 && parents.len().saturating_mul(2) >= paths.parent_count() {
+            if self.dense_aliases.is_none() {
+                let aliases = self.collect(paths.parents());
+                self.dense_aliases = Some(aliases);
+            }
+        } else if !self.sparse_aliases.contains_key(name) {
+            let aliases = self.collect(parents.iter());
+            self.sparse_aliases.insert(name.to_owned(), aliases);
+        }
+    }
+
+    /// Even inside this short scope, detect a changed target that was one
+    /// of the recorded raw parent spellings. The next owner scope obtains
+    /// every necessary observation anew.
+    fn target_identity(
+        &mut self,
+        paths: &SourceAdmissionPaths,
+        name: &str,
+        target: &Path,
+        directory_aliases: bool,
+    ) -> Result<Option<ParentIdentity>, String> {
+        if !directory_aliases || paths.parents_for_name(name).is_none() {
+            return Ok(None);
+        }
+        let parent = folder_of(target);
+        let identity = source_parent_identity(parent);
+        if self.targets.get(parent.as_os_str()).is_some_and(|old| *old != identity)
+            || self.by_path.get(parent.as_os_str()).is_some_and(|old| *old != identity)
+        {
+            return Err(format!("{} changed while checking source custody. Retry after locating the original.", parent.display()));
+        }
+        if identity.is_some() {
+            self.prepare(paths, name);
+        }
+        if self.by_path.get(parent.as_os_str()).is_some_and(|old| *old != identity) {
+            return Err(format!("{} changed while checking source custody. Retry after locating the original.", parent.display()));
+        }
+        self.targets.entry(parent.as_os_str().to_os_string()).or_insert(identity);
+        Ok(identity)
+    }
+
+    fn same_parent(&self, parent: &Path, identity: ParentIdentity) -> bool {
+        self.by_path.get(parent.as_os_str()).copied().flatten() == Some(identity)
+    }
+
+    fn aliases(&self, name: &str, identity: ParentIdentity) -> impl Iterator<Item = &OsString> {
+        self.sparse_aliases.get(name).or(self.dense_aliases.as_ref()).and_then(|aliases| aliases.get(&identity)).into_iter().flatten()
+    }
+}
+
+/// Source path admission performs multiple guard queries in one actual
+/// synchronous owner turn. Physical filesystem observations are scoped
+/// to that turn only; the final commit uses an independent instance.
+#[derive(Default)]
+pub(crate) struct SourceAdmissionScope {
+    #[cfg(unix)]
+    parents: SourceParentFacts,
+}
+
+impl SourceAdmissionScope {
+    fn check_sources(
+        &mut self,
+        catalog: &Catalog,
+        target: &Path,
+        directory_aliases: bool,
+        mut check: impl FnMut(&Photo) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = source_path_key(target);
+        #[cfg(unix)]
+        if target.is_absolute() {
+            return self.check_absolute_sources(catalog, target, &name, &key, directory_aliases, check);
+        }
+        // Relative targets depend on the current cwd, and platforms other
+        // than Unix retain their existing exact per-query identity check.
+        let mut parents = HashMap::new();
+        for id in catalog.photos_named_any_case(&name) {
+            let Some(photo) = catalog.photo(id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            if source_matches(Path::new(path), target, &key, directory_aliases, &mut parents) {
+                check(photo)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_absolute_sources(
+        &mut self,
+        catalog: &Catalog,
+        target: &Path,
+        name: &str,
+        key: &Path,
+        directory_aliases: bool,
+        mut check: impl FnMut(&Photo) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let paths = catalog.source_admission_paths();
+        // A known lexical conflict requires no metadata or alias sweep.
+        // The same live family/retiring rules are applied to every match.
+        let lexical: BTreeSet<PhotoId> = paths.lexical_ids(name, key).iter().copied().collect();
+        check_absolute_candidates(catalog, lexical.iter().copied(), |recorded| source_path_key(recorded) == key, &mut check)?;
+        let mut relative_parents = HashMap::new();
+        for id in paths.relative_ids(name) {
+            let Some(photo) = catalog.photo(*id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            // Relative records cannot cache a cwd-derived lexical or
+            // physical parent key across queries.
+            if source_matches(Path::new(path), target, key, directory_aliases, &mut relative_parents) {
+                check(photo)?;
+            }
+        }
+        let Some(identity) = self.parents.target_identity(paths, name, target, directory_aliases)? else { return Ok(()) };
+        let mut candidates = BTreeSet::new();
+        for parent in self.parents.aliases(name, identity) {
+            #[cfg(test)]
+            note_source_parent_directory_visit();
+            candidates.extend(paths.parent_ids(parent.as_os_str(), name).iter().copied());
+        }
+        check_absolute_candidates(
+            catalog,
+            candidates.difference(&lexical).copied(),
+            |recorded| {
+                (cfg!(target_os = "macos") || recorded.file_name() == target.file_name()) && self.parents.same_parent(folder_of(recorded), identity)
+            },
+            &mut check,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn check_absolute_candidates(
+    catalog: &Catalog,
+    candidates: impl Iterator<Item = PhotoId>,
+    matches: impl Fn(&Path) -> bool,
+    check: &mut impl FnMut(&Photo) -> Result<(), String>,
+) -> Result<(), String> {
+    for id in candidates {
+        let Some(photo) = catalog.photo(id) else { continue };
+        let Source::File { path } = &photo.source else { continue };
+        #[cfg(test)]
+        note_source_admission_candidate();
+        if matches(Path::new(path)) {
+            check(photo)?;
+        }
+    }
+    Ok(())
 }
 
 /// Exact and normalized destination claims already accepted in one owner
@@ -774,50 +967,56 @@ impl crate::Session {
     /// Importing a path already claimed by independent records must not
     /// choose one via a last-writer-wins lookup. Use only path/family facts.
     pub(crate) fn check_ambiguous_source_path(&self, target: &Path, lexical_only: bool) -> Result<(), String> {
+        self.check_ambiguous_source_path_in_scope(target, lexical_only, &mut SourceAdmissionScope::default())
+    }
+
+    pub(crate) fn check_ambiguous_source_path_in_scope(
+        &self,
+        target: &Path,
+        lexical_only: bool,
+        scope: &mut SourceAdmissionScope,
+    ) -> Result<(), String> {
         #[cfg(test)]
         note_source_admission_query();
 
-        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
-        let key = source_path_key(target);
-        let mut parents = HashMap::new();
         let mut family = None;
-        for id in self.catalog.photos_named_any_case(&name) {
-            let Some(photo) = self.catalog.photo(id) else { continue };
-            let Source::File { path } = &photo.source else { continue };
-            if source_matches(Path::new(path), target, &key, !lexical_only, &mut parents)
-                && family.replace(physical_family(photo)).is_some_and(|old| old != physical_family(photo))
-            {
+        scope.check_sources(&self.catalog, target, !lexical_only, |photo| {
+            if family.replace(physical_family(photo)).is_some_and(|old| old != physical_family(photo)) {
                 return Err(format!(
                     "{} is claimed by independent photo records. Locate the correct files before importing or re-reading this path.",
                     target.display()
                 ));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// An Add-in-place new master cannot claim a retained original under
     /// another spelling. Fresh has only its exact preselected deleted row
     /// to retire; other retained family records remain protected.
     pub(crate) fn check_in_place_new_path(&self, target: &Path, retiring: Option<PhotoId>) -> Result<(), String> {
+        self.check_in_place_new_path_in_scope(target, retiring, &mut SourceAdmissionScope::default())
+    }
+
+    pub(crate) fn check_in_place_new_path_in_scope(
+        &self,
+        target: &Path,
+        retiring: Option<PhotoId>,
+        scope: &mut SourceAdmissionScope,
+    ) -> Result<(), String> {
         #[cfg(test)]
         note_source_admission_query();
 
-        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
-        let key = source_path_key(target);
-        let mut parents = HashMap::new();
-        for id in self.catalog.photos_named_any_case(&name) {
-            let Some(photo) = self.catalog.photo(id) else { continue };
-            let Source::File { path } = &photo.source else { continue };
-            let recorded = Path::new(path);
-            if source_matches(recorded, target, &key, true, &mut parents) && !(retiring == Some(id) && photo.deleted && recorded == target) {
+        scope.check_sources(&self.catalog, target, true, |photo| {
+            let Source::File { path } = &photo.source else { return Ok(()) };
+            if !(retiring == Some(photo.id) && photo.deleted && Path::new(path) == target) {
                 return Err(format!(
                     "{} is already claimed by a retained photo record. Locate its original before adding another.",
                     target.display()
                 ));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// A deferred operation that records a physical path but no current
@@ -1343,6 +1542,91 @@ mod tests {
             assert!(s.export_job(id, 16, 16, space, depth).err().is_some_and(|e| e.contains("separate catalog records")));
             assert!(s.render_export(id, 16, 16, space, depth).err().is_some_and(|e| e.contains("separate catalog records")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_admission_index_follows_warm_file_ops_and_inverses() {
+        let dir = crate::tests::TestDir::new("source-admission-rekey");
+        let mut s = crate::Session::new();
+        let id = PhotoId(1);
+        let a = dir.join("a/../original/IMG.JPG");
+        let normalized = dir.join("original/IMG.JPG");
+        let b = dir.join("moved/IMG.JPG");
+        let c = dir.join("edited/OTHER.JPG");
+        let source = |path: &Path| Source::File { path: path.to_str().unwrap().to_owned() };
+        // Warm the empty lookup first, then insert.
+        assert!(s.check_in_place_new_path(&normalized, None).is_ok());
+        let p = Photo::new(id, source(&a), "IMG.JPG", "JPEG", 10, 10, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(s.check_in_place_new_path(&normalized, None).is_err());
+
+        let old = s.catalog.apply(Op::Relink { id, file_name: "IMG.JPG".into(), source: source(&b), format: None, kind: None }).unwrap();
+        assert!(s.check_in_place_new_path(&normalized, None).is_ok());
+        assert!(s.check_in_place_new_path(&b, None).is_err());
+        let moved = s.catalog.apply(Op::SetFile { id, file_name: "OTHER.JPG".into(), source: source(&c) }).unwrap();
+        assert!(s.check_in_place_new_path(&b, None).is_ok());
+        assert!(s.check_in_place_new_path(&c, None).is_err());
+        s.catalog.apply(moved).unwrap();
+        assert!(s.check_in_place_new_path(&b, None).is_err());
+        assert!(s.check_in_place_new_path(&c, None).is_ok());
+        s.catalog.apply(old).unwrap();
+        assert!(s.check_in_place_new_path(&normalized, None).is_err());
+        assert!(s.check_in_place_new_path(&b, None).is_ok());
+
+        let restored = s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+        assert!(s.check_in_place_new_path(&normalized, None).is_ok());
+        s.catalog.apply(restored).unwrap();
+        assert!(s.check_in_place_new_path(&normalized, None).is_err());
+        s.catalog = s.catalog.clone();
+        assert!(s.check_in_place_new_path(&normalized, None).is_err());
+        s.catalog.repair();
+        assert!(s.check_in_place_new_path(&normalized, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_admission_keeps_relative_and_live_family_authority() {
+        let mut s = crate::Session::new();
+        let relative = PathBuf::from(format!("lc-source-admission-relative-{}/a/../IMG.JPG", std::process::id()));
+        let absolute = source_path_key(&relative);
+        let file = Source::File { path: relative.to_str().unwrap().to_owned() };
+        let mut master = Photo::new(PhotoId(1), file.clone(), "IMG.JPG", "JPEG", 10, 10, "");
+        master.deleted = true;
+        let mut copy = master.clone();
+        copy.id = PhotoId(2);
+        copy.copy_of = Some(master.id);
+        let mut local = Photo::new(PhotoId(3), file, "IMG.JPG", "JPEG", 10, 10, "");
+        local.local = true;
+        assert!(s.check_in_place_new_path(&absolute, None).is_ok());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(master) }).unwrap();
+        assert!(s.check_in_place_new_path(&relative, Some(PhotoId(1))).is_ok());
+        assert!(s.check_in_place_new_path(&absolute, Some(PhotoId(1))).is_err());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        assert!(s.check_ambiguous_source_path(&absolute, false).is_ok());
+        assert!(s.check_in_place_new_path(&relative, Some(PhotoId(1))).is_err());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(local) }).unwrap();
+        assert!(s.check_ambiguous_source_path(&absolute, false).is_err());
+        s.catalog.apply(Op::RemovePhoto { id: PhotoId(3) }).unwrap();
+        assert!(s.check_ambiguous_source_path(&absolute, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_admission_alias_keeps_native_filename_gate() {
+        let dir = crate::tests::TestDir::new("source-admission-alias-native-name");
+        let real = dir.join("real");
+        let alias = dir.join("alias");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut s = crate::Session::new();
+        let recorded = real.join("prefix\\BAR.JPG");
+        let p = Photo::new(PhotoId(1), Source::File { path: recorded.to_str().unwrap().to_owned() }, "BAR.JPG", "JPEG", 10, 10, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // The catalog basename is BAR.JPG on all platforms, but Linux
+        // requires the actual native filename before recognizing aliases.
+        assert!(s.check_in_place_new_path(&alias.join("prefix\\BAR.JPG"), None).is_err());
+        assert_eq!(s.check_in_place_new_path(&alias.join("BAR.JPG"), None).is_err(), cfg!(target_os = "macos"));
     }
 
     #[cfg(target_os = "macos")]

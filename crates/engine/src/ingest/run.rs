@@ -15,6 +15,7 @@ use super::lanes::{InHand, Patience, Reading, Shared};
 use super::ledger::{Account, CopyOf, FolderLine, Ledger, Refused, Status, Tally, merge};
 use super::plan::{Context, Crew, Root, Twins, name_key, path_key, quick_key};
 use crate::activity::{Cancel, TaskGuard};
+use crate::originals::SourceAdmissionScope;
 use crate::sidecar::SidecarData;
 use crate::{Result, Session};
 
@@ -385,6 +386,7 @@ impl Run {
         let begun = Instant::now();
         #[cfg(test)]
         let source_scope = crate::originals::mark_source_admission_scope();
+        let mut admission = SourceAdmissionScope::default();
         let walked = self.crew.walks().ended;
         self.note_others(s);
         let mut turns = VecDeque::new();
@@ -395,7 +397,7 @@ impl Run {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => empty = true,
             }
             while let Some((job, outcome)) = turns.pop_front() {
-                self.settle(s, job, outcome);
+                self.settle(s, job, outcome, &mut admission);
             }
             if self.batch.len() >= COMMIT_EVERY {
                 break;
@@ -408,9 +410,11 @@ impl Run {
         }
         self.look_after(&mut turns);
         while let Some((job, outcome)) = turns.pop_front() {
-            self.settle(s, job, outcome);
+            self.settle(s, job, outcome, &mut admission);
         }
         let over = empty.then(|| self.over(walked)).flatten();
+        #[cfg(unix)]
+        drop(admission);
         #[cfg(test)]
         drop(source_scope); // Commit is a distinct fresh owner scope.
         let due = self.batch.len() >= COMMIT_EVERY || self.committed.elapsed() >= COMMIT_AFTER || over.is_some();
@@ -542,9 +546,20 @@ impl Run {
         }
     }
 
-    fn settle(&mut self, s: &mut Session, job: InHand, outcome: Outcome) {
+    fn settle(&mut self, s: &mut Session, job: InHand, outcome: Outcome, admission: &mut SourceAdmissionScope) {
         let name = job.path.file_name().map(record_name).unwrap_or_default();
-        let checked = s.check_ambiguous_source_path(&job.path, false).and_then(|_| match &outcome {
+        // Reuse observations only for staged new records, independently
+        // checked in commit. Immediate Here/Copy/refusal receipts keep
+        // their own fresh query, including a Fresh path already added
+        // by another importer.
+        let checked = match &outcome {
+            Outcome::Fresh(fresh) if !self.others.contains_key(&path_key(&fresh.path)) => {
+                s.check_ambiguous_source_path_in_scope(&job.path, false, admission)
+            }
+            Outcome::Compared(_, None) => s.check_ambiguous_source_path_in_scope(&job.path, false, admission),
+            _ => s.check_ambiguous_source_path(&job.path, false),
+        };
+        let checked = checked.and_then(|_| match &outcome {
             Outcome::Here { id, .. } if s.catalog.photo(*id).is_some() => s.check_physical_source_id(*id),
             Outcome::Compared(_, Some(path)) => s.check_ambiguous_source_path(Path::new(path), false),
             _ => Ok(()),
@@ -605,9 +620,10 @@ impl Run {
     /// the real owner-side settle path, without a wall-clock race against the
     /// periodic commit. The subsequent ordinary commit is not mocked.
     #[cfg(all(test, unix))]
-    pub(super) fn stage_custody_fixture(&mut self, s: &mut Session, path: &Path) -> usize {
-        let folder = path.parent().unwrap().to_str().unwrap().to_owned();
-        let text = path.to_str().unwrap().to_owned();
+    pub(super) fn stage_custody_fixture(&mut self, s: &mut Session, path: &Path) -> std::result::Result<usize, &'static str> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).ok_or("custody fixture target needs a parent directory")?;
+        let folder = parent.to_str().ok_or("custody fixture parent path must be valid UTF-8")?.to_owned();
+        let text = path.to_str().ok_or("custody fixture target path must be valid UTF-8")?.to_owned();
         self.folder(0, FolderLine { folder, files: 1, ..Default::default() }, None);
         let info = crate::media::ProbeInfo {
             width: 60,
@@ -622,8 +638,9 @@ impl Run {
             s,
             InHand { lane: 0, seq: 0, folder: 0, path: path.to_path_buf() },
             Outcome::Fresh(Box::new(Fresh { path: text, probed, sidecar: None, modified: Some(5) })),
+            &mut SourceAdmissionScope::default(),
         );
-        self.batch.len()
+        Ok(self.batch.len())
     }
 
     fn add(&mut self, s: &mut Session, folder: u32, fresh: Fresh) {
@@ -690,6 +707,7 @@ impl Run {
     pub fn commit(&mut self, s: &mut Session, last: bool) -> Result<()> {
         #[cfg(test)]
         let _source_scope = crate::originals::mark_source_admission_scope();
+        let mut admission = SourceAdmissionScope::default();
         self.committed = Instant::now();
         let before = s.catalog.revision;
         let mut batch = std::mem::take(&mut self.batch);
@@ -707,7 +725,7 @@ impl Run {
         let mut destinations = HashSet::new();
         batch.retain(|(folder, photo)| {
             let Source::File { path } = &photo.source else { return true };
-            let checked = s.check_in_place_new_path(Path::new(path), None).and_then(|_| {
+            let checked = s.check_in_place_new_path_in_scope(Path::new(path), None, &mut admission).and_then(|_| {
                 if destinations.insert(crate::originals::source_path_key(Path::new(path))) {
                     Ok(())
                 } else {
@@ -722,6 +740,8 @@ impl Run {
                 true
             }
         });
+        #[cfg(unix)]
+        drop(admission);
         let retrying = |folder: u32| self.open.get(&folder).is_some_and(|open| open.again.is_some());
         let added: Vec<(u32, PhotoId, Option<String>)> = promote
             .iter()

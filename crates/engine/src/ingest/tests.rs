@@ -536,6 +536,12 @@ fn assert_repeated_name_admission_work(existing_parents: bool) {
         "{work:?} while adding {added} paths; existing parents {existing_parents}; candidate cap {}, metadata cap {identity_budget}",
         8 * added
     );
+    // Account raw directory enumeration independently of metadata. The
+    // distinct real parents in this fixture have no unrelated aliases,
+    // so a dense sweep is at most once per owner scope, plus one matching
+    // raw parent lookup per query.
+    let directory_budget = if existing_parents { max_parent_dirs * work.nonempty_scopes + work.queries } else { 0 };
+    assert!(work.parent_directory_visits <= directory_budget, "{work:?}; directory enumeration cap {directory_budget}");
 }
 
 #[test]
@@ -573,7 +579,7 @@ fn staged_import_alias_case(retarget: bool) {
 
     run(&mut s, "ingest.start", json!({"paths": [alias]}));
     let mut active = s.ingest.run.take().unwrap();
-    assert_eq!(active.stage_custody_fixture(&mut s, &target), 1);
+    assert_eq!(active.stage_custody_fixture(&mut s, &target).unwrap(), 1);
     assert_eq!(s.catalog.len(), 1, "settlement did not publish a photo");
 
     if retarget {
@@ -603,6 +609,62 @@ fn staged_import_refuses_parent_alias_retargeted_after_settlement() {
 #[test]
 fn staged_import_accepts_parent_alias_that_still_points_to_unrelated_directory() {
     staged_import_alias_case(false);
+}
+
+/// The identical boundary must detect a retained recorded parent that
+/// becomes the alias, not merely an incoming alias that changes its target.
+#[cfg(unix)]
+fn staged_import_recorded_alias_case(retarget: bool) {
+    let dir = TestDir::new("ingest-stage-recorded-alias");
+    let incoming = dir.join("incoming");
+    let unrelated = dir.join("unrelated");
+    let recorded_alias = dir.join("recorded");
+    std::fs::create_dir_all(&incoming).unwrap();
+    std::fs::create_dir_all(&unrelated).unwrap();
+    std::os::unix::fs::symlink(&unrelated, &recorded_alias).unwrap();
+    let name = "IMG_00000.JPG";
+    let retained_path = recorded_alias.join(name).to_str().unwrap().to_owned();
+    let target = incoming.join(name);
+    let folder = incoming.to_str().unwrap().to_owned();
+    let drives = Arc::new(Drives::default());
+    let mut s = session(&drives);
+    let id = s.catalog.alloc_photo_id();
+    let p = lightcraft_catalog::Photo::new(id, Source::File { path: retained_path.clone() }, name, "JPEG", 60, 40, "then");
+    s.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    assert!(s.check_in_place_new_path(&target, None).is_ok());
+
+    run(&mut s, "ingest.start", json!({"paths": [incoming]}));
+    let mut active = s.ingest.run.take().unwrap();
+    assert_eq!(active.stage_custody_fixture(&mut s, &target).unwrap(), 1);
+    assert_eq!(s.catalog.len(), 1);
+
+    if retarget {
+        std::fs::remove_file(&recorded_alias).unwrap();
+        std::os::unix::fs::symlink(&incoming, &recorded_alias).unwrap();
+    }
+    active.commit(&mut s, false).unwrap();
+    let line = active.account().folders.get(&folder).unwrap();
+    assert_eq!(line.files, 1);
+    assert_eq!(s.catalog.photo(id).unwrap().library_file(), Some(retained_path.as_str()));
+    if retarget {
+        assert_eq!((line.added, line.refused.len(), s.catalog.len()), (0, 1, 1));
+        assert!(line.refused[0].detail.contains("already claimed"), "{:?}", line.refused);
+    } else {
+        assert_eq!((line.added, line.refused.len(), s.catalog.len()), (1, 0, 2));
+        assert!(s.catalog.photos().any(|p| p.library_file() == target.to_str()));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_import_refuses_recorded_parent_retargeted_after_settlement() {
+    staged_import_recorded_alias_case(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_import_accepts_recorded_parent_that_remains_unrelated() {
+    staged_import_recorded_alias_case(false);
 }
 
 /// A run of numbers that is the same every time.
