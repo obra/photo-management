@@ -767,10 +767,24 @@ pub struct SyncJob;
 pub struct SyncWork {
     /// The import of the new files, and the files.
     import: Option<(crate::import::ImportJob, Vec<String>)>,
-    moved: Vec<FolderMoved>,
+    moved: Vec<SyncMove>,
     missing: Vec<FolderPhoto>,
-    /// (photo, its file, how its sidecar is named)
-    sidecars: Vec<(PhotoId, String, SidecarLookup, crate::crs::Target)>,
+    sidecars: Vec<SyncSidecar>,
+}
+
+/// A planned automatic move carries any read-free refusal from owner admission.
+pub struct SyncMove {
+    moved: FolderMoved,
+    blocked: Option<String>,
+}
+
+/// Exact source authority and any read-free planning refusal for one sidecar.
+struct SyncSidecar {
+    id: PhotoId,
+    path: String,
+    naming: SidecarLookup,
+    target: crate::crs::Target,
+    blocked: Option<String>,
 }
 
 /// The catalog half of a synchronize (see [`SyncJob`]).
@@ -793,8 +807,9 @@ pub struct SyncCommit {
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
     Import(Box<crate::import::Prepared>),
-    /// Moved photos whose file is still at its new place (photo, new path).
-    Relink(Vec<(PhotoId, String)>),
+    /// Moved photos (photo, exact old path, new path, sticky planning refusal).
+    /// Unblocked rows were still at the new place when the worker checked.
+    Relink(Vec<SyncMove>),
     /// Missing photos whose file is still gone.
     Remove(Vec<PhotoId>),
     /// Sidecars read (photo, its file, what the sidecar says or why it couldn't be read).
@@ -827,7 +842,12 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
-                    Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
+                    let blocked = if !matches!(&p.source, Source::File { path } if *path == m.path) {
+                        Some("photo's original location changed since the scan; scan the folder again".into())
+                    } else {
+                        s.check_physical_source_lexical(p.id).err()
+                    };
+                    Some(SyncSidecar { id: p.id, path: m.path, naming, target: crate::crs::Target::for_photo(p), blocked })
                 })
                 .collect()
         } else {
@@ -835,7 +855,7 @@ impl SyncJob {
         };
         let work = SyncWork {
             import,
-            moved: if choice.relink_moved { moved } else { Vec::new() },
+            moved: if choice.relink_moved { moved.into_iter().map(|moved| plan_sync_move(s, moved)).collect() } else { Vec::new() },
             missing: if choice.remove_missing { missing } else { Vec::new() },
             sidecars,
         };
@@ -850,6 +870,16 @@ impl SyncJob {
         };
         Ok((work, commit))
     }
+}
+
+fn plan_sync_move(s: &Session, moved: FolderMoved) -> SyncMove {
+    let id = PhotoId(moved.id);
+    let blocked = if !s.catalog.photo(id).is_some_and(|p| matches!(&p.source, Source::File { path } if *path == moved.from)) {
+        Some("photo's original location changed since the sync scan; scan the folder again".into())
+    } else {
+        s.check_physical_source_lexical(id).err()
+    };
+    SyncMove { moved, blocked }
 }
 
 impl SyncWork {
@@ -889,8 +919,8 @@ impl SyncWork {
         }
         // still where the scan found it, and still gone from where the photo says
         let checked = moved.len();
-        let relink: Vec<(PhotoId, String)> =
-            moved.into_iter().filter(|m| Path::new(&m.to).is_file() && !Path::new(&m.from).exists()).map(|m| (PhotoId(m.id), m.to)).collect();
+        let relink: Vec<_> =
+            moved.into_iter().filter(|m| m.blocked.is_some() || (Path::new(&m.moved.to).is_file() && !Path::new(&m.moved.from).exists())).collect();
         step(checked);
         if !relink.is_empty() && !send(SyncStep::Relink(relink)) {
             return;
@@ -904,11 +934,15 @@ impl SyncWork {
             return;
         }
         let mut read = Vec::with_capacity(sidecars.len());
-        for (id, path, naming, target) in sidecars {
+        for SyncSidecar { id, path, naming, target, blocked } in sidecars {
             if cancel.load(Relaxed) {
                 break;
             }
-            read.push((id, path.clone(), read_sidecar(&path, naming, target)));
+            let result = match blocked {
+                Some(error) => Err(error),
+                None => read_sidecar(&path, naming, target),
+            };
+            read.push((id, path, result));
             step(1);
         }
         if !read.is_empty() {
@@ -928,6 +962,37 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
     crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
         .map(|sc| sc.with_file_orientation(path))
         .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// An automatic move result may only rebind its exact old owner. The
+/// existing worker's move evidence is unchanged; this is catalog admission.
+fn sync_relink_ops(s: &Session, moved: Vec<SyncMove>, failed: &mut Vec<(String, String)>) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut destinations = crate::originals::PlannedDestinations::default();
+    for SyncMove { moved: FolderMoved { id, from, to }, blocked } in moved {
+        let id = PhotoId(id);
+        if let Some(error) = blocked {
+            failed.push((from, error));
+            continue;
+        }
+        let result = (|| {
+            let photo = s.catalog.photo(id).ok_or("photo is no longer in this library")?;
+            if !matches!(&photo.source, Source::File { path } if *path == from) {
+                return Err("photo's original location changed since the sync scan; scan the folder again".to_string());
+            }
+            s.check_physical_source_id(id)?;
+            s.check_physical_destination(id, Path::new(&to))?;
+            if !destinations.claim_family(crate::originals::physical_family(photo), Path::new(&to)) {
+                return Err("independent photos would claim the same destination; locate their correct files separately".into());
+            }
+            Ok(crate::cmd::missing::relink_op(id, &to))
+        })();
+        match result {
+            Ok(op) => ops.push(op),
+            Err(error) => failed.push((from, error)),
+        }
+    }
+    ops
 }
 
 impl SyncCommit {
@@ -960,8 +1025,7 @@ impl SyncCommit {
                 Err(e) => report.failed.push((String::new(), e.to_string())),
             },
             SyncStep::Relink(moved) => {
-                let ops: Vec<Op> =
-                    moved.iter().filter(|(id, _)| s.catalog.photo(*id).is_some()).map(|(id, to)| crate::cmd::missing::relink_op(*id, to)).collect();
+                let ops = sync_relink_ops(s, moved, &mut report.failed);
                 let n = ops.len();
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
@@ -988,7 +1052,14 @@ impl SyncCommit {
                 let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
-                    match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
+                    match sc.map_err(EngineError::Other).and_then(|sc| {
+                        if !s.catalog.photo(id).is_some_and(|p| matches!(&p.source, Source::File { path: current } if *current == path)) {
+                            return Err(EngineError::Other("photo's original location changed since the sidecar read; scan the folder again".into()));
+                        }
+                        // sidecar_op revalidates the current physical family
+                        // before applying any metadata, on this owner turn.
+                        s.sidecar_op(id, sc)
+                    }) {
                         Ok(op) => ops.push(op),
                         Err(e) => report.failed.push((path, e.to_string())),
                     }

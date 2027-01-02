@@ -78,7 +78,8 @@ pub(crate) fn copy_photo(app: &mut LightcraftApp, p: &Value) -> Result<Value, St
     if width.max(height) > 8192 || width.saturating_mul(height) > 8_000_000 {
         return Err(crate::i18n::tr("Choose a smaller clipboard size in Export (up to 8 megapixels and 8192 pixels per side).").to_owned());
     }
-    let item = export::prepare_export(&mut app.session, id, &opts, 1)?;
+    let mut item = export::prepare_export(&mut app.session, id, &opts, 1)?;
+    export::activate_publication(&app.session, std::slice::from_mut(&mut item))?;
     let library = app.session.library_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = cancel.clone();

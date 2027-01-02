@@ -86,6 +86,9 @@ impl Session {
 /// the session holds (selected, edited, in the undo history) or with a smart preview. Returns how
 /// many went.
 fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -> usize {
+    if s.path_publication_busy() {
+        return 0; // retain the ownership namespace until Copy/Move finishes
+    }
     let listed: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
     let held = held(s);
     let smart = s.media.smart_dir.clone();
@@ -198,6 +201,9 @@ impl Session {
     /// [`Session::forget_local_days`]; 0 = never). With `dry_run`, only report what would go.
     /// Journaled (durable, replayed after a crash) but not an undo step; nothing on disk changes.
     pub fn forget_local(&mut self, dry_run: bool, days: Option<u32>) -> lightcraft_catalog::ForgetPlan {
+        if !dry_run && self.path_publication_busy() {
+            return Default::default();
+        }
         let days = days.unwrap_or(self.forget_local_days);
         let now = (self.clock)();
         let keep = in_use(self);
@@ -223,6 +229,9 @@ impl Session {
 
 fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     let dry_run = bool_or(p, "dryRun", false);
+    if !dry_run {
+        s.refuse_during_path_publication("library.forgetLocal")?;
+    }
     let days = match p.get("days") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -413,6 +422,7 @@ fn folder_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
 /// `folder.create`: a new folder on disk inside `parent`; undo removes it while it is empty.
 fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "folder.create";
+    s.refuse_while_trashing(C)?;
     let parent = folder_param(p, "parent").ok_or_else(|| bad(C, "missing parent"))?;
     let name = str_param(p, "name")
         .map(str::trim)
@@ -425,6 +435,7 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
+    check_folder_move_custody(s, "", &path).map_err(|e| bad(C, e))?;
     folder_on_disk("", &path).map_err(|e| bad(C, e))?;
     let undo = crate::FolderMove { from: path.clone(), to: String::new(), on_disk: true };
     if let Err(e) = s.commit_with_folder(&format!("Create Folder “{name}”"), Op::Batch { ops: vec![] }, undo) {
@@ -769,7 +780,37 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
+/// Validate the catalog's recorded file namespace before moving a complete
+/// directory (including the same operation from history). This is owner-
+/// thread admission, not an inspection of any original file.
+pub(crate) fn check_folder_move_custody(s: &Session, from: &str, to: &str) -> std::result::Result<(), String> {
+    if !to.is_empty() {
+        for parent in Path::new(to).ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            s.check_recorded_destination(parent)?;
+        }
+    }
+    if from.is_empty() || to.is_empty() {
+        return Ok(());
+    }
+    let src = Path::new(from);
+    let dst = Path::new(to);
+    let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
+    let mut planned = crate::originals::PlannedDestinations::default();
+    for p in s.catalog.photos() {
+        let lightcraft_catalog::Source::File { path } = &p.source else { continue };
+        let Some(rest) = rest_under(Path::new(path), src, fold_case) else { continue };
+        s.check_physical_source_id(p.id)?;
+        let target = dst.join(rest);
+        s.check_physical_destination(p.id, &target)?;
+        if !planned.claim_family(crate::originals::physical_family(p), &target) {
+            return Err("Independent records would claim the same pathname. Locate their correct files before moving the folder.".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
+    s.refuse_during_path_publication("folder.move").map_err(|e| e.to_string())?;
     let src = Path::new(from);
     if !src.is_dir() {
         return Err(format!("{from} is not a folder"));
@@ -795,6 +836,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     let from = spelling_in_open_library(s, from, true)?;
     let to = spelling_in_open_library(s, to, false)?;
     let (src, dst) = (Path::new(&from), Path::new(&to));
+    check_folder_move_custody(s, &from, &to)?;
     // Repairs retain their exact old paths, including those on surviving history entries.
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;

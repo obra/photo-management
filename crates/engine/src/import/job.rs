@@ -1,7 +1,49 @@
 use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
+use super::custody::{DestinationClaims, ImportPathLease};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+
+/// Snapshot all retained source owners during the existing library walk.
+fn note_recorded_source_family(photo: &Photo, owners: &mut HashMap<PathBuf, PhotoId>, ambiguous: &mut std::collections::HashSet<PathBuf>) {
+    if let Source::File { path } = &photo.source {
+        let key = crate::originals::source_path_key(Path::new(path));
+        let owner = crate::originals::physical_family(photo);
+        if owners.insert(key.clone(), owner).is_some_and(|prior| prior != owner) {
+            ambiguous.insert(key);
+        }
+    }
+}
+
+fn blocked_restore_reason(old: &str) -> String {
+    format!("{old}: independent photo records share this original path; locate the correct files before restoring")
+}
+
+fn blocked_restore_item(item: &PreparedItem, old: &str) -> PreparedItem {
+    let mut error = blocked_restore_reason(old);
+    let path = match item {
+        PreparedItem::Duplicate { path, .. } => path.clone(),
+        PreparedItem::Ready(r) => {
+            // A transfer may already have published a new file. Its bytes and
+            // any backup or retained raw are not disposable after this refusal.
+            if r.path != r.stored {
+                error.push_str(&format!("; any published output at {} was kept", r.stored));
+            }
+            if let Some(backup) = &r.backup {
+                match backup {
+                    Ok(path) => error.push_str(&format!("; backup at {path} was kept")),
+                    Err(reason) => error.push_str(&format!("; backup not made: {reason}")),
+                }
+            }
+            if let Some(raw) = &r.raw_left {
+                error.push_str(&format!("; raw retained at {}: {}", raw.path, raw.reason));
+            }
+            r.path.clone()
+        }
+        _ => old.to_string(),
+    };
+    PreparedItem::Failed(path, error)
+}
 
 /// Source stem identity: exactly the same directory spelling and a Unicode file stem.
 fn transfer_source_key(path: &str) -> Option<(PathBuf, String)> {
@@ -139,7 +181,7 @@ fn occupied_copy_stems(dir: &Path) -> Option<std::collections::HashSet<String>> 
 /// Reserve a free destination stem across every extension for one source group.
 /// Other transfers in the batch cannot consume it. Disk publication remains
 /// exclusive; an external racing creator can force a safe, unpaired result.
-fn common_copy_name(path: &str, dir: &Path, names: &mut CopyNames) -> Option<String> {
+fn common_copy_name(path: &str, dir: &Path, names: &mut CopyNames, claims: &DestinationClaims) -> Option<String> {
     let key = transfer_source_key(path)?;
     let ext = Path::new(path).extension()?.to_str()?;
     let own = Path::new(path).file_stem()?.to_str()?;
@@ -147,7 +189,15 @@ fn common_copy_name(path: &str, dir: &Path, names: &mut CopyNames) -> Option<Str
     if let Some(stem) = names.by_source.get(&key) {
         return Some(format!("{stem}.{ext}"));
     }
-    let occupied = names.occupied.entry(dir.to_path_buf()).or_insert_with(|| occupied_copy_stems(dir)).as_mut()?;
+    let occupied = names
+        .occupied
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| {
+            let mut disk = occupied_copy_stems(dir)?;
+            disk.extend(claims.catalog_stems(dir)?);
+            Some(disk)
+        })
+        .as_mut()?;
     let stem =
         (0..100_000u32).map(|i| if i == 0 { own.to_string() } else { format!("{own}-{i}") }).find(|stem| !occupied.contains(&stem.to_lowercase()))?;
     occupied.insert(stem.to_lowercase());
@@ -186,6 +236,8 @@ pub struct ImportJob {
     copy_root: Option<PathBuf>,
     /// [`ImportOptions::backup`], when the import copies or moves.
     backup_root: Option<PathBuf>,
+    path_lease: Option<std::sync::Arc<ImportPathLease>>,
+    claims: Option<std::sync::Arc<DestinationClaims>>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
     /// session's thread, and a table of a library of millions of photos takes seconds. With it,
@@ -198,6 +250,8 @@ pub struct ImportJob {
     stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
+    /// Known independent owners of one recorded source path (all retained states).
+    ambiguous_paths: std::collections::HashSet<PathBuf>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
@@ -205,6 +259,9 @@ pub struct ImportJob {
     /// The deleted photos a Restore import can bring back, with the path and content each had.
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
+    /// Snapshot old restore candidates with no unique recorded physical owner.
+    /// Kept separately so no restore reader can accidentally accept them.
+    blocked_restore_sources: HashMap<PhotoId, String>,
     restore_index: Option<std::sync::Arc<RestorePaths>>,
     pub(super) probe: Option<crate::media::FileProbe>,
     file_bytes: Option<crate::merge::ByteReader>,
@@ -248,6 +305,8 @@ pub struct Prepared {
     pub(super) regenerate: HashMap<String, PhotoId>,
     /// Exact reciprocal source membership observed before these transfers, not destination names.
     pub(super) transfer_candidates: HashMap<String, String>,
+    pub(super) path_lease: Option<std::sync::Arc<ImportPathLease>>,
+    pub(super) claims: Option<std::sync::Arc<DestinationClaims>>,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -804,6 +863,12 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
+            if let Err(error) = s.check_ambiguous_source_path(Path::new(&ready.path), false) {
+                // Add-only preparation does not authorize choosing either
+                // physical family or dropping an output.
+                items.push(PreparedItem::Failed(ready.path, error));
+                continue;
+            }
             let ReadyFile { path, stored, info, input_hash, copy, generated_dng, raw_left, sidecar, placed, backup, written, auto_read, scan } =
                 *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
@@ -1144,6 +1209,7 @@ impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session (no file-system calls). Takes
     /// the probes a preceding scan left ([`Session::import_probes`]).
     pub fn new(s: &mut Session, opts: ImportOptions) -> crate::Result<Self> {
+        s.refuse_while_trashing("library.import")?;
         // a recipe is checked before any file is read or placed, not when the photos are committed
         crate::cmd::check_recipe(&opts.recipe).map_err(|e| crate::cmd::bad("library.import", e))?;
         let mode = opts.mode.for_library(s);
@@ -1152,7 +1218,7 @@ impl ImportJob {
         }
         let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         // where copies go: the chosen folder, else the library's Originals/
-        let copy_root = opts
+        let mut copy_root = opts
             .destination
             .as_deref()
             .filter(|d| !d.trim().is_empty())
@@ -1161,10 +1227,24 @@ impl ImportJob {
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open library".into()));
         }
-        let backup_root = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(PathBuf::from);
+        let mut backup_root = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(PathBuf::from);
         if let Some(e) = backup_refusal(s, &opts) {
             return Err(crate::cmd::bad("library.import", e));
         }
+        let (path_lease, claims) = if matches!(mode, ImportMode::Copy | ImportMode::Move) {
+            let cwd = std::env::current_dir().map_err(|e| crate::cmd::bad("library.import", format!("destination base is unavailable: {e}")))?;
+            for root in [&mut copy_root, &mut backup_root].into_iter().filter_map(Option::as_mut) {
+                if !root.is_absolute() {
+                    *root = cwd.join(&*root);
+                }
+                if !root.is_absolute() {
+                    return Err(crate::cmd::bad("library.import", "choose an absolute destination folder"));
+                }
+            }
+            (Some(ImportPathLease::take(s)?), Some(std::sync::Arc::new(DestinationClaims::new(cwd))))
+        } else {
+            (None, None)
+        };
         let fresh = opts.on_deleted == OnDeleted::Fresh;
         let auto_reader = super::auto_read::AutoReader::new(s, &opts);
         let scan_reader = super::negative_read::ScanReader::new(s, &opts);
@@ -1175,12 +1255,16 @@ impl ImportJob {
             lib_dir,
             copy_root,
             backup_root,
+            path_lease,
+            claims,
             library: Some((s.catalog.clone(), fresh)),
             stem_rivals: None,
             by_path: HashMap::new(),
+            ambiguous_paths: Default::default(),
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             restore_sources: HashMap::new(),
+            blocked_restore_sources: HashMap::new(),
             restore_index: None,
             probe: s.media.file_probe.clone(),
             file_bytes: s.media.file_bytes.clone(),
@@ -1258,8 +1342,15 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
+        if let Some(claims) = &mut self.claims {
+            // Only the first preparation has the snapshot; no Transfer or
+            // Prepared owns these claims until lookup has completed.
+            std::sync::Arc::get_mut(claims).expect("unpublished name claims").snapshot(&library);
+        }
         let mut trashed = std::collections::HashSet::new();
+        let mut path_owners = HashMap::new();
         for p in library.photos() {
+            note_recorded_source_family(p, &mut path_owners, &mut self.ambiguous_paths);
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 if !self.cache.is_empty()
@@ -1296,6 +1387,18 @@ impl ImportJob {
                 }
             }
         }
+        // All retained owners have now been seen, including Fresh-excluded Trash.
+        // Keep an actionable blocked lookup, never a source available to a restore reader.
+        let ambiguous = &self.ambiguous_paths;
+        let blocked = &mut self.blocked_restore_sources;
+        self.restore_sources.retain(|id, source| {
+            if ambiguous.contains(&crate::originals::source_path_key(Path::new(&source.path))) {
+                blocked.insert(*id, source.path.clone());
+                false
+            } else {
+                true
+            }
+        });
         // Review matches path components. A replacement of the same size
         // must be read again even if the caller used a spelling such as a/./b.
         if !trashed.is_empty() {
@@ -1314,6 +1417,19 @@ impl ImportJob {
     ) -> (Vec<String>, HashMap<String, PhotoId>) {
         use std::sync::atomic::Ordering::Relaxed;
         let local = self.opts.local;
+        let mut files = files;
+        files.retain(|file| {
+            if self.ambiguous_paths.contains(&crate::originals::source_path_key(Path::new(file))) {
+                out.items.push(PreparedItem::Failed(
+                    file.clone(),
+                    "independent photo records share this original path; locate the correct files first".into(),
+                ));
+                self.done.fetch_add(1, Relaxed);
+                false
+            } else {
+                true
+            }
+        });
         let is_browsed = |f: &String| !local && matches!(self.by_path.get(f.as_str()), Some((_, true, _)));
         let browsed: Vec<(&str, u64)> =
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_files.get(f.as_str()).map_or(0, |(size, _)| *size))).collect();
@@ -1391,6 +1507,50 @@ impl ImportJob {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
     }
 
+    /// Choose the transfer route after any earlier pending name-family transfer has completed.
+    /// The symbolic-link Keep receipt must precede its Copy transfer slot.
+    fn planned_transfer_how(
+        &self,
+        opts: &ImportOptions,
+        path: &str,
+        name: Option<String>,
+        own: String,
+        stems: &crate::sidecar::ImportStems,
+        plan: &mut Plan,
+    ) -> How {
+        if let Some(watch) = &opts.watch {
+            // The earlier copy can also have been added manually.
+            let previous = watch.previous(path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+            let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+            How::Watched { previous, calendar }
+        } else if self.mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(path)) {
+            How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(path) }
+        } else {
+            if self.mode == ImportMode::Move {
+                let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.to_string(), reason: reason.into() })));
+            }
+            How::Copy { name }
+        }
+    }
+
+    /// Retain a completed restore check and its proven intact original, if any.
+    fn remember_restore_check(
+        out: &mut Prepared,
+        originals: &mut HashMap<String, (PhotoId, String)>,
+        path: &str,
+        id: PhotoId,
+        hash: &str,
+        check: Option<RestoreCheck>,
+    ) {
+        if let Some(check) = check {
+            if check.stamp.is_some() && check.content_matches == Some(true) {
+                originals.insert(path.to_string(), (id, hash.to_string()));
+            }
+            out.restore_checks.insert(id, check);
+        }
+    }
+
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1401,7 +1561,7 @@ impl ImportJob {
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
-        let mut out = Prepared { scanned: files.len(), ..Default::default() };
+        let mut out = Prepared { scanned: files.len(), path_lease: self.path_lease.clone(), claims: self.claims.clone(), ..Default::default() };
         let mut originals = HashMap::new();
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
@@ -1499,6 +1659,15 @@ impl ImportJob {
                 Some(id) => Some((h.clone(), Some(id))),
                 None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
             });
+            // An incoming distinct pathname can still match an old ambiguous
+            // deleted owner's stored hash. Refuse before any old restore read.
+            if let Some((_, Some(id))) = &duplicate_of
+                && let Some(old) = self.blocked_restore_sources.get(id)
+            {
+                self.done.fetch_add(1, Relaxed);
+                plan.slots.push(Slot::Item(PreparedItem::Failed(path, blocked_restore_reason(old))));
+                continue;
+            }
             // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
             // keeps the duplicate match so Restore must verify the old DNG or report a failure.
             if let Some((hash, Some(id))) = &duplicate_of
@@ -1523,12 +1692,7 @@ impl ImportJob {
                         continue;
                     }
                 };
-                if let Some(check) = check {
-                    if check.stamp.is_some() && check.content_matches == Some(true) {
-                        originals.insert(path.clone(), (*id, hash.clone()));
-                    }
-                    out.restore_checks.insert(*id, check);
-                }
+                Self::remember_restore_check(&mut out, &mut originals, &path, *id, hash, check);
                 if regenerate {
                     out.regenerate.insert(hash.clone(), *id);
                     duplicate_of = None;
@@ -1602,6 +1766,19 @@ impl ImportJob {
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let root = root.to_path_buf();
                     let backup = self.backup_root.clone();
+                    let Some(claims) = self.claims.clone() else {
+                        self.done.fetch_add(1, Relaxed);
+                        plan.slots.push(Slot::Item(PreparedItem::Failed(path, "missing import destination ownership".into())));
+                        continue;
+                    };
+                    if mode == ImportMode::Move && claims.catalog_claims_exact(Path::new(&path)) {
+                        self.done.fetch_add(1, Relaxed);
+                        plan.slots.push(Slot::Item(PreparedItem::Failed(
+                            path,
+                            "the source pathname belongs to an existing catalog record; the original is kept".into(),
+                        )));
+                        continue;
+                    }
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
@@ -1617,29 +1794,16 @@ impl ImportJob {
                     // extensions; its exact source peer can request that same stem.
                     // A racing file still wins create_new; differing actual stems never prove a pair.
                     if mode == ImportMode::Copy && name.is_none() && opts.watch.is_none() && !opts.convert_dng {
-                        name = common_copy_name(&path, &dir, &mut pair_names);
+                        name = common_copy_name(&path, &dir, &mut pair_names, &claims);
                     }
-                    let how = if let Some(watch) = &opts.watch {
-                        // The earlier copy can also have been added manually.
-                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
-                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
-                        How::Watched { previous, calendar }
-                    } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
-                    } else {
-                        if mode == ImportMode::Move {
-                            let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                        }
-                        How::Copy { name }
-                    };
+                    let how = self.planned_transfer_how(&opts, &path, name, own, &stems, &mut plan);
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup, claims });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -1768,6 +1932,11 @@ impl ImportJob {
         out.items.retain_mut(|item| {
             let PreparedItem::Promote(id, _) = item else { return true };
             let Some(&(path, hash)) = owners.get(id) else { return true };
+            if self.ambiguous_paths.contains(&crate::originals::source_path_key(Path::new(path))) {
+                skipped.insert(*id);
+                *item = PreparedItem::Failed(path.clone(), blocked_restore_reason(path));
+                return true;
+            }
             let (source, expected) = (path.clone(), hash.clone());
             match cancellable_restore(cancel, move || check_file(source, expected)) {
                 Ok(check) => {
@@ -1804,6 +1973,10 @@ impl ImportJob {
                 _ => (None, None),
             };
             let Some(id) = id else { return true };
+            if let Some(old) = self.blocked_restore_sources.get(&id) {
+                *item = blocked_restore_item(item, old);
+                return true;
+            }
             let Some(source) = self.restore_sources.get(&id) else { return true };
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 out.cut_short = true;

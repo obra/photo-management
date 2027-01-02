@@ -124,11 +124,13 @@ pub(super) fn copy(
     previous: Option<Placement>,
     probe_hash: Option<&str>,
     calendar: bool,
+    claims: &super::custody::DestinationClaims,
 ) -> Result<String, String> {
     if let Some(old) = previous {
         let file = Path::new(&old.stored);
         let current = Path::new(source);
         if file.starts_with(root)
+            && claims.claim(file)
             && independent(file)
             && (file.parent().is_some_and(|parent| numeric_folders(root, parent))
                 || root.canonicalize().is_ok_and(|base| file.canonicalize().is_ok_and(|p| p.starts_with(base))))
@@ -153,7 +155,7 @@ pub(super) fn copy(
     if !calendar || !numeric_folders(root, dir) {
         crate::import_move::prepare_directory(root, dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    super::files::copy_into(dir, source, None, probe_hash).map(|(path, _)| path)
+    super::files::copy_into(dir, source, None, probe_hash, claims).map(|(path, _)| path)
 }
 
 fn independent(path: &Path) -> bool {

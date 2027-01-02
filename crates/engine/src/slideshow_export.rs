@@ -282,6 +282,7 @@ fn sized(ratio: f64, long: usize) -> (usize, usize) {
 /// Read the session: the slides, their render jobs and durations, the output size.
 pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
     let request = Request::parse(p)?;
+    let guard = s.publication_guard()?;
     let settings = &request.settings;
     let ratio = s.slide_layout.aspect.ratio(16.0 / 9.0);
     let (width, height) = match settings.format {
@@ -305,6 +306,13 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
     let (intro, ending) = s.slide_titles.durations(play.slide_duration);
     let clamp = |d: f64| if d.is_finite() { d.clamp(SLIDE_MIN, SLIDE_MAX) } else { play.slide_duration };
     let layout = s.slide_layout.clone().sanitized();
+    // The auxiliary background can supply pixels independently of the selected
+    // photos. A known aliased original is unsafe even when every primary is clean.
+    if let Some(background) = layout.background_image.filter(|_| layout.background_opacity > 0.0).map(PhotoId)
+        && s.catalog.photo(background).is_some()
+    {
+        s.check_export_source_id(background)?;
+    }
     let mut warnings = Vec::new();
     let mut skipped = 0;
     let mut slides = Vec::with_capacity(ids.len() + 2);
@@ -322,9 +330,12 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
             skipped += 1;
             continue;
         };
+        // A known shared original is not an ordinary unavailable slide to
+        // skip. Refuse with the actionable custody error before any picture job.
+        s.check_export_source_id(id)?;
         let aspect = s.slide_photo_aspect(id).unwrap_or(1.5);
         let (pw, ph) = lightcraft_slideshow::photo_size(&layout, aspect, width, height);
-        let job = match s.export_job(id, pw.max(8), ph.max(8), OutputSpace::Srgb, OutputDepth::U8) {
+        let job = match s.export_job_after_source_check(id, pw.max(8), ph.max(8), OutputSpace::Srgb, OutputDepth::U8) {
             Ok(job) => job,
             Err(e) => {
                 warnings.push(format!("{}: {e}; skipped", photo.file_name));
@@ -363,7 +374,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
         }
     }
     s.check_write_target(&request.path)?;
-    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), warnings, skipped })
+    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard, warnings, skipped })
 }
 
 /// What an export wrote.

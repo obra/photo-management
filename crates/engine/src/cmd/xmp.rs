@@ -145,11 +145,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Waiting XMP Sidecars",
             [],
             None,
-            "{} — writes again the automatic XMP sidecars that failed (folder offline, read-only or full) whose originals are reachable now → {written, waiting}",
+            "{} — writes again the automatic XMP sidecars that failed (folder offline, read-only or full) whose originals are reachable now → {written, waiting, blocked?: [{id, error}]} (independent records sharing an original require Locate Photo)",
             always,
             |s, _| {
                 let written = s.retry_unsaved_sidecars();
-                Ok(json!({"written": written, "waiting": s.unsaved_sidecars()}))
+                let mut receipt = json!({"written": written, "waiting": s.unsaved_sidecars()});
+                let blocked: Vec<_> = s.ambiguous_sidecars_waiting().into_iter().map(|(id, error)| json!({"id": id.0, "error": error})).collect();
+                if !blocked.is_empty() {
+                    receipt["blocked"] = json!(blocked);
+                }
+                Ok(receipt)
             }
         ),
         cmd!("library.toggleAutoWriteXmp", "Automatically Write Changes into XMP", ["File"], None, "{} → {autoWrite}", always, |s, _| {

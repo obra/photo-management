@@ -859,6 +859,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 None => app.session.active(),
             };
             let Some(id) = id else { return err("no photo") };
+            let _publication = match s("path") {
+                Some(_) => match app.session.begin_output_publication() {
+                    Ok(token) => Some(token),
+                    Err(e) => return err(e),
+                },
+                None => None,
+            };
             if let Some(Err(e)) = s("path").map(|path| app.session.check_write_target(path)) {
                 return err(e);
             }

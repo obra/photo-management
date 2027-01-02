@@ -1,3 +1,4 @@
+use super::custody::{DestinationClaims, ImportPathLease};
 use super::defaults::apply_import_defaults_with;
 use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
@@ -33,6 +34,7 @@ pub(super) struct Transfer {
     pub(super) dng: bool,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
+    pub(super) claims: std::sync::Arc<DestinationClaims>,
 }
 
 pub(super) enum How {
@@ -145,7 +147,10 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup, claims } = t;
+    if !claims.reserve_directory(&dir) {
+        return PreparedItem::TransferFailed(path, "destination folder is reserved by a catalog original; the source is kept".into());
+    }
     let mut input_hash = None;
     let mut placed = None;
     let mut copy = None;
@@ -153,7 +158,9 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut raw_left = None;
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
-        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
+        How::Place { name, owns_stem } => match crate::import_move::place_guarded(Path::new(&path), &dir, &name, owns_stem, |paths| {
+            claims.claim_group(paths.iter().map(PathBuf::as_path))
+        }) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -161,11 +168,13 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
-        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
-            Ok(p) => p,
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
-        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
+        How::Watched { previous, calendar } => {
+            match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar, &claims) {
+                Ok(p) => p,
+                Err(e) => return PreparedItem::TransferFailed(path, e),
+            }
+        }
+        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref(), &claims) {
             Ok((p, file)) => {
                 // Copy as DNG may remove this raw after conversion. Ordinary transfers
                 // only need to establish that the copy holds the source bytes.
@@ -187,7 +196,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with_guard(file_bytes, &stored, info.content_hash.as_deref(), |p| claims.claim(p)) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.
@@ -225,7 +234,9 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
     }
-    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref(), &mut written));
+    let backup = backup.map(|to| {
+        back_up(&path, &stored, placed.as_ref(), BackupTarget { root: &root, to: &to, claims: &claims }, info.content_hash.as_deref(), &mut written)
+    });
     PreparedItem::Ready(Box::new(ReadyFile {
         path,
         stored,
@@ -249,15 +260,21 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
 /// compared byte for byte). A backup place that is the file imported from (`source`), the main copy
 /// (`stored`) or one of their sidecars is no backup: the identical file found there is that file
 /// itself, and a Move removes the original.
+struct BackupTarget<'a> {
+    root: &'a Path,
+    to: &'a Path,
+    claims: &'a DestinationClaims,
+}
+
 fn back_up(
     source: &str,
     stored: &str,
     placed: Option<&crate::import_move::Placed>,
-    root: &Path,
-    to: &Path,
+    target: BackupTarget<'_>,
     probe_hash: Option<&str>,
     written: &mut Vec<crate::import_move::Written>,
 ) -> Result<String, String> {
+    let BackupTarget { root, to, claims } = target;
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
     let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
     let is_source = |p: &Path| {
@@ -266,6 +283,21 @@ fn back_up(
             || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
     };
     let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
+    let mirror = |file: &Path| {
+        let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
+        let target = to.join(rel);
+        if is_source(&target) {
+            return Err(refuse(&target));
+        }
+        Ok(target)
+    };
+    let mut targets = vec![mirror(Path::new(stored))?];
+    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
+        targets.push(mirror(&sc.dst)?);
+    }
+    if !claims.claim_group(targets.iter().map(PathBuf::as_path)) {
+        return Err("a backup pathname is reserved by the catalog or this import; no backup copy was made".into());
+    }
     let (copy, made) = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
     if made {
         written.extend(crate::import_move::Written::of(&copy));
@@ -489,6 +521,11 @@ fn ready_duplicate(
     let existing = ready.info.content_hash.as_ref().and_then(|h| added.get(h).copied());
     let Some(id) = existing else { return PreparedItem::Ready(Box::new(ready)) };
     let photo = s.catalog.photo(id);
+    if photo.is_some()
+        && let Err(error) = s.check_physical_source_id(id)
+    {
+        return PreparedItem::Failed(ready.path, format!("{error}; any published output at {} was kept", ready.stored));
+    }
     // A preceding item may already have planned this photo's replacement in the pending batch.
     let pending = restored.contains(&id);
     let same_path = photo.is_some_and(|p| match &p.source {
@@ -611,6 +648,9 @@ fn restore_duplicate(
     ops: &mut Vec<Op>,
 ) -> Result<(), &'static str> {
     let DuplicateSource { path, reason, hash, replacement } = source;
+    if s.check_physical_source_id(photo.id).is_err() {
+        return Err("independent photo records share this original path; locate the correct files before restoring");
+    }
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
             && let Some(expected) = crate::cmd::missing::stored_hash(photo)
@@ -669,6 +709,9 @@ fn restore_duplicate(
                     return Err("the matching file already belongs to another photo; the photo stays deleted");
                 }
             } else {
+                if s.check_physical_destination(photo.id, Path::new(path)).is_err() {
+                    return Err("replacement path is claimed by another photo; locate the correct files before restoring");
+                }
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
@@ -857,6 +900,14 @@ impl TransferBatch<'_> {
             }
             PreparedItem::Ready(r) if !opts.local => {
                 let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
+                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| self.regenerate.get(h));
+                if let Some(id) = origin
+                    && s.catalog.photo(*id).is_some()
+                    && let Err(error) = s.check_physical_source_id(*id).and_then(|_| s.check_physical_destination(*id, Path::new(&stored)))
+                {
+                    note_backup(report, &path, &stored, backup);
+                    return Some(PreparedItem::Failed(path, format!("{error}; any published output at {stored} was kept")));
+                }
                 if let Some(id) = restore_regenerated(s, &r, self.regenerate, &self.owners, &self.restored, ops) {
                     self.restored.insert(id);
                     report.restored.push(id.0);
@@ -864,7 +915,6 @@ impl TransferBatch<'_> {
                     note_backup(report, &path, &stored, backup);
                     return None;
                 }
-                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| self.regenerate.get(h));
                 let item = if let Some(id) = origin
                     && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
                 {
@@ -883,10 +933,100 @@ impl TransferBatch<'_> {
     }
 }
 
+/// A preparation snapshot cannot choose a physical family after a legacy
+/// path conflict appears. No additional source probe is needed.
+fn alias_before_commit(s: &Session, item: &PreparedItem) -> Option<(String, String)> {
+    let (path, existing) = match item {
+        PreparedItem::Promote(id, _) => {
+            let photo = s.catalog.photo(*id)?;
+            let Source::File { path } = &photo.source else { return None };
+            (path.as_str(), Some(*id))
+        }
+        PreparedItem::Duplicate { path, existing, .. } => (path.as_str(), *existing),
+        PreparedItem::UnverifiedDngPath { id, path, .. } => (path.as_str(), Some(*id)),
+        PreparedItem::Ready(r) => (r.path.as_str(), None),
+        _ => return None,
+    };
+    let check = s
+        .check_ambiguous_source_path(Path::new(path), false)
+        .and_then(|_| if let Some(id) = existing.filter(|id| s.catalog.photo(*id).is_some()) { s.check_physical_source_id(id) } else { Ok(()) });
+    check.err().map(|error| (path.to_owned(), error))
+}
+
+fn reject_alias_before_commit(s: &Session, item: &mut PreparedItem, report: &mut ImportReport) -> bool {
+    let Some((path, mut error)) = alias_before_commit(s, item) else { return false };
+    if let PreparedItem::Ready(r) = item {
+        report.kept.extend(r.raw_left.take());
+        if r.path != r.stored {
+            note_backup(report, &r.path, &r.stored, r.backup.take());
+            error = format!("{error}; any published output at {} was kept", r.stored);
+        }
+    }
+    report.failed.push((path, error));
+    true
+}
+
+fn fresh_promotion_refusal(s: &Session, id: PhotoId, old: Option<PhotoId>) -> Option<(String, String)> {
+    let error = s.check_physical_source_id(old?).err()?;
+    let path = s
+        .catalog
+        .photo(id)
+        .and_then(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Some((path, error))
+}
+
+fn new_ready_custody(
+    s: &Session,
+    r: &ReadyFile,
+    trash_hash: &HashMap<String, PhotoId>,
+    trash_path: &HashMap<String, PhotoId>,
+    in_place_paths: &mut std::collections::HashSet<PathBuf>,
+) -> std::result::Result<(), String> {
+    if let Some(error) = r
+        .info
+        .content_hash
+        .iter()
+        .chain(&r.input_hash)
+        .filter_map(|h| trash_hash.get(h))
+        .chain(trash_path.get(&r.stored))
+        .find_map(|old| s.check_physical_source_id(*old).err())
+    {
+        return Err(format!("{error}; any published output at {} was kept", r.stored));
+    }
+    if r.path == r.stored {
+        let target = Path::new(&r.stored);
+        s.check_in_place_new_path(target, trash_path.get(&r.stored).copied())?;
+        if !in_place_paths.insert(crate::originals::source_path_key(target)) {
+            return Err("another new photo would claim this path".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_promotions(s: &Session, prepared: &mut Prepared) {
     let mut skipped = std::collections::HashSet::new();
     for item in &mut prepared.items {
         let PreparedItem::Promote(id, fresh) = item else { continue };
+        // A late Add may have changed the live path's ownership after the
+        // detached preparation. Refuse before the existing content fallback.
+        if let Err(error) = s.check_physical_source_id(*id) {
+            let path = s
+                .catalog
+                .photo(*id)
+                .and_then(|p| match &p.source {
+                    Source::File { path } => Some(path.clone()),
+                    _ => None,
+                })
+                .or_else(|| prepared.restore_checks.get(id).map(|check| check.path.clone()))
+                .unwrap_or_else(|| format!("photo {}", id.0));
+            skipped.insert(*id);
+            *item = PreparedItem::Failed(path, error);
+            continue;
+        }
         let Some(check) = prepared.restore_checks.get(id) else { continue };
         let same_path = s.catalog.photo(*id).is_some_and(|photo| matches!(&photo.source, Source::File { path } if *path == check.path));
         if !same_path || !has_verified_content(&check.path, promotion_hash(s, *id, fresh.as_deref()), Some(check)) {
@@ -999,6 +1139,63 @@ fn bind_transfer_pairs(ops: &mut [Op], candidates: &HashMap<String, String>, tra
     }
 }
 
+/// Revalidate before duplicate reconciliation, watch completion, allocations,
+/// purge operations or Move finish. An owner collision is never a duplicate
+/// receipt, even if a later probe says it has the same bytes.
+fn check_destination_ownership(s: &Session, opts: &ImportOptions, prepared: &Prepared) -> crate::Result<()> {
+    let transferring = matches!(opts.mode.for_library(s), super::ImportMode::Copy | super::ImportMode::Move);
+    let error = |why| crate::cmd::bad("library.import", why);
+    match &prepared.path_lease {
+        Some(lease) if ImportPathLease::matches(s, lease) => {}
+        None if !transferring && !s.path_publication_busy() => return Ok(()),
+        _ => {
+            return Err(error("import destination ownership expired; sources and any published outputs were kept"));
+        }
+    }
+    let Some(claims) = &prepared.claims else {
+        return Err(error("import destination name claims are missing; sources and any published outputs were kept"));
+    };
+    let mut targets = std::collections::HashSet::new();
+    let mut primaries = std::collections::HashSet::new();
+    let mut duplicates = std::collections::HashSet::new();
+    for item in &prepared.items {
+        let PreparedItem::Ready(r) = item else { continue };
+        if r.path == r.stored {
+            continue; // an existing same-owner path/Restore is not a new transfer
+        }
+        let Some(key) = claims.key(Path::new(&r.stored)) else {
+            return Err(error("a destination name cannot be normalized; sources and any published outputs were kept"));
+        };
+        if !primaries.insert(key.clone()) {
+            duplicates.insert(key.clone());
+        }
+        targets.insert(key);
+        targets.extend(r.written.iter().filter_map(|w| claims.key(&w.path)));
+        targets.extend(r.placed.iter().flat_map(|pl| pl.sidecars.iter()).filter_map(|sc| claims.key(&sc.dst)));
+        if let Some(Ok(path)) = &r.backup
+            && let Some(path) = claims.key(Path::new(path))
+        {
+            targets.insert(path);
+        }
+    }
+    let mut conflicts = claims.live_collisions(&s.catalog, &targets);
+    conflicts.extend(duplicates);
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    // Another ordinary owner cannot create a conflict under the lease. A
+    // stale or external replacement cannot grant deletion/rollback authority.
+    // Retain the source and all possibly published outputs for explicit
+    // recovery; no new catalog record or Move completion is authorized.
+    let example = conflicts.iter().min().map(|p| p.display().to_string()).unwrap_or_default();
+    Err(crate::cmd::bad(
+        "library.import",
+        format!(
+            "a destination is reserved by another catalog record ({example}); no records were added. The sources and published outputs were kept; locate the originals before retrying."
+        ),
+    ))
+}
+
 /// Like [`commit_prepared`], leaving duplicate verification and removal to
 /// [`ImportCleanup::job`] after the last batch.
 pub fn commit_batch(
@@ -1008,6 +1205,8 @@ pub fn commit_batch(
     mut prepared: Prepared,
     cleanup: &mut ImportCleanup,
 ) -> crate::Result<ImportReport> {
+    check_destination_ownership(s, opts, &prepared)?;
+    let path_lease = prepared.path_lease.clone();
     check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
@@ -1032,20 +1231,30 @@ pub fn commit_batch(
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
     let mut transferable = HashMap::new();
+    let mut in_place_paths = std::collections::HashSet::new();
     let transfer_candidates = prepared.transfer_candidates;
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     let mut held_paths = prepared.held_paths;
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
-    for item in prepared.items {
+    for mut item in prepared.items {
+        if reject_alias_before_commit(s, &mut item, &mut report) {
+            continue;
+        }
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
+                // Fresh may retire a deleted content twin. A shared legacy
+                // pathname cannot identify which independent record to retire.
+                let content = promotion_hash(s, id, fresh.as_deref());
+                if let Some(failure) = fresh_promotion_refusal(s, id, content.and_then(|h| trash_hash.get(h)).copied()) {
+                    report.failed.push(failure);
+                    continue;
+                }
                 promote_photo(s, id, fresh.as_deref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
-                let content = promotion_hash(s, id, fresh.as_deref());
                 if let Some(old) = content.and_then(|h| trash_hash.get(h))
                     && purged.insert(*old)
                 {
@@ -1064,6 +1273,12 @@ pub fn commit_batch(
                 });
                 if existing.is_none() && reason == "content" && opts.convert_dng {
                     report.failed.push((path, "the matching conversion was not imported".into()));
+                    continue;
+                }
+                if let Some(id) = existing.filter(|id| s.catalog.photo(*id).is_some())
+                    && let Err(error) = s.check_physical_source_id(id)
+                {
+                    report.failed.push((path, error));
                     continue;
                 }
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
@@ -1091,7 +1306,12 @@ pub fn commit_batch(
             PreparedItem::Failed(path, e) | PreparedItem::TransferFailed(path, e) => report.failed.push((path, e)),
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
-            PreparedItem::Ready(r) => {
+            PreparedItem::Ready(mut r) => {
+                if let Err(error) = new_ready_custody(s, &r, &trash_hash, &trash_path, &mut in_place_paths) {
+                    note_backup(&mut report, &r.path, &r.stored, r.backup.take());
+                    report.failed.push((r.path, error));
+                    continue;
+                }
                 let ReadyFile { path, stored, info, input_hash, copy, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
@@ -1237,9 +1457,15 @@ pub fn commit_batch(
     } else {
         ("Add", report.imported.len().max(1))
     };
-    if !ops.is_empty()
-        && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
-    {
+    let label = format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" });
+    let committed = if ops.is_empty() {
+        Ok(())
+    } else if let Some(lease) = &path_lease {
+        s.commit_import_ops(&label, Op::Batch { ops }, lease.clone())
+    } else {
+        s.commit(&label, Op::Batch { ops })
+    };
+    if let Err(e) = committed {
         // nothing was catalogued: take the moves back (their sources were never touched)
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
@@ -1806,7 +2032,16 @@ mod tests {
             }
             let mut s = Session::new();
             let opts = ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() };
-            let r = commit_prepared(&mut s, &opts, "", Prepared { scanned: 2, items, ..Default::default() }).unwrap();
+            let path_lease = ImportPathLease::take(&mut s).unwrap();
+            let mut claims = DestinationClaims::new(std::env::current_dir().unwrap());
+            claims.snapshot(&s.catalog);
+            let r = commit_prepared(
+                &mut s,
+                &opts,
+                "",
+                Prepared { scanned: 2, items, path_lease: Some(path_lease), claims: Some(std::sync::Arc::new(claims)), ..Default::default() },
+            )
+            .unwrap();
             assert!(r.failed.is_empty(), "{r:?}");
             assert_eq!((r.imported.len(), r.duplicates.len()), (1, 1), "{r:?}");
             assert_eq!(r.duplicates[0].existing, Some(r.imported[0]));

@@ -53,6 +53,33 @@ fn export(s: &mut Session, p: Value) -> Value {
 }
 
 #[test]
+fn ambiguous_background_refuses_slideshow_with_clean_primary() {
+    let dir = Scratch::new("ambiguous-background");
+    let (mut s, ids) = session(1);
+    let path = dir.path("shared.jpg");
+    // Two distinct physical owners, not virtual copies. Their file need not
+    // be present: the known catalog ambiguity is the refusal authority.
+    let a = s.catalog.alloc_photo_id();
+    let b = s.catalog.alloc_photo_id();
+    for (id, name) in [(a, "A.jpg"), (b, "B.jpg")] {
+        let photo = Photo::new(id, Source::File { path: path.clone() }, name, "JPEG", 320, 240, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let request = json!({"format": "pdf", "path": dir.path("show.pdf"), "size": 64, "ids": ids});
+    s.slide_layout.background_image = Some(a.0);
+    s.slide_layout.background_opacity = 1.0;
+    assert!(crate::slideshow_export::prepare(&mut s, &request).err().is_some_and(|e| e.contains("separate catalog records")));
+
+    // A transparent backdrop is not read at all. Missing background records
+    // retain the ordinary fallback rather than making a clean slide fail.
+    s.slide_layout.background_opacity = 0.0;
+    assert!(crate::slideshow_export::prepare(&mut s, &request).is_ok());
+    s.slide_layout.background_opacity = 1.0;
+    s.slide_layout.background_image = Some(u64::MAX);
+    assert!(crate::slideshow_export::prepare(&mut s, &request).is_ok());
+}
+
+#[test]
 fn every_parameter_is_checked() {
     let (mut s, ids) = session(2);
     for p in [

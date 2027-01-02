@@ -9466,8 +9466,10 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     let a = dir.join("a.png");
     let b = dir.join("b.png");
     let moved = dir.join("relocated.png");
+    let independent_path = dir.join("independent.png");
     write_png(&a, 10);
     write_png(&b, 20);
+    write_png(&independent_path, 30);
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
     let ids = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
@@ -9476,13 +9478,18 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap());
     let independent =
         PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"independent path"})).unwrap()["ids"][0].as_u64().unwrap());
-    s.execute("photo.relink", &json!({"id":independent.0,"path":b})).unwrap();
+    let refused = s.execute("photo.relink", &json!({"id":independent.0,"path":b})).unwrap_err().to_string();
+    assert!(refused.contains("independent photo records"), "{refused}");
+    assert_eq!(s.catalog.photo(independent).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(unrelated).unwrap().library_file(), b.to_str());
+    s.execute("photo.relink", &json!({"id":independent.0,"path":independent_path})).unwrap();
     s.execute("photo.rate", &json!({"ids":[original.0],"rating":5})).unwrap();
     s.execute("photo.flag", &json!({"ids":[copy.0],"flag":"reject"})).unwrap();
     s.execute("develop.set", &json!({"ids":[copy.0],"control":"light.exposure","value":0.75})).unwrap();
     let old = a.to_str().unwrap();
     let new = moved.to_str().unwrap();
     let other = b.to_str().unwrap();
+    let separate = independent_path.to_str().unwrap();
     std::fs::rename(&a, &moved).unwrap();
     let preview = |s: &mut Session| s.execute("library.previewRelinkGroup", &json!({"oldPath":old,"path":new})).unwrap();
     let path = |s: &Session, id| s.catalog.photo(id).unwrap().library_file().unwrap().to_owned();
@@ -9490,7 +9497,7 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
         assert_eq!(path(s, original), old);
         assert_eq!(path(s, copy), old);
         assert_eq!(path(s, unrelated), other);
-        assert_eq!(path(s, independent), other);
+        assert_eq!(path(s, independent), separate);
     };
     let plan = preview(&mut s);
     assert_eq!(plan["records"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), vec![original.0, copy.0]);
@@ -9538,12 +9545,12 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     assert_eq!(s.undo.len(), undo + 1);
     assert_eq!(path(&s, original), new);
     assert_eq!(path(&s, copy), new);
-    assert_eq!(path(&s, independent), other);
+    assert_eq!(path(&s, independent), separate);
     assert_eq!(path(&s, unrelated), other);
     assert_eq!(s.catalog.photo(original).unwrap().rating, 5);
     assert_eq!(s.catalog.photo(copy).unwrap().flag, lightcraft_catalog::Flag::Reject);
     assert_eq!(s.catalog.photo(copy).unwrap().develop.light.exposure, 0.75);
-    assert!(moved.is_file() && b.is_file() && !a.exists());
+    assert!(moved.is_file() && b.is_file() && independent_path.is_file() && !a.exists());
     assert!(apply(&mut s, &plan, json!([original.0]), true).is_err());
     s.execute("edit.undo", &json!({})).unwrap();
     check_untouched(&s);

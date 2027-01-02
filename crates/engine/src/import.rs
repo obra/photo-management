@@ -37,6 +37,7 @@ use crate::media::ProbeInfo;
 
 mod auto_read;
 mod commit;
+mod custody;
 mod defaults;
 mod files;
 mod job;
@@ -49,6 +50,7 @@ mod watch;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use auto_read::read_pool as auto_read_pool;
+pub(crate) use custody::{ImportPathLease, busy as path_lease_busy, changes_claims};
 pub use watch::WatchBatch;
 pub(crate) use watch::WatchedCopies;
 

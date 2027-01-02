@@ -893,6 +893,7 @@ fn render(args: &[String]) -> Result<(), String> {
         p["format"] = json!(ext);
     }
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    let _publication = s.begin_output_publication()?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     let e = export_photo(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, 1)?;
@@ -911,6 +912,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let limit =
         e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
     eprintln!("{CLI}: wrote {output} ({}×{}{limit})", e.width, e.height);
+    drop(_publication);
     if let Some(photos) = after.run(&[json!({"path": output})], false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
             return Err(format!("render: {output} was written, but {err}"));

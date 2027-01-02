@@ -275,6 +275,7 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        self.refuse_during_path_publication("photo.rename")?;
         // Never move a path from an obsolete preview. It may already belong to another photo.
         let mut sources = HashSet::new();
         for plan in plans {
@@ -284,6 +285,15 @@ impl Session {
                     || !matches!(self.catalog.photo(PhotoId(plan.id)).map(|p| &p.source), Some(Source::File { path }) if path == from))
             {
                 return Err(EngineError::Other(format!("The rename plan for {from} is no longer valid. Plan the rename again.")));
+            }
+        }
+        for plan in plans {
+            if let (Some(from), Some(to)) = (&plan.from_path, &plan.to_path) {
+                let id = PhotoId(plan.id);
+                self.check_physical_source_id(id).map_err(EngineError::Other)?;
+                if from != to {
+                    self.check_physical_destination(id, Path::new(to)).map_err(EngineError::Other)?;
+                }
             }
         }
         if self.catalog.settings().pairs {

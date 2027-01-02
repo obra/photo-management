@@ -4,14 +4,14 @@
 //! that answers "would writing here replace one?" by file identity (the same file under another
 //! spelling, through `..`, a link or a case-insensitive volume counts), not by comparing strings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(any(unix, windows)))]
 use std::time::SystemTime;
 
 use crate::product::NAME;
 use lightcraft_catalog::safe_file::{same_file, same_file_strict};
-use lightcraft_catalog::{Catalog, Source};
+use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 
 /// The directory entry a screenshot is about to write, pinned at request admission.
 ///
@@ -26,6 +26,8 @@ pub struct WriteTarget {
     /// The canonical parent folder at admission, when it existed: a retargeted parent symlink is a
     /// different destination even when the file name is unchanged.
     parent: Option<PathBuf>,
+    /// Held through the actual screenshot write (or cancellation/drop).
+    _publication: std::sync::Arc<crate::OutputPathLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,11 +97,73 @@ impl WriteTarget {
     }
 }
 
+/// A zero master ID is not evidence of common physical ownership.
+pub(crate) fn physical_family(photo: &Photo) -> PhotoId {
+    photo.copy_of.filter(|id| id.0 != 0).unwrap_or(photo.id)
+}
+
+/// The catalog spelling of a source, without asking the filesystem to identify it.
+pub(crate) fn source_path_key(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        PathBuf::from(lightcraft_catalog::query::folder_key(&path.to_string_lossy()))
+    }
+    #[cfg(not(windows))]
+    {
+        // No symlink resolution: collapse only the recorded lexical spelling.
+        // This intentionally treats a potentially ambiguous parent traversal conservatively.
+        use std::path::Component;
+        let mut key = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::ParentDir if key.components().next_back().is_some_and(|p| matches!(p, Component::Normal(_))) => {
+                    key.pop();
+                }
+                Component::ParentDir if key.has_root() => {}
+                _ => key.push(part.as_os_str()),
+            }
+        }
+        // macOS commonly uses case-insensitive volumes; refuse known
+        // differing-case records conservatively even on case-sensitive Mac disks.
+        // This does not claim every filesystem's Unicode equivalence.
+        if cfg!(target_os = "macos") { PathBuf::from(key.to_string_lossy().to_lowercase()) } else { key }
+    }
+}
+
+/// A new destination is conservatively reserved across case variants. This is
+/// pathname custody, not a claim that two differently cased files are identical.
+pub(crate) fn reserved_path_key(path: &Path) -> String {
+    source_path_key(path).to_string_lossy().to_lowercase()
+}
+
+fn ambiguous_export_source(path: &Path) -> String {
+    format!("{}: separate catalog records share this original path. Locate the originals before exporting.", path.display())
+}
+
+/// The exact owner scope of an already prepared source. A virtual copy belongs
+/// to its physical family only at the same recorded pathname.
+#[derive(Debug)]
+pub(crate) struct ExportSourceClaim {
+    path: PathBuf,
+    family: PhotoId,
+    active: bool,
+    owner: std::sync::Arc<()>,
+}
+
 /// The library's originals and their sidecars, looked up by file name.
 #[derive(Debug, Default)]
 pub struct OriginalGuard {
     /// lower-case file name → (path on disk, what it is: "the original of IMG_1.CR3", …)
     by_name: HashMap<String, Vec<(PathBuf, String)>>,
+    /// Source custody within the current catalog, not a cross-library numeric ID union.
+    source_owner: Option<std::sync::Arc<()>>,
+    source_revision: Option<u64>,
+    /// Explicit active publication tokens, not acquired by a normal catalog
+    /// guard or queued export preparation. A brief lock attaches them at dispatch.
+    publications: std::sync::Mutex<Vec<std::sync::Arc<crate::OutputPathLease>>>,
+    source_families: HashMap<PathBuf, PhotoId>,
+    source_conflicts: HashSet<PathBuf>,
     /// Every indexed entry, built on the first identity check: a hard link may name an original
     /// differently from the catalogued path.
     others: std::sync::OnceLock<Vec<(PathBuf, String)>>,
@@ -115,7 +179,16 @@ impl OriginalGuard {
         let mut g = Self::default();
         for p in catalog.photos() {
             if let Source::File { path } = &p.source {
-                g.add(Path::new(path), &p.file_name);
+                let path = Path::new(path);
+                g.add(path, &p.file_name);
+                // Recently Deleted and Local still retain a physical pathname
+                // claim. An independent family is ambiguous even when not visible
+                // in My Photos; a same-family virtual copy is not another owner.
+                let key = source_path_key(path);
+                let family = physical_family(p);
+                if *g.source_families.entry(key.clone()).or_insert(family) != family {
+                    g.source_conflicts.insert(key);
+                }
             }
         }
         g
@@ -150,9 +223,53 @@ impl OriginalGuard {
                 }
             }
         }
+        // Conflict keys are already proven separately within each snapshot. Do not
+        // combine independent libraries' PhotoIds. The current source family map stays current.
+        self.source_conflicts.extend(other.source_conflicts.iter().cloned());
+        // Copy token references without holding two locks. A queued refresh
+        // must not retire an already admitted publication's authority.
+        let tokens = other.publications.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        for token in tokens {
+            self.retain_publication(token);
+        }
         // as `add`: the indexes built by earlier checks don't know the entries taken from `other`
         self.others = std::sync::OnceLock::new();
         self.symlinks = std::sync::OnceLock::new();
+    }
+
+    pub(crate) fn retain_publication(&self, token: std::sync::Arc<crate::OutputPathLease>) {
+        let mut tokens = self.publications.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !tokens.iter().any(|old| std::sync::Arc::ptr_eq(old, &token)) {
+            tokens.push(token);
+        }
+    }
+
+    pub(crate) fn matches_publication_snapshot(&self, session: &crate::Session) -> bool {
+        self.source_revision == Some(session.catalog.revision)
+            && self.source_owner.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &session.library_identity))
+    }
+
+    pub(crate) fn export_source_claim(&self, p: &Photo, owner: std::sync::Arc<()>) -> Result<Option<ExportSourceClaim>, String> {
+        let Source::File { path } = &p.source else { return Ok(None) };
+        let claim = ExportSourceClaim { path: source_path_key(Path::new(path)), family: physical_family(p), active: p.in_library(), owner };
+        self.check_export_source(&claim)?;
+        Ok(Some(claim))
+    }
+
+    pub(crate) fn check_export_source(&self, claim: &ExportSourceClaim) -> Result<(), String> {
+        if self.source_conflicts.contains(&claim.path) {
+            return Err(ambiguous_export_source(&claim.path));
+        }
+        // When a queued export starts under the same library owner, its recorded
+        // physical family must still claim the path. A different library's numeric
+        // PhotoIds cannot validate or disqualify the old snapshot's owner.
+        if claim.active
+            && self.source_owner.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &claim.owner))
+            && self.source_families.get(&claim.path) != Some(&claim.family)
+        {
+            return Err(format!("{}: the catalog's original path changed. Prepare the export again.", claim.path.display()));
+        }
+        Ok(())
     }
 
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
@@ -274,13 +391,15 @@ impl OriginalGuard {
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
     /// photo's edits. The folders are compared by identity, so `sub/../` or a link counts.
     fn check_new(&self, target: &Path) -> Result<(), String> {
-        if !is_xmp(target) {
-            return Ok(());
-        }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
-        for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            if same_file(folder_of(p), folder_of(target)) {
-                return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
+        let key = reserved_path_key(target);
+        let mut parents = HashMap::new();
+        for (path, what) in self.by_name.get(&name).into_iter().flatten() {
+            if reserved_destination(path, target, &key, &mut parents) {
+                return Err(format!(
+                    "{} is {what} reserved in the library, even when missing (choose another folder or file name)",
+                    target.display()
+                ));
             }
         }
         Ok(())
@@ -296,16 +415,374 @@ fn folder_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
+/// Call only in a matching case-folded filename bucket. First reserve the
+/// lexical path even when both directories are missing. Existing parent
+/// aliases can also be recognized by the same directory-identity check
+/// historically used for absent XMP; no original file is opened. Cache
+/// within this one query so virtual copies don't repeat directory checks.
+fn reserved_destination(recorded: &Path, target: &Path, key: &str, parents: &mut HashMap<PathBuf, bool>) -> bool {
+    reserved_path_key(recorded) == key
+        || *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| same_file(folder_of(recorded), folder_of(target)))
+}
+
+fn source_matches(recorded: &Path, target: &Path, key: &Path, directory_aliases: bool, parents: &mut HashMap<PathBuf, bool>) -> bool {
+    source_path_key(recorded) == key
+        || (directory_aliases
+            && (cfg!(any(windows, target_os = "macos")) || recorded.file_name() == target.file_name())
+            && *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| same_file(folder_of(recorded), folder_of(target))))
+}
+
+/// Exact and normalized destination claims already accepted in one owner
+/// turn. Mirrors the existing same-name parent alias check, without
+/// looking at any original's bytes or opening an original.
+#[derive(Default)]
+pub(crate) struct PlannedDestinations {
+    by_name: HashMap<String, Vec<(Option<PhotoId>, PathBuf)>>,
+}
+impl PlannedDestinations {
+    pub(crate) fn claim(&mut self, target: &Path) -> bool {
+        self.claim_for(None, target)
+    }
+
+    pub(crate) fn claim_family(&mut self, owner: PhotoId, target: &Path) -> bool {
+        self.claim_for(Some(owner), target)
+    }
+
+    fn claim_for(&mut self, owner: Option<PhotoId>, target: &Path) -> bool {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return false };
+        let paths = self.by_name.entry(name).or_default();
+        let key = reserved_path_key(target);
+        let mut parents = HashMap::new();
+        for (prior, recorded) in paths.iter() {
+            if reserved_destination(recorded, target, &key, &mut parents) {
+                return owner.is_some() && *prior == owner;
+            }
+        }
+        paths.push((owner, target.to_path_buf()));
+        true
+    }
+}
+
 impl crate::Session {
     /// A guard over this library's originals (see [`OriginalGuard`]).
     pub fn original_guard(&self) -> OriginalGuard {
-        OriginalGuard::new(&self.catalog)
+        let mut guard = OriginalGuard::new(&self.catalog);
+        guard.source_owner = Some(self.library_identity.clone());
+        guard.source_revision = Some(self.catalog.revision);
+        guard
+    }
+
+    /// An explicit output boundary. Unlike original_guard(), retains the
+    /// mutually exclusive transfer/publication token through the worker's writes.
+    pub fn publication_guard(&self) -> Result<OriginalGuard, String> {
+        let token = self.begin_output_publication()?;
+        let guard = self.original_guard();
+        guard.retain_publication(token);
+        Ok(guard)
+    }
+
+    /// Direct publication renders (print, contact sheet, slideshow and render_export)
+    /// don't build the batch OriginalGuard. Use the maintained catalog name index
+    /// to check exactly the same physical-family/path ambiguity before creating a job.
+    pub(crate) fn check_export_source_id(&self, id: PhotoId) -> Result<(), String> {
+        let photo = self.catalog.photo(id).ok_or("no such photo")?;
+        let Source::File { path } = &photo.source else { return Ok(()) };
+        let Some(name) = lightcraft_catalog::file_name_index_key(path) else { return Ok(()) };
+        let key = source_path_key(Path::new(path));
+        let mut family = None;
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            if !matches!(&p.source, Source::File { path } if source_path_key(Path::new(path)) == key) {
+                continue;
+            }
+            let owner = physical_family(p);
+            if family.replace(owner).is_some_and(|old| old != owner) {
+                return Err(ambiguous_export_source(&key));
+            }
+        }
+        Ok(())
+    }
+
+    /// A physical file may be moved only when all recorded claims for its
+    /// known pathname are part of the same master/virtual-copy family.
+    pub(crate) fn check_physical_source_id(&self, id: PhotoId) -> Result<(), String> {
+        let photo = self.catalog.photo(id).ok_or("no such photo")?;
+        let Source::File { path } = &photo.source else { return Ok(()) };
+        self.check_family_path(physical_family(photo), Path::new(path), false, true)
+    }
+
+    /// Read-free planning guard used before scheduling a source probe.
+    pub(crate) fn check_physical_source_lexical(&self, id: PhotoId) -> Result<(), String> {
+        let photo = self.catalog.photo(id).ok_or("no such photo")?;
+        let Source::File { path } = &photo.source else { return Ok(()) };
+        self.check_family_path(physical_family(photo), Path::new(path), false, false)
+    }
+
+    fn physical_owner(&self, id: PhotoId) -> Result<PhotoId, String> {
+        self.catalog.photo(id).map(|p| physical_family(p)).ok_or_else(|| "no such photo".to_string())
+    }
+
+    /// Relinking or moving a file cannot claim an independent family's
+    /// pathname, even if that original is temporarily absent or in Trash.
+    pub(crate) fn check_physical_destination(&self, id: PhotoId, target: &Path) -> Result<(), String> {
+        self.check_family_path(self.physical_owner(id)?, target, true, true)
+    }
+
+    fn check_family_path(&self, owner: PhotoId, target: &Path, destination: bool, directory_aliases: bool) -> Result<(), String> {
+        self.check_family_path_releasing(owner, target, destination, directory_aliases, None, None)
+    }
+
+    /// Only existing coalescence routes may supply the exact pristine Local
+    /// records they will remove in the same transaction, before relinking.
+    pub(crate) fn check_physical_destination_releasing(
+        &self,
+        id: PhotoId,
+        target: &Path,
+        releasing: &HashSet<PhotoId>,
+        lexical_only: bool,
+    ) -> Result<(), String> {
+        self.check_family_path_releasing(self.physical_owner(id)?, target, true, !lexical_only, Some(releasing), None)
+    }
+
+    /// Folder Location already has a worker proof for overlapping old
+    /// paths; exact old rows must vacate within the same ordered transaction.
+    pub(crate) fn check_relocation_destination(
+        &self,
+        id: PhotoId,
+        target: &Path,
+        releasing: &HashSet<PhotoId>,
+        vacating: &HashSet<PhotoId>,
+        lexical_only: bool,
+    ) -> Result<(), String> {
+        self.check_family_path_releasing(self.physical_owner(id)?, target, true, !lexical_only, Some(releasing), Some(vacating))
+    }
+
+    fn check_family_path_releasing(
+        &self,
+        owner: PhotoId,
+        target: &Path,
+        destination: bool,
+        directory_aliases: bool,
+        releasing: Option<&HashSet<PhotoId>>,
+        vacating: Option<&HashSet<PhotoId>>,
+    ) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = reserved_path_key(target);
+        let source_key = source_path_key(target);
+        let mut parents = HashMap::new();
+        let mut released_owner = None;
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            if physical_family(photo) == owner {
+                continue;
+            }
+            let Source::File { path } = &photo.source else { continue };
+            let recorded = Path::new(path);
+            // For current sources on case-sensitive filesystems, distinct
+            // letter case alone is not evidence of the same physical file.
+            // Destination allocation is deliberately conservative.
+            let conflict = if destination {
+                if directory_aliases { reserved_destination(recorded, target, &key, &mut parents) } else { reserved_path_key(recorded) == key }
+            } else {
+                source_matches(recorded, target, &source_key, directory_aliases, &mut parents)
+            };
+            if conflict {
+                let family = physical_family(photo);
+                if destination
+                    && vacating.is_some_and(|ids| ids.contains(&id))
+                    && recorded == target
+                    && released_owner.replace(family).is_none_or(|prior| prior == family)
+                {
+                    continue;
+                }
+                if destination
+                    && releasing.is_some_and(|ids| ids.contains(&id))
+                    && photo.local
+                    && !photo.deleted
+                    && released_owner.replace(family).is_none_or(|prior| prior == family)
+                {
+                    continue;
+                }
+                return Err(format!(
+                    "{} is claimed by independent photo records. Locate the correct file for each photo before moving or relinking it.",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// History may restore catalog pointers and then perform Trash work.
+    /// Guard the explicit intended family before either part runs.
+    pub(crate) fn check_history_path_custody(&self, op: &Op, trash: bool) -> Result<(), String> {
+        let pristine = if trash { HashSet::new() } else { self.history_pristine_local_ids(op) };
+        let mut releasing = HashSet::new();
+        let mut vacating = HashSet::new();
+        let mut pending = vec![op];
+        let mut planned = PlannedDestinations::default();
+        let mut prospective_owners = HashMap::new();
+        while let Some(step) = pending.pop() {
+            let (owner, target) = match step {
+                Op::Batch { ops } => {
+                    pending.extend(ops.iter().rev());
+                    continue;
+                }
+                Op::Relink { id, source: Source::File { path }, .. } => {
+                    let owner = self.physical_owner(*id).ok().or_else(|| prospective_owners.get(id).copied()).ok_or("no such photo")?;
+                    (owner, Path::new(path))
+                }
+                Op::AddPhoto { photo } => {
+                    let owner = physical_family(photo);
+                    prospective_owners.insert(photo.id, owner);
+                    let Source::File { path } = &photo.source else { continue };
+                    (owner, Path::new(path))
+                }
+                Op::RemovePhoto { id } => {
+                    if trash && self.catalog.photo(*id).is_some() {
+                        self.check_physical_source_id(*id)?;
+                    } else if pristine.contains(id) {
+                        releasing.insert(*id);
+                    } else if !trash && self.catalog.photo(*id).is_some_and(|p| !p.local || p.deleted) {
+                        // An explicit ordinary history removal vacates its exact
+                        // pathname before a later AddPhoto restitution. Edited
+                        // Local is not a release exception.
+                        vacating.insert(*id);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            self.check_family_path_releasing(owner, target, true, true, Some(&releasing), Some(&vacating))?;
+            if let Op::Relink { id, .. } = step
+                && self.catalog.photo(*id).is_some_and(|p| matches!(&p.source, Source::File { path } if Path::new(path) != target))
+            {
+                vacating.insert(*id);
+            }
+            if !planned.claim_family(owner, target) {
+                return Err(
+                    "Independent records would claim the same pathname. Locate their correct files before restoring this history step.".into()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Release authority in history is limited to a presently pristine Local
+    /// row explicitly removed earlier in that exact transaction.
+    fn history_pristine_local_ids(&self, op: &Op) -> HashSet<PhotoId> {
+        let mut local_paths = HashSet::new();
+        let mut scan = vec![op];
+        while let Some(step) = scan.pop() {
+            match step {
+                Op::Batch { ops } => scan.extend(ops.iter()),
+                Op::RemovePhoto { id } => {
+                    if let Some(p) = self.catalog.photo(*id).filter(|p| p.local && !p.deleted)
+                        && let Source::File { path } = &p.source
+                    {
+                        local_paths.insert(path.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if local_paths.is_empty() { HashSet::new() } else { self.catalog.local_records_of(&local_paths).untouched.into_iter().collect() }
+    }
+
+    /// Importing a path already claimed by independent records must not
+    /// choose one via a last-writer-wins lookup. Use only path/family facts.
+    pub(crate) fn check_ambiguous_source_path(&self, target: &Path, lexical_only: bool) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = source_path_key(target);
+        let mut parents = HashMap::new();
+        let mut family = None;
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            if source_matches(Path::new(path), target, &key, !lexical_only, &mut parents)
+                && family.replace(physical_family(photo)).is_some_and(|old| old != physical_family(photo))
+            {
+                return Err(format!(
+                    "{} is claimed by independent photo records. Locate the correct files before importing or re-reading this path.",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// An Add-in-place new master cannot claim a retained original under
+    /// another spelling. Fresh has only its exact preselected deleted row
+    /// to retire; other retained family records remain protected.
+    pub(crate) fn check_in_place_new_path(&self, target: &Path, retiring: Option<PhotoId>) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = source_path_key(target);
+        let mut parents = HashMap::new();
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            let recorded = Path::new(path);
+            if source_matches(recorded, target, &key, true, &mut parents) && !(retiring == Some(id) && photo.deleted && recorded == target) {
+                return Err(format!(
+                    "{} is already claimed by a retained photo record. Locate its original before adding another.",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A deferred operation that records a physical path but no current
+    /// PhotoId must at least refuse an already-known cross-family alias.
+    pub(crate) fn check_ambiguous_physical_path(&self, target: &Path) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = reserved_path_key(target);
+        let mut parents = HashMap::new();
+        let mut family = None;
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            let Source::File { path } = &photo.source else { continue };
+            if reserved_destination(Path::new(path), target, &key, &mut parents)
+                && family.replace(physical_family(photo)).is_some_and(|old| old != physical_family(photo))
+            {
+                return Err(format!(
+                    "{} is claimed by independent photo records. Locate the correct files before retrying this file operation.",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// An absent ordinary destination can still belong to a catalog record.
+    /// Reuse the maintained name index, not the full original/sidecar guard.
+    pub(crate) fn check_recorded_destination(&self, target: &Path) -> Result<(), String> {
+        let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
+        let key = reserved_path_key(target);
+        let mut parents = HashMap::new();
+        for id in self.catalog.photos_named_any_case(&name) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            if matches!(&photo.source, Source::File { path } if reserved_destination(Path::new(path), target, &key, &mut parents)) {
+                return Err(format!(
+                    "{} is the original of {} reserved in the library, even when missing (choose another folder or file name)",
+                    target.display(),
+                    photo.file_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_absent_write_target(&self, target: &Path) -> Result<(), String> {
+        if is_xmp(target) { self.original_guard().check(target) } else { self.check_recorded_destination(target) }
     }
 
     /// `Err` when writing `path` would replace a catalogued photo's original or sidecar, or
-    /// create one of its sidecars. A free path that isn't an `.xmp` (the usual case) is answered
-    /// without building the guard over the whole library.
+    /// create one of its sidecars. An absent path that isn't an `.xmp` (the usual case)
+    /// checks the catalog's maintained name index without building the full guard.
     pub fn check_write_target(&self, path: &str) -> Result<(), String> {
+        if self.import_path_busy() {
+            return Err("photos are being copied or moved: try again when that import has finished".into());
+        }
         let path = Path::new(path);
         if std::fs::symlink_metadata(path).is_err() {
             // `missing/../IMG_1.jpg` names an existing file once the writer creates `missing`, so a
@@ -313,9 +790,7 @@ impl crate::Session {
             if path.components().any(|c| c == std::path::Component::ParentDir) && std::fs::canonicalize(folder_of(path)).is_err() {
                 return Err(format!("{}: the folder part has `..` components that cannot be resolved; use a path without them", path.display()));
             }
-            if !is_xmp(path) {
-                return Ok(()); // nothing there to replace, and no sidecar to create
-            }
+            return self.check_absent_write_target(path);
         }
         self.original_guard().check(path)
     }
@@ -326,22 +801,26 @@ impl crate::Session {
     /// identity, plus the canonical parent folder. Pass it to [`Self::revalidate_write_target`]
     /// immediately before writing.
     pub fn pin_write_target(&self, path: &str) -> Result<WriteTarget, String> {
+        let publication = self.begin_output_publication()?;
         let p = Path::new(path);
         let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).and_then(|d| std::fs::canonicalize(d).ok());
         match std::fs::symlink_metadata(p) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // nothing there yet, but a new file with a photo's sidecar name would be read as its edits
-                if is_xmp(p) {
-                    self.original_guard().check(p)?;
-                }
-                Ok(WriteTarget { path: path.to_string(), state: WriteTargetState::Absent, parent })
+                // An absent destination can still be an original or sidecar's reserved name.
+                self.check_absent_write_target(p)?;
+                Ok(WriteTarget { path: path.to_string(), state: WriteTargetState::Absent, parent, _publication: publication })
             }
             Err(error) => Err(format!("{path}: {error}")),
             Ok(meta) => {
                 // Refuse a catalogued original or sidecar (including a differently named hard
                 // link) before the request is queued.
                 self.original_guard().check_identity(p)?;
-                Ok(WriteTarget { path: path.to_string(), state: WriteTargetState::Existing(FileIdentity::of(p, &meta)), parent })
+                Ok(WriteTarget {
+                    path: path.to_string(),
+                    state: WriteTargetState::Existing(FileIdentity::of(p, &meta)),
+                    parent,
+                    _publication: publication,
+                })
             }
         }
     }
@@ -352,6 +831,9 @@ impl crate::Session {
     /// directory entry and must still pass the current catalog's original guard. A parent folder
     /// whose canonical path changed (a retargeted symlink) is refused too.
     pub fn revalidate_write_target(&self, target: &WriteTarget) -> Result<(), String> {
+        if self.import_path_busy() {
+            return Err("photos are being copied or moved: try again when that import has finished".into());
+        }
         if let Some(parent) = &target.parent {
             // Resolve the request's parent again: canonicalizing the saved resolved folder
             // would miss a directory symlink in the original path being retargeted.
@@ -368,7 +850,7 @@ impl crate::Session {
         }
         match std::fs::symlink_metadata(&target.path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => match &target.state {
-                WriteTargetState::Absent => Ok(()),
+                WriteTargetState::Absent => self.check_absent_write_target(Path::new(&target.path)),
                 WriteTargetState::Existing(_) => {
                     Err(format!("{}: the file was removed while the screenshot was being captured; refusing to create it again", target.path))
                 }
@@ -668,6 +1150,149 @@ mod tests {
         assert!(pinned.unwrap_err().contains("XMP sidecar of IMG_1.jpg"));
         assert!(s.pin_write_target(&d.join("sub/IMG_1.xmp").to_string_lossy()).is_ok(), "the same name in another folder");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pinned_destination_holds_publication_until_the_last_clone_drops() {
+        let s = crate::Session::new();
+        let d = std::env::temp_dir().join(format!("lc-pin-output-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("free.png");
+        let target = s.pin_write_target(&path.to_string_lossy()).unwrap();
+        let token = s.begin_output_publication().unwrap();
+        let observed = std::sync::Arc::downgrade(&token);
+        drop(token);
+        let retained = target.clone();
+        drop(target);
+        assert!(observed.upgrade().is_some(), "the queued save still holds its token");
+        drop(retained);
+        assert!(observed.upgrade().is_none(), "no token survives the last save/cancellation owner");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn absent_catalog_paths_are_reserved_before_and_after_admission() {
+        let d = std::env::temp_dir().join(format!("lc-missing-original-destination-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let mut s = crate::Session::new();
+        let missing = d.join("missing.jpg");
+        let late = d.join("late.jpg");
+        let free = d.join("free.jpg");
+        let queued = s.pin_write_target(&late.to_string_lossy()).unwrap();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: missing.to_string_lossy().into_owned() }, "missing.jpg", "JPEG", 10, 10, "");
+        p.deleted = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let mut p = Photo::new(PhotoId(2), Source::File { path: late.to_string_lossy().into_owned() }, "late.jpg", "JPEG", 10, 10, "");
+        p.local = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+
+        let guard = s.original_guard();
+        let parent_spelling = d.join("sub/../missing.jpg");
+        let reserved = vec![missing.clone(), late.clone(), parent_spelling];
+        #[cfg(unix)]
+        let reserved = {
+            let mut reserved = reserved;
+            std::os::unix::fs::symlink(&d, d.join("alias")).unwrap();
+            reserved.push(d.join("alias/missing.jpg"));
+            reserved
+        };
+        for path in &reserved {
+            assert!(guard.check(path).unwrap_err().contains("reserved"));
+            assert!(s.check_write_target(&path.to_string_lossy()).unwrap_err().contains("reserved"));
+            assert!(s.pin_write_target(&path.to_string_lossy()).unwrap_err().contains("reserved"));
+        }
+        assert!(s.revalidate_write_target(&queued).unwrap_err().contains("reserved"));
+        assert!(guard.check(&free).is_ok());
+        assert!(s.pin_write_target(&free.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn queued_source_claim_rechecks_same_owner_without_merging_other_library_ids() {
+        let mut s = crate::Session::new();
+        let path = std::env::temp_dir().join("lc-authored-shared-path.jpg").to_string_lossy().into_owned();
+        let file = Source::File { path };
+        let master = Photo::new(PhotoId(1), file.clone(), "master.jpg", "JPEG", 10, 10, "");
+        let mut copy = master.clone();
+        copy.id = PhotoId(2);
+        copy.copy_of = Some(master.id);
+        for p in [master, copy] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let before = s.original_guard();
+        let a = before.export_source_claim(s.catalog.photo(PhotoId(1)).unwrap(), s.library_identity.clone()).unwrap().unwrap();
+        let virtual_copy = before.export_source_claim(s.catalog.photo(PhotoId(2)).unwrap(), s.library_identity.clone()).unwrap().unwrap();
+        assert!(before.check_export_source(&a).is_ok());
+        assert!(before.check_export_source(&virtual_copy).is_ok());
+        for id in [PhotoId(1), PhotoId(2)] {
+            assert!(s.check_export_source_id(id).is_ok());
+        }
+
+        // Equal paths in distinct catalog owners do not turn different numeric
+        // master IDs into an alias declaration. The old queued source remains.
+        let mut other = crate::Session::new();
+        let foreign = Photo::new(PhotoId(9), file.clone(), "foreign.jpg", "JPEG", 10, 10, "");
+        other.catalog.apply(Op::AddPhoto { photo: Box::new(foreign) }).unwrap();
+        let mut switched = other.original_guard();
+        switched.include(&before);
+        assert!(switched.check_export_source(&a).is_ok());
+
+        // A newly discovered independent master in the SAME catalog makes
+        // both original owners and the waiting virtual unsafe to export.
+        let alias = Photo::new(PhotoId(3), file, "alias.jpg", "JPEG", 10, 10, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(alias) }).unwrap();
+        let mut after = s.original_guard();
+        after.include(&before);
+        assert!(after.check_export_source(&a).is_err());
+        assert!(after.check_export_source(&virtual_copy).is_err());
+        assert!(after.export_source_claim(s.catalog.photo(PhotoId(3)).unwrap(), s.library_identity.clone()).is_err());
+        for id in [PhotoId(1), PhotoId(2), PhotoId(3)] {
+            assert!(s.check_export_source_id(id).is_err());
+            let (space, depth) = (lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8);
+            assert!(s.export_job(id, 16, 16, space, depth).err().is_some_and(|e| e.contains("separate catalog records")));
+            assert!(s.render_export(id, 16, 16, space, depth).err().is_some_and(|e| e.contains("separate catalog records")));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_key_reserves_mac_case_variants_conservatively() {
+        assert_eq!(source_path_key(Path::new("/fixture/A.JPG")), source_path_key(Path::new("/fixture/a.jpg")));
+    }
+
+    #[test]
+    fn malformed_zero_master_id_is_not_shared_physical_authority() {
+        let mut a = Photo::new(PhotoId(1), Source::File { path: "/fixture/a.jpg".into() }, "a.jpg", "JPEG", 20, 20, "");
+        let mut b = a.clone();
+        b.id = PhotoId(2);
+        a.copy_of = Some(PhotoId(0));
+        b.copy_of = Some(PhotoId(0));
+        assert_eq!(physical_family(&a), PhotoId(1));
+        assert_eq!(physical_family(&b), PhotoId(2));
+        b.copy_of = Some(a.id);
+        assert_eq!(physical_family(&b), a.id);
+    }
+
+    #[test]
+    fn retained_inactive_independent_families_also_veto_source_authority() {
+        for deleted in [true, false] {
+            let mut s = crate::Session::new();
+            let file = Source::File { path: std::env::temp_dir().join("lc-retained-source-claim.jpg").to_string_lossy().into_owned() };
+            let master = Photo::new(PhotoId(1), file.clone(), "master.jpg", "JPEG", 10, 10, "");
+            let mut retained = Photo::new(PhotoId(2), file, "retained.jpg", "JPEG", 10, 10, "");
+            retained.deleted = deleted;
+            retained.local = !deleted;
+            for p in [master, retained] {
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            }
+            let guard = s.original_guard();
+            for id in [PhotoId(1), PhotoId(2)] {
+                assert!(guard.export_source_claim(s.catalog.photo(id).unwrap(), s.library_identity.clone()).is_err());
+                assert!(s.check_export_source_id(id).is_err());
+            }
+        }
     }
 
     #[test]

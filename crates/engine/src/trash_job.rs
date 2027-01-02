@@ -368,6 +368,10 @@ impl TrashPlan {
         if named_ids.is_empty() {
             return Err(bad(c, "photos browsed in Local are not in the library: add them to My Photos first"));
         }
+        s.refuse_during_path_publication(c)?;
+        for id in &named_ids {
+            s.check_physical_source_id(*id).map_err(|e| bad(c, e))?;
+        }
         let lease = TrashLease::take(s, c)?;
         let going: HashSet<PhotoId> = named_ids.iter().copied().collect();
         let (mut named, mut no_file) = (Vec::new(), Vec::new());
@@ -519,6 +523,9 @@ impl TrashPlan {
             if s.catalog.photo(id).is_none_or(|p| p.local) || file_of(s, id) != path {
                 return Err(EngineError::Other(format!("photo {} changed before its files could be moved", id.0)));
             }
+        }
+        for p in &self.named {
+            s.check_physical_source_id(p.id).map_err(EngineError::Other)?;
         }
         self.revision = s.catalog.revision;
         Ok(())
@@ -1690,6 +1697,27 @@ impl TrashRecovery {
         Ok(Some(lock))
     }
 
+    fn original_library_is_current(&self, s: &Session) -> bool {
+        Arc::ptr_eq(&self.library, &s.library_identity)
+            || self.folder.as_ref().is_some_and(|folder| {
+                s.library
+                    .as_ref()
+                    .and_then(|l| l.lock.as_deref())
+                    .is_some_and(|lock| lock.dir() == folder.path() && lock.folder().is_some_and(|f| folder.same_folder(f)))
+            })
+    }
+
+    fn check_pending_known_aliases(&self, s: &Session) -> std::result::Result<(), String> {
+        if self.original_library_is_current(s) {
+            for group in &self.pending {
+                for path in std::iter::once(group.original.path()).chain(group.aliases.iter().map(PathBuf::as_path)) {
+                    s.check_ambiguous_physical_path(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Retry only outstanding put-backs and report any that still fail. While a Trash job is
     /// active in `s`, leave all restores pending. Refresh availability only for the original library.
     pub fn retry(&mut self, s: &Session) -> Option<String> {
@@ -1698,6 +1726,10 @@ impl TrashRecovery {
         }
         if self.pending.is_empty() {
             return None;
+        }
+        if let Err(error) = self.check_pending_known_aliases(s) {
+            // Keep the recovery receipts rather than guessing an owner.
+            return Some(error);
         }
         let _lock = match self.lock_for_retry(s) {
             Ok(lock) => lock,

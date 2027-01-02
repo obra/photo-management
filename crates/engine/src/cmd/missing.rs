@@ -244,11 +244,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let abs = std::path::absolute(path).map_err(|e| bad(C, e.to_string()))?;
+    let ph =
+        s.catalog.photo(id).filter(|p| matches!(p.source, Source::File { .. })).ok_or_else(|| bad(C, "only photos from files can be relinked"))?;
+    s.check_physical_destination(id, &abs).map_err(|e| bad(C, e))?;
     if !abs.is_file() {
         return Err(bad(C, format!("{path}: no such file")));
     }
-    let ph =
-        s.catalog.photo(id).filter(|p| matches!(p.source, Source::File { .. })).ok_or_else(|| bad(C, "only photos from files can be relinked"))?;
     let abs = abs.to_string_lossy().to_string();
     // the file may differ from the one imported (another export, a raw that decodes now or not):
     // its size, dimensions and preview-only state follow it, and so does its film recipe
@@ -1101,6 +1102,7 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     });
     let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|c| path_key(c)).collect();
     let mut found = Vec::new();
+    let mut claimed = crate::originals::PlannedDestinations::default();
     let mut missing = plan.missing;
     for mut f in plan.found {
         if !still_at(&s.catalog, f.id, &f.from) {
@@ -1110,7 +1112,11 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&path_key(&f.to)) {
+        if (stale && !still_verified())
+            || in_use.contains(&path_key(&f.to))
+            || s.check_physical_destination(f.id, Path::new(&f.to)).is_err()
+            || !claimed.claim(Path::new(&f.to))
+        {
             missing = missing.saturating_add(1);
             continue;
         }
@@ -1275,6 +1281,15 @@ fn apply_grouped_relink(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, "stale preview, id outside the reviewed group, duplicate id, or pending XMP; review again"));
     }
+    let mut family = None;
+    for id in &ids {
+        let photo = s.catalog.photo(*id).ok_or_else(|| bad(C, "reviewed library record disappeared"))?;
+        let owner = crate::originals::physical_family(photo);
+        if family.replace(owner).is_some_and(|prior| prior != owner) {
+            return Err(bad(C, "Select records from one master and its virtual copies only. Locate other independent photos separately."));
+        }
+    }
+    s.check_physical_destination(ids[0], Path::new(&plan.path)).map_err(|e| bad(C, e))?;
     if !missing_exact_path(&plan.old_path)
         || lightcraft_sysmem::quiet_drive_errors(|| crate::import::copy_path_stamp(&plan.path)) != Some(plan.destination)
     {

@@ -540,6 +540,15 @@ impl Run {
 
     fn settle(&mut self, s: &mut Session, job: InHand, outcome: Outcome) {
         let name = job.path.file_name().map(record_name).unwrap_or_default();
+        let checked = s.check_ambiguous_source_path(&job.path, false).and_then(|_| match &outcome {
+            Outcome::Here { id, .. } if s.catalog.photo(*id).is_some() => s.check_physical_source_id(*id),
+            Outcome::Compared(_, Some(path)) => s.check_ambiguous_source_path(Path::new(path), false),
+            _ => Ok(()),
+        });
+        if let Err(detail) = checked {
+            self.fate(job.folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Unreadable, detail }));
+            return;
+        }
         match outcome {
             Outcome::Here { id, .. } if s.catalog.photo(id).is_some_and(|p| p.deleted) => {
                 self.fate(job.folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Deleted, detail: String::new() }));
@@ -562,6 +571,12 @@ impl Run {
         let info = &fresh.probed.info;
         let quick = self.twins.quick.get(&quick_key(&fresh.probed.quick_hash)).copied();
         let twin = quick.or_else(|| self.twins.named.get(&name_key(&name, info.file_size)).copied());
+        if let Some(id) = twin.filter(|id| s.catalog.photo(*id).is_some())
+            && let Err(detail) = s.check_physical_source_id(id)
+        {
+            self.fate(job.folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Unreadable, detail }));
+            return;
+        }
         let Some((of, whole)) = twin.and_then(|id| {
             let batched = || self.batch.iter().map(|(_, p)| &**p).find(|p| p.id == id);
             let p = s.catalog.photo(id).map(|p| &**p).or_else(batched)?;
@@ -646,8 +661,36 @@ impl Run {
     pub fn commit(&mut self, s: &mut Session, last: bool) -> Result<()> {
         self.committed = Instant::now();
         let before = s.catalog.revision;
-        let batch = std::mem::take(&mut self.batch);
-        let promote = std::mem::take(&mut self.promote);
+        let mut batch = std::mem::take(&mut self.batch);
+        let mut promote = std::mem::take(&mut self.promote);
+        promote.retain(|(folder, id)| {
+            let Some(photo) = s.catalog.photo(*id) else { return true };
+            if let Err(detail) = s.check_physical_source_id(*id) {
+                let name = photo.file_name.clone();
+                self.fate(*folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Unreadable, detail }));
+                false
+            } else {
+                true
+            }
+        });
+        let mut destinations = HashSet::new();
+        batch.retain(|(folder, photo)| {
+            let Source::File { path } = &photo.source else { return true };
+            let checked = s.check_in_place_new_path(Path::new(path), None).and_then(|_| {
+                if destinations.insert(crate::originals::source_path_key(Path::new(path))) {
+                    Ok(())
+                } else {
+                    Err("another new photo would claim this path".into())
+                }
+            });
+            if let Err(detail) = checked {
+                let name = photo.file_name.clone();
+                self.fate(*folder, &name, Fate::Refused(Refused { name: name.clone(), why: Why::Unreadable, detail }));
+                false
+            } else {
+                true
+            }
+        });
         let retrying = |folder: u32| self.open.get(&folder).is_some_and(|open| open.again.is_some());
         let added: Vec<(u32, PhotoId, Option<String>)> = promote
             .iter()

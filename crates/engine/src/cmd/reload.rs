@@ -30,6 +30,8 @@ pub struct Item {
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
     family: PhotoId,
+    /// Known lexical custody conflict at planning; never probe this file.
+    pub(crate) blocked: Option<String>,
     library: u64,
     /// The [`plan`] it came from, in the order reloads were started (see [`Tickets`]).
     pub ticket: u64,
@@ -43,9 +45,9 @@ impl Item {
         }
         self.source_targets.retain(|id| {
             s.reload_tickets.valid(*id, self.ticket)
-                && s.catalog
-                    .photo(*id)
-                    .is_some_and(|p| p.copy_of.unwrap_or(p.id) == self.family && matches!(&p.source, Source::File { path } if *path == self.path))
+                && s.catalog.photo(*id).is_some_and(|p| {
+                    crate::originals::physical_family(p) == self.family && matches!(&p.source, Source::File { path } if *path == self.path)
+                })
         });
         self.source_targets.first().copied()
     }
@@ -171,14 +173,23 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
     for id in ids.into_iter().filter(|id| seen.insert(*id)) {
         let Some(ph) = s.catalog.photo(id) else { continue };
         let Source::File { path } = &ph.source else { continue };
-        let family = ph.copy_of.unwrap_or(ph.id);
+        let family = crate::originals::physical_family(ph);
         let key = (family, path.as_str());
         // Sharing a probe must not drop any explicitly selected metadata target.
         if let Some(item) = groups.get(&key).and_then(|index| items.get_mut(*index)) {
             item.metadata_targets.push(id);
         } else {
             groups.insert(key, items.len());
-            items.push(Item { id, path: path.clone(), metadata_targets: vec![id], source_targets: vec![id], family, library, ticket });
+            items.push(Item {
+                id,
+                path: path.clone(),
+                metadata_targets: vec![id],
+                source_targets: vec![id],
+                family,
+                blocked: s.check_physical_source_lexical(id).err(),
+                library,
+                ticket,
+            });
         }
     }
     items
@@ -195,7 +206,7 @@ pub(crate) fn include_same_file_copies<'a>(s: &Session, items: impl Iterator<Ite
     }
     for ph in s.catalog.photos() {
         if let Source::File { path } = &ph.source
-            && let Some((id, targets)) = groups.get_mut(&(ph.copy_of.unwrap_or(ph.id), path.as_str()))
+            && let Some((id, targets)) = groups.get_mut(&(crate::originals::physical_family(ph), path.as_str()))
             && ph.id != *id
         {
             targets.push(ph.id);
@@ -219,9 +230,12 @@ pub fn probe(
 ) -> Vec<std::result::Result<ProbeInfo, String>> {
     let Some(probe) = probe else {
         progress(items.len());
-        return items.iter().map(|item| Err(format!("{}: this session has no file access", item.path))).collect();
+        return items
+            .iter()
+            .map(|item| Err(item.blocked.clone().unwrap_or_else(|| format!("{}: this session has no file access", item.path))))
+            .collect();
     };
-    let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    let paths: Vec<String> = items.iter().filter(|i| i.blocked.is_none()).map(|i| i.path.clone()).collect();
     let done = AtomicUsize::new(0);
     #[cfg(not(target_arch = "wasm32"))]
     let r = std::thread::scope(|sc| {
@@ -235,8 +249,15 @@ pub fn probe(
     });
     #[cfg(target_arch = "wasm32")]
     let r = crate::import::probe_all(Some(probe), &paths, &done, cancel);
-    progress(done.load(Ordering::Relaxed));
-    r
+    progress(items.len());
+    let mut r = r.into_iter();
+    items
+        .iter()
+        .map(|item| match &item.blocked {
+            Some(error) => Err(error.clone()),
+            None => r.next().unwrap_or_else(|| Err("not probed".into())),
+        })
+        .collect()
 }
 
 /// What Reload read, changed, or couldn't read.
@@ -278,7 +299,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     let mut accepted = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
-        let info = match info {
+        let info = match s.check_physical_source_id(id).and(info) {
             Ok(info) => info,
             Err(error) => {
                 if !item.source_is_current(&s.reload_tickets) {

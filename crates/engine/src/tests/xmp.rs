@@ -4267,3 +4267,187 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn known_legacy_path_alias_keeps_xmp_pending_until_explicit_repair() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("xmp-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids":[second.0],"rating":3})).unwrap();
+    s.execute("photo.flag", &json!({"ids":[second.0],"flag":"pick"})).unwrap();
+    // Authored legacy record, not the supported Locate Photo command.
+    s.commit(
+        "legacy fixture",
+        Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        },
+    )
+    .unwrap();
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+
+    s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[first.0],"rating":4})).unwrap();
+    s.execute("photo.flag", &json!({"ids":[first.0],"flag":"reject"})).unwrap();
+    let pending = s.catalog.xmp_pending(first).expect("catalog marks still have a durable XMP request");
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.catalog.photo(first).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(first).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(second).unwrap().flag, Flag::Pick);
+    assert_eq!(s.catalog.photo(second).unwrap().rating, 3);
+    assert!(!a.with_extension("xmp").exists());
+
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(saved["written"], json!([]));
+    assert_eq!(saved["failed"].as_array().unwrap().len(), 2);
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(read["read"], json!([]));
+    assert_eq!(read["failed"].as_array().unwrap().len(), 2);
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["written"], 0);
+    assert_eq!(retry["waiting"], 1);
+    assert_eq!(retry["blocked"][0]["id"], first.0);
+    assert!(retry["blocked"][0]["error"].as_str().unwrap().contains("independent"));
+    assert_eq!(s.catalog.xmp_pending(first), Some(pending));
+    assert!(!a.with_extension("xmp").exists());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(first), Some(pending));
+    assert_eq!(s.unsaved_sidecars(), 1);
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["waiting"], 1);
+    assert_eq!(retry["blocked"][0]["id"], first.0);
+    assert!(!a.with_extension("xmp").exists());
+
+    // Explicitly locate the second record at its known authored original.
+    s.execute("photo.relink", &json!({"id":second.0,"path":b})).unwrap();
+    s.media.availability.found(a.to_str().unwrap());
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["written"], 1);
+    assert_eq!(retry["waiting"], 0);
+    assert!(a.with_extension("xmp").is_file());
+    assert!(s.catalog.xmp_pending(first).is_none());
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), b.to_str());
+    assert_eq!((s.catalog.photo(second).unwrap().flag, s.catalog.photo(second).unwrap().rating), (Flag::Pick, 3));
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn known_legacy_path_alias_refuses_import_and_reload_with_independent_marks() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("add-reload-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 11);
+    write_png(&b, 22);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids":[first.0],"rating":4})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[second.0],"rating":2})).unwrap();
+    s.commit(
+        "legacy fixture",
+        Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        },
+    )
+    .unwrap();
+
+    let add = s.execute("library.import", &json!({"paths":[a],"mode":"add"})).unwrap();
+    assert_eq!(add["imported"], json!([]));
+    assert_eq!(add["duplicates"], json!([]));
+    assert_eq!(add["failed"].as_array().unwrap().len(), 1);
+    assert!(add["failed"][0][1].as_str().unwrap().contains("independent"));
+    let reload = s.execute("photo.reload", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(reload["reloaded"], json!([]));
+    assert_eq!(reload["failed"].as_array().unwrap().len(), 2);
+
+    s.execute("photo.delete", &json!({"ids":[second.0]})).unwrap();
+    let fresh = s.execute("library.import", &json!({"paths":[a],"mode":"add","onDeleted":"fresh"})).unwrap();
+    assert_eq!(fresh["imported"], json!([]));
+    assert_eq!(fresh["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(s.catalog.len(), 2);
+    assert_eq!(s.catalog.photo(first).unwrap().rating, 4);
+    let retained = s.catalog.photo(second).unwrap();
+    assert!(retained.deleted);
+    assert_eq!(retained.rating, 2);
+    assert_eq!(retained.source, Source::File { path: a.to_string_lossy().into_owned() });
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn history_add_photo_restitution_refuses_new_foreign_path_claim() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("history-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 12);
+    write_png(&b, 24);
+    let mut s = Session::new().with_fs();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[first.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(first));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(copy).is_none());
+    // Inject an authored legacy pointer without clearing the actual redo
+    // entry, as if old catalog custody had just become ambiguous.
+    s.catalog
+        .apply(Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    let error = s.execute("edit.redo", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("independent photo records"), "{error}");
+    assert!(s.catalog.photo(copy).is_none());
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), a.to_str());
+    // Fixture-only repair preserves the exact redo entry, unlike an ordinary
+    // new Locate Photo edit. A successful retry proves the refusal kept it.
+    s.catalog
+        .apply(Op::Relink {
+            id: second,
+            source: Source::File { path: b.to_string_lossy().into_owned() },
+            file_name: "b.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(first));
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), b.to_str());
+}

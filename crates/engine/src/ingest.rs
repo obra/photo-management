@@ -146,6 +146,7 @@ pub struct Request {
 /// Add the photos in the folders of `request`, where they are. Returns the import's number. It begins now, or when the one
 /// under way is done.
 pub fn start(s: &mut Session, request: Request) -> Result<u32> {
+    s.refuse_during_path_publication("ingest.start")?;
     follow_library(s);
     // (photos keep the number of an import whose record was deleted)
     let highest = s.catalog.photos().filter_map(|p| p.ingest).max().unwrap_or(0).max(s.ingest.shelf.ids().last().copied().unwrap_or(0));
@@ -172,7 +173,12 @@ pub fn start(s: &mut Session, request: Request) -> Result<u32> {
     Ok(id)
 }
 
+pub(crate) fn has_pending(s: &Session) -> bool {
+    s.ingest.run.is_some() || !s.ingest.next.is_empty()
+}
+
 fn begin(s: &mut Session, ledger: Ledger, again: bool) -> Result<()> {
+    s.refuse_during_path_publication("ingest.start")?;
     if ledger.account.asked.version < 2 && ledger.account.status != Status::Waiting {
         return Err(EngineError::Other("this import record predates durable drive identities; choose its folders again instead of resuming".into()));
     }
@@ -187,6 +193,9 @@ fn begin(s: &mut Session, ledger: Ledger, again: bool) -> Result<()> {
 /// Take in what was read since the last call and add it to the library: cheap when there is nothing. `budget`: for at most
 /// so long. Returns whether an import is under way.
 pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
+    if s.path_publication_busy() {
+        return has_pending(s); // leave the ledger and every ready item queued
+    }
     follow_library(s);
     // (an edit in progress is left alone: the readers wait)
     if s.interaction.is_some() && budget.is_some() {
@@ -205,6 +214,9 @@ pub fn pump(s: &mut Session, budget: Option<Duration>) -> bool {
 }
 
 fn start_next(s: &mut Session) -> bool {
+    if s.path_publication_busy() {
+        return has_pending(s);
+    }
     while let Some(id) = s.ingest.next.pop_front() {
         let begun = s.ingest.shelf.open(id).map_err(no_record).and_then(|ledger| begin(s, ledger, false));
         match begun {
@@ -224,7 +236,7 @@ pub fn finish(s: &mut Session) {
 
 /// A synchronous wait would not make progress behind this import.
 pub(crate) fn is_paused(s: &Session) -> bool {
-    s.ingest.run.as_ref().is_some_and(Run::is_paused)
+    s.path_publication_busy() || s.ingest.run.as_ref().is_some_and(Run::is_paused)
 }
 
 /// Stop reading for now. `false`: nothing is under way.
@@ -238,6 +250,7 @@ pub fn pause(s: &mut Session) -> bool {
 
 /// Go on with the import that is paused, or with one that was interrupted (`id`, else the latest). Returns its number.
 pub fn resume(s: &mut Session, id: Option<u32>) -> Result<u32> {
+    s.refuse_during_path_publication("ingest.resume")?;
     follow_library(s);
     if let Some(mut run) = s.ingest.run.take() {
         let now = run.id;
@@ -263,6 +276,7 @@ pub fn resume(s: &mut Session, id: Option<u32>) -> Result<u32> {
 
 /// Try the files that import `id` refused, and the folders it could not list, again. Returns how many.
 pub fn retry(s: &mut Session, id: u32) -> Result<u64> {
+    s.refuse_during_path_publication("ingest.retry")?;
     follow_library(s);
     if s.ingest.run.as_ref().is_some_and(|r| r.id == id) {
         return Err(EngineError::Other("that import is still under way".into()));

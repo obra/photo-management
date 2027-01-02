@@ -247,6 +247,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("id").is_some_and(|v| v.as_u64().is_none()) {
         return Err(bad(ID, "id must be a photo id"));
     }
+    let _publication = s.begin_output_publication().map_err(|e| bad(ID, e))?;
     s.check_write_target(path).map_err(|e| bad(ID, e))?;
     let ids = s.targets(p)?;
     let settings = s.print.clone();
@@ -489,6 +490,7 @@ fn template_export(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = serde_json::to_vec_pretty(&t.to_file()).map_err(|e| crate::EngineError::Other(e.to_string()))?;
     let name = t.name.clone();
     let target = path.to_string_lossy();
+    let _publication = s.begin_output_publication().map_err(|e| bad(ID, e))?;
     s.check_write_target(&target).map_err(|e| bad(ID, e))?;
     crate::export::write_file(&target, &bytes).map_err(|e| bad(ID, e))?;
     Ok(json!({"name": name, "path": target}))

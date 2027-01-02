@@ -270,7 +270,18 @@ pub(crate) fn sidecars_of(src: &Path) -> Vec<(PathBuf, bool)> {
 /// untouched. On failure nothing is left at the destination. The shared stem sidecar goes along
 /// only when `owns_stem`: a file whose sibling owns it (a JPEG beside its raw, issue #4713) never
 /// takes a copy of the sibling's packet under its own new name; the owner takes it.
+#[cfg(test)]
 pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Result<Placed, String> {
+    place_guarded(src, dir, name, owns_stem, |_| true)
+}
+
+fn sidecar_destination(dst: &Path, sc: &Path, stem_named: bool) -> PathBuf {
+    let ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
+    if stem_named { dst.with_extension(&ext) } else { PathBuf::from(format!("{}.{ext}", dst.to_string_lossy())) }
+}
+
+pub(crate) fn place_guarded(src: &Path, dir: &Path, name: &str, owns_stem: bool, claim: impl Fn(&[PathBuf]) -> bool) -> Result<Placed, String> {
+    let sidecars = sidecars_of(src).into_iter().filter(|(_, stem)| owns_stem || !stem).collect::<Vec<_>>();
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -279,6 +290,10 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
     let mut dst = None;
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+        let paths = std::iter::once(d.clone()).chain(sidecars.iter().map(|(sc, named)| sidecar_destination(&d, sc, *named))).collect::<Vec<_>>();
+        if !claim(&paths) {
+            continue;
+        }
         match link_or_copy(src, &d) {
             Ok(()) => {
                 dst = Some(d);
@@ -290,10 +305,8 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
     let mut placed = Placed { src: src.to_path_buf(), made: FileId::of(&dst), dst, sidecars: Vec::new() };
-    for (sc, stem_named) in sidecars_of(src).into_iter().filter(|(_, stem_named)| owns_stem || !stem_named) {
-        let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
-        let sc_dst =
-            if stem_named { placed.dst.with_extension(&sc_ext) } else { PathBuf::from(format!("{}.{sc_ext}", placed.dst.to_string_lossy())) };
+    for (sc, stem_named) in sidecars {
+        let sc_dst = sidecar_destination(&placed.dst, &sc, stem_named);
         let r = if sc_dst.exists() {
             match same_bytes(&sc, &sc_dst) {
                 Ok(true) => Ok(false),
@@ -330,7 +343,13 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
 /// a third read of the card (issue #134). It also catches a source that changed since the probe
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
-pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, File), String> {
+pub(crate) fn copy_new(
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    expect: Option<lightcraft_preview::Hash128>,
+    claim: impl Fn(&Path) -> bool,
+) -> Result<(PathBuf, File), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -338,6 +357,9 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
     };
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
+        if !claim(&d) {
+            continue;
+        }
         match copy_verified(src, &d, expect) {
             Ok(file) => return Ok((d, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

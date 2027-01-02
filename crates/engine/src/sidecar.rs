@@ -1962,6 +1962,13 @@ impl Session {
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
         }
+        self.check_physical_source_id(id).map_err(EngineError::Other)?;
+        self.save_sidecar_authorized(id, owners)
+    }
+
+    /// The source family has already been checked on this owner turn.
+    fn save_sidecar_authorized(&mut self, id: PhotoId, owners: &StemOwners) -> Result<SidecarSaved> {
+        let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
         // A relative path would be taken from the working directory.
         if Path::new(orig).is_relative() || !Path::new(orig).is_file() {
@@ -2047,6 +2054,7 @@ impl Session {
         if p.copy_of.is_some() {
             return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
         }
+        self.check_physical_source_id(id).map_err(EngineError::Other)?;
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
@@ -2062,13 +2070,18 @@ impl Session {
         for warning in &mut warnings {
             warning.path = orig.to_string();
         }
-        let op = self.sidecar_op(id, sc)?;
+        let op = self.sidecar_op_authorized(id, sc)?;
         Ok(Some((op, from, warnings)))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
+        self.check_physical_source_id(id).map_err(EngineError::Other)?;
+        self.sidecar_op_authorized(id, sc)
+    }
+
+    fn sidecar_op_authorized(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
@@ -2266,6 +2279,7 @@ impl Session {
             .photo(id)
             .filter(|p| auto_xmp_photo(p))
             .ok_or_else(|| EngineError::Other("automatic XMP target is no longer eligible".into()))?;
+        self.check_physical_source_id(id).map_err(EngineError::Other)?;
         let path = file_path(p).map(Path::new).ok_or_else(|| EngineError::Other("automatic XMP target has no original path".into()))?;
         let resolved = path.canonicalize().map_err(|e| EngineError::Other(format!("{}: {e}", path.display())))?;
         if quarantine_path(&resolved) {
@@ -2306,7 +2320,7 @@ impl Session {
         if self.library.is_some() && version.is_none() {
             return Err(EngineError::Other("automatic XMP has no durable request for this photo".into()));
         }
-        let saved = self.save_sidecar_with(id, owners)?;
+        let saved = self.save_sidecar_authorized(id, owners)?;
         if let Some(version) = version {
             self.apply_system(lightcraft_catalog::Catalog::ack_xmp(id, version))?;
         }
@@ -2376,6 +2390,19 @@ impl Session {
     /// How many photos have an automatic sidecar write waiting (it failed: the folder offline, read-only or full).
     pub fn unsaved_sidecars(&self) -> usize {
         if self.xmp.auto_write { self.unsaved_sidecars.len() } else { 0 }
+    }
+
+    /// Explain blocked writes without retiring their durable XMP requests.
+    /// Called on an explicit retry or a newly presented waiting notice, not every frame.
+    pub fn ambiguous_sidecars_waiting(&self) -> Vec<(PhotoId, String)> {
+        if !self.xmp.auto_write {
+            return Vec::new();
+        }
+        self.unsaved_sidecars
+            .iter()
+            .filter(|id| self.catalog.photo(**id).is_some_and(|p| auto_xmp_photo(p)))
+            .filter_map(|id| self.check_physical_source_id(*id).err().map(|e| (*id, e)))
+            .collect()
     }
 
     /// Write the waiting sidecars whose originals are reachable again (the availability cache answers without
