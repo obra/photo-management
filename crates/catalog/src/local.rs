@@ -400,6 +400,8 @@ impl Op {
             | Op::SetFolderRecord { .. }
             | Op::SetXmpIntent { .. }
             | Op::SetCullReceipt { .. }
+            | Op::AdoptEmptyLightroomIndex
+            | Op::LightroomIdentityDelta { .. }
             | Op::SetLibrarySettings { .. } => {}
         }
     }

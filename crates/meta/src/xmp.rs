@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod controlled;
+mod decision;
+pub use decision::DecisionScalars;
 
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
@@ -79,13 +81,24 @@ fn applied_to(regions: &XmpValue) -> Option<(f64, f64)> {
 }
 
 pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
+    parse_with_witness(s, false).map(|(data, _)| data)
+}
+
+/// The same ordinary parse, with optional conservative scalar provenance for explicit reads.
+/// Abstention never makes an ordinary successful parse fail.
+pub fn parse_xmp_with_decision_witness(s: &str) -> Result<(XmpData, Option<DecisionScalars>), XmpError> {
+    parse_with_witness(s, true)
+}
+
+fn parse_with_witness(s: &str, report_decision: bool) -> Result<(XmpData, Option<DecisionScalars>), XmpError> {
     let parsed = parse_xmp_with(s, LC_NAMESPACES)?;
     let complete = !parsed.properties_truncated;
     let mut data = xmp_from_craft(parsed);
     if complete {
         controlled::project(s, &mut data);
     }
-    Ok(data)
+    let decision = if complete && report_decision { decision::project(s, &data) } else { None };
+    Ok((data, decision))
 }
 
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {

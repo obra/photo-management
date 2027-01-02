@@ -235,6 +235,23 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
+    Ok(sidecar_from_xmp(d, target, frame))
+}
+
+fn parse_sidecar_report(
+    xmp: &str,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+    observe: bool,
+) -> std::result::Result<(SidecarData, Option<lightcraft_meta::DecisionScalars>), String> {
+    if !observe {
+        return parse_sidecar_with(xmp, target, frame).map(|sc| (sc, None));
+    }
+    let (d, decision) = lightcraft_meta::parse_xmp_with_decision_witness(xmp).map_err(|e| e.to_string())?;
+    Ok((sidecar_from_xmp(d, target, frame), decision))
+}
+
+fn sidecar_from_xmp(d: lightcraft_meta::XmpData, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> SidecarData {
     let hint = d.region_frame_hint();
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
     let m = &d.metadata;
@@ -409,7 +426,81 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
             _ => {}
         }
     }
-    Ok(out)
+    out
+}
+
+/// The explicit command may report a contradiction without changing the existing decision.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionObservation {
+    kind: &'static str,
+    id: u64,
+    path: String,
+    packet_path: String,
+    rating: u8,
+    private_flag: Option<Flag>,
+    legacy_flag: Option<Flag>,
+    standard_flag: Flag,
+    effective_source: &'static str,
+    prior_flag: Flag,
+    applied_flag: Flag,
+}
+
+pub(crate) struct ReadSidecarReport {
+    pub(crate) op: Op,
+    pub(crate) from: PathBuf,
+    pub(crate) warnings: Vec<crate::import::ImportWarning>,
+    pub(crate) observation: Option<DecisionObservation>,
+}
+
+fn observed_flag(value: Option<&str>) -> Option<Option<Flag>> {
+    match value {
+        Some(value) => Some(Some(Flag::parse(value)?)),
+        None => Some(None),
+    }
+}
+
+fn decision_observation(
+    p: &Photo,
+    orig: &str,
+    from: &Path,
+    sc: &SidecarData,
+    witness: lightcraft_meta::DecisionScalars,
+) -> Option<DecisionObservation> {
+    // The strict witness already agreed on exact presence, cardinality and values with the
+    // ordinary projection. Use its actual parsing conventions, then agree with the old winner.
+    let private = observed_flag(witness.private.as_deref())?;
+    let legacy = observed_flag(witness.legacy.as_deref().map(str::trim))?;
+    if private.zip(legacy).is_some_and(|(a, b)| a != b) {
+        return None;
+    }
+    let effective = private.or(legacy)?;
+    if effective == Flag::None || sc.flag != Some(effective) || sc.rating != Some(witness.rating) {
+        return None;
+    }
+    let standard = match witness.standard.trim() {
+        "1" => Flag::Pick,
+        "-1" => Flag::Reject,
+        "0" => Flag::None,
+        "" => return None,
+        value => Flag::parse(value)?,
+    };
+    if standard == effective {
+        return None;
+    }
+    Some(DecisionObservation {
+        kind: "contradictoryFlags",
+        id: p.id.0,
+        path: orig.to_string(),
+        packet_path: from.display().to_string(),
+        rating: witness.rating,
+        private_flag: private,
+        legacy_flag: legacy,
+        standard_flag: standard,
+        effective_source: if private.is_some() { "private" } else { "legacy" },
+        prior_flag: p.flag,
+        applied_flag: effective,
+    })
 }
 
 /// What [`merge_into`] did to a photo's develop settings.
@@ -2061,6 +2152,15 @@ impl Session {
         id: PhotoId,
         lookup: SidecarLookup,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
+        self.read_sidecar_report(id, lookup, false).map(|report| report.map(|r| (r.op, r.from, r.warnings)))
+    }
+
+    /// Explicit one-shot command report. Folder, sync, import and write paths keep their existing APIs.
+    pub(crate) fn read_sidecar_op_with_observation(&self, id: PhotoId) -> Result<Option<ReadSidecarReport>> {
+        self.read_sidecar_report(id, self.sidecar_lookup(id), true)
+    }
+
+    fn read_sidecar_report(&self, id: PhotoId, lookup: SidecarLookup, observe: bool) -> Result<Option<ReadSidecarReport>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         // A copy shares its master's file: reading it would put the master's settings over the copy's own.
         if p.copy_of.is_some() {
@@ -2069,7 +2169,7 @@ impl Session {
         self.check_physical_source_id(id).map_err(EngineError::Other)?;
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
-        let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+        let (mut sc, witness) = parse_sidecar_report(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame, observe)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
         // keeps the develop settings in its embedded XMP (a sidecar's are always read).
@@ -2082,8 +2182,9 @@ impl Session {
         for warning in &mut warnings {
             warning.path = orig.to_string();
         }
+        let observation = witness.and_then(|witness| decision_observation(p, orig, &from, &sc, witness));
         let op = self.sidecar_op_authorized(id, sc)?;
-        Ok(Some((op, from, warnings)))
+        Ok(Some(ReadSidecarReport { op, from, warnings, observation }))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker

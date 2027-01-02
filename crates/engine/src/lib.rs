@@ -441,6 +441,8 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetFolderRecord { .. }
             | Op::SetXmpIntent { .. }
             | Op::SetCullReceipt { .. }
+            | Op::AdoptEmptyLightroomIndex
+            | Op::LightroomIdentityDelta { .. }
             | Op::SetLibrarySettings { .. } => {}
         }
     }
@@ -1237,7 +1239,7 @@ impl Session {
             auto_sync: false,
             kept_own_profile: Default::default(),
             names_wb: false,
-            catalog: Catalog::new(),
+            catalog: Catalog::new_ephemeral(),
             cull_run: None,
             cull_serial: 0,
             cull_pace: Default::default(),
@@ -2421,6 +2423,32 @@ impl Session {
         let redo = std::mem::take(&mut self.redo);
         let oldest = (self.undo.len() >= UNDO_LIMIT).then(|| self.undo.remove(0));
         BeforeStep { commits: self.commits, log: self.pending_log.len(), redo, oldest }
+    }
+
+    /// Count distinct Lightroom delta payloads retained by ordinary history and the pending log.
+    /// Call before before_step takes any redo/oldest entries out. Pointer identity only.
+    pub(crate) fn lightroom_history_charge(&self) -> Result<usize> {
+        use lightcraft_catalog::lightroom_identity::MAX_RETAINED_DELTA_PAYLOAD;
+        let mut queue: Vec<&Op> = self.pending_log.iter().collect();
+        for entry in self.undo.iter().chain(&self.redo) {
+            queue.push(&entry.op);
+            queue.extend(&entry.retry_inverse);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total = 0usize;
+        while let Some(op) = queue.pop() {
+            match op {
+                Op::Batch { ops } => queue.extend(ops),
+                Op::LightroomIdentityDelta { delta, .. } if seen.insert(Arc::as_ptr(delta) as usize) => {
+                    total = total
+                        .checked_add(delta.charged_bytes()?)
+                        .filter(|n| *n <= MAX_RETAINED_DELTA_PAYLOAD)
+                        .ok_or_else(|| EngineError::Other("Lightroom migration history payload budget exhausted".into()))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(total)
     }
 
     /// The one step committed since `before`, for [`Session::take_back`]; `None` when no step, or more than one, was

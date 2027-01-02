@@ -431,7 +431,11 @@ fn opening_says_how_far_it_has_come() {
     assert_eq!((progress.loaded(), progress.total(), progress.upgrading()), (5, Some(5), false));
 
     // a library of LightCraft's is read before it can say how many there are, then written anew
-    let old = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{LIGHTCRAFT_VERSION},\"seq\":5,\"catalog\":{}}}\n", c.to_snapshot());
+    assert!(matches!(c.lightroom_identity(), crate::lightroom_identity::LightroomIdentity::Ready(_)));
+    let mut authored_old = c.clone();
+    authored_old.lightroom_identity = crate::lightroom_identity::LightroomIdentity::LegacyUnadopted;
+    let old =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":{LIGHTCRAFT_VERSION},\"seq\":5,\"catalog\":{}}}\n", authored_old.to_snapshot());
     let m = drive();
     m.set(SNAPSHOT, old.into_bytes());
     let progress = Arc::default();
