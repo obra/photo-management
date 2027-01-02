@@ -425,11 +425,94 @@ fn reserved_destination(recorded: &Path, target: &Path, key: &str, parents: &mut
         || *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| same_file(folder_of(recorded), folder_of(target)))
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SourceAdmissionWork {
+    pub candidate_visits: u64,
+    pub parent_identity_reads: u64,
+    pub queries: u64,
+    pub nonempty_scopes: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_ADMISSION_WORK: std::cell::Cell<SourceAdmissionWork> = const {
+        std::cell::Cell::new(SourceAdmissionWork { candidate_visits: 0, parent_identity_reads: 0, queries: 0, nonempty_scopes: 0 })
+    };
+}
+
+/// Owner-thread work accounting, not timing or content identity. Every
+/// candidate record examined by source admission must be charged here, even
+/// if a future index means it needs no full path comparison.
+#[cfg(test)]
+pub(crate) fn note_source_admission_candidate() {
+    SOURCE_ADMISSION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts.candidate_visits += 1;
+        work.set(counts);
+    });
+}
+
+/// Account physical parent metadata observations separately from candidate
+/// records; the existing lenient same_file reads both parents.
+#[cfg(test)]
+pub(crate) fn note_source_parent_identity_reads(reads: u64) {
+    SOURCE_ADMISSION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts.parent_identity_reads += reads;
+        work.set(counts);
+    });
+}
+
+#[cfg(test)]
+fn note_source_admission_query() {
+    SOURCE_ADMISSION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts.queries += 1;
+        work.set(counts);
+    });
+}
+
+/// An actual owner turn, not any new internal cache's chosen scope. Count
+/// it only if it made at least one real source admission query.
+#[cfg(test)]
+pub(crate) struct SourceAdmissionScopeMark(u64);
+
+#[cfg(test)]
+impl Drop for SourceAdmissionScopeMark {
+    fn drop(&mut self) {
+        SOURCE_ADMISSION_WORK.with(|work| {
+            let mut counts = work.get();
+            if counts.queries > self.0 {
+                counts.nonempty_scopes += 1;
+                work.set(counts);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mark_source_admission_scope() -> SourceAdmissionScopeMark {
+    SourceAdmissionScopeMark(SOURCE_ADMISSION_WORK.with(|work| work.get().queries))
+}
+
+#[cfg(test)]
+pub(crate) fn take_source_admission_work() -> SourceAdmissionWork {
+    SOURCE_ADMISSION_WORK.with(|work| work.replace(SourceAdmissionWork::default()))
+}
+
 fn source_matches(recorded: &Path, target: &Path, key: &Path, directory_aliases: bool, parents: &mut HashMap<PathBuf, bool>) -> bool {
+    #[cfg(test)]
+    note_source_admission_candidate();
+
     source_path_key(recorded) == key
         || (directory_aliases
             && (cfg!(any(windows, target_os = "macos")) || recorded.file_name() == target.file_name())
-            && *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| same_file(folder_of(recorded), folder_of(target))))
+            && *parents.entry(folder_of(recorded).to_path_buf()).or_insert_with(|| {
+                #[cfg(test)]
+                note_source_parent_identity_reads(2);
+                same_file(folder_of(recorded), folder_of(target))
+            }))
 }
 
 /// Exact and normalized destination claims already accepted in one owner
@@ -691,6 +774,9 @@ impl crate::Session {
     /// Importing a path already claimed by independent records must not
     /// choose one via a last-writer-wins lookup. Use only path/family facts.
     pub(crate) fn check_ambiguous_source_path(&self, target: &Path, lexical_only: bool) -> Result<(), String> {
+        #[cfg(test)]
+        note_source_admission_query();
+
         let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
         let key = source_path_key(target);
         let mut parents = HashMap::new();
@@ -714,6 +800,9 @@ impl crate::Session {
     /// another spelling. Fresh has only its exact preselected deleted row
     /// to retire; other retained family records remain protected.
     pub(crate) fn check_in_place_new_path(&self, target: &Path, retiring: Option<PhotoId>) -> Result<(), String> {
+        #[cfg(test)]
+        note_source_admission_query();
+
         let Some(name) = lightcraft_catalog::file_name_index_key(&target.to_string_lossy()) else { return Ok(()) };
         let key = source_path_key(target);
         let mut parents = HashMap::new();

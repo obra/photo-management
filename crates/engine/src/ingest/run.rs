@@ -383,6 +383,8 @@ impl Run {
     /// import is over.
     pub fn step(&mut self, s: &mut Session, budget: Option<Duration>) -> Option<Ended> {
         let begun = Instant::now();
+        #[cfg(test)]
+        let source_scope = crate::originals::mark_source_admission_scope();
         let walked = self.crew.walks().ended;
         self.note_others(s);
         let mut turns = VecDeque::new();
@@ -409,6 +411,8 @@ impl Run {
             self.settle(s, job, outcome);
         }
         let over = empty.then(|| self.over(walked)).flatten();
+        #[cfg(test)]
+        drop(source_scope); // Commit is a distinct fresh owner scope.
         let due = self.batch.len() >= COMMIT_EVERY || self.committed.elapsed() >= COMMIT_AFTER || over.is_some();
         if due && let Err(e) = self.commit(s, false) {
             return Some(Ended { status: Status::Interrupted, why: e.to_string() });
@@ -597,6 +601,31 @@ impl Run {
         lane.push_first(Job { seq: job.seq, folder: job.folder, path: job.path, task: Task::Compare { fresh, with: of } });
     }
 
+    /// Test-only staging seam: deliver one authored fresh reader outcome to
+    /// the real owner-side settle path, without a wall-clock race against the
+    /// periodic commit. The subsequent ordinary commit is not mocked.
+    #[cfg(all(test, unix))]
+    pub(super) fn stage_custody_fixture(&mut self, s: &mut Session, path: &Path) -> usize {
+        let folder = path.parent().unwrap().to_str().unwrap().to_owned();
+        let text = path.to_str().unwrap().to_owned();
+        self.folder(0, FolderLine { folder, files: 1, ..Default::default() }, None);
+        let info = crate::media::ProbeInfo {
+            width: 60,
+            height: 40,
+            format: "JPEG".into(),
+            kind: lightcraft_catalog::MediaKind::Image,
+            file_size: 1000,
+            ..Default::default()
+        };
+        let probed = Probed { info, quick_hash: text.clone(), read: 1000 };
+        self.settle(
+            s,
+            InHand { lane: 0, seq: 0, folder: 0, path: path.to_path_buf() },
+            Outcome::Fresh(Box::new(Fresh { path: text, probed, sidecar: None, modified: Some(5) })),
+        );
+        self.batch.len()
+    }
+
     fn add(&mut self, s: &mut Session, folder: u32, fresh: Fresh) {
         let id = s.catalog.alloc_photo_id();
         let quick = fresh.probed.quick_hash;
@@ -659,6 +688,8 @@ impl Run {
 
     /// Add what was read to the library, then write down the folders that are complete with it. `last`: nothing follows.
     pub fn commit(&mut self, s: &mut Session, last: bool) -> Result<()> {
+        #[cfg(test)]
+        let _source_scope = crate::originals::mark_source_admission_scope();
         self.committed = Instant::now();
         let before = s.catalog.revision;
         let mut batch = std::mem::take(&mut self.batch);
