@@ -45,7 +45,9 @@ pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, 
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
 /// [`ExportFormat::Original`] / [`ExportFormat::Dng`]).
 pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<Exported, String> {
-    prepare_export(session, id, o, seq)?.run()
+    let guard = std::sync::Arc::new(session.publication_guard()?);
+    let album_name = export_album_name(session);
+    prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())?.run()
 }
 
 /// One photo's export, set up from the session ([`prepare_export`]). [`PreparedExport::run`] does
@@ -62,6 +64,8 @@ pub struct PreparedExport {
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     pub(super) guard: std::sync::Arc<crate::originals::OriginalGuard>,
+    /// The source's catalog owner scope, independent of destination protection.
+    source_claim: Option<crate::originals::ExportSourceClaim>,
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
@@ -426,6 +430,15 @@ pub fn prepare_export(
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
+    prepare_batch_guarded(session, ids, o, guard)
+}
+
+fn prepare_batch_guarded(
+    session: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+) -> Result<Vec<PreparedExport>, String> {
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
@@ -442,6 +455,7 @@ fn prepare_guarded(
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
+    let source_claim = guard.export_source_claim(p, session.library_identity.clone())?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
     let subfolder = o.subfolder_for(p, seq, album, now);
@@ -482,7 +496,7 @@ fn prepare_guarded(
             wm.expand_text(p, opts.rights.as_deref());
         }
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
-        let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
+        let mut job = session.export_job_after_source_check(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
@@ -492,7 +506,7 @@ fn prepare_guarded(
             return Err(format!("{label}: {why}"));
         }
         let hdr_job = if gain_map {
-            let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
+            let mut hdr = session.export_job_after_source_check(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
             hdr.key ^= 0x86e2_fadc_0917_b435;
             Some(hdr)
@@ -528,7 +542,7 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, source_claim, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -573,6 +587,23 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
+/// Begin an actual publication on the owner thread, not during queued preparation.
+/// Reuse a still-current shared guard; a queued stale guard is refreshed while
+/// retaining its original source and destination protection. Tokens are held by
+/// the guard through Placer's final writes and dropped with the worker's items.
+pub fn activate_publication(session: &crate::Session, items: &mut [PreparedExport]) -> Result<(), String> {
+    let token = session.begin_output_publication()?;
+    let Some(first) = items.first() else { return Ok(()) };
+    if first.guard.matches_publication_snapshot(session) && items.iter().all(|item| std::sync::Arc::ptr_eq(&first.guard, &item.guard)) {
+        first.guard.retain_publication(token);
+    } else {
+        let now = session.original_guard();
+        now.retain_publication(token);
+        refresh_guards(items, now);
+    }
+    Ok(())
+}
+
 /// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
 /// then: more photos may have been catalogued while they waited) and still against the library they were
 /// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
@@ -604,6 +635,13 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    fn check_source(&self) -> Result<(), String> {
+        if let Some(claim) = &self.source_claim {
+            self.guard.check_export_source(claim)?;
+        }
+        Ok(())
+    }
+
     /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof, which
     /// the CPU renders): the photos a batch can stage behind one render slot without serialising
     /// CPU renders.
@@ -617,6 +655,7 @@ impl PreparedExport {
         self,
         before_develop: &mut dyn FnMut() -> Result<bool, String>,
     ) -> Result<impl FnOnce() -> Result<Exported, String> + use<>, String> {
+        self.check_source()?;
         let Work::Render(w) = self.work else { return Err("only a rendered export can be staged for encoding".into()) };
         w.render(self.file_name, before_develop)
     }
@@ -648,6 +687,7 @@ impl PreparedExport {
     }
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
+        self.check_source()?;
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
         let RenderWork { job, sizing, opts, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
@@ -669,6 +709,7 @@ impl PreparedExport {
     }
 
     pub fn run(self) -> Result<Exported, String> {
+        self.check_source()?;
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
@@ -915,6 +956,36 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let items = prepare_batch(session, ids, o)?;
+    let guard = std::sync::Arc::new(session.publication_guard()?);
+    let items = prepare_batch_guarded(session, ids, o, guard)?;
     run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+}
+
+#[cfg(test)]
+mod publication_token_tests {
+    use super::*;
+
+    #[test]
+    fn queued_preparation_has_no_token_and_actual_refresh_retains_it() {
+        let mut session = crate::Session::with_demo();
+        let id = session.catalog.photos().next().unwrap().id;
+        let o = ExportOptions::from_json(&serde_json::json!({"format": "png", "width": 64}));
+        let mut items = vec![prepare_export(&mut session, id, &o, 1).unwrap()];
+        // A merely queued snapshot must not exclude a later import.
+        let token = session.begin_output_publication().unwrap();
+        let queued = std::sync::Arc::downgrade(&token);
+        drop(token);
+        assert!(queued.upgrade().is_none());
+
+        activate_publication(&session, &mut items).unwrap();
+        let token = session.begin_output_publication().unwrap();
+        let running = std::sync::Arc::downgrade(&token);
+        drop(token);
+        assert!(running.upgrade().is_some());
+        // The replacement guard must carry the existing publication reference.
+        refresh_guards(&mut items, session.original_guard());
+        assert!(running.upgrade().is_some());
+        drop(items);
+        assert!(running.upgrade().is_none(), "the last output guard retired");
+    }
 }

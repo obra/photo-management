@@ -300,6 +300,20 @@ fn relink_ignores_wrong_destination_pixels_and_preserves_undo_files() {
     );
     let legacy = old_path(&x.smart_dir(), x.s.catalog.photo(destination).unwrap(), true);
     let legacy_bytes = write_proxy(&legacy, Some(&Default::default()), false);
+    // The temporary lookup row supplied the real content key for the wrong
+    // preview. It must not authorize relinking into another master's file.
+    let commits = x.s.commits();
+    let error = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap_err().to_string();
+    assert!(error.contains("claimed by independent photo records"), "{error}");
+    assert_eq!(x.s.commits(), commits);
+    assert_eq!(x.photo().library_file(), x.file.to_str());
+    assert!(x.photo().preview_only.is_some());
+    assert_eq!(x.s.catalog.photo(destination).unwrap().library_file(), target.to_str());
+    // Remove only the authored lookup record, not its DNG or legacy proxy.
+    // The actual relink now targets an unclaimed file with the same content.
+    x.s.catalog.apply(Op::RemovePhoto { id: destination }).unwrap();
+    assert!(x.s.catalog.photo(destination).is_none());
+    assert!(target.is_file() && legacy.is_file());
     x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
     assert!(x.photo().develops_raw());
     assert!(!x.status(), "the destination's preview pixels cannot stand in for its sensor data");

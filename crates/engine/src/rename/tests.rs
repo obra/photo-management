@@ -810,6 +810,30 @@ fn a_merged_undo_step_moves_the_stem_sidecar_as_the_first_rename_did() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+fn assert_merged_undo_paths(root: &Path) {
+    assert!(root.join("b.jpg").is_file() && root.join("e.jpg").is_file() && root.join("b.jpg.xmp").is_file());
+    assert!(!root.join("a.jpg").exists() && !root.join("c.jpg").exists());
+}
+
+fn refuse_merged_undo_with_extra_rows(s: &mut Session, root: &Path) {
+    for (id, copy_of) in [(5, None), (6, Some(PhotoId(1)))] {
+        let mut p = file_photo(id, &root.join("b.jpg").to_string_lossy());
+        p.copy_of = copy_of;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let commits = s.commits();
+        let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(error.contains("independent photo records"), "{error}");
+        assert_eq!(s.commits(), commits);
+        assert_merged_undo_paths(root);
+        assert!(matches!(&s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path } if Path::new(path) == root.join("b.jpg")));
+        assert!(matches!(&s.catalog.photo(PhotoId(3)).unwrap().source, Source::File { path } if Path::new(path) == root.join("e.jpg")));
+        assert!(matches!(&s.catalog.photo(PhotoId(id)).unwrap().source, Source::File { path } if Path::new(path) == root.join("b.jpg")));
+        // The refusal retains the very same history step. Remove only this
+        // authored extra row to restore the original safe test fixture.
+        s.catalog.apply(Op::RemovePhoto { id: PhotoId(id) }).unwrap();
+    }
+}
+
 /// Issue #4713: in a merged undo step, each photo's single move takes the decision of its own
 /// first rename, also when another photo's rename in the merged steps used the same two paths.
 #[test]
@@ -837,6 +861,25 @@ fn a_merged_undo_step_takes_each_photos_own_first_decision() {
     }
     s.merge_undo(4, "Rename Photos");
     assert!(files_under(&root).contains(&("b.jpg.xmp".to_string(), "a edits".to_string())));
+    // The physical order is now photo 1 b→a, followed by photo 3 e→b.
+    // Neither an independent row at b nor a later virtual copy outside this
+    // history may be treated as an earlier vacating record.
+    refuse_merged_undo_with_extra_rows(&mut s, &root);
+    // A differently spelled source cannot lend vacating authority to the
+    // exact target of a later move, even if Path treats the spellings alike.
+    let ordinary = root.join("b.jpg").to_string_lossy().into_owned();
+    let alternate = root.join(".").join("b.jpg").to_string_lossy().into_owned();
+    assert_ne!(ordinary, alternate);
+    s.catalog.apply(Op::SetFile { id: PhotoId(1), file_name: "b.jpg".into(), source: Source::File { path: alternate.clone() } }).unwrap();
+    assert!(matches!(&s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path } if path == &alternate));
+    let commits = s.commits();
+    let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("independent photo records"), "{error}");
+    assert_eq!(s.commits(), commits);
+    assert_merged_undo_paths(&root);
+    assert!(matches!(&s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path } if path == &alternate));
+    assert!(matches!(&s.catalog.photo(PhotoId(3)).unwrap().source, Source::File { path } if Path::new(path) == root.join("e.jpg")));
+    s.catalog.apply(Op::SetFile { id: PhotoId(1), file_name: "b.jpg".into(), source: Source::File { path: ordinary } }).unwrap();
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), before);
     std::fs::remove_dir_all(&root).unwrap();

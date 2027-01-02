@@ -275,6 +275,7 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        self.refuse_during_path_publication("photo.rename")?;
         // Never move a path from an obsolete preview. It may already belong to another photo.
         let mut sources = HashSet::new();
         for plan in plans {
@@ -284,6 +285,15 @@ impl Session {
                     || !matches!(self.catalog.photo(PhotoId(plan.id)).map(|p| &p.source), Some(Source::File { path }) if path == from))
             {
                 return Err(EngineError::Other(format!("The rename plan for {from} is no longer valid. Plan the rename again.")));
+            }
+        }
+        for plan in plans {
+            if let (Some(from), Some(to)) = (&plan.from_path, &plan.to_path) {
+                let id = PhotoId(plan.id);
+                self.check_physical_source_id(id).map_err(EngineError::Other)?;
+                if from != to {
+                    self.check_physical_destination(id, Path::new(to)).map_err(EngineError::Other)?;
+                }
             }
         }
         if self.catalog.settings().pairs {
@@ -599,6 +609,64 @@ impl Session {
         (shares, at_destination.map(|s| s.displaces).unwrap_or_default())
     }
 
+    /// Preflight physical history moves before repairing any packets or moving any original.
+    /// Only a pure file-rename history (no folder or Trash step) can use ordered vacates.
+    /// Mixed history retains the strict destination check against the live catalog.
+    pub(crate) fn check_history_file_custody(&self, op: &Op, allow_ordered_vacates: bool) -> std::result::Result<(), String> {
+        if allow_ordered_vacates && only_set_file_history(op) {
+            return self.check_ordered_history_file_custody(op);
+        }
+        for (id, to, _) in file_sources(op) {
+            let Some(photo) = self.catalog.photo(id) else { continue };
+            if let Source::File { path: from } = &photo.source
+                && Path::new(from) != Path::new(&to)
+            {
+                self.check_physical_source_id(id)?;
+                self.check_physical_destination(id, Path::new(&to))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ordered_history_file_custody(&self, op: &Op) -> std::result::Result<(), String> {
+        let sources = file_sources(op);
+        let mut groups: HashMap<&str, (&str, Vec<PhotoId>)> = HashMap::new();
+        for (id, to, _) in &sources {
+            let Some(photo) = self.catalog.photo(*id) else { continue };
+            let Source::File { path: from } = &photo.source else { continue };
+            if Path::new(from) == Path::new(to) {
+                continue;
+            }
+            // Even an earlier departing group cannot own an ambiguous source.
+            self.check_physical_source_id(*id)?;
+            let group = groups.entry(from.as_str()).or_insert((to.as_str(), Vec::new()));
+            if Path::new(group.0) != Path::new(to) {
+                return Err("One physical source has competing history destinations; nothing moved.".into());
+            }
+            group.1.push(*id);
+        }
+
+        let empty = HashSet::new();
+        let mut vacating: HashMap<String, HashSet<PhotoId>> = HashMap::new();
+        let mut destinations = crate::originals::PlannedDestinations::default();
+        // This is the actual collapsed physical-move order. A later group may
+        // take an exact old pathname only after the earlier group has vacated
+        // it, and only for the records explicitly moving with that group.
+        // Exact spelling here is deliberately stricter than Path equality.
+        for (from, to) in self.file_moves(op) {
+            let (_, ids) = groups.remove(from.as_str()).ok_or("missing physical history move owner")?;
+            if !destinations.claim(Path::new(&to)) {
+                return Err("Independent history moves would claim the same pathname; nothing moved.".into());
+            }
+            let earlier = vacating.get(&to).unwrap_or(&empty);
+            for id in &ids {
+                self.check_relocation_destination(*id, Path::new(&to), &empty, earlier, false)?;
+            }
+            vacating.insert(from, ids.into_iter().collect());
+        }
+        Ok(())
+    }
+
     /// Physical moves to the final `SetFile` destination of each photo. A merged history
     /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
     pub(crate) fn file_moves(&self, op: &Op) -> Vec<(String, String)> {
@@ -625,6 +693,20 @@ impl Session {
             })
             .collect()
     }
+}
+
+/// A mixed catalog history may have other pathname claims. Do not grant
+/// an ordered physical-move exception for it.
+fn only_set_file_history(op: &Op) -> bool {
+    let mut pending = vec![op];
+    while let Some(step) = pending.pop() {
+        match step {
+            Op::Batch { ops } => pending.extend(ops),
+            Op::SetFile { .. } => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// The file path each photo ends at after `op` (nested batches included: the last `SetFile` of a

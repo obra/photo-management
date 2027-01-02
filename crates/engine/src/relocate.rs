@@ -278,7 +278,18 @@ impl Relocation {
         let moving: HashSet<PhotoId> = photos.iter().map(|r| r.id).collect();
         let places: HashSet<String> = photos.iter().map(|r| r.to.clone()).collect();
         // (said before any file is looked for; [`Located::commit`] asks again of the library as it is then)
-        giving_way(&s.catalog, &moving, &places, &to).map_err(invalid)?;
+        let releasing: HashSet<_> = giving_way(&s.catalog, &moving, &places, &to).map_err(invalid)?.into_iter().collect();
+        // Keep this preflight purely lexical: the disk worker has not started.
+        let mut owners = HashMap::new();
+        for r in &photos {
+            let Some(p) = s.catalog.photo(r.id) else { continue };
+            let owner = crate::originals::physical_family(p);
+            s.check_relocation_destination(r.id, Path::new(&r.to), &releasing, &moving, true)
+                .map_err(|e| invalid(format!("A destination may belong to other photos of this folder or library: {e}")))?;
+            if owners.insert(crate::originals::reserved_path_key(Path::new(&r.to)), owner).is_some_and(|prior| prior != owner) {
+                return Err(invalid("Independent records would claim the same pathname. Locate their correct files separately."));
+            }
+        }
         Ok(Relocation { from: path.to_string(), to, photos, files, library: Arc::clone(&s.library_identity) })
     }
 
@@ -523,6 +534,7 @@ impl Located {
     /// otherwise Synchronize Folder would offer every file as new); undo brings them back.
     /// → `{folder, path, relinked, found, unverified, different, notFound, replacedLocal}`.
     pub fn commit(self, s: &mut Session, incomplete: bool) -> Result<Value> {
+        s.refuse_during_path_publication("folder.updateLocation")?;
         // (photo ids mean something else in another library)
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             return Err(invalid("another library was opened meanwhile: the folder was not located"));
@@ -535,15 +547,20 @@ impl Located {
         let mut ops: Vec<Op> = Vec::new();
         let mut moving: HashSet<PhotoId> = HashSet::new();
         let mut places: HashSet<String> = HashSet::new();
+        let mut planned = crate::originals::PlannedDestinations::default();
         for r in photos {
             let Some(p) = s.catalog.photo(r.id) else { continue };
             if !matches!(&p.source, Source::File { path } if *path == r.from) {
                 continue;
             }
+            if !planned.claim_family(crate::originals::physical_family(p), Path::new(&r.to)) {
+                return Err(invalid("Independent records would claim the same pathname. Locate their correct files separately."));
+            }
             moving.insert(r.id);
             places.insert(r.to.clone());
             ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
+        order_nested_relinks(s, &from, &to, &mut ops);
         let relinked = ops.len();
         if relinked == 0 {
             return Err(invalid(format!("{from} holds no photo any more: the library changed meanwhile")));
@@ -557,14 +574,19 @@ impl Located {
         // the library may have changed while the files were looked for (a folder browsed, a photo
         // imported or relinked): what is at the new place is asked of it as it is now
         let replaced = giving_way(&s.catalog, &moving, &places, &to).map_err(invalid)?;
+        check_location_commit_custody(s, &ops, &replaced, found, total)?;
+        // Release specifically approved pristine Local rows first, within the
+        // same catalog transaction. The inverse relinks away before adding
+        // them back, so neither direction needs a transient second owner.
+        let mut ordered: Vec<Op> = replaced.iter().map(|id| Op::RemovePhoto { id: *id }).collect();
+        ordered.append(&mut ops);
         // what the library knows about the folder (and those inside it) goes along, in the same
         // step; what it knows about folders already at the new place stays
-        ops.extend(s.catalog.folder_records_located(&from, &to));
-        ops.extend(replaced.iter().map(|id| Op::RemovePhoto { id: *id }));
+        ordered.extend(s.catalog.folder_records_located(&from, &to));
         let name = lightcraft_catalog::folders::folder_label(&to);
         // (the undo direction: the new place → the old one; nothing is renamed on disk)
         let back = FolderMove { from: to.clone(), to: from.clone(), on_disk: false };
-        s.commit_with_folder(&format!("Locate Folder “{name}”"), Op::Batch { ops }, back)?;
+        s.commit_with_folder(&format!("Locate Folder “{name}”"), Op::Batch { ops: ordered }, back)?;
         follow_located(s, &from, &to);
         if !replaced.is_empty() {
             crate::cmd::library::select_after_deletion(s, &before);
@@ -580,6 +602,66 @@ impl Located {
             "replacedLocal": replaced.len(),
         }))
     }
+}
+
+/// The existing worker has already proved nested overlap. Order catalog
+/// relinks so an exact old pathname is vacated before it is claimed.
+fn order_nested_relinks(s: &Session, from: &str, to: &str, ops: &mut [Op]) {
+    let depth = |op: &Op| match op {
+        Op::Relink { id, .. } => s
+            .catalog
+            .photo(*id)
+            .and_then(|p| match &p.source {
+                Source::File { path } => Some(Path::new(path).components().count()),
+                _ => None,
+            })
+            .unwrap_or(0),
+        _ => 0,
+    };
+    if folder_rest(to, from).is_some() {
+        ops.sort_by_key(|op| std::cmp::Reverse(depth(op)));
+    } else if folder_rest(from, to).is_some() {
+        ops.sort_by_key(depth);
+    }
+}
+
+fn check_location_commit_custody(s: &Session, ops: &[Op], replaced: &[PhotoId], found: usize, total: usize) -> Result<()> {
+    if !replaced.is_empty() {
+        // Existing Local coalescence is not authority to retire a missing
+        // or unexamined record. The worker must already have found every
+        // counted destination, including the active photo taking this path.
+        let active_places: HashSet<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Relink { id, source: Source::File { path }, .. } if s.catalog.photo(*id).is_some_and(|p| p.in_library()) => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        if found != total
+            || replaced.iter().any(|id| {
+                s.catalog
+                    .photo(*id)
+                    .and_then(|p| match &p.source {
+                        Source::File { path } => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .is_none_or(|path| !active_places.contains(path))
+            })
+        {
+            return Err(invalid("A Local record at the destination is not a found file of this folder. Locate the missing files separately."));
+        }
+    }
+    let releasing: HashSet<_> = replaced.iter().copied().collect();
+    let mut vacating = HashSet::new();
+    for op in ops {
+        if let Op::Relink { id, source: Source::File { path }, .. } = op {
+            s.check_relocation_destination(*id, Path::new(path), &releasing, &vacating, false)
+                .map_err(|e| invalid(format!("A destination may belong to other photos of this folder or library: {e}")))?;
+            vacating.insert(*id);
+        }
+    }
+
+    Ok(())
 }
 
 /// After a folder was located (`from` → `to`), or that was undone: a library folder being shown

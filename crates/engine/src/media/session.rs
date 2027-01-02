@@ -988,6 +988,20 @@ impl crate::Session {
         space: lightcraft_pipeline::OutputSpace,
         depth: lightcraft_pipeline::OutputDepth,
     ) -> Result<RenderJob, String> {
+        self.check_export_source_id(id)?;
+        self.export_job_after_source_check(id, max_w, max_h, space, depth)
+    }
+
+    /// Only the publication path that has already checked an exact OriginalGuard
+    /// claim may bypass the duplicate catalog admission check.
+    pub(crate) fn export_job_after_source_check(
+        &mut self,
+        id: PhotoId,
+        max_w: usize,
+        max_h: usize,
+        space: lightcraft_pipeline::OutputSpace,
+        depth: lightcraft_pipeline::OutputDepth,
+    ) -> Result<RenderJob, String> {
         lightcraft_pipeline::check_output_size(max_w, max_h)?;
         let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         // An export develops from a source at least twice its size, so it is resized down with a good filter

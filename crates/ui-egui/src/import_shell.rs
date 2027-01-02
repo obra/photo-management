@@ -649,7 +649,12 @@ fn draw_receipt(ui: &mut egui::Ui, receipt: &Value, t: &crate::theme::Tokens, re
                     tr_format!(
                         "{path}: {why}",
                         path = item["path"].as_str().unwrap_or(""),
-                        why = item["text"].as_str().or_else(|| item["why"].as_str()).unwrap_or("")
+                        why = item["detail"]
+                            .as_str()
+                            .filter(|detail| !detail.is_empty())
+                            .or_else(|| item["text"].as_str())
+                            .or_else(|| item["why"].as_str())
+                            .unwrap_or("")
                     ),
                 );
             }

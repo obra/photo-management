@@ -1088,3 +1088,182 @@ fn removing_missing_photos_takes_them_out_of_their_stacks() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.catalog.stack_of(b).is_some(), "one undo step puts b back in its stack");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sync_sidecar_planned_on_legacy_alias_cannot_land_after_repair() {
+    use crate::sync::{FolderChanges, FolderPhoto, SyncChoice, SyncCommit, SyncJob, SyncProgress, SyncStep, SyncWork};
+    use lightcraft_catalog::{Op, PhotoId, Source};
+
+    fn planned(s: &mut Session, id: PhotoId, path: &str) -> (SyncWork, SyncCommit) {
+        let mut changes = FolderChanges::default();
+        changes.metadata.push(FolderPhoto { id: id.0, path: path.to_owned() });
+        SyncJob::start(s, changes, SyncChoice { read_metadata: true, ..Default::default() }).unwrap()
+    }
+
+    fn read(work: SyncWork) -> Vec<SyncStep> {
+        let mut steps = Vec::new();
+        work.run(&SyncProgress::default(), |step| {
+            steps.push(step);
+            true
+        });
+        steps
+    }
+
+    fn authored_sidecar(s: &Session, id: PhotoId, path: &str, rating: u8) {
+        let mut photo = (**s.catalog.photo(id).unwrap()).clone();
+        photo.rating = rating;
+        std::fs::write(Path::new(path).with_extension("xmp"), s.sidecar_packet_of(&photo)).unwrap();
+    }
+
+    let dir = Scratch::new("alias-sidecar-worker");
+    let (a, b, c) = (dir.path("a.png"), dir.path("b.png"), dir.path("c.png"));
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&c, 30);
+    let mut s = Session::new().with_fs();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids":[first.0],"rating":1})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[second.0],"rating":2})).unwrap();
+    authored_sidecar(&s, first, &a, 4);
+    s.catalog
+        .apply(Op::Relink { id: second, source: Source::File { path: a.clone() }, file_name: "a.png".into(), format: None, kind: None })
+        .unwrap();
+
+    // The plan observed an ambiguous source. Repair before the worker starts
+    // must not silently authorize reading the old shared path.
+    let (work, mut commit) = planned(&mut s, second, &a);
+    s.execute("photo.relink", &json!({"id":second.0,"path":b})).unwrap();
+    let steps = read(work);
+    assert!(matches!(&steps[..], [SyncStep::Sidecars(rows)] if rows.len() == 1 && rows[0].2.as_ref().is_err_and(|e| e.contains("independent"))));
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(report.read, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("independent"));
+    assert_eq!(s.catalog.photo(second).unwrap().rating, 2);
+
+    // A healthy plan read its real source, but a later repair moved that record
+    // to another unclaimed authored file before the owner applied the result.
+    authored_sidecar(&s, second, &b, 5);
+    let (work, mut commit) = planned(&mut s, second, &b);
+    let steps = read(work);
+    assert!(matches!(&steps[..], [SyncStep::Sidecars(rows)] if rows.len() == 1 && rows[0].2.is_ok()));
+    s.execute("photo.relink", &json!({"id":second.0,"path":c})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(report.read, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("location changed"));
+    assert_eq!(s.catalog.photo(second).unwrap().rating, 2);
+
+    // Fresh read of the new exact source remains a normal successful sync.
+    authored_sidecar(&s, second, &c, 5);
+    let (work, mut commit) = planned(&mut s, second, &c);
+    for step in read(work) {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(report.read, 1);
+    assert!(report.failed.is_empty());
+    assert_eq!(s.catalog.photo(second).unwrap().rating, 5);
+    assert_eq!(s.catalog.photo(first).unwrap().rating, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sync_move_result_refuses_stale_and_ambiguous_old_path_then_accepts_fresh_owner() {
+    use crate::sync::{FolderChanges, FolderMoved, SyncChoice, SyncJob, SyncProgress};
+    use lightcraft_catalog::{Op, PhotoId, Source};
+
+    let dir = Scratch::new("alias-sync-move");
+    let a = dir.path("a.png");
+    let b = dir.path("b.png");
+    let c = dir.path("c.png");
+    let moved = dir.path("moved.png");
+    let moved_again = dir.path("moved-again.png");
+    write_png(&a, 11);
+    write_png(&b, 22);
+    write_png(&c, 33);
+    let mut s = Session::new().with_fs();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let plan = |s: &mut Session, id: PhotoId, from: &str, to: &str| {
+        let mut changes = FolderChanges::default();
+        changes.moved.push(FolderMoved { id: id.0, from: from.to_owned(), to: to.to_owned() });
+        SyncJob::start(s, changes, SyncChoice::default()).unwrap()
+    };
+    std::fs::rename(&a, &moved).unwrap();
+    let (work, mut commit) = plan(&mut s, first, &a, &moved);
+    let mut steps = Vec::new();
+    work.run(&SyncProgress::default(), |step| {
+        steps.push(step);
+        true
+    });
+    s.execute("photo.relink", &json!({"id":first.0,"path":c})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(report.relinked, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("location changed"));
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), Some(c.as_str()));
+
+    // Authored legacy alias, then a genuine worker-observed disappearance.
+    s.catalog
+        .apply(Op::Relink { id: second, source: Source::File { path: c.clone() }, file_name: "c.png".into(), format: None, kind: None })
+        .unwrap();
+    std::fs::rename(&c, &moved_again).unwrap();
+    let (work, mut commit) = plan(&mut s, second, &c, &moved_again);
+    work.run(&SyncProgress::default(), |step| {
+        commit.apply(&mut s, step);
+        true
+    });
+    let report = commit.finish(&mut s);
+    assert_eq!(report.relinked, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("independent"));
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), Some(c.as_str()));
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), Some(c.as_str()));
+    assert!(Path::new(&moved_again).is_file());
+
+    // The person's explicit repair of one record removes the ambiguity;
+    // the next automatic move has only the correct old owner.
+    // Even if the remaining old owner looks unique by commit time, an
+    // already-built ambiguous plan must not rebind it using another owner's evidence.
+    let (work, mut commit) = plan(&mut s, first, &c, &moved_again);
+    let mut steps = Vec::new();
+    work.run(&SyncProgress::default(), |step| {
+        steps.push(step);
+        true
+    });
+    s.execute("photo.relink", &json!({"id":second.0,"path":b})).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(report.relinked, 0);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].1.contains("independent"));
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), Some(c.as_str()));
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), Some(b.as_str()));
+
+    let (work, mut commit) = plan(&mut s, first, &c, &moved_again);
+    work.run(&SyncProgress::default(), |step| {
+        commit.apply(&mut s, step);
+        true
+    });
+    let report = commit.finish(&mut s);
+    assert_eq!(report.relinked, 1);
+    assert!(report.failed.is_empty());
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), Some(moved_again.as_str()));
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), Some(b.as_str()));
+}

@@ -7561,7 +7561,8 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
         assert_eq!(inventory(), [Path::new(restored_path).file_name().unwrap()], "a pending Restore keeps only its live replacement");
         assert_eq!(std::fs::read(&padded_path).unwrap(), padded);
     }
-    // Another transfer may fill the missing name with different pixels before commit.
+    // An unrelated capture must not occupy the retained missing original's name,
+    // even when the matching Restore later supplies a different verified DNG.
     let Source::File { path: old } = s.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
     std::fs::remove_file(&old).unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -7578,7 +7579,14 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
     let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("file photo") };
     assert_ne!(path, &old, "Restore follows the matching content, not a reused name");
     assert_eq!(std::fs::read(path).unwrap(), bytes);
-    assert_ne!(std::fs::read(old).unwrap(), bytes);
+    assert!(!Path::new(&old).exists(), "the retained missing name must not be filled by an independent import");
+    let independent = PhotoId(restored.imported[0]);
+    assert_ne!(independent, id);
+    let Source::File { path: independent_path } = &s.catalog.photo(independent).unwrap().source else { panic!("file photo") };
+    assert_ne!(independent_path, &old);
+    assert_ne!(independent_path, path);
+    assert_eq!(Path::new(independent_path).extension().unwrap(), "dng");
+    assert_ne!(std::fs::read(independent_path).unwrap(), bytes);
 }
 
 /// The verification handle prevents changes that Unix has to detect at commit,
@@ -7624,7 +7632,9 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
 
         if *case != 0 {
-            // A new job sees the deleted record and verifies that its old DNG is still intact.
+            // End the previous publication owner. A new job sees the deleted record
+            // and verifies that its old DNG is still intact.
+            drop(job);
             job = ImportJob::new(&mut session, opts.clone()).unwrap();
         } else {
             // The original job must not mistake a previous batch's input alias for a catalog hash.
@@ -8121,6 +8131,123 @@ fn copy_dng_output_names(destination: &Path) -> Vec<std::ffi::OsString> {
     let mut files: Vec<_> = std::fs::read_dir(destination).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     files.sort();
     files
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn independent_photo_cannot_relink_to_anothers_path_but_shared_master_can() {
+    let dir = super::TestDir::new("physical-owner-relink");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let alternate = dir.join("alternate.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&alternate, 30);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("photo.relink", &json!({"id":copy.0,"path":alternate})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), alternate.to_str());
+    s.execute("photo.relink", &json!({"id":copy.0,"path":a})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), b.to_str());
+
+    let refused = s.execute("photo.relink", &json!({"id":copy.0,"path":b}));
+    let path_after = s.catalog.photo(copy).unwrap().library_file().unwrap().to_owned();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), b.to_str());
+    assert!(a.is_file() && b.is_file() && alternate.is_file());
+    assert!(refused.is_err() && Some(path_after.as_str()) == a.to_str(), "unrelated virtual relink: {refused:?}; path {path_after}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_independent_same_path_can_relink_to_an_unclaimed_repair_but_not_reaffirm_alias() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = super::TestDir::new("physical-owner-relink-legacy-repair");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let repair = dir.join("repair.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    write_png(&repair, 40);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0]})).unwrap()["ids"][0].as_u64().unwrap());
+
+    // Seed an old ambiguous record exactly as a legacy catalog could have
+    // retained it; do not tell the code which independent original is right.
+    s.catalog
+        .apply(Op::Relink {
+            id: other,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+
+    let refused = s.execute("photo.relink", &json!({"id":other.0,"path":a}));
+    let after_reaffirm = s.catalog.photo(other).unwrap().library_file().unwrap().to_owned();
+    // Observe a real constructive repair even when old code accepted the
+    // reaffirmation above: the desired refusal is asserted only afterward.
+    s.execute("photo.relink", &json!({"id":other.0,"path":repair})).unwrap();
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), repair.to_str());
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(copy).unwrap().library_file(), a.to_str());
+    assert!(a.is_file() && b.is_file() && repair.is_file());
+    assert!(refused.is_err() && Some(after_reaffirm.as_str()) == a.to_str(), "legacy alias reaffirmation: {refused:?}; path {after_reaffirm}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn legacy_independent_same_path_refuses_physical_rename_before_moving() {
+    use lightcraft_catalog::{Op, Source};
+    let dir = super::TestDir::new("physical-owner-rename");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.open_library(dir.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let original = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let other = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.catalog
+        .apply(Op::Relink {
+            id: other,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    assert_eq!(s.catalog.photo(original).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(other).unwrap().library_file(), a.to_str());
+    let plans = s.plan_rename(&[original], "renamed", 1);
+    let plan = plans.iter().find(|p| p.from_path.as_deref() == a.to_str() && p.to_path != p.from_path).expect("real physical rename plan");
+    let target = Path::new(plan.to_path.as_deref().unwrap());
+    assert!(!target.exists());
+    let refused = s.apply_rename(&plans);
+    let original_path = s.catalog.photo(original).unwrap().library_file().unwrap();
+    let other_path = s.catalog.photo(other).unwrap().library_file().unwrap();
+    assert!(b.is_file(), "unrelated authored fixture remains");
+    assert!(
+        refused.is_err() && a.is_file() && !target.exists() && Some(original_path) == a.to_str() && Some(other_path) == a.to_str(),
+        "ambiguous rename: {refused:?}; selected path {original_path}, other path {other_path}, old exists {}, target exists {}",
+        a.is_file(),
+        target.exists()
+    );
 }
 
 #[test]
@@ -9349,8 +9476,10 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     let a = dir.join("a.png");
     let b = dir.join("b.png");
     let moved = dir.join("relocated.png");
+    let independent_path = dir.join("independent.png");
     write_png(&a, 10);
     write_png(&b, 20);
+    write_png(&independent_path, 30);
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
     let ids = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
@@ -9359,13 +9488,18 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap());
     let independent =
         PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[original.0],"name":"independent path"})).unwrap()["ids"][0].as_u64().unwrap());
-    s.execute("photo.relink", &json!({"id":independent.0,"path":b})).unwrap();
+    let refused = s.execute("photo.relink", &json!({"id":independent.0,"path":b})).unwrap_err().to_string();
+    assert!(refused.contains("independent photo records"), "{refused}");
+    assert_eq!(s.catalog.photo(independent).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(unrelated).unwrap().library_file(), b.to_str());
+    s.execute("photo.relink", &json!({"id":independent.0,"path":independent_path})).unwrap();
     s.execute("photo.rate", &json!({"ids":[original.0],"rating":5})).unwrap();
     s.execute("photo.flag", &json!({"ids":[copy.0],"flag":"reject"})).unwrap();
     s.execute("develop.set", &json!({"ids":[copy.0],"control":"light.exposure","value":0.75})).unwrap();
     let old = a.to_str().unwrap();
     let new = moved.to_str().unwrap();
     let other = b.to_str().unwrap();
+    let separate = independent_path.to_str().unwrap();
     std::fs::rename(&a, &moved).unwrap();
     let preview = |s: &mut Session| s.execute("library.previewRelinkGroup", &json!({"oldPath":old,"path":new})).unwrap();
     let path = |s: &Session, id| s.catalog.photo(id).unwrap().library_file().unwrap().to_owned();
@@ -9373,7 +9507,7 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
         assert_eq!(path(s, original), old);
         assert_eq!(path(s, copy), old);
         assert_eq!(path(s, unrelated), other);
-        assert_eq!(path(s, independent), other);
+        assert_eq!(path(s, independent), separate);
     };
     let plan = preview(&mut s);
     assert_eq!(plan["records"].as_array().unwrap().iter().map(|v| v["id"].as_u64().unwrap()).collect::<Vec<_>>(), vec![original.0, copy.0]);
@@ -9421,12 +9555,12 @@ fn grouped_relink_previews_exact_missing_path_and_commits_only_explicit_records(
     assert_eq!(s.undo.len(), undo + 1);
     assert_eq!(path(&s, original), new);
     assert_eq!(path(&s, copy), new);
-    assert_eq!(path(&s, independent), other);
+    assert_eq!(path(&s, independent), separate);
     assert_eq!(path(&s, unrelated), other);
     assert_eq!(s.catalog.photo(original).unwrap().rating, 5);
     assert_eq!(s.catalog.photo(copy).unwrap().flag, lightcraft_catalog::Flag::Reject);
     assert_eq!(s.catalog.photo(copy).unwrap().develop.light.exposure, 0.75);
-    assert!(moved.is_file() && b.is_file() && !a.exists());
+    assert!(moved.is_file() && b.is_file() && independent_path.is_file() && !a.exists());
     assert!(apply(&mut s, &plan, json!([original.0]), true).is_err());
     s.execute("edit.undo", &json!({})).unwrap();
     check_untouched(&s);

@@ -837,6 +837,10 @@ pub struct Session {
     /// Held by a Move Files to Trash at work ([`trash_job::TrashPlan`]): another one, and the
     /// commands that move files, wait for it ([`Session::refuse_while_trashing`]).
     pub(crate) trash_busy: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) import_path_lease: std::sync::Weak<import::ImportPathLease>,
+    /// Explicit output jobs retain this token through the actual write,
+    /// including exports prepared for a different/previous open catalog.
+    output_path_lease: std::sync::Mutex<std::sync::Weak<OutputPathLease>>,
     /// Only the session owns this token. Unlike library_identity, it expires even if a
     /// background job still holds the old library's identity for recovery.
     trash_library: Arc<()>,
@@ -1033,12 +1037,76 @@ impl Default for Session {
     }
 }
 
+/// Opaque native output-publication ownership. Detached worker writes keep
+/// the exact open library's exclusive lock alive even if the Session drops.
+#[derive(Debug)]
+pub struct OutputPathLease {
+    _lock: Option<Arc<lightcraft_catalog::LibraryLock>>,
+}
+
+enum CommitOwner {
+    Ordinary,
+    Conversion(Arc<ConversionHashes>),
+    Import(Arc<import::ImportPathLease>),
+}
+
 impl Session {
     /// Commands that move files or undo a step wait while Move Files to Trash is at work: a path
     /// it planned must not come to name another photo's file before it is moved or erased.
     pub(crate) fn refuse_while_trashing(&self, c: &str) -> Result<()> {
         if self.trash_busy.load(std::sync::atomic::Ordering::Acquire) {
             return Err(cmd::bad(c, "files are being moved to the Trash: try again when that has finished"));
+        }
+        self.refuse_during_path_publication(c)
+    }
+
+    pub fn import_path_busy(&self) -> bool {
+        import::path_lease_busy(&self.import_path_lease)
+    }
+
+    pub(crate) fn output_path_busy(&self) -> bool {
+        self.output_path_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner).strong_count() != 0
+    }
+
+    /// Owner-thread admission for an external file output. Hold the returned
+    /// token through publication (or cancellation), not just render preparation.
+    pub fn begin_output_publication(&self) -> std::result::Result<Arc<OutputPathLease>, String> {
+        if self.import_path_busy() {
+            return Err("photos are being copied or moved: try again when that import has finished".into());
+        }
+        if self.trash_busy.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("files are being moved to the Trash: try again when that has finished".into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if ingest::has_pending(self) {
+            return Err("finish the current or queued import before writing output files".into());
+        }
+        let candidate = Arc::new(OutputPathLease { _lock: self.library.as_ref().and_then(|l| l.lock.clone()) });
+        let mut weak = self.output_path_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = weak.upgrade() {
+            drop(weak);
+            return Ok(active);
+        }
+        *weak = Arc::downgrade(&candidate);
+        drop(weak);
+        Ok(candidate)
+    }
+
+    pub(crate) fn path_publication_busy(&self) -> bool {
+        self.import_path_busy() || self.output_path_busy()
+    }
+
+    pub(crate) fn refuse_during_path_publication(&self, c: &str) -> Result<()> {
+        self.refuse_during_import_publication(c)?;
+        if self.output_path_busy() {
+            return Err(cmd::bad(c, "output files are being written: try again after they finish"));
+        }
+        Ok(())
+    }
+
+    fn refuse_during_import_publication(&self, c: &str) -> Result<()> {
+        if self.import_path_busy() {
+            return Err(cmd::bad(c, "photos are being copied or moved: try again when that import has finished"));
         }
         Ok(())
     }
@@ -1281,6 +1349,8 @@ impl Session {
             library: None,
             library_identity: Arc::new(()),
             trash_busy: Arc::default(),
+            import_path_lease: Default::default(),
+            output_path_lease: Default::default(),
             trash_library: Arc::default(),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
@@ -1673,19 +1743,19 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep, &[], None)
+        self.commit_op(label, op, true, AutoWb::Keep, &[], CommitOwner::Ordinary)
     }
 
     /// [`Session::commit`] for a batch in which the photos `kept` bring white balance numbers on an Auto photo that
     /// are stored as they are (a preset that names numbers and no mode): the other photos of the batch get their own
     /// Auto as with `commit`.
     pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, kept, None)
+        self.commit_op(label, op, true, AutoWb::Refresh, kept, CommitOwner::Ordinary)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], None)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], CommitOwner::Ordinary)
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1707,18 +1777,23 @@ impl Session {
 
     /// Convert verified equivalent sensor samples without discarding face results or the scan record.
     pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Refresh, &[], Some(Arc::new(verified)))
+        self.commit_op(label, op, true, AutoWb::Refresh, &[], CommitOwner::Conversion(Arc::new(verified)))
     }
 
-    fn commit_op(
-        &mut self,
-        label: &str,
-        mut op: Op,
-        invalidate_reads: bool,
-        auto_wb: AutoWb,
-        kept_wb: &[PhotoId],
-        preserve_faces: Option<Arc<ConversionHashes>>,
-    ) -> Result<()> {
+    pub(crate) fn commit_import_ops(&mut self, label: &str, op: Op, lease: Arc<import::ImportPathLease>) -> Result<()> {
+        if !import::ImportPathLease::matches(self, &lease) {
+            return Err(cmd::bad("library.import", "import destination ownership expired"));
+        }
+        self.commit_op(label, op, true, AutoWb::Refresh, &[], CommitOwner::Import(lease))
+    }
+
+    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, kept_wb: &[PhotoId], owner: CommitOwner) -> Result<()> {
+        let (preserve_faces, import_lease) = match owner {
+            CommitOwner::Ordinary => (None, None),
+            CommitOwner::Conversion(verified) => (Some(verified), None),
+            CommitOwner::Import(lease) => (None, Some(lease)),
+        };
+        self.check_path_publication_op(&op, import_lease.as_ref())?;
         // a running Fill view sees each place field typed while it runs (cmd::geocode)
         self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
@@ -1733,7 +1808,7 @@ impl Session {
         }
         let safe_preview = if label == "Reload Changed Files" { self.safe_preview_reload_content(&op) } else { Default::default() };
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref(), import_lease.as_ref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -1807,6 +1882,7 @@ impl Session {
             },
             true,
             None,
+            None,
         ) {
             Ok(inv) => (flags_only(inv), None, fwd),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
@@ -1857,7 +1933,7 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply, true, None)
+        self.apply_through(op, Catalog::apply, true, None, None)
     }
 
     /// Track paths that can gain or lose an owner during duplicate cleanup.
@@ -1922,6 +1998,17 @@ impl Session {
         }
     }
 
+    fn check_path_publication_op(&self, op: &Op, lease: Option<&Arc<import::ImportPathLease>>) -> Result<()> {
+        if let Some(lease) = lease {
+            if !import::ImportPathLease::matches(self, lease) {
+                return Err(cmd::bad("library.import", "import destination ownership expired"));
+            }
+        } else if import::changes_claims(op) {
+            self.refuse_during_path_publication("library.import")?;
+        }
+        Ok(())
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1930,7 +2017,9 @@ impl Session {
         apply: impl FnOnce(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
         invalidate_reads: bool,
         preserve_faces: Option<&ConversionHashes>,
+        import_lease: Option<&Arc<import::ImportPathLease>>,
     ) -> Result<Op> {
+        self.check_path_publication_op(&op, import_lease)?;
         let revision_before = self.catalog.revision;
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
@@ -2161,7 +2250,7 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.apply_through(op, Catalog::apply, false, None);
+        let applied = self.apply_through(op, Catalog::apply, false, None, None);
         let changed = match &applied {
             Ok(_) => &fwd,
             Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
@@ -2760,6 +2849,25 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        self.check_history_path_custody(&entry.op, entry.trash.is_some()).map_err(EngineError::Other)?;
+        if let Some(step) = &entry.trash {
+            let paths: Vec<&std::path::Path> = match step {
+                trash::TrashStep::PutBack(groups) => groups
+                    .iter()
+                    .flat_map(|g| std::iter::once(g.original.from.as_path()).chain(g.aliases.iter().map(std::path::PathBuf::as_path)))
+                    .collect(),
+                trash::TrashStep::Again(groups) => {
+                    groups.iter().flat_map(|g| std::iter::once(g.original.path()).chain(g.aliases.iter().map(std::path::PathBuf::as_path))).collect()
+                }
+            };
+            for path in paths {
+                self.check_ambiguous_physical_path(path).map_err(EngineError::Other)?;
+            }
+        }
+        if let Some(folder) = entry.folder.as_ref().filter(|f| f.on_disk) {
+            cmd::browse::check_folder_move_custody(self, &folder.from, &folder.to).map_err(EngineError::Other)?;
+        }
+        self.check_history_file_custody(&entry.op, entry.folder.is_none() && entry.trash.is_none()).map_err(EngineError::Other)?;
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
@@ -2807,7 +2915,7 @@ impl Session {
             entry.retry_inverse = inverses;
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
         }
-        match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
+        match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref(), None) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
                 if !moves.is_empty() {

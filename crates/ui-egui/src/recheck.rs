@@ -44,6 +44,12 @@ fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Sess
                     1 => crate::i18n::tr("1 raw can now be developed from its raw data").to_owned(),
                     n => crate::i18n::tr_format!("{n} raws can now be developed from their raw data", n = n),
                 };
+                if let Some((_, error)) = r.blocked.first() {
+                    if !message.is_empty() {
+                        message.push('\n');
+                    }
+                    message.push_str(error);
+                }
                 if !checked.deferred.is_empty() {
                     if !message.is_empty() {
                         message.push('\n');
@@ -51,6 +57,8 @@ fn start(app: &mut LightcraftApp, plan: impl FnOnce(&mut lightcraft_engine::Sess
                     message.push_str(crate::i18n::tr(
                         "Some ORF photos still use their previous Smart Previews. Check that the Smart Previews folder is connected and writable, then recheck the photos.",
                     ));
+                    app.toast_error(ctx, message);
+                } else if !r.blocked.is_empty() {
                     app.toast_error(ctx, message);
                 } else if !message.is_empty() {
                     app.toast(ctx, message);

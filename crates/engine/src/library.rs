@@ -1154,6 +1154,7 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        self.refuse_during_path_publication("library.open")?;
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         let LibraryPlace { stores, folder, mut lock, reused } = self.library_at(dir.as_ref())?;
@@ -1170,6 +1171,7 @@ impl Session {
     /// the operation; refuse to mend the currently open library rather than race its own writer.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_mended_library(&mut self, path: &Path) -> Result<&LoadReport> {
+        self.refuse_during_path_publication("library.open")?;
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         let dir = resolve_dir(path)?;
@@ -1215,6 +1217,7 @@ impl Session {
     /// path, clearing undo, view caches and photo-id workers from the previous state.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn restore_backup_point(&mut self, point: Option<&str>, external: Option<Catalog>) -> Result<usize> {
+        self.refuse_during_path_publication("library.restore")?;
         let dir = self
             .library
             .as_ref()
@@ -1357,6 +1360,7 @@ impl Session {
     }
 
     pub(crate) fn library_at_policy(&mut self, dir: &Path, existing_only: bool) -> Result<LibraryPlace> {
+        self.refuse_during_path_publication("library.open")?;
         let input = dir.to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -1420,6 +1424,7 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        self.refuse_during_path_publication("library.open")?;
         if stores.on_disk {
             return Err(EngineError::Other("Native libraries must be opened with the directory lock through open_library".to_string()));
         }
@@ -1454,6 +1459,7 @@ impl Session {
     }
 
     pub(crate) fn save_before_switch(&mut self) -> Result<()> {
+        self.refuse_during_path_publication("library.open")?;
         self.finish_preview_budget();
         let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
@@ -1572,6 +1578,7 @@ impl Session {
         maintenance: bool,
         prepare: impl FnOnce(&mut Self) -> Result<ReadLibrary>,
     ) -> Result<()> {
+        self.refuse_during_path_publication("library.open")?;
         let _ = crate::crop_suggest::invalidate_subject_lease(self);
         // Cancel before changing any session state. If an unlink is already
         // in progress, leave the current library intact and allow a retry.
@@ -2140,6 +2147,7 @@ impl Session {
     /// Save the current library and keep its work alive until the destination catalog has loaded.
     /// A failed open leaves the current library in use.
     pub fn switch_library(&mut self, dir: impl AsRef<Path>) -> Result<&LoadReport> {
+        self.refuse_during_path_publication("library.open")?;
         self.closing_snapshot()?;
         self.open_library(dir, false)
     }
@@ -2153,6 +2161,7 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        self.refuse_during_path_publication("library.close")?;
         self.note_host_scope_mutation();
         // Retire transient crop authority even if the resource operation fails.
         let _ = crate::crop_suggest::invalidate_subject_lease(self);

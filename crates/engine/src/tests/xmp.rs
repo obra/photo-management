@@ -2875,10 +2875,10 @@ fn external_edit_again_on_an_unchanged_copy_still_works() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
-/// restores that photo by pointing it at the file just rendered, so that file must be kept.
+/// A trashed edit copy's absent name is still reserved. Without durable edit provenance,
+/// keep the new render separately and report the path rather than restoring the record.
 #[test]
-fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_copy_uses() {
+fn external_edit_again_after_trashed_copy_keeps_output_without_restoring_record() {
     let dir = temp_dir("extedit-trashed");
     let src = dir.join("beach.png");
     write_png(&src, 9);
@@ -2887,26 +2887,25 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let orig = s.active().unwrap();
     let first = s.execute("photo.editExternal", &json!({})).unwrap();
     let copy = first["id"].as_u64().unwrap();
+    let first_path = first["path"].as_str().unwrap();
     s.execute("photo.delete", &json!({"ids": [copy]})).unwrap();
-    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    std::fs::remove_file(first_path).unwrap();
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
-    let path = again["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).exists(), "the copy handed to the editor has its file: {again}");
-    let id = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
-    let photo = s.catalog.photo(id).expect("in the library");
-    assert!(!photo.deleted, "restored from Recently Deleted");
-    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: path.to_string() }, "and its file is there");
-    // it left the stack when it was deleted: it is stacked on the original again
-    let st = s.catalog.stack_of(id).expect("restacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    let path = dir.join("beach-Edit-2.tif");
+    let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+    assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{err}");
+    assert!(std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0));
+    assert!(!Path::new(first_path).exists());
+    let photo = s.catalog.photo(lightcraft_catalog::PhotoId(copy)).unwrap();
+    assert!(photo.deleted);
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #6158: the trashed copy's record names its file by another spelling of the path. The render lands on that file,
-/// import restores the copy without relinking it, and the render must not be removed as an orphan.
+/// A foreign record can reserve the absent render path using another spelling. A newly
+/// rendered suffix must not restore or relink that record without explicit authority.
 #[test]
-fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spelling() {
+fn external_edit_again_reserves_missing_copy_path_under_other_spellings() {
     for (name, detour) in [("dot", "."), ("dotdot", "sub/..")] {
         let dir = temp_dir(&format!("extedit-spelling-{name}"));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2917,7 +2916,6 @@ fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spellin
         let orig = s.active().unwrap();
         let first = s.execute("photo.editExternal", &json!({})).unwrap();
         let first_path = first["path"].as_str().unwrap().to_string();
-        // the copy's record is dropped (its file stays) and the file is imported again under another spelling
         s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
         let respelled = dir.join(detour).join(Path::new(&first_path).file_name().unwrap()).to_string_lossy().to_string();
         let imported = s.execute("library.import", &json!({"paths": [respelled]})).unwrap();
@@ -2927,11 +2925,13 @@ fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spellin
         s.execute("photo.delete", &json!({"ids": [copy.0]})).unwrap();
         std::fs::remove_file(&first_path).unwrap();
         s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-        let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
-        assert_eq!(again["id"].as_u64(), Some(copy.0), "{name}: the trashed copy is restored: {again}");
+        let path = dir.join("beach-Edit-2.tif");
+        let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{name}: {err}");
         let photo = s.catalog.photo(copy).unwrap();
-        assert!(!photo.deleted && photo.source == source, "{name}: restored under the path it had: {again}");
-        assert!(Path::new(again["path"].as_str().unwrap()).is_file(), "{name}: the copy handed to the editor has its file: {again}");
+        assert!(photo.deleted && photo.source == source, "{name}: original independent record kept");
+        assert!(!Path::new(&first_path).exists());
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2988,10 +2988,10 @@ fn external_edit_again_does_not_reuse_an_unrelated_photo_with_the_same_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review of #3628: the catalog still has the copy but its file was removed outside the app. The editor is handed a file
-/// that exists (import adds the new render as a copy), never a path to the missing one, and nothing is orphaned.
+/// If an active edit-copy record is missing, retain a newly rendered suffix but do not
+/// claim the editor can open a catalogued copy until the person's missing file is located.
 #[test]
-fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone() {
+fn external_edit_again_keeps_output_when_active_copys_file_is_missing() {
     let dir = temp_dir("extedit-gone");
     let src = dir.join("beach.png");
     write_png(&src, 9);
@@ -2999,15 +2999,64 @@ fn external_edit_again_hands_over_a_file_that_exists_when_the_copys_file_is_gone
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let orig = s.active().unwrap();
     let first = s.execute("photo.editExternal", &json!({})).unwrap();
-    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    let copy = lightcraft_catalog::PhotoId(first["id"].as_u64().unwrap());
+    let first_path = first["path"].as_str().unwrap();
+    std::fs::remove_file(first_path).unwrap();
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
     let files = || std::fs::read_dir(&dir).unwrap().count();
     let before = files();
-    let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works when the copy's file is gone");
-    let path = again["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).is_file(), "the editor gets a file that exists: {again}");
-    assert_eq!(files(), before + 1, "one new copy, nothing orphaned");
+    let path = dir.join("beach-Edit-2.tif");
+    let err = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+    assert!(err.contains(path.to_str().unwrap()) && err.contains("file was kept"), "{err}");
+    assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+    assert!(!Path::new(first_path).exists());
+    let photo = s.catalog.photo(copy).unwrap();
+    assert!(!photo.deleted);
+    assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
+    assert_eq!(files(), before + 1, "one retained output, old path untouched");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A different render can be added under a free suffix without resurrecting or taking the
+/// original pathname of an independent missing or trashed record.
+#[test]
+fn external_edit_distinct_render_uses_free_suffix_without_taking_reserved_path() {
+    for deleted in [false, true] {
+        let dir = temp_dir(if deleted { "extedit-reserved-trash" } else { "extedit-reserved-active" });
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap();
+        // It is now an independently imported record, not an edit-copy provenance receipt.
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let imported = s.execute("library.import", &json!({"paths": [first_path]})).unwrap();
+        let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().unwrap());
+        if deleted {
+            s.execute("photo.delete", &json!({"ids": [other.0]})).unwrap();
+        }
+        std::fs::remove_file(first_path).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -1.0})).unwrap();
+        let again = s.execute("photo.editExternal", &json!({})).unwrap();
+        let path = dir.join("beach-Edit-2.tif");
+        assert_eq!(again["path"].as_str(), path.to_str());
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0));
+        let new = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+        assert_ne!(new, other);
+        let photo = s.catalog.photo(other).unwrap();
+        assert_eq!(photo.deleted, deleted);
+        assert_eq!(photo.source, lightcraft_catalog::Source::File { path: first_path.to_string() });
+        assert!(!Path::new(first_path).exists());
+        assert!(s.catalog.stack_of(other).is_none());
+        let stack = s.catalog.stack_of(new).expect("new output stacked");
+        assert_eq!((stack.top(), stack.photos.contains(&orig)), (new, true));
+        assert_eq!(s.active(), Some(new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Issue #920: with several photos selected, each gets its own `-Edit` copy stacked on its
@@ -4266,4 +4315,188 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     assert_eq!(r["failed"][0]["error"], saved["failed"][0]["error"], "{r} / {saved}");
     assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("virtual copy")), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn known_legacy_path_alias_keeps_xmp_pending_until_explicit_repair() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("xmp-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 10);
+    write_png(&b, 20);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite":false})).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids":[second.0],"rating":3})).unwrap();
+    s.execute("photo.flag", &json!({"ids":[second.0],"flag":"pick"})).unwrap();
+    // Authored legacy record, not the supported Locate Photo command.
+    s.commit(
+        "legacy fixture",
+        Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        },
+    )
+    .unwrap();
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+
+    s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[first.0],"rating":4})).unwrap();
+    s.execute("photo.flag", &json!({"ids":[first.0],"flag":"reject"})).unwrap();
+    let pending = s.catalog.xmp_pending(first).expect("catalog marks still have a durable XMP request");
+    assert_eq!(s.unsaved_sidecars(), 1);
+    assert_eq!(s.catalog.photo(first).unwrap().flag, Flag::Reject);
+    assert_eq!(s.catalog.photo(first).unwrap().rating, 4);
+    assert_eq!(s.catalog.photo(second).unwrap().flag, Flag::Pick);
+    assert_eq!(s.catalog.photo(second).unwrap().rating, 3);
+    assert!(!a.with_extension("xmp").exists());
+
+    let saved = s.execute("photo.saveMetadataToFile", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(saved["written"], json!([]));
+    assert_eq!(saved["failed"].as_array().unwrap().len(), 2);
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(read["read"], json!([]));
+    assert_eq!(read["failed"].as_array().unwrap().len(), 2);
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["written"], 0);
+    assert_eq!(retry["waiting"], 1);
+    assert_eq!(retry["blocked"][0]["id"], first.0);
+    assert!(retry["blocked"][0]["error"].as_str().unwrap().contains("independent"));
+    assert_eq!(s.catalog.xmp_pending(first), Some(pending));
+    assert!(!a.with_extension("xmp").exists());
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    assert_eq!(s.catalog.xmp_pending(first), Some(pending));
+    assert_eq!(s.unsaved_sidecars(), 1);
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["waiting"], 1);
+    assert_eq!(retry["blocked"][0]["id"], first.0);
+    assert!(!a.with_extension("xmp").exists());
+
+    // Explicitly locate the second record at its known authored original.
+    s.execute("photo.relink", &json!({"id":second.0,"path":b})).unwrap();
+    s.media.availability.found(a.to_str().unwrap());
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry["written"], 1);
+    assert_eq!(retry["waiting"], 0);
+    assert!(a.with_extension("xmp").is_file());
+    assert!(s.catalog.xmp_pending(first).is_none());
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), b.to_str());
+    assert_eq!((s.catalog.photo(second).unwrap().flag, s.catalog.photo(second).unwrap().rating), (Flag::Pick, 3));
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn known_legacy_path_alias_refuses_import_and_reload_with_independent_marks() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("add-reload-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 11);
+    write_png(&b, 22);
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("library"), false).unwrap();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    s.execute("photo.rate", &json!({"ids":[first.0],"rating":4})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[second.0],"rating":2})).unwrap();
+    s.commit(
+        "legacy fixture",
+        Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        },
+    )
+    .unwrap();
+
+    let add = s.execute("library.import", &json!({"paths":[a],"mode":"add"})).unwrap();
+    assert_eq!(add["imported"], json!([]));
+    assert_eq!(add["duplicates"], json!([]));
+    assert_eq!(add["failed"].as_array().unwrap().len(), 1);
+    assert!(add["failed"][0][1].as_str().unwrap().contains("independent"));
+    let reload = s.execute("photo.reload", &json!({"ids":[first.0,second.0]})).unwrap();
+    assert_eq!(reload["reloaded"], json!([]));
+    assert_eq!(reload["failed"].as_array().unwrap().len(), 2);
+
+    s.execute("photo.delete", &json!({"ids":[second.0]})).unwrap();
+    let fresh = s.execute("library.import", &json!({"paths":[a],"mode":"add","onDeleted":"fresh"})).unwrap();
+    assert_eq!(fresh["imported"], json!([]));
+    assert_eq!(fresh["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(s.catalog.len(), 2);
+    assert_eq!(s.catalog.photo(first).unwrap().rating, 4);
+    let retained = s.catalog.photo(second).unwrap();
+    assert!(retained.deleted);
+    assert_eq!(retained.rating, 2);
+    assert_eq!(retained.source, Source::File { path: a.to_string_lossy().into_owned() });
+    s.close_library().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn history_add_photo_restitution_refuses_new_foreign_path_claim() {
+    use lightcraft_catalog::{Op, Source};
+
+    let root = crate::tests::TestDir::new("history-physical-owner");
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    write_png(&a, 12);
+    write_png(&b, 24);
+    let mut s = Session::new().with_fs();
+    let imported = s.execute("library.import", &json!({"paths":[a,b],"mode":"add"})).unwrap();
+    let first = PhotoId(imported["imported"][0].as_u64().unwrap());
+    let second = PhotoId(imported["imported"][1].as_u64().unwrap());
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids":[first.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(first));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(copy).is_none());
+    // Inject an authored legacy pointer without clearing the actual redo
+    // entry, as if old catalog custody had just become ambiguous.
+    s.catalog
+        .apply(Op::Relink {
+            id: second,
+            source: Source::File { path: a.to_string_lossy().into_owned() },
+            file_name: "a.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    let error = s.execute("edit.redo", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("independent photo records"), "{error}");
+    assert!(s.catalog.photo(copy).is_none());
+    assert_eq!(s.catalog.photo(first).unwrap().library_file(), a.to_str());
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), a.to_str());
+    // Fixture-only repair preserves the exact redo entry, unlike an ordinary
+    // new Locate Photo edit. A successful retry proves the refusal kept it.
+    s.catalog
+        .apply(Op::Relink {
+            id: second,
+            source: Source::File { path: b.to_string_lossy().into_owned() },
+            file_name: "b.png".into(),
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(copy).unwrap().copy_of, Some(first));
+    assert_eq!(s.catalog.photo(second).unwrap().library_file(), b.to_str());
 }

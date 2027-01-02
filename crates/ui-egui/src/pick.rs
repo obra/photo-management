@@ -541,17 +541,36 @@ mod tests {
         }
     }
 
+    /// Preserve the independent master while setting up a virtual copy whose
+    /// physical path genuinely differs from its original's shared path.
+    fn relink_independent_fixture(session: &mut lightcraft_engine::Session, independent: u64, old: &str, claimed: &str, other: &str) {
+        use lightcraft_catalog::PhotoId;
+        let owner = session.catalog.photos().find(|p| p.library_file() == Some(claimed)).unwrap().id;
+        let id = PhotoId(independent);
+        assert_ne!(owner, id);
+        let source = |s: &lightcraft_engine::Session, id| s.catalog.photo(id).unwrap().library_file().unwrap().to_owned();
+        assert_eq!(source(session, id), old);
+        let err = session.execute("photo.relink", &json!({"id":independent,"path":claimed})).unwrap_err();
+        assert!(err.to_string().contains("claimed by independent photo records"), "{err}");
+        assert_eq!(source(session, id), old);
+        assert_eq!(source(session, owner), claimed);
+        session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
+        assert_eq!(source(session, id), other);
+        assert_eq!(source(session, owner), claimed);
+    }
+
     #[test]
     fn shared_missing_file_review_chooses_only_checked_records_and_refuses_stale_review() {
         let dir = tempfile::tempdir().unwrap();
         let old = picture_in(&dir.path().join("old"), 10);
-        let other = picture_in(&dir.path().join("other"), 20);
+        let claimed = picture_in(&dir.path().join("other"), 20);
+        let other = picture_in(&dir.path().join("independent"), 30);
         let new = dir.path().join("replacement.png").to_string_lossy().into_owned();
         let mut session = lightcraft_engine::Session::new().with_fs();
-        let original = session.execute("library.import", &json!({"paths":[old, other],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
+        let original = session.execute("library.import", &json!({"paths":[old, claimed],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
         let copy = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap();
         let independent = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"other path"})).unwrap()["ids"][0].as_u64().unwrap();
-        session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
+        relink_independent_fixture(&mut session, independent, &old, &claimed, &other);
         std::fs::rename(&old, &new).unwrap();
         let mut app = LightcraftApp::new(session, Default::default());
         let asked: Asked = Default::default();
@@ -715,15 +734,16 @@ mod tests {
     fn archive_repair_foreground_is_exact_and_requires_return_from_archive() {
         let dir = tempfile::tempdir().unwrap();
         let old = picture_in(&dir.path().join("old"), 10);
-        let other = picture_in(&dir.path().join("other"), 20);
+        let claimed = picture_in(&dir.path().join("other"), 20);
+        let other = picture_in(&dir.path().join("independent"), 30);
         let new = dir.path().join("candidate.png").to_string_lossy().into_owned();
         let mut session = lightcraft_engine::Session::new().with_fs();
         session.open_library(dir.path().join("library"), false).unwrap();
-        let original = session.execute("library.import", &json!({"paths":[old,other],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
+        let original = session.execute("library.import", &json!({"paths":[old, claimed],"mode":"add"})).unwrap()["imported"][0].as_u64().unwrap();
         let copy = session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"same path"})).unwrap()["ids"][0].as_u64().unwrap();
         let independent =
             session.execute("photo.virtualCopy", &json!({"ids":[original],"name":"independent path"})).unwrap()["ids"][0].as_u64().unwrap();
-        session.execute("photo.relink", &json!({"id":independent,"path":other})).unwrap();
+        relink_independent_fixture(&mut session, independent, &old, &claimed, &other);
         session.execute("library.select", &json!({"ids":[independent],"active":independent})).unwrap();
         std::fs::rename(&old, &new).unwrap();
         let mut h = Headless::new(LightcraftApp::new(session, Default::default()), [1440.0, 900.0], 1.0);

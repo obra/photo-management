@@ -1303,6 +1303,691 @@ fn linked_rating_on_previously_copied_lone_raw_never_mutates_unrelated_later_jpe
     let _ = std::fs::remove_dir_all(&base);
 }
 
+struct CataloguedDestinationFixture {
+    lib: PathBuf,
+    source_a: PathBuf,
+    source_b: PathBuf,
+    dest: PathBuf,
+    holding: PathBuf,
+    a: PathBuf,
+    b: PathBuf,
+    dates: [&'static str; 2],
+    dimensions: [(usize, usize); 2],
+    sizes: [u64; 2],
+    make_missing: bool,
+}
+
+struct CataloguedDestinationOld {
+    id: lightcraft_catalog::PhotoId,
+    path: PathBuf,
+    held: PathBuf,
+}
+
+struct CataloguedDestinationBefore {
+    dest: Vec<(String, u64)>,
+    holding: Vec<(String, u64)>,
+}
+
+struct CataloguedDestinationWarm {
+    receipt: Value,
+    new_id: Option<lightcraft_catalog::PhotoId>,
+    record: Option<CopyPairRecord>,
+    account: Value,
+    final_dest: Vec<(String, u64)>,
+}
+
+fn catalogued_destination_fixture(make_missing: bool) -> CataloguedDestinationFixture {
+    let base =
+        std::fs::canonicalize(temp_dir(if make_missing { "copy-missing-owned-destination" } else { "copy-present-owned-destination" })).unwrap();
+    let lib = base.join("library");
+    let source_a = base.join("source-A");
+    let source_b = base.join("source-B");
+    let dest = base.join("destination");
+    let holding = base.join("holding");
+    for dir in [&source_a, &source_b, &dest, &holding] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let a = source_a.join("IMG_0001.JPG");
+    let b = source_b.join("IMG_0001.JPG");
+    let dates = ["2026-01-07T11:33:05", "2026-01-08T12:34:06"];
+    let dimensions = [(320, 240), (448, 288)];
+    write_copy_pair_jpeg(&a, dimensions[0], 31, dates[0]);
+    write_copy_pair_jpeg(&b, dimensions[1], 193, dates[1]);
+    let sizes = [std::fs::metadata(&a).unwrap().len(), std::fs::metadata(&b).unwrap().len()];
+    assert!(sizes.iter().all(|&n| n > 0) && sizes.iter().sum::<u64>() < 1_000_000);
+    assert_ne!(sizes[0], sizes[1], "the independent authored files have different lengths");
+    assert!(copy_pair_inventory(&dest).is_empty() && copy_pair_inventory(&holding).is_empty());
+    CataloguedDestinationFixture { lib, source_a, source_b, dest, holding, a, b, dates, dimensions, sizes, make_missing }
+}
+
+fn assert_catalogued_destination_old(s: &Session, f: &CataloguedDestinationFixture, old: &CataloguedDestinationOld) {
+    use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind};
+    let p = s.catalog.photo(old.id).unwrap();
+    let green = s.catalog.label_from_name("Green");
+    assert!(green.is_some());
+    assert_eq!(p.kind, MediaKind::Image);
+    assert_eq!(p.format, "JPEG");
+    assert_eq!(p.captured.as_deref(), Some(f.dates[0]));
+    assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+    assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+    assert_eq!((p.width as usize, p.height as usize), f.dimensions[0]);
+    assert_eq!(p.file_size, f.sizes[0]);
+    assert_eq!((p.flag, p.rating, p.label, p.deleted, p.copy_of), (Flag::Pick, 5, green, false, None));
+    assert_eq!(Path::new(p.library_file().unwrap()), old.path);
+}
+
+fn catalogued_destination_first_copy(f: &CataloguedDestinationFixture) -> CataloguedDestinationOld {
+    use lightcraft_catalog::PhotoId;
+    let mut s = copy_pair_session(&f.lib);
+    s.execute("library.pairs", &json!({"on":false})).unwrap();
+    let r = copy_pair_import(&mut s, std::slice::from_ref(&f.a), &f.dest);
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!(len(&r, "duplicates"), 0, "{r}");
+    assert_eq!(len(&r, "failed"), 0, "{r}");
+    let old_id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let p = s.catalog.photo(old_id).unwrap();
+    assert_eq!(s.catalog.len(), 1);
+    let old_path = PathBuf::from(p.library_file().unwrap());
+    assert_eq!(old_path, f.dest.join("IMG_0001.JPG"));
+    let held = f.holding.join("A-held-original.JPG");
+    let old = CataloguedDestinationOld { id: old_id, path: old_path, held };
+    s.execute("photo.flag", &json!({"id":old_id.0,"flag":"pick"})).unwrap();
+    s.execute("photo.rate", &json!({"id":old_id.0,"rating":5})).unwrap();
+    s.execute("photo.label", &json!({"ids":[old_id.0],"label":"green"})).unwrap();
+    assert_catalogued_destination_old(&s, f, &old);
+    assert_eq!(copy_pair_inventory(&f.dest), [(String::from("IMG_0001.JPG"), f.sizes[0])]);
+    s.close_library().unwrap();
+    drop(s);
+    old
+}
+
+fn catalogued_destination_prepare(f: &CataloguedDestinationFixture, old: &CataloguedDestinationOld) -> CataloguedDestinationBefore {
+    // Only the disposable Copy output is moved, and only after its owner
+    // closed. Both source files and the held A remain intact.
+    if f.make_missing {
+        assert!(!old.held.exists());
+        std::fs::rename(&old.path, &old.held).unwrap();
+        assert!(!old.path.exists());
+        assert_eq!(std::fs::metadata(&old.held).unwrap().len(), f.sizes[0]);
+    }
+    CataloguedDestinationBefore { dest: copy_pair_inventory(&f.dest), holding: copy_pair_inventory(&f.holding) }
+}
+
+fn catalogued_destination_new_record(
+    s: &Session,
+    f: &CataloguedDestinationFixture,
+    new_id: Option<lightcraft_catalog::PhotoId>,
+) -> Option<CopyPairRecord> {
+    use lightcraft_catalog::{CaptureProvenance, Flag, MediaKind};
+    new_id.map(|id| {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.kind, MediaKind::Image);
+        assert_eq!(p.format, "JPEG");
+        assert_eq!(p.captured.as_deref(), Some(f.dates[1]));
+        assert_eq!(p.capture_provenance, CaptureProvenance::RecordedMetadata);
+        assert_eq!(p.meta.camera, "Teststrip authored Ingest pair probe");
+        assert_eq!((p.width as usize, p.height as usize), f.dimensions[1]);
+        assert_eq!(p.file_size, f.sizes[1]);
+        assert_eq!((p.flag, p.rating, p.label, p.deleted, p.copy_of), (Flag::None, 0, None, false, None));
+        let path = PathBuf::from(p.library_file().unwrap());
+        assert_eq!(path.parent(), Some(f.dest.as_path()));
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().len(), f.sizes[1]);
+        CopyPairRecord { id, path }
+    })
+}
+
+fn assert_catalogued_destination_files(f: &CataloguedDestinationFixture, before: &CataloguedDestinationBefore, final_dest: &[(String, u64)]) {
+    assert_eq!(copy_pair_inventory(&f.source_a), [(String::from("IMG_0001.JPG"), f.sizes[0])]);
+    assert_eq!(copy_pair_inventory(&f.source_b), [(String::from("IMG_0001.JPG"), f.sizes[1])]);
+    assert_eq!(copy_pair_inventory(&f.holding), before.holding);
+    assert_eq!(copy_pair_inventory(&f.dest).as_slice(), final_dest);
+}
+
+fn catalogued_destination_reopen_and_copy(f: &CataloguedDestinationFixture, old: &CataloguedDestinationOld) -> Session {
+    let mut s = copy_pair_session(&f.lib);
+    assert_catalogued_destination_old(&s, f, old);
+    let missing = s.execute("library.source", &json!({"kind":"missing","wait":true})).unwrap();
+    assert_eq!(missing["count"], if f.make_missing { 1 } else { 0 });
+    assert_eq!(s.visible_cloned(), if f.make_missing { vec![old.id] } else { vec![] });
+    s.execute("library.source", &json!({"kind":"all","wait":true})).unwrap();
+    s
+}
+
+fn catalogued_destination_second_copy(
+    f: &CataloguedDestinationFixture,
+    old: &CataloguedDestinationOld,
+    before: &CataloguedDestinationBefore,
+) -> CataloguedDestinationWarm {
+    use lightcraft_catalog::PhotoId;
+    let mut s = catalogued_destination_reopen_and_copy(f, old);
+    let r = copy_pair_import(&mut s, std::slice::from_ref(&f.b), &f.dest);
+    let imported = r["imported"].as_array().unwrap();
+    assert!(imported.len() <= 1, "{r}");
+    let new_id = imported.first().map(|id| PhotoId(id.as_u64().unwrap()));
+    assert!(new_id != Some(old.id), "an unrelated source must not claim the old record: {r}");
+    assert_catalogued_destination_old(&s, f, old);
+    let record = catalogued_destination_new_record(&s, f, new_id);
+    let account = s.execute("library.account", &json!({})).unwrap();
+    assert_eq!(s.catalog.len(), if new_id.is_some() { 2 } else { 1 });
+    assert_eq!(account["photos"].as_u64(), Some(s.catalog.len() as u64));
+    assert_eq!(account["companionsFolded"], 0);
+    let final_dest = copy_pair_inventory(&f.dest);
+    assert_catalogued_destination_files(f, before, &final_dest);
+    s.close_library().unwrap();
+    drop(s);
+    CataloguedDestinationWarm { receipt: r, new_id, record, account, final_dest }
+}
+
+fn assert_catalogued_destination_receipt(
+    f: &CataloguedDestinationFixture,
+    old: &CataloguedDestinationOld,
+    before: &CataloguedDestinationBefore,
+    warm: &CataloguedDestinationWarm,
+    cold_account: &Value,
+) {
+    let r = &warm.receipt;
+    // Desired authority only after both independent records and cold state
+    // have been captured. The old failure has two IDs for one original path.
+    if let Some(record) = &warm.record {
+        assert_eq!(len(r, "failed"), 0, "{r}");
+        assert_eq!(len(r, "duplicates"), 0, "{r}");
+        assert_ne!(record.path, old.path, "a foreign Copy published into the old catalogued pathname; {cold_account}");
+        let mut expected = before.dest.clone();
+        expected.push((record.path.file_name().unwrap().to_str().unwrap().into(), f.sizes[1]));
+        expected.sort();
+        assert_eq!(warm.final_dest, expected);
+        assert_eq!(cold_account["originalFiles"], 2);
+    } else {
+        assert!(f.make_missing, "the ordinary present-file suffix control must import the second source: {r}");
+        assert_eq!(len(r, "duplicates"), 0, "{r}");
+        assert_eq!(len(r, "failed"), 1, "a blocked foreign Copy needs an explicit receipt: {r}");
+        assert_eq!(r["failed"][0][0], f.b.to_str().unwrap());
+        assert!(r["failed"][0][1].as_str().is_some_and(|reason| !reason.trim().is_empty()), "{r}");
+        assert_eq!(warm.final_dest, before.dest, "a refusal may not leave a publication behind");
+        assert_eq!(cold_account["originalFiles"], 1);
+    }
+}
+
+fn assert_catalogued_destination_missing(
+    f: &CataloguedDestinationFixture,
+    old: &CataloguedDestinationOld,
+    old_path_bytes: Option<u64>,
+    cold_missing: &Value,
+    cold_missing_ids: &[lightcraft_catalog::PhotoId],
+) {
+    if f.make_missing {
+        assert_eq!(old_path_bytes, None, "the missing original's path must remain absent");
+        assert_eq!(cold_missing["count"], 1);
+        assert_eq!(cold_missing_ids, [old.id]);
+    } else {
+        assert_eq!(old_path_bytes, Some(f.sizes[0]));
+        assert_eq!(cold_missing["count"], 0);
+        assert!(cold_missing_ids.is_empty());
+    }
+}
+
+fn catalogued_destination_assert_cold(
+    f: &CataloguedDestinationFixture,
+    old: &CataloguedDestinationOld,
+    before: &CataloguedDestinationBefore,
+    warm: &CataloguedDestinationWarm,
+) {
+    let mut cold = copy_pair_session(&f.lib);
+    assert_catalogued_destination_old(&cold, f, old);
+    assert_eq!(catalogued_destination_new_record(&cold, f, warm.new_id), warm.record);
+    assert_eq!(cold.catalog.len(), if warm.new_id.is_some() { 2 } else { 1 });
+    let cold_account = cold.execute("library.account", &json!({})).unwrap();
+    for key in ["photos", "originalFiles", "companionsFolded", "picked", "rejected", "undecided"] {
+        assert_eq!(warm.account[key], cold_account[key], "{key}");
+    }
+    let cold_missing = cold.execute("library.source", &json!({"kind":"missing","wait":true})).unwrap();
+    let cold_missing_ids = cold.visible_cloned();
+    assert_catalogued_destination_files(f, before, &warm.final_dest);
+    let old_path_bytes = std::fs::metadata(&old.path).ok().map(|m| m.len());
+    let make_missing = f.make_missing;
+    let old_id = old.id;
+    let old_path = &old.path;
+    let warm_record = &warm.record;
+    let r = &warm.receipt;
+    let final_dest = &warm.final_dest;
+    eprintln!(
+        "missing before={make_missing}, old={old_id:?} {old_path:?}, new={warm_record:?}, receipt={r}, cold account={cold_account}, cold missing={cold_missing} {cold_missing_ids:?}, old disk bytes={old_path_bytes:?}, dest={final_dest:?}"
+    );
+    assert_catalogued_destination_receipt(f, old, before, warm, &cold_account);
+    assert_catalogued_destination_missing(f, old, old_path_bytes, &cold_missing, &cold_missing_ids);
+    cold.close_library().unwrap();
+}
+
+/// Copy must not publish a different capture into a missing pathname still
+/// owned by an existing library record. The original remains in a safe
+/// sibling directory in the missing lane; its independent mark is never
+/// used as authority for the second Copy.
+fn exercise_copy_into_catalogued_destination(make_missing: bool) {
+    let f = catalogued_destination_fixture(make_missing);
+    let old = catalogued_destination_first_copy(&f);
+    let before = catalogued_destination_prepare(&f, &old);
+    let warm = catalogued_destination_second_copy(&f, &old, &before);
+    catalogued_destination_assert_cold(&f, &old, &before, &warm);
+}
+
+#[test]
+fn copy_does_not_publish_foreign_capture_at_missing_catalogued_original_path() {
+    exercise_copy_into_catalogued_destination(false);
+    exercise_copy_into_catalogued_destination(true);
+}
+
+/// Change only a synthetic snapshot's physical source pointer; the native
+/// loader must be able to hold the resulting legacy alias without silently
+/// selecting either independent master as the rightful physical owner.
+fn alias_fixture_source_path(value: &mut Value, from: &str, to: &str) -> usize {
+    if let Some(source) = value.get_mut("source")
+        && source.get("type").and_then(Value::as_str) == Some("file")
+        && source.get("path").and_then(Value::as_str) == Some(from)
+    {
+        source["path"] = json!(to);
+        return 1;
+    }
+    match value {
+        Value::Object(map) => map.values_mut().map(|v| alias_fixture_source_path(v, from, to)).sum(),
+        Value::Array(items) => items.iter_mut().map(|v| alias_fixture_source_path(v, from, to)).sum(),
+        _ => 0,
+    }
+}
+
+/// Existing libraries can already contain two distinct masters claiming
+/// the same file. Even a fixed Copy allocator cannot repair those records.
+#[test]
+fn original_and_native_export_refuse_ambiguous_legacy_physical_path_owners() {
+    use lightcraft_catalog::{Flag, PhotoId};
+    let base = std::fs::canonicalize(temp_dir("export-legacy-ambiguous-path-owners")).unwrap();
+    let source_a = base.join("source-A");
+    let source_b = base.join("source-B");
+    let holding = base.join("holding");
+    let clean_out = base.join("clean-output");
+    let missing_out = base.join("missing-output");
+    let alias_out = base.join("alias-output");
+    let clean_lib = base.join("clean-library");
+    let legacy_lib = base.join("legacy-library");
+    for dir in [&source_a, &source_b, &holding, &clean_out, &missing_out, &alias_out, &legacy_lib] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let a = source_a.join("IMG_0001.JPG");
+    let b = source_b.join("IMG_0001.JPG");
+    write_copy_pair_jpeg(&a, (320, 240), 35, "2026-01-07T11:33:05");
+    write_copy_pair_jpeg(&b, (448, 288), 199, "2026-01-08T12:34:06");
+    let a_size = std::fs::metadata(&a).unwrap().len();
+    let b_size = std::fs::metadata(&b).unwrap().len();
+    assert!(a_size > 0 && b_size > 0 && a_size + b_size < 1_000_000 && a_size != b_size);
+    let mut s = copy_pair_session(&clean_lib);
+    let add = |s: &mut Session, path: &Path| {
+        let r = s.execute("library.import", &json!({"paths":[path],"mode":"add"})).unwrap();
+        assert_eq!(len(&r, "imported"), 1, "{r}");
+        assert_eq!(len(&r, "duplicates"), 0, "{r}");
+        assert_eq!(len(&r, "failed"), 0, "{r}");
+        PhotoId(r["imported"][0].as_u64().unwrap())
+    };
+    let a_id = add(&mut s, &a);
+    let b_id = add(&mut s, &b);
+    assert_ne!(a_id, b_id);
+    s.execute("photo.flag", &json!({"id":a_id.0,"flag":"pick"})).unwrap();
+    s.execute("photo.rate", &json!({"id":a_id.0,"rating":5})).unwrap();
+    s.execute("photo.label", &json!({"ids":[a_id.0],"label":"green"})).unwrap();
+    let copy = s.execute("photo.virtualCopy", &json!({"ids":[b_id.0],"name":"B view"})).unwrap();
+    assert_eq!(len(&copy, "ids"), 1, "{copy}");
+    let virtual_id = PhotoId(copy["ids"][0].as_u64().unwrap());
+    assert!(virtual_id != a_id && virtual_id != b_id);
+    assert_eq!(s.catalog.photo(virtual_id).unwrap().copy_of, Some(b_id));
+    let expected_marks = [a_id, b_id, virtual_id].map(|id| {
+        let p = s.catalog.photo(id).unwrap();
+        (p.flag, p.rating, p.label, p.deleted)
+    });
+    let green = s.catalog.label_from_name("Green");
+    assert!(green.is_some());
+    assert_eq!(expected_marks[0], (Flag::Pick, 5, green, false));
+    let assert_marks = |s: &Session| {
+        assert_eq!(
+            [a_id, b_id, virtual_id].map(|id| {
+                let p = s.catalog.photo(id).unwrap();
+                (p.flag, p.rating, p.label, p.deleted)
+            }),
+            expected_marks
+        );
+        assert_eq!(s.catalog.photo(a_id).unwrap().file_size, a_size);
+        assert_eq!(s.catalog.photo(b_id).unwrap().file_size, b_size);
+        assert!(s.catalog.photo(a_id).unwrap().copy_of.is_none() && s.catalog.photo(b_id).unwrap().copy_of.is_none());
+        assert_eq!(s.catalog.photo(virtual_id).unwrap().copy_of, Some(b_id));
+    };
+    // The native control's app.export command calls these engine entry
+    // points; Session::execute only dispatches engine commands.
+    let export = |s: &mut Session, id: PhotoId, path: &Path, format: &str| -> Result<Value, String> {
+        use crate::export::{Destination, Disk, ExportFormat, ExportOptions, prepare_batch, run_batch, write_file};
+        assert!(!path.exists());
+        s.execute("library.select", &json!({"ids":[id.0],"active":id.0})).unwrap();
+        let p = s.export_params_or(&json!({"id":id.0,"format":format,"path":path,"longEdge":0}), ExportFormat::Png)?;
+        let opts = ExportOptions::from_params_or(&p, ExportFormat::Png).map_err(|e| e.to_string())?;
+        let items = prepare_batch(s, &[id], &opts)?;
+        let files = run_batch(
+            items,
+            &opts,
+            &Destination { dir: String::new(), exact: Some(path.to_str().unwrap().into()) },
+            &mut write_file,
+            Disk::native(),
+            true,
+            &mut |_, _| true,
+        )?;
+        assert_eq!(files.len(), 1);
+        let file = files.into_iter().next().unwrap();
+        assert!(file.get("error").is_none(), "single-item stop-on-error route should return Err: {file}");
+        Ok(file)
+    };
+    // Separate physical masters and a same-master virtual record are normal.
+    let clean_original = clean_out.join("B-original.JPG");
+    let clean_render = clean_out.join("B-native.png");
+    let clean_virtual = clean_out.join("B-virtual.png");
+    for (id, path, format) in [(b_id, &clean_original, "original"), (b_id, &clean_render, "png"), (virtual_id, &clean_virtual, "png")] {
+        let result = export(&mut s, id, path, format).unwrap();
+        assert!(path.is_file() && std::fs::metadata(path).unwrap().len() > 0, "{result}");
+        assert_eq!((result["width"].as_u64(), result["height"].as_u64()), (Some(448), Some(288)), "{result}");
+    }
+    assert_marks(&s);
+    let mut catalog_snapshot: Value = serde_json::from_str(&s.catalog.to_snapshot()).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let held = holding.join("A-held-original.JPG");
+    assert!(!held.exists());
+    std::fs::rename(&a, &held).unwrap();
+    assert!(!a.exists() && held.is_file());
+    // No smart previews were built. Without a current original, neither
+    // Original nor the native rendered export can quietly return another file.
+    let mut s = copy_pair_session(&clean_lib);
+    let missing = s.execute("library.source", &json!({"kind":"missing","wait":true})).unwrap();
+    assert_eq!(missing["count"], 1);
+    assert_eq!(s.visible_cloned(), vec![a_id]);
+    s.execute("library.source", &json!({"kind":"all","wait":true})).unwrap();
+    let missing_original = export(&mut s, a_id, &missing_out.join("A-original.JPG"), "original");
+    let missing_render = export(&mut s, a_id, &missing_out.join("A-native.png"), "png");
+    assert_marks(&s);
+    s.close_library().unwrap();
+    drop(s);
+
+    // Seed the old alias through snapshot JSON, NOT a future Add/Relink API
+    // that may correctly reject duplicate ownership. Both authored masters
+    // retain their own metadata and marks. The real native library opener
+    // and export command operate on this disposable historical state.
+    assert_eq!(alias_fixture_source_path(&mut catalog_snapshot, a.to_str().unwrap(), b.to_str().unwrap()), 1);
+    let snapshot = json!({"format":"lightcraft-catalog","version":lightcraft_catalog::journal::VERSION,"seq":0,"catalog":catalog_snapshot});
+    std::fs::write(legacy_lib.join("catalog.snap"), serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let mut legacy = copy_pair_session(&legacy_lib);
+    assert_eq!(legacy.catalog.len(), 3);
+    assert_marks(&legacy);
+    for id in [a_id, b_id, virtual_id] {
+        assert_eq!(Path::new(legacy.catalog.photo(id).unwrap().library_file().unwrap()), b.as_path());
+    }
+    let account = legacy.execute("library.account", &json!({})).unwrap();
+    assert_eq!(account["originalFiles"], 1);
+    let a_original = export(&mut legacy, a_id, &alias_out.join("A-original.JPG"), "original");
+    let a_render = export(&mut legacy, a_id, &alias_out.join("A-native.png"), "png");
+    let b_original = export(&mut legacy, b_id, &alias_out.join("B-original.JPG"), "original");
+    let b_render = export(&mut legacy, b_id, &alias_out.join("B-native.png"), "png");
+    let virtual_render = export(&mut legacy, virtual_id, &alias_out.join("B-virtual.png"), "png");
+    assert_marks(&legacy);
+    let alias_inventory = copy_pair_inventory(&alias_out);
+    let missing_inventory = copy_pair_inventory(&missing_out);
+    assert!(!a.exists());
+    assert_eq!(copy_pair_inventory(&holding), [(String::from("A-held-original.JPG"), a_size)]);
+    assert_eq!(copy_pair_inventory(&source_b), [(String::from("IMG_0001.JPG"), b_size)]);
+    legacy.close_library().unwrap();
+    // Desired guards after collecting all old native results and inventories.
+    assert!(
+        missing_original.is_err() && missing_render.is_err() && missing_inventory.is_empty(),
+        "missing physical source must refuse native export: Original={missing_original:?}, rendered={missing_render:?}, files={missing_inventory:?}"
+    );
+    assert!(
+        a_original.is_err() && a_render.is_err() && b_original.is_err() && b_render.is_err() && virtual_render.is_err(),
+        "ambiguous independent owners cannot authorize source bytes: A Original={a_original:?}, A native={a_render:?}, B Original={b_original:?}, B native={b_render:?}, virtual B={virtual_render:?}, files={alias_inventory:?}"
+    );
+    assert!(alias_inventory.is_empty(), "no output or sidecar may escape refusal: {alias_inventory:?}");
+}
+
+/// This is a real owner + worker preparation, not a fabricated lease or
+/// direct destination allocation. The unavailable A path remains reserved.
+#[test]
+fn copy_publication_lease_blocks_paths_before_and_after_prepare_but_allows_marks() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
+    let base = std::fs::canonicalize(temp_dir("copy-owner-path-lease")).unwrap();
+    let dest = base.join("destination");
+    let source = base.join("source");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    let old = dest.join("IMG_0001.JPG");
+    let incoming = source.join("IMG_0001.JPG");
+    let held = base.join("held-old.JPG");
+    write_copy_pair_jpeg(&old, (120, 80), 12, "2026-01-01T11:00:00");
+    write_copy_pair_jpeg(&incoming, (96, 64), 91, "2026-01-02T11:00:00");
+    let mut s = copy_pair_session(&base.join("library"));
+    let added = s.execute("library.import", &json!({"paths":[&old],"mode":"add"})).unwrap();
+    assert_eq!(len(&added, "imported"), 1);
+    let id = PhotoId(added["imported"][0].as_u64().unwrap());
+    std::fs::rename(&old, &held).unwrap();
+    assert!(!old.exists() && held.is_file());
+    let opts =
+        ImportOptions { mode: ImportMode::Copy, destination: Some(dest.to_str().unwrap().into()), organize: Organize::Flat, ..Default::default() };
+    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+    assert!(s.import_path_busy());
+    let refused = |s: &mut Session| {
+        let other = Photo::new(PhotoId(999_999), Source::File { path: old.to_str().unwrap().into() }, "IMG_0001.JPG", "JPEG", 96, 64, CLOCK);
+        let err = s.commit("unleased path claim", Op::AddPhoto { photo: Box::new(other) }).unwrap_err().to_string();
+        assert!(err.contains("copied or moved"), "{err}");
+        let err = s.execute("photo.relink", &json!({"id":id.0,"path":&incoming})).unwrap_err().to_string();
+        assert!(err.contains("copied or moved"), "{err}");
+        assert!(ImportJob::new(s, ImportOptions { mode: ImportMode::Add, ..Default::default() }).is_err());
+        assert!(s.begin_output_publication().is_err());
+        assert!(s.close_library().is_err());
+        assert_eq!(s.catalog.len(), 1);
+        assert_eq!(Path::new(s.catalog.photo(id).unwrap().library_file().unwrap()), old);
+    };
+    refused(&mut s);
+    let prepared = job.prepare(&[incoming.to_str().unwrap().into()], &std::sync::atomic::AtomicBool::new(false));
+    let now = job.now().to_string();
+    let copy = dest.join("IMG_0001-1.JPG");
+    assert!(!old.exists() && copy.is_file() && incoming.is_file() && held.is_file());
+    drop(job);
+    assert!(s.import_path_busy(), "the queued Prepared still owns the path namespace");
+    refused(&mut s);
+    s.execute("photo.flag", &json!({"id":id.0,"flag":"pick"})).unwrap();
+    s.execute("photo.rate", &json!({"id":id.0,"rating":5})).unwrap();
+    s.execute("photo.label", &json!({"ids":[id.0],"label":"green"})).unwrap();
+    let mut personal = lightcraft_develop::DevelopSettings::default();
+    personal.light.exposure = 0.75;
+    s.set_develop(id, personal, "Personal").unwrap();
+    let report = crate::import::commit_prepared(&mut s, &opts, &now, prepared).unwrap();
+    assert_eq!(report.imported.len(), 1, "{report:?}");
+    assert!(report.failed.is_empty() && report.duplicates.is_empty());
+    let new = PhotoId(report.imported[0]);
+    assert_ne!(new, id);
+    assert!(!s.import_path_busy(), "last owned Prepared was consumed");
+    let old_row = s.catalog.photo(id).unwrap();
+    let green = s.catalog.label_from_name("Green");
+    assert!(green.is_some());
+    assert_eq!((old_row.flag, old_row.rating, old_row.label), (Flag::Pick, 5, green));
+    assert_eq!(old_row.develop.light.exposure, 0.75);
+    assert_eq!(Path::new(old_row.library_file().unwrap()), old);
+    assert_eq!(Path::new(s.catalog.photo(new).unwrap().library_file().unwrap()), copy);
+    assert!(!old.exists() && copy.is_file() && incoming.is_file() && held.is_file());
+    let output = s.begin_output_publication().unwrap();
+    assert!(ImportJob::new(&mut s, opts).is_err(), "inverse output exclusion");
+    drop(output);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cancelled_move_prepared_retains_source_and_releases_only_on_last_drop() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    let base = std::fs::canonicalize(temp_dir("move-owner-path-cancel")).unwrap();
+    let dest = base.join("destination");
+    let source = base.join("source.png");
+    write_png(&source, 37);
+    let mut s = copy_pair_session(&base.join("library"));
+    let opts =
+        ImportOptions { mode: ImportMode::Move, destination: Some(dest.to_str().unwrap().into()), organize: Organize::Flat, ..Default::default() };
+    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+    let placed = dest.join("source.png");
+    let prepared = job.prepare(&[source.to_str().unwrap().into()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(source.is_file() && placed.is_file());
+    drop(job);
+    assert!(s.import_path_busy());
+    prepared.rollback();
+    assert!(source.is_file() && !placed.exists());
+    assert!(s.import_path_busy(), "rollback alone does not discard the queued receipt");
+    assert!(s.begin_output_publication().is_err());
+    drop(prepared);
+    assert!(!s.import_path_busy() && s.catalog.is_empty());
+    let next = ImportJob::new(&mut s, opts).unwrap();
+    assert!(s.import_path_busy());
+    drop(next);
+    assert!(!s.import_path_busy());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn active_output_tokens_fence_new_path_claims_until_both_are_dropped() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let base = std::fs::canonicalize(temp_dir("output-owner-path-lease")).unwrap();
+    let mut s = copy_pair_session(&base.join("library"));
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(base.join("dest").to_str().unwrap().into()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    let first = s.begin_output_publication().unwrap();
+    let second = s.begin_output_publication().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let assert_refusal = |s: &mut Session| {
+        assert!(ImportJob::new(s, opts.clone()).is_err());
+        let path = base.join("future.jpg");
+        let p = Photo::new(PhotoId(999_998), Source::File { path: path.to_str().unwrap().into() }, "future.jpg", "JPEG", 96, 64, CLOCK);
+        let err = s.commit("unleased Add", Op::AddPhoto { photo: Box::new(p) }).unwrap_err().to_string();
+        assert!(err.contains("output files are being written"), "{err}");
+        assert!(s.close_library().is_err());
+        assert!(s.catalog.is_empty() && !path.exists());
+    };
+    assert_refusal(&mut s);
+    drop(first);
+    assert_refusal(&mut s);
+    drop(second);
+    let job = ImportJob::new(&mut s, opts).unwrap();
+    assert!(s.begin_output_publication().is_err());
+    drop(job);
+    assert!(!s.import_path_busy());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Intentionally bypass the supported owner fence to seed an impossible live
+/// conflict. The commit cannot infer deletion authority from this old record.
+#[test]
+fn detected_late_path_claim_retains_every_published_output_and_source() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    use lightcraft_catalog::{Flag, Op, Photo, PhotoId, Source};
+    for mode in [ImportMode::Copy, ImportMode::Move] {
+        let base = std::fs::canonicalize(temp_dir(if mode == ImportMode::Copy { "copy-late-claim" } else { "move-late-claim" })).unwrap();
+        let dest = base.join("destination");
+        let source = base.join("source.png");
+        let claimed = dest.join("source.png");
+        write_png(&source, 33);
+        let mut s = copy_pair_session(&base.join("library"));
+        let opts = ImportOptions { mode, destination: Some(dest.to_str().unwrap().into()), organize: Organize::Flat, ..Default::default() };
+        let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+        let prepared = job.prepare(&[source.to_str().unwrap().into()], &std::sync::atomic::AtomicBool::new(false));
+        let now = job.now().to_string();
+        assert!(source.is_file() && claimed.is_file());
+        drop(job);
+        let id = PhotoId(99);
+        let mut ph = Photo::new(id, Source::File { path: claimed.to_str().unwrap().into() }, "source.png", "PNG", 40, 24, CLOCK);
+        ph.flag = Flag::Pick;
+        ph.rating = 4;
+        // Deliberate fixture-only direct catalog mutation: real Session path
+        // APIs must refuse this before publication/association.
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+        let err = crate::import::commit_prepared(&mut s, &opts, &now, prepared).unwrap_err().to_string();
+        assert!(err.contains("reserved by another catalog record") && err.contains("published outputs were kept"), "{err}");
+        assert!(source.is_file() && claimed.is_file(), "a late conflict grants no removal or Move authority");
+        assert_eq!(s.catalog.len(), 1);
+        let old = s.catalog.photo(id).unwrap();
+        assert_eq!((old.flag, old.rating), (Flag::Pick, 4));
+        assert_eq!(Path::new(old.library_file().unwrap()), claimed);
+        assert!(!s.import_path_busy());
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn queued_ingest_ledger_prevents_transfer_or_output_admission_without_consuming_queue() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    let base = std::fs::canonicalize(temp_dir("path-lease-ingest-queue")).unwrap();
+    let source = base.join("source.png");
+    write_png(&source, 19);
+    let mut s = copy_pair_session(&base.join("library"));
+    let request = crate::ingest::Request { paths: vec![source.to_str().unwrap().into()], ..Default::default() };
+    let first = crate::ingest::start(&mut s, request.clone()).unwrap();
+    let queued = crate::ingest::start(&mut s, request).unwrap();
+    assert_ne!(first, queued);
+    let before = crate::ingest::state(&mut s);
+    assert_eq!(before["next"], json!([queued]));
+    let opts = ImportOptions {
+        mode: ImportMode::Copy,
+        destination: Some(base.join("dest").to_str().unwrap().into()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    assert!(ImportJob::new(&mut s, opts.clone()).is_err());
+    assert!(s.begin_output_publication().is_err());
+    let after = crate::ingest::state(&mut s);
+    assert_eq!(after["next"], before["next"]);
+    assert_eq!(crate::ingest::cancel(&mut s), Some(first));
+    assert_eq!(crate::ingest::cancel(&mut s), Some(queued));
+    let job = ImportJob::new(&mut s, opts).unwrap();
+    assert!(s.import_path_busy());
+    let request = crate::ingest::Request { paths: vec![source.to_str().unwrap().into()], ..Default::default() };
+    assert!(crate::ingest::start(&mut s, request).is_err());
+    assert!(!crate::ingest::pump(&mut s, None));
+    assert_eq!(crate::ingest::state(&mut s)["next"], json!([]));
+    drop(job);
+    assert!(!s.import_path_busy());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The detached writer's owner token must keep the native lock even after
+/// its Session is dropped. Queued preparations never take such a token.
+#[test]
+fn detached_output_retains_native_library_lock_until_last_token_drops() {
+    let base = std::fs::canonicalize(temp_dir("detached-output-native-lock")).unwrap();
+    let lib = base.join("library");
+    let s = copy_pair_session(&lib);
+    let first = s.begin_output_publication().unwrap();
+    let second = s.begin_output_publication().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    drop(s);
+    let mut successor = Session::new().with_fs();
+    assert!(successor.open_library(&lib, false).is_err(), "detached output still owns the library lock");
+    assert!(matches!(lightcraft_catalog::LibraryLock::acquire(&lib, "successor"), Err(lightcraft_catalog::lock::LockError::InUse(_))));
+    drop(first);
+    assert!(successor.open_library(&lib, false).is_err(), "one remaining token still owns the library lock");
+    drop(second);
+    successor.open_library(&lib, false).unwrap();
+    successor.close_library().unwrap();
+    successor.release_library_lock();
+    drop(successor);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// Copy verifies against the probe's content hash (issue #134): the hash, not a re-read of the
 /// source, is the reference — a copy that matches the source but not the hash is refused, a
 /// corrupted copy is caught, and the file hash agrees with `hash_bytes` across read chunks.

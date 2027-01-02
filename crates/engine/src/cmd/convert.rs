@@ -61,17 +61,27 @@ pub(crate) enum CopyDngError {
 
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
 /// original raw's alias if the bytes supplied to the encoder really have that hash.
+#[cfg(test)]
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
+) -> std::result::Result<WrittenDng, CopyDngError> {
+    write_dng_with_guard(file_bytes, path, expected, |_| true)
+}
+
+pub(crate) fn write_dng_with_guard(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    expected: Option<&str>,
+    claim: impl Fn(&Path) -> bool,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
     let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
     if expected.is_some_and(|h| h != hash) {
         return Err(CopyDngError::Changed);
     }
     let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
-    write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
+    write_verified_dng_guarded(path, &dng, claim).map_err(CopyDngError::Conversion)
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
@@ -93,12 +103,17 @@ fn write_or_find_dng_for(
         return Ok(((existing, info, file), true, input_hash, image));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
+    write_verified_dng_guarded(path, &dng, |candidate| s.check_recorded_destination(candidate).is_ok())
+        .map(|written| (written, false, input_hash, image))
 }
 
-fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
+fn write_verified_dng_guarded(path: &str, dng: &[u8], claim: impl Fn(&Path) -> bool) -> std::result::Result<WrittenDng, String> {
+    write_verified_dng_names(path, dng, &mut dng_names(path).take(100_000).filter(|p| claim(p)))
+}
+
+fn write_verified_dng_names(path: &str, dng: &[u8], names: &mut impl Iterator<Item = PathBuf>) -> std::result::Result<WrittenDng, String> {
     let info = crate::files::probe_bytes("converted.dng", dng)?;
-    let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
+    let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(names, dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
     Ok((out.to_string_lossy().to_string(), info, file))
 }
@@ -309,6 +324,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
+        if let Err(e) = s.check_physical_source_id(id) {
+            skipped.push(json!([id.0, e]));
+            continue;
+        }
         let copies = copies_by_original.get_or_init(|| {
             let mut copies: HashMap<_, Vec<_>> = HashMap::new();
             for copy in s.catalog.photos() {
@@ -384,6 +403,22 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         ]));
                         continue;
                     }
+                    let releasing: std::collections::HashSet<_> = local.untouched.iter().copied().collect();
+                    let families: std::collections::HashSet<_> =
+                        releasing.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| crate::originals::physical_family(p)).collect();
+                    if families.len() > 1 {
+                        skipped.push(json!([
+                            id.0,
+                            format!("its DNG {file_name} has multiple independent Local records: locate the correct originals first")
+                        ]));
+                        continue;
+                    }
+                    if let Err(e) = s.check_physical_destination_releasing(id, Path::new(&out), &releasing, false) {
+                        skipped.push(json!([id.0, e]));
+                        continue;
+                    }
+                    // Preserve the existing verified reuse of one untouched
+                    // Local family: remove these exact rows before relinking.
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
                 let Some(output_hash) = info.content_hash.clone() else {
@@ -620,6 +655,7 @@ const MAX_EDIT_COPIES: usize = 50;
 fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: &crate::export::ExportOptions) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
+    s.check_physical_source_id(id).map_err(|e| bad(C, e))?;
     let dir = match &ph.source {
         Source::File { path } => Path::new(path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(),
         Source::Demo { .. } => match super::str_param(p, "dir") {
@@ -628,13 +664,39 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         },
     };
     // The edit copy becomes a library photo. Publish it durably even under Unique.
-    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
+    // A catalogued but missing path is not a free name for another edit copy.
+    let native = crate::export::Disk::native();
+    let reserved = s.original_guard();
+    let skipped_reserved = std::cell::Cell::new(false);
+    let taken = |path: &str| {
+        if (native.exists)(path) {
+            true
+        } else if reserved.check(Path::new(path)).is_err() {
+            skipped_reserved.set(true);
+            true
+        } else {
+            false
+        }
+    };
+    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), exists: &taken, ..native };
     let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
     let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
-    let r = s.execute("library.import", &json!({"paths": [out]}))?;
+    // An Edit In render is not authority to restore an independently recorded original.
+    let params = if skipped_reserved.get() { json!({"paths": [out], "onDeleted": "skip"}) } else { json!({"paths": [out]}) };
+    let r = s
+        .execute("library.import", &params)
+        .map_err(|e| if skipped_reserved.get() { bad(C, format!("Edit copy was written to {out}; {e}")) } else { e })?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
+        if skipped_reserved.get() {
+            return Err(bad(
+                C,
+                format!(
+                    "Edit copy was written to {out} but could not be added without reusing a reserved library record. The file was kept; locate the correct missing original, then import the new copy."
+                ),
+            ));
+        }
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
         // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
         // restored a trashed copy by relinking it to this very file
@@ -648,6 +710,9 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
                 Source::File { path } if Path::new(path).is_file() => Some((p.id.0, path.clone())),
                 _ => None,
             });
+        if let Some((existing, _)) = &found {
+            s.check_physical_source_id(lightcraft_catalog::PhotoId(*existing)).map_err(|e| bad(C, format!("Edit copy was written to {out}; {e}")))?;
+        }
         // that photo's file can be the render itself, whatever the spelling of its path (#6158): then it must stay
         let is_render = found.as_ref().is_some_and(|(_, path)| *path == out || (crate::export::Disk::native().same_file)(path, &out));
         if !is_render {
@@ -1150,13 +1215,14 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
         let Source::File { path } = &ph.source else { return Err(bad(C, "a generated demo photo has no file to duplicate")) };
+        s.check_physical_source_id(id).map_err(|e| bad(C, e))?;
         let src = Path::new(path);
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let dir = src.parent().unwrap_or(Path::new(""));
         let mut dst = dir.join(format!("{stem}-copy{ext}"));
         let mut n = 2;
-        while dst.exists() {
+        while dst.exists() || s.check_recorded_destination(&dst).is_err() {
             dst = dir.join(format!("{stem}-copy-{n}{ext}"));
             n += 1;
         }

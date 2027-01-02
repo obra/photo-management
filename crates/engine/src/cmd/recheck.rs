@@ -74,8 +74,18 @@ pub fn file_probe(s: &Session) -> Option<FileProbe> {
 
 /// Probe each listed photo's file as Reload would. Doesn't touch the session.
 pub fn probe(probe: &FileProbe, stale: Vec<Stale>) -> Vec<(Stale, std::result::Result<ProbeInfo, String>)> {
-    let paths: Vec<String> = stale.iter().map(|x| x.path.clone()).collect();
-    stale.into_iter().zip(crate::import::probe_with(probe, &paths)).collect()
+    let paths: Vec<String> = stale.iter().filter(|x| x.blocked.is_none()).map(|x| x.path.clone()).collect();
+    let mut probed = crate::import::probe_with(probe, &paths).into_iter();
+    stale
+        .into_iter()
+        .map(|item| {
+            let info = match &item.blocked {
+                Some(error) => Err(error.clone()),
+                None => probed.next().unwrap_or_else(|| Err("not probed".into())),
+            };
+            (item, info)
+        })
+        .collect()
 }
 
 /// The worker leaves a photo on its previous interpretation if its offline preview could not be upgraded.
@@ -87,7 +97,12 @@ pub struct Checked {
 /// Prepare the recheck worker without touching the file system, including for unavailable preview drives.
 pub fn probe_job(s: &mut Session, fp: FileProbe, stale: Vec<Stale>) -> impl FnOnce() -> Checked + Send + use<> {
     #[cfg(not(target_arch = "wasm32"))]
-    let upgrades: Vec<_> = stale.iter().enumerate().filter_map(|(i, item)| super::previews::orf_upgrade(s, item.id).map(|job| (i, job))).collect();
+    let upgrades: Vec<_> = stale
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.blocked.is_none())
+        .filter_map(|(i, item)| super::previews::orf_upgrade(s, item.id).map(|job| (i, job)))
+        .collect();
     #[cfg(target_arch = "wasm32")]
     let _ = s;
     move || {
@@ -117,11 +132,17 @@ pub struct Rechecked {
     pub updated: Vec<PhotoId>,
     /// Of those, the ones that develop from their raw data now.
     pub cleared: Vec<PhotoId>,
+    pub blocked: Vec<(PhotoId, String)>,
 }
 
 impl Rechecked {
     pub fn to_json(&self) -> Value {
-        json!({"updated": self.updated.iter().map(|i| i.0).collect::<Vec<_>>(), "cleared": self.cleared.iter().map(|i| i.0).collect::<Vec<_>>()})
+        let mut receipt =
+            json!({"updated": self.updated.iter().map(|i| i.0).collect::<Vec<_>>(), "cleared": self.cleared.iter().map(|i| i.0).collect::<Vec<_>>()});
+        if !self.blocked.is_empty() {
+            receipt["blocked"] = json!(self.blocked.iter().map(|(id, error)| json!({"id": id.0, "error": error})).collect::<Vec<_>>());
+        }
+        receipt
     }
 }
 
@@ -133,11 +154,16 @@ impl Rechecked {
 pub fn apply(s: &mut Session, results: Vec<(Stale, std::result::Result<ProbeInfo, String>)>) -> Result<Rechecked> {
     let mut ops = Vec::new();
     let mut out = Rechecked::default();
-    let mut results: Vec<_> = results.into_iter().filter_map(|(item, info)| info.ok().map(|info| (item, info))).collect();
+    let mut results = results;
     super::reload::include_same_file_copies(s, results.iter_mut().map(|(item, _)| item));
     let mut accepted = Vec::new();
     for (mut item, info) in results {
         let Some(id) = item.current_representative(s) else { continue };
+        if let Some(error) = s.check_physical_source_id(id).err().or_else(|| item.blocked.clone()) {
+            out.blocked.push((id, error));
+            continue;
+        }
+        let Ok(info) = info else { continue };
         // source facts reach the whole family; metadata is filled only on library photos
         item.metadata_targets.retain(|id| s.catalog.photo(*id).is_some_and(|p| p.in_library()));
         let first = out.updated.len();

@@ -286,14 +286,16 @@ impl LightcraftApp {
             let library = self.session.library_generation();
             let was_waiting = self.ui.sidecars_waiting_in == Some(library);
             if waiting > 0 && !was_waiting {
-                self.toast_for(
-                    ctx,
+                let blocked = self.session.ambiguous_sidecars_waiting();
+                let notice = if let Some((_, reason)) = blocked.first() {
+                    crate::i18n::tr_format!("Catalog changes saved. XMP waiting: {reason}", reason = reason)
+                } else {
                     crate::i18n::tr_format!(
                         "The XMP sidecars of {n} photos couldn't be written (is their folder offline?). LightCraft keeps trying.",
                         n = waiting
-                    ),
-                    8.0,
-                );
+                    )
+                };
+                self.toast_for(ctx, notice, 8.0);
             } else if waiting == 0 && was_waiting {
                 self.toast(ctx, crate::i18n::tr("Wrote the XMP sidecars that were waiting"));
             }

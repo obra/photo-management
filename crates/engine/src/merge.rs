@@ -896,6 +896,7 @@ impl Session {
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
     /// apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
+        self.refuse_during_path_publication("photo.merge")?;
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
         let output_hash = lightcraft_preview::hash_bytes(&out.dng).to_string();
         // Import deduplicates by content. Reuse an existing merge only while its live source has

@@ -44,6 +44,19 @@ impl ExportTask {
         let (done, current) = self.progress.lock().map(|g| g.clone()).unwrap_or_default();
         json!({"total": self.total, "done": done, "current": current})
     }
+
+    /// A queue test may wait for the real worker receipt without letting a
+    /// UI poll start the next export. Keep that exact receipt for normal
+    /// polling afterwards; the worker releases its own output guard.
+    #[cfg(test)]
+    pub(crate) fn wait_for_worker_reply_before_poll(&mut self, timeout: std::time::Duration) -> Result<(Vec<Value>, Option<Value>, bool), String> {
+        let reply = self.rx.recv_timeout(timeout).map_err(|e| e.to_string())?;
+        let observed = reply.clone();
+        let (tx, rx) = channel();
+        tx.send(reply).map_err(|e| e.to_string())?;
+        self.rx = rx;
+        observed
+    }
 }
 
 /// An image export asked for while another runs (issue #2965): it waits its turn instead of being
@@ -142,9 +155,19 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             break;
         }
-        let Some(Queued { mut items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
+        // Keep the queued intent if a transfer or Add-in-Place owner is
+        // currently publishing. The actual dispatch attaches its own shared
+        // token to the guard before handing work to the worker.
+        let _ready = match app.session.begin_output_publication() {
+            Ok(token) => token,
+            Err(why) => {
+                q.row.detail(&why);
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                break;
+            }
+        };
+        let Some(Queued { items, opts, to, warning, .. }) = app.export_queue.pop_front() else { break };
         let total = items.len();
-        lightcraft_engine::export::refresh_guards(&mut items, app.session.original_guard());
         match start_now(app, items, opts, to, None, warning.clone()) {
             Ok(_) => break,
             Err(e) => {
@@ -167,12 +190,13 @@ fn start_next(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 fn start_now(
     app: &mut LightcraftApp,
-    items: Vec<PreparedExport>,
+    mut items: Vec<PreparedExport>,
     opts: ExportOptions,
     to: Destination,
     after: Option<AfterExport>,
     warning: Option<String>,
 ) -> Result<Value, String> {
+    lightcraft_engine::export::activate_publication(&app.session, &mut items)?;
     // a queued export reserves Apple Photos now, when the one before it has let go of it
     let after = match after {
         Some(after) => after,
@@ -231,7 +255,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
-    let guard = app.session.original_guard();
+    let guard = app.session.publication_guard()?;
     let prepared = lightcraft_engine::contact_sheet::prepare(&mut app.session, params)?;
     let total = prepared.len();
     let write = app.services.write_shared.clone();
@@ -281,7 +305,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     }
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
-    let guard = app.session.original_guard();
+    let guard = app.session.publication_guard()?;
     let settings = app.session.print.clone();
     let ids = app.session.targets(params).map_err(|e| e.to_string())?;
     let prepared = compose::prepare(&mut app.session, &settings, &ids)?;
